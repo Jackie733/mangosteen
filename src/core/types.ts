@@ -111,6 +111,7 @@ export type {
 } from "./types/git.ts";
 
 export {
+  CHECK_OUTCOMES,
   MAX_PASTE_BLOCKS,
   TASK_STATUSES,
   TASK_INTERACTION_MODES,
@@ -120,6 +121,7 @@ export {
 } from "./types/task.ts";
 
 export type {
+  CheckOutcome,
   TaskStatus,
   TaskInteractionMode,
   TaskTier,

@@ -8,6 +8,7 @@ import { atomicWriteFile, canonicalRoot } from "./fs.ts";
 import {
   createEmptyGitObservation,
   getGitRemoteUrl,
+  isBranchContentLanded,
   observeCommitChanges,
   observeGitChanges,
   observeGitSnapshot,
@@ -248,7 +249,7 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
 }
 
 export interface DeliveryVerificationSignal {
-  checks?: Array<{ name: string; passed: boolean }>;
+  checks?: Array<{ name: string; passed: boolean; skipped?: boolean; skipReason?: string; timedOut?: boolean }>;
   review?: { verdict: string; summary?: string } | null;
 }
 
@@ -257,7 +258,14 @@ export function composePrBody(input: { body: string; verification?: DeliveryVeri
   const sections: string[] = [`## 变更\n${input.body.trim() || "- 见 Diff"}`];
   const lines: string[] = [];
   for (const check of input.verification?.checks ?? []) {
-    lines.push(`- ${check.name}：${check.passed ? "通过" : "失败"}`);
+    const label = check.skipped
+      ? `已跳过${check.skipReason ? `（${check.skipReason}）` : ""}`
+      : check.timedOut
+        ? "超时"
+        : check.passed
+          ? "通过"
+          : "失败";
+    lines.push(`- ${check.name}：${label}`);
   }
   if (input.verification?.review) {
     const { verdict, summary } = input.verification.review;
@@ -383,23 +391,30 @@ export async function runTaskChecks(
   fs.mkdirSync(checksDir, { recursive: true });
 
   const results: TaskCheckResult[] = [];
-  const gitSnap = await observeGitSnapshot(codeRoot);
-  const codeTreeHash = gitSnap?.fingerprint ?? null;
   const forceAllSelected = Boolean(opts.checkIds && opts.checkIds.length > 0);
   const needsPathFilter =
     !forceAllSelected && selected.some((cmd) => Array.isArray(cmd.matchPaths) && cmd.matchPaths.length > 0);
-  const preInspection = needsPathFilter ? await inspectTaskWorktree(base, taskId, { syncIndex: false }) : null;
-  const changedFilesForFilter = preInspection?.changedFiles ?? [];
+  const evaluateCommands = async (): Promise<Array<{ cmd: ProjectCheckCommand; skip: boolean }>> => {
+    const preInspection = needsPathFilter ? await inspectTaskWorktree(base, taskId, { syncIndex: false }) : null;
+    const changedFilesForFilter = preInspection?.changedFiles ?? [];
+    return selected.map((cmd) => {
+      const patterns = (cmd.matchPaths ?? []).map((p) => p.trim()).filter(Boolean);
+      const skip = !forceAllSelected && patterns.length > 0 && !matchesCheckPathPatterns(changedFilesForFilter, patterns);
+      return { cmd, skip };
+    });
+  };
 
-  const commandsToExecute: Array<{ cmd: ProjectCheckCommand; skip: boolean }> = selected.map((cmd) => {
-    const patterns = (cmd.matchPaths ?? []).map((p) => p.trim()).filter(Boolean);
-    const skip = !forceAllSelected && patterns.length > 0 && !matchesCheckPathPatterns(changedFilesForFilter, patterns);
-    return { cmd, skip };
-  });
-
+  let commandsToExecute = await evaluateCommands();
   const hasRunnableCommand = commandsToExecute.some((item) => !item.skip);
+  let codeTreeHash: string | null = null;
 
-  const runSelectedCommands = async () => {
+  const runSelectedCommands = async (refreshSnapshot: boolean) => {
+    if (refreshSnapshot) {
+      commandsToExecute = await evaluateCommands();
+    }
+    const gitSnap = await observeGitSnapshot(codeRoot);
+    codeTreeHash = gitSnap?.fingerprint ?? null;
+
     for (const { cmd, skip } of commandsToExecute) {
       const resultId = `${snapId}-${cmd.id}`;
       const logRelPath = `checks/${resultId}.log`;
@@ -414,6 +429,7 @@ export async function runTaskChecks(
           name: cmd.name,
           command: cmd.command,
           passed: true,
+          outcome: "skipped",
           skipped: true,
           skipReason,
           exitCode: 0,
@@ -430,12 +446,14 @@ export async function runTaskChecks(
       const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
       atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
       const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
+      const passed = !res.timedOut && res.exitCode === 0;
       results.push({
         id: resultId,
         checkId: cmd.id,
         name: cmd.name,
         command: cmd.command,
-        passed: !res.timedOut && res.exitCode === 0,
+        passed,
+        outcome: res.timedOut ? "timed_out" : passed ? "passed" : "failed",
         exitCode: res.exitCode,
         timedOut: res.timedOut,
         durationMs: res.durationMs,
@@ -449,10 +467,10 @@ export async function runTaskChecks(
   if (hasRunnableCommand) {
     await withGlobalCheckSlot(
       () => opts.onCheckStart?.({ id: "__queue__", name: "等待检查槽位", command: "" }),
-      runSelectedCommands,
+      () => runSelectedCommands(true),
     );
   } else {
-    await runSelectedCommands();
+    await runSelectedCommands(false);
   }
 
   const snapshot: TaskChecksSnapshot = {
@@ -740,9 +758,12 @@ export async function createTaskPr(
   return { delivery, pr };
 }
 
+export type PrWorktreeRetainReason = "task_busy" | "worktree_locked" | "git_unreadable" | "dirty_or_diverged";
+
 /**
- * Syncs PR state from GitHub/Gitee; if merged, automatically cleans up the local
- * worktree & branch and closes the task.
+ * Syncs PR state from GitHub/Gitee; if merged, safely cleans up the local
+ * worktree & branch and closes the task only when local edits cannot be lost.
+ * Both manual and background sync share the same fail-closed protection by default.
  */
 export async function syncTaskPrStatus(
   projectRoot: string,
@@ -751,16 +772,21 @@ export async function syncTaskPrStatus(
     githubDeps?: GitHubCommandDeps;
     giteeDeps?: GiteeApiDeps;
     /**
-     * When true (background PR watcher), NEVER force-delete a dirty or diverged local worktree.
-     * Only cleans when worktree has no dirty edits and HEAD still matches delivery.commitHash.
+     * Kept for backward compatibility. Fail-closed safe cleanup is now always the default
+     * unless `forceDiscardWorktree: true` is explicitly passed.
      */
     safeAutoCleanup?: boolean;
+    /** Explicitly discard dirty or diverged local worktree edits on merged PR sync. Defaults to false. */
+    forceDiscardWorktree?: boolean;
+    /** True when the task currently has an active run/pipeline; blocks destructive cleanup. */
+    isTaskBusy?: boolean;
   } = {},
 ): Promise<{
   pr: TaskPrLink;
   merged: boolean;
   cleanedWorktree: boolean;
   retainedWorktree?: boolean;
+  retainReason?: PrWorktreeRetainReason;
 }> {
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
@@ -804,26 +830,138 @@ export async function syncTaskPrStatus(
   const merged = updatedPr.state === "merged";
   let cleanedWorktree = false;
   let retainedWorktree = false;
+  let retainReason: PrWorktreeRetainReason | undefined;
+
   if (merged) {
-    if (opts.safeAutoCleanup) {
-      const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
-      const hasWorktree = Boolean(state.worktree.path || state.worktree.branch);
-      const deliveredSha = state.delivery?.commitHash ?? null;
-      const headMatchesDelivered = !deliveredSha || !insp?.head || insp.head === deliveredSha;
-      const safeToAutoClean = Boolean(insp && !insp.dirty && headMatchesDelivered);
-      if (hasWorktree && safeToAutoClean) {
-        const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
-        cleanedWorktree = cleanup.cleaned;
-      } else if (hasWorktree) {
-        retainedWorktree = true;
-        await appendTaskMessage(base, taskId, {
-          role: "system",
-          text: `远端 PR #${updatedPr.number} 已合并，但本地 Worktree 存在未提交改动或新提交，已为你保留工作区供确认。`,
-        });
+    const latestState = readTaskState(base, taskId);
+    const hasWorktree = Boolean(latestState.worktree.path || latestState.worktree.branch);
+    const forceDiscard = opts.forceDiscardWorktree === true;
+
+    if (hasWorktree && forceDiscard) {
+      if (opts.isTaskBusy) {
+        throw new WorkbenchError("revision_conflict", "当前任务正在运行，无法强制清理 Worktree");
       }
-    } else {
       const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
       cleanedWorktree = cleanup.cleaned;
+    } else if (hasWorktree) {
+      const deliveredSha = latestState.delivery?.commitHash ?? updatedPr.headRefOid ?? null;
+
+      const evaluateAndCleanSafely = async (): Promise<{
+        cleaned: boolean;
+        retainReason?: PrWorktreeRetainReason;
+      }> => {
+        if (opts.isTaskBusy) {
+          return { cleaned: false, retainReason: "task_busy" };
+        }
+        let insp: Awaited<ReturnType<typeof inspectTaskWorktree>>;
+        try {
+          insp = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+        } catch {
+          return { cleaned: false, retainReason: "git_unreadable" };
+        }
+
+        if (insp.exists) {
+          // Fail-closed: if Git state or HEAD cannot be read reliably, keep the worktree.
+          if (!insp.isGitRepo || !insp.head || !insp.codeTreeHash) {
+            return { cleaned: false, retainReason: "git_unreadable" };
+          }
+          if (insp.dirty) {
+            return { cleaned: false, retainReason: "dirty_or_diverged" };
+          }
+          if (deliveredSha) {
+            if (insp.head !== deliveredSha) {
+              return { cleaned: false, retainReason: "dirty_or_diverged" };
+            }
+          } else if (insp.hasUnsavedWork) {
+            const landed =
+              latestState.worktree.branch && latestState.worktree.baseBranch
+                ? await isBranchContentLanded(base, latestState.worktree.baseBranch, latestState.worktree.branch).catch(
+                    () => false,
+                  )
+                : false;
+            if (!landed) {
+              return { cleaned: false, retainReason: "dirty_or_diverged" };
+            }
+          }
+        } else if (latestState.worktree.branch) {
+          let branchTip: string | null = null;
+          let refMissing = false;
+          try {
+            branchTip = execFileSync("git", ["-C", base, "rev-parse", "--verify", `refs/heads/${latestState.worktree.branch}`], {
+              stdio: ["ignore", "pipe", "pipe"],
+            })
+              .toString("utf8")
+              .trim();
+          } catch {
+            // Check whether the branch ref genuinely does not exist vs Git command failed.
+            try {
+              execFileSync("git", ["-C", base, "rev-parse", "--git-dir"], { stdio: "ignore" });
+              refMissing = true;
+            } catch {
+              return { cleaned: false, retainReason: "git_unreadable" };
+            }
+          }
+          if (!refMissing) {
+            if (!branchTip) {
+              return { cleaned: false, retainReason: "git_unreadable" };
+            }
+            if (deliveredSha) {
+              if (branchTip !== deliveredSha) {
+                return { cleaned: false, retainReason: "dirty_or_diverged" };
+              }
+            } else {
+              const landed = latestState.worktree.baseBranch
+                ? await isBranchContentLanded(base, latestState.worktree.baseBranch, latestState.worktree.branch).catch(
+                    () => false,
+                  )
+                : false;
+              if (!landed) {
+                return { cleaned: false, retainReason: "dirty_or_diverged" };
+              }
+            }
+          }
+        }
+
+        const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
+        return { cleaned: cleanup.cleaned };
+      };
+
+      const wtPath = latestState.worktree.path;
+      let outcome: { cleaned: boolean; retainReason?: PrWorktreeRetainReason };
+      if (wtPath && fs.existsSync(wtPath)) {
+        try {
+          outcome = await withCodeRootLock(
+            wtPath,
+            "write",
+            { kind: "delivery:sync-pr-cleanup", taskId },
+            evaluateAndCleanSafely,
+          );
+        } catch (err) {
+          if (err instanceof WorkbenchError && err.code === "revision_conflict") {
+            outcome = { cleaned: false, retainReason: "worktree_locked" };
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        outcome = await evaluateAndCleanSafely();
+      }
+
+      cleanedWorktree = outcome.cleaned;
+      if (outcome.retainReason) {
+        retainedWorktree = true;
+        retainReason = outcome.retainReason;
+        const retainMessage =
+          retainReason === "task_busy" || retainReason === "worktree_locked"
+            ? `远端 PR #${updatedPr.number} 已合并，但当前任务或 Worktree 正在执行中，已为你保留工作区供确认。`
+            : retainReason === "git_unreadable"
+              ? `远端 PR #${updatedPr.number} 已合并，但未能安全读取本地 Worktree Git 状态，已为你保留工作区供确认。`
+              : `远端 PR #${updatedPr.number} 已合并，但本地 Worktree 存在未提交改动或新提交，已为你保留工作区供确认。`;
+        await appendTaskMessage(base, taskId, {
+          role: "system",
+          text: retainMessage,
+        });
+      }
     }
   }
 
@@ -841,6 +979,6 @@ export async function syncTaskPrStatus(
     pr: updatedPr,
     merged,
     cleanedWorktree,
-    ...(retainedWorktree ? { retainedWorktree: true } : {}),
+    ...(retainedWorktree ? { retainedWorktree: true, retainReason } : {}),
   };
 }

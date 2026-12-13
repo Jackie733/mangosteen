@@ -428,6 +428,71 @@ describe("deriveTaskDeliveryView", () => {
     expect(draft.prBody).toContain("代码审查：pass（ok）");
   });
 
+  test("renders skipped and timed-out checks honestly in deterministic PR drafts", () => {
+    const draft = buildDeterministicDeliveryDraft({
+      title: "仅改后端文件",
+      suggestedCommitMessage: "fix(core): guard cleanup",
+      files: [{ path: "src/core/task_delivery.ts", status: "M", staged: false, unstaged: false, additions: 5, deletions: 2 }],
+      fingerprint: "hash-v2",
+      latestChecks: {
+        id: "chk-2",
+        ranAt: 2000,
+        codeTreeHash: "hash-v2",
+        allPassed: true,
+        results: [
+          {
+            id: "r1",
+            checkId: "c1",
+            name: "typecheck",
+            command: "bun run typecheck",
+            passed: true,
+            outcome: "passed",
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 100,
+            outputPreview: "",
+            logPath: "checks/r1.log",
+            ranAt: 2000,
+          },
+          {
+            id: "r2",
+            checkId: "c2",
+            name: "E2E",
+            command: "bun run test:browser",
+            passed: true,
+            outcome: "skipped",
+            skipped: true,
+            skipReason: "未命中触发路径",
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 0,
+            outputPreview: "",
+            logPath: "checks/r2.log",
+            ranAt: 2000,
+          },
+          {
+            id: "r3",
+            checkId: "c3",
+            name: "Slow Suite",
+            command: "bun test slow",
+            passed: false,
+            outcome: "timed_out",
+            exitCode: null,
+            timedOut: true,
+            durationMs: 60000,
+            outputPreview: "",
+            logPath: "checks/r3.log",
+            ranAt: 2000,
+          },
+        ],
+      },
+    });
+    expect(draft.prBody).toContain("- typecheck：通过");
+    expect(draft.prBody).toContain("- E2E：已跳过（未命中触发路径）");
+    expect(draft.prBody).not.toContain("- E2E：通过");
+    expect(draft.prBody).toContain("- Slow Suite：超时");
+  });
+
   test("never marks closed historical task checks or review as stale even when diff fingerprint differs", () => {
     const detail = makeDetail({
       currentCodeTreeHash: null,

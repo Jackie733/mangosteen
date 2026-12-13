@@ -595,6 +595,15 @@ export async function appendTaskMessage(
   return { state, message: createdMessage };
 }
 
+export async function removeTaskMessage(root: string, taskId: string, messageId: string): Promise<TaskState> {
+  return mutateTask(root, taskId, undefined, (current) => ({
+    state: {
+      ...current,
+      messages: current.messages.filter((m) => m.id !== messageId),
+    },
+  }));
+}
+
 export async function enqueueTurn(
   root: string,
   taskId: string,
@@ -641,6 +650,21 @@ export async function enqueueTurn(
     };
   });
   return { state, queued };
+}
+
+export async function peekQueuedTurn(
+  root: string,
+  taskId: string,
+): Promise<{ status: TaskStatus; mode: TaskInteractionMode; turn: QueuedTurn | null }> {
+  const base = canonicalRoot(root);
+  return withProjectWriteLock(base, () => {
+    const current = readTaskState(base, taskId);
+    return {
+      status: current.status,
+      mode: current.mode,
+      turn: current.queuedTurns[0] ?? null,
+    };
+  });
 }
 
 export async function dequeueTurn(root: string, taskId: string): Promise<{ state: TaskState; turn: QueuedTurn | null }> {
@@ -696,20 +720,73 @@ export async function deleteTaskPlan(root: string, taskId: string): Promise<Task
   }));
 }
 
-export async function upsertTaskRun(root: string, taskId: string, run: AgentRunRecord): Promise<TaskState> {
+export async function upsertTaskRun(
+  root: string,
+  taskId: string,
+  run: AgentRunRecord,
+  opts?: { consumeQueuedTurnId?: string },
+): Promise<TaskState> {
   return mutateTask(root, taskId, undefined, (current) => {
     const idx = current.runs.findIndex((r) => r.id === run.id);
     const nextRuns =
       idx === -1
         ? [...current.runs, run].slice(-MAX_AGENT_RUNS)
         : current.runs.map((r, i) => (i === idx ? run : r));
+    const nextQueuedTurns = opts?.consumeQueuedTurnId
+      ? current.queuedTurns.filter((item) => item.id !== opts.consumeQueuedTurnId)
+      : current.queuedTurns;
     return {
       state: {
         ...current,
         runs: nextRuns,
+        queuedTurns: nextQueuedTurns,
       },
     };
   });
+}
+
+export async function finalizeRunStartCommit(
+  root: string,
+  taskId: string,
+  runId: string,
+  opts: { childPid?: number; consumeQueuedTurnId?: string },
+): Promise<void> {
+  if (!opts.childPid && !opts.consumeQueuedTurnId) return;
+  await mutateTask(root, taskId, undefined, (current) => {
+    const nextRuns = opts.childPid
+      ? current.runs.map((r) => (r.id === runId && r.status === "running" ? { ...r, childPid: opts.childPid } : r))
+      : current.runs;
+    const nextQueuedTurns = opts.consumeQueuedTurnId
+      ? current.queuedTurns.filter((item) => item.id !== opts.consumeQueuedTurnId)
+      : current.queuedTurns;
+    return {
+      state: {
+        ...current,
+        runs: nextRuns,
+        queuedTurns: nextQueuedTurns,
+      },
+    };
+  });
+}
+
+export async function allocateTaskDispatchSeq(root: string, taskId: string): Promise<number> {
+  let allocated = 1;
+  await mutateTask(root, taskId, undefined, (current) => {
+    let floor = current.nextDispatchSeq ?? 0;
+    for (const cursor of Object.values(current.providerSessions)) {
+      if (typeof cursor.dispatchSeq === "number" && cursor.dispatchSeq > floor) {
+        floor = cursor.dispatchSeq;
+      }
+    }
+    allocated = floor + 1;
+    return {
+      state: {
+        ...current,
+        nextDispatchSeq: allocated,
+      },
+    };
+  });
+  return allocated;
 }
 
 export async function updateTaskProviderSession(

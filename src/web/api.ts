@@ -469,10 +469,20 @@ export const api = {
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/pr`, projectId),
       { method: "POST", body: JSON.stringify(input) },
     ),
-  syncTaskPr: (taskId: string, projectId?: string | null) =>
-    reqJson<{ pr: TaskPrLink; merged: boolean; cleanedWorktree: boolean; detail: TaskDetail }>(
+  syncTaskPr: (taskId: string, projectId?: string | null, opts?: { forceDiscardWorktree?: boolean }) =>
+    reqJson<{
+      pr: TaskPrLink;
+      merged: boolean;
+      cleanedWorktree: boolean;
+      retainedWorktree?: boolean;
+      retainReason?: string;
+      detail: TaskDetail;
+    }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/sync-pr`, projectId),
-      { method: "POST" },
+      {
+        method: "POST",
+        ...(opts?.forceDiscardWorktree ? { body: JSON.stringify({ forceDiscardWorktree: true }) } : {}),
+      },
     ),
   syncWorktree: (taskId: string, projectId?: string | null) =>
     reqJson<{ synced: boolean; conflict: boolean; message: string }>(

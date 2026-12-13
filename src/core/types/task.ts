@@ -61,12 +61,16 @@ export interface TaskMessageStepSummary {
   totalTools: number;
 }
 
+export const CHECK_OUTCOMES = ["passed", "failed", "skipped", "timed_out"] as const;
+export type CheckOutcome = (typeof CHECK_OUTCOMES)[number];
+
 export interface TaskCheckResult {
   id: string;
   checkId: string;
   name: string;
   command: string;
   passed: boolean;
+  outcome?: CheckOutcome;
   skipped?: boolean;
   skipReason?: string;
   exitCode: number | null;
@@ -149,6 +153,8 @@ export interface TaskState {
   queuedTurns: QueuedTurn[];
   runs: AgentRunRecord[];
   providerSessions: Record<string, ProviderSessionCursor>;
+  /** Persisted monotonic dispatch sequence for WB-26 cursor fencing across Hub restarts. */
+  nextDispatchSeq?: number;
   latestChecks: TaskChecksSnapshot | null;
   latestReview: ReviewReport | null;
   delivery: TaskDeliveryState | null;

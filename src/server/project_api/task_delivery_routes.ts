@@ -7,6 +7,7 @@ import {
   getTaskDiff,
   mergeTaskToMain,
   readProjectMeta,
+  readTaskIndex,
   readTaskState,
   resolveTaskCodeRoot,
   rollbackTaskToWipCheckpoint,
@@ -107,20 +108,25 @@ export async function handleTaskDeliveryRoutes(
       giteeDeps: ctx.giteeDeps,
     });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
-    return jsonResponse({ ...res, detail: getTask(base, taskId) });
+    const diffStats = readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats;
+    return jsonResponse({ ...res, detail: getTask(base, taskId, { diffStats }) });
   }
 
   if (method === "POST" && sub === "deliver/sync-pr") {
+    const body = await readBody<{ forceDiscardWorktree?: boolean }>(req);
     const res = await syncTaskPrStatus(base, taskId, {
       githubDeps: ctx.githubDeps,
       giteeDeps: ctx.giteeDeps,
+      forceDiscardWorktree: body.forceDiscardWorktree === true,
+      isTaskBusy: ctx.executor.isTaskBusy(base, taskId),
     });
-    if (res.merged) {
+    if (res.cleanedWorktree) {
       ctx.previewManager.stopPreview(base, taskId, "cleanup");
       ctx.terminalManager?.closeByTask(base, taskId);
     }
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
-    return jsonResponse({ ...res, detail: getTask(base, taskId) });
+    const diffStats = readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats;
+    return jsonResponse({ ...res, detail: getTask(base, taskId, { diffStats }) });
   }
 
   if (method === "POST" && sub === "worktree/sync") {

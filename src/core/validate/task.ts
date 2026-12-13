@@ -16,6 +16,7 @@ import {
   type AttachmentMeta,
 } from "../types/shared.ts";
 import {
+  CHECK_OUTCOMES,
   MAX_PASTE_BLOCKS,
   SLASH_COMMANDS,
   TASK_INTERACTION_MODES,
@@ -118,6 +119,14 @@ export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
     !Array.isArray(raw.results)
   ) {
     throw new WorkbenchError("corrupt_record", "checksSnapshot 字段损坏");
+  }
+  for (const item of raw.results) {
+    if (
+      !isRecord(item) ||
+      (item.outcome !== undefined && !(CHECK_OUTCOMES as readonly string[]).includes(String(item.outcome)))
+    ) {
+      throw new WorkbenchError("corrupt_record", "checksSnapshot.results 项损坏");
+    }
   }
   return raw as unknown as TaskChecksSnapshot;
 }
@@ -231,6 +240,9 @@ export function validateTaskState(raw: unknown): TaskState {
   raw.runs.forEach(validateAgentRunRecord);
   raw.attachments.forEach(validateAttachmentMeta);
   validateProviderSessions(raw.providerSessions ?? {});
+  if (raw.nextDispatchSeq !== undefined && !isSafeInt(raw.nextDispatchSeq, 0)) {
+    throw new WorkbenchError("corrupt_record", "task.json nextDispatchSeq 字段损坏");
+  }
   if (
     raw.compactedUpToMessageId !== undefined &&
     raw.compactedUpToMessageId !== null &&

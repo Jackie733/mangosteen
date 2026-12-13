@@ -383,16 +383,29 @@ export function MessageFeed({
           }
 
           if (msg.role === "system") {
+            const snap = msg.checksSnapshot;
+            const passedCount = snap ? snap.results.filter((r) => r.passed && !r.skipped).length : 0;
+            const skippedCount = snap ? snap.results.filter((r) => r.skipped).length : 0;
+            const failedCount = snap ? snap.results.filter((r) => !r.passed).length : 0;
+            const checksTitle = snap
+              ? failedCount > 0
+                ? `项目 Checks：${failedCount} 项失败${passedCount > 0 ? ` · ${passedCount} 项通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 项跳过` : ""}`
+                : skippedCount > 0
+                  ? passedCount > 0
+                    ? `项目 Checks：${passedCount} 项通过 · ${skippedCount} 项跳过`
+                    : `项目 Checks：${skippedCount} 项跳过`
+                  : "项目 Checks：全部通过"
+              : "系统提示";
             return (
               <Alert
                 key={msg.id}
                 variant={
-                  msg.checksSnapshot ? (msg.checksSnapshot.allPassed ? "success" : "error") : "default"
+                  snap ? (snap.allPassed ? "success" : "error") : "default"
                 }
                 className="text-xs"
               >
-                {msg.checksSnapshot ? (
-                  msg.checksSnapshot.allPassed ? (
+                {snap ? (
+                  snap.allPassed ? (
                     <CheckCircle2 />
                   ) : (
                     <XCircle />
@@ -400,17 +413,22 @@ export function MessageFeed({
                 ) : (
                   <AlertTriangle />
                 )}
-                <AlertTitle>
-                  {msg.checksSnapshot
-                    ? `项目 Checks：${msg.checksSnapshot.allPassed ? "全部通过" : "存在失败项"}`
-                    : "系统提示"}
-                </AlertTitle>
+                <AlertTitle>{checksTitle}</AlertTitle>
                 <AlertDescription>
-                  {msg.checksSnapshot ? (
+                  {snap ? (
                     <div className="flex flex-wrap gap-1.5 pt-0.5">
-                      {msg.checksSnapshot.results.map((r) => (
-                        <Badge key={r.id} size="sm" variant={r.passed ? "success" : "error"} className="font-mono">
-                          {r.passed ? "✓" : "✗"} {r.name} ({(r.durationMs / 1000).toFixed(1)}s)
+                      {snap.results.map((r) => (
+                        <Badge
+                          key={r.id}
+                          size="sm"
+                          variant={r.skipped ? "secondary" : r.passed ? "success" : "error"}
+                          className="font-mono"
+                        >
+                          {r.skipped
+                            ? `⊘ ${r.name} (已跳过)`
+                            : r.timedOut
+                              ? `✗ ${r.name} (超时)`
+                              : `${r.passed ? "✓" : "✗"} ${r.name} (${(r.durationMs / 1000).toFixed(1)}s)`}
                         </Badge>
                       ))}
                     </div>

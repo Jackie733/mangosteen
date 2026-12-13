@@ -17,6 +17,7 @@ export interface PrWatcherOptions {
   intervalMs?: number;
   githubDeps?: GitHubCommandDeps;
   giteeDeps?: GiteeApiDeps;
+  isTaskBusy?: (root: string, taskId: string) => boolean;
   onTaskUpdated?: (root: string, taskId: string) => void;
   onWorktreeCleaned?: (root: string, taskId: string) => void;
   onAttention?: (event: {
@@ -111,6 +112,7 @@ export class PrWatcher {
           try {
             const res = await syncTaskPrStatus(target.root, target.taskId, {
               safeAutoCleanup: true,
+              isTaskBusy: this.opts.isTaskBusy?.(target.root, target.taskId) ?? false,
               githubDeps: this.opts.githubDeps,
               giteeDeps: this.opts.giteeDeps,
             });
@@ -120,15 +122,21 @@ export class PrWatcher {
                 this.opts.onWorktreeCleaned?.(target.root, target.taskId);
               }
               if (res.retainedWorktree) {
+                const reasonText =
+                  res.retainReason === "task_busy" || res.retainReason === "worktree_locked"
+                    ? `远端 PR #${res.pr.number} 已合并，但当前任务或 Worktree 正在执行中，已保留工作区`
+                    : res.retainReason === "git_unreadable"
+                      ? `远端 PR #${res.pr.number} 已合并，但未能读取本地 Git 状态，已保留工作区`
+                      : `远端 PR #${res.pr.number} 已合并，但本地 Worktree 仍有未提交改动或新提交，已保留工作区`;
                 await updateTaskMeta(target.root, target.taskId, {
-                  attentionReason: `远端 PR #${res.pr.number} 已合并，但本地 Worktree 仍有未提交改动，已保留工作区`,
+                  attentionReason: reasonText,
                 }).catch(() => {});
                 this.opts.onAttention?.({
                   root: target.root,
                   taskId: target.taskId,
                   kind: "ready",
                   title: `Workbench · PR #${res.pr.number} 已合并（保留本地 Worktree）`,
-                  body: "远端 PR 已合并，但检测到本地 Worktree 存在未提交改动或新提交，已为你保留工作区。",
+                  body: reasonText,
                 });
               }
               this.opts.onTaskUpdated?.(target.root, target.taskId);

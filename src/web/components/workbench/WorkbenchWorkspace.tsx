@@ -516,7 +516,16 @@ export function WorkbenchWorkspace() {
       if (currentTaskKeyRef.current === originTaskKey && res.merged && hadFocus) {
         setPostSyncFocusToken((n) => n + 1);
       }
-      showToast(res.merged ? "PR 已合并，Worktree 已自动清理" : `PR 状态：${res.pr.state}`, "success");
+      showToast(
+        res.merged
+          ? res.retainedWorktree
+            ? "PR 已合并，但本地 Worktree 仍有未提交改动或新提交，已保留工作区供确认"
+            : res.cleanedWorktree
+              ? "PR 已合并，Worktree 已自动清理"
+              : "PR 已合并"
+          : `PR 状态：${res.pr.state}`,
+        res.merged && res.retainedWorktree ? "info" : "success",
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "同步 PR 状态失败", "error");
     } finally {

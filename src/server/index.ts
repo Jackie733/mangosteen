@@ -548,6 +548,7 @@ export async function startWorkbenchServer(options: {
     getRoots: getManagedRoots,
     githubDeps: options.githubDeps,
     giteeDeps: options.giteeDeps,
+    isTaskBusy: (root, taskId) => executor.isTaskBusy(root, taskId),
     onTaskUpdated: (root, taskId) => {
       broadcastUi({ type: "task.updated", root, taskId });
     },

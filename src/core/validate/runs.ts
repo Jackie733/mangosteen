@@ -84,6 +84,7 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
     (raw.effectiveModel !== undefined && !isSafeText(raw.effectiveModel, 200)) ||
     (raw.modelFallback !== undefined && typeof raw.modelFallback !== "boolean") ||
     (raw.hubPid !== undefined && !isSafeInt(raw.hubPid, 1)) ||
+    (raw.childPid !== undefined && !isSafeInt(raw.childPid, 1)) ||
     !["running", "succeeded", "failed", "cancelled"].includes(String(raw.status)) ||
     !isSafeInt(raw.startedAt, 0) ||
     (raw.endedAt !== null && !isSafeInt(raw.endedAt, 0)) ||
@@ -139,6 +140,7 @@ export function validateProviderSessions(raw: unknown): Record<string, ProviderS
       !isSafeText(entry.sessionId, 256) ||
       !isSafeInt(entry.lastSyncedAt, 0) ||
       !isSafeText(entry.lastDispatchId, 128) ||
+      (entry.dispatchSeq !== undefined && !isSafeInt(entry.dispatchSeq, 0)) ||
       typeof entry.healthy !== "boolean" ||
       (entry.lastSyncedPlanHash !== undefined &&
         entry.lastSyncedPlanHash !== null &&

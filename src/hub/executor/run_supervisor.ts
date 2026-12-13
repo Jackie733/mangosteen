@@ -1,0 +1,783 @@
+import { spawn, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { acquireCodeRootLock } from "../../core/code_lock.ts";
+import {
+  finalizeRunStartCommit,
+  readTaskState,
+  taskDir,
+  taskRunsDir,
+  updateTaskMeta,
+  upsertTaskRun,
+} from "../../core/engine.ts";
+import { WorkbenchError } from "../../core/errors.ts";
+import { canonicalRoot, isProcessAlive, readBoundedText, readJsonlTraceIncremental } from "../../core/fs.ts";
+import {
+  MAX_RUN_LOG_BYTES,
+  MAX_RUN_TRACE_BYTES,
+  type AgentAction,
+  type AgentRunRecord,
+  type DriverCapabilities,
+  type HarnessId,
+  type ModelTarget,
+  type ProviderSessionCursor,
+  type RunBillingMode,
+  type RunDispatchReason,
+  type RunHandoffMode,
+  type RunTokenUsage,
+  type RunTraceEvent,
+} from "../../core/types.ts";
+import { createRunApprovalPolicy } from "../approval_policy.ts";
+import type { RunDriverRegistry } from "../drivers/registry.ts";
+import type { HarnessRunDriver, RunPermissionPolicy } from "../drivers/types.ts";
+import type { ElicitationBroker } from "../elicitation_broker.ts";
+import { buildHarnessCommand } from "../harness_cmd.ts";
+import type { ResolvedModelPriceSpec } from "../pricing.ts";
+import { buildAgentGitGuardEnv, wrapSpawnWithOsSandbox } from "../sandbox_guard.ts";
+import { RunTraceCollector } from "../trace_collector.ts";
+import type { HarnessInfo } from "../types.ts";
+import {
+  canonicalOrSelf,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  killProcessGroup,
+  makeTaskKey,
+  resolveGitCommonDirs,
+  terminateOrphanedProcessGroup,
+  type ExecutorEventEmitter,
+  type LiveRunHandle,
+  type PipelinePhaseName,
+  type PipelinePhaseState,
+} from "./types.ts";
+
+export interface LaunchRunInput {
+  base: string;
+  taskId: string;
+  codeRoot: string;
+  runId: string;
+  action: AgentAction;
+  dispatchReason: RunDispatchReason;
+  target: ModelTarget;
+  targetHarnessInfo?: HarnessInfo;
+  harnesses: HarnessInfo[];
+  prompt: string;
+  fallbackFreshPrompt?: string;
+  canResume: boolean;
+  existingCursor?: ProviderSessionCursor;
+  handoffMode: RunHandoffMode;
+  parentRunId?: string;
+  disableRpcStdio?: boolean;
+  summarySignal?: AbortSignal;
+  consumeQueuedTurnId?: string;
+  tracePath: string;
+  startedAt: number;
+  quotaPool: string;
+  billingMode: RunBillingMode;
+  modelSpec: ResolvedModelPriceSpec;
+}
+
+export interface LaunchedRunContext {
+  handle: LiveRunHandle;
+  driver: HarnessRunDriver;
+  initialRunRecord: AgentRunRecord;
+  traceCollector: RunTraceCollector;
+  watchdog: ReturnType<typeof setInterval>;
+  isTimedOut: () => boolean;
+  readRuntimeOutputs: () => {
+    capturedSessionId: string | undefined;
+    replyParts: string[];
+    authoritativeUsage: RunTokenUsage | undefined;
+    authoritativeTurnsCount: number | undefined;
+    spawnErrorMsg: string | undefined;
+  };
+  commitStartMetadata: () => Promise<void>;
+}
+
+/**
+ * Owns active run handles, busy/phase tracking, RAII process & lock supervision,
+ * memory eviction on run finish, and orphaned process recovery on Hub restart.
+ */
+export class RunSupervisor {
+  private readonly runs = new Map<string, LiveRunHandle>();
+  private readonly activeRunByTask = new Map<string, string>();
+  private readonly pendingRunStarts = new Set<string>();
+  private readonly pipelineBusyTasks = new Map<string, Set<string>>();
+  private readonly pipelinePhases = new Map<string, PipelinePhaseState>();
+
+  constructor(
+    private readonly deps: {
+      driverRegistry: RunDriverRegistry;
+      elicitationBroker: ElicitationBroker;
+      emit: ExecutorEventEmitter;
+    },
+  ) {}
+
+  addPendingStart(taskKey: string): void {
+    this.pendingRunStarts.add(taskKey);
+  }
+
+  removePendingStart(taskKey: string): void {
+    this.pendingRunStarts.delete(taskKey);
+  }
+
+  addPipelineBusy(taskKey: string, runId: string): void {
+    let set = this.pipelineBusyTasks.get(taskKey);
+    if (!set) {
+      set = new Set<string>();
+      this.pipelineBusyTasks.set(taskKey, set);
+    }
+    set.add(runId);
+  }
+
+  removePipelineBusy(taskKey: string, runId: string): void {
+    const set = this.pipelineBusyTasks.get(taskKey);
+    if (!set) return;
+    set.delete(runId);
+    if (set.size === 0) {
+      this.pipelineBusyTasks.delete(taskKey);
+    }
+  }
+
+  setPipelinePhase(
+    root: string,
+    taskId: string,
+    sourceRunId: string,
+    phase: PipelinePhaseName,
+    checkName?: string,
+  ): void {
+    const base = canonicalOrSelf(root);
+    const key = makeTaskKey(base, taskId);
+    const prev = this.pipelinePhases.get(key);
+    const startedAt =
+      prev && prev.sourceRunId === sourceRunId && prev.phase === phase ? prev.startedAt : Date.now();
+    const state: PipelinePhaseState = {
+      sourceRunId,
+      phase,
+      startedAt,
+      ...(checkName ? { checkName } : {}),
+    };
+    this.pipelinePhases.set(key, state);
+    this.deps.emit({
+      type: "pipeline.phase",
+      root: base,
+      taskId,
+      sourceRunId,
+      phase,
+      startedAt,
+      ...(checkName ? { checkName } : {}),
+    });
+  }
+
+  clearPipelinePhase(root: string, taskId: string, sourceRunId: string): void {
+    const base = canonicalOrSelf(root);
+    const key = makeTaskKey(base, taskId);
+    const prev = this.pipelinePhases.get(key);
+    if (!prev || prev.sourceRunId !== sourceRunId) return;
+    this.pipelinePhases.delete(key);
+    this.deps.emit({ type: "pipeline.phase", root: base, taskId, sourceRunId, phase: null });
+  }
+
+  getPipelinePhase(root: string, taskId: string): PipelinePhaseState | null {
+    return this.pipelinePhases.get(makeTaskKey(root, taskId)) ?? null;
+  }
+
+  setWaitingElicitationCount(runId: string, count: number): void {
+    const handle = this.runs.get(runId);
+    if (handle) handle.waitingElicitationCount = count;
+  }
+
+  getActiveHandle(root: string, taskId: string): LiveRunHandle | undefined {
+    const activeRunId = this.activeRunByTask.get(makeTaskKey(root, taskId));
+    return activeRunId ? this.runs.get(activeRunId) : undefined;
+  }
+
+  getRunHandle(runId: string): LiveRunHandle | undefined {
+    return this.runs.get(runId);
+  }
+
+  getLiveRunCount(): number {
+    return this.runs.size;
+  }
+
+  clearActiveTaskRun(taskKey: string, runId: string): void {
+    if (this.activeRunByTask.get(taskKey) === runId) {
+      this.activeRunByTask.delete(taskKey);
+    }
+  }
+
+  /** Evicts a completed/failed/aborted run handle from memory (logs/traces already on disk). */
+  evictRun(runId: string, taskKey?: string): void {
+    const handle = this.runs.get(runId);
+    const key = taskKey ?? (handle ? makeTaskKey(handle.root, handle.taskId) : undefined);
+    if (key && this.activeRunByTask.get(key) === runId) {
+      this.activeRunByTask.delete(key);
+    }
+    this.runs.delete(runId);
+  }
+
+  isTaskBusy(root: string, taskId: string): boolean {
+    const key = makeTaskKey(root, taskId);
+    const activeId = this.activeRunByTask.get(key);
+    const active = activeId ? this.runs.get(activeId) : undefined;
+    return Boolean(
+      (active && active.status === "running") ||
+        this.pipelineBusyTasks.has(key) ||
+        this.pendingRunStarts.has(key),
+    );
+  }
+
+  getActiveTaskIdsForRoot(root: string): Set<string> {
+    const base = canonicalRoot(root);
+    const ids = new Set<string>();
+    for (const handle of this.runs.values()) {
+      if (handle.status === "running" && handle.root === base) {
+        ids.add(handle.taskId);
+      }
+    }
+    const prefix = `${base}::`;
+    for (const key of this.pipelineBusyTasks.keys()) {
+      if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
+    }
+    for (const key of this.pendingRunStarts) {
+      if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
+    }
+    return ids;
+  }
+
+  getRuntimeSignalsForRoot(root: string): Map<
+    string,
+    { isRunning: boolean; waitingElicitationCount: number }
+  > {
+    const base = canonicalRoot(root);
+    const map = new Map<string, { isRunning: boolean; waitingElicitationCount: number }>();
+    for (const handle of this.runs.values()) {
+      if (handle.root !== base || handle.status !== "running") continue;
+      map.set(handle.taskId, {
+        isRunning: true,
+        waitingElicitationCount: handle.waitingElicitationCount,
+      });
+    }
+    const prefix = `${base}::`;
+    for (const key of this.pipelineBusyTasks.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      const tid = key.slice(prefix.length);
+      if (!map.has(tid)) {
+        map.set(tid, { isRunning: true, waitingElicitationCount: 0 });
+      }
+    }
+    for (const key of this.pendingRunStarts) {
+      if (!key.startsWith(prefix)) continue;
+      const tid = key.slice(prefix.length);
+      if (!map.has(tid)) {
+        map.set(tid, { isRunning: true, waitingElicitationCount: 0 });
+      }
+    }
+    return map;
+  }
+
+  listActiveRuns(root?: string): Array<{
+    id: string;
+    taskId: string;
+    root: string;
+    action: AgentAction;
+    harness: string;
+    model: string;
+    effectiveModel?: string;
+    modelFallback?: boolean;
+    reasoningEffort?: string;
+    status: "running" | "succeeded" | "failed" | "cancelled";
+    startedAt: number;
+    endedAt: number | null;
+    exitCode: number | null;
+    durationMs: number;
+    capabilities?: DriverCapabilities;
+    waitingElicitationCount: number;
+  }> {
+    const base = root ? canonicalRoot(root) : null;
+    const out = [];
+    for (const h of this.runs.values()) {
+      if (base && h.root !== base) continue;
+      if (h.status !== "running") continue;
+      out.push({
+        id: h.runId,
+        taskId: h.taskId,
+        root: h.root,
+        action: h.action,
+        harness: h.harness,
+        model: h.model,
+        ...(h.effectiveModel ? { effectiveModel: h.effectiveModel } : {}),
+        ...(h.modelFallback ? { modelFallback: h.modelFallback } : {}),
+        ...(h.reasoningEffort ? { reasoningEffort: h.reasoningEffort } : {}),
+        status: h.status,
+        startedAt: h.startedAt,
+        endedAt: h.endedAt,
+        exitCode: h.exitCode,
+        durationMs: Date.now() - h.startedAt,
+        ...(h.capabilities ? { capabilities: h.capabilities } : {}),
+        waitingElicitationCount: h.waitingElicitationCount,
+      });
+    }
+    return out;
+  }
+
+  readRunLog(root: string, taskId: string, runId: string): string {
+    const live = this.runs.get(runId);
+    if (live && live.root === canonicalRoot(root) && live.taskId === taskId) {
+      return live.rawLog;
+    }
+    const logPath = path.join(taskRunsDir(root, taskId), `${runId}.log`);
+    if (!fs.existsSync(logPath)) return "";
+    return readBoundedText(logPath, MAX_RUN_LOG_BYTES);
+  }
+
+  readRunTrace(root: string, taskId: string, runId: string): { events: RunTraceEvent[]; hasTrace: boolean } {
+    const live = this.runs.get(runId);
+    if (live && live.root === canonicalRoot(root) && live.taskId === taskId) {
+      return { events: [...live.traceEvents], hasTrace: live.traceEvents.length > 0 };
+    }
+    const tracePath = path.join(taskRunsDir(root, taskId), `${runId}.events.jsonl`);
+    if (!fs.existsSync(tracePath)) return { events: [], hasTrace: false };
+    const parsed = readJsonlTraceIncremental<RunTraceEvent>(tracePath, MAX_RUN_TRACE_BYTES + 64 * 1024, 0, 2000);
+    return { events: parsed.events, hasTrace: parsed.events.length > 0 };
+  }
+
+  async cancelTaskRun(root: string, taskId: string, runId?: string): Promise<boolean> {
+    const base = canonicalRoot(root);
+    const activeId = runId ?? this.activeRunByTask.get(makeTaskKey(base, taskId));
+    if (!activeId) return false;
+    const handle = this.runs.get(activeId);
+    if (!handle || handle.status !== "running") return false;
+    handle.cancelled = true;
+    this.deps.elicitationBroker.clearRun(activeId);
+    try {
+      handle.session?.cancel();
+    } catch {
+      // Ignore driver cancel error.
+    }
+    killProcessGroup(handle.child);
+    return true;
+  }
+
+  abortRunningHandle(runId: string): void {
+    const handle = this.runs.get(runId);
+    if (handle?.status === "running") {
+      killProcessGroup(handle.child);
+    }
+  }
+
+  forceCleanupPartialRun(runId: string, taskKey: string): void {
+    const handle = this.runs.get(runId);
+    if (handle) {
+      killProcessGroup(handle.child);
+      handle.lockLease?.release();
+      this.deps.elicitationBroker.clearRun(runId);
+    }
+    this.evictRun(runId, taskKey);
+  }
+
+  async recoverOrphanedRuns(roots: string[]): Promise<void> {
+    for (const root of roots) {
+      let base: string;
+      try {
+        base = canonicalRoot(root);
+      } catch {
+        continue;
+      }
+      try {
+        const tasksDir = path.join(base, ".workbench", "tasks");
+        if (!fs.existsSync(tasksDir)) continue;
+        for (const entry of fs.readdirSync(tasksDir, { withFileTypes: true })) {
+          if (!entry.isDirectory() || !entry.name.startsWith("task-")) continue;
+          try {
+            const state = readTaskState(base, entry.name);
+            let recoveredAny = false;
+            for (const run of state.runs) {
+              if (run.status === "running" && (!run.hubPid || !isProcessAlive(run.hubPid))) {
+                if (run.childPid && isProcessAlive(run.childPid)) {
+                  terminateOrphanedProcessGroup(run.childPid);
+                }
+                await upsertTaskRun(base, state.id, {
+                  ...run,
+                  status: "failed",
+                  endedAt: Date.now(),
+                  errorSummary: "Hub 重启后检测到中断的孤儿运行",
+                });
+                recoveredAny = true;
+              }
+            }
+            if (recoveredAny && !state.attentionReason) {
+              await updateTaskMeta(base, state.id, {
+                attentionReason: "Hub 重启导致运行中断，请检查工作区后继续",
+              }).catch(() => {});
+            }
+          } catch {
+            // Skip unreadable tasks.
+          }
+        }
+      } catch {
+        // Ignore project recovery errors.
+      }
+    }
+  }
+
+  shutdownAll(): void {
+    for (const handle of this.runs.values()) {
+      if (handle.status === "running") {
+        handle.cancelled = true;
+        this.deps.elicitationBroker.clearRun(handle.runId);
+        killProcessGroup(handle.child);
+      }
+    }
+    for (const [key, phase] of Array.from(this.pipelinePhases.entries())) {
+      const separator = key.lastIndexOf("::");
+      if (separator > 0) {
+        this.clearPipelinePhase(key.slice(0, separator), key.slice(separator + 2), phase.sourceRunId);
+      }
+    }
+  }
+
+  /**
+   * Resolves driver/sandbox BEFORE acquiring the code-root lock, and guarantees
+   * full rollback of lock, child process, maps, and elicitation state if ANY
+   * step during startup throws.
+   */
+  async launchRun(input: LaunchRunInput): Promise<LaunchedRunContext> {
+    const isReview = input.action === "review";
+    const isSummarize = input.action === "summarize";
+    const isReadOnlyAction = isReview || isSummarize;
+    const isPlan = input.action === "plan";
+    const permissionPolicy: RunPermissionPolicy = isReadOnlyAction ? "active_review" : "write";
+    const lockMode = isReadOnlyAction ? "read" : "write";
+
+    // Phase 1: pure config/driver/sandbox resolution BEFORE taking any lock.
+    const built = buildHarnessCommand(input.target, {
+      root: input.codeRoot,
+      action: input.action,
+      prompt: input.prompt,
+      nativeSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
+      harnesses: input.harnesses,
+      structuredJson: true,
+    });
+
+    const resolveCtx = {
+      target: input.target,
+      targetHarnessInfo: input.targetHarnessInfo,
+      action: input.action,
+      structuredJsonEnabled: true,
+      rpcFallbackHarnesses: new Set<HarnessId>(),
+      commandBuilderAvailable: false,
+      built,
+      resumedSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
+      disableRpcStdio: input.disableRpcStdio === true,
+    };
+    const driverPlan = this.deps.driverRegistry.resolve(resolveCtx);
+    const driver = driverPlan.driver;
+
+    // Plan needs writable task data but read-only code, even when a driver can sandbox itself.
+    const nativeReadOnlyReview = isReadOnlyAction && driverPlan.capabilities.osSandbox === "native";
+    const wantsHubSandbox = isPlan || (isReadOnlyAction && !nativeReadOnlyReview);
+    const sandboxed = wantsHubSandbox
+      ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
+          readOnly: true,
+          allowedWriteRoots: [taskDir(input.base, input.taskId)],
+          readOnlyRoots: [
+            ...new Set([...(isPlan ? [input.base] : []), input.codeRoot, ...resolveGitCommonDirs(input.codeRoot)]),
+          ],
+        })
+      : { spawn: driverPlan.spawn, wrapped: false };
+    if (wantsHubSandbox && !sandboxed.wrapped) {
+      throw new WorkbenchError(
+        "invalid_transition",
+        isPlan ? "所需系统沙箱不可用，无法运行源码只读的 Plan" : "所需系统沙箱不可用，无法安全启动 Agent",
+      );
+    }
+
+    input.summarySignal?.throwIfAborted();
+
+    const spawnSpec = sandboxed.spawn;
+    const osSandboxActive = nativeReadOnlyReview || sandboxed.wrapped;
+    const capabilities: DriverCapabilities = {
+      ...driverPlan.capabilities,
+      osSandbox: nativeReadOnlyReview ? "native" : sandboxed.wrapped ? "hub_wrapped" : "none",
+    };
+
+    // Phase 2: acquire code-root lock and execute all stateful startup inside RAII rollback.
+    const taskKey = makeTaskKey(input.base, input.taskId);
+    const lockLease = acquireCodeRootLock(input.codeRoot, lockMode, {
+      kind: `run:${input.action}`,
+      taskId: input.taskId,
+      runId: input.runId,
+    });
+
+    const initialRunRecord: AgentRunRecord = {
+      id: input.runId,
+      taskId: input.taskId,
+      action: input.action,
+      harness: input.target.harness,
+      model: input.target.model,
+      ...(input.target.reasoningEffort ? { reasoningEffort: input.target.reasoningEffort } : {}),
+      hubPid: process.pid,
+      status: "running",
+      startedAt: input.startedAt,
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      logPath: `runs/${input.runId}.log`,
+      tracePath: `runs/${input.runId}.events.jsonl`,
+      contextPath: `runs/${input.runId}.context.json`,
+      quotaPool: input.quotaPool,
+      billingMode: input.billingMode,
+      dispatchReason: input.dispatchReason,
+      handoffMode: input.handoffMode,
+      ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
+    };
+
+    let runPersisted = false;
+    let markedFailedOnAbort = false;
+    let child: ChildProcess | undefined;
+    let watchdog: ReturnType<typeof setInterval> | undefined;
+
+    try {
+      await upsertTaskRun(input.base, input.taskId, initialRunRecord);
+      runPersisted = true;
+
+      if (input.summarySignal?.aborted) {
+        markedFailedOnAbort = true;
+        await upsertTaskRun(input.base, input.taskId, {
+          ...initialRunRecord,
+          status: "failed",
+          endedAt: Date.now(),
+          errorSummary: "运行超时",
+        });
+        input.summarySignal.throwIfAborted();
+      }
+
+      const handle: LiveRunHandle = {
+        runId: input.runId,
+        taskId: input.taskId,
+        root: input.base,
+        codeRoot: input.codeRoot,
+        action: input.action,
+        harness: input.target.harness,
+        model: input.target.model,
+        reasoningEffort: input.target.reasoningEffort,
+        status: "running",
+        startedAt: input.startedAt,
+        endedAt: null,
+        exitCode: null,
+        durationMs: 0,
+        capabilities,
+        lockLease,
+        rawLog: `$ ${spawnSpec.displayCommand}\n`,
+        traceEvents: [],
+        cancelled: false,
+        waitingElicitationCount: 0,
+      };
+      this.runs.set(input.runId, handle);
+      this.activeRunByTask.set(taskKey, input.runId);
+
+      // Spawn child process in detached process group for clean -pgid termination.
+      // Keep everything from spawn() through driver.attach() synchronous (zero awaits)
+      // so fast-exiting child processes never miss stdout/stderr/exit listeners.
+      child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: input.codeRoot,
+        detached: true,
+        stdio: spawnSpec.stdioPipe ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          ...(driverPlan.spawn.env ?? {}),
+          ...buildAgentGitGuardEnv(process.env),
+          WORKBENCH_TASK_ID: input.taskId,
+          WORKBENCH_RUN_ID: input.runId,
+          WORKBENCH_ROOT: input.base,
+        },
+      });
+      handle.child = child;
+      if (typeof child.pid === "number" && child.pid > 0) {
+        initialRunRecord.childPid = child.pid;
+      }
+
+      const traceCollector = new RunTraceCollector({
+        runId: input.runId,
+        action: input.action,
+        traceFilePath: input.tracePath,
+        startedAt: input.startedAt,
+        billingMode: input.billingMode,
+        quotaPool: input.quotaPool,
+        modelSpec: input.modelSpec,
+        onEvent: (ev) => {
+          handle.traceEvents.push(ev);
+          this.deps.emit({ type: "run.trace", root: input.base, taskId: input.taskId, runId: input.runId, event: ev });
+        },
+      });
+
+      this.deps.emit({
+        type: "run.started",
+        root: input.base,
+        taskId: input.taskId,
+        run: {
+          ...initialRunRecord,
+          capabilities,
+        },
+      });
+
+      traceCollector.append({
+        type: "run.init",
+        action: input.action,
+        harness: input.target.harness,
+        model: input.target.model,
+        ...(input.target.reasoningEffort ? { reasoningEffort: input.target.reasoningEffort } : {}),
+        quotaPool: input.quotaPool,
+        billingMode: input.billingMode,
+        dispatchReason: input.dispatchReason,
+        handoffMode: input.handoffMode,
+        ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
+        ...(input.canResume && input.existingCursor?.sessionId ? { resumedSessionId: input.existingCursor.sessionId } : {}),
+        structuredJson: true,
+      });
+
+      let lastActivityAt = Date.now();
+      let capturedSessionId: string | undefined = input.canResume ? input.existingCursor?.sessionId : undefined;
+      const replyParts: string[] = [];
+      let authoritativeUsage: RunTokenUsage | undefined;
+      let authoritativeTurnsCount: number | undefined;
+      let spawnErrorMsg: string | undefined;
+
+      this.deps.elicitationBroker.registerRun({
+        runId: input.runId,
+        root: input.base,
+        taskId: input.taskId,
+        action: input.action,
+        harness: input.target.harness,
+      });
+
+      const appendLog = (chunk: string) => {
+        if (!chunk) return;
+        if (handle.rawLog.length < MAX_RUN_LOG_BYTES) {
+          handle.rawLog += chunk;
+        }
+        this.deps.emit({ type: "run.log", root: input.base, taskId: input.taskId, runId: input.runId, chunk });
+      };
+
+      child.stderr?.on("data", (buf: Buffer) => {
+        lastActivityAt = Date.now();
+        appendLog(buf.toString("utf8"));
+      });
+
+      child.once("error", (err) => {
+        spawnErrorMsg = err.message;
+        appendLog(`\n[spawn error] ${err.message}\n`);
+      });
+
+      const session = driver.attach(child, {
+        cwd: input.codeRoot,
+        prompt: input.prompt,
+        ...(input.fallbackFreshPrompt ? { fallbackFreshPrompt: input.fallbackFreshPrompt } : {}),
+        harness: input.target.harness,
+        model: input.target.model,
+        reasoningEffort: input.target.reasoningEffort,
+        targetModelInfo: input.targetHarnessInfo?.models.find((m) => m.id === input.target.model),
+        resumedSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
+        permissionPolicy,
+        osSandboxActive,
+        structuredJsonEnabled: true,
+        onActivity: () => {
+          lastActivityAt = Date.now();
+        },
+        onSessionId: (sid) => {
+          if (sid) capturedSessionId = sid;
+        },
+        onEffectiveModel: (upd) => {
+          if (upd.model) handle.effectiveModel = upd.model;
+          if (upd.fallback) handle.modelFallback = true;
+        },
+        onDelta: (kind, text) => {
+          lastActivityAt = Date.now();
+          this.deps.emit({ type: "run.delta", root: input.base, taskId: input.taskId, runId: input.runId, kind, text });
+        },
+        onTraceEvent: (ev) => {
+          lastActivityAt = Date.now();
+          traceCollector.append(ev);
+        },
+        onContextUsage: (update) => {
+          traceCollector.observeContextUsage(update);
+        },
+        onAuthoritativeTotals: (totals) => {
+          if (totals.usage) authoritativeUsage = totals.usage;
+          if (totals.turnsCount !== undefined) authoritativeTurnsCount = totals.turnsCount;
+          traceCollector.setAuthoritativeTotals(totals);
+        },
+        onReplyText: (text) => {
+          if (text.trim()) replyParts.push(text.trim());
+        },
+        onDisplayText: (text) => {
+          appendLog(text);
+        },
+        onWarning: (msg) => {
+          appendLog(`\n[warning] ${msg}\n`);
+        },
+        onApprovalRequest: createRunApprovalPolicy(permissionPolicy, osSandboxActive),
+        onElicitationRequest: async (req) => {
+          return this.deps.elicitationBroker.request(input.runId, req);
+        },
+      });
+      handle.session = session;
+
+      // Idle timeout watchdog (paused while waiting for a reply to an agent question).
+      let idleTimedOut = false;
+      const isTimedOut = () => idleTimedOut || input.summarySignal?.aborted === true;
+      const spawnedChild = child;
+      watchdog = setInterval(() => {
+        if (handle.waitingElicitationCount > 0) {
+          lastActivityAt = Date.now();
+          return;
+        }
+        if (Date.now() - lastActivityAt > DEFAULT_IDLE_TIMEOUT_MS) {
+          idleTimedOut = true;
+          appendLog("\n[timeout] 运行长时间无输出，已自动终止\n");
+          killProcessGroup(spawnedChild);
+        }
+      }, 10_000);
+      watchdog.unref();
+
+      return {
+        handle,
+        driver,
+        initialRunRecord,
+        traceCollector,
+        watchdog,
+        isTimedOut,
+        readRuntimeOutputs: () => ({
+          capturedSessionId,
+          replyParts,
+          authoritativeUsage,
+          authoritativeTurnsCount,
+          spawnErrorMsg,
+        }),
+        commitStartMetadata: async () => {
+          if (initialRunRecord.childPid || input.consumeQueuedTurnId) {
+            await finalizeRunStartCommit(input.base, input.taskId, input.runId, {
+              childPid: initialRunRecord.childPid,
+              consumeQueuedTurnId: input.consumeQueuedTurnId,
+            }).catch(() => {});
+          }
+        },
+      };
+    } catch (err) {
+      if (watchdog) clearInterval(watchdog);
+      if (child) killProcessGroup(child);
+      this.deps.elicitationBroker.clearRun(input.runId);
+      lockLease.release();
+      this.evictRun(input.runId, taskKey);
+      if (runPersisted && !markedFailedOnAbort) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await upsertTaskRun(input.base, input.taskId, {
+          ...initialRunRecord,
+          status: "failed",
+          endedAt: Date.now(),
+          errorSummary: msg,
+        }).catch(() => {});
+      }
+      throw err;
+    }
+  }
+}

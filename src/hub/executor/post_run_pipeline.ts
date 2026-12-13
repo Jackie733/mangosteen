@@ -1,0 +1,568 @@
+import {
+  appendTaskMessage,
+  commitTaskWipCheckpoint,
+  inspectTaskWorktree,
+  readTaskState,
+  recordTaskReview,
+  runTaskChecks,
+  taskHandoffPath,
+  updateTaskMeta,
+  upsertTaskRun,
+} from "../../core/engine.ts";
+import { atomicWriteFile } from "../../core/fs.ts";
+import {
+  DEFAULT_PROJECT_AUTOMATION,
+  MAX_RUN_LOG_BYTES,
+  type AgentRunRecord,
+  type ModelTarget,
+  type ProjectMetadata,
+  type RunBillingMode,
+  type RunHandoffMode,
+  type TaskState,
+} from "../../core/types.ts";
+import { sanitizeOutput } from "../../core/validate.ts";
+import { buildLivingHandoffMarkdown, type WorkspaceSignalSummary } from "../context_brief.ts";
+import { shouldFallbackToHeadless } from "../drivers/headless_driver.ts";
+import type { ElicitationBroker } from "../elicitation_broker.ts";
+import { isSessionExpiredError } from "../harness_cmd.ts";
+import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
+import { parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
+import { detectRateLimitOrQuotaError } from "../routing.ts";
+import { recordModelRunOutcome } from "../telemetry.ts";
+import type { LaunchedRunContext, RunSupervisor } from "./run_supervisor.ts";
+import type { SessionCoordinator } from "./session_coordinator.ts";
+import {
+  makeTaskKey,
+  type ExecutorEventEmitter,
+  type StartRunOptions,
+  type SummaryCompletion,
+} from "./types.ts";
+
+export interface AttachCompletionInput {
+  base: string;
+  opts: StartRunOptions;
+  task: TaskState;
+  projectMeta: ProjectMetadata;
+  target: ModelTarget;
+  logPath: string;
+  dispatchSeq: number;
+  bucketKey: string;
+  canResume: boolean;
+  handoffMode: RunHandoffMode;
+  codeTreeBefore: string | null;
+  headBefore: string | null;
+  workspaceBefore?: WorkspaceSignalSummary;
+  quotaPool: string;
+  billingMode: RunBillingMode;
+  modelSpec: ResolvedModelPriceSpec;
+  launched: LaunchedRunContext;
+}
+
+/**
+ * Handles post-run settlement: WIP checkpointing, trace/log flush, telemetry,
+ * handshake/expired-session retries, review persistence bound to the immutable
+ * pre-run code snapshot, WB-26 session cursor commit, living handoff refresh,
+ * L1 auto-check + bounded auto-heal, memory eviction, and queued turn draining.
+ */
+export class PostRunPipeline {
+  constructor(
+    private readonly deps: {
+      supervisor: RunSupervisor;
+      sessions: SessionCoordinator;
+      elicitationBroker: ElicitationBroker;
+      emit: ExecutorEventEmitter;
+      startRun: (opts: StartRunOptions) => Promise<string>;
+      drainNextQueuedTurn: (root: string, taskId: string) => Promise<void>;
+      resolveSummaryWaiter: (token: string | undefined, completion: SummaryCompletion) => void;
+    },
+  ) {}
+
+  attach(input: AttachCompletionInput): void {
+    const {
+      base,
+      opts,
+      task,
+      projectMeta,
+      target,
+      logPath,
+      dispatchSeq,
+      bucketKey,
+      canResume,
+      handoffMode,
+      codeTreeBefore,
+      headBefore,
+      workspaceBefore,
+      quotaPool,
+      billingMode,
+      modelSpec,
+      launched,
+    } = input;
+    const { handle, driver, initialRunRecord, traceCollector, watchdog, isTimedOut, readRuntimeOutputs } = launched;
+    const runId = handle.runId;
+    const startedAt = handle.startedAt;
+    const session = handle.session!;
+
+    void session.done
+      .then(async (driverResult) => {
+        clearInterval(watchdog);
+        session.flush();
+        this.deps.elicitationBroker.clearRun(runId);
+        handle.lockLease?.release();
+
+        const { capturedSessionId, replyParts, authoritativeUsage, authoritativeTurnsCount, spawnErrorMsg } =
+          readRuntimeOutputs();
+        const endedAt = Date.now();
+        const durationMs = Math.max(0, endedAt - startedAt);
+        const exitCode = driverResult.exitCode;
+        const timedOut = isTimedOut();
+        const rateLimited = !handle.cancelled && detectRateLimitOrQuotaError(handle.rawLog, exitCode);
+        const effectiveHandoffMode: RunHandoffMode =
+          canResume && driverResult.resumed === false ? "fresh_handoff" : handoffMode;
+
+        const taskKey = makeTaskKey(base, opts.taskId);
+        this.deps.supervisor.addPipelineBusy(taskKey, runId);
+        try {
+          // Clear active task lock before potential continuation.
+          this.deps.supervisor.clearActiveTaskRun(taskKey, runId);
+
+          // Check if code changed & create automatic WIP checkpoint for worktree write turns.
+          const isCodingRun = opts.action === "turn" || opts.action === "heal";
+          let codeChanged = false;
+          let wipCommitHash: string | undefined;
+          let afterCodeTreeHash: string | null = codeTreeBefore;
+          let afterHead: string | null = headBefore;
+          let afterWorkspace: WorkspaceSignalSummary | undefined = workspaceBefore;
+          const baseSucceeded = !handle.cancelled && !timedOut && !spawnErrorMsg && exitCode === 0 && !rateLimited;
+          if (baseSucceeded && isCodingRun) {
+            this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "wip");
+          }
+          if (isCodingRun) {
+            const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: true });
+            afterCodeTreeHash = insp.codeTreeHash;
+            afterHead = insp.head;
+            afterWorkspace = {
+              branch: insp.branch,
+              baseBranch: task.worktree.baseBranch,
+              diffStats: insp.diffStats,
+              changedFiles: insp.changedFiles,
+              codeTreeHash: insp.codeTreeHash,
+            };
+            codeChanged = Boolean(afterCodeTreeHash && afterCodeTreeHash !== codeTreeBefore);
+            if (insp.dirty) {
+              const wip = await commitTaskWipCheckpoint(base, opts.taskId, opts.action);
+              if (wip.committed) {
+                codeChanged = true;
+                wipCommitHash = wip.commitHash;
+                afterHead = wip.commitHash ?? afterHead;
+              }
+            }
+          }
+
+          // Degraded empty-completion guard (excludes Plan runs which may legitimately write plan.md only).
+          const rawReplyText = replyParts.join("\n\n").trim() || session.readReplyTail().trim();
+          const preMetrics = traceCollector.snapshotMetrics(endedAt);
+          const preUsage = authoritativeUsage ?? preMetrics.usage;
+          const prePeakCtx = preMetrics.peakContextTokens ?? preUsage?.inputTokens ?? 0;
+          const preCtxWin = preMetrics.contextWindow ?? modelSpec.contextWindow;
+          const degradedEmptyReply = Boolean(
+            baseSucceeded &&
+              isCodingRun &&
+              !codeChanged &&
+              rawReplyText === "" &&
+              (preMetrics.toolCallsCount ?? 0) === 0 &&
+              ((preUsage && preUsage.outputTokens <= 8 && (preUsage.inputTokens > 0 || prePeakCtx > 0)) ||
+                (preCtxWin && prePeakCtx >= preCtxWin * 0.85)),
+          );
+          const succeeded = baseSucceeded && !degradedEmptyReply;
+          const status: AgentRunRecord["status"] = handle.cancelled ? "cancelled" : succeeded ? "succeeded" : "failed";
+
+          handle.status = status;
+          handle.endedAt = endedAt;
+          handle.exitCode = exitCode;
+          handle.durationMs = durationMs;
+
+          const errorSummary =
+            status === "succeeded"
+              ? undefined
+              : handle.cancelled
+                ? "已手动停止"
+                : timedOut
+                  ? "运行超时"
+                  : rateLimited
+                    ? "触发模型限流（429）"
+                    : degradedEmptyReply
+                      ? `模型返回空响应（输入 ${preUsage?.inputTokens ?? prePeakCtx} / 输出 ${preUsage?.outputTokens ?? 0} tokens），疑似触及上下文窗口上限，建议执行 /compact 后重试`
+                      : spawnErrorMsg || driverResult.errorMessage || `进程异常退出（code ${exitCode ?? "?"}）`;
+
+          const traceFinal = traceCollector.finalizeRun({
+            status,
+            exitCode,
+            durationMs,
+            codeChanged,
+            errorSummary,
+          });
+          const effectiveUsage = authoritativeUsage ?? traceFinal.usage;
+          const costSummary = computeRunCost(effectiveUsage, modelSpec, billingMode, quotaPool);
+          atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
+
+          recordModelRunOutcome({
+            harness: target.harness,
+            model: target.model,
+            action: opts.action,
+            status,
+            durationMs,
+            quotaPool,
+            rateLimited,
+            timedOut,
+            ...(rateLimited ? { cooldownMs: 5 * 60_000 } : {}),
+            ...(effectiveUsage ? { tokens: effectiveUsage.totalTokens, cacheReadTokens: effectiveUsage.cacheReadTokens } : {}),
+            ...(costSummary ? { apiCostUsd: costSummary.apiCostUsd, equivalentCostUsd: costSummary.equivalentCostUsd } : {}),
+          });
+
+          // Establish the post-run phase before run.ended so the UI never falls back to idle
+          // between the main run card disappearing and Checks starting.
+          if (succeeded && isCodingRun) {
+            const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
+            const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
+            if (codeChanged && automation.autoCheck && autoCheckCmds.length > 0) {
+              this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
+            } else {
+              this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+            }
+          }
+
+          const finalRecord: AgentRunRecord = {
+            ...initialRunRecord,
+            handoffMode: effectiveHandoffMode,
+            status,
+            endedAt,
+            exitCode,
+            durationMs,
+            ...(handle.effectiveModel ? { effectiveModel: handle.effectiveModel } : {}),
+            ...(handle.modelFallback ? { modelFallback: true } : {}),
+            ...(capturedSessionId ? { nativeSessionId: capturedSessionId } : {}),
+            ...(rateLimited ? { rateLimited: true } : {}),
+            ...(errorSummary ? { errorSummary } : {}),
+            ...(effectiveUsage ? { usage: effectiveUsage, usageSource: "reported" } : {}),
+            ...(costSummary ? { cost: costSummary } : {}),
+            ...(authoritativeTurnsCount !== undefined
+              ? { turnsCount: authoritativeTurnsCount }
+              : traceFinal.turnsCount !== undefined
+                ? { turnsCount: traceFinal.turnsCount }
+                : {}),
+            ...(traceFinal.toolCallsCount !== undefined ? { toolCallsCount: traceFinal.toolCallsCount } : {}),
+            ...(traceFinal.toolErrorCount !== undefined ? { toolErrorCount: traceFinal.toolErrorCount } : {}),
+            ...(traceFinal.compactionCount !== undefined ? { compactionCount: traceFinal.compactionCount } : {}),
+            ...(traceFinal.peakContextTokens !== undefined ? { peakContextTokens: traceFinal.peakContextTokens } : {}),
+            ...(traceFinal.contextWindow !== undefined ? { contextWindow: traceFinal.contextWindow } : {}),
+            llmDurationMs: traceFinal.llmDurationMs,
+            toolDurationMs: traceFinal.toolDurationMs,
+            ...(traceFinal.ttftMs !== undefined ? { ttftMs: traceFinal.ttftMs } : {}),
+            ...(traceFinal.traceTruncated ? { traceTruncated: true } : {}),
+            ...(traceFinal.healthWarnings ? { healthWarnings: traceFinal.healthWarnings } : {}),
+            codeChanged,
+            ...(wipCommitHash ? { wipCommitHash } : {}),
+          };
+          await upsertTaskRun(base, opts.taskId, finalRecord);
+
+          // Handshake failure single-hop downgrade to Headless CLI.
+          if (
+            shouldFallbackToHeadless({
+              rpcStdio: driver.id !== "headless_cli",
+              disableRpcStdio: opts.disableRpcStdio,
+              cancelled: handle.cancelled,
+              timedOut: isTimedOut(),
+              spawnErr: spawnErrorMsg,
+              exitCode,
+              handshakeFailed: driverResult.handshakeFailed,
+            })
+          ) {
+            this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+            try {
+              await this.deps.startRun({
+                ...opts,
+                runnerOverride: target,
+                disableRpcStdio: true,
+                parentRunId: runId,
+                consumeQueuedTurnId: undefined,
+              });
+            } catch (err) {
+              if (!opts.summarySignal?.aborted || err !== opts.summarySignal.reason) throw err;
+              this.deps.supervisor.removePipelineBusy(taskKey, runId);
+              await this.deps.drainNextQueuedTurn(base, opts.taskId);
+            }
+            return;
+          }
+
+          // Headless CLI expired-session single-hop recovery: invalidate dead cursor and re-run with fresh_handoff.
+          if (
+            driver.id === "headless_cli" &&
+            canResume &&
+            !handle.cancelled &&
+            !succeeded &&
+            !codeChanged &&
+            !opts.retriedExpiredSession &&
+            isSessionExpiredError(handle.rawLog, exitCode)
+          ) {
+            await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey);
+            this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+            await this.deps.startRun({
+              ...opts,
+              runnerOverride: target,
+              forceFreshHandoff: true,
+              retriedExpiredSession: true,
+              parentRunId: runId,
+              consumeQueuedTurnId: undefined,
+            });
+            return;
+          }
+
+          const finalReply = rawReplyText || (succeeded ? "已完成本轮处理。" : errorSummary || "执行失败。");
+          const stepsSummary = summarizeTraceSteps(handle.traceEvents);
+
+          // Persist conversation reply message. Summarize runs are one-shot read-only
+          // extractions: they never append a task message (see cursor guard below).
+          let latestMessageId: string | undefined;
+          if (opts.action === "summarize") {
+            this.deps.resolveSummaryWaiter(opts.summarizeToken, {
+              succeeded,
+              replyText: finalReply,
+              ...(timedOut ? { timedOut: true, reason: "timeout" } : {}),
+              ...(!succeeded && errorSummary ? { reason: errorSummary } : {}),
+            });
+          } else if (opts.action === "review" && succeeded) {
+            // Sync index stats only; ALWAYS bind the review report to the immutable code snapshot
+            // captured before launching the reviewer so mid-review edits accurately mark it stale.
+            await inspectTaskWorktree(base, opts.taskId, { syncIndex: true }).catch(() => null);
+            const report = parseReviewReportFromReply({
+              replyText: finalReply,
+              reviewerHarness: target.harness,
+              reviewerModel: handle.effectiveModel || target.model,
+              reviewedCodeTreeHash: codeTreeBefore,
+              reviewedCommit: headBefore ?? undefined,
+              reviewerSessionId: capturedSessionId,
+            });
+            await recordTaskReview(base, opts.taskId, report);
+            const { message } = await appendTaskMessage(base, opts.taskId, {
+              role: "reviewer",
+              text: report.markdown,
+              runId,
+              harness: target.harness,
+              model: target.model,
+              effectiveModel: handle.effectiveModel,
+              modelFallback: handle.modelFallback,
+              stepsSummary,
+              reviewReport: report,
+            });
+            latestMessageId = message.id;
+            if (report.verdict === "block") {
+              const reviewTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+              this.deps.emit({
+                type: "task.attention",
+                kind: "review_block",
+                root: base,
+                taskId: opts.taskId,
+                taskTitle: reviewTaskTitle,
+                title: "Workbench · 异构审查发现阻塞项",
+                body: report.summary || `发现 ${report.findings?.length ?? 0} 条建议，请决定是否让主程修复`,
+                at: Date.now(),
+              });
+            }
+          } else {
+            const { message } = await appendTaskMessage(base, opts.taskId, {
+              role: "assistant",
+              text: finalReply,
+              mode: opts.mode,
+              runId,
+              harness: target.harness,
+              model: target.model,
+              effectiveModel: handle.effectiveModel,
+              modelFallback: handle.modelFallback,
+              stepsSummary,
+            });
+            latestMessageId = message.id;
+          }
+
+          // Persist WB-26 provider session cursor with persisted monotonic dispatchSeq.
+          if (opts.action === "summarize") {
+            // Intentionally skipped: one-shot runs have no conversation to sync.
+          } else if (succeeded && capturedSessionId) {
+            await this.deps.sessions.commitCursorOnSuccess({
+              root: base,
+              taskId: opts.taskId,
+              bucketKey,
+              target,
+              sessionId: capturedSessionId,
+              latestMessageId,
+              runId,
+              endedAt,
+              dispatchSeq,
+              afterCodeTreeHash,
+              afterHead,
+              action: opts.action,
+            });
+          } else if (!succeeded && !handle.cancelled) {
+            const failReason = errorSummary || "运行失败";
+            await updateTaskMeta(base, opts.taskId, {
+              attentionReason: failReason,
+            });
+            const failTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+            this.deps.emit({
+              type: "task.attention",
+              kind: "attention",
+              root: base,
+              taskId: opts.taskId,
+              taskTitle: failTaskTitle,
+              title: "Workbench · 任务运行失败",
+              body: failReason,
+              at: Date.now(),
+            });
+          }
+
+          // Refresh deterministic living handoff archive after every non-summarize run.
+          if (opts.action !== "summarize") {
+            try {
+              const latestTaskForHandoff = readTaskState(base, opts.taskId);
+              atomicWriteFile(
+                taskHandoffPath(base, opts.taskId),
+                buildLivingHandoffMarkdown({
+                  projectRoot: base,
+                  task: latestTaskForHandoff,
+                  workspace: afterWorkspace,
+                }),
+              );
+            } catch {
+              // Living handoff archive write is best-effort.
+            }
+          }
+
+          this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+          this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+
+          // L1 background async post-run pipeline (only for successful code-changing turn/heal).
+          if (succeeded && isCodingRun && codeChanged) {
+            const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
+            const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
+
+            if (automation.autoCheck && autoCheckCmds.length > 0) {
+              this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
+              const snap = await runTaskChecks(base, opts.taskId, {
+                onlyAutoCheck: true,
+                postSystemMessage: true,
+                onCheckStart: (info) => this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks", info.name),
+              });
+              this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+
+              if (!snap.allPassed) {
+                const isInfraFailure = snap.results.some((r) => !r.passed && (r.timedOut || r.exitCode === 127));
+                const nextHealAttempt = (opts.healAttempt ?? 0) + 1;
+                if (!isInfraFailure && automation.autoHeal && nextHealAttempt <= 2) {
+                  this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "heal_prepare");
+                  await this.deps.startRun({
+                    root: base,
+                    taskId: opts.taskId,
+                    action: "heal",
+                    dispatchReason: "auto_heal",
+                    userText: "自动修复失败的 Checks",
+                    mode: "auto",
+                    healAttempt: nextHealAttempt,
+                    runnerOverride: target,
+                    forceFreshHandoff: nextHealAttempt >= 2,
+                    parentRunId: runId,
+                  });
+                  return;
+                }
+                const attentionText = isInfraFailure ? "项目检查执行环境异常或超时" : "自动修复已达上限，检查仍未通过";
+                await updateTaskMeta(base, opts.taskId, {
+                  attentionReason: attentionText,
+                });
+                this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+                const attTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+                this.deps.emit({
+                  type: "task.attention",
+                  kind: "attention",
+                  root: base,
+                  taskId: opts.taskId,
+                  taskTitle: attTaskTitle,
+                  title: "Workbench · 检查未通过，需人工介入",
+                  body: attentionText,
+                  at: Date.now(),
+                });
+              } else {
+                const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+                this.deps.emit({
+                  type: "task.attention",
+                  kind: "ready_to_deliver",
+                  root: base,
+                  taskId: opts.taskId,
+                  taskTitle: readyTaskTitle,
+                  title: "Workbench · 检查已通过，待交付",
+                  body: "代码改动与项目 Checks 已全部通过，可以查看 Diff 或直接合并交付。",
+                  at: Date.now(),
+                });
+              }
+            } else {
+              const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+              this.deps.emit({
+                type: "task.attention",
+                kind: "ready_to_deliver",
+                root: base,
+                taskId: opts.taskId,
+                taskTitle: readyTaskTitle,
+                title: "Workbench · 产码已完成，待审查或交付",
+                body: "本轮代码改动已提交 WIP 检查点，可以查看 Diff 或触发审查。",
+                at: Date.now(),
+              });
+            }
+          }
+
+          // Finally, automatically drain the next queued turn if present.
+          if (!handle.cancelled) {
+            this.deps.supervisor.removePipelineBusy(taskKey, runId);
+            await this.deps.drainNextQueuedTurn(base, opts.taskId);
+            return;
+          }
+        } finally {
+          this.deps.supervisor.evictRun(runId, taskKey);
+          this.deps.supervisor.removePipelineBusy(taskKey, runId);
+          this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+          this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+        }
+      })
+      .catch(async (err) => {
+        clearInterval(watchdog);
+        this.deps.elicitationBroker.clearRun(runId);
+        handle.lockLease?.release();
+        const activeKey = `${base}::${opts.taskId}`;
+        handle.status = "failed";
+        handle.endedAt = Date.now();
+        try {
+          atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
+        } catch {
+          // Best-effort log flush.
+        }
+        this.deps.supervisor.evictRun(runId, activeKey);
+        this.deps.supervisor.removePipelineBusy(activeKey, runId);
+        this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+        const msg = err instanceof Error ? err.message : String(err);
+        await upsertTaskRun(base, opts.taskId, {
+          ...initialRunRecord,
+          status: "failed",
+          endedAt: handle.endedAt,
+          errorSummary: msg,
+        }).catch(() => {});
+        if (opts.action === "summarize") {
+          this.deps.resolveSummaryWaiter(opts.summarizeToken, {
+            succeeded: false,
+            replyText: "",
+            reason: msg,
+          });
+        } else {
+          await updateTaskMeta(base, opts.taskId, { attentionReason: msg }).catch(() => {});
+        }
+        this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+      });
+  }
+}

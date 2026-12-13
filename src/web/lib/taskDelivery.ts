@@ -250,7 +250,14 @@ export function buildDeterministicDeliveryDraft(input: {
   const verificationLines: string[] = [];
   if (fingerprint && input.latestChecks?.codeTreeHash === fingerprint) {
     for (const check of input.latestChecks.results) {
-      verificationLines.push(`- ${check.name}：${check.passed ? "通过" : "失败"}`);
+      const label = check.skipped
+        ? `已跳过${check.skipReason ? `（${check.skipReason}）` : ""}`
+        : check.timedOut
+          ? "超时"
+          : check.passed
+            ? "通过"
+            : "失败";
+      verificationLines.push(`- ${check.name}：${label}`);
     }
   }
   if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint) {

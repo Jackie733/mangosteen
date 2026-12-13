@@ -347,6 +347,7 @@ export interface AgentRunRecord {
   reasoningEffort?: string;
   nativeSessionId?: string;
   hubPid?: number;
+  childPid?: number;
   status: "running" | "succeeded" | "failed" | "cancelled";
   startedAt: number;
   endedAt: number | null;
