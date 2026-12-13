@@ -21,6 +21,16 @@ export function parseRunnerKey(key: string): { harness: string; model: string } 
   return harness && model ? { harness, model } : null;
 }
 
+export function formatModelLabel(
+  harnesses: readonly HarnessInfo[],
+  harnessId: string,
+  modelId: string,
+): string {
+  const h = harnesses.find((item) => item.id === harnessId);
+  const m = h?.models.find((item) => item.id === modelId);
+  return `${h?.label ?? harnessId} · ${m?.label ?? modelId}`;
+}
+
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   minimal: "极简 (minimal)",
   low: "低 (low)",

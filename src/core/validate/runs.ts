@@ -1,6 +1,7 @@
 import { WorkbenchError } from "../errors.ts";
 import {
   AGENT_ACTIONS,
+  RUN_FAILURE_CATEGORIES,
   type AgentAction,
   type AgentRunRecord,
   type ProviderSessionCursor,
@@ -8,6 +9,7 @@ import {
   type RunCostSource,
   type RunCostSummary,
   type RunDispatchReason,
+  type RunFailureCategory,
   type RunHandoffMode,
   type RunTokenUsage,
 } from "../types/runs.ts";
@@ -90,6 +92,8 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
     (raw.endedAt !== null && !isSafeInt(raw.endedAt, 0)) ||
     (raw.exitCode !== null && !Number.isSafeInteger(raw.exitCode)) ||
     !isSafeInt(raw.durationMs, 0) ||
+    (raw.failureCategory !== undefined &&
+      !(RUN_FAILURE_CATEGORIES as readonly string[]).includes(String(raw.failureCategory))) ||
     typeof raw.logPath !== "string" ||
     (raw.quotaPool !== undefined && !isSafeText(raw.quotaPool, 128)) ||
     (raw.billingMode !== undefined && !RUN_BILLING_MODES.includes(raw.billingMode as RunBillingMode)) ||

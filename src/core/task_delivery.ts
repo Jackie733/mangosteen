@@ -65,13 +65,34 @@ function resolveMaxConcurrentChecks(): number {
 let activeCheckSlots = 0;
 const pendingCheckWaiters: Array<() => void> = [];
 
-async function withGlobalCheckSlot<T>(onWait: (() => void) | undefined, fn: () => Promise<T>): Promise<T> {
+async function withGlobalCheckSlot<T>(
+  onWait: (() => void) | undefined,
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | null> {
+  if (signal?.aborted) return null;
   const limit = resolveMaxConcurrentChecks();
   if (activeCheckSlots >= limit) {
     onWait?.();
-    await new Promise<void>((resolve) => {
-      pendingCheckWaiters.push(resolve);
+    const acquired = await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", onAbort);
+        resolve(true);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const idx = pendingCheckWaiters.indexOf(wake);
+        if (idx >= 0) pendingCheckWaiters.splice(idx, 1);
+        resolve(false);
+      };
+      pendingCheckWaiters.push(wake);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
+    if (!acquired || signal?.aborted) return null;
   }
   activeCheckSlots += 1;
   try {
@@ -249,7 +270,7 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
 }
 
 export interface DeliveryVerificationSignal {
-  checks?: Array<{ name: string; passed: boolean; skipped?: boolean; skipReason?: string; timedOut?: boolean }>;
+  checks?: Array<{ name: string; passed: boolean; skipped?: boolean; skipReason?: string; timedOut?: boolean; cancelled?: boolean }>;
   review?: { verdict: string; summary?: string } | null;
 }
 
@@ -260,11 +281,13 @@ export function composePrBody(input: { body: string; verification?: DeliveryVeri
   for (const check of input.verification?.checks ?? []) {
     const label = check.skipped
       ? `已跳过${check.skipReason ? `（${check.skipReason}）` : ""}`
-      : check.timedOut
-        ? "超时"
-        : check.passed
-          ? "通过"
-          : "失败";
+      : check.cancelled
+        ? "已取消"
+        : check.timedOut
+          ? "超时"
+          : check.passed
+            ? "通过"
+            : "失败";
     lines.push(`- ${check.name}：${label}`);
   }
   if (input.verification?.review) {
@@ -300,7 +323,17 @@ function execCheckCommand(
   cwd: string,
   command: string,
   timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
-): Promise<{ exitCode: number | null; timedOut: boolean; durationMs: number; rawOutput: string }> {
+  signal?: AbortSignal,
+): Promise<{ exitCode: number | null; timedOut: boolean; cancelled: boolean; durationMs: number; rawOutput: string }> {
+  if (signal?.aborted) {
+    return Promise.resolve({
+      exitCode: null,
+      timedOut: false,
+      cancelled: true,
+      durationMs: 0,
+      rawOutput: "已手动停止检查",
+    });
+  }
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const child = spawn("sh", ["-lc", command], {
@@ -318,12 +351,21 @@ function execCheckCommand(
     child.stdout?.on("data", append);
     child.stderr?.on("data", append);
 
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid) {
+    const terminateChild = () => {
+      if (!child.pid) return;
+      const pid = child.pid;
+      try {
+        process.kill(-pid, "SIGTERM");
+      } catch {
         try {
-          process.kill(-child.pid, "SIGTERM");
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore.
+        }
+      }
+      setTimeout(() => {
+        try {
+          process.kill(-pid, "SIGKILL");
         } catch {
           try {
             child.kill("SIGKILL");
@@ -331,25 +373,42 @@ function execCheckCommand(
             // Ignore.
           }
         }
-      }
+      }, 1000).unref();
+    };
+
+    let timedOut = false;
+    let cancelled = false;
+    const onAbort = () => {
+      cancelled = true;
+      terminateChild();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminateChild();
     }, timeoutMs);
 
     child.once("close", (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       resolve({
-        exitCode: code,
+        exitCode: cancelled ? null : code,
         timedOut,
+        cancelled,
         durationMs: Math.max(0, Date.now() - startedAt),
-        rawOutput: output,
+        rawOutput: cancelled && !output.trim() ? "已手动停止检查" : output,
       });
     });
     child.once("error", (err) => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       resolve({
-        exitCode: 127,
+        exitCode: cancelled ? null : 127,
         timedOut: false,
+        cancelled,
         durationMs: Math.max(0, Date.now() - startedAt),
-        rawOutput: err.message,
+        rawOutput: cancelled ? "已手动停止检查" : err.message,
       });
     });
   });
@@ -373,6 +432,7 @@ export async function runTaskChecks(
     checkIds?: string[];
     postSystemMessage?: boolean;
     onCheckStart?: (info: TaskCheckStartInfo) => void;
+    signal?: AbortSignal;
   } = {},
 ): Promise<TaskChecksSnapshot> {
   const base = canonicalRoot(projectRoot);
@@ -418,6 +478,26 @@ export async function runTaskChecks(
     for (const { cmd, skip } of commandsToExecute) {
       const resultId = `${snapId}-${cmd.id}`;
       const logRelPath = `checks/${resultId}.log`;
+      if (opts.signal?.aborted) {
+        const cancelText = "已手动停止检查";
+        atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${cancelText}\n`);
+        results.push({
+          id: resultId,
+          checkId: cmd.id,
+          name: cmd.name,
+          command: cmd.command,
+          passed: false,
+          outcome: "cancelled",
+          cancelled: true,
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          outputPreview: cancelText,
+          logPath: logRelPath,
+          ranAt: Date.now(),
+        });
+        continue;
+      }
       if (skip) {
         const patterns = (cmd.matchPaths ?? []).map((p) => p.trim()).filter(Boolean);
         const skipReason = "未命中触发路径";
@@ -442,18 +522,19 @@ export async function runTaskChecks(
         continue;
       }
       opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
-      const res = await execCheckCommand(codeRoot, cmd.command);
+      const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
       const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
       atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
       const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
-      const passed = !res.timedOut && res.exitCode === 0;
+      const passed = !res.cancelled && !res.timedOut && res.exitCode === 0;
       results.push({
         id: resultId,
         checkId: cmd.id,
         name: cmd.name,
         command: cmd.command,
         passed,
-        outcome: res.timedOut ? "timed_out" : passed ? "passed" : "failed",
+        outcome: res.cancelled ? "cancelled" : res.timedOut ? "timed_out" : passed ? "passed" : "failed",
+        ...(res.cancelled ? { cancelled: true } : {}),
         exitCode: res.exitCode,
         timedOut: res.timedOut,
         durationMs: res.durationMs,
@@ -465,10 +546,34 @@ export async function runTaskChecks(
   };
 
   if (hasRunnableCommand) {
-    await withGlobalCheckSlot(
+    const slotRan = await withGlobalCheckSlot(
       () => opts.onCheckStart?.({ id: "__queue__", name: "等待检查槽位", command: "" }),
       () => runSelectedCommands(true),
+      opts.signal,
     );
+    if (slotRan === null && opts.signal?.aborted) {
+      for (const { cmd } of commandsToExecute) {
+        const resultId = `${snapId}-${cmd.id}`;
+        const logRelPath = `checks/${resultId}.log`;
+        const cancelText = "已手动停止检查";
+        atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${cancelText}\n`);
+        results.push({
+          id: resultId,
+          checkId: cmd.id,
+          name: cmd.name,
+          command: cmd.command,
+          passed: false,
+          outcome: "cancelled",
+          cancelled: true,
+          exitCode: null,
+          timedOut: false,
+          durationMs: 0,
+          outputPreview: cancelText,
+          logPath: logRelPath,
+          ranAt: Date.now(),
+        });
+      }
+    }
   } else {
     await runSelectedCommands(false);
   }
@@ -491,9 +596,11 @@ export async function runTaskChecks(
         : results.map((r) =>
             r.skipped
               ? `- ⊘ **${r.name}** (\`${r.command}\`) · 已跳过（${r.skipReason ?? "未命中触发路径"}）`
-              : `- ${r.passed ? "✓" : "✗"} **${r.name}** (\`${r.command}\`) · ${(r.durationMs / 1000).toFixed(1)}s${
-                  r.passed ? "" : r.timedOut ? "（超时）" : `（退出码 ${r.exitCode ?? "?"}）`
-                }`,
+              : r.cancelled
+                ? `- ⊘ **${r.name}** (\`${r.command}\`) · 已手动停止`
+                : `- ${r.passed ? "✓" : "✗"} **${r.name}** (\`${r.command}\`) · ${(r.durationMs / 1000).toFixed(1)}s${
+                    r.passed ? "" : r.timedOut ? "（超时）" : `（退出码 ${r.exitCode ?? "?"}）`
+                  }`,
           );
     await appendTaskMessage(base, taskId, {
       role: "system",

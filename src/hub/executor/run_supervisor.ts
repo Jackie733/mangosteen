@@ -102,6 +102,7 @@ export class RunSupervisor {
   private readonly pendingRunStarts = new Set<string>();
   private readonly pipelineBusyTasks = new Map<string, Set<string>>();
   private readonly pipelinePhases = new Map<string, PipelinePhaseState>();
+  private readonly pipelineAbortControllers = new Map<string, AbortController>();
 
   constructor(
     private readonly deps: {
@@ -340,21 +341,49 @@ export class RunSupervisor {
     return { events: parsed.events, hasTrace: parsed.events.length > 0 };
   }
 
+  beginPipelineCancellationScope(taskKey: string): AbortController {
+    const existing = this.pipelineAbortControllers.get(taskKey);
+    if (existing && !existing.signal.aborted) {
+      return existing;
+    }
+    const controller = new AbortController();
+    this.pipelineAbortControllers.set(taskKey, controller);
+    return controller;
+  }
+
+  endPipelineCancellationScope(taskKey: string, controller: AbortController): void {
+    if (this.pipelineAbortControllers.get(taskKey) === controller) {
+      this.pipelineAbortControllers.delete(taskKey);
+    }
+  }
+
   async cancelTaskRun(root: string, taskId: string, runId?: string): Promise<boolean> {
     const base = canonicalRoot(root);
-    const activeId = runId ?? this.activeRunByTask.get(makeTaskKey(base, taskId));
-    if (!activeId) return false;
-    const handle = this.runs.get(activeId);
-    if (!handle || handle.status !== "running") return false;
-    handle.cancelled = true;
-    this.deps.elicitationBroker.clearRun(activeId);
-    try {
-      handle.session?.cancel();
-    } catch {
-      // Ignore driver cancel error.
+    const key = makeTaskKey(base, taskId);
+    let cancelledAny = false;
+
+    const pipelineAbort = this.pipelineAbortControllers.get(key);
+    if (pipelineAbort && !pipelineAbort.signal.aborted) {
+      pipelineAbort.abort();
+      cancelledAny = true;
     }
-    killProcessGroup(handle.child);
-    return true;
+
+    const activeId = runId ?? this.activeRunByTask.get(key);
+    if (activeId) {
+      const handle = this.runs.get(activeId);
+      if (handle && handle.status === "running") {
+        handle.cancelled = true;
+        this.deps.elicitationBroker.clearRun(activeId);
+        try {
+          handle.session?.cancel();
+        } catch {
+          // Ignore driver cancel error.
+        }
+        killProcessGroup(handle.child);
+        cancelledAny = true;
+      }
+    }
+    return cancelledAny;
   }
 
   abortRunningHandle(runId: string): void {
@@ -398,6 +427,7 @@ export class RunSupervisor {
                 await upsertTaskRun(base, state.id, {
                   ...run,
                   status: "failed",
+                  failureCategory: "hub_interrupted",
                   endedAt: Date.now(),
                   errorSummary: "Hub 重启后检测到中断的孤儿运行",
                 });
@@ -420,6 +450,10 @@ export class RunSupervisor {
   }
 
   shutdownAll(): void {
+    for (const controller of this.pipelineAbortControllers.values()) {
+      if (!controller.signal.aborted) controller.abort();
+    }
+    this.pipelineAbortControllers.clear();
     for (const handle of this.runs.values()) {
       if (handle.status === "running") {
         handle.cancelled = true;

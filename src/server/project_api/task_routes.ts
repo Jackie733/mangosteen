@@ -1,6 +1,7 @@
 import {
   claimTaskAttachments,
   cleanupTaskWorktree,
+  clearQueuedTurns,
   closeTask,
   createTask,
   createTaskWorktree,
@@ -191,6 +192,31 @@ export async function handleTaskRoutes(
     return jsonResponse({ cancelled });
   }
 
+  if (method === "POST" && sub === "attention/dismiss") {
+    await updateTaskMeta(base, taskId, { attentionReason: null });
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    return jsonResponse({
+      detail: getTask(base, taskId, { runtime: ctx.executor.getRuntimeSignalsForRoot(base).get(taskId) }),
+    });
+  }
+
+  if (method === "POST" && sub === "queue/drain") {
+    await updateTaskMeta(base, taskId, { attentionReason: null });
+    await ctx.executor.resumeQueuedTurns(base, taskId);
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    return jsonResponse({
+      detail: getTask(base, taskId, { runtime: ctx.executor.getRuntimeSignalsForRoot(base).get(taskId) }),
+    });
+  }
+
+  if (method === "DELETE" && sub === "queue") {
+    await clearQueuedTurns(base, taskId);
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    return jsonResponse({
+      detail: getTask(base, taskId, { runtime: ctx.executor.getRuntimeSignalsForRoot(base).get(taskId) }),
+    });
+  }
+
   // Queued turn management: DELETE/PATCH /api/tasks/:id/queue/:queuedId
   const queueMatch = /^queue\/([A-Za-z0-9._-]+)(?:\/(steer))?$/.exec(sub);
   if (queueMatch) {
@@ -301,13 +327,31 @@ export async function handleTaskRoutes(
     return jsonResponse({ files });
   }
 
-  // Run logs & traces
-  const runMatch = /^runs\/([A-Za-z0-9._-]+)\/(log|trace)$/.exec(sub);
+  // Next-turn / cross-model handoff context preview (read-only, zero LLM calls)
+  if (method === "GET" && sub === "context/preview") {
+    const harnessParam = url.searchParams.get("harness")?.trim();
+    const modelParam = url.searchParams.get("model")?.trim();
+    const modeParam = url.searchParams.get("mode")?.trim();
+    const target =
+      harnessParam && modelParam
+        ? ({ harness: harnessParam, model: modelParam } as ModelTarget)
+        : undefined;
+    const mode = modeParam === "plan" || modeParam === "auto" ? modeParam : undefined;
+    const preview = await ctx.executor.previewNextTurnContext(base, taskId, { target, mode });
+    return jsonResponse({ preview });
+  }
+
+  // Run logs, traces & context snapshots
+  const runMatch = /^runs\/([A-Za-z0-9._-]+)\/(log|trace|context)$/.exec(sub);
   if (method === "GET" && runMatch) {
     const runId = runMatch[1]!;
     const kind = runMatch[2]!;
     if (kind === "log") {
       return jsonResponse({ log: ctx.executor.readRunLog(base, taskId, runId) });
+    }
+    if (kind === "context") {
+      const context = ctx.executor.readRunContext(base, taskId, runId);
+      return jsonResponse({ context, hasContext: context !== null });
     }
     return jsonResponse(ctx.executor.readRunTrace(base, taskId, runId));
   }

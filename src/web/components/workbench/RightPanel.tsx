@@ -11,6 +11,7 @@ import {
   GitMerge,
   GitPullRequest,
   History,
+  Layers,
   RefreshCw,
   RotateCcw,
   TerminalSquare,
@@ -43,6 +44,7 @@ import { Spinner } from "../ui/spinner.tsx";
 import { Tabs, TabsList, TabsTab } from "../ui/tabs.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 import { ChecksTab } from "./ChecksTab.tsx";
+import { ContextTab } from "./ContextTab.tsx";
 import { PlanDocumentPreview } from "./PlanDocumentPreview.tsx";
 import { RunsTab } from "./RunsTab.tsx";
 import { TaskDiffView } from "./TaskDiffView.tsx";
@@ -331,6 +333,10 @@ export function RightPanel({
                 <span>Plan</span>
               </TabsTab>
             )}
+            <TabsTab value="context" data-testid="right-tab-context" className="text-xs">
+              <Layers className="size-3.5" />
+              <span>Context</span>
+            </TabsTab>
             <TabsTab value="terminal" data-testid="right-tab-terminal" className="text-xs">
               <TerminalSquare className="size-3.5" />
               <span>终端</span>
@@ -655,6 +661,17 @@ export function RightPanel({
                 />
               )}
             </div>
+          )}
+
+          {effectiveTab === "context" && (
+            <ContextTab
+              projectId={activeProjectId}
+              taskId={selectedTaskId}
+              state={state}
+              harnesses={harnesses}
+              modelVisibility={modelVisibility}
+              draftTarget={currentDraft.runnerOverride}
+            />
           )}
 
           {effectiveTab === "runs" && (

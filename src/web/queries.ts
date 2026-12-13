@@ -115,6 +115,7 @@ export function traceEventMayHaveChangedCode(event: RunTraceEvent): boolean {
 
 export interface ThrottledScheduler {
   schedule(key: string, fire: () => void): void;
+  flush(key: string, fire: () => void): void;
   dispose(): void;
 }
 
@@ -143,6 +144,15 @@ export function createThrottledScheduler(windowMs: number): ThrottledScheduler {
         }, Math.max(0, windowMs - elapsed)),
       };
       pending.set(key, entry);
+    },
+    flush(key, fire) {
+      const existing = pending.get(key);
+      if (existing) {
+        clearTimeout(existing.timer);
+        pending.delete(key);
+      }
+      lastFiredAt.set(key, Date.now());
+      fire();
     },
     dispose() {
       for (const { timer } of pending.values()) clearTimeout(timer);
@@ -216,9 +226,17 @@ export function useTaskFilesQuery(projectId: string | null, taskId: string | nul
   });
 }
 
+/** 短窗合并同一任务的突发 WS 失效事件（如 run.ended + pipeline.phase + task.updated）。 */
+export const WS_TASK_INVALIDATION_COALESCE_MS = 100;
+
 export function invalidateProjectTasks(projectId: string | null, taskId?: string | null): void {
-  void queryClient.invalidateQueries({ queryKey: ["tasks"] });
-  void queryClient.invalidateQueries({ queryKey: ["worktreeOverlaps"] });
+  if (projectId) {
+    void queryClient.invalidateQueries({ queryKey: ["tasks", projectId] });
+    void queryClient.invalidateQueries({ queryKey: qk.worktreeOverlaps(projectId) });
+  } else {
+    void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+    void queryClient.invalidateQueries({ queryKey: ["worktreeOverlaps"] });
+  }
   void queryClient.invalidateQueries({ queryKey: qk.hub });
   if (taskId) {
     if (projectId) {
@@ -230,6 +248,9 @@ export function invalidateProjectTasks(projectId: string | null, taskId?: string
           (query.queryKey[0] === "task" || query.queryKey[0] === "taskDiff") && query.queryKey[2] === taskId,
       });
     }
+  } else if (projectId) {
+    void queryClient.invalidateQueries({ queryKey: ["task", projectId] });
+    void queryClient.invalidateQueries({ queryKey: ["taskDiff", projectId] });
   } else {
     void queryClient.invalidateQueries({ queryKey: ["task"] });
     void queryClient.invalidateQueries({ queryKey: ["taskDiff"] });
@@ -242,11 +263,12 @@ export function invalidateProjectTasks(projectId: string | null, taskId?: string
  * together with the Diff panel itself (throttled by the caller).
  */
 function invalidateLiveTaskDiff(projectId: string | null, taskId: string): void {
-  void queryClient.invalidateQueries({ queryKey: ["tasks"] });
   if (projectId) {
+    void queryClient.invalidateQueries({ queryKey: ["tasks", projectId] });
     void queryClient.invalidateQueries({ queryKey: qk.task(projectId, taskId) });
     void queryClient.invalidateQueries({ queryKey: qk.taskDiff(projectId, taskId) });
   } else {
+    void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     void queryClient.invalidateQueries({
       predicate: (query) =>
         (query.queryKey[0] === "task" || query.queryKey[0] === "taskDiff") && query.queryKey[2] === taskId,
@@ -254,11 +276,36 @@ function invalidateLiveTaskDiff(projectId: string | null, taskId: string): void 
   }
 }
 
+export function createTaskInvalidationCoalescer(
+  invalidateFn: (projectId: string | null, taskId?: string | null) => void,
+  windowMs = WS_TASK_INVALIDATION_COALESCE_MS,
+): {
+  schedule(projectId: string | null, taskId?: string | null): void;
+  flush(projectId: string | null, taskId?: string | null): void;
+  dispose(): void;
+} {
+  const scheduler = createThrottledScheduler(windowMs);
+  return {
+    schedule(projectId, taskId) {
+      const key = `${projectId ?? "__all__"}::${taskId ?? "__all__"}`;
+      scheduler.schedule(key, () => invalidateFn(projectId, taskId));
+    },
+    flush(projectId, taskId) {
+      const key = `${projectId ?? "__all__"}::${taskId ?? "__all__"}`;
+      scheduler.flush(key, () => invalidateFn(projectId, taskId));
+    },
+    dispose() {
+      scheduler.dispose();
+    },
+  };
+}
+
 export function connectWorkbenchWs(): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   const diffRefresh = createThrottledScheduler(LIVE_DIFF_REFRESH_WINDOW_MS);
+  const taskInvalidation = createTaskInvalidationCoalescer(invalidateProjectTasks, WS_TASK_INVALIDATION_COALESCE_MS);
 
   const connect = () => {
     if (closed) return;
@@ -286,10 +333,12 @@ export function connectWorkbenchWs(): () => void {
       const store = useStreamStore.getState();
 
       switch (msg.type) {
-        case "run.started":
+        case "run.started": {
+          const startedProjectId = (msg.projectId as string | undefined) ?? null;
           if (msg.run) store.handleRunStarted(msg.run as LiveRunInfo, at);
-          void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+          void queryClient.invalidateQueries({ queryKey: startedProjectId ? ["tasks", startedProjectId] : ["tasks"] });
           break;
+        }
         case "run.ended": {
           const endedProjectId = (msg.projectId as string | undefined) ?? null;
           const endedTaskId = typeof msg.taskId === "string" ? msg.taskId : undefined;
@@ -324,7 +373,7 @@ export function connectWorkbenchWs(): () => void {
               }
             }
           }
-          invalidateProjectTasks(endedProjectId, endedTaskId);
+          taskInvalidation.schedule(endedProjectId, endedTaskId);
           break;
         }
         case "pipeline.phase": {
@@ -343,9 +392,9 @@ export function connectWorkbenchWs(): () => void {
             at,
           });
           // Per-check updates only touch the store; refreshing the detail on phase end
-          // picks up the released busy signal without a worktree inspection per check.
+          // picks up the released busy signal immediately without waiting on coalescing.
           if (phase === null) {
-            invalidateProjectTasks((msg.projectId as string | undefined) ?? null, msg.taskId);
+            taskInvalidation.flush((msg.projectId as string | undefined) ?? null, msg.taskId);
           }
           break;
         }
@@ -370,7 +419,8 @@ export function connectWorkbenchWs(): () => void {
           }
           break;
         }
-        case "elicitation.pending":
+        case "elicitation.pending": {
+          const elProjectId = (msg.item as PendingElicitationItem | undefined)?.projectId ?? (msg.projectId as string | undefined) ?? null;
           if (msg.item) {
             const item = msg.item as PendingElicitationItem;
             store.handleElicitationPending(item, at);
@@ -386,14 +436,17 @@ export function connectWorkbenchWs(): () => void {
               },
             );
           }
-          void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+          void queryClient.invalidateQueries({ queryKey: elProjectId ? ["tasks", elProjectId] : ["tasks"] });
           break;
-        case "elicitation.resolved":
+        }
+        case "elicitation.resolved": {
+          const elProjectId = (msg.projectId as string | undefined) ?? null;
           if (typeof msg.elicitationId === "string") {
             store.handleElicitationResolved(msg.elicitationId, at);
           }
-          void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+          void queryClient.invalidateQueries({ queryKey: elProjectId ? ["tasks", elProjectId] : ["tasks"] });
           break;
+        }
         case "task.attention": {
           if (typeof msg.taskId === "string" && typeof msg.title === "string") {
             const notice = buildAttentionNotification({
@@ -417,9 +470,26 @@ export function connectWorkbenchWs(): () => void {
         }
         case "task.updated":
         case "task.deleted":
-          invalidateProjectTasks((msg.projectId as string | undefined) ?? null, msg.taskId as string | undefined);
+          taskInvalidation.schedule(
+            (msg.projectId as string | undefined) ?? null,
+            typeof msg.taskId === "string" ? msg.taskId : undefined,
+          );
           break;
-        case "project.updated":
+        case "project.updated": {
+          const updatedProjectId = (msg.projectId as string | undefined) ?? null;
+          void queryClient.invalidateQueries({ queryKey: qk.hub });
+          if (updatedProjectId) {
+            void queryClient.invalidateQueries({ queryKey: qk.project(updatedProjectId) });
+            void queryClient.invalidateQueries({ queryKey: ["tasks", updatedProjectId] });
+            void queryClient.invalidateQueries({ queryKey: ["task", updatedProjectId] });
+            void queryClient.invalidateQueries({ queryKey: qk.worktreeOverlaps(updatedProjectId) });
+          } else {
+            void queryClient.invalidateQueries({ queryKey: ["project"] });
+            void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+            void queryClient.invalidateQueries({ queryKey: ["task"] });
+          }
+          break;
+        }
         case "hub.updated":
           void queryClient.invalidateQueries({ queryKey: qk.hub });
           void queryClient.invalidateQueries({ queryKey: ["project"] });
@@ -449,6 +519,7 @@ export function connectWorkbenchWs(): () => void {
   return () => {
     closed = true;
     diffRefresh.dispose();
+    taskInvalidation.dispose();
     if (reconnectTimer) clearTimeout(reconnectTimer);
     ws?.close();
   };

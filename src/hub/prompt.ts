@@ -5,6 +5,7 @@ import { loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskPlanPath } from "../core/task_store.ts";
 import {
   type AttachmentMeta,
+  type HandoffSectionMetric,
   type OutputLanguage,
   type ProviderSessionCursor,
   type ReviewFinding,
@@ -22,14 +23,62 @@ import {
 } from "../core/types.ts";
 import { clipHeadTailUtf8, sanitizeOutput } from "../core/validate.ts";
 import {
-  buildHotBriefSections,
+  buildHotBriefEntries,
   computePlanHash,
   digestMessagesFairly,
   shouldInlinePlan,
   sliceMessagesAfterCompaction,
+  type BuiltPromptSectionEntry,
   type ExternalCodeChangeReport,
   type WorkspaceSignalSummary,
 } from "./context_brief.ts";
+
+export interface BuiltPromptWithMetrics {
+  prompt: string;
+  sections: HandoffSectionMetric[];
+  truncatedSections: string[];
+}
+
+function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPromptWithMetrics {
+  const sections: HandoffSectionMetric[] = [];
+  const truncatedSections: string[] = [];
+  for (const entry of entries) {
+    const finalBytes = Buffer.byteLength(entry.text, "utf8");
+    sections.push({
+      key: entry.key,
+      label: entry.label,
+      priority: entry.priority,
+      rawBytes: Math.max(entry.rawBytes, finalBytes),
+      finalBytes,
+      estTokens: Math.ceil(finalBytes / 4),
+      truncated: entry.truncated,
+    });
+    if (entry.truncated) truncatedSections.push(entry.key);
+  }
+  return {
+    prompt: entries.map((e) => e.text).join("\n\n"),
+    sections,
+    truncatedSections,
+  };
+}
+
+function makeSectionEntry(
+  key: string,
+  label: string,
+  priority: number,
+  text: string,
+  opts: { rawBytes?: number; truncated?: boolean } = {},
+): BuiltPromptSectionEntry {
+  const finalBytes = Buffer.byteLength(text, "utf8");
+  return {
+    key,
+    label,
+    priority,
+    text,
+    rawBytes: opts.rawBytes ?? finalBytes,
+    truncated: opts.truncated ?? false,
+  };
+}
 
 function languageDirective(lang?: OutputLanguage): string {
   if (lang === "en") return "Respond in English.";
@@ -100,7 +149,7 @@ function buildRolePrefix(input: {
   ].join("\n");
 }
 
-export function buildTurnPrompt(input: {
+export function buildTurnPromptWithMetrics(input: {
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -120,8 +169,8 @@ export function buildTurnPrompt(input: {
   outputLanguage?: OutputLanguage;
   /** Exclude the just-appended user message from history delta when building prompt. */
   excludeMessageId?: string;
-}): string {
-  const sections: string[] = [];
+}): BuiltPromptWithMetrics {
+  const entries: BuiltPromptSectionEntry[] = [];
   const planFile = taskPlanPath(input.projectRoot, input.task.id);
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
 
@@ -133,10 +182,15 @@ export function buildTurnPrompt(input: {
     const cursor = input.cursor;
     // 1. Mode transition delta (0 bytes when unchanged).
     if (!cursor?.lastSyncedMode || cursor.lastSyncedMode !== input.mode) {
-      sections.push(
-        input.mode === "plan"
-          ? `[Mode Switched -> Plan] Repository source and Git metadata are now read-only; write any plan updates to \`${planFile}\`. ${languageDirective(input.outputLanguage)}`
-          : `[Mode Switched -> Auto] Full worktree write access is now enabled in \`${input.codeRoot}\`; implement cleanly and never run \`git push\`. ${languageDirective(input.outputLanguage)}`,
+      entries.push(
+        makeSectionEntry(
+          "mode_switch",
+          "模式切换提示",
+          1,
+          input.mode === "plan"
+            ? `[Mode Switched -> Plan] Repository source and Git metadata are now read-only; write any plan updates to \`${planFile}\`. ${languageDirective(input.outputLanguage)}`
+            : `[Mode Switched -> Auto] Full worktree write access is now enabled in \`${input.codeRoot}\`; implement cleanly and never run \`git push\`. ${languageDirective(input.outputLanguage)}`,
+        ),
       );
     }
 
@@ -145,21 +199,43 @@ export function buildTurnPrompt(input: {
     const hasTrackedPlanHash = cursor !== undefined && cursor.lastSyncedPlanHash !== undefined;
     if (hasTrackedPlanHash && currentPlanHash !== cursor.lastSyncedPlanHash) {
       if (currentPlanHash === null) {
-        sections.push(`[Plan Removed] \`${planFile}\` was removed since your last turn.`);
+        entries.push(
+          makeSectionEntry("plan_delta", "技术方案变更（已移除）", 2, `[Plan Removed] \`${planFile}\` was removed since your last turn.`),
+        );
       } else if (planContent && shouldInlinePlan(planContent)) {
-        sections.push(`[Plan Updated] \`${planFile}\` changed since your last turn:\n\n${planContent.trim()}`);
+        entries.push(
+          makeSectionEntry(
+            "plan_delta",
+            "技术方案变更（内联）",
+            2,
+            `[Plan Updated] \`${planFile}\` changed since your last turn:\n\n${planContent.trim()}`,
+          ),
+        );
       } else {
-        sections.push(`[Plan Updated] \`${planFile}\` changed since your last turn. Re-read it before editing.`);
+        entries.push(
+          makeSectionEntry(
+            "plan_delta",
+            "技术方案变更（指针）",
+            2,
+            `[Plan Updated] \`${planFile}\` changed since your last turn. Re-read it before editing.`,
+            { rawBytes: planContent ? Buffer.byteLength(planContent, "utf8") : undefined, truncated: true },
+          ),
+        );
       }
     }
 
     // 3. External workspace code change delta (protects A -> B(edit) -> A against stale file memory).
     if (input.externalCodeChanges?.changed) {
       const fileList = input.externalCodeChanges.files;
-      sections.push(
-        fileList.length > 0
-          ? `[Workspace Modified Externally] Files changed outside your session since your last turn (re-read before editing): ${fileList.join(", ")}`
-          : `[Workspace Modified Externally] Files in \`${input.codeRoot}\` changed outside your session since your last turn; re-check modified files before editing.`,
+      entries.push(
+        makeSectionEntry(
+          "external_code_changes",
+          "外部工作区改动提醒",
+          3,
+          fileList.length > 0
+            ? `[Workspace Modified Externally] Files changed outside your session since your last turn (re-read before editing): ${fileList.join(", ")}`
+            : `[Workspace Modified Externally] Files in \`${input.codeRoot}\` changed outside your session since your last turn; re-check modified files before editing.`,
+        ),
       );
     }
 
@@ -168,22 +244,31 @@ export function buildTurnPrompt(input: {
     const afterId = input.lastSyncedMessageId ?? cursor?.lastSyncedMessageId;
     const delta = formatRecentHistory(postCompact, afterId, 6_000);
     if (delta) {
-      sections.push(`### New Conversation Context Since Your Last Turn\n${delta}`);
+      entries.push(
+        makeSectionEntry("conversation_delta", "新增对话增量", 4, `### New Conversation Context Since Your Last Turn\n${delta}`, {
+          truncated: delta.length >= 5_900,
+        }),
+      );
     }
   } else {
     // first_run / fresh_handoff: static role prefix + thin Hot Brief (~1.5KB-3KB).
-    sections.push(
-      buildRolePrefix({
-        taskId: input.task.id,
-        codeRoot: input.codeRoot,
-        planFile,
-        mode: input.mode,
-        outputLanguage: input.outputLanguage,
-      }),
+    entries.push(
+      makeSectionEntry(
+        "role_prefix",
+        "角色与工作区指令",
+        0,
+        buildRolePrefix({
+          taskId: input.task.id,
+          codeRoot: input.codeRoot,
+          planFile,
+          mode: input.mode,
+          outputLanguage: input.outputLanguage,
+        }),
+      ),
     );
 
-    sections.push(
-      ...buildHotBriefSections({
+    entries.push(
+      ...buildHotBriefEntries({
         projectRoot: input.projectRoot,
         task: input.task,
         handoffMode: input.handoffMode,
@@ -197,26 +282,36 @@ export function buildTurnPrompt(input: {
   if (input.skillName) {
     const loaded = loadSkillPromptContent(input.projectRoot, input.skillName);
     if (loaded) {
-      sections.push(`### Active Skill: ${loaded.skill.name}\n${clipHeadTailUtf8(loaded.content, 8000, 4000).text}`);
+      const clipped = clipHeadTailUtf8(loaded.content, 8000, 4000);
+      entries.push(
+        makeSectionEntry("active_skill", `Skill (${loaded.skill.name})`, 5, `### Active Skill: ${loaded.skill.name}\n${clipped.text}`, {
+          rawBytes: Buffer.byteLength(loaded.content, "utf8"),
+          truncated: clipped.truncated,
+        }),
+      );
     }
   }
 
   // References & Attachments.
   const mentionBlock = formatMentions(input.mentions);
-  if (mentionBlock) sections.push(mentionBlock);
+  if (mentionBlock) entries.push(makeSectionEntry("mentions", "引用文件 (@)", 6, mentionBlock));
   const attachBlock = formatAttachments(input.projectRoot, input.task.id, input.attachments);
-  if (attachBlock) sections.push(attachBlock);
+  if (attachBlock) entries.push(makeSectionEntry("attachments", "附件列表", 7, attachBlock));
 
   // Dynamic user message at the tail.
-  if (sections.length === 0) {
-    return input.userText;
+  if (entries.length === 0) {
+    return finalizePromptSections([makeSectionEntry("user_message", "当前用户消息", 8, input.userText)]);
   }
-  sections.push(`### User Message\n${input.userText}`);
+  entries.push(makeSectionEntry("user_message", "当前用户消息", 8, `### User Message\n${input.userText}`));
 
-  return sections.join("\n\n");
+  return finalizePromptSections(entries);
 }
 
-export function buildHealPrompt(input: {
+export function buildTurnPrompt(input: Parameters<typeof buildTurnPromptWithMetrics>[0]): string {
+  return buildTurnPromptWithMetrics(input).prompt;
+}
+
+export function buildHealPromptWithMetrics(input: {
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -225,18 +320,22 @@ export function buildHealPrompt(input: {
   handoffMode: RunHandoffMode;
   workspace?: WorkspaceSignalSummary;
   outputLanguage?: OutputLanguage;
-}): string {
+}): BuiltPromptWithMetrics {
   const failed = input.checks.results.filter((r) => !r.passed && !r.skipped);
   const checksDir = taskChecksDir(input.projectRoot, input.task.id);
+  let clippedAny = false;
+  let rawFailBytes = 0;
   const failureBlocks = failed
     .map((r) => {
-      const clipped = clipHeadTailUtf8(r.outputPreview, 1500, 2500).text;
+      rawFailBytes += Buffer.byteLength(r.outputPreview, "utf8");
+      const clipped = clipHeadTailUtf8(r.outputPreview, 1500, 2500);
+      if (clipped.truncated) clippedAny = true;
       const fullLogPath = r.logPath ? path.join(checksDir, path.basename(r.logPath)) : null;
       return [
         `#### Failed Check: ${r.name} (\`${r.command}\`)`,
         `- Exit code: ${r.timedOut ? "TIMEOUT" : String(r.exitCode ?? "unknown")}${fullLogPath ? ` · Full log: \`${fullLogPath}\`` : ""}`,
         "```text",
-        clipped || "(no output)",
+        clipped.text || "(no output)",
         "```",
       ].join("\n");
     })
@@ -247,16 +346,23 @@ export function buildHealPrompt(input: {
       ? "This is retry attempt #2 in a fresh session. Step back, re-examine root causes from scratch, and avoid repeating the previous fix."
       : "Fix the root cause cleanly without weakening or skipping assertions, then re-verify.";
 
-  const sections: string[] = [
-    `Automatic project checks failed after recent edits in task \`${input.task.id}\` (\`${input.codeRoot}\`).`,
-    strategyNote,
-    languageDirective(input.outputLanguage),
+  const entries: BuiltPromptSectionEntry[] = [
+    makeSectionEntry(
+      "heal_directive",
+      "自动修复指令",
+      0,
+      [
+        `Automatic project checks failed after recent edits in task \`${input.task.id}\` (\`${input.codeRoot}\`).`,
+        strategyNote,
+        languageDirective(input.outputLanguage),
+      ].join("\n\n"),
+    ),
   ];
 
   // Attempt #2 (or any fresh_handoff heal) gets the thin Hot Brief so it never flies blind.
   if (input.handoffMode !== "native_resume") {
-    sections.push(
-      ...buildHotBriefSections({
+    entries.push(
+      ...buildHotBriefEntries({
         projectRoot: input.projectRoot,
         task: input.task,
         handoffMode: "fresh_handoff",
@@ -265,11 +371,22 @@ export function buildHealPrompt(input: {
     );
   }
 
-  sections.push(failureBlocks);
-  return sections.filter(Boolean).join("\n\n");
+  if (failureBlocks) {
+    entries.push(
+      makeSectionEntry("failed_checks", "失败 Checks 日志", 5, failureBlocks, {
+        rawBytes: Math.max(rawFailBytes, Buffer.byteLength(failureBlocks, "utf8")),
+        truncated: clippedAny,
+      }),
+    );
+  }
+  return finalizePromptSections(entries);
 }
 
-export function buildReviewPrompt(input: {
+export function buildHealPrompt(input: Parameters<typeof buildHealPromptWithMetrics>[0]): string {
+  return buildHealPromptWithMetrics(input).prompt;
+}
+
+export function buildReviewPromptWithMetrics(input: {
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -279,9 +396,9 @@ export function buildReviewPrompt(input: {
   codeTreeHash: string | null;
   userFocus?: string;
   outputLanguage?: OutputLanguage;
-}): string {
+}): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const clippedDiff = clipHeadTailUtf8(input.diffText || "(no diff)", 24_000, 12_000).text;
+  const diffClipped = clipHeadTailUtf8(input.diffText || "(no diff)", 24_000, 12_000);
   const userRequests = input.task.messages.filter(isUserRequest);
   const originalRequest = userRequests[0];
   const recentRequests = userRequests
@@ -289,69 +406,128 @@ export function buildReviewPrompt(input: {
     .map((m) => clipHeadTailUtf8(m.text, 3000, 2000).text);
   const checks = input.task.latestChecks;
 
-  const sections: string[] = [
-    [
-      `You are an independent heterogeneous **Code Reviewer** inspecting Workbench task \`${input.task.id}\` ("${input.task.title}").`,
-      `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
-      `- Focus on real bugs, regressions, security issues, missing edge cases, and test validity. Avoid nitpicks.`,
-      `- Trace confirmed issues through related callers and edge cases. A pre-existing issue that this task does not make worse must not affect the verdict.`,
-      `- Recheck previous findings against the current code. For each remaining finding, give a concrete condition and observable impact.`,
-      `- ${languageDirective(input.outputLanguage)}`,
-    ].join("\n"),
+  const entries: BuiltPromptSectionEntry[] = [
+    makeSectionEntry(
+      "review_role",
+      "审查角色指令",
+      0,
+      [
+        `You are an independent heterogeneous **Code Reviewer** inspecting Workbench task \`${input.task.id}\` ("${input.task.title}").`,
+        `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
+        `- Focus on real bugs, regressions, security issues, missing edge cases, and test validity. Avoid nitpicks.`,
+        `- Trace confirmed issues through related callers and edge cases. A pre-existing issue that this task does not make worse must not affect the verdict.`,
+        `- Recheck previous findings against the current code. For each remaining finding, give a concrete condition and observable impact.`,
+        `- ${languageDirective(input.outputLanguage)}`,
+      ].join("\n"),
+    ),
   ];
 
-  if (originalRequest) sections.push(formatOriginalRequest(originalRequest));
+  if (originalRequest) {
+    entries.push(makeSectionEntry("original_request", "原始需求", 1, formatOriginalRequest(originalRequest)));
+  }
   if (recentRequests.length) {
-    sections.push(`### Recent User Clarifications and Fix Requests\n${recentRequests.join("\n\n---\n\n")}`);
+    entries.push(
+      makeSectionEntry(
+        "recent_requests",
+        "近期澄清与修改要求",
+        2,
+        `### Recent User Clarifications and Fix Requests\n${recentRequests.join("\n\n---\n\n")}`,
+      ),
+    );
   }
   if (planContent?.trim()) {
-    sections.push(`### Task Plan\n${clipHeadTailUtf8(planContent.trim(), 4000, 1500).text}`);
+    const planClipped = clipHeadTailUtf8(planContent.trim(), 4000, 1500);
+    entries.push(
+      makeSectionEntry("plan", "技术方案 (plan.md)", 3, `### Task Plan\n${planClipped.text}`, {
+        rawBytes: Buffer.byteLength(planContent.trim(), "utf8"),
+        truncated: planClipped.truncated,
+      }),
+    );
   }
   if (input.userFocus?.trim()) {
-    sections.push(`### Specific Review Request\n${input.userFocus.trim()}`);
+    entries.push(makeSectionEntry("user_focus", "指定审查重点", 4, `### Specific Review Request\n${input.userFocus.trim()}`));
   }
   const previousFindings = input.task.latestReview?.findings;
   if (previousFindings?.length) {
-    sections.push(`### Previous Findings to Recheck\n${previousFindings.map((f) => `- ${f.title}`).join("\n")}`);
-  }
-  if (input.codeTreeHash && checks?.codeTreeHash === input.codeTreeHash) {
-    sections.push(
-      `### Checks on This Code Snapshot (not proof of coverage)\n${checks.results.map((r) => `- ${r.name}: ${r.passed ? "passed" : "failed"}`).join("\n")}`,
+    entries.push(
+      makeSectionEntry(
+        "previous_findings",
+        "上一轮审查项",
+        5,
+        `### Previous Findings to Recheck\n${previousFindings.map((f) => `- ${f.title}`).join("\n")}`,
+      ),
     );
   }
-  sections.push(
-    `### Changed Files (${input.changedFiles.length})\n${input.changedFiles.slice(0, 60).map((f) => `- \`${f}\``).join("\n") || "(none)"}`,
+  if (input.codeTreeHash && checks?.codeTreeHash === input.codeTreeHash) {
+    entries.push(
+      makeSectionEntry(
+        "checks_snapshot",
+        "当前快照 Checks 结果",
+        6,
+        `### Checks on This Code Snapshot (not proof of coverage)\n${checks.results
+          .map((r) => `- ${r.name}: ${r.skipped ? "skipped" : r.cancelled ? "cancelled" : r.timedOut ? "timed_out" : r.passed ? "passed" : "failed"}`)
+          .join("\n")}`,
+      ),
+    );
+  }
+  entries.push(
+    makeSectionEntry(
+      "changed_files",
+      `变更文件清单 (${input.changedFiles.length})`,
+      7,
+      `### Changed Files (${input.changedFiles.length})\n${input.changedFiles.slice(0, 60).map((f) => `- \`${f}\``).join("\n") || "(none)"}`,
+      { truncated: input.changedFiles.length > 60 },
+    ),
   );
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
-  sections.push(`### Worktree Diff${baseline}\n\`\`\`diff\n${clippedDiff}\n\`\`\``);
-  sections.push(
-    [
-      "### Output Format",
-      "Provide a concise review in Markdown, followed by a fenced `workbench-review` JSON block:",
-      "```workbench-review",
-      JSON.stringify(
-        {
-          verdict: "pass | concern | block",
-          summary: "One-line conclusion",
-          findings: [
-            {
-              id: "F-1",
-              severity: "high | medium | low",
-              title: "Short issue title",
-              detail: "Why it matters",
-              files: ["path/to/file.ts"],
-              suggestion: "How to fix",
-            },
-          ],
-        },
-        null,
-        2,
-      ),
-      "```",
-    ].join("\n"),
+  entries.push(
+    makeSectionEntry(
+      "worktree_diff",
+      "Worktree Diff",
+      8,
+      `### Worktree Diff${baseline}\n\`\`\`diff\n${diffClipped.text}\n\`\`\``,
+      {
+        rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
+        truncated: diffClipped.truncated,
+      },
+    ),
   );
+  entries.push(
+    makeSectionEntry(
+      "output_format",
+      "输出格式约束",
+      9,
+      [
+        "### Output Format",
+        "Provide a concise review in Markdown, followed by a fenced `workbench-review` JSON block:",
+        "```workbench-review",
+        JSON.stringify(
+          {
+            verdict: "pass | concern | block",
+            summary: "One-line conclusion",
+            findings: [
+              {
+                id: "F-1",
+                severity: "high | medium | low",
+                title: "Short issue title",
+                detail: "Why it matters",
+                files: ["path/to/file.ts"],
+                suggestion: "How to fix",
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "```",
+      ].join("\n"),
+    ),
+  );
+  return finalizePromptSections(entries);
+}
 
-  return sections.join("\n\n");
+export function buildReviewPrompt(input: Parameters<typeof buildReviewPromptWithMetrics>[0]): string {
+  return buildReviewPromptWithMetrics(input).prompt;
 }
 
 export function parseReviewReportFromReply(input: {

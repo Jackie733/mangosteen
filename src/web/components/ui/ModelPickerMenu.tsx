@@ -27,12 +27,19 @@ function tierTone(tier: string): string {
   return "bg-zinc-500/10 text-zinc-500 dark:text-zinc-400";
 }
 
+function formatCooldownRemaining(until: number, now: number): string {
+  const sec = Math.max(1, Math.ceil((until - now) / 1000));
+  if (sec < 60) return `${sec}s`;
+  return `${Math.ceil(sec / 60)}m`;
+}
+
 function ModelPickerRow({
   option,
   selected,
   favorite,
   showHarness,
   activeCount = 0,
+  cooldownUntil,
   testIdPrefix,
   onSelect,
   onToggleFavorite,
@@ -42,6 +49,7 @@ function ModelPickerRow({
   favorite: boolean;
   showHarness: boolean;
   activeCount?: number;
+  cooldownUntil?: number;
   testIdPrefix: string;
   onSelect: () => void;
   onToggleFavorite: () => void;
@@ -77,6 +85,16 @@ function ModelPickerRow({
           )}
         </div>
         <span className="flex shrink-0 items-center gap-1">
+          {cooldownUntil && cooldownUntil > Date.now() && (
+            <Badge
+              size="sm"
+              variant="error"
+              data-testid={`${testIdPrefix}-cooldown-${option.key}`}
+              title={`该模型或所属订阅池处于限流冷却中（约剩余 ${formatCooldownRemaining(cooldownUntil, Date.now())}）`}
+            >
+              冷却 {formatCooldownRemaining(cooldownUntil, Date.now())}
+            </Badge>
+          )}
           {activeCount > 0 && (
             <Badge
               size="sm"
@@ -135,6 +153,7 @@ export function ModelPickerMenu({
   emptyText = "未找到匹配的模型",
   filtered = false,
   activeCountByOptionKey,
+  cooldownUntilByOptionKey,
   onManageModels,
 }: {
   options: RunnerModelOption[];
@@ -144,6 +163,7 @@ export function ModelPickerMenu({
   emptyText?: string;
   filtered?: boolean;
   activeCountByOptionKey?: Record<string, number>;
+  cooldownUntilByOptionKey?: Record<string, number>;
   onManageModels?: () => void;
 }) {
   const favorites = useModelFavoritesStore((state) => state.favorites);
@@ -222,6 +242,7 @@ export function ModelPickerMenu({
                   favorite
                   showHarness
                   activeCount={activeCountByOptionKey?.[option.key] ?? 0}
+                  cooldownUntil={cooldownUntilByOptionKey?.[option.key]}
                   testIdPrefix={testIdPrefix}
                   onSelect={() => onSelect(option)}
                   onToggleFavorite={() => toggleAndKeepFocus(option.key)}
@@ -242,6 +263,7 @@ export function ModelPickerMenu({
                   favorite={favoriteSet.has(option.key)}
                   showHarness={false}
                   activeCount={activeCountByOptionKey?.[option.key] ?? 0}
+                  cooldownUntil={cooldownUntilByOptionKey?.[option.key]}
                   testIdPrefix={testIdPrefix}
                   onSelect={() => onSelect(option)}
                   onToggleFavorite={() => toggleAndKeepFocus(option.key)}

@@ -556,18 +556,28 @@ export function buildLivingHandoffMarkdown(input: {
   return clipHeadTailUtf8(sections.join("\n\n"), LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
 }
 
+export interface BuiltPromptSectionEntry {
+  key: string;
+  label: string;
+  priority: number;
+  text: string;
+  rawBytes: number;
+  truncated: boolean;
+}
+
 /**
- * Builds the thin ~1.5KB-3KB Hot Brief sections injected on `first_run` / `fresh_handoff` / `heal#2`.
+ * Builds the thin ~1.5KB-3KB Hot Brief entries with exact byte/truncation metadata
+ * injected on `first_run` / `fresh_handoff` / `heal#2`.
  */
-export function buildHotBriefSections(input: {
+export function buildHotBriefEntries(input: {
   projectRoot: string;
   task: TaskState;
   handoffMode: "first_run" | "fresh_handoff";
   excludeMessageId?: string;
   workspace?: WorkspaceSignalSummary;
-}): string[] {
+}): BuiltPromptSectionEntry[] {
   const { projectRoot, task } = input;
-  const sections: string[] = [];
+  const entries: BuiltPromptSectionEntry[] = [];
   const planFile = taskPlanPath(projectRoot, task.id);
   const planContent = readTaskPlanMarkdown(projectRoot, task.id);
   const handoffFile = taskHandoffPath(projectRoot, task.id);
@@ -581,22 +591,47 @@ export function buildHotBriefSections(input: {
   const originalRequest = nonCompactPrior.find(isOriginalUserRequest);
   if (originalRequest) {
     const trimmed = originalRequest.text.trim();
-    if (trimmed.length <= 1_500) {
-      sections.push(`### Original Task Request\n${trimmed}`);
-    } else {
-      sections.push(
-        `### Original Task Request\n${trimmed.slice(0, 1_200)}…\n> Full original request archived in \`${handoffFile}\`.`,
-      );
-    }
+    const truncated = trimmed.length > 1_500;
+    const text = truncated
+      ? `### Original Task Request\n${trimmed.slice(0, 1_200)}…\n> Full original request archived in \`${handoffFile}\`.`
+      : `### Original Task Request\n${trimmed}`;
+    entries.push({
+      key: "original_request",
+      label: "原始需求锚点",
+      priority: 1,
+      text,
+      rawBytes: Buffer.byteLength(`### Original Task Request\n${trimmed}`, "utf8"),
+      truncated,
+    });
   }
 
   // 2. Plan.md smart split (<=120 lines && <=4,000 chars inline, else H1-H3 outline + pointer).
   const planSection = formatPlanBriefSection(planFile, planContent);
-  if (planSection) sections.push(planSection);
+  if (planSection && planContent) {
+    const inlined = shouldInlinePlan(planContent);
+    entries.push({
+      key: "plan",
+      label: inlined ? "技术方案 (plan.md 全文)" : "技术方案 (plan.md 大纲)",
+      priority: 2,
+      text: planSection,
+      rawBytes: Buffer.byteLength(planContent.trim(), "utf8"),
+      truncated: !inlined,
+    });
+  }
 
   // 3. Real Worktree & Verification Status (modified files + failing check logs + open review verdicts).
   const wsSection = formatWorkspaceStatusSection(projectRoot, task, input.workspace);
-  if (wsSection) sections.push(wsSection);
+  if (wsSection) {
+    const changedLen = input.workspace?.changedFiles?.length ?? 0;
+    entries.push({
+      key: "workspace_status",
+      label: "工作区与验证信号",
+      priority: 3,
+      text: wsSection,
+      rawBytes: Buffer.byteLength(wsSection, "utf8"),
+      truncated: changedLen > MAX_MODIFIED_FILES_LISTED,
+    });
+  }
 
   // 4. Prior context pointer + recent post-compaction turns (fresh_handoff only).
   if (input.handoffMode === "fresh_handoff") {
@@ -609,22 +644,53 @@ export function buildHotBriefSections(input: {
       Boolean(task.compactedSummary) || recentCandidates.length > recentSlice.length || fs.existsSync(handoffFile);
 
     const priorLines: string[] = [];
+    let rawPriorBytes = 0;
+    let truncated = recentCandidates.length > recentSlice.length;
+
     if (hasOlderHistory) {
       priorLines.push(
         `Detailed prior history, earlier decisions, and check/review context are archived at \`${handoffFile}\` (read it if you need deeper background).`,
       );
     }
     if (task.compactedSummary?.trim()) {
-      const compactSnippet = clipHeadTailUtf8(task.compactedSummary.trim(), 900, 300).text;
-      priorLines.push(`#### Compacted Context\n${compactSnippet}`);
+      const rawCompact = task.compactedSummary.trim();
+      rawPriorBytes += Buffer.byteLength(rawCompact, "utf8");
+      const clipped = clipHeadTailUtf8(rawCompact, 900, 300);
+      if (clipped.truncated) truncated = true;
+      priorLines.push(`#### Compacted Context\n${clipped.text}`);
     }
     if (recentSlice.length > 0) {
-      priorLines.push(`#### Recent Turns\n${digestMessagesFairly(recentSlice, HOT_BRIEF_RECENT_BUDGET_CHARS)}`);
+      const rawRecent = recentSlice.map((m) => m.text).join("\n");
+      rawPriorBytes += Buffer.byteLength(rawRecent, "utf8");
+      const digested = digestMessagesFairly(recentSlice, HOT_BRIEF_RECENT_BUDGET_CHARS);
+      if (rawRecent.length > HOT_BRIEF_RECENT_BUDGET_CHARS) truncated = true;
+      priorLines.push(`#### Recent Turns\n${digested}`);
     }
     if (priorLines.length > 0) {
-      sections.push(`### Prior Context\n${priorLines.join("\n\n")}`);
+      const text = `### Prior Context\n${priorLines.join("\n\n")}`;
+      entries.push({
+        key: "prior_context",
+        label: "交接摘要与近期对话",
+        priority: 4,
+        text,
+        rawBytes: Math.max(rawPriorBytes, Buffer.byteLength(text, "utf8")),
+        truncated,
+      });
     }
   }
 
-  return sections;
+  return entries;
+}
+
+/**
+ * Builds the thin ~1.5KB-3KB Hot Brief sections injected on `first_run` / `fresh_handoff` / `heal#2`.
+ */
+export function buildHotBriefSections(input: {
+  projectRoot: string;
+  task: TaskState;
+  handoffMode: "first_run" | "fresh_handoff";
+  excludeMessageId?: string;
+  workspace?: WorkspaceSignalSummary;
+}): string[] {
+  return buildHotBriefEntries(input).map((entry) => entry.text);
 }

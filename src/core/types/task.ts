@@ -61,7 +61,7 @@ export interface TaskMessageStepSummary {
   totalTools: number;
 }
 
-export const CHECK_OUTCOMES = ["passed", "failed", "skipped", "timed_out"] as const;
+export const CHECK_OUTCOMES = ["passed", "failed", "skipped", "timed_out", "cancelled"] as const;
 export type CheckOutcome = (typeof CHECK_OUTCOMES)[number];
 
 export interface TaskCheckResult {
@@ -73,6 +73,7 @@ export interface TaskCheckResult {
   outcome?: CheckOutcome;
   skipped?: boolean;
   skipReason?: string;
+  cancelled?: boolean;
   exitCode: number | null;
   timedOut: boolean;
   durationMs: number;

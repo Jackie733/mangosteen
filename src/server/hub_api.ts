@@ -221,6 +221,8 @@ export function createHubApiHandler(context: HubApiContext) {
           projectId: findProjectId(cfg, item.root),
         })),
         cooldownCount: telemetry.activeCooldowns.length,
+        activeCooldowns: telemetry.activeCooldowns,
+        poolCooldowns: telemetry.poolCooldowns,
       });
     }
 

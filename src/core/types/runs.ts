@@ -133,6 +133,7 @@ export interface RunContextSnapshot {
   action: AgentAction;
   capturedAt: number;
   handoffMode: RunHandoffMode;
+  handoffReason?: string;
   parentRunId?: string;
   resumedSessionId?: string;
   dispatchReason: RunDispatchReason;
@@ -336,6 +337,17 @@ export type RunTraceEvent =
       errorSummary?: string;
     };
 
+export const RUN_FAILURE_CATEGORIES = [
+  "rate_limit",
+  "quota_exhausted",
+  "hub_interrupted",
+  "timeout",
+  "context_overflow",
+  "infra_error",
+  "execution_error",
+] as const;
+export type RunFailureCategory = (typeof RUN_FAILURE_CATEGORIES)[number];
+
 export interface AgentRunRecord {
   id: string;
   taskId: string;
@@ -354,6 +366,7 @@ export interface AgentRunRecord {
   exitCode: number | null;
   durationMs: number;
   rateLimited?: boolean;
+  failureCategory?: RunFailureCategory;
   errorSummary?: string;
   logPath: string;
   quotaPool?: string;

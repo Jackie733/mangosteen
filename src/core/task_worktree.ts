@@ -627,12 +627,126 @@ export async function listTaskChangedFiles(projectRoot: string, taskId: string):
   return inspection.changedFiles ?? [];
 }
 
+const MAX_OVERLAP_SCAN_CONCURRENCY = 4;
+const MAX_OVERLAP_FILES_CACHE = 256;
+
+interface OverlapFilesCacheEntry {
+  signature: string;
+  files: string[];
+}
+
+const overlapFilesCache = new Map<string, OverlapFilesCacheEntry>();
+
+function setOverlapCache(key: string, entry: OverlapFilesCacheEntry): void {
+  overlapFilesCache.delete(key);
+  overlapFilesCache.set(key, entry);
+  while (overlapFilesCache.size > MAX_OVERLAP_FILES_CACHE) {
+    const oldest = overlapFilesCache.keys().next().value as string | undefined;
+    if (!oldest) break;
+    overlapFilesCache.delete(oldest);
+  }
+}
+
+/**
+ * Lightweight path-only worktree scanner used by overlap detection:
+ * skips commit counts and untracked file line counting, and caches exact
+ * changed-file lists keyed by (HEAD, baseRef, porcelain status) so unchanged
+ * worktrees avoid redundant diff scans without risking stale reads.
+ */
+async function listTaskOverlapFilesFast(projectRoot: string, taskId: string): Promise<string[]> {
+  const base = canonicalRoot(projectRoot);
+  const state = readTaskState(base, taskId);
+  const wt = state.worktree;
+  if (!wt.enabled || !wt.path || !fs.existsSync(wt.path)) return [];
+  const codeRoot = canonicalRoot(wt.path);
+
+  const baseRef = wt.baseBranch ? `refs/heads/${wt.baseBranch}` : null;
+  const [headRes, baseRes, statusRes] = await Promise.all([
+    execGit(codeRoot, ["rev-parse", "--verify", "HEAD"]).catch(() => null),
+    baseRef ? execGit(codeRoot, ["rev-parse", "--verify", baseRef]).catch(() => null) : Promise.resolve(null),
+    execGit(codeRoot, ["status", "--porcelain", "-uall", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"]).catch(
+      () => null,
+    ),
+  ]);
+
+  if (!headRes || headRes.code !== 0 || !statusRes || statusRes.code !== 0) {
+    const fallback = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+    return fallback.changedFiles ?? [];
+  }
+
+  const head = headRes.stdout.toString("utf8").trim();
+  const baseTip = baseRes && baseRes.code === 0 ? baseRes.stdout.toString("utf8").trim() : (wt.baseHead ?? "");
+  const statusOut = statusRes.stdout.toString("utf8");
+
+  const isClean = !statusOut.trim();
+
+  // Fast zero-change path: clean working tree at base tip has no changed files.
+  if (isClean && baseTip && head === baseTip) {
+    return [];
+  }
+
+  const cacheKey = `${base}::${taskId}`;
+  const cleanSig = isClean
+    ? createHash("sha256").update(`${head}\0${baseTip}\0${wt.baseHead ?? ""}`).digest("hex").slice(0, 24)
+    : null;
+  if (cleanSig) {
+    const cached = overlapFilesCache.get(cacheKey);
+    if (cached && cached.signature === cleanSig) {
+      return cached.files;
+    }
+  }
+
+  const baseHead = await taskComparisonBaseAsync(codeRoot, wt);
+  const diffArgs = baseHead
+    ? ["diff", "--name-only", baseHead, "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"]
+    : ["diff", "--name-only", "HEAD", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"];
+  const untrackedArgs = [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    "--",
+    ".",
+    ":(exclude).workbench",
+    ":(exclude).omp/workbench",
+  ];
+
+  const [diffRes, untrackedRes] = await Promise.all([
+    execGit(codeRoot, diffArgs).catch(() => null),
+    execGit(codeRoot, untrackedArgs).catch(() => null),
+  ]);
+
+  const touched = new Set<string>();
+  if (diffRes && diffRes.code === 0) {
+    for (const line of diffRes.stdout.toString("utf8").split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed) touched.add(trimmed);
+    }
+  }
+  if (untrackedRes && untrackedRes.code === 0) {
+    for (const rel of untrackedRes.stdout.toString("utf8").split("\0")) {
+      if (rel && rel !== "node_modules" && !rel.startsWith("node_modules/")) {
+        touched.add(rel);
+      }
+    }
+  }
+
+  const files = Array.from(touched).sort();
+  if (cleanSig) {
+    setOverlapCache(cacheKey, { signature: cleanSig, files });
+  } else {
+    overlapFilesCache.delete(cacheKey);
+  }
+  return files;
+}
+
 /**
  * Computes file-level overlap warnings across all open tasks in a project that have
- * active code changes. Uses async git reads in parallel so the Hub event loop stays responsive.
+ * active code changes. Bounds Git subprocess concurrency and caches unchanged worktrees.
  */
 export async function detectWorktreeFileOverlaps(
   projectRoot: string,
+  opts: { concurrency?: number } = {},
 ): Promise<Record<string, WorktreeFileOverlap[]>> {
   const base = canonicalRoot(projectRoot);
   const index = readTaskIndex(base);
@@ -644,20 +758,22 @@ export async function detectWorktreeFileOverlaps(
   );
   if (candidates.length < 2) return {};
 
-  const inspected = await Promise.all(
-    candidates.map(async (entry) => {
+  const inspected: Array<{ id: string; title: string; files: string[] }> = new Array(candidates.length);
+  let cursor = 0;
+  const maxWorkers = Math.max(1, Math.min(opts.concurrency ?? MAX_OVERLAP_SCAN_CONCURRENCY, candidates.length));
+  const worker = async () => {
+    while (cursor < candidates.length) {
+      const idx = cursor++;
+      const entry = candidates[idx]!;
       try {
-        const res = await inspectTaskWorktree(base, entry.id, { syncIndex: false });
-        return {
-          id: entry.id,
-          title: entry.title,
-          files: res.changedFiles ?? [],
-        };
+        const files = await listTaskOverlapFilesFast(base, entry.id);
+        inspected[idx] = { id: entry.id, title: entry.title, files };
       } catch {
-        return { id: entry.id, title: entry.title, files: [] as string[] };
+        inspected[idx] = { id: entry.id, title: entry.title, files: [] };
       }
-    }),
-  );
+    }
+  };
+  await Promise.all(Array.from({ length: maxWorkers }, () => worker()));
 
   const fileOwners = new Map<string, Array<{ id: string; title: string }>>();
   for (const item of inspected) {

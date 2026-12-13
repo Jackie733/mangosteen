@@ -24,10 +24,11 @@ export {
 
 export type { AttachmentMeta } from "./types/shared.ts";
 
-export { AGENT_ACTIONS } from "./types/runs.ts";
+export { AGENT_ACTIONS, RUN_FAILURE_CATEGORIES } from "./types/runs.ts";
 
 export type {
   AgentAction,
+  RunFailureCategory,
   ApprovalDecision,
   ApprovalKind,
   ApprovalRiskLevel,

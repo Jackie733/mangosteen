@@ -257,10 +257,37 @@ export function readTaskIndex(root: string): TaskIndexFile {
   }
 }
 
+function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
+  return (
+    a.id === b.id &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.tier === b.tier &&
+    a.branch === b.branch &&
+    a.worktreePath === b.worktreePath &&
+    a.hasPlan === b.hasPlan &&
+    a.messageCount === b.messageCount &&
+    a.queuedCount === b.queuedCount &&
+    a.checksAllPassed === b.checksAllPassed &&
+    a.reviewVerdict === b.reviewVerdict &&
+    a.hasDelivery === b.hasDelivery &&
+    a.attentionReason === b.attentionReason &&
+    a.diffStats.additions === b.diffStats.additions &&
+    a.diffStats.deletions === b.diffStats.deletions &&
+    a.diffStats.filesChanged === b.diffStats.filesChanged &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt &&
+    a.closedAt === b.closedAt
+  );
+}
+
 function upsertIndexEntryUnlocked(root: string, state: TaskState, diffStats?: TaskDiffStats): void {
   const current = readTaskIndex(root);
   const prev = current.tasks.find((item) => item.id === state.id);
   const nextEntry = toTaskIndexEntry(root, state, diffStats ?? prev?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 });
+  if (prev && taskIndexEntryEquals(prev, nextEntry)) {
+    return;
+  }
   const nextTasks = [nextEntry, ...current.tasks.filter((item) => item.id !== state.id)].sort(
     (a, b) => b.updatedAt - a.updatedAt,
   );
@@ -299,8 +326,8 @@ export async function mutateTask(
     current: TaskState,
     now: number,
   ) =>
-    | { state: TaskState; planMarkdown?: string | null; diffStats?: TaskDiffStats }
-    | Promise<{ state: TaskState; planMarkdown?: string | null; diffStats?: TaskDiffStats }>,
+    | { state: TaskState; planMarkdown?: string | null; diffStats?: TaskDiffStats; preserveUpdatedAt?: boolean }
+    | Promise<{ state: TaskState; planMarkdown?: string | null; diffStats?: TaskDiffStats; preserveUpdatedAt?: boolean }>,
 ): Promise<TaskState> {
   const base = canonicalRoot(root);
   assertTaskId(taskId);
@@ -317,7 +344,7 @@ export async function mutateTask(
     const next: TaskState = validateTaskState({
       ...res.state,
       revision: current.revision + 1,
-      updatedAt: Math.max(now, res.state.updatedAt ?? now),
+      updatedAt: res.preserveUpdatedAt ? current.updatedAt : Math.max(now, res.state.updatedAt ?? now),
     });
     atomicWriteJson(taskJsonPath(base, taskId), next);
     if (res.planMarkdown === null) {

@@ -1,0 +1,624 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  allocateTaskDispatchSeq,
+  createTask,
+  createTaskWorktree,
+  detectWorktreeFileOverlaps,
+  enqueueTurn,
+  initProject,
+  readTaskState,
+  runTaskChecks,
+  tasksIndexPath,
+  updateProjectConfig,
+  upsertTaskRun,
+} from "../../src/core/engine.ts";
+import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
+import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
+import { HubExecutor } from "../../src/hub/executor.ts";
+import { buildHealPromptWithMetrics, buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
+import { classifyRateLimitOrQuotaError, pickRecommendedFailoverTarget } from "../../src/hub/routing.ts";
+import type { HarnessInfo } from "../../src/hub/types.ts";
+import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { createTaskInvalidationCoalescer, invalidateProjectTasks, qk, queryClient } from "../../src/web/queries.ts";
+
+const tempDirs: string[] = [];
+const serverHandles: WorkbenchServerHandle[] = [];
+const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+
+function makeTempGitRepo(prefix = "wb-v71-"): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const repoRoot = path.join(root, "repo");
+  const hubDir = path.join(root, "hub");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(hubDir, { recursive: true });
+  tempDirs.push(root);
+  process.env.WORKBENCH_HUB_DIR = hubDir;
+
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "tester@example.com"], { cwd: repoRoot, stdio: "ignore" });
+  fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+  fs.writeFileSync(path.join(repoRoot, "src", "shared.ts"), "export const x = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repoRoot, "src", "other.ts"), "export const y = 2;\n", "utf8");
+  execFileSync("git", ["add", "-A"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoRoot, stdio: "ignore" });
+  return repoRoot;
+}
+
+function makeHarness(
+  id: "codex" | "agy" | "qodercn" | "opencode",
+  models: Array<{ id: string; tier?: "sota" | "balanced" | "fast" }>,
+): HarnessInfo {
+  return {
+    id,
+    label: id.toUpperCase(),
+    subscription: "test",
+    installed: true,
+    executable: process.execPath,
+    defaultModel: models[0]!.id,
+    models: models.map((m) => ({
+      id: m.id,
+      label: m.id,
+      tier: m.tier ?? "balanced",
+      source: "detected",
+    })),
+    detectedAt: Date.now(),
+  };
+}
+
+async function waitForIdle(executor: HubExecutor, root: string, taskId: string, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!executor.isTaskBusy(root, taskId)) {
+      await Bun.sleep(30);
+      if (!executor.isTaskBusy(root, taskId)) return;
+    }
+    await Bun.sleep(20);
+  }
+  throw new Error(`Timed out waiting for task ${taskId} to become idle`);
+}
+
+afterEach(() => {
+  while (serverHandles.length > 0) serverHandles.pop()!.stop();
+  queryClient.clear();
+  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
+  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  while (tempDirs.length > 0) {
+    try {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+});
+
+describe("v7.1 Area 1: Multi-worktree performance, index write skipping, and scoped refresh", () => {
+  test("allocateTaskDispatchSeq preserves updatedAt and skips redundant tasks/index.json rewrites", async () => {
+    const repo = makeTempGitRepo("wb-v71-index-");
+    await initProject(repo);
+    const task = await createTask(repo, { title: "No-op index write test" });
+    const indexFile = tasksIndexPath(repo);
+
+    // Backdate index mtime so any rewrite would visibly bump it.
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(indexFile, past, past);
+    const beforeMtime = fs.statSync(indexFile).mtimeMs;
+    const beforeUpdatedAt = readTaskState(repo, task.id).updatedAt;
+
+    const seq1 = await allocateTaskDispatchSeq(repo, task.id);
+    const seq2 = await allocateTaskDispatchSeq(repo, task.id);
+    expect(seq2).toBe(seq1 + 1);
+    expect(readTaskState(repo, task.id).updatedAt).toBe(beforeUpdatedAt);
+    expect(fs.statSync(indexFile).mtimeMs).toBe(beforeMtime);
+  });
+
+  test("detectWorktreeFileOverlaps uses bounded concurrency and accurately tracks clean/dirty/reverted edits", async () => {
+    const repo = makeTempGitRepo("wb-v71-overlap-");
+    await initProject(repo);
+    const t1 = await createTask(repo, { title: "WT 1" });
+    const t2 = await createTask(repo, { title: "WT 2" });
+    const t3 = await createTask(repo, { title: "WT 3" });
+    await createTaskWorktree(repo, t1.id);
+    await createTaskWorktree(repo, t2.id);
+    await createTaskWorktree(repo, t3.id);
+
+    const wt1 = readTaskState(repo, t1.id).worktree.path!;
+    const wt2 = readTaskState(repo, t2.id).worktree.path!;
+    const wt3 = readTaskState(repo, t3.id).worktree.path!;
+
+    // Commit overlapping edit in wt1 (clean worktree -> eligible for cache) and dirty edit in wt2.
+    fs.writeFileSync(path.join(wt1, "src", "shared.ts"), "export const x = 10;\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: wt1, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "edit shared"], { cwd: wt1, stdio: "ignore" });
+    fs.writeFileSync(path.join(wt2, "src", "shared.ts"), "export const x = 20;\n", "utf8");
+    fs.writeFileSync(path.join(wt3, "src", "other.ts"), "export const y = 99;\n", "utf8");
+
+    const first = await detectWorktreeFileOverlaps(repo, { concurrency: 2 });
+    expect(first[t1.id]?.[0]?.taskId).toBe(t2.id);
+    expect(first[t1.id]?.[0]?.files).toEqual(["src/shared.ts"]);
+    expect(first[t2.id]?.[0]?.taskId).toBe(t1.id);
+    expect(first[t3.id]).toBeUndefined();
+
+    // Second call hits clean cache for wt1 and remains exact.
+    const second = await detectWorktreeFileOverlaps(repo, { concurrency: 1 });
+    expect(second[t1.id]?.[0]?.files).toEqual(["src/shared.ts"]);
+
+    // Reverting wt2 back to base content must immediately clear the overlap (no stale cache).
+    fs.writeFileSync(path.join(wt2, "src", "shared.ts"), "export const x = 1;\n", "utf8");
+    const third = await detectWorktreeFileOverlaps(repo, { concurrency: 2 });
+    expect(third[t1.id]).toBeUndefined();
+    expect(third[t2.id]).toBeUndefined();
+  });
+
+  test("createTaskInvalidationCoalescer merges burst events and invalidateProjectTasks scopes by projectId", async () => {
+    const calls: Array<{ projectId: string | null; taskId?: string | null }> = [];
+    const coalescer = createTaskInvalidationCoalescer((projectId, taskId) => {
+      calls.push({ projectId, taskId });
+    }, 30);
+
+    for (let i = 0; i < 5; i++) {
+      coalescer.schedule("proj-a", "task-1");
+    }
+    coalescer.schedule("proj-b", "task-2");
+    await Bun.sleep(60);
+    coalescer.dispose();
+
+    expect(calls).toEqual([
+      { projectId: "proj-a", taskId: "task-1" },
+      { projectId: "proj-b", taskId: "task-2" },
+    ]);
+
+    // Seed caches for two different projects and ensure invalidating proj-a leaves proj-b untouched.
+    queryClient.setQueryData(qk.tasks("proj-a", "open", ""), { items: [] });
+    queryClient.setQueryData(qk.tasks("proj-b", "open", ""), { items: [] });
+    queryClient.setQueryData(qk.worktreeOverlaps("proj-a"), { overlaps: {} });
+    queryClient.setQueryData(qk.worktreeOverlaps("proj-b"), { overlaps: {} });
+    queryClient.setQueryData(qk.task("proj-a", "task-1"), { detail: {} });
+    queryClient.setQueryData(qk.task("proj-b", "task-2"), { detail: {} });
+
+    invalidateProjectTasks("proj-a", "task-1");
+
+    expect(queryClient.getQueryState(qk.tasks("proj-a", "open", ""))?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(qk.worktreeOverlaps("proj-a"))?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(qk.task("proj-a", "task-1"))?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(qk.tasks("proj-b", "open", ""))?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(qk.worktreeOverlaps("proj-b"))?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(qk.task("proj-b", "task-2"))?.isInvalidated).toBe(false);
+  });
+});
+
+describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cooldowns & recovery APIs", () => {
+  test("classifyRateLimitOrQuotaError distinguishes quota exhaustion vs transient rate limit", () => {
+    expect(classifyRateLimitOrQuotaError("insufficient_quota: monthly billing limit exceeded", 1)).toBe("quota_exhausted");
+    expect(classifyRateLimitOrQuotaError("HTTP 429 Too Many Requests, retry after 30s", 1)).toBe("rate_limit");
+    expect(classifyRateLimitOrQuotaError("TypeError: cannot read property foo of undefined", 1)).toBeNull();
+    expect(classifyRateLimitOrQuotaError("insufficient_quota", 0)).toBeNull();
+  });
+
+  test("pickRecommendedFailoverTarget skips cooling models/pools and disabled harnesses, preferring another quota pool", () => {
+    const now = Date.now();
+    const codex = makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }, { id: "gpt-5.4-mini", tier: "balanced" }]);
+    const agy = makeHarness("agy", [{ id: "gemini-3.1-pro-high", tier: "sota" }]);
+    const qoder = makeHarness("qodercn", [{ id: "qwen3-coder-plus", tier: "balanced" }]);
+
+    // Codex quota pool cooling; agy healthy -> should pick agy (different pool & sota).
+    const picked = pickRecommendedFailoverTarget({
+      current: { harness: "codex", model: "gpt-5.4" },
+      harnesses: [codex, agy, qoder],
+      activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
+      poolCooldowns: { openai_chatgpt: now + 60_000 },
+      now,
+    });
+    expect(picked).toEqual({ harness: "agy", model: "gemini-3.1-pro-high" });
+
+    // If agy is disabled via modelVisibility, should pick qodercn instead.
+    const pickedRespectingVisibility = pickRecommendedFailoverTarget({
+      current: { harness: "codex", model: "gpt-5.4" },
+      harnesses: [codex, agy, qoder],
+      modelVisibility: { harnesses: { agy: { disabled: true } } },
+      activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
+      poolCooldowns: { openai_chatgpt: now + 60_000 },
+      now,
+    });
+    expect(pickedRespectingVisibility).toEqual({ harness: "qodercn", model: "qwen3-coder-plus" });
+  });
+
+  test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {
+    const repo = makeTempGitRepo("wb-v71-abort-check-");
+    await initProject(repo, {
+      checks: {
+        commands: [{ id: "slow", name: "Slow Check", command: "sleep 8" }],
+      },
+    });
+    const task = await createTask(repo, { title: "Abortable check" });
+    const ac = new AbortController();
+    const t0 = Date.now();
+    setTimeout(() => ac.abort(), 150);
+
+    const snap = await runTaskChecks(repo, task.id, { signal: ac.signal, postSystemMessage: true });
+    const elapsed = Date.now() - t0;
+
+    expect(elapsed).toBeLessThan(3_000);
+    expect(snap.allPassed).toBe(false);
+    expect(snap.results[0]?.cancelled).toBe(true);
+    expect(snap.results[0]?.outcome).toBe("cancelled");
+  });
+
+  test("HubExecutor.cancelTaskRun aborts post-run checks, skips autoHeal, and does not drain queued turns", async () => {
+    const repo = makeTempGitRepo("wb-v71-cancel-pipeline-");
+    await initProject(repo, {
+      automation: { autoCheck: true, autoHeal: true },
+      checks: {
+        commands: [{ id: "slow", name: "Slow Check", command: "sleep 8" }],
+      },
+    });
+    const task = await createTask(repo, { title: "Cancel checks pipeline" });
+    await createTaskWorktree(repo, task.id);
+
+    let runCount = 0;
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false }),
+      attach: (_child, options) => ({
+        driverId: "headless_cli",
+        capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
+        done: (async () => {
+          runCount += 1;
+          fs.writeFileSync(path.join(options.cwd, "src", "shared.ts"), `export const x = ${runCount + 10};\n`, "utf8");
+          options.onReplyText("done edit");
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const phases: string[] = [];
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "gpt-5.4" }])],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+    executor.subscribe((ev) => {
+      if (ev.type === "pipeline.phase") phases.push(String(ev.phase));
+    });
+
+    await executor.dispatchTaskTurn(repo, task.id, { text: "make a change" });
+    await enqueueTurn(repo, task.id, { text: "follow up turn that must wait", mode: "auto" });
+
+    // Wait until pipeline enters checks phase, then cancel via cancelTaskRun.
+    const deadline = Date.now() + 5_000;
+    while (!phases.includes("checks") && Date.now() < deadline) {
+      await Bun.sleep(20);
+    }
+    expect(phases).toContain("checks");
+
+    const t0 = Date.now();
+    const cancelled = await executor.cancelTaskRun(repo, task.id);
+    expect(cancelled).toBe(true);
+    await waitForIdle(executor, repo, task.id, 4_000);
+    expect(Date.now() - t0).toBeLessThan(3_000);
+
+    const finalState = readTaskState(repo, task.id);
+    expect(runCount).toBe(1); // autoHeal did NOT start and queued turn did NOT auto-drain!
+    expect(finalState.latestChecks?.results[0]?.outcome).toBe("cancelled");
+    expect(finalState.queuedTurns.length).toBe(1);
+    executor.shutdownAll();
+  });
+
+  test("records failureCategory, exposes cooldowns in /api/hub/state, and supports recovery attention/queue endpoints", async () => {
+    const repo = makeTempGitRepo("wb-v71-recovery-api-");
+    await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repo, { title: "Quota failure recovery" });
+
+    let mode: "quota" | "ok" = "quota";
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false }),
+      attach: (_child, options) => ({
+        driverId: "headless_cli",
+        capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
+        done: (async () => {
+          if (mode === "quota") {
+            return { exitCode: 1, errorMessage: "insufficient_quota: usage limit reached" };
+          }
+          options.onReplyText("Recovered successfully!");
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }]),
+        makeHarness("agy", [{ id: "gemini-3.1-pro-high", tier: "sota" }]),
+      ],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+
+    const server = await startWorkbenchServer({
+      root: repo,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    serverHandles.push(server);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "do work",
+      runnerOverride: { harness: "codex", model: "gpt-5.4" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const failedState = readTaskState(repo, task.id);
+    const lastRun = failedState.runs[failedState.runs.length - 1]!;
+    expect(lastRun.status).toBe("failed");
+    expect(lastRun.rateLimited).toBe(true);
+    expect(lastRun.failureCategory).toBe("quota_exhausted");
+    expect(failedState.attentionReason).toBeTruthy();
+
+    // /api/hub/state should expose activeCooldowns & poolCooldowns.
+    const hubRes = await fetch(`${server.url}/api/hub/state`);
+    expect(hubRes.status).toBe(200);
+    const hubJson = (await hubRes.json()) as {
+      activeCooldowns: Array<{ harness: string; model: string; until: number }>;
+      poolCooldowns: Record<string, number>;
+    };
+    expect(hubJson.activeCooldowns.some((c) => c.harness === "codex" && c.model === "gpt-5.4")).toBe(true);
+    expect(Object.keys(hubJson.poolCooldowns).length).toBeGreaterThan(0);
+
+    // Dismiss attention via API.
+    const dismissRes = await fetch(`${server.url}/api/tasks/${task.id}/attention/dismiss`, { method: "POST" });
+    expect(dismissRes.status).toBe(200);
+    expect(readTaskState(repo, task.id).attentionReason).toBeFalsy();
+
+    // Enqueue a turn, clear queue, re-enqueue, then trigger drain via API.
+    await enqueueTurn(repo, task.id, { text: "throwaway queued message", mode: "auto" });
+    const clearRes = await fetch(`${server.url}/api/tasks/${task.id}/queue`, { method: "DELETE" });
+    expect(clearRes.status).toBe(200);
+    expect(readTaskState(repo, task.id).queuedTurns).toHaveLength(0);
+
+    mode = "ok";
+    await enqueueTurn(repo, task.id, { text: "resume this queued turn", mode: "auto" });
+    const drainRes = await fetch(`${server.url}/api/tasks/${task.id}/queue/drain`, { method: "POST" });
+    expect(drainRes.status).toBe(200);
+    await waitForIdle(executor, repo, task.id);
+    const finalState = readTaskState(repo, task.id);
+    expect(finalState.queuedTurns).toHaveLength(0);
+    expect(finalState.messages.some((m) => m.text.includes("Recovered successfully!"))).toBe(true);
+  });
+
+  test("recoverOrphanedRuns tags interrupted runs with failureCategory='hub_interrupted'", async () => {
+    const repo = makeTempGitRepo("wb-v71-orphan-cat-");
+    await initProject(repo);
+    const task = await createTask(repo, { title: "Orphan run category" });
+    await upsertTaskRun(repo, task.id, {
+      id: "run-orphan-1",
+      taskId: task.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "running",
+      startedAt: Date.now() - 10_000,
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      logPath: "runs/run-orphan-1.log",
+    });
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    await executor.recoverOrphanedRuns([repo]);
+    const st = readTaskState(repo, task.id);
+    expect(st.runs[0]?.status).toBe("failed");
+    expect(st.runs[0]?.failureCategory).toBe("hub_interrupted");
+    executor.shutdownAll();
+  });
+});
+
+describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & preview API)", () => {
+  test("prompt builders populate non-empty sections and truncatedSections", async () => {
+    const repo = makeTempGitRepo("wb-v71-prompt-metrics-");
+    await initProject(repo);
+    const task = await createTask(repo, { title: "Prompt metrics test" });
+    const state = readTaskState(repo, task.id);
+
+    const turnBuilt = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: state,
+      userText: "Please update module A",
+      mode: "auto",
+      handoffMode: "fresh_handoff",
+      outputLanguage: "zh-CN",
+    });
+    expect(turnBuilt.sections.length).toBeGreaterThan(0);
+    expect(turnBuilt.sections.some((s) => s.key === "role_prefix")).toBe(true);
+    expect(turnBuilt.sections.some((s) => s.key === "user_message")).toBe(true);
+
+    const healBuilt = buildHealPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: state,
+      attempt: 1,
+      handoffMode: "fresh_handoff",
+      checks: {
+        id: "chk-1",
+        ranAt: Date.now(),
+        codeTreeHash: null,
+        allPassed: false,
+        results: [
+          {
+            id: "c1",
+            checkId: "typecheck",
+            name: "typecheck",
+            command: "tsc",
+            exitCode: 2,
+            passed: false,
+            timedOut: false,
+            durationMs: 120,
+            logPath: "checks/c1.log",
+            ranAt: Date.now(),
+            outputPreview: "error TS2305 ".repeat(600),
+          },
+        ],
+      },
+    });
+    expect(healBuilt.sections.some((s) => s.key === "failed_checks")).toBe(true);
+    expect(healBuilt.truncatedSections).toContain("failed_checks");
+
+    const stateWithSkippedCheck = {
+      ...state,
+      latestChecks: {
+        id: "chk-2",
+        ranAt: Date.now(),
+        codeTreeHash: "hash-1",
+        allPassed: true,
+        results: [
+          {
+            id: "c1",
+            checkId: "e2e",
+            name: "e2e",
+            command: "bun test",
+            exitCode: 0,
+            passed: true,
+            skipped: true,
+            outcome: "skipped" as const,
+            timedOut: false,
+            durationMs: 0,
+            logPath: "checks/c1.log",
+            ranAt: Date.now(),
+            outputPreview: "",
+          },
+        ],
+      },
+    };
+    const reviewBuilt = buildReviewPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: stateWithSkippedCheck,
+      diffText: "diff --git a/src/shared.ts b/src/shared.ts\n+export const z = 3;\n",
+      changedFiles: ["src/shared.ts"],
+      baselineHead: null,
+      codeTreeHash: "hash-1",
+    });
+    expect(reviewBuilt.sections.some((s) => s.key === "worktree_diff")).toBe(true);
+    expect(reviewBuilt.sections.some((s) => s.key === "checks_snapshot")).toBe(true);
+    expect(reviewBuilt.prompt).toContain("- e2e: skipped");
+  });
+
+  test("persists rich .context.json on run and previews native_resume vs cross-model fresh_handoff", async () => {
+    const repo = makeTempGitRepo("wb-v71-context-api-");
+    await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repo, { title: "Context Inspector API" });
+
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => ({
+        driverId: "headless_cli",
+        capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
+        done: (async () => {
+          options.onSessionId("sess-codex-001");
+          options.onReplyText("First turn done.");
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }]),
+        makeHarness("agy", [{ id: "gemini-3.1-pro-high", tier: "sota" }]),
+      ],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+
+    const server = await startWorkbenchServer({
+      root: repo,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    serverHandles.push(server);
+
+    const dispatched = await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Implement initial feature",
+      runnerOverride: { harness: "codex", model: "gpt-5.4" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    // 1. Persisted run context endpoint returns real sections + handoffReason + promptText.
+    const ctxRes = await fetch(`${server.url}/api/tasks/${task.id}/runs/${dispatched.runId}/context`);
+    expect(ctxRes.status).toBe(200);
+    const ctxJson = (await ctxRes.json()) as {
+      hasContext: boolean;
+      context: {
+        handoffMode: string;
+        handoffReason?: string;
+        sections: Array<{ name: string; bytes: number; estTokens: number }>;
+        truncatedSections: string[];
+        promptText?: string;
+        handoffMarkdown?: string;
+      } | null;
+    };
+    expect(ctxJson.hasContext).toBe(true);
+    expect(ctxJson.context?.handoffMode).toBe("first_run");
+    expect(ctxJson.context?.handoffReason).toBeTruthy();
+    expect(ctxJson.context?.sections.length).toBeGreaterThan(0);
+    expect(ctxJson.context?.promptText).toContain("Implement initial feature");
+
+    // 2. Preview for the SAME model should plan native_resume with sess-codex-001.
+    const sameRes = await fetch(
+      `${server.url}/api/tasks/${task.id}/context/preview?harness=codex&model=gpt-5.4&mode=auto`,
+    );
+    expect(sameRes.status).toBe(200);
+    const sameJson = (await sameRes.json()) as {
+      preview: {
+        handoffMode: string;
+        handoffReason: string;
+        resumedSessionId?: string;
+        sections: Array<{ name: string }>;
+        providerSessions: Array<{ sessionId: string; healthy: boolean }>;
+      };
+    };
+    expect(sameJson.preview.handoffMode).toBe("native_resume");
+    expect(sameJson.preview.resumedSessionId).toBe("sess-codex-001");
+    expect(sameJson.preview.sections.length).toBeGreaterThan(0);
+    expect(sameJson.preview.providerSessions[0]?.sessionId).toBe("sess-codex-001");
+
+    // 3. Preview for a DIFFERENT model should plan fresh_handoff with living handoffMarkdown.
+    const switchRes = await fetch(
+      `${server.url}/api/tasks/${task.id}/context/preview?harness=agy&model=gemini-3.1-pro-high&mode=auto`,
+    );
+    expect(switchRes.status).toBe(200);
+    const switchJson = (await switchRes.json()) as {
+      preview: {
+        handoffMode: string;
+        handoffReason: string;
+        handoffMarkdown: string;
+        sections: Array<{ key: string }>;
+      };
+    };
+    expect(switchJson.preview.handoffMode).toBe("fresh_handoff");
+    expect(switchJson.preview.handoffReason).toBeTruthy();
+    expect(switchJson.preview.handoffMarkdown).toContain("Context Inspector API");
+    expect(switchJson.preview.sections.some((s) => s.key === "role_prefix")).toBe(true);
+  });
+});

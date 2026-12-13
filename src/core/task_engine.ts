@@ -692,6 +692,15 @@ export async function removeQueuedTurn(root: string, taskId: string, queuedId: s
   }));
 }
 
+export async function clearQueuedTurns(root: string, taskId: string): Promise<TaskState> {
+  return mutateTask(root, taskId, undefined, (current) => ({
+    state: {
+      ...current,
+      queuedTurns: [],
+    },
+  }));
+}
+
 export async function updateQueuedTurn(
   root: string,
   taskId: string,
@@ -765,6 +774,9 @@ export async function finalizeRunStartCommit(
         runs: nextRuns,
         queuedTurns: nextQueuedTurns,
       },
+      // Internal childPid metadata patch does not alter user-visible task activity;
+      // preserve updatedAt when queue length is unchanged so tasks/index.json rewrite is skipped.
+      preserveUpdatedAt: !opts.consumeQueuedTurnId,
     };
   });
 }
@@ -784,6 +796,7 @@ export async function allocateTaskDispatchSeq(root: string, taskId: string): Pro
         ...current,
         nextDispatchSeq: allocated,
       },
+      preserveUpdatedAt: true,
     };
   });
   return allocated;

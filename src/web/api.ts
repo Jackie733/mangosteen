@@ -8,6 +8,7 @@ import type {
   ElicitationResponsePayload,
   GitObservation,
   GitRemoteProvider,
+  HandoffSectionMetric,
   ModelTarget,
   OutputLanguage,
   PendingElicitationItem,
@@ -18,6 +19,8 @@ import type {
   ProjectGiteeConfig,
   ProjectMetadata,
   ProjectWorktreeConfig,
+  RunContextSnapshot,
+  RunHandoffMode,
   RunTraceEvent,
   TaskChecksSnapshot,
   TaskDeliveryState,
@@ -30,6 +33,7 @@ import type {
   TaskSummary,
   TaskTier,
 } from "../core/types.ts";
+import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
 import type {
   HarnessInfo,
   HubModelVisibilityConfig,
@@ -86,6 +90,8 @@ export interface HubStateResponse {
   activeRuns: LiveRunInfo[];
   pendingElicitations: PendingElicitationItem[];
   cooldownCount: number;
+  activeCooldowns?: Array<{ harness: string; model: string; until: number }>;
+  poolCooldowns?: Record<string, number>;
 }
 
 export interface TerminalSessionInfo {
@@ -189,6 +195,32 @@ export interface BrowseDirResponse {
   isGitRepo: boolean;
   workbenchInitialized: boolean;
   entries: BrowseDirEntry[];
+}
+
+export interface TaskContextPreview {
+  taskId: string;
+  mode: TaskInteractionMode;
+  selectedTarget: ModelTarget;
+  handoffMode: RunHandoffMode;
+  handoffReason: string;
+  resumedSessionId?: string;
+  codeTreeHash: string | null;
+  promptBytes: number;
+  promptEstTokens: number;
+  sections: HandoffSectionMetric[];
+  truncatedSections: string[];
+  promptText: string;
+  handoffMarkdown: string;
+  externalCodeChanges?: ExternalCodeChangeReport;
+  providerSessions: Array<{
+    bucketKey: string;
+    harness: string;
+    model: string;
+    sessionId: string;
+    healthy: boolean;
+    lastSyncedAt: number;
+    lastSyncedMode?: "auto" | "plan";
+  }>;
 }
 
 function projectUrl(pathname: string, projectId?: string | null): string {
@@ -399,6 +431,21 @@ export const api = {
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/close`, projectId),
       { method: "POST", body: JSON.stringify(opts) },
     ),
+  dismissTaskAttention: (taskId: string, projectId?: string | null) =>
+    reqJson<{ detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/attention/dismiss`, projectId),
+      { method: "POST" },
+    ),
+  drainTaskQueue: (taskId: string, projectId?: string | null) =>
+    reqJson<{ detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/queue/drain`, projectId),
+      { method: "POST" },
+    ),
+  clearTaskQueue: (taskId: string, projectId?: string | null) =>
+    reqJson<{ detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/queue`, projectId),
+      { method: "DELETE" },
+    ),
   reopenTask: (taskId: string, projectId?: string | null) =>
     reqJson<{ detail: TaskDetail }>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/reopen`, projectId), {
       method: "POST",
@@ -431,6 +478,24 @@ export const api = {
     reqJson<{ events: RunTraceEvent[]; hasTrace: boolean }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/trace`, projectId),
     ),
+  getRunContext: (taskId: string, runId: string, projectId?: string | null) =>
+    reqJson<{ context: RunContextSnapshot | null; hasContext: boolean }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/context`, projectId),
+    ),
+  getTaskContextPreview: (
+    taskId: string,
+    opts: { harness?: string; model?: string; mode?: TaskInteractionMode } = {},
+    projectId?: string | null,
+  ) => {
+    const qs = new URLSearchParams();
+    if (opts.harness) qs.set("harness", opts.harness);
+    if (opts.model) qs.set("model", opts.model);
+    if (opts.mode) qs.set("mode", opts.mode);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return reqJson<{ preview: TaskContextPreview }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/context/preview${suffix}`, projectId),
+    );
+  },
 
   // Diff, Checks, Delivery, Worktree, Preview
   getTaskDiff: (taskId: string, projectId?: string | null) =>

@@ -421,14 +421,16 @@ export function MessageFeed({
                         <Badge
                           key={r.id}
                           size="sm"
-                          variant={r.skipped ? "secondary" : r.passed ? "success" : "error"}
+                          variant={r.skipped || r.cancelled ? "secondary" : r.passed ? "success" : "error"}
                           className="font-mono"
                         >
                           {r.skipped
                             ? `⊘ ${r.name} (已跳过)`
-                            : r.timedOut
-                              ? `✗ ${r.name} (超时)`
-                              : `${r.passed ? "✓" : "✗"} ${r.name} (${(r.durationMs / 1000).toFixed(1)}s)`}
+                            : r.cancelled
+                              ? `⊘ ${r.name} (已取消)`
+                              : r.timedOut
+                                ? `✗ ${r.name} (超时)`
+                                : `${r.passed ? "✓" : "✗"} ${r.name} (${(r.durationMs / 1000).toFixed(1)}s)`}
                         </Badge>
                       ))}
                     </div>

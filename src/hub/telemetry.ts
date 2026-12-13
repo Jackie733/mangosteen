@@ -303,6 +303,7 @@ export function clearModelCooldown(harness?: string, model?: string): ModelTelem
 export function summarizeTelemetry(now = Date.now()): {
   entries: ModelStageStats[];
   activeCooldowns: Array<{ harness: string; model: string; until: number }>;
+  poolCooldowns: Record<string, number>;
 } {
   const snap = readModelTelemetryCached();
   const entries = Object.values(snap.entries)
@@ -315,5 +316,11 @@ export function summarizeTelemetry(now = Date.now()): {
       activeCooldowns.push({ harness, model: modelParts.join("::"), until });
     }
   }
-  return { entries, activeCooldowns };
+  const poolCooldowns: Record<string, number> = {};
+  for (const [pool, until] of Object.entries(snap.poolCooldowns ?? {})) {
+    if (until > now) {
+      poolCooldowns[pool] = until;
+    }
+  }
+  return { entries, activeCooldowns, poolCooldowns };
 }

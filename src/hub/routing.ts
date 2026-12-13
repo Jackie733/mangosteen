@@ -5,7 +5,8 @@ import {
   type ModelTarget,
   type ReasoningEffort,
 } from "../core/types.ts";
-import { pickDefaultVisibleModel } from "./model_visibility.ts";
+import { resolveQuotaPool } from "./pricing.ts";
+import { isHarnessDisabled, isModelVisible, pickDefaultVisibleModel } from "./model_visibility.ts";
 import type { DiscoveredModel, HarnessInfo, HubModelVisibilityConfig } from "./types.ts";
 
 function supportedEffortsFor(model: DiscoveredModel): ReasoningEffort[] | undefined {
@@ -183,10 +184,80 @@ export function resolveConversationTarget(
     : { harness: "codex", model: "default" };
 }
 
+const QUOTA_EXHAUSTED_RE =
+  /(quota[_\s-]?(exceeded|exhausted|limit)|insufficient[_\s_]?quota|usage limit|credit balance|out of credits|billing|额度不足|配额已用完|额度已用完)/i;
+
 const RATE_LIMIT_RE =
-  /(rate[_\s-]?limit|too many requests|\b429\b|quota[_\s-]?(exceeded|exhausted|limit)|insufficient[_\s_]?quota|usage limit|credit balance|额度不足|配额已用完|触发限流|已限流)/i;
+  /(rate[_\s-]?limit|too many requests|\b429\b|触发限流|已限流|请求过于频繁)/i;
+
+export function classifyRateLimitOrQuotaError(
+  output: string,
+  exitCode: number | null,
+): "quota_exhausted" | "rate_limit" | null {
+  if (exitCode === 0) return null;
+  const tail = output.slice(-4096);
+  if (QUOTA_EXHAUSTED_RE.test(tail)) return "quota_exhausted";
+  if (RATE_LIMIT_RE.test(tail)) return "rate_limit";
+  return null;
+}
 
 export function detectRateLimitOrQuotaError(output: string, exitCode: number | null): boolean {
-  if (exitCode === 0) return false;
-  return RATE_LIMIT_RE.test(output.slice(-4096));
+  return classifyRateLimitOrQuotaError(output, exitCode) !== null;
+}
+
+/**
+ * Recommends a non-cooling alternative model for manual one-click failover.
+ * Strongly prefers a different quota pool so switching away from a rate-limited
+ * or quota-exhausted subscription succeeds cleanly.
+ */
+export function pickRecommendedFailoverTarget(input: {
+  current: ModelTarget;
+  harnesses: HarnessInfo[];
+  modelVisibility?: HubModelVisibilityConfig | null;
+  activeCooldowns?: Array<{ harness: string; model: string; until: number }>;
+  poolCooldowns?: Record<string, number>;
+  now?: number;
+}): ModelTarget | null {
+  const now = input.now ?? Date.now();
+  const currentPool = resolveQuotaPool(input.current.harness, input.current.model).quotaPool;
+  const currentKey = `${input.current.harness}::${input.current.model}`;
+
+  const isCooling = (harnessId: string, modelId: string): boolean => {
+    const modelUntil = input.activeCooldowns?.find((c) => c.harness === harnessId && c.model === modelId)?.until ?? 0;
+    if (modelUntil > now) return true;
+    const pool = resolveQuotaPool(harnessId, modelId).quotaPool;
+    const poolUntil = input.poolCooldowns?.[pool] ?? 0;
+    return poolUntil > now;
+  };
+
+  const candidates: Array<{ target: ModelTarget; diffPool: boolean; tierScore: number }> = [];
+  for (const h of input.harnesses) {
+    if (!h.installed) continue;
+    if (isHarnessDisabled(input.modelVisibility, h.id)) continue;
+    const preferredModel = input.modelVisibility
+      ? pickDefaultVisibleModel(h, input.modelVisibility)
+      : (h.defaultModel ?? h.models[0]?.id ?? null);
+    const modelIds = preferredModel
+      ? [preferredModel, ...h.models.map((m) => m.id).filter((id) => id !== preferredModel)]
+      : h.models.map((m) => m.id);
+    for (const modelId of modelIds) {
+      if (!modelId) continue;
+      const info = h.models.find((m) => m.id === modelId);
+      if (info && !isModelVisible(input.modelVisibility, h.id, info)) continue;
+      if (`${h.id}::${modelId}` === currentKey) continue;
+      if (isCooling(h.id, modelId)) continue;
+      const pool = resolveQuotaPool(h.id, modelId).quotaPool;
+      const tierScore = info?.tier === "sota" ? 2 : info?.tier === "balanced" ? 1 : 0;
+      candidates.push({
+        target: { harness: h.id, model: modelId },
+        diffPool: pool !== currentPool,
+        tierScore,
+      });
+      // Only take the top healthy model per harness to keep selection predictable.
+      break;
+    }
+  }
+
+  candidates.sort((a, b) => Number(b.diffPool) - Number(a.diffPool) || b.tierScore - a.tierScore);
+  return candidates[0]?.target ?? null;
 }

@@ -9,21 +9,33 @@ import {
   readProjectMeta,
   readTaskState,
   recycleIdleCleanWorktrees,
+  resolveTaskCodeRoot,
+  taskHandoffPath,
   taskRunsDir,
 } from "../core/engine.ts";
-import { atomicWriteJson, canonicalRoot } from "../core/fs.ts";
+import { atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
 import { resolveEffectiveOutputLanguage } from "../core/language.ts";
-import type {
-  AgentAction,
-  DeliverySuggestResponse,
-  DriverCapabilities,
-  ElicitationResponsePayload,
-  HarnessId,
-  ModelTarget,
-  PendingElicitationItem,
-  RunTraceEvent,
+import {
+  MAX_HANDOFF_BYTES,
+  type AgentAction,
+  type DeliverySuggestResponse,
+  type DriverCapabilities,
+  type ElicitationResponsePayload,
+  type HandoffSectionMetric,
+  type HarnessId,
+  type ModelTarget,
+  type PendingElicitationItem,
+  type RunContextSnapshot,
+  type RunHandoffMode,
+  type RunTraceEvent,
+  type TaskInteractionMode,
 } from "../core/types.ts";
-import { detectExternalCodeChanges, type WorkspaceSignalSummary } from "./context_brief.ts";
+import {
+  buildLivingHandoffMarkdown,
+  detectExternalCodeChanges,
+  type ExternalCodeChangeReport,
+  type WorkspaceSignalSummary,
+} from "./context_brief.ts";
 import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "./drivers/registry.ts";
 import { ElicitationBroker } from "./elicitation_broker.ts";
 import { DeliverySummarizer } from "./executor/delivery_summarizer.ts";
@@ -47,12 +59,40 @@ import { resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
   buildDeliverySummaryPrompt,
   buildHealPrompt,
-  buildReviewPrompt,
+  buildHealPromptWithMetrics,
+  buildReviewPromptWithMetrics,
   buildTurnPrompt,
+  buildTurnPromptWithMetrics,
 } from "./prompt.ts";
 import { readHubConfig } from "./registry.ts";
 import { resolveConversationTarget, resolveTargetVariant } from "./routing.ts";
 import type { HarnessInfo } from "./types.ts";
+
+export interface TaskContextPreview {
+  taskId: string;
+  mode: TaskInteractionMode;
+  selectedTarget: ModelTarget;
+  handoffMode: RunHandoffMode;
+  handoffReason: string;
+  resumedSessionId?: string;
+  codeTreeHash: string | null;
+  promptBytes: number;
+  promptEstTokens: number;
+  sections: HandoffSectionMetric[];
+  truncatedSections: string[];
+  promptText: string;
+  handoffMarkdown: string;
+  externalCodeChanges?: ExternalCodeChangeReport;
+  providerSessions: Array<{
+    bucketKey: string;
+    harness: string;
+    model: string;
+    sessionId: string;
+    healthy: boolean;
+    lastSyncedAt: number;
+    lastSyncedMode?: "auto" | "plan";
+  }>;
+}
 
 export type {
   DispatchTurnInput,
@@ -266,6 +306,105 @@ export class HubExecutor {
     return this.supervisor.readRunTrace(root, taskId, runId);
   }
 
+  readRunContext(root: string, taskId: string, runId: string): RunContextSnapshot | null {
+    const base = canonicalRoot(root);
+    const contextPath = path.join(taskRunsDir(base, taskId), `${runId}.context.json`);
+    if (!fs.existsSync(contextPath)) return null;
+    try {
+      return readJsonStrict<RunContextSnapshot>(contextPath, 2 * 1024 * 1024);
+    } catch {
+      return null;
+    }
+  }
+
+  async previewNextTurnContext(
+    root: string,
+    taskId: string,
+    opts: { target?: ModelTarget; mode?: TaskInteractionMode } = {},
+  ): Promise<TaskContextPreview> {
+    const base = canonicalRoot(root);
+    const harnesses = this.getHarnessesSnapshot();
+    const projectMeta = readProjectMeta(base);
+    const task = readTaskState(base, taskId);
+    const codeRoot = resolveTaskCodeRoot(base, task.worktree);
+    const effectiveMode: TaskInteractionMode = opts.mode ?? task.mode;
+    const requestedTarget =
+      opts.target ?? resolveConversationTarget(harnesses, task.runs, this.getHubPreferences().modelVisibility);
+    const target = resolveTargetVariant(requestedTarget, harnesses);
+
+    const { existingCursor, canResume, handoffMode, handoffReason } = this.sessions.resolveSession({
+      task,
+      action: effectiveMode === "plan" ? "plan" : "turn",
+      target,
+      harnesses,
+    });
+
+    const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+    const workspace: WorkspaceSignalSummary | undefined = insp
+      ? {
+          branch: insp.branch,
+          baseBranch: task.worktree.baseBranch,
+          diffStats: insp.diffStats,
+          changedFiles: insp.changedFiles,
+          codeTreeHash: insp.codeTreeHash,
+        }
+      : undefined;
+    const externalCodeChanges =
+      canResume && insp ? await detectExternalCodeChanges(codeRoot, existingCursor, insp) : undefined;
+
+    const hubPrefs = this.getHubPreferences();
+    const outputLanguage = resolveEffectiveOutputLanguage({
+      projectLanguage: projectMeta.outputLanguage,
+      hubLanguage: hubPrefs.outputLanguage,
+    });
+
+    const built = buildTurnPromptWithMetrics({
+      projectRoot: base,
+      codeRoot,
+      task,
+      userText: "（下一条用户消息占位预览）",
+      mode: effectiveMode,
+      handoffMode,
+      lastSyncedMessageId: canResume ? existingCursor?.lastSyncedMessageId : undefined,
+      cursor: canResume ? existingCursor : undefined,
+      workspace,
+      externalCodeChanges,
+      outputLanguage,
+    });
+
+    const handoffFile = taskHandoffPath(base, taskId);
+    const handoffMarkdown = fs.existsSync(handoffFile)
+      ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES)
+      : buildLivingHandoffMarkdown({ projectRoot: base, task, workspace });
+    const promptBytes = Buffer.byteLength(built.prompt, "utf8");
+
+    return {
+      taskId,
+      mode: effectiveMode,
+      selectedTarget: target,
+      handoffMode,
+      handoffReason,
+      ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
+      codeTreeHash: insp?.codeTreeHash ?? null,
+      promptBytes,
+      promptEstTokens: Math.ceil(promptBytes / 4),
+      sections: built.sections,
+      truncatedSections: built.truncatedSections,
+      promptText: built.prompt,
+      handoffMarkdown,
+      ...(externalCodeChanges ? { externalCodeChanges } : {}),
+      providerSessions: Object.entries(task.providerSessions).map(([bucketKey, cursor]) => ({
+        bucketKey,
+        harness: cursor.harness,
+        model: cursor.model,
+        sessionId: cursor.sessionId,
+        healthy: cursor.healthy,
+        lastSyncedAt: cursor.lastSyncedAt,
+        ...(cursor.lastSyncedMode ? { lastSyncedMode: cursor.lastSyncedMode } : {}),
+      })),
+    };
+  }
+
   async recoverOrphanedRuns(roots: string[]): Promise<void> {
     await this.supervisor.recoverOrphanedRuns(roots);
   }
@@ -285,6 +424,11 @@ export class HubExecutor {
 
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
     return this.turns.dispatchTaskTurn(root, taskId, input);
+  }
+
+  /** Explicitly resumes draining persisted queuedTurns for an idle task (e.g. after Hub restart). */
+  async resumeQueuedTurns(root: string, taskId: string): Promise<void> {
+    await this.turns.drainNextQueuedTurn(root, taskId);
   }
 
   async summarizeDelivery(
@@ -319,7 +463,7 @@ export class HubExecutor {
     const tracePath = path.join(runsDir, `${runId}.events.jsonl`);
     const contextPath = path.join(runsDir, `${runId}.context.json`);
 
-    const { bucketKey, existingCursor, canResume, handoffMode } = this.sessions.resolveSession({
+    const { bucketKey, existingCursor, canResume, handoffMode, handoffReason } = this.sessions.resolveSession({
       task,
       action: opts.action,
       target,
@@ -334,6 +478,8 @@ export class HubExecutor {
     });
 
     let prompt = "";
+    let promptSections: HandoffSectionMetric[] = [];
+    let truncatedSections: string[] = [];
     let fallbackFreshPrompt: string | undefined;
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
@@ -360,11 +506,23 @@ export class HubExecutor {
         recentCommitSubjects,
         outputLanguage,
       });
+      const bytes = Buffer.byteLength(prompt, "utf8");
+      promptSections = [
+        {
+          key: "delivery_summary",
+          label: "交付摘要上下文",
+          priority: 1,
+          rawBytes: bytes,
+          finalBytes: bytes,
+          estTokens: Math.ceil(bytes / 4),
+          truncated: false,
+        },
+      ];
     } else if (opts.action === "review") {
       const diffRes = await getTaskDiff(base, opts.taskId);
       codeTreeBefore = diffRes.observation.fingerprint;
       headBefore = diffRes.observation.head ?? null;
-      prompt = buildReviewPrompt({
+      const builtReview = buildReviewPromptWithMetrics({
         projectRoot: base,
         codeRoot,
         task,
@@ -375,6 +533,9 @@ export class HubExecutor {
         userFocus: opts.userText,
         outputLanguage,
       });
+      prompt = builtReview.prompt;
+      promptSections = builtReview.sections;
+      truncatedSections = builtReview.truncatedSections;
     } else if (opts.action === "heal" && task.latestChecks) {
       const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: false });
       codeTreeBefore = insp.codeTreeHash;
@@ -386,7 +547,7 @@ export class HubExecutor {
         changedFiles: insp.changedFiles,
         codeTreeHash: insp.codeTreeHash,
       };
-      prompt = buildHealPrompt({
+      const builtHeal = buildHealPromptWithMetrics({
         projectRoot: base,
         codeRoot,
         task,
@@ -396,6 +557,9 @@ export class HubExecutor {
         workspace: workspaceBefore,
         outputLanguage,
       });
+      prompt = builtHeal.prompt;
+      promptSections = builtHeal.sections;
+      truncatedSections = builtHeal.truncatedSections;
       if (canResume) {
         fallbackFreshPrompt = buildHealPrompt({
           projectRoot: base,
@@ -423,7 +587,7 @@ export class HubExecutor {
         ? await detectExternalCodeChanges(codeRoot, existingCursor, insp)
         : undefined;
       const effectiveMode = opts.action === "plan" ? "plan" : "auto";
-      prompt = buildTurnPrompt({
+      const builtTurn = buildTurnPromptWithMetrics({
         projectRoot: base,
         codeRoot,
         task,
@@ -440,6 +604,9 @@ export class HubExecutor {
         outputLanguage,
         excludeMessageId: opts.userMessageId,
       });
+      prompt = builtTurn.prompt;
+      promptSections = builtTurn.sections;
+      truncatedSections = builtTurn.truncatedSections;
       if (canResume) {
         fallbackFreshPrompt = buildTurnPrompt({
           projectRoot: base,
@@ -460,6 +627,10 @@ export class HubExecutor {
 
     opts.summarySignal?.throwIfAborted();
 
+    const handoffFile = taskHandoffPath(base, opts.taskId);
+    const handoffMarkdown = fs.existsSync(handoffFile) ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES) : "";
+    const promptBytes = Buffer.byteLength(prompt, "utf8");
+
     atomicWriteJson(contextPath, {
       schemaVersion: 1,
       runId,
@@ -467,22 +638,23 @@ export class HubExecutor {
       action: opts.action,
       capturedAt: Date.now(),
       handoffMode,
+      handoffReason,
       ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
       ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
       dispatchReason: opts.dispatchReason,
       selectedTarget: target,
       routeCandidates: [target],
       codeTreeHashBefore: codeTreeBefore,
-      handoffTotalBytes: Buffer.byteLength(prompt, "utf8"),
+      handoffTotalBytes: promptBytes,
       handoffBudgetBytes: 64 * 1024,
-      handoffEstTokens: Math.ceil(Buffer.byteLength(prompt, "utf8") / 4),
-      promptBytes: Buffer.byteLength(prompt, "utf8"),
-      promptEstTokens: Math.ceil(Buffer.byteLength(prompt, "utf8") / 4),
-      sections: [],
-      truncatedSections: [],
-      handoffMarkdown: "",
+      handoffEstTokens: Math.ceil(promptBytes / 4),
+      promptBytes,
+      promptEstTokens: Math.ceil(promptBytes / 4),
+      sections: promptSections,
+      truncatedSections,
+      handoffMarkdown,
       promptText: prompt,
-    });
+    } satisfies RunContextSnapshot);
 
     const quotaInfo = resolveQuotaPool(target.harness, target.model);
     const modelSpec = resolveModelSpec(target.harness, target.model, harnesses);

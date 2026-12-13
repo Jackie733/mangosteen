@@ -21,6 +21,7 @@ export interface ResolvedSessionContext {
   existingCursor: ProviderSessionCursor | undefined;
   canResume: boolean;
   handoffMode: RunHandoffMode;
+  handoffReason: string;
 }
 
 /**
@@ -42,11 +43,10 @@ export class SessionCoordinator {
   }): ResolvedSessionContext {
     const sessionScope = input.action === "review" ? "review" : "lead";
     const bucketKey = `${sessionScope}::${input.target.harness}::${input.target.model}`;
-    const existingCursor = input.forceFreshHandoff
-      ? undefined
-      : providerSessionBucketKeys(sessionScope, input.target, input.harnesses)
-          .map((key) => input.task.providerSessions[key])
-          .find((cursor) => Boolean(cursor));
+    const matchedCursor = providerSessionBucketKeys(sessionScope, input.target, input.harnesses)
+      .map((key) => input.task.providerSessions[key])
+      .find((cursor) => Boolean(cursor));
+    const existingCursor = input.forceFreshHandoff ? undefined : matchedCursor;
     const canResume = Boolean(
       existingCursor?.healthy &&
         existingCursor.sessionId &&
@@ -59,12 +59,37 @@ export class SessionCoordinator {
         ? "first_run"
         : "fresh_handoff";
 
+    let handoffReason: string;
+    if (input.action === "review") {
+      handoffReason = "独立代码审查：每次均以干净只读会话执行";
+    } else if (input.action === "summarize") {
+      handoffReason = "交付摘要提取：一次性只读会话";
+    } else if (canResume) {
+      handoffReason = "原生续聊：命中已有健康会话游标，按四水印增量注入";
+    } else if (handoffMode === "first_run") {
+      handoffReason = "首次运行：新建会话并注入基础工作区上下文";
+    } else if (input.forceFreshHandoff) {
+      handoffReason = "新建会话：强制触发 Fresh Handoff（二次自愈或过期降级）";
+    } else if (matchedCursor && !matchedCursor.healthy) {
+      handoffReason = "新建会话：原原生会话已失效，降级为 Hot Brief + handoff.md 交接";
+    } else if (input.task.compactedSummary && Object.keys(input.task.providerSessions).length === 0) {
+      handoffReason = "新建会话：已执行 /compact 压缩，基于紧凑摘要重建上下文";
+    } else {
+      const prevLeadRun = [...input.task.runs].reverse().find((r) => r.action === "turn" || r.action === "plan");
+      if (prevLeadRun && (prevLeadRun.harness !== input.target.harness || prevLeadRun.model !== input.target.model)) {
+        handoffReason = `新建会话：跨模型切换（${prevLeadRun.harness}/${prevLeadRun.model} → ${input.target.harness}/${input.target.model}），注入 Hot Brief + handoff.md`;
+      } else {
+        handoffReason = "新建会话：当前模型尚无健康原生游标，注入 Hot Brief + handoff.md 交接";
+      }
+    }
+
     return {
       sessionScope,
       bucketKey,
       existingCursor,
       canResume,
       handoffMode,
+      handoffReason,
     };
   }
 

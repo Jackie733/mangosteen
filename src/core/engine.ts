@@ -48,6 +48,7 @@ export {
   peekQueuedTurn,
   dequeueTurn,
   removeQueuedTurn,
+  clearQueuedTurns,
   updateQueuedTurn,
   saveTaskPlan,
   deleteTaskPlan,

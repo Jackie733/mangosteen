@@ -107,6 +107,8 @@ export function ChecksTab({
                   <div className="flex min-w-0 items-center gap-2 font-medium">
                     {r.skipped ? (
                       <SkipForward className="size-3.5 shrink-0 text-muted-foreground" />
+                    ) : r.cancelled || r.outcome === "cancelled" ? (
+                      <Square className="size-3.5 shrink-0 text-muted-foreground" />
                     ) : r.passed ? (
                       <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500" />
                     ) : (
@@ -118,11 +120,20 @@ export function ChecksTab({
                         已跳过
                       </Badge>
                     )}
+                    {(r.cancelled || r.outcome === "cancelled") && !r.skipped && (
+                      <Badge size="sm" variant="secondary" className="shrink-0 font-normal">
+                        已取消
+                      </Badge>
+                    )}
                     <span className="truncate font-mono text-[11px] text-muted-foreground">{r.command}</span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
                     <span className="tabular-nums">
-                      {r.skipped ? (r.skipReason ?? "未命中路径") : `${(r.durationMs / 1000).toFixed(1)}s`}
+                      {r.skipped
+                        ? (r.skipReason ?? "未命中路径")
+                        : r.cancelled || r.outcome === "cancelled"
+                          ? "已取消"
+                          : `${(r.durationMs / 1000).toFixed(1)}s`}
                     </span>
                     <ChevronDown className="size-3.5" />
                   </div>

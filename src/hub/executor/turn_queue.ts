@@ -45,8 +45,17 @@ export class TurnDispatcher {
       text: rawText.trim(),
       slashCommand: "check",
     });
-    const snapshot = await runTaskChecks(base, taskId, { postSystemMessage: true });
-    return snapshot;
+    const key = makeTaskKey(base, taskId);
+    const controller = this.deps.supervisor.beginPipelineCancellationScope(key);
+    try {
+      const snapshot = await runTaskChecks(base, taskId, {
+        postSystemMessage: true,
+        signal: controller.signal,
+      });
+      return { snapshot, cancelled: controller.signal.aborted || snapshot.results.some((r) => r.cancelled) };
+    } finally {
+      this.deps.supervisor.endPipelineCancellationScope(key, controller);
+    }
   }
 
   private async executeCompactCommand(base: string, taskId: string, rawText: string, rest: string) {
@@ -161,10 +170,12 @@ export class TurnDispatcher {
     // so concurrent turns safely queue instead of racing checks or compaction.
     this.deps.supervisor.addPendingStart(key);
     let runId: string | undefined;
+    let checkCancelled = false;
     try {
       // 2. Immediate non-LLM slash command: /check
       if (command === "check") {
-        const snapshot = await this.executeCheckCommand(base, taskId, input.text);
+        const { snapshot, cancelled } = await this.executeCheckCommand(base, taskId, input.text);
+        checkCancelled = cancelled;
         this.deps.emit({ type: "task.updated", root: base, taskId });
         return { kind: "checks", checksAllPassed: snapshot.allPassed };
       }
@@ -224,7 +235,7 @@ export class TurnDispatcher {
       return { kind: "dispatched", runId };
     } finally {
       this.deps.supervisor.removePendingStart(key);
-      if (!runId) {
+      if (!runId && !checkCancelled) {
         await this.drainNextQueuedTurn(base, taskId).catch(() => {});
       }
     }
@@ -262,9 +273,10 @@ export class TurnDispatcher {
       let appendedUserMsgId: string | undefined;
       try {
         if (command === "check") {
-          await this.executeCheckCommand(base, taskId, nextTurn.text);
+          const { cancelled } = await this.executeCheckCommand(base, taskId, nextTurn.text);
           await removeQueuedTurn(base, taskId, nextTurn.id);
           this.deps.emit({ type: "task.updated", root: base, taskId });
+          if (cancelled) return;
           continue;
         }
 

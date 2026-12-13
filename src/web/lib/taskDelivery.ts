@@ -252,11 +252,13 @@ export function buildDeterministicDeliveryDraft(input: {
     for (const check of input.latestChecks.results) {
       const label = check.skipped
         ? `已跳过${check.skipReason ? `（${check.skipReason}）` : ""}`
-        : check.timedOut
-          ? "超时"
-          : check.passed
-            ? "通过"
-            : "失败";
+        : check.cancelled
+          ? "已取消"
+          : check.timedOut
+            ? "超时"
+            : check.passed
+              ? "通过"
+              : "失败";
       verificationLines.push(`- ${check.name}：${label}`);
     }
   }

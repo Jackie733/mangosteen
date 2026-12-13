@@ -246,6 +246,30 @@ export function Composer({
   }, [modelOptions, activePoolCounts]);
   const activeTargetPool = resolveQuotaPool(activeTarget.harness, activeTarget.model);
   const activeTargetPoolCount = activePoolCounts[activeTargetPool.quotaPool] ?? 0;
+  const cooldownUntilByOptionKey = useMemo(() => {
+    const map: Record<string, number> = {};
+    const now = Date.now();
+    const activeCooldowns = hub?.activeCooldowns ?? [];
+    const poolCooldowns = hub?.poolCooldowns ?? {};
+    for (const option of modelOptions) {
+      const modelUntil =
+        activeCooldowns.find((c) => c.harness === option.harnessId && c.model === option.modelId)?.until ?? 0;
+      const pool = resolveQuotaPool(option.harnessId, option.modelId).quotaPool;
+      const poolUntil = poolCooldowns[pool] ?? 0;
+      const maxUntil = Math.max(modelUntil, poolUntil);
+      if (maxUntil > now) map[option.key] = maxUntil;
+    }
+    return map;
+  }, [modelOptions, hub?.activeCooldowns, hub?.poolCooldowns]);
+  const activeTargetCooldownUntil =
+    cooldownUntilByOptionKey[`${activeTarget.harness}::${activeTarget.model}`] ??
+    ((hub?.poolCooldowns?.[activeTargetPool.quotaPool] ?? 0) > Date.now()
+      ? hub?.poolCooldowns?.[activeTargetPool.quotaPool]
+      : undefined);
+  const activeTargetCooldownLabel =
+    activeTargetCooldownUntil && activeTargetCooldownUntil > Date.now()
+      ? `${Math.max(1, Math.ceil((activeTargetCooldownUntil - Date.now()) / 60_000))}m`
+      : null;
   const effortCap = getModelEffortCapability(harnesses, activeTarget.harness, activeTarget.model);
   const currentEffort = activeTarget.reasoningEffort;
 
@@ -849,6 +873,15 @@ export function Composer({
                     >
                       <ModelVendorIcon vendor={activeModelVendor} className="size-3.5" />
                       <span className="truncate">{modelLabel}</span>
+                      {activeTargetCooldownLabel && (
+                        <span
+                          data-testid="composer-pool-cooldown-badge"
+                          title={`${activeTargetPool.label} 近期触发限流冷却（约剩余 ${activeTargetCooldownLabel}），建议切换其他订阅池模型`}
+                          className="shrink-0 rounded bg-destructive/15 px-1 py-0.5 text-[10px] font-medium text-destructive"
+                        >
+                          冷却 {activeTargetCooldownLabel}
+                        </span>
+                      )}
                       {activeTargetPoolCount >= 2 && (
                         <span
                           data-testid="composer-pool-concurrency-badge"
@@ -875,6 +908,7 @@ export function Composer({
                     testIdPrefix="composer-model"
                     filtered={hasVisibilityFilter}
                     activeCountByOptionKey={activeCountByOptionKey}
+                    cooldownUntilByOptionKey={cooldownUntilByOptionKey}
                     onManageModels={() => {
                       setModelPopoverOpen(false);
                       setGlobalSettingsOpen(true, "cli");
@@ -977,13 +1011,13 @@ export function Composer({
                     <span>排队</span>
                   </Button>
                 </>
-              ) : isRunning ? (
+              ) : isBusy ? (
                 <Button
                   type="button"
                   size="icon-sm"
                   variant="destructive"
                   data-testid="composer-stop-btn"
-                  title="停止运行"
+                  title={isRunning ? "停止运行" : "停止后台检查/自愈"}
                   onClick={() => void handleStop()}
                 >
                   <Square className="size-3.5" />

@@ -32,6 +32,7 @@ import { TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.ts
 import { MessageFeed } from "./MessageFeed.tsx";
 import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
 import { TaskDeliveryBar } from "./TaskDeliveryBar.tsx";
+import { TaskRecoveryBanner } from "./TaskRecoveryBanner.tsx";
 import type { WorkspaceDeliveryController } from "./WorkbenchWorkspace.tsx";
 
 // Read the old visual position before React mutates the layout, including any in-flight transform.
@@ -462,6 +463,16 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       )}
 
       <QueryRefreshNotice projectId={activeProjectId} taskId={selectedTaskId} />
+
+      {detail && (
+        <TaskRecoveryBanner
+          projectId={activeProjectId}
+          detail={detail}
+          hub={hub}
+          isBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
+          onViewDiff={() => openRightPanelTab("diff")}
+        />
+      )}
 
       {/* 舞台：有内容时 feed 占满、composer 贴底；新建时 composer 垂直居中、标题紧贴其上方。
           composer 始终在同一 DOM 位置（不卸载），位置变化由 ComposerAnchor 的 FLIP 过渡衔接。 */}

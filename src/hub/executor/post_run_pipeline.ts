@@ -17,6 +17,7 @@ import {
   type ModelTarget,
   type ProjectMetadata,
   type RunBillingMode,
+  type RunFailureCategory,
   type RunHandoffMode,
   type TaskState,
 } from "../../core/types.ts";
@@ -27,7 +28,7 @@ import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { isSessionExpiredError } from "../harness_cmd.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
 import { parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
-import { detectRateLimitOrQuotaError } from "../routing.ts";
+import { classifyRateLimitOrQuotaError } from "../routing.ts";
 import { recordModelRunOutcome } from "../telemetry.ts";
 import type { LaunchedRunContext, RunSupervisor } from "./run_supervisor.ts";
 import type { SessionCoordinator } from "./session_coordinator.ts";
@@ -115,7 +116,11 @@ export class PostRunPipeline {
         const durationMs = Math.max(0, endedAt - startedAt);
         const exitCode = driverResult.exitCode;
         const timedOut = isTimedOut();
-        const rateLimited = !handle.cancelled && detectRateLimitOrQuotaError(handle.rawLog, exitCode);
+        const rateLimitInput = driverResult.errorMessage
+          ? `${handle.rawLog}\n${driverResult.errorMessage}`
+          : handle.rawLog;
+        const rateLimitKind = !handle.cancelled ? classifyRateLimitOrQuotaError(rateLimitInput, exitCode) : null;
+        const rateLimited = rateLimitKind !== null;
         const effectiveHandoffMode: RunHandoffMode =
           canResume && driverResult.resumed === false ? "fresh_handoff" : handoffMode;
 
@@ -181,6 +186,21 @@ export class PostRunPipeline {
           handle.exitCode = exitCode;
           handle.durationMs = durationMs;
 
+          const failureCategory: RunFailureCategory | undefined =
+            status !== "failed"
+              ? undefined
+              : timedOut
+                ? "timeout"
+                : rateLimitKind === "quota_exhausted"
+                  ? "quota_exhausted"
+                  : rateLimitKind === "rate_limit"
+                    ? "rate_limit"
+                    : degradedEmptyReply
+                      ? "context_overflow"
+                      : spawnErrorMsg || exitCode === 127
+                        ? "infra_error"
+                        : "execution_error";
+
           const errorSummary =
             status === "succeeded"
               ? undefined
@@ -188,11 +208,13 @@ export class PostRunPipeline {
                 ? "已手动停止"
                 : timedOut
                   ? "运行超时"
-                  : rateLimited
-                    ? "触发模型限流（429）"
-                    : degradedEmptyReply
-                      ? `模型返回空响应（输入 ${preUsage?.inputTokens ?? prePeakCtx} / 输出 ${preUsage?.outputTokens ?? 0} tokens），疑似触及上下文窗口上限，建议执行 /compact 后重试`
-                      : spawnErrorMsg || driverResult.errorMessage || `进程异常退出（code ${exitCode ?? "?"}）`;
+                  : rateLimitKind === "quota_exhausted"
+                    ? "触发模型订阅/API 额度耗尽"
+                    : rateLimited
+                      ? "触发模型限流（429）"
+                      : degradedEmptyReply
+                        ? `模型返回空响应（输入 ${preUsage?.inputTokens ?? prePeakCtx} / 输出 ${preUsage?.outputTokens ?? 0} tokens），疑似触及上下文窗口上限，建议执行 /compact 后重试`
+                        : spawnErrorMsg || driverResult.errorMessage || `进程异常退出（code ${exitCode ?? "?"}）`;
 
           const traceFinal = traceCollector.finalizeRun({
             status,
@@ -242,6 +264,7 @@ export class PostRunPipeline {
             ...(handle.modelFallback ? { modelFallback: true } : {}),
             ...(capturedSessionId ? { nativeSessionId: capturedSessionId } : {}),
             ...(rateLimited ? { rateLimited: true } : {}),
+            ...(failureCategory ? { failureCategory } : {}),
             ...(errorSummary ? { errorSummary } : {}),
             ...(effectiveUsage ? { usage: effectiveUsage, usageSource: "reported" } : {}),
             ...(costSummary ? { cost: costSummary } : {}),
@@ -442,66 +465,76 @@ export class PostRunPipeline {
           this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
 
           // L1 background async post-run pipeline (only for successful code-changing turn/heal).
+          let pipelineCancelled = false;
           if (succeeded && isCodingRun && codeChanged) {
             const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
             const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
 
             if (automation.autoCheck && autoCheckCmds.length > 0) {
-              this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
-              const snap = await runTaskChecks(base, opts.taskId, {
-                onlyAutoCheck: true,
-                postSystemMessage: true,
-                onCheckStart: (info) => this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks", info.name),
-              });
-              this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-
-              if (!snap.allPassed) {
-                const isInfraFailure = snap.results.some((r) => !r.passed && (r.timedOut || r.exitCode === 127));
-                const nextHealAttempt = (opts.healAttempt ?? 0) + 1;
-                if (!isInfraFailure && automation.autoHeal && nextHealAttempt <= 2) {
-                  this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "heal_prepare");
-                  await this.deps.startRun({
-                    root: base,
-                    taskId: opts.taskId,
-                    action: "heal",
-                    dispatchReason: "auto_heal",
-                    userText: "自动修复失败的 Checks",
-                    mode: "auto",
-                    healAttempt: nextHealAttempt,
-                    runnerOverride: target,
-                    forceFreshHandoff: nextHealAttempt >= 2,
-                    parentRunId: runId,
-                  });
-                  return;
-                }
-                const attentionText = isInfraFailure ? "项目检查执行环境异常或超时" : "自动修复已达上限，检查仍未通过";
-                await updateTaskMeta(base, opts.taskId, {
-                  attentionReason: attentionText,
+              const pipelineController = this.deps.supervisor.beginPipelineCancellationScope(taskKey);
+              try {
+                this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
+                const snap = await runTaskChecks(base, opts.taskId, {
+                  onlyAutoCheck: true,
+                  postSystemMessage: true,
+                  signal: pipelineController.signal,
+                  onCheckStart: (info) =>
+                    this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks", info.name),
                 });
                 this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-                const attTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
-                this.deps.emit({
-                  type: "task.attention",
-                  kind: "attention",
-                  root: base,
-                  taskId: opts.taskId,
-                  taskTitle: attTaskTitle,
-                  title: "Workbench · 检查未通过，需人工介入",
-                  body: attentionText,
-                  at: Date.now(),
-                });
-              } else {
-                const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
-                this.deps.emit({
-                  type: "task.attention",
-                  kind: "ready_to_deliver",
-                  root: base,
-                  taskId: opts.taskId,
-                  taskTitle: readyTaskTitle,
-                  title: "Workbench · 检查已通过，待交付",
-                  body: "代码改动与项目 Checks 已全部通过，可以查看 Diff 或直接合并交付。",
-                  at: Date.now(),
-                });
+
+                if (pipelineController.signal.aborted || snap.results.some((r) => r.cancelled)) {
+                  pipelineCancelled = true;
+                } else if (!snap.allPassed) {
+                  const isInfraFailure = snap.results.some((r) => !r.passed && (r.timedOut || r.exitCode === 127));
+                  const nextHealAttempt = (opts.healAttempt ?? 0) + 1;
+                  if (!isInfraFailure && automation.autoHeal && nextHealAttempt <= 2 && !pipelineController.signal.aborted) {
+                    this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "heal_prepare");
+                    await this.deps.startRun({
+                      root: base,
+                      taskId: opts.taskId,
+                      action: "heal",
+                      dispatchReason: "auto_heal",
+                      userText: "自动修复失败的 Checks",
+                      mode: "auto",
+                      healAttempt: nextHealAttempt,
+                      runnerOverride: target,
+                      forceFreshHandoff: nextHealAttempt >= 2,
+                      parentRunId: runId,
+                    });
+                    return;
+                  }
+                  const attentionText = isInfraFailure ? "项目检查执行环境异常或超时" : "自动修复已达上限，检查仍未通过";
+                  await updateTaskMeta(base, opts.taskId, {
+                    attentionReason: attentionText,
+                  });
+                  this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+                  const attTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+                  this.deps.emit({
+                    type: "task.attention",
+                    kind: "attention",
+                    root: base,
+                    taskId: opts.taskId,
+                    taskTitle: attTaskTitle,
+                    title: "Workbench · 检查未通过，需人工介入",
+                    body: attentionText,
+                    at: Date.now(),
+                  });
+                } else {
+                  const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+                  this.deps.emit({
+                    type: "task.attention",
+                    kind: "ready_to_deliver",
+                    root: base,
+                    taskId: opts.taskId,
+                    taskTitle: readyTaskTitle,
+                    title: "Workbench · 检查已通过，待交付",
+                    body: "代码改动与项目 Checks 已全部通过，可以查看 Diff 或直接合并交付。",
+                    at: Date.now(),
+                  });
+                }
+              } finally {
+                this.deps.supervisor.endPipelineCancellationScope(taskKey, pipelineController);
               }
             } else {
               const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
@@ -519,7 +552,7 @@ export class PostRunPipeline {
           }
 
           // Finally, automatically drain the next queued turn if present.
-          if (!handle.cancelled) {
+          if (!handle.cancelled && !pipelineCancelled) {
             this.deps.supervisor.removePipelineBusy(taskKey, runId);
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
             return;
@@ -550,6 +583,7 @@ export class PostRunPipeline {
         await upsertTaskRun(base, opts.taskId, {
           ...initialRunRecord,
           status: "failed",
+          failureCategory: "execution_error",
           endedAt: handle.endedAt,
           errorSummary: msg,
         }).catch(() => {});

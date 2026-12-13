@@ -69,6 +69,7 @@ export class DeliverySummarizer {
               name: r.name,
               passed: r.passed,
               ...(r.skipped ? { skipped: true, ...(r.skipReason ? { skipReason: r.skipReason } : {}) } : {}),
+              ...(r.cancelled ? { cancelled: true } : {}),
               ...(r.timedOut ? { timedOut: true } : {}),
             })),
           }
