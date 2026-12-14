@@ -7,14 +7,14 @@ import { upsertCustomAcpAgent } from "../../src/hub/acp_config.ts";
 import { discoverHarnessesQuick } from "../../src/hub/discovery.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
 const tempDirs: string[] = [];
-const handles: WorkbenchServerHandle[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const handles: MangosteenServerHandle[] = [];
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempGitRepo(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-custom-acp-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-custom-acp-"));
   tempDirs.push(dir);
   Bun.spawnSync(["git", "init", "-b", "main"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: dir });
@@ -91,8 +91,8 @@ process.stdin.on("end", () => process.exit(0));
 
 afterEach(() => {
   while (handles.length > 0) handles.pop()!.stop();
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -100,9 +100,9 @@ afterEach(() => {
 
 describe("M6 Custom ACP Agent Integration", () => {
   test("discovers custom ACP harness, runs turn with env, enforces OS sandbox in Plan, and exposes safe Hub API", async () => {
-    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-custom-acp-hub-"));
+    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-custom-acp-hub-"));
     tempDirs.push(hubDir);
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -171,7 +171,7 @@ describe("M6 Custom ACP Agent Integration", () => {
     }
 
     // 4. Hub API masks env secrets and supports live handshake test
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       hubMode: false,

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { WorkbenchError } from "../../src/core/errors.ts";
+import { MangosteenError } from "../../src/core/errors.ts";
 import {
   acpConfigPath,
   deleteCustomAcpAgent,
@@ -19,7 +19,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-acp-cfg-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-acp-cfg-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -65,7 +65,7 @@ describe("M6 Custom ACP Config (acp.json)", () => {
 
     // Corrupt JSON
     fs.writeFileSync(acpConfigPath(hubDir), "{not json", "utf8");
-    expect(() => readAcpConfigFile(hubDir)).toThrow(WorkbenchError);
+    expect(() => readAcpConfigFile(hubDir)).toThrow(MangosteenError);
     const corruptStatus = tryReadAcpConfigStatus(hubDir);
     expect(corruptStatus.ok).toBe(false);
     if (!corruptStatus.ok) {
@@ -84,7 +84,7 @@ describe("M6 Custom ACP Config (acp.json)", () => {
       }),
       "utf8",
     );
-    expect(() => readAcpConfigFile(hubDir)).toThrow(WorkbenchError);
+    expect(() => readAcpConfigFile(hubDir)).toThrow(MangosteenError);
 
     // Duplicate ID -> fails closed
     expect(() =>
@@ -98,7 +98,7 @@ describe("M6 Custom ACP Config (acp.json)", () => {
         },
         hubDir,
       ),
-    ).toThrow(WorkbenchError);
+    ).toThrow(MangosteenError);
   });
 
   test("formats and parses <agentId>/<model> identifiers", () => {

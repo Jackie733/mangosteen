@@ -884,7 +884,7 @@ export function CliModelSettingsSection({
         )}
       </section>
 
-      {/* Custom ACP Agents (~/.workbench-hub/acp.json) */}
+      {/* Custom ACP Agents (~/.mangosteen-hub/acp.json) */}
       <CustomAcpAgentsCard />
 
       {/* Rate-limit Cooldown Management */}
@@ -960,7 +960,7 @@ function CustomAcpAgentsCard() {
           <h4 className="font-semibold text-foreground">自定义 ACP Agent</h4>
         </div>
         <p className="text-muted-foreground">
-          通过 <code className="font-mono text-[11px]">{data?.configPath ?? "~/.workbench-hub/acp.json"}</code> 接入外部 ACP stdio Agent，Plan / Review 仍自动受系统只读沙箱保护。
+          通过 <code className="font-mono text-[11px]">{data?.configPath ?? "~/.mangosteen-hub/acp.json"}</code> 接入外部 ACP stdio Agent，Plan / Review 仍自动受系统只读沙箱保护。
         </p>
       </div>
 

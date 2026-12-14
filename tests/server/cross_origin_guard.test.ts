@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import { isCrossOriginRequest, parseAllowedOrigins } from "../../src/server/auth.ts";
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
 function req(url: string, init: { method?: string; headers?: Record<string, string> } = {}): Request {
   return new Request(url, { method: init.method ?? "GET", headers: init.headers });
@@ -24,7 +24,7 @@ describe("isCrossOriginRequest", () => {
   });
 
   test("honors X-Forwarded-Proto and default-port normalization behind a TLS proxy", () => {
-    const headers = { origin: "https://wb.example.com", host: "wb.example.com:443", "x-forwarded-proto": "https" };
+    const headers = { origin: "https://mgs.example.com", host: "mgs.example.com:443", "x-forwarded-proto": "https" };
     expect(isCrossOriginRequest(req(url, { method: "POST", headers }))).toBe(false);
   });
 
@@ -45,9 +45,9 @@ describe("isCrossOriginRequest", () => {
   });
 
   test("accepts explicitly allowed origins for Host-rewriting reverse proxies", () => {
-    const allowed = parseAllowedOrigins(" https://WB.example.com/ , not a url,http://x.test ");
-    expect(allowed).toEqual(["https://wb.example.com", "http://x.test"]);
-    const headers = { origin: "https://wb.example.com", host: "127.0.0.1:4318" };
+    const allowed = parseAllowedOrigins(" https://MGS.example.com/ , not a url,http://x.test ");
+    expect(allowed).toEqual(["https://mgs.example.com", "http://x.test"]);
+    const headers = { origin: "https://mgs.example.com", host: "127.0.0.1:4318" };
     expect(isCrossOriginRequest(req(url, { method: "POST", headers }), allowed)).toBe(false);
     expect(isCrossOriginRequest(req(url, { method: "POST", headers }))).toBe(true);
   });
@@ -55,17 +55,17 @@ describe("isCrossOriginRequest", () => {
 
 describe("Hub server cross-origin guard", () => {
   let tempRoot = "";
-  let server: WorkbenchServerHandle;
-  const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+  let server: MangosteenServerHandle;
+  const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
   beforeAll(async () => {
-    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wb-cross-origin-"));
+    tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-cross-origin-"));
     const projectRoot = path.join(tempRoot, "project");
     const hubDir = path.join(tempRoot, "hub");
     fs.mkdirSync(projectRoot);
     fs.mkdirSync(hubDir);
-    process.env.WORKBENCH_HUB_DIR = hubDir;
-    server = await startWorkbenchServer({
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+    server = await startMangosteenServer({
       root: projectRoot,
       port: 0,
       writeDiscovery: false,
@@ -76,8 +76,8 @@ describe("Hub server cross-origin guard", () => {
 
   afterAll(() => {
     server?.stop();
-    if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-    else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+    if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+    else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 

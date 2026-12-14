@@ -86,7 +86,7 @@ export function buildResumeLanguageReminder(lang: ResolvedOutputLanguage): strin
 }
 
 /**
- * Non-blocking check used when an agent calls wb_propose so drift (e.g. English essay under zh-CN)
+ * Non-blocking check used when an agent calls mgs_propose so drift (e.g. English essay under zh-CN)
  * surfaces an immediate gentle reminder without breaking code-heavy specs.
  */
 export function checkLanguageMismatchWarning(

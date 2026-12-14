@@ -20,9 +20,9 @@ export function isAgyJsonLine(trimmed: string): boolean {
 export function shortenDisplayPath(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
-  const wtMatch = /\/\.workbench-hub\/[^/]+\/worktrees\/[^/]+\/REQ-\d+\/(.+)$/.exec(trimmed);
+  const wtMatch = /\/\.mangosteen-hub\/[^/]+\/worktrees\/[^/]+\/REQ-\d+\/(.+)$/.exec(trimmed);
   if (wtMatch?.[1]) return wtMatch[1];
-  const repoMarker = /\/((?:src|tests|\.workbench)\/.+)$/.exec(trimmed);
+  const repoMarker = /\/((?:src|tests|\.mangosteen)\/.+)$/.exec(trimmed);
   if (repoMarker?.[1] && trimmed.startsWith("/")) return repoMarker[1];
   if (trimmed.length > 68 && trimmed.includes("/")) {
     const parts = trimmed.split("/").filter(Boolean);

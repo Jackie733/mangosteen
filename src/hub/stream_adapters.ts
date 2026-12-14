@@ -17,7 +17,7 @@ export {
   formatToolInputBounded,
   formatToolOutputBounded,
   formatTraceTextBounded,
-  extractWbCommand,
+  extractMgsCommand,
   classifyToolName,
   extractTouchedFiles,
   toSafeCount,

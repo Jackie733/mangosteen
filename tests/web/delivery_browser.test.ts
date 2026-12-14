@@ -8,12 +8,12 @@ import type { GitHubCommandDeps } from "../../src/core/github.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
+describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
   runTest("delivers an approved task from the CenterStage bar with collapsed right panel, long feed, narrow layout, and keyboard focus restoration", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -21,7 +21,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       automation: { autoCheck: false, autoHeal: false },
     });
     await updateProjectConfig(repoRoot, {
-      github: { repo: "acme/workbench", defaultBaseBranch: "main" },
+      github: { repo: "acme/mangosteen", defaultBaseBranch: "main" },
     });
 
     const mockDriver: HarnessRunDriver = {
@@ -62,7 +62,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
         },
       ],
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -131,7 +131,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       });
       await page.waitForSelector('[data-testid="delivery-bar-pr-btn"]', { visible: true, timeout: 10_000 });
 
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
       expect(await page.$eval('[data-testid="delivery-bar-status"]', (el) => el.textContent ?? "")).toContain("审核通过 · 待交付");
 
       // Wide layout: status and actions on one row, PR primary and Merge secondary.
@@ -170,7 +170,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
         return Boolean(status && actions && actions.top >= status.bottom - 1);
       });
       const narrowCheck = await page.evaluate(() => {
-        const center = document.querySelector('[data-testid="wb-center-stage"]')!.getBoundingClientRect();
+        const center = document.querySelector('[data-testid="mgs-center-stage"]')!.getBoundingClientRect();
         const prBtn = document.querySelector('[data-testid="delivery-bar-pr-btn"]')!.getBoundingClientRect();
         const mergeBtn = document.querySelector('[data-testid="delivery-bar-merge-btn"]')!.getBoundingClientRect();
         return prBtn.right <= center.right + 1 && mergeBtn.right <= center.right + 1;
@@ -184,7 +184,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       await page.waitForSelector('[data-testid="delivery-dialog"]', { visible: true, timeout: 10_000 });
       expect(deliveryPosts).toEqual([]);
       const prDialogText = await page.$eval('[data-testid="delivery-dialog"]', (el) => el.textContent ?? "");
-      expect(prDialogText).toContain("acme/workbench");
+      expect(prDialogText).toContain("acme/mangosteen");
       expect(prDialogText).toContain("main");
       expect(prDialogText).toContain("确认推送并创建 PR");
       await page.keyboard.press("Escape");
@@ -295,7 +295,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
         },
       ],
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -410,7 +410,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       expect(await page.$('[data-testid="header-checks-pill"]')).toBeNull();
       expect(await page.$eval('[data-testid="right-tab-diff-count"]', (el) => el.textContent?.trim())).toBe("1");
       expect(await page.$eval('[data-testid="right-tab-checks"]', (el) => el.getAttribute("data-checks-status"))).toBe("failed");
-      await page.waitForFunction(() => document.getElementById("wb-right-panel")!.getAnimations().length === 0);
+      await page.waitForFunction(() => document.getElementById("mgs-right-panel")!.getAnimations().length === 0);
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForSelector('[data-testid="header-diff-pill"]', { timeout: 5_000 });
       expect(await page.$('[data-testid="header-checks-pill"]')).not.toBeNull();
@@ -474,7 +474,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       automation: { autoCheck: false, autoHeal: false },
     });
     await updateProjectConfig(repoRoot, {
-      github: { repo: "acme/workbench", defaultBaseBranch: "main" },
+      github: { repo: "acme/mangosteen", defaultBaseBranch: "main" },
     });
 
     const taskA = await createTask(repoRoot, { title: "远程 PR 任务 A" });
@@ -506,7 +506,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
               ? [
                   {
                     number: 12,
-                    url: "https://github.com/acme/workbench/pull/12",
+                    url: "https://github.com/acme/mangosteen/pull/12",
                     title: prTitle,
                     state: prState,
                     baseRefName: "main",
@@ -525,7 +525,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
           if (titleIdx >= 0 && args[titleIdx + 1]) prTitle = args[titleIdx + 1]!;
           prCreated = true;
           prState = "OPEN";
-          return { code: 0, stdout: "https://github.com/acme/workbench/pull/12\n", stderr: "" };
+          return { code: 0, stdout: "https://github.com/acme/mangosteen/pull/12\n", stderr: "" };
         }
         if (args[0] === "pr" && args[1] === "edit") {
           prEditCalls += 1;
@@ -538,13 +538,13 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
             code: 0,
             stdout: JSON.stringify({
               number: 12,
-              url: "https://github.com/acme/workbench/pull/12",
+              url: "https://github.com/acme/mangosteen/pull/12",
               title: prTitle,
               state: prState,
               mergedAt: prState === "MERGED" ? new Date().toISOString() : null,
               mergeCommit: prState === "MERGED" ? { oid: "deadbeef12345678" } : null,
               baseRefName: "main",
-              headRefName: `wb/${taskA.id}`,
+              headRefName: `mgs/${taskA.id}`,
             }),
             stderr: "",
           };
@@ -567,7 +567,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
         },
       ],
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -592,24 +592,24 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       // Instrument fetch so we can verify suggest abort and late merge response isolation on task switch.
       await page.evaluateOnNewDocument(() => {
         const controls = window as unknown as {
-          __wbHoldSuggest: boolean;
-          __wbSuggestAborted: boolean;
-          __wbHoldMerge: boolean;
-          __wbMergeHeld: boolean;
-          __wbReleaseMerge?: () => void;
+          __mgsHoldSuggest: boolean;
+          __mgsSuggestAborted: boolean;
+          __mgsHoldMerge: boolean;
+          __mgsMergeHeld: boolean;
+          __mgsReleaseMerge?: () => void;
         };
-        controls.__wbHoldSuggest = false;
-        controls.__wbSuggestAborted = false;
-        controls.__wbHoldMerge = false;
-        controls.__wbMergeHeld = false;
+        controls.__mgsHoldSuggest = false;
+        controls.__mgsSuggestAborted = false;
+        controls.__mgsHoldMerge = false;
+        controls.__mgsMergeHeld = false;
         const originalFetch = window.fetch.bind(window);
         window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           const rawUrl = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
           const pathname = new URL(rawUrl, window.location.href).pathname;
-          if (controls.__wbHoldSuggest && pathname.endsWith("/deliver/suggest")) {
+          if (controls.__mgsHoldSuggest && pathname.endsWith("/deliver/suggest")) {
             return await new Promise<Response>((_resolve, reject) => {
               const onAbort = () => {
-                controls.__wbSuggestAborted = true;
+                controls.__mgsSuggestAborted = true;
                 reject(new DOMException("Aborted", "AbortError"));
               };
               if (init?.signal?.aborted) {
@@ -619,11 +619,11 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
               }
             });
           }
-          if (controls.__wbHoldMerge && pathname.endsWith("/deliver/merge")) {
+          if (controls.__mgsHoldMerge && pathname.endsWith("/deliver/merge")) {
             const response = await originalFetch(input, init);
-            controls.__wbMergeHeld = true;
+            controls.__mgsMergeHeld = true;
             await new Promise<void>((resolve) => {
-              controls.__wbReleaseMerge = () => resolve();
+              controls.__mgsReleaseMerge = () => resolve();
             });
             return response;
           }
@@ -706,7 +706,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
       await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 10_000 });
       await page.evaluate(() => {
-        (window as unknown as { __wbHoldSuggest: boolean }).__wbHoldSuggest = true;
+        (window as unknown as { __mgsHoldSuggest: boolean }).__mgsHoldSuggest = true;
       });
       await page.click('[data-testid="delivery-bar-merge-btn"]');
       await page.waitForSelector('[data-testid="delivery-subject-input"]', { visible: true, timeout: 10_000 });
@@ -725,7 +725,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
       }, taskA.id);
       await page.waitForSelector('[data-testid="delivery-dialog"]', { hidden: true, timeout: 10_000 });
       expect(
-        await page.evaluate(() => (window as unknown as { __wbSuggestAborted: boolean }).__wbSuggestAborted),
+        await page.evaluate(() => (window as unknown as { __mgsSuggestAborted: boolean }).__mgsSuggestAborted),
       ).toBe(true);
 
       // Switch back to Task B: uncommitted draft was cleaned up.
@@ -741,11 +741,11 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
 
       // 5. Late merge response updates Task B's cache without disturbing Task A.
       await page.evaluate(() => {
-        (window as unknown as { __wbHoldMerge: boolean }).__wbHoldMerge = true;
+        (window as unknown as { __mgsHoldMerge: boolean }).__mgsHoldMerge = true;
       });
       await page.click('[data-testid="deliver-confirm-btn"]');
       await page.waitForFunction(
-        () => (window as unknown as { __wbMergeHeld: boolean }).__wbMergeHeld === true,
+        () => (window as unknown as { __mgsMergeHeld: boolean }).__mgsMergeHeld === true,
         { timeout: 10_000 },
       );
 
@@ -764,7 +764,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
 
       // Release Task B's merge response; Task A stays on delivered_pr, while Task B's cache receives its receipt.
       await page.evaluate(() => {
-        (window as unknown as { __wbReleaseMerge?: () => void }).__wbReleaseMerge?.();
+        (window as unknown as { __mgsReleaseMerge?: () => void }).__mgsReleaseMerge?.();
       });
       await new Promise((resolve) => setTimeout(resolve, 200));
       expect(await page.$eval('[data-testid="task-delivery-bar"]', (el) => el.getAttribute("data-delivery-kind"))).toBe(
@@ -782,7 +782,7 @@ describe("Workbench v7 Browser E2E — Delivery & PR Lifecycle", () => {
     } finally {
       await page
         .evaluate(() => {
-          (window as unknown as { __wbReleaseMerge?: () => void }).__wbReleaseMerge?.();
+          (window as unknown as { __mgsReleaseMerge?: () => void }).__mgsReleaseMerge?.();
         })
         .catch(() => {});
       await browser.close();

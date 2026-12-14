@@ -291,7 +291,7 @@ export function inferToolShape(step: ToolShapeInput): ToolShape {
   }
 
   // 2. Shell / CLI command tools
-  if (step.category === "bash" || step.category === "wb_cli" || COMMAND_TOOL_RE.test(toolName)) {
+  if (step.category === "bash" || step.category === "mgs_cli" || COMMAND_TOOL_RE.test(toolName)) {
     const command = extractCommandText(step, jsonDetail);
     const { tailLines, totalOutputLines, truncated } = extractTailLines(step.output);
     const exitCode =

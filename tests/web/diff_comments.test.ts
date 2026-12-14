@@ -53,11 +53,11 @@ describe("buildAttentionNotification", () => {
       projectId: "p1",
       taskId: "t1",
       taskTitle: "新功能",
-      title: "Workbench · 检查已通过，待交付",
+      title: "Mangosteen · 检查已通过，待交付",
       body: "Checks 全部通过",
       at: 10_000,
     });
-    expect(notice?.title).toBe("Workbench · 检查已通过，待交付");
+    expect(notice?.title).toBe("Mangosteen · 检查已通过，待交付");
     expect(notice?.body).toContain("「新功能」");
   });
 });

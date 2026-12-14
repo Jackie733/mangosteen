@@ -16,7 +16,7 @@ import {
   syncTaskWorktreeWithMain,
   taskChecksDir,
 } from "../../core/engine.ts";
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import { readBoundedText } from "../../core/fs.ts";
 import { MAX_CHECK_LOG_BYTES } from "../../core/types.ts";
 import { validateModelTarget } from "../../core/validate.ts";
@@ -55,7 +55,7 @@ export async function handleTaskDeliveryRoutes(
     const resultId = checkLogMatch[1]!;
     const filePath = path.join(taskChecksDir(base, taskId), `${resultId}.log`);
     if (!fs.existsSync(filePath)) {
-      throw new WorkbenchError("not_found", "未找到该检查项的原始日志");
+      throw new MangosteenError("not_found", "未找到该检查项的原始日志");
     }
     return jsonResponse({ log: readBoundedText(filePath, MAX_CHECK_LOG_BYTES) });
   }
@@ -137,7 +137,7 @@ export async function handleTaskDeliveryRoutes(
 
   if (method === "POST" && sub === "worktree/rollback") {
     const body = await readBody<{ commitHash?: string }>(req);
-    if (!body.commitHash) throw new WorkbenchError("invalid_input", "缺少目标检查点 commitHash");
+    if (!body.commitHash) throw new MangosteenError("invalid_input", "缺少目标检查点 commitHash");
     const res = await rollbackTaskToWipCheckpoint(base, taskId, body.commitHash);
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);
@@ -163,7 +163,7 @@ export async function handleTaskDeliveryRoutes(
     }
     if (method === "POST") {
       if (!command) {
-        throw new WorkbenchError("invalid_input", "项目尚未配置 worktree.previewCommand");
+        throw new MangosteenError("invalid_input", "项目尚未配置 worktree.previewCommand");
       }
       const state = readTaskState(base, taskId);
       const codeRoot = resolveTaskCodeRoot(base, state.worktree);

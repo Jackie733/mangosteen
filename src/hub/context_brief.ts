@@ -491,7 +491,7 @@ export function formatWorkspaceStatusSection(
 }
 
 /**
- * Deterministically builds the living `.workbench/tasks/<id>/handoff.md` archive (<= 16KB),
+ * Deterministically builds the living `.mangosteen/tasks/<id>/handoff.md` archive (<= 16KB),
  * readable on demand by any newly launched agent session.
  */
 export function buildLivingHandoffMarkdown(input: {

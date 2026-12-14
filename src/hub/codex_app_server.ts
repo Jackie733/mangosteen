@@ -8,7 +8,7 @@ import type { RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
-  extractWbCommand,
+  extractMgsCommand,
   formatToolInputBounded,
   formatToolOutputBounded,
   formatTraceTextBounded,
@@ -248,18 +248,18 @@ export function driveCodexAppServerProcess(
       replyTracker.onToolCall("exec");
       startedToolItems.set(callId, Date.now());
       const command = typeof item.command === "string" ? item.command : "";
-      const wbCommand = extractWbCommand("bash", { command });
+      const mgsCommand = extractMgsCommand("bash", { command });
       const inp = formatToolInputBounded({ command });
       options.onTraceEvent?.({
         type: "tool.start",
         turnIndex: turn,
         callId,
         toolName: "exec",
-        category: wbCommand ? "wb_cli" : "bash",
+        category: mgsCommand ? "mgs_cli" : "bash",
         summary: command.replace(/\s+/g, " ").trim().slice(0, 90),
         ...(inp.text !== undefined ? { inputText: inp.text } : {}),
         ...(inp.truncated ? { inputTruncated: true } : {}),
-        ...(wbCommand ? { wbCommand } : {}),
+        ...(mgsCommand ? { mgsCommand } : {}),
       });
       return;
     }
@@ -269,7 +269,7 @@ export function driveCodexAppServerProcess(
       replyTracker.onToolCall(toolName);
       startedToolItems.set(callId, Date.now());
       const argsObj = item.arguments;
-      const wbCommand = extractWbCommand(toolName, argsObj);
+      const mgsCommand = extractMgsCommand(toolName, argsObj);
       const files = extractTouchedFiles(toolName, argsObj).all;
       const inp = formatToolInputBounded(argsObj);
       options.onTraceEvent?.({
@@ -277,12 +277,12 @@ export function driveCodexAppServerProcess(
         turnIndex: turn,
         callId,
         toolName,
-        category: wbCommand ? "wb_cli" : "mcp",
+        category: mgsCommand ? "mgs_cli" : "mcp",
         summary: summarizeToolInput(argsObj),
         ...(inp.text !== undefined ? { inputText: inp.text } : {}),
         ...(inp.truncated ? { inputTruncated: true } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
-        ...(wbCommand ? { wbCommand } : {}),
+        ...(mgsCommand ? { mgsCommand } : {}),
       });
       return;
     }
@@ -355,8 +355,8 @@ export function driveCodexAppServerProcess(
       const command = typeof item.command === "string" ? item.command : "";
       const rawOut = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
       const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
-      const wbCommand = extractWbCommand("bash", { command });
-      const cat = wbCommand ? "wb_cli" : "bash";
+      const mgsCommand = extractMgsCommand("bash", { command });
+      const cat = mgsCommand ? "mgs_cli" : "bash";
       const summary = command.replace(/\s+/g, " ").trim().slice(0, 90);
       if (startedAt === undefined) {
         const inp = formatToolInputBounded({ command });
@@ -369,7 +369,7 @@ export function driveCodexAppServerProcess(
           summary,
           ...(inp.text !== undefined ? { inputText: inp.text } : {}),
           ...(inp.truncated ? { inputTruncated: true } : {}),
-          ...(wbCommand ? { wbCommand } : {}),
+          ...(mgsCommand ? { mgsCommand } : {}),
         });
       }
       const boundedOut = formatToolOutputBounded(rawOut);
@@ -386,7 +386,7 @@ export function driveCodexAppServerProcess(
         ...(exitCode !== null && exitCode !== 0 ? { isError: true } : {}),
         exitCode,
         ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(wbCommand ? { wbCommand } : {}),
+        ...(mgsCommand ? { mgsCommand } : {}),
       });
       options.onDisplayText?.(`exec: ${summary}\n`);
       return;
@@ -395,7 +395,7 @@ export function driveCodexAppServerProcess(
     if (itemType === "mcpToolCall" || itemType === "dynamicToolCall") {
       const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool";
       const argsObj = item.arguments;
-      const wbCommand = extractWbCommand(toolName, argsObj);
+      const mgsCommand = extractMgsCommand(toolName, argsObj);
       const files = extractTouchedFiles(toolName, argsObj).all;
       const summary = summarizeToolInput(argsObj);
       if (startedAt === undefined) {
@@ -405,12 +405,12 @@ export function driveCodexAppServerProcess(
           turnIndex: turn,
           callId,
           toolName,
-          category: wbCommand ? "wb_cli" : "mcp",
+          category: mgsCommand ? "mgs_cli" : "mcp",
           summary,
           ...(inp.text !== undefined ? { inputText: inp.text } : {}),
           ...(inp.truncated ? { inputTruncated: true } : {}),
           ...(files.length > 0 ? { filesTouched: files } : {}),
-          ...(wbCommand ? { wbCommand } : {}),
+          ...(mgsCommand ? { mgsCommand } : {}),
         });
       }
       const boundedOut = formatToolOutputBounded(item.error ?? item.result ?? item.contentItems);
@@ -420,7 +420,7 @@ export function driveCodexAppServerProcess(
         turnIndex: turn,
         callId,
         toolName,
-        category: wbCommand ? "wb_cli" : "mcp",
+        category: mgsCommand ? "mgs_cli" : "mcp",
         summary,
         ...(boundedOut.output !== undefined ? { output: boundedOut.output } : {}),
         ...(boundedOut.outputBytes !== undefined ? { outputBytes: boundedOut.outputBytes } : {}),
@@ -428,7 +428,7 @@ export function driveCodexAppServerProcess(
         ...(isError ? { isError: true } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
-        ...(wbCommand ? { wbCommand } : {}),
+        ...(mgsCommand ? { mgsCommand } : {}),
       });
       options.onDisplayText?.(`🔧 调用工具: ${toolName}\n`);
       return;
@@ -696,7 +696,7 @@ export function driveCodexAppServerProcess(
     let actuallyResumed: boolean | undefined = options.resumedSessionId ? false : undefined;
     try {
       await sendRequest("initialize", {
-        clientInfo: { name: "workbench", title: "Workbench", version: "5.0.0" },
+        clientInfo: { name: "mangosteen", title: "Mangosteen", version: "5.0.0" },
         capabilities: { experimentalApi: true },
       });
       writeJsonLine({ jsonrpc: "2.0", method: "initialized" });
@@ -731,7 +731,7 @@ export function driveCodexAppServerProcess(
       if (!threadResult) {
         if (options.resumedSessionId) {
           actuallyResumed = false;
-          options.onWarning?.("[workbench] ⚠️ Codex 原生会话已失效，已自动切换为完整交接上下文重建会话\n");
+          options.onWarning?.("[mangosteen] ⚠️ Codex 原生会话已失效，已自动切换为完整交接上下文重建会话\n");
         }
         threadResult = await sendRequest<Record<string, unknown>>("thread/start", {
           cwd: options.cwd,
@@ -752,7 +752,7 @@ export function driveCodexAppServerProcess(
       options.onSessionId?.(threadId);
 
       options.onDisplayText?.(
-        `⚡ Codex App-Server 引擎已就绪 (model: ${resolvedModel ?? "default"}, thread: ${threadId}, sandbox: ${sandboxPolicy.type === "externalSandbox" ? "workbench" : sandboxMode}, approval: ${approvalPolicy})\n`,
+        `⚡ Codex App-Server 引擎已就绪 (model: ${resolvedModel ?? "default"}, thread: ${threadId}, sandbox: ${sandboxPolicy.type === "externalSandbox" ? "mangosteen" : sandboxMode}, approval: ${approvalPolicy})\n`,
       );
 
       turnDispatched = true;

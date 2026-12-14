@@ -156,7 +156,7 @@ export class HubExecutor {
           root: item.root,
           taskId: item.taskId,
           taskTitle,
-          title: "Workbench · 需要你确认信息",
+          title: "Mangosteen · 需要你确认信息",
           body: item.message,
           at: Date.now(),
         });

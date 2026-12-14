@@ -37,16 +37,16 @@ import { MAX_TASK_MESSAGES } from "../../src/core/types.ts";
 import { buildReviewPrompt, buildTurnPrompt } from "../../src/hub/prompt.ts";
 
 const tempDirs: string[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempGitRepo(): { repoRoot: string; hubDir: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-v7-core-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-v7-core-"));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -61,9 +61,9 @@ function makeTempGitRepo(): { repoRoot: string; hubDir: string } {
 
 afterEach(() => {
   if (prevHubDir === undefined) {
-    delete process.env.WORKBENCH_HUB_DIR;
+    delete process.env.MANGOSTEEN_HUB_DIR;
   } else {
-    process.env.WORKBENCH_HUB_DIR = prevHubDir;
+    process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
@@ -75,7 +75,7 @@ afterEach(() => {
   }
 });
 
-describe("Workbench v7 Core Task Engine & Worktree Lifecycle", () => {
+describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
   test("keeps synced and unsynced upstream changes out of the review and the squashed task commit", async () => {
     const { repoRoot } = makeTempGitRepo();
     await initProject(repoRoot);
@@ -200,7 +200,7 @@ describe("Workbench v7 Core Task Engine & Worktree Lifecycle", () => {
   test("reads and edits v7 tasks with a legacy permission setting", async () => {
     const { repoRoot } = makeTempGitRepo();
     const task = await createTask(repoRoot);
-    const taskFile = path.join(repoRoot, ".workbench", "tasks", task.id, "task.json");
+    const taskFile = path.join(repoRoot, ".mangosteen", "tasks", task.id, "task.json");
     const legacy = JSON.stringify({ ...task, schemaVersion: 7, permissionMode: "sandbox_auto" });
     fs.writeFileSync(taskFile, legacy);
 
@@ -218,7 +218,7 @@ describe("Workbench v7 Core Task Engine & Worktree Lifecycle", () => {
   test("tolerates legacy project.json routing and automation.autoReview on read and strips them on save", async () => {
     const { repoRoot } = makeTempGitRepo();
     const project = await initProject(repoRoot);
-    const projectFile = path.join(repoRoot, ".workbench", "project.json");
+    const projectFile = path.join(repoRoot, ".mangosteen", "project.json");
     const legacyDisk = {
       ...project,
       routing: {

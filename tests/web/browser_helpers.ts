@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { Page } from "puppeteer-core";
 import { appendTaskMessage, createTask, getTask } from "../../src/core/engine.ts";
-import type { WorkbenchServerHandle } from "../../src/server/index.ts";
+import type { MangosteenServerHandle } from "../../src/server/index.ts";
 import { resolveTestBrowser, type TestBrowserEnvironment } from "./browser_env.ts";
 
 export const browserEnv: TestBrowserEnvironment | null = resolveTestBrowser();
@@ -15,23 +15,23 @@ export interface BrowserTestHarness {
   browserEnv: TestBrowserEnvironment | null;
   runTest: typeof test;
   tempDirs: string[];
-  handles: WorkbenchServerHandle[];
+  handles: MangosteenServerHandle[];
   makeTempGitRepo: () => string;
 }
 
 export function createBrowserTestHarness(): BrowserTestHarness {
   const tempDirs: string[] = [];
-  const handles: WorkbenchServerHandle[] = [];
-  const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+  const handles: MangosteenServerHandle[] = [];
+  const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
   function makeTempGitRepo(): string {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-v7-e2e-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-v7-e2e-"));
     const repoRoot = path.join(root, "repo");
     const hubDir = path.join(root, "hub");
     fs.mkdirSync(repoRoot, { recursive: true });
     fs.mkdirSync(hubDir, { recursive: true });
     tempDirs.push(root);
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
     execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
     execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -44,8 +44,8 @@ export function createBrowserTestHarness(): BrowserTestHarness {
 
   afterEach(() => {
     while (handles.length > 0) handles.pop()!.stop();
-    if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-    else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+    if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+    else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
     while (tempDirs.length > 0) {
       try {
         fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -67,7 +67,7 @@ export function createBrowserTestHarness(): BrowserTestHarness {
 export async function samplePanelMotion(page: Page, id: string, activate: () => Promise<unknown>) {
   const pending = await page.evaluateHandle((panelId) => {
     const panel = document.getElementById(panelId)!;
-    const center = document.querySelector('[data-testid="wb-center-stage"]')!;
+    const center = document.querySelector('[data-testid="mgs-center-stage"]')!;
     const result: { frame?: { width: number; contentWidth: number; gap: number } } = {};
     const onTransition = (event: TransitionEvent) => {
       if (event.target !== panel) return;
@@ -81,7 +81,7 @@ export async function samplePanelMotion(page: Page, id: string, activate: () => 
       result.frame = {
         width: bounds.width,
         contentWidth: panel.firstElementChild!.getBoundingClientRect().width,
-        gap: panelId === "wb-sidebar" ? centerBounds.left - bounds.right : bounds.left - centerBounds.right,
+        gap: panelId === "mgs-sidebar" ? centerBounds.left - bounds.right : bounds.left - centerBounds.right,
       };
     };
     panel.addEventListener("transitionrun", onTransition);
@@ -182,7 +182,7 @@ export function makeSiblingGitRepo(repoRoot: string, dirName: string): string {
 }
 
 export async function waitForCompletedTaskRuns(repoRoot: string, count: number) {
-  const tasksDir = path.join(repoRoot, ".workbench", "tasks");
+  const tasksDir = path.join(repoRoot, ".mangosteen", "tasks");
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     const dirs = fs.existsSync(tasksDir)

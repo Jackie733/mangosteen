@@ -8,7 +8,7 @@ import {
   taskAttachmentsDir,
   type ServedAttachment,
 } from "./attachments.ts";
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
@@ -628,7 +628,7 @@ export async function enqueueTurn(
         : [];
   const state = await mutateTask(root, taskId, undefined, (current, now) => {
     if (current.queuedTurns.length >= MAX_QUEUED_TURNS) {
-      throw new WorkbenchError("invalid_input", `排队消息已达上限（${MAX_QUEUED_TURNS} 条）`);
+      throw new MangosteenError("invalid_input", `排队消息已达上限（${MAX_QUEUED_TURNS} 条）`);
     }
     queued = {
       id: `q-${randomBytes(4).toString("hex")}`,
@@ -1001,7 +1001,7 @@ export function listCodeRootFiles(codeRoot: string, query = "", limit = 40): str
   const base = canonicalRoot(codeRoot);
   const q = query.trim().toLowerCase();
   const out: string[] = [];
-  const IGNORE_DIRS = new Set([".git", "node_modules", ".workbench", "dist", "build", ".next", ".turbo", ".cache", "coverage"]);
+  const IGNORE_DIRS = new Set([".git", "node_modules", ".mangosteen", "dist", "build", ".next", ".turbo", ".cache", "coverage"]);
 
   const walk = (dir: string, relPrefix: string) => {
     if (out.length >= 2000) return;

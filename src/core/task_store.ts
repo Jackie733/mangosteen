@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import {
   atomicWriteFile,
   atomicWriteJson,
@@ -16,7 +16,7 @@ import {
   MAX_PLAN_BYTES,
   MAX_TASK_BYTES,
   SCHEMA_VERSION,
-  WORKBENCH_DIR,
+  MANGOSTEEN_DIR,
   type ProjectMetadata,
   type TaskDiffStats,
   type TaskIndexEntry,
@@ -32,55 +32,55 @@ import {
   validateTaskState,
 } from "./validate.ts";
 
-export function workbenchDir(root: string): string {
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR);
+export function mangosteenDir(root: string): string {
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR);
 }
 
 export function projectMetaPath(root: string): string {
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "project.json");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "project.json");
 }
 
 export function tasksRootDir(root: string): string {
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks");
 }
 
 export function tasksIndexPath(root: string): string {
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", "index.json");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", "index.json");
 }
 
 export function taskDir(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId);
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId);
 }
 
 export function taskJsonPath(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId, "task.json");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "task.json");
 }
 
 export function taskPlanPath(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId, "plan.md");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "plan.md");
 }
 
 export function taskHandoffPath(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId, "handoff.md");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "handoff.md");
 }
 
 export function taskRunsDir(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId, "runs");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "runs");
 }
 
 export function taskChecksDir(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId, "checks");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "checks");
 }
 
 export function taskAttachmentsDirPath(root: string, taskId: string): string {
   assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), WORKBENCH_DIR, "tasks", taskId, "attachments");
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "attachments");
 }
 
 export function generateTaskId(): string {
@@ -109,7 +109,7 @@ export function readProjectMetaOrNull(root: string): ProjectMetadata | null {
   try {
     return readProjectMeta(root);
   } catch (err) {
-    if (err instanceof WorkbenchError && (err.code === "not_found" || err.code === "schema_mismatch")) {
+    if (err instanceof MangosteenError && (err.code === "not_found" || err.code === "schema_mismatch")) {
       return null;
     }
     throw err;
@@ -144,10 +144,10 @@ export function ensureGitLocalExclude(root: string): void {
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
     const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
     const lines = existing.split(/\r?\n/);
-    if (!lines.some((l) => l.trim() === "/.workbench/" || l.trim() === ".workbench/")) {
+    if (!lines.some((l) => l.trim() === "/.mangosteen/" || l.trim() === ".mangosteen/")) {
       const next = existing.endsWith("\n") || existing.length === 0
-        ? `${existing}/.workbench/\n`
-        : `${existing}\n/.workbench/\n`;
+        ? `${existing}/.mangosteen/\n`
+        : `${existing}\n/.mangosteen/\n`;
       atomicWriteFile(excludePath, next);
     }
   } catch {
@@ -161,7 +161,7 @@ export function readTaskPlanMarkdown(root: string, taskId: string): string | nul
   try {
     return readBoundedText(filePath, MAX_PLAN_BYTES);
   } catch (err) {
-    if (err instanceof WorkbenchError && err.code === "not_found") return null;
+    if (err instanceof MangosteenError && err.code === "not_found") return null;
     throw err;
   }
 }
@@ -216,7 +216,7 @@ export function readTaskStateOrNull(root: string, taskId: string): TaskState | n
   try {
     return readTaskState(root, taskId);
   } catch (err) {
-    if (err instanceof WorkbenchError && err.code === "not_found") return null;
+    if (err instanceof MangosteenError && err.code === "not_found") return null;
     throw err;
   }
 }
@@ -238,7 +238,7 @@ export function rebuildTaskIndex(root: string, existingDiffStats?: Map<string, T
   }
   entries.sort((a, b) => b.updatedAt - a.updatedAt);
   const indexFile: TaskIndexFile = { schemaVersion: SCHEMA_VERSION, tasks: entries };
-  if (fs.existsSync(workbenchDir(root))) {
+  if (fs.existsSync(mangosteenDir(root))) {
     atomicWriteJson(tasksIndexPath(root), indexFile);
   }
   return indexFile;
@@ -334,7 +334,7 @@ export async function mutateTask(
   return withProjectWriteLock(base, async () => {
     const current = readTaskState(base, taskId);
     if (expectedRevision !== undefined && current.revision !== expectedRevision) {
-      throw new WorkbenchError("revision_conflict", `任务 ${taskId} 已被其他操作更新，请刷新后重试`, {
+      throw new MangosteenError("revision_conflict", `任务 ${taskId} 已被其他操作更新，请刷新后重试`, {
         expectedRevision,
         actualRevision: current.revision,
       });

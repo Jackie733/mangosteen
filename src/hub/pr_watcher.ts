@@ -135,7 +135,7 @@ export class PrWatcher {
                   root: target.root,
                   taskId: target.taskId,
                   kind: "ready",
-                  title: `Workbench · PR #${res.pr.number} 已合并（保留本地 Worktree）`,
+                  title: `Mangosteen · PR #${res.pr.number} 已合并（保留本地 Worktree）`,
                   body: reasonText,
                 });
               }
@@ -164,7 +164,7 @@ export class PrWatcher {
                   root: target.root,
                   taskId: target.taskId,
                   kind: "failed",
-                  title: `Workbench · PR #${res.pr.number} CI 失败`,
+                  title: `Mangosteen · PR #${res.pr.number} CI 失败`,
                   body: msg,
                 });
                 this.opts.onTaskUpdated?.(target.root, target.taskId);

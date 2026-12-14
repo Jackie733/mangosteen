@@ -3,12 +3,12 @@ import * as fs from "node:fs";
 import { canonicalRoot } from "../fs.ts";
 
 export const GIT_TIMEOUT_MS = 10_000;
-export const EXCLUDE_PATHSPECS = [":(exclude).workbench", ":(exclude).omp/workbench"];
+export const EXCLUDE_PATHSPECS = [":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
 export const GIT_REF_RE = /^[0-9a-zA-Z._/-]{2,128}$/;
 
 /**
  * Resolves commit environment variables, preserving the repository's configured `user.name` / `user.email`
- * and only injecting `Workbench <workbench@local>` as fallback when Git identity is unset.
+ * and only injecting `Mangosteen <mangosteen@local>` as fallback when Git identity is unset.
  */
 export function resolveGitCommitEnv(repoDir: string): NodeJS.ProcessEnv {
   const readCfg = (key: string): string => {
@@ -24,10 +24,10 @@ export function resolveGitCommitEnv(repoDir: string): NodeJS.ProcessEnv {
   const cfgName = readCfg("user.name");
   const cfgEmail = readCfg("user.email");
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (!env.GIT_AUTHOR_NAME && !cfgName) env.GIT_AUTHOR_NAME = "Workbench";
-  if (!env.GIT_COMMITTER_NAME && !cfgName) env.GIT_COMMITTER_NAME = env.GIT_AUTHOR_NAME || "Workbench";
-  if (!env.GIT_AUTHOR_EMAIL && !cfgEmail) env.GIT_AUTHOR_EMAIL = "workbench@local";
-  if (!env.GIT_COMMITTER_EMAIL && !cfgEmail) env.GIT_COMMITTER_EMAIL = env.GIT_AUTHOR_EMAIL || "workbench@local";
+  if (!env.GIT_AUTHOR_NAME && !cfgName) env.GIT_AUTHOR_NAME = "Mangosteen";
+  if (!env.GIT_COMMITTER_NAME && !cfgName) env.GIT_COMMITTER_NAME = env.GIT_AUTHOR_NAME || "Mangosteen";
+  if (!env.GIT_AUTHOR_EMAIL && !cfgEmail) env.GIT_AUTHOR_EMAIL = "mangosteen@local";
+  if (!env.GIT_COMMITTER_EMAIL && !cfgEmail) env.GIT_COMMITTER_EMAIL = env.GIT_AUTHOR_EMAIL || "mangosteen@local";
   return env;
 }
 

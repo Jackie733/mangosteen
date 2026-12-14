@@ -57,7 +57,7 @@ export function buildAgentGitGuardEnv(baseEnv: NodeJS.ProcessEnv): Record<string
   };
   let idx = startIdx;
   for (const prefix of PUSH_BLOCK_PREFIXES) {
-    out[`GIT_CONFIG_KEY_${idx}`] = "url.disabled://workbench-push-blocked/.pushInsteadOf";
+    out[`GIT_CONFIG_KEY_${idx}`] = "url.disabled://mangosteen-push-blocked/.pushInsteadOf";
     out[`GIT_CONFIG_VALUE_${idx}`] = prefix;
     idx += 1;
   }
@@ -130,7 +130,7 @@ function probeLinuxBwrap(): { bin: string | null; ok: boolean } {
 
 export function isMacOsSandboxAvailable(): boolean {
   if (process.platform !== "darwin") return false;
-  if (process.env.WORKBENCH_DISABLE_OS_SANDBOX === "1") return false;
+  if (process.env.MANGOSTEEN_DISABLE_OS_SANDBOX === "1") return false;
   try {
     return fs.existsSync(SANDBOX_EXEC_BIN);
   } catch {
@@ -140,7 +140,7 @@ export function isMacOsSandboxAvailable(): boolean {
 
 export function isLinuxBwrapSandboxAvailable(): boolean {
   if (process.platform !== "linux") return false;
-  if (process.env.WORKBENCH_DISABLE_OS_SANDBOX === "1") return false;
+  if (process.env.MANGOSTEEN_DISABLE_OS_SANDBOX === "1") return false;
   return probeLinuxBwrap().ok;
 }
 
@@ -151,7 +151,7 @@ export function isOsSandboxAvailable(): boolean {
 /**
  * Builds a minimal macOS Seatbelt profile for Layer 1 OS isolation:
  * - Denies reads of host secret directories (~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, ~/.netrc).
- * - Denies filesystem writes outside explicit allowed roots (worktree, .workbench, tmp, harness caches).
+ * - Denies filesystem writes outside explicit allowed roots (worktree, .mangosteen, tmp, harness caches).
  * - Leaves Mach ports / DNS / exec intact so Bun, Node, Git, and CLI auth sessions work reliably.
  */
 export function buildMacOsSeatbeltProfile(opts: {

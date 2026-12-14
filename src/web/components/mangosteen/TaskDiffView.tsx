@@ -16,7 +16,7 @@ import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popov
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { Textarea } from "../ui/textarea.tsx";
-import type { DiffFileTarget } from "./WorkbenchWorkspace.tsx";
+import type { DiffFileTarget } from "./MangosteenWorkspace.tsx";
 
 const emptyFiles: ChangedFile[] = [];
 

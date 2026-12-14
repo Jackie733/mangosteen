@@ -92,7 +92,7 @@ export type RunToolCategory =
   | "bash"
   | "search"
   | "mcp"
-  | "wb_cli"
+  | "mgs_cli"
   | "subagent"
   | "web"
   | "other";
@@ -221,7 +221,7 @@ export type RunTraceEvent =
       inputText?: string;
       inputTruncated?: boolean;
       filesTouched?: string[];
-      wbCommand?: string;
+      mgsCommand?: string;
     }
   | {
       seq: number;
@@ -240,7 +240,7 @@ export type RunTraceEvent =
       exitCode?: number | null;
       durationMs?: number;
       filesTouched?: string[];
-      wbCommand?: string;
+      mgsCommand?: string;
     }
   | {
       seq: number;

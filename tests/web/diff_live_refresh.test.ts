@@ -26,7 +26,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe("traceEventMayHaveChangedCode", () => {
   test("mutating-capable tool.end categories trigger a Diff refresh", () => {
-    const categories: RunToolCategory[] = ["write", "bash", "mcp", "wb_cli", "subagent", "other"];
+    const categories: RunToolCategory[] = ["write", "bash", "mcp", "mgs_cli", "subagent", "other"];
     for (const category of categories) {
       expect(traceEventMayHaveChangedCode(toolEvent("tool.end", category))).toBe(true);
     }

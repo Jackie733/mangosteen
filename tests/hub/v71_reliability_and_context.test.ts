@@ -22,21 +22,21 @@ import { HubExecutor } from "../../src/hub/executor.ts";
 import { buildHealPromptWithMetrics, buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 import { classifyRateLimitOrQuotaError, pickRecommendedFailoverTarget } from "../../src/hub/routing.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 import { createTaskInvalidationCoalescer, invalidateProjectTasks, qk, queryClient } from "../../src/web/queries.ts";
 
 const tempDirs: string[] = [];
-const serverHandles: WorkbenchServerHandle[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const serverHandles: MangosteenServerHandle[] = [];
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
-function makeTempGitRepo(prefix = "wb-v71-"): string {
+function makeTempGitRepo(prefix = "mgs-v71-"): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -85,8 +85,8 @@ async function waitForIdle(executor: HubExecutor, root: string, taskId: string, 
 afterEach(() => {
   while (serverHandles.length > 0) serverHandles.pop()!.stop();
   queryClient.clear();
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     try {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -98,7 +98,7 @@ afterEach(() => {
 
 describe("v7.1 Area 1: Multi-worktree performance, index write skipping, and scoped refresh", () => {
   test("allocateTaskDispatchSeq preserves updatedAt and skips redundant tasks/index.json rewrites", async () => {
-    const repo = makeTempGitRepo("wb-v71-index-");
+    const repo = makeTempGitRepo("mgs-v71-index-");
     await initProject(repo);
     const task = await createTask(repo, { title: "No-op index write test" });
     const indexFile = tasksIndexPath(repo);
@@ -117,7 +117,7 @@ describe("v7.1 Area 1: Multi-worktree performance, index write skipping, and sco
   });
 
   test("detectWorktreeFileOverlaps uses bounded concurrency and accurately tracks clean/dirty/reverted edits", async () => {
-    const repo = makeTempGitRepo("wb-v71-overlap-");
+    const repo = makeTempGitRepo("mgs-v71-overlap-");
     await initProject(repo);
     const t1 = await createTask(repo, { title: "WT 1" });
     const t2 = await createTask(repo, { title: "WT 2" });
@@ -228,7 +228,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
   });
 
   test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {
-    const repo = makeTempGitRepo("wb-v71-abort-check-");
+    const repo = makeTempGitRepo("mgs-v71-abort-check-");
     await initProject(repo, {
       checks: {
         commands: [{ id: "slow", name: "Slow Check", command: "sleep 8" }],
@@ -249,7 +249,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
   });
 
   test("HubExecutor.cancelTaskRun aborts post-run checks, skips autoHeal, and does not drain queued turns", async () => {
-    const repo = makeTempGitRepo("wb-v71-cancel-pipeline-");
+    const repo = makeTempGitRepo("mgs-v71-cancel-pipeline-");
     await initProject(repo, {
       automation: { autoCheck: true, autoHeal: true },
       checks: {
@@ -313,7 +313,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
   });
 
   test("records failureCategory, exposes cooldowns in /api/hub/state, and supports recovery attention/queue endpoints", async () => {
-    const repo = makeTempGitRepo("wb-v71-recovery-api-");
+    const repo = makeTempGitRepo("mgs-v71-recovery-api-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Quota failure recovery" });
 
@@ -347,7 +347,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repo,
       port: 0,
       writeDiscovery: false,
@@ -401,7 +401,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
   });
 
   test("recoverOrphanedRuns tags interrupted runs with failureCategory='hub_interrupted'", async () => {
-    const repo = makeTempGitRepo("wb-v71-orphan-cat-");
+    const repo = makeTempGitRepo("mgs-v71-orphan-cat-");
     await initProject(repo);
     const task = await createTask(repo, { title: "Orphan run category" });
     await upsertTaskRun(repo, task.id, {
@@ -428,7 +428,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
 
 describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & preview API)", () => {
   test("prompt builders populate non-empty sections and truncatedSections", async () => {
-    const repo = makeTempGitRepo("wb-v71-prompt-metrics-");
+    const repo = makeTempGitRepo("mgs-v71-prompt-metrics-");
     await initProject(repo);
     const task = await createTask(repo, { title: "Prompt metrics test" });
     const state = readTaskState(repo, task.id);
@@ -518,7 +518,7 @@ describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & p
   });
 
   test("persists rich .context.json on run and previews native_resume vs cross-model fresh_handoff", async () => {
-    const repo = makeTempGitRepo("wb-v71-context-api-");
+    const repo = makeTempGitRepo("mgs-v71-context-api-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Context Inspector API" });
 
@@ -549,7 +549,7 @@ describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & p
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repo,
       port: 0,
       writeDiscovery: false,

@@ -300,7 +300,7 @@ export function createTaskInvalidationCoalescer(
   };
 }
 
-export function connectWorkbenchWs(): () => void {
+export function connectMangosteenWs(): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;

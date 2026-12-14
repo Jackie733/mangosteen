@@ -1,12 +1,12 @@
 **English** | [简体中文](README.zh-CN.md)
 
-# Workbench — Local-First Agentic Development Environment (v7.0)
+# Mangosteen — Local-First Agentic Development Environment (v7.0)
 
 A single-machine, resident, agent-agnostic **Conversational Async Worktree Control Plane (ADE)** for coordinating multiple local Git repositories and multiple Coding Agent CLIs (`codex`, `qodercn`, `opencode`, `agy`, `omp`) from one clean three-column web workspace.
 
 Instead of juggling terminal windows or heavy ticket state machines, every **Task** owns one isolated **Git Worktree**, one unified **conversation stream**, optional `plan.md`, transparent Checks signals, heterogeneous review cards, and one-click local merge or GitHub/Gitee PR delivery.
 
-Repository: [Jackie733/workbench](https://github.com/Jackie733/workbench)
+Repository: [Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
 
 ---
 
@@ -20,7 +20,7 @@ Repository: [Jackie733/workbench](https://github.com/Jackie733/workbench)
 2. **Multi-CLI Dispatch & Cross-Harness Continuity**
    - Automatically discovers local `codex`, `qodercn`, `opencode`, `agy`, and `omp` CLIs and catalogs, with global model visibility controls and per-project remembered model selection.
    - **Quota-Pool Concurrency Awareness**: Composer surfaces live concurrent run counts per subscription pool so you can spread parallel tasks across providers and avoid rate-limit contention.
-   - **WB-26 Seamless Handoff**: reuses native CLI sessions on same-harness turns and synthesizes a bounded `handoff.md` when switching harnesses or recovering from failures.
+   - **Seamless Handoff**: reuses native CLI sessions on same-harness turns and synthesizes a bounded `handoff.md` when switching harnesses or recovering from failures.
 
 3. **Safe 4-Level Worktree Lifecycle & Conflict Radar**
    - **Instant cleanup on delivery** (with automatic fast-forward of clean sibling worktrees), **clean/dirty close protection**, **idle zero-change auto-recycle** (default 24h) with transparent remount on next message, and **WIP checkpoints + one-click rollback**.
@@ -28,7 +28,7 @@ Repository: [Jackie733/workbench](https://github.com/Jackie733/workbench)
 
 4. **Layered Transparent Checks & Global Check Queue**
    - Checks and heterogeneous reviews surface objective green/red/stale/skipped signals without blocking developer merge sovereignty.
-   - Supports **L1 fast auto-checks** (`runOnAutoCheck: true`) vs. **L2 heavy delivery checks** (`runOnAutoCheck: false`), optional glob **`matchPaths`** (skip UI/browser suites automatically when untouched), and a **Hub-wide Check concurrency queue** (default `WORKBENCH_CHECK_CONCURRENCY=1`) to prevent parallel worktrees from thrashing CPU/Chromium.
+   - Supports **L1 fast auto-checks** (`runOnAutoCheck: true`) vs. **L2 heavy delivery checks** (`runOnAutoCheck: false`), optional glob **`matchPaths`** (skip UI/browser suites automatically when untouched), and a **Hub-wide Check concurrency queue** (default `MANGOSTEEN_CHECK_CONCURRENCY=1`) to prevent parallel worktrees from thrashing CPU/Chromium.
    - Bounded **Auto-Heal** (up to 2 rounds, fresh session on round 2) plus **on-demand Sandbox Preview** with dynamic port allocation and idle reaping.
 
 5. **Low-Friction Code Review & Delivery**
@@ -37,7 +37,7 @@ Repository: [Jackie733/workbench](https://github.com/Jackie733/workbench)
    - **One-Click Delivery**: Squash merge to main, create/sync GitHub or Gitee PRs, sync latest main, or rollback to any WIP checkpoint.
 
 6. **Anywhere ADE: Resident Hub, LAN Auth & Precision Notifications**
-   - Runs as a resident user service (`wb start` / `wb open`, default `127.0.0.1:4318`) with optional password-protected LAN access (`wb service install --host 0.0.0.0` + `wb service password`).
+   - Runs as a resident user service (`mgs open` / `mgs start`, default `127.0.0.1:4318`) with optional password-protected LAN access (`mgs service install --host 0.0.0.0`).
    - **Precision Human-Attention Notifications**: background browser desktop notifications + outgoing **Webhooks** (Feishu / DingTalk / WeCom / Slack / Discord / generic JSON) with clickable deep links (`/?project=...&task=...`), firing only when human action is needed (elicitation prompts, exhausted auto-heal/failures, review `block` findings, or checks-green ready to deliver).
 
 ---
@@ -49,33 +49,28 @@ Repository: [Jackie733/workbench](https://github.com/Jackie733/workbench)
 Requires Git and a current stable Bun from a fixed source checkout:
 
 ```sh
-bun run deploy --port 4318
-wb service status
-# Initialize local Git repositories as needed
-wb --root /absolute/path/to/project init
-bun run deploy:check --url http://127.0.0.1:4318 --root /absolute/path/to/project
-wb open
+bun run deploy
+mgs open
 ```
 
-macOS uses a LaunchAgent; Linux/WSL2 uses a systemd user service. By default the Hub binds to `127.0.0.1` only and reuses your local CLI credentials without modifying login state.
+macOS uses a LaunchAgent; Linux/WSL2 uses a systemd user service (`127.0.0.1:4318` by default, reusing your local CLI credentials without modifying login state). Add projects directly in the Web sidebar, or run `mgs check` / `mgs status` anytime to inspect service health.
 
 To access the Hub from other devices on your LAN or Tailnet:
 
 ```sh
-wb service install --port 4318 --host 0.0.0.0
-wb service password
+mgs service install --host 0.0.0.0
 ```
 
-Non-loopback clients must authenticate with that password (stored as a scrypt hash in `~/.workbench-hub/auth.json` with mode `0600`).
+First non-loopback installation automatically generates and prints an access password (stored as a scrypt hash in `~/.mangosteen-hub/auth.json` with mode `0600`). To rotate it later, run `mgs service password`.
 
 ### 2. Local Foreground Development
 
 ```sh
 bun install
-WORKBENCH_DEV_WEB=1 bun run serve --hub --host 127.0.0.1 --port 4318 --root "$PWD"
+bun run dev
 ```
 
-Do not start a foreground Hub alongside a managed service Hub for the same installation.
+`bun run dev` starts the foreground Hub on `127.0.0.1:4318` with live UI asset rebuilds (`MANGOSTEEN_DEV_WEB=1`). Do not start a foreground Hub alongside a managed service Hub for the same installation.
 
 ### 3. Typecheck & Tests
 
@@ -104,6 +99,6 @@ bun run test               # full isolated regression
 
 ## Runtime & Security Boundaries
 
-- **Local-first storage**: project state lives in `<repo>/.workbench/` (ignored locally via `.git/info/exclude` by default); cross-project registry, worktrees, uploads, and telemetry live in `~/.workbench-hub/`.
+- **Local-first storage**: project state lives in `<repo>/.mangosteen/` (ignored locally via `.git/info/exclude` by default); cross-project registry, worktrees, uploads, and telemetry live in `~/.mangosteen-hub/`.
 - **Process group isolation**: every external CLI child process runs in its own process group (`-pgid`) for clean cancellation without orphan processes.
 - **Git safety guardrails**: never overwrites a dirty main checkout during merge, aborts cleanly on merge conflicts, refuses path traversal or escaping symlinks, and never deletes dirty worktrees without explicit confirmation.

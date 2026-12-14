@@ -33,7 +33,7 @@ import { MessageFeed } from "./MessageFeed.tsx";
 import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
 import { TaskDeliveryBar } from "./TaskDeliveryBar.tsx";
 import { TaskRecoveryBanner } from "./TaskRecoveryBanner.tsx";
-import type { WorkspaceDeliveryController } from "./WorkbenchWorkspace.tsx";
+import type { WorkspaceDeliveryController } from "./MangosteenWorkspace.tsx";
 
 // Read the old visual position before React mutates the layout, including any in-flight transform.
 class ComposerAnchor extends Component<{ centered: boolean; children: ReactNode }> {
@@ -299,7 +299,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const hasPlan = Boolean(detail?.planMarkdown);
 
   return (
-    <main data-testid="wb-center-stage" className="flex min-w-0 flex-1 flex-col bg-background">
+    <main data-testid="mgs-center-stage" className="flex min-w-0 flex-1 flex-col bg-background">
       {/* Ultra-minimal coss Top Header Bar */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-3 sm:px-4">
         <div className="flex min-w-0 items-center gap-2">
@@ -311,7 +311,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 variant="ghost"
                 title="展开侧边栏"
                 aria-label="展开侧边栏"
-                aria-controls="wb-sidebar"
+                aria-controls="mgs-sidebar"
                 aria-expanded={sidebarOpen}
                 data-testid="sidebar-expand-btn"
                 onClick={() => setSidebarOpen(true)}
@@ -435,10 +435,10 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               <Button
                 size="icon-xs"
                 variant={rightPanelOpen ? "secondary" : "ghost"}
-                id="wb-right-panel-toggle"
+                id="mgs-right-panel-toggle"
                 data-testid="toggle-right-panel-btn"
                 title={rightPanelOpen ? "收起右侧工程面板" : "展开右侧工程面板"}
-                aria-controls="wb-right-panel"
+                aria-controls="mgs-right-panel"
                 aria-expanded={rightPanelOpen}
                 onClick={() => setRightPanelOpen(!rightPanelOpen)}
               >

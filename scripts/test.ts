@@ -82,10 +82,10 @@ function runTestFile(file: string, workerTmpDir: string): Promise<FileRunResult>
       TMPDIR: workerTmpDir,
       TEMP: workerTmpDir,
       TMP: workerTmpDir,
-      WORKBENCH_HUB_DIR: workerHubDir,
-      WORKBENCH_DISABLE_VERIFY_LOCK: "1",
+      MANGOSTEEN_HUB_DIR: workerHubDir,
+      MANGOSTEEN_DISABLE_VERIFY_LOCK: "1",
     };
-    delete env.WORKBENCH_RSI_DEPTH;
+    delete env.MANGOSTEEN_RSI_DEPTH;
     const child = spawn(process.execPath, ["test", file], {
       cwd: ROOT,
       stdio: ["ignore", "pipe", "pipe"],
@@ -163,10 +163,10 @@ async function main(): Promise<number> {
     process.stdout.write("No matching test files found.\n");
     return 0;
   }
-  const rawWorkers = Number(process.env.WORKBENCH_TEST_WORKERS ?? "");
+  const rawWorkers = Number(process.env.MANGOSTEEN_TEST_WORKERS ?? "");
   const defaultWorkers = Math.min(6, Math.max(2, Math.floor(os.cpus().length / 2)));
   const concurrency = Math.max(1, Math.min(files.length, Number.isFinite(rawWorkers) && rawWorkers > 0 ? Math.floor(rawWorkers) : defaultWorkers));
-  const rawBrowserWorkers = Number(process.env.WORKBENCH_BROWSER_WORKERS ?? "");
+  const rawBrowserWorkers = Number(process.env.MANGOSTEEN_BROWSER_WORKERS ?? "");
   const defaultBrowserWorkers = browserOnly
     ? Math.min(3, Math.max(2, Math.floor(os.cpus().length / 4)))
     : Math.min(2, concurrency);
@@ -177,7 +177,7 @@ async function main(): Promise<number> {
       Number.isFinite(rawBrowserWorkers) && rawBrowserWorkers > 0 ? Math.floor(rawBrowserWorkers) : defaultBrowserWorkers,
     ),
   );
-  const rawFlakyRetries = process.env.WORKBENCH_TEST_FLAKY_RETRIES;
+  const rawFlakyRetries = process.env.MANGOSTEEN_TEST_FLAKY_RETRIES;
   const parsedFlakyRetries = rawFlakyRetries !== undefined ? Number(rawFlakyRetries) : 1;
   const flakyRetries =
     Number.isFinite(parsedFlakyRetries) && parsedFlakyRetries >= 0 ? Math.min(3, Math.floor(parsedFlakyRetries)) : 1;
@@ -223,7 +223,7 @@ async function main(): Promise<number> {
   );
 
   const workers = Array.from({ length: concurrency }, async () => {
-    const workerTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-test-worker-"));
+    const workerTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-test-worker-"));
     try {
       for (;;) {
         const next = await acquireNextFile();

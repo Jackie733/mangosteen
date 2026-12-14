@@ -255,7 +255,7 @@ function stripMatchingRoot(filePath: string, roots: readonly string[]): string |
 
 function isExplicitTaskPlanPath(path: string, relativePath: string | null, taskId: string | null): boolean {
   if (!taskId) return false;
-  const suffix = `.workbench/tasks/${taskId}/plan.md`;
+  const suffix = `.mangosteen/tasks/${taskId}/plan.md`;
   const target = relativePath ?? path;
   const lowerTarget = target.toLowerCase();
   const lowerSuffix = suffix.toLowerCase();
@@ -302,7 +302,7 @@ function matchDiffFile(
     return { status: "none" };
   }
 
-  // 3. Relative/basename path matching a suffix of changed files (e.g. `RightPanel.tsx` or `workbench/RightPanel.tsx`).
+  // 3. Relative/basename path matching a suffix of changed files (e.g. `RightPanel.tsx` or `mangosteen/RightPanel.tsx`).
   const candidate = relativePath ?? normalizedPath;
   const relMatches = diffFiles.filter((f) => f.path === candidate || f.path.endsWith(`/${candidate}`));
   if (relMatches.length === 1) {
@@ -326,7 +326,7 @@ export function resolveFileLinkTarget(
   const { taskId, hasPlan, roots, diffFiles } = context;
   const relativePath = link.isAbsolute ? stripMatchingRoot(link.path, roots) : link.path;
 
-  // 1. Explicit `.workbench/tasks/<taskId>/plan.md` always maps to the task Plan tab.
+  // 1. Explicit `.mangosteen/tasks/<taskId>/plan.md` always maps to the task Plan tab.
   if (isExplicitTaskPlanPath(link.path, relativePath, taskId)) {
     return hasPlan ? { kind: "plan" } : { kind: "plan-missing" };
   }

@@ -1,17 +1,17 @@
 # 领域模型与存储契约规范（Schema v7）
 
-> 本文定义 Workbench v7 的磁盘存储格式、核心领域不变量与统一 API 契约。
+> 本文定义 Mangosteen v7 的磁盘存储格式、核心领域不变量与统一 API 契约。
 
 ---
 
 ## 1. 存储结构
 
-### 1.1 仓库内项目存储（`<projectRoot>/.workbench/`）
+### 1.1 仓库内项目存储（`<projectRoot>/.mangosteen/`）
 
-Schema v7 采用干净切断策略，统一将任务持久化在 `.workbench/tasks/` 下：
+Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/tasks/` 下：
 
 ```text
-.workbench/
+.mangosteen/
 ├── project.json                  # schemaVersion: 7（automation、checks、worktree、github/gitee）
 └── tasks/
     ├── index.json                # 轻量任务索引缓存（缺失/损坏时可由各 task.json 自动重建）
@@ -26,11 +26,11 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.workbench/tas
 
 项目配置不再保存模型路由（旧版 `project.json` 中的 `routing` 与 `automation.autoReview` 字段在读取时宽容忽略，再次保存时自动清理）。历史任务的档位字段仍可读取，对话、手动代码审查和交付总结均按用户执行时选择的模型或最近一次对话运行决定；新任务、手动审查与交付总结各自记住该项目上次显式选择的模型（仅存于浏览器 `localStorage`，不写入项目配置）。
 
-### 1.2 全局 Hub 存储（`~/.workbench-hub/`）
+### 1.2 全局 Hub 存储（`~/.mangosteen-hub/`）
 
 - `hub.json`：本地项目注册表、全局输出语言、CLI/模型可见性、远端 Webhook 通知配置与远程终端开关（`terminal.allowRemote`，默认 `false`）；
 - `acp.json`：可选自定义 ACP stdio Agent 列表（权限 `0600`，全文件 fail-closed 严格校验，映射至单一 `"acp"` Harness 与 `<agentId>/<model>` 模型标识）；
-- `daemon.json` / `service.json` / `hub.log`：守护进程与用户级服务元数据（启动时检测残余死 PID 自动记录 `unclean_shutdown`，支持 `wb diagnose --bundle` 离线脱敏导出）；
+- `daemon.json` / `service.json` / `hub.log`：守护进程与用户级服务元数据（启动时检测残余死 PID 自动记录 `unclean_shutdown`，支持 `mgs diagnose --bundle` 离线脱敏导出）；
 - `worktrees/<projHash>/<taskId>/`：隔离 Git Worktree 沙箱目录；
 - `uploads/<attId>/`：附件暂存区（TTL 24h）；
 - `telemetry/`：模型耗时、限流冷却与执行统计账本。
@@ -45,5 +45,5 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.workbench/tas
    - 展示态实时派生为 `needs_attention | running | checks_failed | review_concern | ready_to_deliver | idle | closed`。
 3. **路径与权限安全**：严禁路径穿越或追踪越界符号链接；`Plan` 模式与 `Review` 模式通过 `ApprovalBroker` 在工具层硬拦截对业务源码的写入。
 4. **Worktree 安全保护**：非 `force` 清理绝不静默丢弃含未提交改动或独有提交的 Worktree；合入主干前强制校验主仓无脏改动，遇冲突自动中止。
-5. **跨 Harness 统一指令**：核心指令 `/plan`、`/review`、`/check`、`/compact` 与仓库 `SKILL.md` 均由 Workbench 统一解析调度，不依赖单家 CLI 私有斜杠语法。
-6. **无 MCP Server**：Workbench v7 已移除旧 `src/mcp/` 与 `wb mcp` 边界，统一由 Hub 执行器主动驱动各 Coding Agent CLI。
+5. **跨 Harness 统一指令**：核心指令 `/plan`、`/review`、`/check`、`/compact` 与仓库 `SKILL.md` 均由 Mangosteen 统一解析调度，不依赖单家 CLI 私有斜杠语法。
+6. **无 MCP Server**：Mangosteen v7 已移除旧 `src/mcp/` 与 MCP 边界，统一由 Hub 执行器主动驱动各 Coding Agent CLI。

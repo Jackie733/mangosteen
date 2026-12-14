@@ -95,7 +95,7 @@ function isExcludedSnapshotPath(relPath: string, excludedPrefixes: string[]): bo
 
 /**
  * Computes a deterministic Git content-tree OID for the working tree (HEAD + dirty/untracked edits,
- * excluding .workbench, .omp/workbench, and node_modules) without mutating the real index.
+ * excluding .mangosteen, .omp/mangosteen, and node_modules) without mutating the real index.
  * Identical file contents before and after a WIP commit or history squash produce the exact same tree OID.
  */
 async function computeWorkingTreeContentTreeOid(
@@ -107,10 +107,10 @@ async function computeWorkingTreeContentTreeOid(
 ): Promise<string | null> {
   const relBase = base !== gitRoot ? path.relative(gitRoot, base).split(path.sep).join("/") : "";
   const excludedDirs = [
-    ".workbench",
-    ".omp/workbench",
+    ".mangosteen",
+    ".omp/mangosteen",
     "node_modules",
-    ...(relBase && !relBase.startsWith("..") ? [`${relBase}/.workbench`, `${relBase}/.omp/workbench`] : []),
+    ...(relBase && !relBase.startsWith("..") ? [`${relBase}/.mangosteen`, `${relBase}/.omp/mangosteen`] : []),
   ];
 
   const dirtyPaths: string[] = [];
@@ -125,7 +125,7 @@ async function computeWorkingTreeContentTreeOid(
   const uniqueDirtyPaths = Array.from(new Set(dirtyPaths)).sort();
   const excludedKey = excludedDirs.join("\0");
 
-  // Fast path: clean working tree with valid HEAD and no tracked workbench metadata in HEAD.
+  // Fast path: clean working tree with valid HEAD and no tracked mangosteen metadata in HEAD.
   if (head && uniqueDirtyPaths.length === 0) {
     const exclCacheKey = `${gitRoot}\0${head}\0${excludedKey}`;
     let hasTrackedExcluded = trackedExcludedCache.get(exclCacheKey);
@@ -154,7 +154,7 @@ async function computeWorkingTreeContentTreeOid(
     if (cachedOid) return cachedOid;
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-snap-idx-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-snap-idx-"));
   const tmpIndex = path.join(tmpDir, "index");
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
   try {
@@ -285,13 +285,13 @@ export async function observeGitSnapshotWithEntries(root: string): Promise<GitSn
   return promise;
 }
 
-/** Captures a fast, deterministic content-tree workspace snapshot excluding .workbench/ metadata (with in-flight coalescing). */
+/** Captures a fast, deterministic content-tree workspace snapshot excluding .mangosteen/ metadata (with in-flight coalescing). */
 export async function observeGitSnapshot(root: string): Promise<BaselineSnapshot | null> {
   const observed = await observeGitSnapshotWithEntries(root);
   return observed ? observed.snapshot : null;
 }
 
-/** Reads current branch, HEAD, and uncommitted files (excluding .workbench metadata) for delivery wrap-up. */
+/** Reads current branch, HEAD, and uncommitted files (excluding .mangosteen metadata) for delivery wrap-up. */
 export async function inspectWorkingTreeForDelivery(root: string): Promise<{
   isGitRepo: boolean;
   branch: string | null;
@@ -347,12 +347,12 @@ export async function computeSelectedFilesContentTreeFingerprint(
   const gitRoot = await resolveGitToplevel(base);
   const relBase = base !== gitRoot ? path.relative(gitRoot, base).split(path.sep).join("/") : "";
   const excludedDirs = [
-    ".workbench",
-    ".omp/workbench",
+    ".mangosteen",
+    ".omp/mangosteen",
     "node_modules",
-    ...(relBase && !relBase.startsWith("..") ? [`${relBase}/.workbench`, `${relBase}/.omp/workbench`] : []),
+    ...(relBase && !relBase.startsWith("..") ? [`${relBase}/.mangosteen`, `${relBase}/.omp/mangosteen`] : []),
   ];
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-sel-tree-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-sel-tree-"));
   const tmpIndex = path.join(tmpDir, "index");
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
   try {
@@ -380,7 +380,7 @@ export async function computeSelectedFilesContentTreeFingerprint(
 
 /**
  * Captures an in-memory Git tree OID for a worktree including uncommitted & untracked edits
- * (excluding .workbench, .omp/workbench, and node_modules) without mutating the real index or files.
+ * (excluding .mangosteen, .omp/mangosteen, and node_modules) without mutating the real index or files.
  */
 export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD"): Promise<string> {
   const wt = canonicalRoot(wtDir);
@@ -410,7 +410,7 @@ export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD")
     if (cachedCommit) return cachedCommit;
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-git-idx-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-git-idx-"));
   const tmpIndex = path.join(tmpDir, "index");
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
   try {
@@ -428,14 +428,14 @@ export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD")
       if (/^[0-9a-f]{7,64}$/i.test(treeOid)) {
         const commitEnv: NodeJS.ProcessEnv = {
           ...process.env,
-          GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "Workbench",
-          GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "workbench@local",
-          GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "Workbench",
-          GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "workbench@local",
+          GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "Mangosteen",
+          GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "mangosteen@local",
+          GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "Mangosteen",
+          GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "mangosteen@local",
         };
         const commitArgs = headOid
-          ? ["commit-tree", treeOid, "-p", headOid, "-m", "wb-wip-snapshot"]
-          : ["commit-tree", treeOid, "-m", "wb-wip-snapshot"];
+          ? ["commit-tree", treeOid, "-p", headOid, "-m", "mgs-wip-snapshot"]
+          : ["commit-tree", treeOid, "-m", "mgs-wip-snapshot"];
         const commitRes = await execGit(wt, commitArgs, GIT_TIMEOUT_MS, undefined, commitEnv);
         if (commitRes.code === 0) {
           const commitOid = commitRes.stdout.toString("utf8").trim();

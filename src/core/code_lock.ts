@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import { canonicalRoot } from "./fs.ts";
 
 export type CodeRootLockMode = "read" | "write";
@@ -83,7 +83,7 @@ export function acquireCodeRootLock(
 
   if (mode === "read") {
     if (bucket.writer) {
-      throw new WorkbenchError(
+      throw new MangosteenError(
         "revision_conflict",
         `目录 ${canonicalDir} 当前正被写任务（${formatOwner(bucket.writer.owner)}）占用，请等待其完成后再执行只读任务`,
       );
@@ -107,7 +107,7 @@ export function acquireCodeRootLock(
   }
 
   if (bucket.writer) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "revision_conflict",
       `目录 ${canonicalDir} 当前正被写任务（${formatOwner(bucket.writer.owner)}）占用，禁止并发写入同一工作区`,
     );
@@ -117,7 +117,7 @@ export function acquireCodeRootLock(
       .map((r) => formatOwner(r.owner))
       .slice(0, 3)
       .join("、");
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "revision_conflict",
       `目录 ${canonicalDir} 当前有只读任务（${readerDesc}）正在执行，请等待其完成后再写入`,
     );

@@ -136,5 +136,5 @@ export interface BrowseEntry {
   path: string;
   isDirectory: boolean;
   isGitRepo: boolean;
-  workbenchInitialized: boolean;
+  mangosteenInitialized: boolean;
 }

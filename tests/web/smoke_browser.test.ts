@@ -4,12 +4,12 @@ import * as path from "node:path";
 import type { Page } from "puppeteer-core";
 import { appendTaskMessage, createTask, createTaskWorktree, initProject } from "../../src/core/engine.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser Smoke", () => {
+describe("Mangosteen v7 Browser Smoke", () => {
   runTest("bundles web assets and renders workspace shell, conversation, and right Diff panel without errors", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -23,7 +23,7 @@ describe("Workbench v7 Browser Smoke", () => {
     await appendTaskMessage(repoRoot, task.id, { role: "assistant", text: "Smoke 响应内容已就绪。" });
 
     const executor = new HubExecutor({ initialHarnesses: [] });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -52,8 +52,8 @@ describe("Workbench v7 Browser Smoke", () => {
       });
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="wb-sidebar"]');
-      await page.waitForSelector('[data-testid="wb-center-stage"]');
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
+      await page.waitForSelector('[data-testid="mgs-center-stage"]');
       await page.waitForSelector('[data-testid="composer-input"]');
 
       // Select seeded task and confirm message feed renders.
@@ -68,13 +68,13 @@ describe("Workbench v7 Browser Smoke", () => {
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForFunction(
         () => {
-          const panel = document.getElementById("wb-right-panel");
+          const panel = document.getElementById("mgs-right-panel");
           return Boolean(panel && !panel.hasAttribute("inert") && panel.getBoundingClientRect().width > 200);
         },
         { timeout: 5_000 },
       );
       await page.waitForFunction(
-        () => (document.getElementById("wb-right-panel")?.textContent ?? "").includes("hello.ts"),
+        () => (document.getElementById("mgs-right-panel")?.textContent ?? "").includes("hello.ts"),
         { timeout: 10_000 },
       );
 

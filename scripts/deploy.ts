@@ -8,11 +8,20 @@ import { resolveHubDir } from "../src/hub/registry.ts";
 
 const SOURCE_ROOT = fs.realpathSync(path.resolve(import.meta.dir, ".."));
 
-function parseArgs(args: string[]): { port?: number; host?: string } {
+interface DeployOptions {
+  port?: number;
+  host?: string;
+  refreshEnv: boolean;
+  installMode: "auto" | "production" | "with-dev";
+}
+
+function parseArgs(args: string[]): DeployOptions {
   let port: number | undefined;
   let host: string | undefined;
   let portSupplied = false;
   let hostSupplied = false;
+  let refreshEnv = false;
+  let installMode: "auto" | "production" | "with-dev" = "auto";
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--port" && !portSupplied) {
@@ -30,11 +39,19 @@ function parseArgs(args: string[]): { port?: number; host?: string } {
       }
       host = value;
       hostSupplied = true;
+    } else if (arg === "--refresh-env" && !refreshEnv) {
+      refreshEnv = true;
+    } else if (arg === "--production" && installMode === "auto") {
+      installMode = "production";
+    } else if (arg === "--with-dev" && installMode === "auto") {
+      installMode = "with-dev";
     } else {
-      throw new Error(`Unknown or repeated argument: ${arg}. Usage: bun run deploy [--port 4318] [--host 127.0.0.1]`);
+      throw new Error(
+        `Unknown or repeated argument: ${arg}. Usage: bun run deploy [--port 4318] [--host 127.0.0.1] [--refresh-env] [--production|--with-dev]`,
+      );
     }
   }
-  return { port, host };
+  return { port, host, refreshEnv, installMode };
 }
 
 async function runBun(bunPath: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
@@ -90,14 +107,14 @@ async function withDeployLock(hubDir: string, run: (signal: AbortSignal) => Prom
   }
 }
 
-async function deployLocked(requested: { port?: number; host?: string }, signal: AbortSignal): Promise<void> {
+async function deployLocked(requested: DeployOptions, signal: AbortSignal): Promise<void> {
   const existing = readServiceInstallation();
   const port = requested.port ?? existing?.port ?? 4318;
   const host = requested.host ?? existing?.host;
   const bindHost = host ?? "127.0.0.1";
   if (requested.host) await resolveHubBindAddress(bindHost);
   const env = { ...process.env };
-  if (existing) {
+  if (existing && !requested.refreshEnv) {
     for (const key of Object.keys(env)) {
       if (/^(https?|all|no)_proxy$/i.test(key)) delete env[key];
     }
@@ -105,12 +122,12 @@ async function deployLocked(requested: { port?: number; host?: string }, signal:
   }
   console.log(`Platform: ${process.platform}/${process.arch}${process.env.WSL_DISTRO_NAME ? ` (WSL: ${process.env.WSL_DISTRO_NAME})` : ""}`);
   console.log(`Source: ${SOURCE_ROOT}`);
-  console.log(`Scope: install this checkout's dependencies, link wb for this user, and install/start a user service on ${bindHost}:${port}.`);
+  console.log(`Scope: install this checkout's dependencies, link mgs for this user, and install/start a user service on ${bindHost}:${port}.`);
   console.log("No Git pull, system upgrades, CLI authentication changes, data deletion, sudo, or linger configuration.");
   console.log("Keep this source directory and Bun executable in place. Deployment stops an existing Hub before refreshing its dependencies.");
 
   if (typeof Bun === "undefined") throw new Error("Run this script with Bun (current stable recommended).");
-  const bunPath = fs.realpathSync(existing?.bunPath ?? process.execPath);
+  const bunPath = fs.realpathSync(existing && !requested.refreshEnv ? existing.bunPath : process.execPath);
   fs.accessSync(bunPath, fs.constants.R_OK | fs.constants.X_OK);
   console.log(`Bun: ${Bun.version} (${bunPath})`);
 
@@ -136,19 +153,30 @@ async function deployLocked(requested: { port?: number; host?: string }, signal:
     fs.accessSync(file, fs.constants.R_OK);
     if (!fs.statSync(file).isFile()) throw new Error(`Incomplete source checkout: ${relative} is not a file.`);
   }
-  const manifest = JSON.parse(fs.readFileSync(path.join(SOURCE_ROOT, "package.json"), "utf8")) as { name?: string; bin?: { wb?: string } };
-  if (manifest.name !== "workbench" || manifest.bin?.wb !== "./src/cli/index.ts") {
-    throw new Error("Source checkout does not contain the expected Workbench package and CLI entry point.");
+  const manifest = JSON.parse(fs.readFileSync(path.join(SOURCE_ROOT, "package.json"), "utf8")) as { name?: string; bin?: { mgs?: string } };
+  if (manifest.name !== "mangosteen" || manifest.bin?.mgs !== "./src/cli/index.ts") {
+    throw new Error("Source checkout does not contain the expected Mangosteen package and CLI entry point.");
   }
 
   // A new port can be tested while the old Hub is still serving. Installation checks again.
   if (existing && port !== existing.port) await assertPortAvailable(port, bindHost);
 
+  const hasDevDeps = fs.existsSync(path.join(SOURCE_ROOT, "node_modules", "typescript"));
+  const productionOnly =
+    requested.installMode === "production" || (requested.installMode === "auto" && !hasDevDeps);
+
   const service = createUserServiceManager({ env, execPath: bunPath });
   const stopHub = existing ? async () => { await service.controlUserService("stop"); } : undefined;
   const installHubDependencies = async () => {
-    console.log("\nInstalling locked production dependencies. If Bun cannot read the lockfile, upgrade Bun; do not delete the lockfile.");
-    await runBun(bunPath, ["install", "--production", "--frozen-lockfile"], env, signal);
+    const installArgs = productionOnly
+      ? ["install", "--production", "--frozen-lockfile"]
+      : ["install", "--frozen-lockfile"];
+    console.log(
+      productionOnly
+        ? "\nInstalling locked production dependencies. If Bun cannot read the lockfile, upgrade Bun; do not delete the lockfile."
+        : "\nRefreshing locked dependencies (preserving devDependencies in this development checkout).",
+    );
+    await runBun(bunPath, installArgs, env, signal);
   };
   const linkHub = async () => {
     await runBun(bunPath, ["link"], env, signal);
@@ -157,16 +185,20 @@ async function deployLocked(requested: { port?: number; host?: string }, signal:
     signal.throwIfAborted();
     const status = await service.installUserService({ port, host });
     if (!status.installed || !status.active || !status.healthy) {
-      throw new Error("Hub user service is not installed, active and healthy. Inspect wb service status.");
+      throw new Error("Hub user service is not installed, active and healthy. Inspect mgs status.");
     }
     console.log(`\nHub ready: ${status.url}`);
+    if (status.lanUrl) console.log(`LAN URL: ${status.lanUrl}`);
+    if (status.generatedPassword) {
+      console.log(`Generated LAN access password: ${status.generatedPassword}`);
+    }
   };
   signal.throwIfAborted();
   await stopHub?.();
   await installHubDependencies();
   await linkHub();
   await startHub();
-  console.log("Next: wb service status, then bun run deploy:check --root <initialized-project-absolute-path>.");
+  console.log("Next: mgs open (or run mgs check to verify HTTP/WS/CLI health).");
 }
 
 export async function deploy(args: string[]): Promise<void> {

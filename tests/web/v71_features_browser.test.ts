@@ -5,7 +5,7 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
@@ -28,7 +28,7 @@ function makeHarness(
   };
 }
 
-describe("Workbench v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Context Inspector", () => {
+describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Context Inspector", () => {
   runTest("renders recovery banner, cooldown badge, Context tab preview/history, and one-click failover", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -111,7 +111,7 @@ describe("Workbench v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Cont
     await waitIdle();
     await enqueueTurn(repoRoot, task.id, { text: "顺便补充文档", mode: "auto" });
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,

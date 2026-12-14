@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomInt, scryptSync, timingSafeEqual } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../core/fs.ts";
 import { resolveHubDir } from "../hub/registry.ts";
 
@@ -16,7 +16,7 @@ import { resolveHubDir } from "../hub/registry.ts";
  * is stored, never the plaintext password.
  */
 
-export const SESSION_COOKIE = "wb_session";
+export const SESSION_COOKIE = "mgs_session";
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_LOGIN_FAILURES = 5;
 const LOGIN_LOCKOUT_MS = 60_000;
@@ -36,11 +36,11 @@ function readAuthFile(hubDir: string): AuthFile | null {
   const file = authFilePath(hubDir);
   if (!fs.existsSync(file)) return null;
   if (!fs.lstatSync(file).isFile()) {
-    throw new WorkbenchError("corrupt_record", `拒绝读取非普通文件的访问凭据: ${file}`);
+    throw new MangosteenError("corrupt_record", `拒绝读取非普通文件的访问凭据: ${file}`);
   }
   const raw = readJsonStrict<Partial<AuthFile>>(file, AUTH_FILE_MAX_BYTES);
   if (raw.schemaVersion !== 1 || typeof raw.passwordHash !== "string" || typeof raw.sessionSecret !== "string") {
-    throw new WorkbenchError("corrupt_record", `访问凭据损坏: ${file}；运行 wb service password 重置`);
+    throw new MangosteenError("corrupt_record", `访问凭据损坏: ${file}；运行 mgs service password 重置`);
   }
   return { schemaVersion: 1, passwordHash: raw.passwordHash, sessionSecret: raw.sessionSecret };
 }
@@ -105,7 +105,7 @@ function signPayload(payload: string, secretHex: string): string {
 
 export function issueSessionToken(hubDir: string = resolveHubDir()): string {
   const file = readAuthFile(hubDir);
-  if (!file) throw new WorkbenchError("execution_failed", "尚未生成访问凭据；运行 wb service password");
+  if (!file) throw new MangosteenError("execution_failed", "尚未生成访问凭据；运行 mgs service password");
   const payload = `v1.${Date.now() + SESSION_TTL_MS}`;
   return `${payload}.${signPayload(payload, file.sessionSecret)}`;
 }
@@ -205,7 +205,7 @@ function normalizeOrigin(raw: string): string | null {
   }
 }
 
-/** Parses `WORKBENCH_ALLOW_ORIGINS` (comma separated) for reverse proxies that rewrite `Host`. */
+/** Parses `MANGOSTEEN_ALLOW_ORIGINS` (comma separated) for reverse proxies that rewrite `Host`. */
 export function parseAllowedOrigins(raw: string | undefined): string[] {
   if (!raw) return [];
   const origins = raw

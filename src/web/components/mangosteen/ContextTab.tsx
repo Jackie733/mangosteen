@@ -325,7 +325,7 @@ export function ContextTab({
           </div>
         )}
         <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-          走「原生续聊」时，绝大部分历史对话保存在外部 CLI 内部会话中，Workbench 仅控制下方的本轮增量注入。
+          走「原生续聊」时，绝大部分历史对话保存在外部 CLI 内部会话中，Mangosteen 仅控制下方的本轮增量注入。
         </p>
       </div>
 
@@ -379,10 +379,10 @@ export function ContextTab({
             )}
           </div>
 
-          {/* Workbench Injected Sections */}
+          {/* Mangosteen Injected Sections */}
           <div className="rounded-xl border border-border/70 bg-card/60 p-3">
             <div className="mb-2 flex items-center justify-between">
-              <span className="font-medium text-foreground">Workbench 本轮注入分段 ({activeData.sections.length})</span>
+              <span className="font-medium text-foreground">Mangosteen 本轮注入分段 ({activeData.sections.length})</span>
               {activeData.truncatedSections.length > 0 && (
                 <Badge size="sm" variant="warning">
                   {activeData.truncatedSections.length} 项已截断/摘要

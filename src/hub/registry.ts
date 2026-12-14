@@ -2,10 +2,10 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readJsonStrict } from "../core/fs.ts";
 import { DEFAULT_OUTPUT_LANGUAGE, normalizeOutputLanguage } from "../core/language.ts";
-import { WORKBENCH_DIR, type OutputLanguage, type RunBillingMode } from "../core/types.ts";
+import { MANGOSTEEN_DIR, type OutputLanguage, type RunBillingMode } from "../core/types.ts";
 import { isSafeText } from "../core/validate.ts";
 import {
   type BrowseEntry,
@@ -21,9 +21,9 @@ import {
 import { normalizeModelVisibilityConfig } from "./model_visibility.ts";
 
 export function resolveHubDir(): string {
-  const custom = process.env.WORKBENCH_HUB_DIR?.trim();
+  const custom = process.env.MANGOSTEEN_HUB_DIR?.trim();
   if (custom) return path.resolve(custom);
-  return path.join(os.homedir(), ".workbench-hub");
+  return path.join(os.homedir(), ".mangosteen-hub");
 }
 
 export function hubConfigPath(): string {
@@ -208,7 +208,7 @@ export function registerHubProject(
   let inferredName = options.name?.trim();
   if (!inferredName) {
     try {
-      const projFile = path.join(base, WORKBENCH_DIR, "project.json");
+      const projFile = path.join(base, MANGOSTEEN_DIR, "project.json");
       if (fs.existsSync(projFile)) {
         const meta = readJsonStrict<{ name?: string }>(projFile, 64 * 1024);
         if (typeof meta.name === "string" && meta.name.trim()) inferredName = meta.name.trim();
@@ -256,7 +256,7 @@ export function setActiveHubProject(projectId: string): { config: HubConfig; pro
   const config = readHubConfig();
   const found = config.projects.find((p) => p.id === projectId);
   if (!found) {
-    throw new WorkbenchError("not_found", `未在 Hub 中注册该项目: ${projectId}`);
+    throw new MangosteenError("not_found", `未在 Hub 中注册该项目: ${projectId}`);
   }
   found.lastOpenedAt = Date.now();
   config.activeProjectId = found.id;
@@ -271,14 +271,14 @@ export function updateHubProject(
   const config = readHubConfig();
   const target = config.projects.find((p) => p.id === projectId);
   if (!target) {
-    throw new WorkbenchError("not_found", `未找到已注册的项目: ${projectId}`);
+    throw new MangosteenError("not_found", `未找到已注册的项目: ${projectId}`);
   }
   const previousRoot = target.root;
 
   if (patch.name !== undefined) {
     const cleanName = patch.name.trim();
     if (!isSafeText(cleanName, 200)) {
-      throw new WorkbenchError("invalid_input", "项目名称无效或过长", {
+      throw new MangosteenError("invalid_input", "项目名称无效或过长", {
         messageKey: "projectManage.errInvalidName",
       });
     }
@@ -288,7 +288,7 @@ export function updateHubProject(
   if (patch.root !== undefined) {
     const nextRoot = canonicalRoot(patch.root.trim());
     if (config.projects.some((p) => p.id !== projectId && p.root === nextRoot)) {
-      throw new WorkbenchError("invalid_input", `该项目目录已在 Hub 中注册: ${nextRoot}`, {
+      throw new MangosteenError("invalid_input", `该项目目录已在 Hub 中注册: ${nextRoot}`, {
         messageKey: "projectManage.errDuplicatePath",
         messageParams: { path: nextRoot },
       });
@@ -333,7 +333,7 @@ export function updateHubProjectMeta(
   const cfg = readHubConfig();
   const target = cfg.projects.find((p) => p.id === projectId);
   if (!target) {
-    throw new WorkbenchError("not_found", `未找到已注册的项目: ${projectId}`);
+    throw new MangosteenError("not_found", `未找到已注册的项目: ${projectId}`);
   }
   if (patch.pinned) target.pinned = true;
   else delete target.pinned;
@@ -351,7 +351,7 @@ export function updateHubPreferences(patch: {
   if (patch.outputLanguage !== undefined) {
     const valid = normalizeOutputLanguage(patch.outputLanguage);
     if (!valid) {
-      throw new WorkbenchError("invalid_input", `不支持的输出语言配置: ${String(patch.outputLanguage)}`);
+      throw new MangosteenError("invalid_input", `不支持的输出语言配置: ${String(patch.outputLanguage)}`);
     }
     config.outputLanguage = valid;
   }
@@ -493,7 +493,7 @@ export function isAutoRegistrableProjectRoot(root: string): boolean {
       // Ignore unresolvable homedir in isolated environments.
     }
   }
-  return fs.existsSync(path.join(canonical, ".git")) || fs.existsSync(path.join(canonical, WORKBENCH_DIR, "project.json"));
+  return fs.existsSync(path.join(canonical, ".git")) || fs.existsSync(path.join(canonical, MANGOSTEEN_DIR, "project.json"));
 }
 
 /** Lists immediate subdirectories safely for the local directory browser modal. */
@@ -501,7 +501,7 @@ export function browseDirectory(targetPath?: string): {
   currentPath: string;
   parentPath: string | null;
   isGitRepo: boolean;
-  workbenchInitialized: boolean;
+  mangosteenInitialized: boolean;
   entries: BrowseEntry[];
 } {
   const rawTarget = targetPath?.trim() || os.homedir();
@@ -510,7 +510,7 @@ export function browseDirectory(targetPath?: string): {
   const parentPath = parsedParent && parsedParent !== currentPath ? parsedParent : null;
 
   const isGit = (dir: string) => fs.existsSync(path.join(dir, ".git"));
-  const isWb = (dir: string) => fs.existsSync(path.join(dir, WORKBENCH_DIR, "project.json"));
+  const isMgs = (dir: string) => fs.existsSync(path.join(dir, MANGOSTEEN_DIR, "project.json"));
 
   const dirents = fs.readdirSync(currentPath, { withFileTypes: true });
   const entries: BrowseEntry[] = [];
@@ -524,7 +524,7 @@ export function browseDirectory(targetPath?: string): {
         path: full,
         isDirectory: true,
         isGitRepo: isGit(full),
-        workbenchInitialized: isWb(full),
+        mangosteenInitialized: isMgs(full),
       });
     } catch {
       // Skip unreadable directories.
@@ -536,7 +536,7 @@ export function browseDirectory(targetPath?: string): {
     currentPath,
     parentPath,
     isGitRepo: isGit(currentPath),
-    workbenchInitialized: isWb(currentPath),
+    mangosteenInitialized: isMgs(currentPath),
     entries: entries.slice(0, 200),
   };
 }

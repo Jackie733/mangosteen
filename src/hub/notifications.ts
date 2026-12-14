@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import type { HubNotificationsConfig } from "./types.ts";
 
 export type AttentionNotificationKind =
@@ -115,11 +115,11 @@ export async function sendWebhookNotification(
   if (!config?.webhookEnabled && !options.strict) return { sent: false };
   const url = config?.webhookUrl?.trim();
   if (!url) {
-    if (options.strict) throw new WorkbenchError("invalid_input", "请先填写有效的 Webhook URL");
+    if (options.strict) throw new MangosteenError("invalid_input", "请先填写有效的 Webhook URL");
     return { sent: false };
   }
   if (!isValidWebhookUrl(url)) {
-    if (options.strict) throw new WorkbenchError("invalid_input", "Webhook URL 必须以 http:// 或 https:// 开头");
+    if (options.strict) throw new MangosteenError("invalid_input", "Webhook URL 必须以 http:// 或 https:// 开头");
     return { sent: false, error: "invalid_webhook_url" };
   }
 
@@ -138,14 +138,14 @@ export async function sendWebhookNotification(
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
       const msg = `Webhook 返回 HTTP ${res.status}${errText ? `: ${errText.slice(0, 160)}` : ""}`;
-      if (options.strict) throw new WorkbenchError("execution_failed", msg);
+      if (options.strict) throw new MangosteenError("execution_failed", msg);
       return { sent: false, status: res.status, error: msg };
     }
     return { sent: true, status: res.status };
   } catch (err) {
-    if (err instanceof WorkbenchError) throw err;
+    if (err instanceof MangosteenError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    if (options.strict) throw new WorkbenchError("execution_failed", `发送 Webhook 失败：${msg}`);
+    if (options.strict) throw new MangosteenError("execution_failed", `发送 Webhook 失败：${msg}`);
     return { sent: false, error: msg };
   } finally {
     clearTimeout(timer);

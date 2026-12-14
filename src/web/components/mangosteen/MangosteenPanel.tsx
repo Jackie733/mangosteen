@@ -1,6 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 
-export function WorkbenchPanel({
+export function MangosteenPanel({
   side,
   open,
   width,
@@ -11,7 +11,7 @@ export function WorkbenchPanel({
   width: number | null;
   children?: ReactNode;
 }) {
-  const id = side === "left" ? "wb-sidebar" : "wb-right-panel";
+  const id = side === "left" ? "mgs-sidebar" : "mgs-right-panel";
   return (
     <div
       id={id}
@@ -19,10 +19,10 @@ export function WorkbenchPanel({
       data-side={side}
       data-open={open}
       inert={!open}
-      className="workbench-panel"
-      style={width === null ? undefined : { "--workbench-panel-size": `${width}px` } as CSSProperties}
+      className="mangosteen-panel"
+      style={width === null ? undefined : { "--mangosteen-panel-size": `${width}px` } as CSSProperties}
     >
-      <aside className="workbench-panel-inner">{children}</aside>
+      <aside className="mangosteen-panel-inner">{children}</aside>
     </div>
   );
 }

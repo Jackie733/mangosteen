@@ -60,7 +60,7 @@ function makeTaskKey(projectId: string | null, taskId: string | null): string | 
   return `${projectId ?? "__local__"}/${taskId}`;
 }
 
-export function WorkbenchWorkspace() {
+export function MangosteenWorkspace() {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
@@ -699,7 +699,7 @@ export function WorkbenchWorkspace() {
 
   return (
     <FileLinkProvider value={handleOpenFileLink}>
-      <div className="workbench-workspace flex min-w-0 flex-1">
+      <div className="mangosteen-workspace flex min-w-0 flex-1">
         <CenterStage delivery={deliveryController} />
         <RightPanel
           delivery={deliveryController}

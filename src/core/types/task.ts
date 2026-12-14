@@ -154,7 +154,7 @@ export interface TaskState {
   queuedTurns: QueuedTurn[];
   runs: AgentRunRecord[];
   providerSessions: Record<string, ProviderSessionCursor>;
-  /** Persisted monotonic dispatch sequence for WB-26 cursor fencing across Hub restarts. */
+  /** Persisted monotonic dispatch sequence for session cursor fencing across Hub restarts. */
   nextDispatchSeq?: number;
   latestChecks: TaskChecksSnapshot | null;
   latestReview: ReviewReport | null;

@@ -9,12 +9,12 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { registerHubProject } from "../../src/hub/registry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness, makeSiblingGitRepo, sampleComposerMotion, samplePanelMotion, waitForPanelWidth } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
+describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
   runTest("loads minimal v7 UI, runs conversational turn, opens collapsed right Diff panel, and merges to main", async () => {
     let editedWorktree = "";
     const repoRoot = makeTempGitRepo();
@@ -70,7 +70,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -95,7 +95,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       await page.goto(server.url, { waitUntil: "networkidle0" });
 
       // 1. Minimal v7 shell mounts cleanly, right panel is CLOSED by default!
-      await page.waitForSelector('[data-testid="wb-sidebar"]');
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await page.waitForSelector('[data-testid="composer-input"]');
       // 新建会话：简化文案 + composer 在舞台中央（不是贴底）。
@@ -103,8 +103,8 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       expect(canvasText).toContain("开始一个新任务");
       expect(canvasText).not.toContain("沙箱");
       const composerCentered = await page.evaluate(() => {
-        const stage = document.querySelector('[data-testid="wb-center-stage"]');
-        const composer = document.querySelector('[data-testid="wb-composer"]');
+        const stage = document.querySelector('[data-testid="mgs-center-stage"]');
+        const composer = document.querySelector('[data-testid="mgs-composer"]');
         if (!stage || !composer) return false;
         const stageRect = stage.getBoundingClientRect();
         const composerRect = composer.getBoundingClientRect();
@@ -113,7 +113,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       });
       expect(composerCentered).toBe(true);
       expect(await page.$('[data-testid="composer-perm-btn"]')).toBeNull();
-      expect(await page.$eval("#wb-right-panel", (panel) => [panel.hasAttribute("inert"), panel.getBoundingClientRect().width]))
+      expect(await page.$eval("#mgs-right-panel", (panel) => [panel.hasAttribute("inert"), panel.getBoundingClientRect().width]))
         .toEqual([true, 0]);
 
       // Composer shows current project/directory and toggles worktree between "Worktree" and the main branch name.
@@ -161,7 +161,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       // 发送首条消息后 composer 已从中央平滑落到底部（FLIP 过渡结束后贴底）。
       await page.waitForFunction(
         () => {
-          const composer = document.querySelector('[data-testid="wb-composer"]');
+          const composer = document.querySelector('[data-testid="mgs-composer"]');
           if (!composer) return false;
           return Math.abs(composer.getBoundingClientRect().bottom - window.innerHeight) < 30;
         },
@@ -184,7 +184,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       expect(taskProjectIndicator.title).toContain(editedWorktree);
 
       // Existing tasks can still reference Worktree files from the keyboard, without a toolbar button.
-      expect(await page.$('[data-testid="wb-composer"] button[title="引用 Worktree 文件 (@)"]')).toBeNull();
+      expect(await page.$('[data-testid="mgs-composer"] button[title="引用 Worktree 文件 (@)"]')).toBeNull();
       await page.type('[data-testid="composer-input"]', "@hello");
       await page.waitForFunction(
         () => document.querySelector('[data-testid="composer-mention-menu"] button')?.textContent === "hello.ts",
@@ -252,21 +252,21 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
 
       // Open the right panel and track its moving boundary with the conversation.
       await page.setViewport({ width: 2000, height: 900 });
-      const center = '[data-testid="wb-center-stage"]';
+      const center = '[data-testid="mgs-center-stage"]';
       const half = (await page.$eval(center, (main) => main.getBoundingClientRect().width)) / 2;
       const rightToggle = '[data-testid="toggle-right-panel-btn"]';
-      const opening = await samplePanelMotion(page, "wb-right-panel", () => page.click('[data-testid="header-diff-pill"]'));
+      const opening = await samplePanelMotion(page, "mgs-right-panel", () => page.click('[data-testid="header-diff-pill"]'));
       expect(opening.width).toBeGreaterThan(0);
       expect(opening.width).toBeLessThan(half);
       expect(opening.contentWidth).toBe(half);
       expect(opening.gap).toBeCloseTo(0, 1);
-      await waitForPanelWidth(page, "wb-right-panel", half);
+      await waitForPanelWidth(page, "mgs-right-panel", half);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(half);
       const nav = '[data-testid="task-diff-nav"]';
       const picker = '[data-testid="task-diff-picker"]';
       const patch = '[data-testid="task-diff-patch"]';
       const selected = '[data-testid="task-diff-selected"]';
-      const refresh = '#wb-right-panel button[aria-label="刷新 Diff"]';
+      const refresh = '#mgs-right-panel button[aria-label="刷新 Diff"]';
       await page.waitForSelector(`${nav} button[aria-label="hello.ts"][aria-current="true"]`, { visible: true });
       expect(await page.$eval('[data-testid="task-diff"]', (view) => {
         const list = view.querySelector("nav")!.getBoundingClientRect();
@@ -287,7 +287,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       await patchContains("Change 6");
       expect(await page.$eval(fileListScroll, (list) => list.scrollTop)).toBe(100);
 
-      const separator = "#wb-right-panel [role=separator]";
+      const separator = "#mgs-right-panel [role=separator]";
       const grip = await page.waitForSelector(separator, { visible: true });
       const shrink = half - 720;
       const bounds = (await grip!.boundingBox())!;
@@ -297,37 +297,37 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       await page.mouse.down();
       // Pointer capture keeps resizing after the pointer leaves the handle and reaches either limit.
       await page.mouse.move(x + shrink, y);
-      await waitForPanelWidth(page, "wb-right-panel", 720);
+      await waitForPanelWidth(page, "mgs-right-panel", 720);
       await page.mouse.move(x - 400, y);
-      await waitForPanelWidth(page, "wb-right-panel", half);
+      await waitForPanelWidth(page, "mgs-right-panel", half);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(half);
       await page.mouse.move(x + half - 320, y);
-      await waitForPanelWidth(page, "wb-right-panel", 360);
+      await waitForPanelWidth(page, "mgs-right-panel", 360);
       await page.waitForSelector(picker, { visible: true });
       await page.waitForSelector(nav, { hidden: true });
       await page.mouse.move(x + shrink, y);
       await page.mouse.up();
-      await waitForPanelWidth(page, "wb-right-panel", 720);
+      await waitForPanelWidth(page, "mgs-right-panel", 720);
       await page.keyboard.press("ArrowLeft");
-      await waitForPanelWidth(page, "wb-right-panel", 736);
+      await waitForPanelWidth(page, "mgs-right-panel", 736);
       await page.keyboard.press("ArrowRight");
-      await waitForPanelWidth(page, "wb-right-panel", 720);
+      await waitForPanelWidth(page, "mgs-right-panel", 720);
 
-      const closing = await samplePanelMotion(page, "wb-right-panel", () =>
-        page.click('#wb-right-panel button[title="收起面板"]'),
+      const closing = await samplePanelMotion(page, "mgs-right-panel", () =>
+        page.click('#mgs-right-panel button[title="收起面板"]'),
       );
       expect(closing.width).toBeGreaterThan(0);
       expect(closing.width).toBeLessThan(720);
       expect(closing.contentWidth).toBe(720);
       expect(closing.gap).toBeCloseTo(0, 1);
-      await waitForPanelWidth(page, "wb-right-panel", 0);
+      await waitForPanelWidth(page, "mgs-right-panel", 0);
       expect(await page.$eval(rightToggle, (button: Element) => document.activeElement === button)).toBe(true);
       await page.keyboard.press("Enter");
-      await waitForPanelWidth(page, "wb-right-panel", 720);
+      await waitForPanelWidth(page, "mgs-right-panel", 720);
 
       // The compact layout overlays the conversation and leaves it at its available width.
       await page.setViewport({ width: 640, height: 900 });
-      await waitForPanelWidth(page, "wb-right-panel", 592);
+      await waitForPanelWidth(page, "mgs-right-panel", 592);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().right))
         .toBe(640);
       await page.click(picker);
@@ -340,18 +340,18 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       await patchContains("long line");
       expect(await page.$eval(patch, (pane) => pane.scrollWidth > pane.clientWidth && pane.scrollHeight > pane.clientHeight))
         .toBe(true);
-      await page.click('#wb-right-panel button[aria-label="自动换行"]');
+      await page.click('#mgs-right-panel button[aria-label="自动换行"]');
       expect(await page.$eval(patch, (pane) => pane.scrollWidth === pane.clientWidth)).toBe(true);
       await page.$eval(patch, (pane) => { pane.scrollTop = 220; });
-      await page.click('#wb-right-panel button[aria-label="上一个文件"]');
+      await page.click('#mgs-right-panel button[aria-label="上一个文件"]');
       await patchContains("Change 31");
       expect(await page.$eval(patch, (pane) => pane.scrollTop)).toBe(0);
-      await page.click('#wb-right-panel button[aria-label="下一个文件"]');
+      await page.click('#mgs-right-panel button[aria-label="下一个文件"]');
       fs.appendFileSync(longFile, "after refresh\n");
       await page.click(refresh);
       await patchContains("after refresh");
       expect(await page.$eval(`${selected} [title]`, (name) => name.getAttribute("title"))).toBe("zz docs/中文 file.md");
-      await page.click('#wb-right-panel button[aria-label="引用该文件到输入框"]');
+      await page.click('#mgs-right-panel button[aria-label="引用该文件到输入框"]');
       await page.waitForFunction(() => document.querySelector('[data-testid="composer-dock"]')?.textContent?.includes("中文 file.md"));
       fs.unlinkSync(longFile);
       await page.click(refresh);
@@ -371,16 +371,16 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click(refresh);
       await patchContains("Change 0");
       await page.setViewport({ width: 1441, height: 900 });
-      await waitForPanelWidth(page, "wb-right-panel", 582.5);
+      await waitForPanelWidth(page, "mgs-right-panel", 582.5);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(582.5);
       await page.focus(separator);
       await page.keyboard.press("Home");
-      await waitForPanelWidth(page, "wb-right-panel", 360);
+      await waitForPanelWidth(page, "mgs-right-panel", 360);
       await page.keyboard.press("End");
-      await waitForPanelWidth(page, "wb-right-panel", 582.5);
+      await waitForPanelWidth(page, "mgs-right-panel", 582.5);
       expect(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow"))).toBe("582.5");
       await page.click('[data-testid="sidebar-collapse-btn"]');
-      await waitForPanelWidth(page, "wb-right-panel", 720.5);
+      await waitForPanelWidth(page, "mgs-right-panel", 720.5);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(720.5);
 
       // Merge to main via the reopened panel.
@@ -487,7 +487,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         },
       ],
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -510,7 +510,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       page.on("pageerror", (err: Error) => pageErrors.push(err.message));
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="wb-sidebar"]');
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
       // Verify coss primitives mounted (SegmentedControl + Composer)
       expect(await page.$('[data-slot="segmented-control"]')).not.toBeNull();
       expect(await page.$('[data-slot="composer"]')).not.toBeNull();
@@ -572,7 +572,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       ]);
       expect(saved.status(), await saved.text()).toBe(200);
       await page.waitForSelector('[data-testid="project-settings-modal"]', { hidden: true });
-      const savedDisk = JSON.parse(fs.readFileSync(path.join(repoRoot, ".workbench/project.json"), "utf8"));
+      const savedDisk = JSON.parse(fs.readFileSync(path.join(repoRoot, ".mangosteen/project.json"), "utf8"));
       expect(savedDisk.routing).toBeUndefined();
       expect(savedDisk.automation).toEqual({ autoCheck: true, autoHeal: true });
 
@@ -615,7 +615,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
     fs.appendFileSync(path.join(worktree.path!, "hello.ts"), "export const anotherGreeting = 'hello';\n");
     await getTaskDiff(repoRoot, changed.id);
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -669,7 +669,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
   runTest("keeps keyboard focus on the sidebar toggle button through collapse and re-expand", async () => {
     const repoRoot = makeTempGitRepo();
     const executor = new HubExecutor({ initialHarnesses: [] });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -692,37 +692,37 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       page.on("pageerror", (err: Error) => pageErrors.push(err.message));
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="wb-sidebar"]');
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
 
       // Collapse via keyboard: focus must move to the newly rendered expand toggle.
       await page.focus('[data-testid="sidebar-collapse-btn"]');
-      const closing = await samplePanelMotion(page, "wb-sidebar", () => page.keyboard.press("Enter"));
+      const closing = await samplePanelMotion(page, "mgs-sidebar", () => page.keyboard.press("Enter"));
       expect(closing.width).toBeGreaterThan(0);
       expect(closing.width).toBeLessThan(closing.contentWidth);
       expect(closing.gap).toBeCloseTo(0, 1);
-      await waitForPanelWidth(page, "wb-sidebar", 0);
+      await waitForPanelWidth(page, "mgs-sidebar", 0);
       await page.waitForFunction(
         () => document.activeElement?.getAttribute("data-testid") === "sidebar-expand-btn",
       );
 
       // Re-expand via keyboard: focus must move back to the collapse toggle inside the sidebar.
-      const opening = await samplePanelMotion(page, "wb-sidebar", () => page.keyboard.press("Enter"));
+      const opening = await samplePanelMotion(page, "mgs-sidebar", () => page.keyboard.press("Enter"));
       expect(opening.width).toBeGreaterThan(0);
       expect(opening.width).toBeLessThan(opening.contentWidth);
       expect(opening.contentWidth).toBe(closing.contentWidth);
       expect(opening.gap).toBeCloseTo(0, 1);
-      await waitForPanelWidth(page, "wb-sidebar", opening.contentWidth);
+      await waitForPanelWidth(page, "mgs-sidebar", opening.contentWidth);
       await page.waitForFunction(
         () =>
           document.activeElement?.getAttribute("data-testid") === "sidebar-collapse-btn" &&
-          Boolean(document.activeElement?.closest('[data-testid="wb-sidebar"]')),
+          Boolean(document.activeElement?.closest('[data-testid="mgs-sidebar"]')),
       );
 
       await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
       await page.keyboard.press("Enter");
-      expect(await page.$eval("#wb-sidebar", (panel: Element) => panel.getBoundingClientRect().width)).toBe(0);
+      expect(await page.$eval("#mgs-sidebar", (panel: Element) => panel.getBoundingClientRect().width)).toBe(0);
       await page.keyboard.press("Enter");
-      expect(await page.$eval("#wb-sidebar", (panel: Element) => panel.getBoundingClientRect().width)).toBe(opening.contentWidth);
+      expect(await page.$eval("#mgs-sidebar", (panel: Element) => panel.getBoundingClientRect().width)).toBe(opening.contentWidth);
 
       expect(pageErrors).toEqual([]);
     } finally {
@@ -731,11 +731,11 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
   }, 30_000);
 
   runTest("renders both projects before background model discovery finishes", async () => {
-    const workbench = makeTempGitRepo();
-    const reader = makeSiblingGitRepo(workbench, "reader");
-    await initProject(workbench, { name: "Workbench" });
+    const mangosteen = makeTempGitRepo();
+    const reader = makeSiblingGitRepo(mangosteen, "reader");
+    await initProject(mangosteen, { name: "Mangosteen" });
     await initProject(reader, { name: "Reader" });
-    registerHubProject(workbench);
+    registerHubProject(mangosteen);
     registerHubProject(reader, { activate: false });
 
     const started = Promise.withResolvers<void>();
@@ -746,8 +746,8 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         return pending.promise;
       },
     });
-    const server = await startWorkbenchServer({
-      root: workbench,
+    const server = await startMangosteenServer({
+      root: mangosteen,
       port: 0,
       writeDiscovery: false,
       hubMode: true,
@@ -766,8 +766,8 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         const page = await browser.newPage();
         await page.goto(server.url, { waitUntil: "domcontentloaded" });
         await page.waitForFunction(() => {
-          const sidebar = document.getElementById("wb-sidebar")?.innerText.toLowerCase() ?? "";
-          return sidebar.includes("workbench") && sidebar.includes("reader");
+          const sidebar = document.getElementById("mgs-sidebar")?.innerText.toLowerCase() ?? "";
+          return sidebar.includes("mangosteen") && sidebar.includes("reader");
         }, { timeout: 5000 });
       } finally {
         await browser.close();
@@ -797,7 +797,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
     const executor = new HubExecutor({
       initialHarnesses: [],
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoA,
       hubMode: true,
       port: 0,
@@ -960,7 +960,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
       },
     ];
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       hubMode: false,
@@ -1080,7 +1080,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
     const taskBeta = await createTask(betaRepo, { title: "Beta Existing Task" });
     await appendTaskMessage(betaRepo, taskBeta.id, { role: "user", text: "beta message" });
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: alphaRepo,
       port: 0,
       hubMode: true,
@@ -1127,7 +1127,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         () => document.querySelector('[data-testid="composer-project-btn"]')?.textContent?.includes("Beta"),
         { timeout: 5_000 },
       );
-      await page.waitForFunction(() => document.activeElement?.id === "wb-composer-input", { timeout: 5_000 });
+      await page.waitForFunction(() => document.activeElement?.id === "mgs-composer-input", { timeout: 5_000 });
 
       // Select Alpha's task, collapse sidebar -> header quick button appears with Alpha tooltip and launches Alpha canvas.
       await page.click(`[data-testid="sidebar-task-${taskAlpha.id}"]`);
@@ -1136,7 +1136,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         { timeout: 5_000 },
       );
       await page.click('[data-testid="sidebar-collapse-btn"]');
-      await waitForPanelWidth(page, "wb-sidebar", 0);
+      await waitForPanelWidth(page, "mgs-sidebar", 0);
       await page.waitForSelector('[data-testid="header-new-task-btn"]', { visible: true, timeout: 5_000 });
       const headerTooltip = await page.$eval('[data-testid="header-new-task-btn"]', (el) => el.getAttribute("title"));
       expect(headerTooltip).toContain("Alpha");
@@ -1147,16 +1147,16 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         () => document.querySelector('[data-testid="composer-project-btn"]')?.textContent?.includes("Alpha"),
         { timeout: 5_000 },
       );
-      await page.waitForFunction(() => document.activeElement?.id === "wb-composer-input", { timeout: 5_000 });
+      await page.waitForFunction(() => document.activeElement?.id === "mgs-composer-input", { timeout: 5_000 });
       // Stays visible on the blank canvas so the header never shifts; clicking again keeps composer focused.
       expect(await page.$('[data-testid="header-new-task-btn"]')).not.toBeNull();
       await page.click('[data-testid="header-new-task-btn"]');
-      await page.waitForFunction(() => document.activeElement?.id === "wb-composer-input", { timeout: 5_000 });
+      await page.waitForFunction(() => document.activeElement?.id === "mgs-composer-input", { timeout: 5_000 });
 
       // Reopen sidebar, select Beta's task, collapse sidebar, and trigger Ctrl+Shift+O shortcut.
       await page.click('[data-testid="sidebar-expand-btn"]');
       await page.waitForFunction(
-        () => (document.getElementById("wb-sidebar")?.getBoundingClientRect().width ?? 0) > 200,
+        () => (document.getElementById("mgs-sidebar")?.getBoundingClientRect().width ?? 0) > 200,
         { timeout: 5_000 },
       );
       await page.click(`[data-testid="sidebar-task-${taskBeta.id}"]`);
@@ -1165,7 +1165,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         { timeout: 5_000 },
       );
       await page.click('[data-testid="sidebar-collapse-btn"]');
-      await waitForPanelWidth(page, "wb-sidebar", 0);
+      await waitForPanelWidth(page, "mgs-sidebar", 0);
 
       await page.keyboard.down("Control");
       await page.keyboard.down("Shift");
@@ -1178,7 +1178,7 @@ describe("Workbench v7 Browser E2E — Workspace Core & Settings", () => {
         () => document.querySelector('[data-testid="composer-project-btn"]')?.textContent?.includes("Beta"),
         { timeout: 5_000 },
       );
-      await page.waitForFunction(() => document.activeElement?.id === "wb-composer-input", { timeout: 5_000 });
+      await page.waitForFunction(() => document.activeElement?.id === "mgs-composer-input", { timeout: 5_000 });
 
       expect(pageErrors).toEqual([]);
     } finally {

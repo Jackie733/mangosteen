@@ -6,8 +6,8 @@ import {
   MIN_LIGHTBOX_SCALE,
   nextLightboxRotation,
   stepLightboxScale,
-} from "../../src/web/components/workbench/AttachmentPreview.tsx";
-import { matchesWorkbenchQueryScope } from "../../src/web/components/workbench/QueryRefreshNotice.tsx";
+} from "../../src/web/components/mangosteen/AttachmentPreview.tsx";
+import { matchesMangosteenQueryScope } from "../../src/web/components/mangosteen/QueryRefreshNotice.tsx";
 import {
   buildElicitationNotification,
   buildRunEndedNotification,
@@ -78,13 +78,13 @@ describe("taskDiff per-file stats and windowing", () => {
 describe("QueryRefreshNotice scope matching", () => {
   test("matches hub, current project, and current task queries only", () => {
     const scope = { projectId: "proj-1", taskId: "task-a" };
-    expect(matchesWorkbenchQueryScope(["hub"], scope)).toBe(true);
-    expect(matchesWorkbenchQueryScope(["project", "proj-1"], scope)).toBe(true);
-    expect(matchesWorkbenchQueryScope(["project", "proj-2"], scope)).toBe(false);
-    expect(matchesWorkbenchQueryScope(["tasks", "proj-1", "open", ""], scope)).toBe(true);
-    expect(matchesWorkbenchQueryScope(["task", "proj-1", "task-a"], scope)).toBe(true);
-    expect(matchesWorkbenchQueryScope(["taskDiff", "proj-1", "task-b"], scope)).toBe(false);
-    expect(matchesWorkbenchQueryScope(["task", "__local__", "task-a"], { projectId: null, taskId: "task-a" })).toBe(true);
+    expect(matchesMangosteenQueryScope(["hub"], scope)).toBe(true);
+    expect(matchesMangosteenQueryScope(["project", "proj-1"], scope)).toBe(true);
+    expect(matchesMangosteenQueryScope(["project", "proj-2"], scope)).toBe(false);
+    expect(matchesMangosteenQueryScope(["tasks", "proj-1", "open", ""], scope)).toBe(true);
+    expect(matchesMangosteenQueryScope(["task", "proj-1", "task-a"], scope)).toBe(true);
+    expect(matchesMangosteenQueryScope(["taskDiff", "proj-1", "task-b"], scope)).toBe(false);
+    expect(matchesMangosteenQueryScope(["task", "__local__", "task-a"], { projectId: null, taskId: "task-a" })).toBe(true);
   });
 });
 
@@ -100,9 +100,9 @@ describe("desktopNotifications helpers", () => {
         status: "succeeded",
       }),
     ).toEqual({
-      title: "Workbench · 任务执行已完成",
+      title: "Mangosteen · 任务执行已完成",
       body: "「重构面板」 已完成，等待你查看或继续下一步",
-      tag: "wb-run-r1",
+      tag: "mgs-run-r1",
       projectId: "p1",
       taskId: "t1",
     });
@@ -116,7 +116,7 @@ describe("desktopNotifications helpers", () => {
         status: "failed",
         error: "exit 1",
       })?.title,
-    ).toBe("Workbench · 异构审查失败");
+    ).toBe("Mangosteen · 异构审查失败");
 
     expect(
       buildRunEndedNotification({
@@ -153,7 +153,7 @@ describe("desktopNotifications helpers", () => {
       requestedAt: Date.now(),
     };
     const notice = buildElicitationNotification(item, "上线脚本");
-    expect(notice.title).toBe("Workbench · 需要你确认信息");
+    expect(notice.title).toBe("Mangosteen · 需要你确认信息");
     expect(notice.body).toContain("上线脚本");
     expect(notice.body).toContain("请选择部署环境");
 

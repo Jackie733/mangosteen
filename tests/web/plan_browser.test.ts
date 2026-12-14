@@ -7,12 +7,12 @@ import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness, FEED_VIEWPORT, readFeedScrollTop, seedLongConversation, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
+describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
   const runPlanAutoOpenTest = browserEnv && isOsSandboxAvailable() ? test : test.skip;
   runTest("keeps plan quoting available during streamed chat scrolling and dismisses it for plan scrolling", async () => {
     const repoRoot = makeTempGitRepo();
@@ -51,7 +51,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         };
       },
     };
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -81,11 +81,11 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.click('[data-testid="header-plan-pill"]');
       const preview = '[data-testid="plan-document-preview"]';
       const quoteButton = '[data-testid="plan-quote-add-btn"]';
-      const planViewport = '#wb-right-panel [data-slot="scroll-area-viewport"]';
+      const planViewport = '#mgs-right-panel [data-slot="scroll-area-viewport"]';
       const codeViewport = `${preview} .console-msg-code-scroll [data-slot="scroll-area-viewport"]`;
       await page.waitForSelector(preview);
       // Settle the panel transition before capturing fixed-position button coordinates.
-      await page.waitForFunction(() => document.getElementById("wb-right-panel")!.getAnimations().length === 0);
+      await page.waitForFunction(() => document.getElementById("mgs-right-panel")!.getAnimations().length === 0);
       await waitForFeedBottom(page);
 
       const selectText = async (text: string) => {
@@ -239,7 +239,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       },
     };
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -382,7 +382,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         { timeout: 5_000 },
         marker1,
       );
-      await page.waitForFunction(() => document.activeElement?.id === "wb-composer-input");
+      await page.waitForFunction(() => document.activeElement?.id === "mgs-composer-input");
 
       // Second quote via a DOM Range selection.
       await page.evaluate((marker: string) => {
@@ -657,7 +657,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -681,7 +681,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       // Right panel starts closed.
-      expect(await page.$eval("#wb-right-panel", (panel) => [panel.hasAttribute("inert"), panel.getBoundingClientRect().width]))
+      expect(await page.$eval("#mgs-right-panel", (panel) => [panel.hasAttribute("inert"), panel.getBoundingClientRect().width]))
         .toEqual([true, 0]);
 
       // Compose a new task with /plan (via Shift+Tab shortcut) and send it.
@@ -699,14 +699,14 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       // The mock writes plan.md mid-run; the header pill appears once the
       // detail refresh lands, but the run has not finished generating yet.
       await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Let the Plan run finish: the right panel auto-opens on the Plan tab
       // showing the generated document.
       releasePlanRun();
       await page.waitForFunction(
         () => {
-          const panel = document.getElementById("wb-right-panel");
+          const panel = document.getElementById("mgs-right-panel");
           return Boolean(
             panel &&
             !panel.hasAttribute("inert") &&
@@ -723,11 +723,11 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         (button as HTMLButtonElement).click();
       });
       await page.waitForFunction(
-        () => document.getElementById("wb-right-panel")?.hasAttribute("inert"),
+        () => document.getElementById("mgs-right-panel")?.hasAttribute("inert"),
         { timeout: 5_000 },
       );
       await new Promise((resolve) => setTimeout(resolve, 800));
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
       expect(pageErrors).toEqual([]);
     } finally {
       releasePlanRun();
@@ -782,7 +782,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       const run = event.run as { action?: string } | undefined;
       if (event.type === "run.ended" && run?.action === "plan") resolvePlanEnded();
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -824,7 +824,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="new-task-canvas"]');
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Compose a new Plan task via /plan; the mock writes plan.md and exits immediately.
       await page.type('[data-testid="composer-input"]', "/plan 分析需求并写技术方案");
@@ -845,14 +845,14 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         await new Promise((resolve) => setTimeout(resolve, 20));
       }
       await new Promise((resolve) => setTimeout(resolve, 300));
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Release the delayed detail response: the already-finished Plan run must
       // still auto-open the panel on its generated document.
       releaseDetails();
       await page.waitForFunction(
         () => {
-          const panel = document.getElementById("wb-right-panel");
+          const panel = document.getElementById("mgs-right-panel");
           return Boolean(
             panel &&
             !panel.hasAttribute("inert") &&
@@ -869,26 +869,26 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         (button as HTMLButtonElement).click();
       });
       await page.waitForFunction(
-        () => document.getElementById("wb-right-panel")?.hasAttribute("inert"),
+        () => document.getElementById("mgs-right-panel")?.hasAttribute("inert"),
         { timeout: 5_000 },
       );
       await page.reload({ waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
       await new Promise((resolve) => setTimeout(resolve, 800));
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Opening the root URL starts a fresh blank session; clicking the completed task also keeps the right panel closed.
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       const taskId = fs
-        .readdirSync(path.join(repoRoot, ".workbench", "tasks"))
+        .readdirSync(path.join(repoRoot, ".mangosteen", "tasks"))
         .find((name) => name.startsWith("task-"));
       expect(taskId).toBeDefined();
       await page.waitForSelector(`[data-testid="sidebar-task-${taskId}"]`, { timeout: 10_000 });
       await page.click(`[data-testid="sidebar-task-${taskId}"]`);
       await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
       await new Promise((resolve) => setTimeout(resolve, 800));
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
       expect(pageErrors).toEqual([]);
     } finally {
       releaseDetails();
@@ -981,7 +981,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       });
       if (endedPlanRuns.length >= 2) releasePlanRunsEnded();
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -1009,7 +1009,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         const originalFetch = window.fetch.bind(window);
         let holdingCreate = true;
         let releaseCreate: (() => void) | null = null;
-        (window as unknown as { __wbReleaseCreate: () => void }).__wbReleaseCreate = () => {
+        (window as unknown as { __mgsReleaseCreate: () => void }).__mgsReleaseCreate = () => {
           holdingCreate = false;
           releaseCreate?.();
         };
@@ -1028,7 +1028,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="new-task-canvas"]');
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       await page.type('[data-testid="composer-input"]', "/plan 分析需求并写技术方案");
       await page.click('[data-testid="composer-send-btn"]');
@@ -1044,16 +1044,16 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       });
       expect(endedPlanRuns.map((run) => run.status)).toEqual(["failed", "succeeded"]);
       expect(endedPlanRuns[1]?.parentRunId).toBe(endedPlanRuns[0]?.id);
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Release the create response. The UI only registered the original runId,
       // so it must follow `parentRunId` in the detail to see the successful run.
       await page.evaluate(() => {
-        (window as unknown as { __wbReleaseCreate?: () => void }).__wbReleaseCreate?.();
+        (window as unknown as { __mgsReleaseCreate?: () => void }).__mgsReleaseCreate?.();
       });
       await page.waitForFunction(
         () => {
-          const panel = document.getElementById("wb-right-panel");
+          const panel = document.getElementById("mgs-right-panel");
           return Boolean(
             panel &&
             !panel.hasAttribute("inert") &&
@@ -1065,7 +1065,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       expect(await page.$('[data-testid="right-tab-plan"]')).not.toBeNull();
 
       const taskId = fs
-        .readdirSync(path.join(repoRoot, ".workbench", "tasks"))
+        .readdirSync(path.join(repoRoot, ".mangosteen", "tasks"))
         .find((name) => name.startsWith("task-"));
       expect(taskId).toBeDefined();
       const runs = getTask(repoRoot, taskId!).state.runs;
@@ -1130,7 +1130,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -1157,7 +1157,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         const originalFetch = window.fetch.bind(window);
         let holdingTurn = true;
         let releaseTurn: (() => void) | null = null;
-        (window as unknown as { __wbReleaseTurn: () => void }).__wbReleaseTurn = () => {
+        (window as unknown as { __mgsReleaseTurn: () => void }).__mgsReleaseTurn = () => {
           holdingTurn = false;
           releaseTurn?.();
         };
@@ -1179,7 +1179,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.waitForSelector(`[data-testid="sidebar-task-${task.id}"]`, { timeout: 10_000 });
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
       await page.waitForSelector('[data-testid="toggle-right-panel-btn"]', { timeout: 10_000 });
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       await page.type('[data-testid="composer-input"]', "/plan 更新已有任务的技术方案");
       await page.click('[data-testid="composer-send-btn"]');
@@ -1187,12 +1187,12 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       // The run writes plan.md mid-run; the header pill appears, but the held
       // run keeps the panel closed until it actually finishes.
       await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       releasePlanRun();
       await page.waitForFunction(
         () => {
-          const panel = document.getElementById("wb-right-panel");
+          const panel = document.getElementById("mgs-right-panel");
           return Boolean(
             panel &&
             !panel.hasAttribute("inert") &&
@@ -1209,12 +1209,12 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         (button as HTMLButtonElement).click();
       });
       await page.waitForFunction(
-        () => document.getElementById("wb-right-panel")?.hasAttribute("inert"),
+        () => document.getElementById("mgs-right-panel")?.hasAttribute("inert"),
         { timeout: 5_000 },
       );
 
       await page.evaluate(() => {
-        (window as unknown as { __wbReleaseTurn?: () => void }).__wbReleaseTurn?.();
+        (window as unknown as { __mgsReleaseTurn?: () => void }).__mgsReleaseTurn?.();
       });
       // The composer clears its draft only after the dispatch response resumes,
       // which proves the late registration path has run.
@@ -1223,12 +1223,12 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         { timeout: 5_000 },
       );
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
       expect(pageErrors).toEqual([]);
     } finally {
       await page
         .evaluate(() => {
-          (window as unknown as { __wbReleaseTurn?: () => void }).__wbReleaseTurn?.();
+          (window as unknown as { __mgsReleaseTurn?: () => void }).__mgsReleaseTurn?.();
         })
         .catch(() => {});
       releasePlanRun();
@@ -1284,7 +1284,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -1309,11 +1309,11 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       // To cover leaving before any run can be observed, also hold the request
       // until task B is selected.
       await page.evaluateOnNewDocument((holdRequest) => {
-        const controls = window as unknown as { __wbStartTurn?: () => void; __wbReleaseTurn: () => void };
+        const controls = window as unknown as { __mgsStartTurn?: () => void; __mgsReleaseTurn: () => void };
         const originalFetch = window.fetch.bind(window);
         let holdingTurn = true;
         let releaseTurn: (() => void) | null = null;
-        controls.__wbReleaseTurn = () => {
+        controls.__mgsReleaseTurn = () => {
           holdingTurn = false;
           releaseTurn?.();
         };
@@ -1324,7 +1324,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           const isTurn = method === "POST" && /^\/api\/tasks\/[^/]+\/turns$/.test(pathname);
           if (isTurn && holdRequest) {
             await new Promise<void>((resolve) => {
-              controls.__wbStartTurn = () => resolve();
+              controls.__mgsStartTurn = () => resolve();
             });
           }
           const response = await originalFetch(input, init);
@@ -1342,27 +1342,27 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.waitForSelector(`[data-testid="sidebar-task-${otherTask.id}"]`, { timeout: 10_000 });
       await page.click(`[data-testid="sidebar-task-${planTask.id}"]`);
       await page.waitForSelector('[data-testid="toggle-right-panel-btn"]', { timeout: 10_000 });
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       await page.type('[data-testid="composer-input"]', "/plan 更新已有任务的技术方案");
       await page.click('[data-testid="composer-send-btn"]');
       if (navigate === "before") {
         await page.waitForFunction(
-          () => typeof (window as unknown as { __wbStartTurn?: () => void }).__wbStartTurn === "function",
+          () => typeof (window as unknown as { __mgsStartTurn?: () => void }).__mgsStartTurn === "function",
           { timeout: 10_000 },
         );
         expect(await page.$('[data-testid="header-plan-pill"]')).toBeNull();
       } else {
         await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
       }
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Switch away while the Plan run is still gated. Task A finishes in the
       // background; its abandoned observation must not open the panel later.
       await page.click(`[data-testid="sidebar-task-${otherTask.id}"]`);
       await page.waitForFunction(
         (title) =>
-          [...document.querySelectorAll('[data-testid="wb-center-stage"] header button')].some(
+          [...document.querySelectorAll('[data-testid="mgs-center-stage"] header button')].some(
             (button) => button.textContent?.trim() === title,
           ),
         { timeout: 10_000 },
@@ -1370,7 +1370,7 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       );
       if (navigate === "before") {
         await page.evaluate(() => {
-          (window as unknown as { __wbStartTurn: () => void }).__wbStartTurn();
+          (window as unknown as { __mgsStartTurn: () => void }).__mgsStartTurn();
         });
       }
       releasePlanRun();
@@ -1381,17 +1381,17 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.click(`[data-testid="sidebar-task-${planTask.id}"]`);
       await page.waitForFunction(
         (title) =>
-          [...document.querySelectorAll('[data-testid="wb-center-stage"] header button')].some(
+          [...document.querySelectorAll('[data-testid="mgs-center-stage"] header button')].some(
             (button) => button.textContent?.trim() === title,
           ),
         { timeout: 10_000 },
         "计划任务 A",
       );
       await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       await page.evaluate(() => {
-        (window as unknown as { __wbReleaseTurn?: () => void }).__wbReleaseTurn?.();
+        (window as unknown as { __mgsReleaseTurn?: () => void }).__mgsReleaseTurn?.();
       });
       // Wait for the composer to process the delayed response.
       await page.waitForFunction(
@@ -1399,13 +1399,13 @@ describe("Workbench v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         { timeout: 5_000 },
       );
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      expect(await page.$eval("#wb-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
       expect(await page.$eval('[data-testid="toggle-right-panel-btn"]', (button) => button.getAttribute("aria-expanded"))).toBe("false");
       expect(pageErrors).toEqual([]);
     } finally {
       await page
         .evaluate(() => {
-          (window as unknown as { __wbReleaseTurn?: () => void }).__wbReleaseTurn?.();
+          (window as unknown as { __mgsReleaseTurn?: () => void }).__mgsReleaseTurn?.();
         })
         .catch(() => {});
       releasePlanRun();

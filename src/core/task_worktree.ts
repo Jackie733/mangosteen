@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withCodeRootLock } from "./code_lock.ts";
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import { atomicWriteBuffer, atomicWriteFile, canonicalRoot, readBoundedText, resolveSafePath } from "./fs.ts";
 import {
   countCommitsBetween,
@@ -57,8 +57,8 @@ export interface WorktreeFileOverlap {
 }
 
 function resolveHubBaseDir(): string {
-  const custom = process.env.WORKBENCH_HUB_DIR?.trim();
-  return custom ? path.resolve(custom) : path.join(os.homedir(), ".workbench-hub");
+  const custom = process.env.MANGOSTEEN_HUB_DIR?.trim();
+  return custom ? path.resolve(custom) : path.join(os.homedir(), ".mangosteen-hub");
 }
 
 export function taskWorktreesRootDir(): string {
@@ -126,7 +126,7 @@ function copyGitIgnoredConfigs(base: string, wtPath: string, projectMeta: Projec
   const candidates: string[] = [];
   for (const spec of specs) {
     const rel = spec.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
-    if (!rel || rel.includes("..") || rel.startsWith(".git") || rel.startsWith(".workbench")) continue;
+    if (!rel || rel.includes("..") || rel.startsWith(".git") || rel.startsWith(".mangosteen")) continue;
     try {
       const full = resolveSafePath(base, rel);
       if (!fs.existsSync(full)) continue;
@@ -179,8 +179,8 @@ async function runSetupScript(
       cwd: wtPath,
       env: {
         ...process.env,
-        WORKBENCH_PROJECT_ROOT: projectRoot,
-        WORKBENCH_WORKTREE_PATH: wtPath,
+        MANGOSTEEN_PROJECT_ROOT: projectRoot,
+        MANGOSTEEN_WORKTREE_PATH: wtPath,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -229,8 +229,8 @@ function ensureLocalWorktreeExclude(wtPath: string): void {
     const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf8") : "";
     const lines = existing.split(/\r?\n/).map((l) => l.trim());
     const additions: string[] = [];
-    if (!lines.includes("/.workbench/") && !lines.includes(".workbench/")) additions.push("/.workbench/");
-    if (!lines.includes("/.omp/workbench/")) additions.push("/.omp/workbench/");
+    if (!lines.includes("/.mangosteen/") && !lines.includes(".mangosteen/")) additions.push("/.mangosteen/");
+    if (!lines.includes("/.omp/mangosteen/")) additions.push("/.omp/mangosteen/");
     if (additions.length > 0) {
       const next = `${existing}${existing.endsWith("\n") || existing.length === 0 ? "" : "\n"}${additions.join("\n")}\n`;
       atomicWriteFile(excludePath, next);
@@ -338,7 +338,7 @@ export async function createTaskWorktree(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      throw new WorkbenchError("execution_failed", `创建 Worktree 失败: ${sanitizeOutput(msg, 600).text}`);
+      throw new MangosteenError("execution_failed", `创建 Worktree 失败: ${sanitizeOutput(msg, 600).text}`);
     }
 
     ensureLocalWorktreeExclude(wtPath);
@@ -407,8 +407,8 @@ export function parseGitNumstat(codeRoot: string, baseHead: string | null): Task
   const touched = new Set<string>();
   try {
     const args = baseHead
-      ? ["diff", "--numstat", baseHead, "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"]
-      : ["diff", "--numstat", "HEAD", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"];
+      ? ["diff", "--numstat", baseHead, "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"]
+      : ["diff", "--numstat", "HEAD", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
     const out = gitRun(codeRoot, args);
     for (const line of out.split(/\r?\n/)) {
       if (!line.trim()) continue;
@@ -428,7 +428,7 @@ export function parseGitNumstat(codeRoot: string, baseHead: string | null): Task
   try {
     const untracked = execFileSync(
       "git",
-      ["-C", codeRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"],
+      ["-C", codeRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"],
       { stdio: ["ignore", "pipe", "ignore"] },
     )
       .toString("utf8")
@@ -465,8 +465,8 @@ export async function parseGitNumstatAsync(
   let deletions = 0;
   const touched = new Set<string>();
   const numstatArgs = baseHead
-    ? ["diff", "--numstat", baseHead, "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"]
-    : ["diff", "--numstat", "HEAD", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"];
+    ? ["diff", "--numstat", baseHead, "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"]
+    : ["diff", "--numstat", "HEAD", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
   const untrackedArgs = [
     "ls-files",
     "--others",
@@ -474,8 +474,8 @@ export async function parseGitNumstatAsync(
     "-z",
     "--",
     ".",
-    ":(exclude).workbench",
-    ":(exclude).omp/workbench",
+    ":(exclude).mangosteen",
+    ":(exclude).omp/mangosteen",
   ];
 
   const [numstatRes, untrackedRes] = await Promise.all([
@@ -664,7 +664,7 @@ async function listTaskOverlapFilesFast(projectRoot: string, taskId: string): Pr
   const [headRes, baseRes, statusRes] = await Promise.all([
     execGit(codeRoot, ["rev-parse", "--verify", "HEAD"]).catch(() => null),
     baseRef ? execGit(codeRoot, ["rev-parse", "--verify", baseRef]).catch(() => null) : Promise.resolve(null),
-    execGit(codeRoot, ["status", "--porcelain", "-uall", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"]).catch(
+    execGit(codeRoot, ["status", "--porcelain", "-uall", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"]).catch(
       () => null,
     ),
   ]);
@@ -698,8 +698,8 @@ async function listTaskOverlapFilesFast(projectRoot: string, taskId: string): Pr
 
   const baseHead = await taskComparisonBaseAsync(codeRoot, wt);
   const diffArgs = baseHead
-    ? ["diff", "--name-only", baseHead, "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"]
-    : ["diff", "--name-only", "HEAD", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"];
+    ? ["diff", "--name-only", baseHead, "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"]
+    : ["diff", "--name-only", "HEAD", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
   const untrackedArgs = [
     "ls-files",
     "--others",
@@ -707,8 +707,8 @@ async function listTaskOverlapFilesFast(projectRoot: string, taskId: string): Pr
     "-z",
     "--",
     ".",
-    ":(exclude).workbench",
-    ":(exclude).omp/workbench",
+    ":(exclude).mangosteen",
+    ":(exclude).omp/mangosteen",
   ];
 
   const [diffRes, untrackedRes] = await Promise.all([
@@ -817,7 +817,7 @@ export async function detectWorktreeFileOverlaps(
 }
 
 /**
- * Commits all non-workbench working tree edits in a task worktree as an automatic WIP checkpoint.
+ * Commits all non-mangosteen working tree edits in a task worktree as an automatic WIP checkpoint.
  * Keeps `git diff <lastReviewCommit>..HEAD` exact and enables instant one-click rollback.
  */
 export async function commitTaskWipCheckpoint(
@@ -833,7 +833,7 @@ export async function commitTaskWipCheckpoint(
   const wt = canonicalRoot(state.worktree.path);
   return withCodeRootLock(wt, "write", { kind: "worktree:wip", taskId }, () => {
     try {
-      execFileSync("git", ["-C", wt, "add", "-A", "--", ".", ":(exclude).workbench", ":(exclude).omp/workbench"], {
+      execFileSync("git", ["-C", wt, "add", "-A", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"], {
         stdio: ["ignore", "pipe", "pipe"],
         env: resolveGitCommitEnv(wt),
       });
@@ -896,10 +896,10 @@ export async function rollbackTaskToWipCheckpoint(
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
-    throw new WorkbenchError("not_found", "当前任务没有活跃的 Worktree 沙箱");
+    throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");
   }
   if (!/^[0-9a-f]{7,64}$/i.test(targetCommit)) {
-    throw new WorkbenchError("invalid_input", "无效的检查点 Commit SHA");
+    throw new MangosteenError("invalid_input", "无效的检查点 Commit SHA");
   }
   const wt = canonicalRoot(state.worktree.path);
   return withCodeRootLock(wt, "write", { kind: "worktree:rollback", taskId }, async () => {
@@ -908,12 +908,12 @@ export async function rollbackTaskToWipCheckpoint(
         stdio: ["ignore", "pipe", "pipe"],
         env: resolveGitCommitEnv(wt),
       });
-      execFileSync("git", ["-C", wt, "clean", "-fd", "-e", ".workbench", "-e", ".omp/workbench"], {
+      execFileSync("git", ["-C", wt, "clean", "-fd", "-e", ".mangosteen", "-e", ".omp/mangosteen"], {
         stdio: ["ignore", "pipe", "pipe"],
         env: resolveGitCommitEnv(wt),
       });
     } catch (err) {
-      throw new WorkbenchError("execution_failed", `回滚检查点失败: ${err instanceof Error ? err.message : String(err)}`);
+      throw new MangosteenError("execution_failed", `回滚检查点失败: ${err instanceof Error ? err.message : String(err)}`);
     }
     const head = gitRun(wt, ["rev-parse", "HEAD"]);
     const baseHead = await taskComparisonBaseAsync(wt, state.worktree);
@@ -1105,7 +1105,7 @@ export async function syncTaskWorktreeWithMain(
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
-    throw new WorkbenchError("not_found", "当前任务没有活跃的 Worktree 沙箱");
+    throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");
   }
   const wt = canonicalRoot(state.worktree.path);
   const mainHead = gitRun(base, ["rev-parse", "HEAD"]);

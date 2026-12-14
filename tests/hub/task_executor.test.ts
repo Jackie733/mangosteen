@@ -20,16 +20,16 @@ import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import type { HarnessInfo, ReasoningEffort } from "../../src/hub/types.ts";
 
 const tempDirs: string[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempGitRepo(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-v7-hub-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-v7-hub-"));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -41,8 +41,8 @@ function makeTempGitRepo(): string {
 }
 
 afterEach(() => {
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     try {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -160,7 +160,7 @@ function makeArgCaptureDriver(capture: { args?: string[]; action?: string }): Ha
   };
 }
 
-describe("Workbench v7 L1 HubExecutor", () => {
+describe("Mangosteen v7 L1 HubExecutor", () => {
   test("Plan refuses to launch when the required system sandbox is disabled", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
@@ -169,15 +169,15 @@ describe("Workbench v7 L1 HubExecutor", () => {
       initialHarnesses: [],
       driverRegistry: new RunDriverRegistry([makeNoopMockDriver()]),
     });
-    const previous = process.env.WORKBENCH_DISABLE_OS_SANDBOX;
-    process.env.WORKBENCH_DISABLE_OS_SANDBOX = "1";
+    const previous = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
+    process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
     try {
       await expect(executor.dispatchTaskTurn(repoRoot, task.id, { text: "/plan inspect app" }))
         .rejects.toThrow("所需系统沙箱不可用");
       expect(getTask(repoRoot, task.id).state.runs).toEqual([]);
     } finally {
-      if (previous === undefined) delete process.env.WORKBENCH_DISABLE_OS_SANDBOX;
-      else process.env.WORKBENCH_DISABLE_OS_SANDBOX = previous;
+      if (previous === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
+      else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = previous;
     }
   });
 
@@ -189,7 +189,7 @@ describe("Workbench v7 L1 HubExecutor", () => {
       const task = await createTask(repoRoot);
       const worktree = await createTaskWorktree(repoRoot, task.id);
       const executable = path.join(path.dirname(repoRoot), "codex");
-      const planPath = path.join(repoRoot, ".workbench", "tasks", task.id, "plan.md");
+      const planPath = path.join(repoRoot, ".mangosteen", "tasks", task.id, "plan.md");
       const useFallback = transport === "CLI fallback";
       fs.writeFileSync(executable, `#!/usr/bin/env bun
 import { createInterface } from "node:readline";
@@ -287,7 +287,7 @@ for await (const line of createInterface({ input: process.stdin })) {
             options.onReplyText(
               [
                 "发现一个高危边界问题，建议人类决定是否修复。",
-                "```workbench-review",
+                "```mangosteen-review",
                 JSON.stringify({
                   verdict: "block",
                   summary: "缺少边界校验",

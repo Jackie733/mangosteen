@@ -1,4 +1,4 @@
-# Workbench v7 核心执行与 Worktree 生命周期规范
+# Mangosteen v7 核心执行与 Worktree 生命周期规范
 
 > 状态：v7.0 实施基线。核心范式：**L1 对话驱动 + 异步后台闭环 + 透明 Checks 信号 + Worktree 4 级安全回收**。
 
@@ -51,6 +51,6 @@ flowchart TD
 
 ## 3. 交付透明化、并发治理与精准通知
 
-- **Checks 分层与全局并发队列**：每条 Check 支持 `runOnAutoCheck` 区分内循环快速检查与交付前重型回归，并支持可选 `matchPaths`（未命中改动路径时标记 `skipped` 且视为通过）；Hub 对并发执行的 `runTaskChecks` 施加全局信号量（默认并发 `1`，可通过 `WORKBENCH_CHECK_CONCURRENCY` 调整），避免多 Worktree 同时运行全量测试或 Chromium 导致假 Flaky。
+- **Checks 分层与全局并发队列**：每条 Check 支持 `runOnAutoCheck` 区分内循环快速检查与交付前重型回归，并支持可选 `matchPaths`（未命中改动路径时标记 `skipped` 且视为通过）；Hub 对并发执行的 `runTaskChecks` 施加全局信号量（默认并发 `1`，可通过 `MANGOSTEEN_CHECK_CONCURRENCY` 调整），避免多 Worktree 同时运行全量测试或 Chromium 导致假 Flaky。
 - **零官僚门禁**：项目 Checks 仅作为客观信号展示绿 / 红 / 过期 / 跳过状态，**不阻断本地合入主干或创建 PR**；交付仅守住最基础的 Git 安全性（禁止覆盖主仓库脏工作区、冲突自动中止合并、禁止路径穿越与越界符号链接）。
 - **精准人工介入通知**：仅在 4 类需要人类拍板的节点发出 `task.attention`（浏览器后台桌面通知 + 可选 Webhook 推送）：Elicitation 提问确认、运行失败或自愈耗尽、异构审查出现 `block`、以及产码与 Checks 绿灯等待交付。

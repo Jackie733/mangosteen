@@ -1,13 +1,14 @@
 {
-  "name": "workbench",
+  "name": "mangosteen",
   "version": "7.0.0",
   "description": "Conversational Async Multi-Worktree Control Plane for AI Coding Agents",
   "type": "module",
   "bin": {
-    "wb": "./src/cli/index.ts"
+    "mgs": "./src/cli/index.ts"
   },
   "scripts": {
-    "wb": "bun run src/cli/index.ts",
+    "dev": "MANGOSTEEN_DEV_WEB=1 bun run src/cli/index.ts serve",
+    "mgs": "bun run src/cli/index.ts",
     "serve": "bun run src/cli/index.ts serve",
     "deploy": "bun run scripts/deploy.ts",
     "deploy:check": "bun run scripts/check-deployment.ts",

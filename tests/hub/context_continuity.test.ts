@@ -30,16 +30,16 @@ import type { HarnessInfo } from "../../src/hub/types.ts";
 import { computeLatestContextUsage } from "../../src/web/lib/runUsage.ts";
 
 const tempDirs: string[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempGitRepo(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-m0-ctx-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-m0-ctx-"));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -88,8 +88,8 @@ async function waitForTaskIdle(executor: HubExecutor, root: string, taskId: stri
 }
 
 afterEach(() => {
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     try {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });

@@ -84,7 +84,7 @@ export function discoverProjectSkills(projectRoot: string): DiscoveredSkill[] {
 
   const projectDirs = [
     path.join(base, ".agents", "skills"),
-    path.join(base, ".workbench", "skills"),
+    path.join(base, ".mangosteen", "skills"),
     path.join(base, ".claude", "skills"),
   ];
   for (const dir of projectDirs) {

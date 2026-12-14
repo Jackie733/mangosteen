@@ -13,7 +13,7 @@ const RESOURCE_LABELS: Record<string, string> = {
   taskFiles: "工作区文件",
 };
 
-export function matchesWorkbenchQueryScope(
+export function matchesMangosteenQueryScope(
   queryKey: QueryKey,
   scope: { projectId: string | null; taskId: string | null },
 ): boolean {
@@ -48,7 +48,7 @@ export function QueryRefreshNotice({
         query.isActive() &&
         query.state.status === "error" &&
         query.state.data !== undefined &&
-        matchesWorkbenchQueryScope(query.queryKey, { projectId, taskId }),
+        matchesMangosteenQueryScope(query.queryKey, { projectId, taskId }),
     });
 
   useSyncExternalStore(

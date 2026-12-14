@@ -274,7 +274,7 @@ export function Composer({
   const currentEffort = activeTarget.reasoningEffort;
 
   const focusInput = () => {
-    document.getElementById("wb-composer-input")?.focus();
+    document.getElementById("mgs-composer-input")?.focus();
   };
 
   const handleUploadFiles = async (files: File[]) => {
@@ -292,7 +292,7 @@ export function Composer({
 
   const handleTogglePlanPrefix = () => {
     if (taskClosed) return;
-    const inputEl = document.getElementById("wb-composer-input") as HTMLTextAreaElement | null;
+    const inputEl = document.getElementById("mgs-composer-input") as HTMLTextAreaElement | null;
     const prevText = draft.text;
     const nextText = togglePlanCommandPrefix(prevText);
     const prevPos = inputEl?.selectionEnd ?? prevText.length;
@@ -300,7 +300,7 @@ export function Composer({
     patchDraft(draftKey, { text: nextText });
     setSlashQuery(null);
     window.requestAnimationFrame(() => {
-      const el = document.getElementById("wb-composer-input") as HTMLTextAreaElement | null;
+      const el = document.getElementById("mgs-composer-input") as HTMLTextAreaElement | null;
       if (!el) return;
       el.focus();
       el.setSelectionRange(nextPos, nextPos);
@@ -591,7 +591,7 @@ export function Composer({
 
         {/* coss UI Composer Surface */}
         <UiComposer
-          data-testid="wb-composer"
+          data-testid="mgs-composer"
           value={draft.text}
           onValueChange={onTextChange}
           disabled={taskClosed}
@@ -619,7 +619,7 @@ export function Composer({
 
           {/* Layer 2: coss ScrollArea Auto-growing Textarea */}
           <ComposerInput
-            id="wb-composer-input"
+            id="mgs-composer-input"
             data-testid="composer-input"
             rows={2}
             placeholder={

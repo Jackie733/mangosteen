@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 
 export const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
@@ -46,14 +46,14 @@ export function assertSafeExtensionKeys(
 ): void {
   for (const key of Object.keys(obj)) {
     if (FORBIDDEN_EXTENSION_KEYS.has(key) || !isSafeText(key, maxKeyBytes)) {
-      throw new WorkbenchError(errorCode, `${label} 包含非法字段名`);
+      throw new MangosteenError(errorCode, `${label} 包含非法字段名`);
     }
   }
 }
 
 export function assertTaskId(id: string): string {
   if (typeof id !== "string" || !TASK_ID_RE.test(id)) {
-    throw new WorkbenchError("invalid_input", `无效的任务编号: ${String(id)}`);
+    throw new MangosteenError("invalid_input", `无效的任务编号: ${String(id)}`);
   }
   return id;
 }

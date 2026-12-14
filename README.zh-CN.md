@@ -1,12 +1,12 @@
 [English](README.md) | **简体中文**
 
-# Workbench — 本地优先的智能体开发环境 ADE（v7.0）
+# Mangosteen — 本地优先的智能体开发环境 ADE（v7.0）
 
 单机、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。帮助开发者在一个极简三栏 Web 工作台内，并行统筹**多个本地 Git 项目**与**多份 Coding Agent CLI 算力（Codex、QoderCN、OpenCode、AGY、OMP）**。
 
 告别满屏终端窗口和重型工单状态机：每个 **Task** 默认独占 1 个隔离 **Git Worktree** + 1 条统一**主对话流** + 可选 `plan.md` + 透明 Checks 信号与异构代码审查，随时查看 Diff、批注修复并一键合入主干或提交 GitHub / Gitee PR。
 
-仓库：[Jackie733/workbench](https://github.com/Jackie733/workbench)
+仓库：[Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
 
 ---
 
@@ -20,7 +20,7 @@
 2. **多 CLI 算力统筹与跨引擎无缝接力**
    - 自动探测本机 `codex`、`qodercn`、`opencode`、`agy`、`omp` 与模型目录，支持全局模型可见性管理、模型收藏以及按项目记忆最近使用模型。
    - **同订阅池并发提醒**：Composer 模型选择器实时标注各订阅池当前并发运行数，多任务并行时方便错峰分流、降低限流与排队耗时。
-   - **WB-26 双层会话交接**：同引擎优先复用 CLI 原生会话；跨引擎切换或失败重试时自动合成有界 `handoff.md`，上下文不中断。
+   - **双层会话交接**：同引擎优先复用 CLI 原生会话；跨引擎切换或失败重试时自动合成有界 `handoff.md`，上下文不中断。
 
 3. **Worktree 4 级安全回收 + 多任务冲突雷达**
    - **交付即刻清理**（并自动快进无改动的兄弟 Worktree）、**关闭/删除净脏分流保护**、**空闲零改动自动回收**（默认 24h，续聊自动无缝重建）、以及 **WIP 检查点与一键回滚**。
@@ -28,7 +28,7 @@
 
 4. **分层透明 Checks 与全局检查并发队列**
    - 项目 Checks 与异构 Review 只提供客观的绿 / 红 / 过期 / 跳过信号，绝不阻断开发者自主交付。
-   - 支持 **L1 快速自动检查**（`runOnAutoCheck: true`）与 **L2 交付前重型回归**（`runOnAutoCheck: false`）分层、可选 **`matchPaths` 路径触发规则**（未改动对应路径自动跳过），并内置 **Hub 级全局 Check 并发队列**（默认 `WORKBENCH_CHECK_CONCURRENCY=1`），彻底避免多 Worktree 同时跑测试/Chromium 打爆本机算力。
+   - 支持 **L1 快速自动检查**（`runOnAutoCheck: true`）与 **L2 交付前重型回归**（`runOnAutoCheck: false`）分层、可选 **`matchPaths` 路径触发规则**（未改动对应路径自动跳过），并内置 **Hub 级全局 Check 并发队列**（默认 `MANGOSTEEN_CHECK_CONCURRENCY=1`），彻底避免多 Worktree 同时跑测试/Chromium 打爆本机算力。
    - 支持最多 2 轮**有界自愈**（第 2 轮自动新会话破局），以及带动态端口分配与空闲回收的一键**沙箱预览**。
 
 5. **低摩擦代码审查与一键交付**
@@ -37,7 +37,7 @@
    - **一键交付**：本地 Squash 合入主干、创建/同步 GitHub 或 Gitee PR、同步最新主干与 WIP 回滚。
 
 6. **Anywhere ADE：常驻 Hub、局域网鉴权与精准推送**
-   - 以用户级后台服务常驻运行（`wb start` / `wb open`，默认 `127.0.0.1:4318`），支持显式开启带密码鉴权的局域网访问（`wb service install --host 0.0.0.0` + `wb service password`）。
+   - 以用户级后台服务常驻运行（`mgs open` / `mgs start`，默认 `127.0.0.1:4318`），支持显式开启带密码鉴权的局域网访问（`mgs service install --host 0.0.0.0`）。
    - **精准人工介入通知闭环**：支持浏览器后台桌面通知 + 远端 **Webhook 推送**（自动兼容飞书 / 钉钉 / 企业微信 / Slack / Discord / 通用 JSON，附带直达任务链接 `/?project=...&task=...`），仅在提问确认、自愈耗尽/失败、审查阻塞或检查通过待交付时推送。
 
 ---
@@ -49,33 +49,28 @@
 准备 Git、当前稳定版 Bun 与固定位置的源码目录，在仓库根目录执行：
 
 ```sh
-bun run deploy --port 4318
-wb service status
-# 按需初始化本地项目
-wb --root /absolute/path/to/project init
-bun run deploy:check --url http://127.0.0.1:4318 --root /absolute/path/to/project
-wb open
+bun run deploy
+mgs open
 ```
 
-macOS 使用 LaunchAgent，Linux/WSL2 使用 systemd 用户服务。服务默认仅监听 `127.0.0.1`，直接复用当前用户的 Agent CLI 与认证状态。
+macOS 使用 LaunchAgent，Linux/WSL2 使用 systemd 用户服务（默认监听 `127.0.0.1:4318`，直接复用当前用户的 Agent CLI 与认证状态）。打开 Web 后直接在左侧栏添加本地 Git 项目即可，随时可运行 `mgs status` 或 `mgs check` 验证服务健康状态。
 
 需要从局域网或 Tailscale 其他设备（含手机/平板）访问时：
 
 ```sh
-wb service install --port 4318 --host 0.0.0.0
-wb service password
+mgs service install --host 0.0.0.0
 ```
 
-非 loopback 客户端必须输入访问密码登录（密码以 scrypt 哈希保存在 `~/.workbench-hub/auth.json`，权限 `0600`）。
+首次非 loopback 安装会自动生成并在终端打印访问密码（密码以 scrypt 哈希保存在 `~/.mangosteen-hub/auth.json`，权限 `0600`）；后续如需重置密码再运行 `mgs service password`。
 
 ### 2. 本地前台开发
 
 ```sh
 bun install
-WORKBENCH_DEV_WEB=1 bun run serve --hub --host 127.0.0.1 --port 4318 --root "$PWD"
+bun run dev
 ```
 
-注意：不要在同一套安装上同时运行前台 Hub 与托管后台服务。
+`bun run dev` 会开启 `MANGOSTEEN_DEV_WEB=1` 并在 `127.0.0.1:4318` 前台启动多项目 Hub。注意：不要在同一套安装上同时运行前台 Hub 与托管后台服务。
 
 ### 3. 类型检查与测试
 
@@ -104,6 +99,6 @@ bun run test               # 完整隔离回归
 
 ## 运行与安全边界
 
-- **本地数据策略**：业务状态落在各仓库 `.workbench/`（默认通过 `.git/info/exclude` 保持仓库干净）；全局项目列表、隔离 Worktree、暂存附件与统计数据存于 `~/.workbench-hub/`。
+- **本地数据策略**：业务状态落在各仓库 `.mangosteen/`（默认通过 `.git/info/exclude` 保持仓库干净）；全局项目列表、隔离 Worktree、暂存附件与统计数据存于 `~/.mangosteen-hub/`。
 - **可控子进程**：每个外部 CLI 子进程独立成进程组（`-pgid`），支持一键彻底终止无残留孤儿进程。
 - **Git 安全底线**：合入主干前强制校验主仓无脏改动、冲突自动中止回退、严禁路径穿越与越界符号链接，非强制模式绝不静默丢弃含未合并改动的 Worktree。

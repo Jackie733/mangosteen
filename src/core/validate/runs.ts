@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 import {
   AGENT_ACTIONS,
   RUN_FAILURE_CATEGORIES,
@@ -40,7 +40,7 @@ export function isFiniteNonNeg(v: unknown): v is number {
 }
 
 function validateRunTokenUsage(raw: unknown): RunTokenUsage {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "agentRun.usage 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "agentRun.usage 必须是对象");
   assertSafeExtensionKeys(raw, "agentRun.usage");
   if (
     !isSafeInt(raw.inputTokens, 0) ||
@@ -51,13 +51,13 @@ function validateRunTokenUsage(raw: unknown): RunTokenUsage {
     !isSafeInt(raw.reasoningTokens, 0) ||
     !isSafeInt(raw.totalTokens, 0)
   ) {
-    throw new WorkbenchError("corrupt_record", "agentRun.usage 数值损坏");
+    throw new MangosteenError("corrupt_record", "agentRun.usage 数值损坏");
   }
   return raw as unknown as RunTokenUsage;
 }
 
 function validateRunCostSummary(raw: unknown): RunCostSummary {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "agentRun.cost 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "agentRun.cost 必须是对象");
   assertSafeExtensionKeys(raw, "agentRun.cost");
   if (
     !isFiniteNonNeg(raw.apiCostUsd) ||
@@ -67,13 +67,13 @@ function validateRunCostSummary(raw: unknown): RunCostSummary {
     !isSafeText(raw.quotaPool, 128) ||
     raw.currency !== "USD"
   ) {
-    throw new WorkbenchError("corrupt_record", "agentRun.cost 数值或枚举损坏");
+    throw new MangosteenError("corrupt_record", "agentRun.cost 数值或枚举损坏");
   }
   return raw as unknown as RunCostSummary;
 }
 
 export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "agentRun 记录必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "agentRun 记录必须是对象");
   assertSafeExtensionKeys(raw, "agentRun");
   if (
     typeof raw.id !== "string" ||
@@ -120,7 +120,7 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
         raw.healthWarnings.length > 20 ||
         raw.healthWarnings.some((w) => !isSafeText(w, 300))))
   ) {
-    throw new WorkbenchError("corrupt_record", "agentRun 记录损坏");
+    throw new MangosteenError("corrupt_record", "agentRun 记录损坏");
   }
   if (raw.usage !== undefined) validateRunTokenUsage(raw.usage);
   if (raw.cost !== undefined) validateRunCostSummary(raw.cost);
@@ -129,13 +129,13 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
 
 export function validateProviderSessions(raw: unknown): Record<string, ProviderSessionCursor> {
   if (!isRecord(raw)) {
-    throw new WorkbenchError("corrupt_record", "providerSessions 必须是对象");
+    throw new MangosteenError("corrupt_record", "providerSessions 必须是对象");
   }
   assertSafeExtensionKeys(raw, "providerSessions", "corrupt_record", 260);
   const out: Record<string, ProviderSessionCursor> = {};
   for (const [key, entry] of Object.entries(raw)) {
     if (!isRecord(entry)) {
-      throw new WorkbenchError("corrupt_record", `providerSessions[${key}] 必须是对象`);
+      throw new MangosteenError("corrupt_record", `providerSessions[${key}] 必须是对象`);
     }
     assertSafeExtensionKeys(entry, `providerSessions[${key}]`);
     if (
@@ -159,7 +159,7 @@ export function validateProviderSessions(raw: unknown): Record<string, ProviderS
         entry.lastSyncedMode !== "auto" &&
         entry.lastSyncedMode !== "plan")
     ) {
-      throw new WorkbenchError("corrupt_record", `providerSessions[${key}] 字段损坏`);
+      throw new MangosteenError("corrupt_record", `providerSessions[${key}] 字段损坏`);
     }
     out[key] = entry as unknown as ProviderSessionCursor;
   }

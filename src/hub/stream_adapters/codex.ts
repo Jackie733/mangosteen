@@ -5,7 +5,7 @@ import {
   emptyResult,
   errorLineResult,
   extractTouchedFiles,
-  extractWbCommand,
+  extractMgsCommand,
   normalizeUsageOpenAi,
   parseJsonEventLine,
   rawLineResult,
@@ -44,17 +44,17 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
       const turn = Math.max(1, this.turnIndex);
       if (itemType === "command_execution") {
         const command = typeof item.command === "string" ? item.command : "";
-        const wbCommand = extractWbCommand("bash", { command });
+        const mgsCommand = extractMgsCommand("bash", { command });
         return {
           events: [
             buildToolStartEvent({
               turnIndex: turn,
               callId,
               toolName: "exec",
-              category: wbCommand ? "wb_cli" : "bash",
+              category: mgsCommand ? "mgs_cli" : "bash",
               summary: command.replace(/\s+/g, " ").trim().slice(0, 90),
               rawInput: { command },
-              wbCommand,
+              mgsCommand,
             }),
           ],
           displayText: "",
@@ -64,18 +64,18 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
       if (itemType === "mcp_tool_call") {
         const toolName = typeof item.tool === "string" ? item.tool : typeof item.name === "string" ? item.name : "mcp_tool";
         const rawInput = item.arguments ?? item.input;
-        const wbCommand = extractWbCommand(toolName, rawInput);
+        const mgsCommand = extractMgsCommand(toolName, rawInput);
         return {
           events: [
             buildToolStartEvent({
               turnIndex: turn,
               callId,
               toolName,
-              category: wbCommand ? "wb_cli" : "mcp",
+              category: mgsCommand ? "mgs_cli" : "mcp",
               summary: summarizeToolInput(rawInput),
               rawInput,
               files: extractTouchedFiles(toolName, rawInput).all,
-              wbCommand,
+              mgsCommand,
             }),
           ],
           displayText: "",
@@ -109,12 +109,12 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
         const command = typeof item.command === "string" ? item.command : "";
         const rawOut = typeof item.aggregated_output === "string" ? item.aggregated_output : typeof item.output === "string" ? item.output : "";
         const exitCode = typeof item.exit_code === "number" ? item.exit_code : null;
-        const wbCommand = extractWbCommand("bash", { command });
-        const category = wbCommand ? "wb_cli" : "bash";
+        const mgsCommand = extractMgsCommand("bash", { command });
+        const category = mgsCommand ? "mgs_cli" : "bash";
         const summary = command.replace(/\s+/g, " ").trim().slice(0, 90);
         const events: PartialTraceEvent[] = [];
         if (startedAt === undefined) {
-          events.push(buildToolStartEvent({ turnIndex: turn, callId, toolName: "exec", category, summary, rawInput: { command }, wbCommand }));
+          events.push(buildToolStartEvent({ turnIndex: turn, callId, toolName: "exec", category, summary, rawInput: { command }, mgsCommand }));
         }
         events.push(
           buildToolEndEvent({
@@ -127,7 +127,7 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
             isError: exitCode !== null && exitCode !== 0,
             exitCode,
             durationMs,
-            wbCommand,
+            mgsCommand,
           }),
         );
         const statusTxt = exitCode === 0 || exitCode === null ? "succeeded" : `exited ${exitCode}`;
@@ -156,20 +156,20 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
       if (itemType === "mcp_tool_call") {
         const toolName = typeof item.tool === "string" ? item.tool : typeof item.name === "string" ? item.name : "mcp_tool";
         const rawInput = item.arguments ?? item.input;
-        const wbCommand = extractWbCommand(toolName, rawInput);
+        const mgsCommand = extractMgsCommand(toolName, rawInput);
         return {
           events: [
             buildToolEndEvent({
               turnIndex: turn,
               callId,
               toolName,
-              category: wbCommand ? "wb_cli" : "mcp",
+              category: mgsCommand ? "mgs_cli" : "mcp",
               summary: summarizeToolInput(rawInput),
               rawOutput: item.result ?? item.output ?? item.error,
               isError: Boolean(item.error) || item.status === "failed",
               durationMs,
               files: extractTouchedFiles(toolName, rawInput).all,
-              wbCommand,
+              mgsCommand,
             }),
           ],
           displayText: `🔧 调用工具: ${toolName}\n`,

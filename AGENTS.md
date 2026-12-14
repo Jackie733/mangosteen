@@ -2,11 +2,11 @@
 
 ## Project Overview
 
-Workbench v7 is a single-machine, multi-project **Conversational Async Worktree Control Plane** coordinating coding-agent CLIs (`codex`, `qodercn`, `opencode`, `agy`, `omp`) across isolated Git worktrees. Each task owns a single unified conversation stream and a dedicated worktree; project checks and heterogeneous reviews surface as transparent signals rather than hard blocking gates.
+Mangosteen v7 is a single-machine, multi-project **Conversational Async Worktree Control Plane** coordinating coding-agent CLIs (`codex`, `qodercn`, `opencode`, `agy`, `omp`) across isolated Git worktrees. Each task owns a single unified conversation stream and a dedicated worktree; project checks and heterogeneous reviews surface as transparent signals rather than hard blocking gates.
 
 ## Architecture & Data Flow
 
-- **Project state lives on disk (Schema v7).** Each repo owns `.workbench/project.json` (routing, automation, checks, worktree config) and `.workbench/tasks/task-*/` (`task.json`, optional `plan.md`, `handoff.md`, `attachments/`, `checks/`, and `runs/`). `~/.workbench-hub/` holds the cross-project registry, worktrees, and telemetry.
+- **Project state lives on disk (Schema v7).** Each repo owns `.mangosteen/project.json` (routing, automation, checks, worktree config) and `.mangosteen/tasks/task-*/` (`task.json`, optional `plan.md`, `handoff.md`, `attachments/`, `checks/`, and `runs/`). `~/.mangosteen-hub/` holds the cross-project registry, worktrees, and telemetry.
 - **All transports share the domain engine.** CLI and HTTP handlers call `src/core/engine.ts` (`task_store.ts`, `task_engine.ts`, `task_worktree.ts`, `task_delivery.ts`, `skills.ts`). Keep state transitions, worktree lifecycle rules, and delivery safety checks in `src/core/`, not in routes or React components.
 - **Browser sync.** Mutations call the project API handler, core validates and persists under a project lock, and the server broadcasts WebSocket updates. The browser invalidates TanStack Query caches and refetches; live streaming deltas/traces update `streamStore` directly with timestamp guards.
 
@@ -14,14 +14,15 @@ Workbench v7 is a single-machine, multi-project **Conversational Async Worktree 
 
 - `src/core/`: v7 task contracts, atomic storage, Git/Worktree 4-level lifecycle, transparent checks/delivery, and portable `SKILL.md` discovery.
 - `src/hub/`: unified L1 `HubExecutor`, prompt builder (`prompt.ts`), multi-CLI drivers (`drivers/`, `codex_app_server.ts`), `ApprovalBroker` / `ElicitationBroker`, routing, discovery, pricing, telemetry, and sandbox preview manager.
-- `src/cli/`, `src/server/`: lean `wb` CLI (`start/stop/restart/status/open/serve/init/tasks/service`) and HTTP/WebSocket Hub server.
-- `src/web/`: React 19 client (`components/workbench/`, `queries.ts`, `stores/`). `queries.ts` owns server state; `stores/` holds UI, per-task draft, and live stream state.
+- `src/cli/`, `src/server/`: lean `mgs` CLI (`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service`) and HTTP/WebSocket Hub server.
+- `src/web/`: React 19 client (`components/mangosteen/`, `queries.ts`, `stores/`). `queries.ts` owns server state; `stores/` holds UI, per-task draft, and live stream state.
 
 ## Development Commands
 
 ```sh
 bun install
-bun run serve --hub --host 127.0.0.1 --port 4318 --root "$PWD"  # foreground Hub
+bun run dev                                                     # foreground Hub with live UI rebuild
+bun run serve                                                   # foreground Hub (127.0.0.1:4318)
 bun run typecheck                                               # strict tsc --noEmit
 bun test tests/core/task_engine.test.ts                         # focused domain tests
 bun run test:fast                                               # isolated non-browser regression
@@ -30,23 +31,23 @@ bun run test:browser                                            # parallel Chrom
 bun run test                                                    # isolated full regression
 ```
 
-There is no standalone build or lint script. The server bundles the browser entry with `Bun.build` and compiles Tailwind at startup. Set `WORKBENCH_DEV_WEB=1` for UI development. Do not start a foreground Hub alongside a managed Hub for the same installation.
+There is no standalone build or lint script. The server bundles the browser entry with `Bun.build` and compiles Tailwind at startup. Set `MANGOSTEEN_DEV_WEB=1` for UI development. Do not start a foreground Hub alongside a managed Hub for the same installation.
 
 ## Code Conventions & Common Patterns
 
 - Two-space indentation, double quotes, semicolons, camelCase functions, PascalCase types and React components.
-- Use `WorkbenchError` with stable machine-readable codes and map codes to HTTP status in `src/server/project_api/shared.ts`.
+- Use `MangosteenError` with stable machine-readable codes and map codes to HTTP status in `src/server/project_api/shared.ts`.
 - Inject services through typed factory parameters (`createProjectApiHandler(deps: ProjectApiDeps)`).
 - Keep asynchronous agent runs, cancellation (`-pgid`), turn queueing/steering, and code-root locks inside `HubExecutor`.
 
 ## Important Files
 
-- `src/cli/index.ts`: `wb` entry. `src/server/index.ts`: server composition and web bundling. `src/web/app.tsx`: React entry.
+- `src/cli/index.ts`: `mgs` entry. `src/server/index.ts`: server composition and web bundling. `src/web/app.tsx`: React entry.
 - `src/core/types.ts`, `src/core/validate.ts`, `src/core/task_store.ts`, `src/core/task_engine.ts`: check these together when changing persisted v7 shapes.
 - `docs/DESIGN.md`, `docs/FLOW.md`, `docs/DOMAIN_CONTRACT.md`: authoritative v7 architecture and workflow specifications.
 
 ## Testing & QA
 
-Use `bun:test`. During iteration, run `bun run typecheck` and affected `tests/<area>/*.test.ts` (Workbench `autoCheck` automatically runs `typecheck` and `bun run test:fast` after code-changing turns, so avoid redundantly running the full Chromium suite on every turn). Before merging/delivery, run `bun run test:fast`. For UI changes (`src/web/**`, `src/server/web_assets.ts`), scale browser verification to the change size and confirm Chromium actually ran (not skipped):
+Use `bun:test`. During iteration, run `bun run typecheck` and affected `tests/<area>/*.test.ts` (Mangosteen `autoCheck` automatically runs `typecheck` and `bun run test:fast` after code-changing turns, so avoid redundantly running the full Chromium suite on every turn). Before merging/delivery, run `bun run test:fast`. For UI changes (`src/web/**`, `src/server/web_assets.ts`), scale browser verification to the change size and confirm Chromium actually ran (not skipped):
 - Small UI tweaks (copy, styles, minor layout/component adjustments): run `bun run test:browser:smoke` (and optionally a targeted test via `bun test tests/web/<domain>_browser.test.ts -t "<pattern>"`).
 - Core UI interaction changes (`workspace_core`, `conversation_scroll`, `diff_review`, `plan`, `delivery`), asset bundling (`src/server/web_assets.ts`), or pre-merge full verification: run the affected `tests/web/*_browser.test.ts` suite(s) or full parallel `bun run test:browser`.

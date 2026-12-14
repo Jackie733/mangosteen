@@ -99,7 +99,7 @@ export async function startDaemon(options: {
   delete childEnv.INVOCATION_ID;
   delete childEnv.XPC_SERVICE_NAME;
 
-  const child = spawn("bun", args, {
+  const child = spawn(process.execPath, args, {
     cwd: path.resolve(cliEntry, "../../.."),
     detached: true,
     stdio: ["ignore", outFd, outFd],
@@ -117,7 +117,7 @@ export async function startDaemon(options: {
     await delay(80);
   }
 
-  throw new Error(`启动 Workbench Hub 后台守护进程超时，请检查日志: ${logFile}`);
+  throw new Error(`启动 Mangosteen Hub 后台守护进程超时，请检查日志: ${logFile}`);
 }
 
 export async function stopDaemon(): Promise<{ stopped: boolean; pid: number | null }> {
@@ -127,7 +127,7 @@ export async function stopDaemon(): Promise<{ stopped: boolean; pid: number | nu
     removeDaemonInfo(info.pid);
     return { stopped: false, pid: info.pid };
   }
-  const parentHubPid = Number(process.env.WORKBENCH_HUB_PID);
+  const parentHubPid = Number(process.env.MANGOSTEEN_HUB_PID);
   if (
     info.managedService === true ||
     info.pid === process.pid ||

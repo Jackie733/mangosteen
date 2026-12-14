@@ -324,7 +324,7 @@ export async function observeGitChanges(
   };
 }
 
-/** Captures an exact bounded incremental diff from `fromCommit` to the current working tree (excluding .workbench). */
+/** Captures an exact bounded incremental diff from `fromCommit` to the current working tree (excluding .mangosteen). */
 export async function observeIncrementalDiff(
   root: string,
   fromCommit: string,

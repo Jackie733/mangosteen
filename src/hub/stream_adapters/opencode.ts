@@ -7,7 +7,7 @@ import {
   emptyResult,
   errorLineResult,
   extractTouchedFiles,
-  extractWbCommand,
+  extractMgsCommand,
   formatToolDisplay,
   parseJsonEventLine,
   rawLineResult,
@@ -60,7 +60,7 @@ export class OpencodeStreamAdapter implements HarnessStreamAdapter {
       const summary = summarizeToolInput(inputObj);
       const category = classifyToolName(toolName, inputObj);
       const files = extractTouchedFiles(toolName, inputObj).all;
-      const wbCommand = extractWbCommand(toolName, inputObj);
+      const mgsCommand = extractMgsCommand(toolName, inputObj);
       const time = (state.time && typeof state.time === "object" ? state.time : null) as { start?: number; end?: number } | null;
       const durationMs =
         time && typeof time.start === "number" && typeof time.end === "number" && time.end >= time.start
@@ -69,7 +69,7 @@ export class OpencodeStreamAdapter implements HarnessStreamAdapter {
 
       return {
         events: [
-          buildToolStartEvent({ turnIndex: turn, callId, toolName, category, summary, rawInput: inputObj, files, wbCommand }),
+          buildToolStartEvent({ turnIndex: turn, callId, toolName, category, summary, rawInput: inputObj, files, mgsCommand }),
           buildToolEndEvent({
             turnIndex: turn,
             callId,
@@ -80,7 +80,7 @@ export class OpencodeStreamAdapter implements HarnessStreamAdapter {
             isError: state.status === "error" || Boolean(state.error),
             durationMs,
             files,
-            wbCommand,
+            mgsCommand,
           }),
         ],
         displayText: `${formatToolDisplay(toolName, summary)}\n`,

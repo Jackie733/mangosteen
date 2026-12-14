@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import * as net from "node:net";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 
@@ -280,7 +280,7 @@ export class PreviewManager {
     const resolvedCodeRoot = canonicalRoot(input.codeRoot);
     const cleanCommand = input.command.trim();
     if (!cleanCommand) {
-      throw new WorkbenchError("invalid_input", "项目尚未配置沙箱预览命令（worktree.previewCommand）", {
+      throw new MangosteenError("invalid_input", "项目尚未配置沙箱预览命令（worktree.previewCommand）", {
         messageKey: "preview.errCommandNotConfigured",
       });
     }
@@ -358,13 +358,13 @@ export class PreviewManager {
           entry.error = err instanceof Error ? err.message : String(err);
           this.onChange?.(toSnapshot(entry));
         }
-        throw err instanceof WorkbenchError
+        throw err instanceof MangosteenError
           ? err
-          : new WorkbenchError("execution_failed", `分配预览端口失败：${err instanceof Error ? err.message : String(err)}`);
+          : new MangosteenError("execution_failed", `分配预览端口失败：${err instanceof Error ? err.message : String(err)}`);
       }
 
       if (isCancelled()) {
-        throw new WorkbenchError("invalid_transition", "预览启动已被取消");
+        throw new MangosteenError("invalid_transition", "预览启动已被取消");
       }
 
       const child =
@@ -376,10 +376,10 @@ export class PreviewManager {
                 ...process.env,
                 PORT: String(port),
                 HOST: this.bindHost,
-                WORKBENCH_PREVIEW_PORT: String(port),
-                WORKBENCH_PREVIEW_HOST: this.bindHost,
-                WORKBENCH_ROOT: base,
-                WORKBENCH_TASK_ID: input.taskId,
+                MANGOSTEEN_PREVIEW_PORT: String(port),
+                MANGOSTEEN_PREVIEW_HOST: this.bindHost,
+                MANGOSTEEN_ROOT: base,
+                MANGOSTEEN_TASK_ID: input.taskId,
               },
             })
           : spawn("bash", ["-lc", cleanCommand], {
@@ -390,10 +390,10 @@ export class PreviewManager {
                 ...process.env,
                 PORT: String(port),
                 HOST: this.bindHost,
-                WORKBENCH_PREVIEW_PORT: String(port),
-                WORKBENCH_PREVIEW_HOST: this.bindHost,
-                WORKBENCH_ROOT: base,
-                WORKBENCH_TASK_ID: input.taskId,
+                MANGOSTEEN_PREVIEW_PORT: String(port),
+                MANGOSTEEN_PREVIEW_HOST: this.bindHost,
+                MANGOSTEEN_ROOT: base,
+                MANGOSTEEN_TASK_ID: input.taskId,
               },
             });
 
@@ -404,7 +404,7 @@ export class PreviewManager {
       if (isCancelled()) {
         reapProcessGroup(child.pid);
         destroyChildStreams(child);
-        throw new WorkbenchError("invalid_transition", "预览启动已被停止");
+        throw new MangosteenError("invalid_transition", "预览启动已被停止");
       }
 
       child.stdout?.on("data", (buf: Buffer) => {
@@ -444,7 +444,7 @@ export class PreviewManager {
         if (isCancelled()) {
           reapProcessGroup(child.pid);
           destroyChildStreams(child);
-          throw new WorkbenchError("invalid_transition", "预览启动已被停止");
+          throw new MangosteenError("invalid_transition", "预览启动已被停止");
         }
         if (open && !entry.childExited) {
           entry.state = "running";
@@ -461,7 +461,7 @@ export class PreviewManager {
       if (isCancelled()) {
         reapProcessGroup(child.pid);
         destroyChildStreams(child);
-        throw new WorkbenchError("invalid_transition", "预览启动已被停止");
+        throw new MangosteenError("invalid_transition", "预览启动已被停止");
       }
 
       const failMsg = entry.spawnError
@@ -483,7 +483,7 @@ export class PreviewManager {
       entry.error = failMsg;
       const snap = toSnapshot(entry);
       this.onChange?.(snap);
-      throw new WorkbenchError("execution_failed", failMsg, { preview: snap });
+      throw new MangosteenError("execution_failed", failMsg, { preview: snap });
     })();
 
     entry.startingPromise = waitReady;

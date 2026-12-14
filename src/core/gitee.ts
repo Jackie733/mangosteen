@@ -1,4 +1,4 @@
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import { canonicalRoot } from "./fs.ts";
 import { getGitRemoteUrl, resolveDefaultBaseBranch } from "./git.ts";
 import { parseGitHubRepoFromRemoteUrl } from "./github.ts";
@@ -164,7 +164,7 @@ export function parseGiteeIssueRef(
 ): { ident: string; enterprise: string | null; repo: string | null } {
   const trimmed = rawRef.trim();
   if (!trimmed) {
-    throw new WorkbenchError("invalid_input", "请提供 Gitee 工作项编号或 URL", {
+    throw new MangosteenError("invalid_input", "请提供 Gitee 工作项编号或 URL", {
       messageKey: "gitee.errIssueRefRequired",
     });
   }
@@ -247,7 +247,7 @@ export function parseGiteeIssueRef(
     // Fall through to error.
   }
 
-  throw new WorkbenchError(
+  throw new MangosteenError(
     "invalid_input",
     "请输入有效的 Gitee 工作项编号（如 I8ABCD 或 #I8ABCD）或完整 Gitee 工作项 URL",
     { messageKey: "gitee.errInvalidIssueRef" },
@@ -337,7 +337,7 @@ function resolveEnterpriseToken(deps?: GiteeApiDeps): string | null {
 function requireEnterpriseToken(deps?: GiteeApiDeps): string {
   const token = resolveEnterpriseToken(deps);
   if (!token) {
-    throw new WorkbenchError("invalid_input", "请配置服务端 GITEE_ENT_MCP_ACCESS_TOKEN 企业访问令牌", {
+    throw new MangosteenError("invalid_input", "请配置服务端 GITEE_ENT_MCP_ACCESS_TOKEN 企业访问令牌", {
       messageKey: "gitee.errEnterpriseTokenMissing",
       upstreamErrorCode: "gitee_enterprise_token_missing",
     });
@@ -345,8 +345,8 @@ function requireEnterpriseToken(deps?: GiteeApiDeps): string {
   return token;
 }
 
-function invalidResponse(): WorkbenchError {
-  return new WorkbenchError("execution_failed", "Gitee 企业 API 返回了无效数据", {
+function invalidResponse(): MangosteenError {
+  return new MangosteenError("execution_failed", "Gitee 企业 API 返回了无效数据", {
     upstreamErrorCode: "gitee_enterprise_invalid_response",
   });
 }
@@ -392,7 +392,7 @@ function createTransport(token: string, deps?: GiteeApiDeps): GiteeTransport {
       const headers: Record<string, string> = {
         Accept: "application/json",
         Authorization: `Bearer ${token}`,
-        "User-Agent": "mcp-gitee-ent workbench",
+        "User-Agent": "mcp-gitee-ent mangosteen",
       };
       if (options.body !== undefined) headers["Content-Type"] = "application/json";
       response = await (deps?.fetch ?? fetch)(`${GITEE_ENTERPRISE_API_BASE}${path}${params ? `?${params}` : ""}`, {
@@ -405,7 +405,7 @@ function createTransport(token: string, deps?: GiteeApiDeps): GiteeTransport {
       text = await response.text();
     } catch (error) {
       const detail = clean(error instanceof Error ? error.message : String(error), 300);
-      throw new WorkbenchError("execution_failed", `连接 Gitee 企业 API 失败: ${detail}`, {
+      throw new MangosteenError("execution_failed", `连接 Gitee 企业 API 失败: ${detail}`, {
         upstreamErrorCode: "gitee_enterprise_network_error",
         upstreamDetail: detail,
       });
@@ -425,7 +425,7 @@ function createTransport(token: string, deps?: GiteeApiDeps): GiteeTransport {
           ? data.messages.join("; ")
           : text;
       const detail = clean(message || `HTTP ${response.status}`, 400);
-      throw new WorkbenchError("execution_failed", `Gitee 企业 API 请求失败 (${response.status}): ${detail}`, {
+      throw new MangosteenError("execution_failed", `Gitee 企业 API 请求失败 (${response.status}): ${detail}`, {
         httpStatus: response.status,
         upstreamErrorCode: "gitee_enterprise_http_error",
         upstreamStatus: response.status,
@@ -473,7 +473,7 @@ function createTransport(token: string, deps?: GiteeApiDeps): GiteeTransport {
       total = result.total_count;
       currentPage++;
     } while ((currentPage - 1) * METADATA_PAGE_SIZE < total);
-    throw new WorkbenchError("not_found", "企业访问令牌无法访问配置的 Gitee 企业空间，请检查企业标识和令牌权限", {
+    throw new MangosteenError("not_found", "企业访问令牌无法访问配置的 Gitee 企业空间，请检查企业标识和令牌权限", {
       upstreamErrorCode: "gitee_enterprise_not_accessible",
     });
   }
@@ -500,7 +500,7 @@ function createTransport(token: string, deps?: GiteeApiDeps): GiteeTransport {
       project.path_with_namespace.toLowerCase() === repo.toLowerCase(),
     );
     if (!match || !isId(match.id)) {
-      throw new WorkbenchError("not_found", `企业访问令牌无法访问仓库 ${repo}`, {
+      throw new MangosteenError("not_found", `企业访问令牌无法访问仓库 ${repo}`, {
         upstreamErrorCode: "gitee_enterprise_project_not_accessible",
       });
     }
@@ -513,7 +513,7 @@ function createTransport(token: string, deps?: GiteeApiDeps): GiteeTransport {
 function enterpriseSlug(enterprise: string | null | undefined, repo?: string | null): string {
   const slug = enterprise ? validateGiteeEnterpriseSlug(enterprise) : extractGiteeOwner(repo ? validateGiteeRepoSlug(repo) : null);
   if (!slug) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "invalid_input",
       "无法确定 Gitee 企业空间，请在项目设置中配置企业空间标识",
       { messageKey: "gitee.errMissingScope" },
@@ -551,7 +551,7 @@ export async function listGiteeImportOptions(
 function validateIds(ids: readonly number[] | undefined, field: string, allowZero: boolean): number[] | undefined {
   if (ids === undefined) return undefined;
   if (!Array.isArray(ids) || ids.some((id) => !isId(id, allowZero))) {
-    throw new WorkbenchError("invalid_input", `${field} 必须是有效的整数 ID 列表`, { field });
+    throw new MangosteenError("invalid_input", `${field} 必须是有效的整数 ID 列表`, { field });
   }
   return [...new Set(ids)];
 }
@@ -559,7 +559,7 @@ function validateIds(ids: readonly number[] | undefined, field: string, allowZer
 function pagination(value: number | undefined, fallback: number, field: string, max: number): number {
   const resolved = value ?? fallback;
   if (!isId(resolved) || resolved > max) {
-    throw new WorkbenchError("invalid_input", `${field} 必须是 1 到 ${max} 之间的整数`, { field });
+    throw new MangosteenError("invalid_input", `${field} 必须是 1 到 ${max} 之间的整数`, { field });
   }
   return resolved;
 }
@@ -614,7 +614,7 @@ export async function listGiteeIssues(
   else if (filter === "created") params.set("author_id", String(user.id));
   else if (filter === "collaborator") params.set("collaborator_ids", String(user.id));
   else if (filter === "all") params.set("only_related_me", "1");
-  else throw new WorkbenchError("invalid_input", "无效的 Gitee 工作项角色筛选");
+  else throw new MangosteenError("invalid_input", "无效的 Gitee 工作项角色筛选");
   const state = input.state ?? "active";
   if (state !== "all") params.set("state", state === "active" ? "open,progressing" : state);
   if (stateIds) params.set("issue_state_ids", stateIds.join(","));
@@ -749,7 +749,7 @@ export async function inspectGiteeEnvironment(
       remoteUrl,
       defaultBaseBranch,
       ready: false,
-      reason: "尚未配置 Gitee 企业访问令牌，请在启动 Workbench 的环境中设置 GITEE_ENT_MCP_ACCESS_TOKEN",
+      reason: "尚未配置 Gitee 企业访问令牌，请在启动 Mangosteen 的环境中设置 GITEE_ENT_MCP_ACCESS_TOKEN",
       reasonCode: "token_missing",
       reasonDetail: null,
       httpStatus: null,
@@ -783,13 +783,13 @@ export async function inspectGiteeEnvironment(
       }
     } catch (err) {
       authenticated = false;
-      if (err instanceof WorkbenchError && err.details?.upstreamErrorCode === "gitee_enterprise_http_error") {
+      if (err instanceof MangosteenError && err.details?.upstreamErrorCode === "gitee_enterprise_http_error") {
         authReasonCode = "auth_failed";
         const status = err.details.upstreamStatus ?? err.details.httpStatus;
         authHttpStatus = typeof status === "number" ? status : null;
         authReasonDetail = typeof err.details.upstreamDetail === "string" ? err.details.upstreamDetail : null;
         authReason = err.message;
-      } else if (err instanceof WorkbenchError && err.details?.upstreamErrorCode === "gitee_enterprise_network_error") {
+      } else if (err instanceof MangosteenError && err.details?.upstreamErrorCode === "gitee_enterprise_network_error") {
         authReasonCode = "network_failed";
         authReasonDetail = typeof err.details.upstreamDetail === "string" ? err.details.upstreamDetail : null;
         authReason = err.message;
@@ -872,7 +872,7 @@ export function buildGiteeReasonMessageDetails(
 
 function mapPr(raw: RawPr, repo: string): RemotePrLink {
   if (!isId(raw.id) || !isId(raw.iid)) {
-    throw new WorkbenchError("execution_failed", "Gitee 企业 PR 返回了无效的标识", {
+    throw new MangosteenError("execution_failed", "Gitee 企业 PR 返回了无效的标识", {
       messageKey: "gitee.errPrMissingNumber",
     });
   }
@@ -941,7 +941,7 @@ export async function findOpenGiteePrForBranch(
     });
     return matched ? mapPr(matched, repo) : null;
   } catch (err) {
-    if (err instanceof WorkbenchError && err.code === "invalid_input") throw err;
+    if (err instanceof MangosteenError && err.code === "invalid_input") throw err;
     return null;
   }
 }
@@ -961,7 +961,7 @@ export async function createOrUpdateGiteePr(
   const headBranch = validateGitBranchName(input.headBranch);
   const baseBranch = validateGitBranchName(input.baseBranch);
   if (headBranch === baseBranch) {
-    throw new WorkbenchError("invalid_input", `源分支与目标分支不能同为 ${baseBranch}，请先创建特性分支`, {
+    throw new MangosteenError("invalid_input", `源分支与目标分支不能同为 ${baseBranch}，请先创建特性分支`, {
       messageKey: "gitee.errSameBranch",
       messageParams: { baseBranch },
     });
@@ -969,7 +969,7 @@ export async function createOrUpdateGiteePr(
   const cleanTitle = sanitizeOutput(input.title.trim(), 240).text.replace(/[\r\n]+/g, " ").trim();
   const cleanBody = sanitizeOutput(input.body.trim(), 40_000).text;
   if (!cleanTitle) {
-    throw new WorkbenchError("invalid_input", "PR 标题不能为空", {
+    throw new MangosteenError("invalid_input", "PR 标题不能为空", {
       messageKey: "gitee.errPrTitleRequired",
     });
   }
@@ -1009,7 +1009,7 @@ export async function createOrUpdateGiteePr(
   });
   const raw = Array.isArray(created) ? created[0] : created;
   if (!raw) {
-    throw new WorkbenchError("execution_failed", "Gitee PR 已请求创建但未返回有效 PR 编号", {
+    throw new MangosteenError("execution_failed", "Gitee PR 已请求创建但未返回有效 PR 编号", {
       messageKey: "gitee.errPrMissingNumber",
     });
   }
@@ -1022,7 +1022,7 @@ export async function viewGiteePr(
 ): Promise<RemotePrLink> {
   const repo = validateGiteeRepoSlug(input.repo);
   if (!Number.isSafeInteger(input.prNumber) || input.prNumber < 1) {
-    throw new WorkbenchError("invalid_input", `无效的 PR 编号: ${input.prNumber}`, {
+    throw new MangosteenError("invalid_input", `无效的 PR 编号: ${input.prNumber}`, {
       messageKey: "gitee.errInvalidPrNumber",
       messageParams: { prNumber: String(input.prNumber) },
     });
@@ -1040,7 +1040,7 @@ export async function viewGiteePr(
   const { items } = await listPullRequests(transport, enterprise.id, projectId, null);
   const match = items.find((pr) => pr.iid === input.prNumber);
   if (!match) {
-    throw new WorkbenchError("not_found", `未找到 Gitee PR !${input.prNumber}`, {
+    throw new MangosteenError("not_found", `未找到 Gitee PR !${input.prNumber}`, {
       messageKey: "gitee.errInvalidPrNumber",
       messageParams: { prNumber: String(input.prNumber) },
     });

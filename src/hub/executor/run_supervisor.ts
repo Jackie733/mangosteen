@@ -10,7 +10,7 @@ import {
   updateTaskMeta,
   upsertTaskRun,
 } from "../../core/engine.ts";
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot, isProcessAlive, readBoundedText, readJsonlTraceIncremental } from "../../core/fs.ts";
 import {
   MAX_RUN_LOG_BYTES,
@@ -412,7 +412,7 @@ export class RunSupervisor {
         continue;
       }
       try {
-        const tasksDir = path.join(base, ".workbench", "tasks");
+        const tasksDir = path.join(base, ".mangosteen", "tasks");
         if (!fs.existsSync(tasksDir)) continue;
         for (const entry of fs.readdirSync(tasksDir, { withFileTypes: true })) {
           if (!entry.isDirectory() || !entry.name.startsWith("task-")) continue;
@@ -519,7 +519,7 @@ export class RunSupervisor {
         })
       : { spawn: driverPlan.spawn, wrapped: false };
     if (wantsHubSandbox && !sandboxed.wrapped) {
-      throw new WorkbenchError(
+      throw new MangosteenError(
         "invalid_transition",
         isPlan ? "所需系统沙箱不可用，无法运行源码只读的 Plan" : "所需系统沙箱不可用，无法安全启动 Agent",
       );
@@ -620,9 +620,9 @@ export class RunSupervisor {
           ...process.env,
           ...(driverPlan.spawn.env ?? {}),
           ...buildAgentGitGuardEnv(process.env),
-          WORKBENCH_TASK_ID: input.taskId,
-          WORKBENCH_RUN_ID: input.runId,
-          WORKBENCH_ROOT: input.base,
+          MANGOSTEEN_TASK_ID: input.taskId,
+          MANGOSTEEN_RUN_ID: input.runId,
+          MANGOSTEEN_ROOT: input.base,
         },
       });
       handle.child = child;

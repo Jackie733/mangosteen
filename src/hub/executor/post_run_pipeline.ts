@@ -62,7 +62,7 @@ export interface AttachCompletionInput {
 /**
  * Handles post-run settlement: WIP checkpointing, trace/log flush, telemetry,
  * handshake/expired-session retries, review persistence bound to the immutable
- * pre-run code snapshot, WB-26 session cursor commit, living handoff refresh,
+ * pre-run code snapshot, provider session cursor commit, living handoff refresh,
  * L1 auto-check + bounded auto-heal, memory eviction, and queued turn draining.
  */
 export class PostRunPipeline {
@@ -388,7 +388,7 @@ export class PostRunPipeline {
                 root: base,
                 taskId: opts.taskId,
                 taskTitle: reviewTaskTitle,
-                title: "Workbench · 异构审查发现阻塞项",
+                title: "Mangosteen · 异构审查发现阻塞项",
                 body: report.summary || `发现 ${report.findings?.length ?? 0} 条建议，请决定是否让主程修复`,
                 at: Date.now(),
               });
@@ -408,7 +408,7 @@ export class PostRunPipeline {
             latestMessageId = message.id;
           }
 
-          // Persist WB-26 provider session cursor with persisted monotonic dispatchSeq.
+          // Persist provider session cursor with persisted monotonic dispatchSeq.
           if (opts.action === "summarize") {
             // Intentionally skipped: one-shot runs have no conversation to sync.
           } else if (succeeded && capturedSessionId) {
@@ -438,7 +438,7 @@ export class PostRunPipeline {
               root: base,
               taskId: opts.taskId,
               taskTitle: failTaskTitle,
-              title: "Workbench · 任务运行失败",
+              title: "Mangosteen · 任务运行失败",
               body: failReason,
               at: Date.now(),
             });
@@ -516,7 +516,7 @@ export class PostRunPipeline {
                     root: base,
                     taskId: opts.taskId,
                     taskTitle: attTaskTitle,
-                    title: "Workbench · 检查未通过，需人工介入",
+                    title: "Mangosteen · 检查未通过，需人工介入",
                     body: attentionText,
                     at: Date.now(),
                   });
@@ -528,7 +528,7 @@ export class PostRunPipeline {
                     root: base,
                     taskId: opts.taskId,
                     taskTitle: readyTaskTitle,
-                    title: "Workbench · 检查已通过，待交付",
+                    title: "Mangosteen · 检查已通过，待交付",
                     body: "代码改动与项目 Checks 已全部通过，可以查看 Diff 或直接合并交付。",
                     at: Date.now(),
                   });
@@ -544,7 +544,7 @@ export class PostRunPipeline {
                 root: base,
                 taskId: opts.taskId,
                 taskTitle: readyTaskTitle,
-                title: "Workbench · 产码已完成，待审查或交付",
+                title: "Mangosteen · 产码已完成，待审查或交付",
                 body: "本轮代码改动已提交 WIP 检查点，可以查看 Diff 或触发审查。",
                 at: Date.now(),
               });

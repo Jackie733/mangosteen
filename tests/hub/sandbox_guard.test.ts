@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { buildAgentGitGuardEnv, buildLinuxBwrapArgs } from "../../src/hub/sandbox_guard.ts";
 
 test("source and shared metadata are protected after writable temp mounts", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-sandbox-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-sandbox-"));
   try {
     const task = path.join(root, "task");
     fs.mkdirSync(task);
@@ -23,7 +23,7 @@ test("source and shared metadata are protected after writable temp mounts", () =
 });
 
 test("agent Git environment preserves repository commit hooks", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-push-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-push-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
   try {
     git("init", "source");

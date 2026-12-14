@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import { createAcpDriver, createCustomAcpDriver } from "./acp_driver.ts";
 import { OPENCODE_ACP_PROFILE, QODERCN_ACP_PROFILE } from "./acp_profiles.ts";
 import { codexAppServerDriver } from "./codex_driver.ts";
@@ -37,6 +37,6 @@ export class RunDriverRegistry {
         return { driver, spawn: driver.resolveSpawn(ctx), capabilities: driver.capabilities(ctx) };
       }
     }
-    throw new WorkbenchError("invalid_input", `未找到可处理 ${ctx.target.harness} 的运行驱动`);
+    throw new MangosteenError("invalid_input", `未找到可处理 ${ctx.target.harness} 的运行驱动`);
   }
 }

@@ -298,7 +298,7 @@ export function PlanDocumentPreview({
     }
     hide();
     clearSelection();
-    document.getElementById("wb-composer-input")?.focus({ preventScroll: true });
+    document.getElementById("mgs-composer-input")?.focus({ preventScroll: true });
   };
 
   return (

@@ -85,7 +85,7 @@ export function isQuickNewTaskShortcut(event: {
 export function focusComposerInput(): void {
   if (typeof window === "undefined" || typeof document === "undefined") return;
   window.requestAnimationFrame(() => {
-    const el = document.getElementById("wb-composer-input");
+    const el = document.getElementById("mgs-composer-input");
     if (el instanceof HTMLElement) {
       el.focus();
     }

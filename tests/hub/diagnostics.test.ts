@@ -9,10 +9,10 @@ import {
   writeDiagnosticsBundle,
 } from "../../src/hub/diagnostics.ts";
 import { writeDaemonInfo, writeHubConfig } from "../../src/hub/registry.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 
 const tempDirs: string[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -21,8 +21,8 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -62,9 +62,9 @@ describe("M4 Diagnostics & Secret Scrubbing", () => {
   });
 
   test("collectDiagnostics works offline, scrubs failed run logs, excludes auth.json values, and enforces size cap", async () => {
-    const hubDir = makeTempDir("wb-diag-hub-");
-    const repoDir = makeTempDir("wb-diag-repo-");
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    const hubDir = makeTempDir("mgs-diag-hub-");
+    const repoDir = makeTempDir("mgs-diag-repo-");
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
     await initProject(repoDir, { name: "DiagRepo" });
     const task = await createTask(repoDir, { title: "Broken run" });
@@ -84,7 +84,7 @@ describe("M4 Diagnostics & Secret Scrubbing", () => {
       errorSummary: "Failed with Bearer secret_token_1234567890",
     });
 
-    const runsDir = path.join(repoDir, ".workbench", "tasks", task.id, "runs");
+    const runsDir = path.join(repoDir, ".mangosteen", "tasks", task.id, "runs");
     fs.mkdirSync(runsDir, { recursive: true });
     fs.writeFileSync(
       path.join(runsDir, `${runId}.log`),
@@ -175,9 +175,9 @@ describe("M4 Diagnostics & Secret Scrubbing", () => {
   });
 
   test("server startup in hubMode logs unclean_shutdown when stale daemon.json PID is dead", async () => {
-    const hubDir = makeTempDir("wb-unclean-hub-");
-    const repoDir = makeTempDir("wb-unclean-repo-");
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    const hubDir = makeTempDir("mgs-unclean-hub-");
+    const repoDir = makeTempDir("mgs-unclean-repo-");
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
     await initProject(repoDir);
     writeDaemonInfo({
@@ -189,7 +189,7 @@ describe("M4 Diagnostics & Secret Scrubbing", () => {
       version: "0.7.0",
     });
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoDir,
       port: 0,
       hubMode: true,

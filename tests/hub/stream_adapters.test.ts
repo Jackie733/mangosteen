@@ -8,7 +8,7 @@ import {
   classifyToolName,
   createHarnessStreamAdapter,
   extractTouchedFiles,
-  extractWbCommand,
+  extractMgsCommand,
   isUnsupportedJsonFlagError,
   stripCliNoise,
 } from "../../src/hub/stream_adapters.ts";
@@ -36,7 +36,7 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
               type: "tool_use",
               id: "call-1",
               name: "bash",
-              input: { command: "wb verify REQ-001 --all" },
+              input: { command: "mgs verify REQ-001 --all" },
             },
           ],
           usage: {
@@ -52,8 +52,8 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     const toolStart = asst.events.find((e) => e.type === "tool.start");
     expect(toolStart).toBeDefined();
     if (toolStart?.type === "tool.start") {
-      expect(toolStart.category).toBe("wb_cli");
-      expect(toolStart.wbCommand).toBe("wb verify");
+      expect(toolStart.category).toBe("mgs_cli");
+      expect(toolStart.mgsCommand).toBe("mgs verify");
     }
 
     const userToolRes = adapter.feedLine(
@@ -75,7 +75,7 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     const toolEnd = userToolRes.events.find((e) => e.type === "tool.end");
     expect(toolEnd?.type).toBe("tool.end");
     if (toolEnd?.type === "tool.end") {
-      expect(toolEnd.wbCommand).toBe("wb verify");
+      expect(toolEnd.mgsCommand).toBe("mgs verify");
       expect(toolEnd.output).toContain("PASS all checks");
     }
 
@@ -325,8 +325,8 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     expect(isUnsupportedJsonFlagError("error: invalid argument '--output-format'")).toBe(true);
     expect(isUnsupportedJsonFlagError("all tests passed")).toBe(false);
     expect(stripCliNoise('Model "foo" is not available right now; using "auto" instead.\nok')).toBe("ok");
-    expect(classifyToolName("bash", { command: "wb verify REQ-001 --all" })).toBe("wb_cli");
-    expect(extractWbCommand("bash", { command: "wb verify REQ-001 --all" })).toBe("wb verify");
+    expect(classifyToolName("bash", { command: "mgs verify REQ-001 --all" })).toBe("mgs_cli");
+    expect(extractMgsCommand("bash", { command: "mgs verify REQ-001 --all" })).toBe("mgs verify");
     expect(extractTouchedFiles("write", { file_path: "src/a.ts" }).all).toContain("src/a.ts");
   });
 
@@ -445,7 +445,7 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     );
     expect(dupToolDone.events).toEqual([]);
 
-    // Tool with CommandLine running wb verify + ERROR state
+    // Tool with CommandLine running mgs verify + ERROR state
     adapter.feedLine(
       JSON.stringify({
         event: "step_update",
@@ -455,7 +455,7 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
           state: "ACTIVE",
           step_type: "tool",
           tool_name: "run_command",
-          tool_info: { name: "run_command", parameters: { CommandLine: "wb verify REQ-001 --all" } },
+          tool_info: { name: "run_command", parameters: { CommandLine: "mgs verify REQ-001 --all" } },
         },
       }),
     );
@@ -471,7 +471,7 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
           duration_seconds: 1.1,
           tool_info: {
             name: "run_command",
-            parameters: { CommandLine: "wb verify REQ-001 --all" },
+            parameters: { CommandLine: "mgs verify REQ-001 --all" },
             error: { type: "TOOL_ERROR", message: "exit code 1" },
           },
         },
@@ -480,8 +480,8 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     const tErrEnd = toolErr.events[0];
     expect(tErrEnd?.type).toBe("tool.end");
     if (tErrEnd?.type === "tool.end") {
-      expect(tErrEnd.category).toBe("wb_cli");
-      expect(tErrEnd.wbCommand).toBe("wb verify");
+      expect(tErrEnd.category).toBe("mgs_cli");
+      expect(tErrEnd.mgsCommand).toBe("mgs verify");
       expect(tErrEnd.isError).toBe(true);
       expect(tErrEnd.output).toContain("TOOL_ERROR: exit code 1");
     }

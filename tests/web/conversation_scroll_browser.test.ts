@@ -7,12 +7,12 @@ import { withProjectWriteLock } from "../../src/core/fs.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness, FEED_VIEWPORT, makeSiblingGitRepo, readFeedDistance, readFeedScrollTop, sampleComposerMotion, seedLongConversation, waitForCompletedTaskRuns, waitForComposerSettled, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
+describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => {
   runTest("dispatches to the latest run's model while task detail is still loading", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -96,7 +96,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     });
     spawnedTargets.length = 0;
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -255,7 +255,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -358,7 +358,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
     for (let i = 0; i < 14; i++) {
       const name = `demo-skill-${String(i).padStart(2, "0")}`;
-      const dir = path.join(repoRoot, ".workbench", "skills", name);
+      const dir = path.join(repoRoot, ".mangosteen", "skills", name);
       fs.mkdirSync(dir, { recursive: true });
       fs.writeFileSync(path.join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Demo skill ${i}\n---\n\nDemo body.\n`);
     }
@@ -370,7 +370,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
       fs.writeFileSync(path.join(manyDir, `file-${String(i).padStart(2, "0")}.ts`), "export {};\n");
     }
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -453,7 +453,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     const taskA = await seedLongConversation(repoRoot, "Cached A", "SESSION-ALPHA");
     const taskB = await seedLongConversation(repoRoot, "Cached B", "SESSION-BETA");
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -535,7 +535,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
         };
       },
     };
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -632,7 +632,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
         readReplyTail: () => "",
       }),
     };
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -666,8 +666,12 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
         { timeout: 10_000 },
       );
       expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
-      // Composer reflects the busy-but-not-running state: queue hint, no stop button.
-      expect(await page.$('[data-testid="composer-stop-btn"]')).toBeNull();
+      // Composer reflects the busy-but-not-running state: queue hint and background cancel button.
+      const stopTitle = await page.$eval(
+        '[data-testid="composer-stop-btn"]',
+        (el: Element) => el.getAttribute("title") ?? "",
+      );
+      expect(stopTitle).toBe("停止后台检查/自愈");
       const placeholder = await page.$eval(
         '[data-testid="composer-input"]',
         (el: Element) => el.getAttribute("placeholder") ?? "",
@@ -748,7 +752,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
         }
       },
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -814,7 +818,11 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
         { timeout: 10_000 },
       );
       expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
-      expect(await page.$('[data-testid="composer-stop-btn"]')).toBeNull();
+      const healStopTitle = await page.$eval(
+        '[data-testid="composer-stop-btn"]',
+        (el: Element) => el.getAttribute("title") ?? "",
+      );
+      expect(healStopTitle).toBe("停止后台检查/自愈");
       const placeholder = await page.$eval(
         '[data-testid="composer-input"]',
         (el: Element) => el.getAttribute("placeholder") ?? "",
@@ -856,7 +864,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     await initProject(repoRoot);
     const task = await seedLongConversation(repoRoot, "Growing task", "GROWTH-MARKER");
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -945,7 +953,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     await initProject(repoRoot);
     const task = await seedLongConversation(repoRoot, "Shrinking task", "SHRINK-MARKER");
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -1009,7 +1017,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
     await initProject(repoRoot);
     const task = await seedLongConversation(repoRoot, "Resize task", "RESIZE-MARKER");
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -1177,7 +1185,7 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
       ],
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -1377,13 +1385,13 @@ describe("Workbench v7 Browser E2E — Conversation, Composer & Scroll", () => {
       await effortButtonShows("medium");
 
       const knownTaskIds = new Set(
-        fs.readdirSync(path.join(repoRoot, ".workbench", "tasks")).filter((name) => name.startsWith("task-")),
+        fs.readdirSync(path.join(repoRoot, ".mangosteen", "tasks")).filter((name) => name.startsWith("task-")),
       );
       await page.type('[data-testid="composer-input"]', "新任务沿用项目内最新切换的模型");
       await page.click('[data-testid="composer-send-btn"]');
       await waitForCompletedTaskRuns(repoRoot, 4);
       const newestTaskId = fs
-        .readdirSync(path.join(repoRoot, ".workbench", "tasks"))
+        .readdirSync(path.join(repoRoot, ".mangosteen", "tasks"))
         .filter((name) => name.startsWith("task-"))
         .find((name) => !knownTaskIds.has(name));
       expect(newestTaskId).toBeDefined();

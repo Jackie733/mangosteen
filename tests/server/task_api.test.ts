@@ -10,20 +10,20 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { registerHubProject } from "../../src/hub/registry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
 const tempDirs: string[] = [];
-const handles: WorkbenchServerHandle[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const handles: MangosteenServerHandle[] = [];
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempGitRepo(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-v7-srv-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-v7-srv-"));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -36,8 +36,8 @@ function makeTempGitRepo(): string {
 
 afterEach(() => {
   while (handles.length > 0) handles.pop()!.stop();
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     try {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -47,7 +47,7 @@ afterEach(() => {
   }
 });
 
-describe("Workbench v7 Server Task API", () => {
+describe("Mangosteen v7 Server Task API", () => {
   test("serves registered projects on the first request while startup harness discovery is pending", async () => {
     const repoRoot = makeTempGitRepo();
     const secondRoot = path.join(path.dirname(repoRoot), "second");
@@ -65,7 +65,7 @@ describe("Workbench v7 Server Task API", () => {
     });
 
     try {
-      const server = await startWorkbenchServer({
+      const server = await startMangosteenServer({
         root: repoRoot,
         port: 0,
         writeDiscovery: false,
@@ -125,7 +125,7 @@ describe("Workbench v7 Server Task API", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -192,7 +192,7 @@ describe("Workbench v7 Server Task API", () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { name: "Uploads" });
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -223,7 +223,7 @@ describe("Workbench v7 Server Task API", () => {
   test("tolerates legacy project.json routing/autoReview on PATCH /api/project and strips them on save", async () => {
     const repoRoot = makeTempGitRepo();
     const project = await initProject(repoRoot, { name: "LegacyPatch" });
-    const projectFile = path.join(repoRoot, ".workbench", "project.json");
+    const projectFile = path.join(repoRoot, ".mangosteen", "project.json");
     fs.writeFileSync(
       projectFile,
       JSON.stringify({
@@ -240,7 +240,7 @@ describe("Workbench v7 Server Task API", () => {
       initialHarnesses: [],
       driverRegistry: new RunDriverRegistry([]),
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -274,7 +274,7 @@ describe("Workbench v7 Server Task API", () => {
       initialHarnesses: [],
       driverRegistry: new RunDriverRegistry([]),
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -296,9 +296,9 @@ describe("Workbench v7 Server Task API", () => {
     expect(devPayload.currentBranch).toBe("develop");
     expect(devPayload.defaultBranch).toBe("main");
 
-    const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-v7-plain-"));
+    const plainDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-v7-plain-"));
     tempDirs.push(plainDir);
-    const plainServer = await startWorkbenchServer({
+    const plainServer = await startMangosteenServer({
       root: plainDir,
       port: 0,
       writeDiscovery: false,
@@ -319,11 +319,11 @@ describe("Workbench v7 Server Task API", () => {
     await initProject(repoRoot, { name: "Suggest", automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repoRoot, { title: "请帮我修改 v" });
     const worktree = await createTaskWorktree(repoRoot, task.id);
-    const wtPath = worktree.path ?? path.join(repoRoot, ".workbench", "worktrees", task.id);
+    const wtPath = worktree.path ?? path.join(repoRoot, ".mangosteen", "worktrees", task.id);
     fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 9;\n", "utf8");
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -355,7 +355,7 @@ describe("Workbench v7 Server Task API", () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { name: "MultiLine", automation: { autoCheck: false, autoHeal: false } });
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -366,7 +366,7 @@ describe("Workbench v7 Server Task API", () => {
 
     const task = await createTask(repoRoot, { title: "Multi line task" });
     const worktree = await createTaskWorktree(repoRoot, task.id);
-    const wtPath = worktree.path ?? path.join(repoRoot, ".workbench", "worktrees", task.id);
+    const wtPath = worktree.path ?? path.join(repoRoot, ".mangosteen", "worktrees", task.id);
     fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 11;\n", "utf8");
 
     const res = await fetch(`${server.url}/api/tasks/${task.id}/deliver/merge`, {

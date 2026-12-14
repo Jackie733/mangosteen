@@ -26,7 +26,7 @@ const serviceModule = path.resolve(import.meta.dir, "../../src/cli/service.ts");
 const ok: ServiceCommandResult = { exitCode: 0, stdout: "", stderr: "" };
 
 function tempDirectory(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-user-service-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-user-service-"));
   temporaryDirectories.push(dir);
   return fs.realpathSync(dir);
 }
@@ -44,12 +44,12 @@ function fixture(platform: "darwin" | "linux" = "darwin", extra: Partial<UserSer
   let failSession = false;
   let pid = process.pid;
   let actualPort = 0;
-  const env = { HOME: home, PATH: "/usr/bin:/bin:relative::/usr/bin", API_KEY: "must-not-be-persisted", WORKBENCH_ROOT: "/must-not-be-used" };
+  const env = { HOME: home, PATH: "/usr/bin:/bin:relative::/usr/bin", API_KEY: "must-not-be-persisted", MANGOSTEEN_ROOT: "/must-not-be-used" };
   const runCommand = async (command: string, args: string[]): Promise<ServiceCommandResult> => {
     calls.push({ command, args: [...args] });
     if (command === "git") return { ...ok, stdout: "git version test" };
     const action = command === "systemctl" ? args[1] : args[0];
-    const session = (command === "launchctl" && action === "print" && args.length === 2 && !args[1]!.includes("com.workbench")) || action === "show-environment";
+    const session = (command === "launchctl" && action === "print" && args.length === 2 && !args[1]!.includes("com.mangosteen")) || action === "show-environment";
     if (session) return failSession ? { ...ok, exitCode: 1, stderr: "session bus unavailable" } : ok;
     if (action === "print") return loaded ? { ...ok, stdout: `state = ${active ? "running" : "not running"}\n pid = ${pid}\n` } : { ...ok, exitCode: 113, stderr: "Could not find service" };
     if (action === "show") return { ...ok, stdout: `LoadState=${loaded ? "loaded" : "not-found"}\nActiveState=${active ? "active" : "inactive"}\nMainPID=${active ? pid : 0}\n` };
@@ -131,7 +131,7 @@ describe("native user service ownership and lifecycle", () => {
       const installation = f.manager.readServiceInstallation()!;
       fs.writeFileSync(path.join(f.hubDir, "hub.json"), "user projects");
       fs.writeFileSync(path.join(f.hubDir, "service.log"), "retained log");
-      const project = path.join(f.root, "project", ".workbench");
+      const project = path.join(f.root, "project", ".mangosteen");
       fs.mkdirSync(project, { recursive: true });
       fs.writeFileSync(path.join(project, "project.json"), "retained project");
       const stopped = await f.manager.controlUserService("stop");
@@ -155,7 +155,7 @@ describe("native user service ownership and lifecycle", () => {
     test(`${platform}: unknown definition and changed owned definition are never overwritten`, async () => {
       const f = fixture(platform);
       const hash = createHash("sha256").update(f.hubDir).digest("hex").slice(0, 12);
-      const target = platform === "darwin" ? path.join(f.home, "Library", "LaunchAgents", `com.workbench.hub-${hash}.plist`) : path.join(f.home, ".config", "systemd", "user", `workbench-hub-${hash}.service`);
+      const target = platform === "darwin" ? path.join(f.home, "Library", "LaunchAgents", `com.mangosteen.hub-${hash}.plist`) : path.join(f.home, ".config", "systemd", "user", `mangosteen-hub-${hash}.service`);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, "unrelated user definition");
       await expect(f.manager.installUserService({ port: await unusedPort() })).rejects.toThrow("拒绝覆盖未知服务定义");
@@ -347,7 +347,7 @@ describe("native user service ownership and lifecycle", () => {
     const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true, serverPid: process.pid, hubMode: true }) });
     try {
       fs.writeFileSync(path.join(f.hubDir, "daemon.json"), JSON.stringify({ pid: process.pid, port: server.port, url: `http://127.0.0.1:${server.port}` }));
-      await expect(f.manager.installUserService({ port: await unusedPort() })).rejects.toThrow("请先运行 wb stop");
+      await expect(f.manager.installUserService({ port: await unusedPort() })).rejects.toThrow("请先运行 mgs stop");
       expect(f.manager.readServiceInstallation()).toBeNull();
     } finally { server.stop(true); }
   });
@@ -460,13 +460,13 @@ describe("native user service ownership and lifecycle", () => {
         expect(environmentLines).toHaveLength(3);
         expect(environmentLines[0]!.startsWith('Environment="PATH=')).toBe(true);
         expect(environmentLines[1]!.startsWith(`Environment="HOME=`)).toBe(true);
-        expect(environmentLines[2]!.startsWith('Environment="WORKBENCH_HUB_DIR=')).toBe(true);
+        expect(environmentLines[2]!.startsWith('Environment="MANGOSTEEN_HUB_DIR=')).toBe(true);
         expect(environmentLines.join("\n")).not.toContain("PROXY");
       } else {
         const block = text.match(/<key>EnvironmentVariables<\/key><dict>(.*?)<\/dict>/)![1]!;
         expect([...block.matchAll(/<key>/g)]).toHaveLength(3);
         expect(block.indexOf("<key>PATH</key>")).toBeLessThan(block.indexOf("<key>HOME</key>"));
-        expect(block.indexOf("<key>HOME</key>")).toBeLessThan(block.indexOf("<key>WORKBENCH_HUB_DIR</key>"));
+        expect(block.indexOf("<key>HOME</key>")).toBeLessThan(block.indexOf("<key>MANGOSTEEN_HUB_DIR</key>"));
         expect(block).not.toContain("PROXY");
       }
     }
@@ -487,7 +487,7 @@ describe("service-aware CLI routing in isolated child environments", () => {
       import { runCli } from ${JSON.stringify(cliPath)};
       const calls = [];
       let active = false, loaded = false, server;
-      const manager = createUserServiceManager({ platform: "darwin", home: process.env.HOME, hubDir: process.env.WORKBENCH_HUB_DIR, uid: 501,
+      const manager = createUserServiceManager({ platform: "darwin", home: process.env.HOME, hubDir: process.env.MANGOSTEEN_HUB_DIR, uid: 501,
         runCommand: async (command, args) => {
           calls.push([command, ...args]);
           const ok = { exitCode: 0, stdout: "", stderr: "" };
@@ -498,7 +498,7 @@ describe("service-aware CLI routing in isolated child environments", () => {
             server?.stop(true);
             server = Bun.serve({ hostname: "127.0.0.1", port: ${port}, fetch: () => Response.json({ ok: true, hubMode: true, serverPid: process.pid }) });
             active = loaded = true;
-            fs.writeFileSync(process.env.WORKBENCH_HUB_DIR + "/daemon.json", JSON.stringify({ pid: process.pid, port: ${port}, url: "http://127.0.0.1:${port}", root: process.env.HOME }));
+            fs.writeFileSync(process.env.MANGOSTEEN_HUB_DIR + "/daemon.json", JSON.stringify({ pid: process.pid, port: ${port}, url: "http://127.0.0.1:${port}", root: process.env.HOME }));
           }
           if (args[0] === "bootout") { server?.stop(true); server = null; active = loaded = false; }
           return ok;
@@ -511,7 +511,7 @@ describe("service-aware CLI routing in isolated child environments", () => {
       server?.stop(true);
       process.stdout.write("RESULT=" + JSON.stringify({ results, calls }) + "\\n");
     `;
-    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: root, env: { ...process.env, HOME: home, WORKBENCH_HUB_DIR: hub, WORKBENCH_ROOT: path.join(root, "nonexistent-project") }, stdout: "pipe", stderr: "pipe" });
+    const proc = Bun.spawn([process.execPath, "--eval", script], { cwd: root, env: { ...process.env, HOME: home, MANGOSTEEN_HUB_DIR: hub, MANGOSTEEN_ROOT: path.join(root, "nonexistent-project") }, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exit] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     expect(exit).toBe(0);
     const line = stdout.split("\n").find((value) => value.startsWith("RESULT="));
@@ -576,10 +576,18 @@ describe("service-aware CLI routing in isolated child environments", () => {
     const help = await child([["help"]]);
     expect(help.results).toEqual([0]);
     expect(help.stdout).toContain("service install");
-    expect(help.stdout).not.toMatch(/\bnode\b|reconnect|--token/);
+    expect(help.stdout).toContain("mgs check");
+    expect(help.stdout).not.toMatch(/\bnode\b|reconnect|--token|--no-open/);
     const removed = await child([["node", "status"]]);
     expect(removed.results).toEqual([1]);
     expect(removed.stderr).toContain('"code": "invalid_input"');
+  });
+
+  test("status outputs concise human-readable text without --json", async () => {
+    const human = await child([["status"], ["service", "status"]], false, false);
+    expect(human.results).toEqual([0, 0]);
+    expect(human.stdout).toContain("Mangosteen Hub：运行中");
+    expect(human.stdout).toContain("Mangosteen 用户服务状态：运行中（健康）");
   });
 
   test("installUserService supports explicit --host 0.0.0.0 with auth credentials and lanUrl", async () => {
@@ -594,11 +602,25 @@ describe("service-aware CLI routing in isolated child environments", () => {
     const status = await f.manager.installUserService({ port, host: "0.0.0.0" });
     expect(status.healthy).toBe(true);
     expect(status.url).toBe(`http://0.0.0.0:${port}`);
+    expect(typeof status.generatedPassword).toBe("string");
     const installation = f.manager.readServiceInstallation()!;
     expect(installation.host).toBe("0.0.0.0");
     expect(fs.existsSync(path.join(f.hubDir, "auth.json"))).toBe(true);
     expect(fs.statSync(path.join(f.hubDir, "auth.json")).mode & 0o777).toBe(0o600);
     const unitText = fs.readFileSync(installation.definitionPath, "utf8");
     expect(unitText).toContain(`"--host" "0.0.0.0"`);
+
+    // Re-running install without --port/--host preserves existing port and LAN host.
+    const preserved = await f.manager.installUserService();
+    expect(preserved.healthy).toBe(true);
+    expect(preserved.url).toBe(`http://0.0.0.0:${port}`);
+    expect(preserved.generatedPassword).toBeUndefined();
+    expect(f.manager.readServiceInstallation()!.host).toBe("0.0.0.0");
+
+    // Explicit --host 127.0.0.1 reverts back to loopback while preserving port.
+    const reverted = await f.manager.installUserService({ host: "127.0.0.1" });
+    expect(reverted.healthy).toBe(true);
+    expect(reverted.url).toBe(`http://127.0.0.1:${port}`);
+    expect(f.manager.readServiceInstallation()!.host).toBeUndefined();
   });
 });

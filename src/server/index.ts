@@ -2,12 +2,12 @@ import packageInfo from "../../package.json";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ServerWebSocket } from "bun";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import type { GiteeApiDeps } from "../core/gitee.ts";
 import type { GitHubCommandDeps } from "../core/github.ts";
 import { hubBindUrl } from "../core/net.ts";
-import { WORKBENCH_DIR } from "../core/types.ts";
+import { MANGOSTEEN_DIR } from "../core/types.ts";
 import { appendHubLifecycleEvent, isPidAlive } from "../hub/diagnostics.ts";
 import { HubExecutor } from "../hub/executor.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
@@ -48,14 +48,14 @@ type WsClientData =
   | { kind: "ui" }
   | { kind: "terminal"; termId: string; cursor?: number; unsubscribe?: () => void };
 
-export interface WorkbenchServerHandle {
+export interface MangosteenServerHandle {
   port: number;
   url: string;
   root: string;
   stop(): void;
 }
 
-export async function startWorkbenchServer(options: {
+export async function startMangosteenServer(options: {
   root: string;
   port?: number;
   hostname?: string;
@@ -65,9 +65,9 @@ export async function startWorkbenchServer(options: {
   executor?: HubExecutor;
   githubDeps?: GitHubCommandDeps;
   giteeDeps?: GiteeApiDeps;
-  /** Extra browser origins allowed to call the API (defaults to `WORKBENCH_ALLOW_ORIGINS`). */
+  /** Extra browser origins allowed to call the API (defaults to `MANGOSTEEN_ALLOW_ORIGINS`). */
   allowedOrigins?: string[];
-}): Promise<WorkbenchServerHandle> {
+}): Promise<MangosteenServerHandle> {
   const defaultRoot = canonicalRoot(options.root);
   const hubMode = options.hubMode === true;
   const hostname = options.hostname ?? "127.0.0.1";
@@ -76,9 +76,9 @@ export async function startWorkbenchServer(options: {
   const isAuthenticated = createSessionVerifier(hubDir);
   const allowedOrigins = options.allowedOrigins
     ? parseAllowedOrigins(options.allowedOrigins.join(","))
-    : parseAllowedOrigins(process.env.WORKBENCH_ALLOW_ORIGINS);
+    : parseAllowedOrigins(process.env.MANGOSTEEN_ALLOW_ORIGINS);
   const webDir = options.webDir ?? path.resolve(import.meta.dir, "../web");
-  const isDevWeb = process.env.WORKBENCH_DEV_WEB === "1";
+  const isDevWeb = process.env.MANGOSTEEN_DEV_WEB === "1";
 
   const executor =
     options.executor ??
@@ -176,7 +176,7 @@ export async function startWorkbenchServer(options: {
   const [webAssets] = await Promise.all([
     createWebAssets(webDir, isDevWeb, (event) => broadcastUi(event)),
     executor.recoverOrphanedRuns(getManagedRoots()).catch((err) => {
-      console.error(`[workbench] orphan run recovery warning: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[mangosteen] orphan run recovery warning: ${err instanceof Error ? err.message : String(err)}`);
     }),
   ]);
 
@@ -200,7 +200,7 @@ export async function startWorkbenchServer(options: {
           at: typeof ev.at === "number" ? ev.at : Date.now(),
         }).then((res) => {
           if (!res.sent && res.error) {
-            console.error(`[workbench] webhook notification failed: ${res.error}`);
+            console.error(`[mangosteen] webhook notification failed: ${res.error}`);
           }
         });
       }
@@ -209,10 +209,10 @@ export async function startWorkbenchServer(options: {
 
   const ensureWatcherFor = (projectRoot: string) => {
     if (watchers.has(projectRoot)) return;
-    const wbDir = path.join(projectRoot, WORKBENCH_DIR);
-    if (!fs.existsSync(wbDir)) return;
+    const mgsDir = path.join(projectRoot, MANGOSTEEN_DIR);
+    if (!fs.existsSync(mgsDir)) return;
     try {
-      const w = fs.watch(wbDir, { recursive: true }, (_eventType, filename) => {
+      const w = fs.watch(mgsDir, { recursive: true }, (_eventType, filename) => {
         if (
           typeof filename === "string" &&
           (filename.includes(".tmp-") || filename === ".lock" || filename.endsWith("/.lock") || filename.endsWith("\\.lock"))
@@ -422,7 +422,7 @@ export async function startWorkbenchServer(options: {
           }
           return response;
         } catch (error) {
-          if (error instanceof WorkbenchError) {
+          if (error instanceof MangosteenError) {
             return jsonResponse({ error: error.toJSON() }, httpStatusForError(error));
           }
           return jsonResponse(

@@ -39,11 +39,11 @@ describe("classifyMarkdownHref", () => {
 
   test("parses file:// URIs including line fragments and encoded paths", () => {
     expect(
-      classifyMarkdownHref("file:///home/tsien/.workbench-hub/worktrees/wb/t1/src/web/app.tsx#L10-L25"),
+      classifyMarkdownHref("file:///home/tsien/.mangosteen-hub/worktrees/mgs/t1/src/web/app.tsx#L10-L25"),
     ).toEqual({
       kind: "file",
-      rawHref: "file:///home/tsien/.workbench-hub/worktrees/wb/t1/src/web/app.tsx#L10-L25",
-      path: "/home/tsien/.workbench-hub/worktrees/wb/t1/src/web/app.tsx",
+      rawHref: "file:///home/tsien/.mangosteen-hub/worktrees/mgs/t1/src/web/app.tsx#L10-L25",
+      path: "/home/tsien/.mangosteen-hub/worktrees/mgs/t1/src/web/app.tsx",
       isAbsolute: true,
       line: 10,
       endLine: 25,
@@ -107,11 +107,11 @@ describe("classifyMarkdownHref", () => {
 describe("resolveFileLinkTarget", () => {
   const diffFiles: ChangedFile[] = [
     { path: "src/web/app.tsx", status: "M", staged: false, unstaged: true },
-    { path: "src/web/components/workbench/RightPanel.tsx", status: "M", staged: false, unstaged: true },
+    { path: "src/web/components/mangosteen/RightPanel.tsx", status: "M", staged: false, unstaged: true },
     { path: "src/core/index.ts", status: "M", staged: false, unstaged: true },
     { path: "src/cli/index.ts", status: "M", staged: false, unstaged: true },
   ];
-  const roots = ["/hub/worktrees/wb/task-1", "/repo/workbench"];
+  const roots = ["/hub/worktrees/mgs/task-1", "/repo/mangosteen"];
 
   test("resolves explicit task plan.md and bare plan.md to the Plan tab", () => {
     const barePlan = classifyMarkdownHref("plan.md");
@@ -136,7 +136,7 @@ describe("resolveFileLinkTarget", () => {
       }),
     ).toEqual({ kind: "plan-missing" });
 
-    const absPlan = classifyMarkdownHref("file:///repo/workbench/.workbench/tasks/task-1/plan.md#L5");
+    const absPlan = classifyMarkdownHref("file:///repo/mangosteen/.mangosteen/tasks/task-1/plan.md#L5");
     expect(absPlan.kind).toBe("file");
     if (absPlan.kind !== "file") return;
     expect(
@@ -150,7 +150,7 @@ describe("resolveFileLinkTarget", () => {
   });
 
   test("resolves file:// worktree links, repo links, symlinked absolute links, and unique basenames", () => {
-    const wtLink = classifyMarkdownHref("file:///hub/worktrees/wb/task-1/src/web/app.tsx#L12-L18");
+    const wtLink = classifyMarkdownHref("file:///hub/worktrees/mgs/task-1/src/web/app.tsx#L12-L18");
     expect(wtLink.kind).toBe("file");
     if (wtLink.kind !== "file") return;
     expect(
@@ -158,12 +158,12 @@ describe("resolveFileLinkTarget", () => {
     ).toEqual({ kind: "diff", path: "src/web/app.tsx", line: 12, endLine: 18 });
 
     // Symlinked / uncached root still matches by path-boundary suffix
-    const symlinkLink = classifyMarkdownHref("file:///private/tmp/other-root/src/web/components/workbench/RightPanel.tsx");
+    const symlinkLink = classifyMarkdownHref("file:///private/tmp/other-root/src/web/components/mangosteen/RightPanel.tsx");
     expect(symlinkLink.kind).toBe("file");
     if (symlinkLink.kind !== "file") return;
     expect(
       resolveFileLinkTarget(symlinkLink, { taskId: "task-1", hasPlan: true, roots, diffFiles }),
-    ).toEqual({ kind: "diff", path: "src/web/components/workbench/RightPanel.tsx" });
+    ).toEqual({ kind: "diff", path: "src/web/components/mangosteen/RightPanel.tsx" });
 
     // Unique basename resolves cleanly
     const basenameLink = classifyMarkdownHref("RightPanel.tsx");
@@ -171,7 +171,7 @@ describe("resolveFileLinkTarget", () => {
     if (basenameLink.kind !== "file") return;
     expect(
       resolveFileLinkTarget(basenameLink, { taskId: "task-1", hasPlan: true, roots, diffFiles }),
-    ).toEqual({ kind: "diff", path: "src/web/components/workbench/RightPanel.tsx" });
+    ).toEqual({ kind: "diff", path: "src/web/components/mangosteen/RightPanel.tsx" });
   });
 
   test("reports ambiguous basenames and files absent from diff", () => {
@@ -186,7 +186,7 @@ describe("resolveFileLinkTarget", () => {
       matches: ["src/core/index.ts", "src/cli/index.ts"],
     });
 
-    const unchanged = classifyMarkdownHref("file:///hub/worktrees/wb/task-1/README.md");
+    const unchanged = classifyMarkdownHref("file:///hub/worktrees/mgs/task-1/README.md");
     expect(unchanged.kind).toBe("file");
     if (unchanged.kind !== "file") return;
     expect(

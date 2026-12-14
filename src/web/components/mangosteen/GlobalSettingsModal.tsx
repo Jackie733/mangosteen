@@ -223,7 +223,7 @@ export function GlobalSettingsModal() {
         {
           id: "workspace",
           label: "Hub 与项目",
-          description: "查看当前 Workbench Hub 运行状态与已纳管项目快捷入口。",
+          description: "查看当前 Mangosteen Hub 运行状态与已纳管项目快捷入口。",
           icon: FolderGit2,
         },
       ],
@@ -281,7 +281,7 @@ export function GlobalSettingsModal() {
       dialogClassName="sm:max-w-4xl"
       headerBadge={
         <Badge variant="secondary" size="sm" className="font-normal">
-          Workbench Hub
+          Mangosteen Hub
         </Badge>
       }
       groups={groups}

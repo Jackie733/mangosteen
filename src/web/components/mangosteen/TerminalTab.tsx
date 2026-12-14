@@ -11,11 +11,11 @@ import { Spinner } from "../ui/spinner.tsx";
 
 function ensureXtermStylesheet(): void {
   if (typeof document === "undefined") return;
-  if (document.querySelector('link[data-wb-xterm-css="1"]')) return;
+  if (document.querySelector('link[data-mgs-xterm-css="1"]')) return;
   const link = document.createElement("link");
   link.rel = "stylesheet";
   link.href = "/xterm.css";
-  link.setAttribute("data-wb-xterm-css", "1");
+  link.setAttribute("data-mgs-xterm-css", "1");
   document.head.appendChild(link);
 }
 

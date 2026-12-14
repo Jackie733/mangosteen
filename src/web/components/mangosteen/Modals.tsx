@@ -107,7 +107,7 @@ export function AddProjectModal() {
         <DialogHeader>
           <DialogTitle>添加本地项目</DialogTitle>
           <DialogDescription>
-            选择本机 Git 仓库目录并纳管到 Workbench Hub，添加后会自动初始化 v7 工作区配置。
+            选择本机 Git 仓库目录并纳管到 Mangosteen Hub，添加后会自动初始化 v7 工作区配置。
           </DialogDescription>
         </DialogHeader>
 
@@ -173,7 +173,7 @@ export function AddProjectModal() {
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="add-project-privacy" className="text-xs text-muted-foreground">
-                .workbench 隐私模式
+                .mangosteen 隐私模式
               </Label>
               <SimpleSelect
                 id="add-project-privacy"
@@ -362,7 +362,7 @@ export function ProjectSettingsModal() {
         {
           id: "general",
           label: "通用与隐私",
-          description: "配置项目级 .workbench 存储策略与 Agent 输出语言覆写。",
+          description: "配置项目级 .mangosteen 存储策略与 Agent 输出语言覆写。",
           icon: SlidersHorizontal,
           dirty: generalDirty,
         },
@@ -414,10 +414,10 @@ export function ProjectSettingsModal() {
     <div className="space-y-4 py-2">
       <Alert variant="warning">
         <AlertTriangle />
-        <AlertTitle>该项目尚未初始化为 Workbench v7</AlertTitle>
+        <AlertTitle>该项目尚未初始化为 Mangosteen v7</AlertTitle>
         <AlertDescription>
           目录 <code className="font-mono text-xs">{projectData?.root || hubProjectMeta?.root || "-"}</code>{" "}
-          尚未创建 v7 项目配置（或仍是旧版数据）。初始化后会写入新的 <code>.workbench/project.json</code>。
+          尚未创建 v7 项目配置（或仍是旧版数据）。初始化后会写入新的 <code>.mangosteen/project.json</code>。
         </AlertDescription>
       </Alert>
       <Button loading={initializing} onClick={() => void handleInitProject()}>
@@ -578,7 +578,7 @@ export function ProjectSettingsModal() {
                 size="sm"
                 value={setupScript}
                 onChange={(e) => setSetupScript(e.target.value)}
-                placeholder="cp -a --reflink=auto $WORKBENCH_PROJECT_ROOT/node_modules ."
+                placeholder="cp -a --reflink=auto $MANGOSTEEN_PROJECT_ROOT/node_modules ."
                 className="font-mono text-xs"
               />
             </div>
@@ -618,7 +618,7 @@ export function ProjectSettingsModal() {
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor="proj-privacy" className="text-xs text-muted-foreground">
-                  .workbench 隐私模式
+                  .mangosteen 隐私模式
                 </Label>
                 <SimpleSelect
                   id="proj-privacy"

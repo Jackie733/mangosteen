@@ -18,9 +18,9 @@ afterEach(() => {
   }
 });
 
-describe("Workbench v7 PreviewManager", () => {
+describe("Mangosteen v7 PreviewManager", () => {
   test("starts a sandbox preview server on an allocated port and stops cleanly", async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-v7-preview-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-v7-preview-"));
     tempDirs.push(dir);
     const manager = new PreviewManager();
     managers.push(manager);

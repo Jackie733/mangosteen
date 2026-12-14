@@ -35,7 +35,7 @@ export function ProjectDirectoryBrowser({
               ) : (
                 <Badge variant="secondary" size="sm">普通目录</Badge>
               )}
-              {dirData.workbenchInitialized && (
+              {dirData.mangosteenInitialized && (
                 <Badge variant="info" size="sm">已初始化</Badge>
               )}
               {dirData.parentPath && (
@@ -84,7 +84,7 @@ export function ProjectDirectoryBrowser({
                   </span>
                   <span className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                     {entry.isGitRepo && <Badge variant="success" size="sm">git</Badge>}
-                    {entry.workbenchInitialized && <Badge variant="info" size="sm">wb</Badge>}
+                    {entry.mangosteenInitialized && <Badge variant="info" size="sm">mgs</Badge>}
                     {entry.isGitRepo && (
                       <Button
                         type="button"

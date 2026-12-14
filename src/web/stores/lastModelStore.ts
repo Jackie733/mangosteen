@@ -2,11 +2,11 @@ import { create } from "zustand";
 import { HARNESS_IDS, REASONING_EFFORTS, type ModelTarget } from "../../core/types.ts";
 
 /** 按项目记住 Composer 上次显式选择的模型，仅保存在本地浏览器。 */
-export const LAST_MODEL_KEY_PREFIX = "wb-composer-last-model::";
+export const LAST_MODEL_KEY_PREFIX = "mgs-composer-last-model::";
 /** 按项目记住右侧手动代码审查上次选择的模型，仅保存在本地浏览器。 */
-export const REVIEWER_MODEL_KEY_PREFIX = "wb-reviewer-last-model::";
+export const REVIEWER_MODEL_KEY_PREFIX = "mgs-reviewer-last-model::";
 /** 按项目记住交付弹窗上次选择的交付总结模型，仅保存在本地浏览器。 */
-export const SUMMARIZER_MODEL_KEY_PREFIX = "wb-summarizer-last-model::";
+export const SUMMARIZER_MODEL_KEY_PREFIX = "mgs-summarizer-last-model::";
 
 interface StorageLike {
   readonly length: number;

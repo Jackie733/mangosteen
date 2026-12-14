@@ -10,7 +10,7 @@ export interface TestBrowserEnvironment {
 }
 
 function findChromeExecutable(): string | null {
-  const envOverride = process.env.WORKBENCH_CHROME_PATH?.trim() || process.env.CHROME_PATH?.trim();
+  const envOverride = process.env.MANGOSTEEN_CHROME_PATH?.trim() || process.env.CHROME_PATH?.trim();
   if (envOverride && fs.existsSync(envOverride)) return envOverride;
 
   // Check Playwright cache

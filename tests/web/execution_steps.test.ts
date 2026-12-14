@@ -4,7 +4,7 @@ import {
   buildStepSummaryLine,
   extractExecutionSteps,
   getStepCategoryLabel,
-} from "../../src/web/components/workbench/ExecutionSteps.tsx";
+} from "../../src/web/components/mangosteen/ExecutionSteps.tsx";
 
 describe("ExecutionSteps helpers", () => {
   test("extracts thinking and paired tool steps with durations, error state, and cleaned titles", () => {

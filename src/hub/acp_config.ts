@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../core/fs.ts";
 import { isRecord, isSafeText } from "../core/validate.ts";
 import { resolveHubDir } from "./registry.ts";
@@ -46,14 +46,14 @@ export function acpConfigPath(hubDir?: string): string {
 
 export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): CustomAcpAgentConfig {
   if (!isRecord(raw)) {
-    throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel} 必须是对象`, {
+    throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel} 必须是对象`, {
       messageKey: "acp.errConfigCorrupt",
       messageParams: { field: indexLabel },
     });
   }
   const id = typeof raw.id === "string" ? raw.id.trim() : "";
   if (!CUSTOM_ACP_AGENT_ID_RE.test(id)) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "corrupt_record",
       `acp.json 中 ${indexLabel}.id 不合法（仅允许 1-32 位小写字母、数字与连字符）`,
       { messageKey: "acp.errConfigCorrupt", messageParams: { field: `${indexLabel}.id` } },
@@ -61,14 +61,14 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
   }
   const name = typeof raw.name === "string" ? raw.name.trim() : "";
   if (!name || !isSafeText(name, 80)) {
-    throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.name 不能为空或包含非法字符`, {
+    throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.name 不能为空或包含非法字符`, {
       messageKey: "acp.errConfigCorrupt",
       messageParams: { field: `${indexLabel}.name` },
     });
   }
   const command = typeof raw.command === "string" ? raw.command.trim() : "";
   if (!command || !isSafeText(command, 512) || /[\r\n\0]/.test(command)) {
-    throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.command 不能为空或包含控制字符`, {
+    throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.command 不能为空或包含控制字符`, {
       messageKey: "acp.errConfigCorrupt",
       messageParams: { field: `${indexLabel}.command` },
     });
@@ -77,7 +77,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
   let args: string[] | undefined;
   if (raw.args !== undefined) {
     if (!Array.isArray(raw.args) || raw.args.length > MAX_CUSTOM_ACP_ARGS) {
-      throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.args 必须是字符串数组`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.args 必须是字符串数组`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { field: `${indexLabel}.args` },
       });
@@ -85,7 +85,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     args = [];
     for (const arg of raw.args) {
       if (typeof arg !== "string" || !isSafeText(arg, 1024, true) || arg.includes("\0")) {
-        throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.args 包含非法项`, {
+        throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.args 包含非法项`, {
           messageKey: "acp.errConfigCorrupt",
           messageParams: { field: `${indexLabel}.args` },
         });
@@ -97,14 +97,14 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
   let env: Record<string, string> | undefined;
   if (raw.env !== undefined) {
     if (!isRecord(raw.env)) {
-      throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.env 必须是键值对象`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.env 必须是键值对象`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { field: `${indexLabel}.env` },
       });
     }
     const entries = Object.entries(raw.env);
     if (entries.length > MAX_CUSTOM_ACP_ENV_ENTRIES) {
-      throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.env 条目过多`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.env 条目过多`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { field: `${indexLabel}.env` },
       });
@@ -112,7 +112,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     env = {};
     for (const [k, v] of entries) {
       if (!CUSTOM_ACP_ENV_KEY_RE.test(k) || typeof v !== "string" || v.length > 4096 || v.includes("\0")) {
-        throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.env.${k} 不合法`, {
+        throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.env.${k} 不合法`, {
           messageKey: "acp.errConfigCorrupt",
           messageParams: { field: `${indexLabel}.env` },
         });
@@ -124,7 +124,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
   let models: string[] | undefined;
   if (raw.models !== undefined) {
     if (!Array.isArray(raw.models) || raw.models.length > MAX_CUSTOM_ACP_MODELS) {
-      throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.models 必须是字符串数组`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.models 必须是字符串数组`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { field: `${indexLabel}.models` },
       });
@@ -132,7 +132,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     models = [];
     for (const m of raw.models) {
       if (typeof m !== "string" || !m.trim() || !isSafeText(m.trim(), 160)) {
-        throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.models 包含非法项`, {
+        throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.models 包含非法项`, {
           messageKey: "acp.errConfigCorrupt",
           messageParams: { field: `${indexLabel}.models` },
         });
@@ -145,7 +145,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
   let defaultModel: string | undefined;
   if (raw.defaultModel !== undefined) {
     if (typeof raw.defaultModel !== "string" || !raw.defaultModel.trim() || !isSafeText(raw.defaultModel.trim(), 160)) {
-      throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.defaultModel 不合法`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.defaultModel 不合法`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { field: `${indexLabel}.defaultModel` },
       });
@@ -156,7 +156,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
   let enabled = true;
   if (raw.enabled !== undefined) {
     if (typeof raw.enabled !== "boolean") {
-      throw new WorkbenchError("corrupt_record", `acp.json 中 ${indexLabel}.enabled 必须是布尔值`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.enabled 必须是布尔值`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { field: `${indexLabel}.enabled` },
       });
@@ -177,22 +177,22 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
 }
 
 /**
- * Fail-closed validator for ~/.workbench-hub/acp.json.
+ * Fail-closed validator for ~/.mangosteen-hub/acp.json.
  * Rejects the entire file if schemaVersion is invalid or ANY agent entry is malformed or duplicated.
  */
 export function validateAcpConfigFile(raw: unknown): AcpConfigFile {
   if (!isRecord(raw)) {
-    throw new WorkbenchError("corrupt_record", "acp.json 根节点必须是 JSON 对象", {
+    throw new MangosteenError("corrupt_record", "acp.json 根节点必须是 JSON 对象", {
       messageKey: "acp.errConfigCorrupt",
     });
   }
   if (raw.schemaVersion !== 1) {
-    throw new WorkbenchError("corrupt_record", "acp.json 的 schemaVersion 必须为 1", {
+    throw new MangosteenError("corrupt_record", "acp.json 的 schemaVersion 必须为 1", {
       messageKey: "acp.errConfigCorrupt",
     });
   }
   if (!Array.isArray(raw.agents) || raw.agents.length > MAX_CUSTOM_ACP_AGENTS) {
-    throw new WorkbenchError("corrupt_record", "acp.json 的 agents 必须是数组且不超过 32 项", {
+    throw new MangosteenError("corrupt_record", "acp.json 的 agents 必须是数组且不超过 32 项", {
       messageKey: "acp.errConfigCorrupt",
     });
   }
@@ -201,7 +201,7 @@ export function validateAcpConfigFile(raw: unknown): AcpConfigFile {
   for (let i = 0; i < raw.agents.length; i++) {
     const validated = validateCustomAcpAgent(raw.agents[i], `agents[${i}]`);
     if (seenIds.has(validated.id)) {
-      throw new WorkbenchError("corrupt_record", `acp.json 中存在重复的 agent id: ${validated.id}`, {
+      throw new MangosteenError("corrupt_record", `acp.json 中存在重复的 agent id: ${validated.id}`, {
         messageKey: "acp.errConfigCorrupt",
         messageParams: { id: validated.id },
       });
@@ -221,12 +221,12 @@ export function readAcpConfigFile(hubDir?: string): AcpConfigFile {
   try {
     raw = readJsonStrict<unknown>(filePath, 256 * 1024);
   } catch (err) {
-    if (err instanceof WorkbenchError) {
-      throw new WorkbenchError("corrupt_record", `读取 acp.json 失败：${err.message}`, {
+    if (err instanceof MangosteenError) {
+      throw new MangosteenError("corrupt_record", `读取 acp.json 失败：${err.message}`, {
         messageKey: "acp.errConfigCorrupt",
       });
     }
-    throw new WorkbenchError("corrupt_record", "读取 acp.json 失败：JSON 格式损坏", {
+    throw new MangosteenError("corrupt_record", "读取 acp.json 失败：JSON 格式损坏", {
       messageKey: "acp.errConfigCorrupt",
     });
   }
@@ -243,7 +243,7 @@ export function tryReadAcpConfigStatus(hubDir?: string):
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const messageKey =
-      err instanceof WorkbenchError && typeof err.details?.messageKey === "string"
+      err instanceof MangosteenError && typeof err.details?.messageKey === "string"
         ? err.details.messageKey
         : "acp.errConfigCorrupt";
     return { ok: false, error: message, messageKey, configPath: filePath };
@@ -269,7 +269,7 @@ export function upsertCustomAcpAgent(agentInput: unknown, hubDir?: string): AcpC
 export function deleteCustomAcpAgent(agentId: string, hubDir?: string): { removed: boolean; config: AcpConfigFile } {
   const cleanId = agentId.trim();
   if (!CUSTOM_ACP_AGENT_ID_RE.test(cleanId)) {
-    throw new WorkbenchError("invalid_input", `无效的自定义 ACP Agent ID: ${agentId}`);
+    throw new MangosteenError("invalid_input", `无效的自定义 ACP Agent ID: ${agentId}`);
   }
   const current = readAcpConfigFile(hubDir);
   const nextAgents = current.agents.filter((a) => a.id !== cleanId);
@@ -437,7 +437,7 @@ export async function testCustomAcpAgent(
           params: {
             protocolVersion: 1,
             clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-            clientInfo: { name: "workbench", version: "0.7" },
+            clientInfo: { name: "mangosteen", version: "0.7" },
           },
         })}\n`,
       );

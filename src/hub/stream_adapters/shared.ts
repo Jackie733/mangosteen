@@ -163,11 +163,11 @@ export function formatTraceTextBounded(raw: string): { text: string; truncated: 
   return { text: clipped.text, truncated: clipped.truncated };
 }
 
-export function extractWbCommand(toolName: string, input: unknown): string | undefined {
+export function extractMgsCommand(toolName: string, input: unknown): string | undefined {
   const lower = toolName.trim().toLowerCase();
-  if (/^(?:mcp__.*__)?wb_(list|get|propose|update_tasks|verify|screenshot)$/.test(lower)) {
-    const sub = lower.replace(/^.*wb_/, "");
-    return `wb_${sub}`;
+  if (/^(?:mcp__.*__)?mgs_(list|get|propose|update_tasks|verify|screenshot)$/.test(lower)) {
+    const sub = lower.replace(/^.*mgs_/, "");
+    return `mgs_${sub}`;
   }
   if (input && typeof input === "object") {
     const rec = input as Record<string, unknown>;
@@ -179,17 +179,17 @@ export function extractWbCommand(toolName: string, input: unknown): string | und
           : typeof rec.CommandLine === "string"
             ? rec.CommandLine
             : "";
-    const match = /(?:^|[;&|\s(])wb\s+(propose|verify|tasks|screenshot|get|list|show)\b/.exec(cmd);
-    if (match) return `wb ${match[1]}`;
+    const match = /(?:^|[;&|\s(])mgs\s+(propose|verify|tasks|screenshot|get|list|show)\b/.exec(cmd);
+    if (match) return `mgs ${match[1]}`;
   } else if (typeof input === "string") {
-    const match = /(?:^|[;&|\s(])wb\s+(propose|verify|tasks|screenshot|get|list|show)\b/.exec(input);
-    if (match) return `wb ${match[1]}`;
+    const match = /(?:^|[;&|\s(])mgs\s+(propose|verify|tasks|screenshot|get|list|show)\b/.exec(input);
+    if (match) return `mgs ${match[1]}`;
   }
   return undefined;
 }
 
 export function classifyToolName(toolName: string, input?: unknown): RunToolCategory {
-  if (extractWbCommand(toolName, input)) return "wb_cli";
+  if (extractMgsCommand(toolName, input)) return "mgs_cli";
   const lower = toolName.trim().toLowerCase();
   if (/^(?:bash|sh|shell|exec|command_execution|run_command|execute|terminal)$/.test(lower)) return "bash";
   if (lower.startsWith("mcp__") || lower.includes("mcp")) return "mcp";
@@ -319,7 +319,7 @@ export interface PendingToolInfo {
   summary: string;
   startedAt: number;
   files: string[];
-  wbCommand?: string;
+  mgsCommand?: string;
   turnIndex?: number;
 }
 
@@ -388,7 +388,7 @@ export function buildToolStartEvent(opts: {
   summary: string;
   rawInput?: unknown;
   files?: string[];
-  wbCommand?: string;
+  mgsCommand?: string;
 }): PartialTraceEvent {
   const inp = opts.rawInput !== undefined ? formatToolInputBounded(opts.rawInput) : {};
   return {
@@ -401,7 +401,7 @@ export function buildToolStartEvent(opts: {
     ...(inp.text !== undefined ? { inputText: inp.text } : {}),
     ...(inp.truncated ? { inputTruncated: true } : {}),
     ...(opts.files && opts.files.length > 0 ? { filesTouched: opts.files } : {}),
-    ...(opts.wbCommand ? { wbCommand: opts.wbCommand } : {}),
+    ...(opts.mgsCommand ? { mgsCommand: opts.mgsCommand } : {}),
   };
 }
 
@@ -416,7 +416,7 @@ export function buildToolEndEvent(opts: {
   exitCode?: number | null;
   durationMs?: number;
   files?: string[];
-  wbCommand?: string;
+  mgsCommand?: string;
 }): PartialTraceEvent {
   const boundedOut = opts.rawOutput !== undefined ? formatToolOutputBounded(opts.rawOutput) : {};
   return {
@@ -433,7 +433,7 @@ export function buildToolEndEvent(opts: {
     ...(opts.exitCode !== undefined ? { exitCode: opts.exitCode } : {}),
     ...(opts.durationMs !== undefined ? { durationMs: opts.durationMs } : {}),
     ...(opts.files && opts.files.length > 0 ? { filesTouched: opts.files } : {}),
-    ...(opts.wbCommand ? { wbCommand: opts.wbCommand } : {}),
+    ...(opts.mgsCommand ? { mgsCommand: opts.mgsCommand } : {}),
   };
 }
 
@@ -453,11 +453,11 @@ export class PendingToolTracker {
     const summary = summarizeToolInput(rawInput);
     const category = classifyToolName(toolName, rawInput);
     const files = extractTouchedFiles(toolName, rawInput).all;
-    const wbCommand = extractWbCommand(toolName, rawInput);
-    const info: PendingToolInfo = { name: toolName, category, summary, startedAt: Date.now(), files, wbCommand, turnIndex };
+    const mgsCommand = extractMgsCommand(toolName, rawInput);
+    const info: PendingToolInfo = { name: toolName, category, summary, startedAt: Date.now(), files, mgsCommand, turnIndex };
     this.map.set(callId, info);
     return {
-      event: buildToolStartEvent({ turnIndex, callId, toolName, category, summary, rawInput, files, wbCommand }),
+      event: buildToolStartEvent({ turnIndex, callId, toolName, category, summary, rawInput, files, mgsCommand }),
       display: formatToolDisplay(toolName, summary),
       info,
     };
@@ -489,7 +489,7 @@ export class PendingToolTracker {
       isError: opts.isError,
       durationMs,
       files: pending?.files,
-      wbCommand: pending?.wbCommand,
+      mgsCommand: pending?.mgsCommand,
     });
   }
 }

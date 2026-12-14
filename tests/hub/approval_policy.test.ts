@@ -7,7 +7,7 @@ import type { HarnessId } from "../../src/core/types.ts";
 
 test("ordinary tool requests are immediately permitted, but native Git push prompts are declined", () => {
   const allows = createRunApprovalPolicy("write", false);
-  expect(allows({ protocol: "acp", kind: "command", command: 'cd "$PWD" && bun test > /tmp/wb.log' })).toBe(true);
+  expect(allows({ protocol: "acp", kind: "command", command: 'cd "$PWD" && bun test > /tmp/mgs.log' })).toBe(true);
   expect(allows({ protocol: "acp", kind: "file_write" })).toBe(true);
   expect(allows({ protocol: "acp", kind: "command", command: "git push --no-verify origin HEAD" })).toBe(false);
 });
@@ -21,7 +21,7 @@ test("Review rejects writes and Codex escalation, but allows commands inside the
   expect(unsandboxed({ protocol: "acp", kind: "command", command: "git diff" })).toBe(false);
 });
 
-test("Codex delegates Plan isolation to Workbench without changing Auto or Review", () => {
+test("Codex delegates Plan isolation to Mangosteen without changing Auto or Review", () => {
   expect(resolveCodexNativePolicies("write")).toMatchObject({ sandbox: "danger-full-access", approvalPolicy: "never" });
   expect(resolveCodexNativePolicies("write", true)).toMatchObject({
     approvalPolicy: "never",

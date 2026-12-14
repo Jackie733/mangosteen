@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { readStagedAttachmentForServe, stageUpload } from "../core/attachments.ts";
 import { getProjectStatus, initProject, isProjectInitialized, updateProjectConfig } from "../core/engine.ts";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import { DEFAULT_OUTPUT_LANGUAGE, normalizeOutputLanguage } from "../core/language.ts";
 import { MAX_ATTACHMENT_TOTAL_BYTES, type PrivacyMode } from "../core/types.ts";
@@ -77,21 +77,21 @@ export function createHubApiHandler(context: HubApiContext) {
     url: URL,
     allowEmpty = false,
   ): { root: string; projectId: string | null } | null => {
-    const param = url.searchParams.get("project") ?? req.headers.get("x-workbench-project");
+    const param = url.searchParams.get("project") ?? req.headers.get("x-mangosteen-project");
     if (param) {
       const cfg = readHubConfig();
       const byId = cfg.projects.find((p) => p.id === param);
       if (byId) return { root: byId.root, projectId: byId.id };
       if (!hubMode && param === "default") return { root: defaultRoot, projectId: null };
       if (allowEmpty) return null;
-      throw new WorkbenchError("not_found", `未找到目标项目: ${param}`);
+      throw new MangosteenError("not_found", `未找到目标项目: ${param}`);
     }
     if (hubMode) {
       const cfg = readHubConfig();
       const active = cfg.projects.find((p) => p.id === cfg.activeProjectId) ?? cfg.projects[0];
       if (active) return { root: active.root, projectId: active.id };
       if (allowEmpty) return null;
-      throw new WorkbenchError("not_found", "当前 Hub 尚未纳管任何项目，请先添加本地项目");
+      throw new MangosteenError("not_found", "当前 Hub 尚未纳管任何项目，请先添加本地项目");
     }
     return { root: defaultRoot, projectId: null };
   };
@@ -166,19 +166,19 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && pathname === "/api/uploads") {
       const contentLength = Number(req.headers.get("content-length") ?? "0");
       if (Number.isFinite(contentLength) && contentLength > MAX_ATTACHMENT_TOTAL_BYTES) {
-        throw new WorkbenchError(
+        throw new MangosteenError(
           "payload_too_large",
           `附件上传内容超过 ${Math.round(MAX_ATTACHMENT_TOTAL_BYTES / (1024 * 1024))} MB 上限`,
         );
       }
       const contentType = req.headers.get("content-type") ?? "";
       if (!contentType.toLowerCase().includes("multipart/form-data")) {
-        throw new WorkbenchError("invalid_input", "附件上传必须使用 multipart/form-data");
+        throw new MangosteenError("invalid_input", "附件上传必须使用 multipart/form-data");
       }
       const form = await req.formData();
       const files = form.getAll("files").filter((v): v is File => typeof v !== "string");
       if (files.length === 0) {
-        throw new WorkbenchError("invalid_input", "请选择至少一个附件文件");
+        throw new MangosteenError("invalid_input", "请选择至少一个附件文件");
       }
       const inputs = await Promise.all(
         files.map(async (file) => ({
@@ -230,7 +230,7 @@ export function createHubApiHandler(context: HubApiContext) {
       const body = await readBody(req);
       const outputLanguage = body.outputLanguage !== undefined ? normalizeOutputLanguage(body.outputLanguage) : undefined;
       if (body.outputLanguage !== undefined && !outputLanguage) {
-        throw new WorkbenchError("invalid_input", `不支持的输出语言: ${String(body.outputLanguage)}`);
+        throw new MangosteenError("invalid_input", `不支持的输出语言: ${String(body.outputLanguage)}`);
       }
       let modelVisibility: HubModelVisibilityConfig | null | undefined;
       if (body.modelVisibility !== undefined) {
@@ -239,7 +239,7 @@ export function createHubApiHandler(context: HubApiContext) {
         } else if (typeof body.modelVisibility === "object" && !Array.isArray(body.modelVisibility)) {
           modelVisibility = body.modelVisibility as HubModelVisibilityConfig;
         } else {
-          throw new WorkbenchError("invalid_input", "modelVisibility 必须为对象或 null");
+          throw new MangosteenError("invalid_input", "modelVisibility 必须为对象或 null");
         }
       }
       let notifications: HubNotificationsConfig | null | undefined;
@@ -249,7 +249,7 @@ export function createHubApiHandler(context: HubApiContext) {
         } else if (typeof body.notifications === "object" && !Array.isArray(body.notifications)) {
           notifications = body.notifications as HubNotificationsConfig;
         } else {
-          throw new WorkbenchError("invalid_input", "notifications 必须为对象或 null");
+          throw new MangosteenError("invalid_input", "notifications 必须为对象或 null");
         }
       }
       let terminal: HubTerminalConfig | null | undefined;
@@ -259,7 +259,7 @@ export function createHubApiHandler(context: HubApiContext) {
         } else if (typeof body.terminal === "object" && !Array.isArray(body.terminal)) {
           terminal = body.terminal as HubTerminalConfig;
         } else {
-          throw new WorkbenchError("invalid_input", "terminal 必须为对象或 null");
+          throw new MangosteenError("invalid_input", "terminal 必须为对象或 null");
         }
       }
       const prevVisibility = readHubConfig().modelVisibility;
@@ -295,7 +295,7 @@ export function createHubApiHandler(context: HubApiContext) {
           projectName: readHubConfig().projects.find((p) => p.id === readHubConfig().activeProjectId)?.name,
           taskId: "test-notification",
           taskTitle: "Webhook 连通性测试",
-          title: "Workbench · 通知通道测试成功",
+          title: "Mangosteen · 通知通道测试成功",
           body: "当你离开工位时，只有在需要确认信息、检查失败、审查阻塞或可交付时才会推送通知。",
           at: Date.now(),
         },
@@ -339,7 +339,7 @@ export function createHubApiHandler(context: HubApiContext) {
       const body = await readBody(req);
       const id = typeof body.projectId === "string" ? body.projectId.trim() : "";
       if (!id || typeof body.pinned !== "boolean") {
-        throw new WorkbenchError("invalid_input", "请提供 projectId 与 pinned 字段");
+        throw new MangosteenError("invalid_input", "请提供 projectId 与 pinned 字段");
       }
       updateHubProjectMeta(id, { pinned: body.pinned });
       broadcastUi({ type: "hub.updated", reason: "project.meta", projectId: id, at: Date.now() });
@@ -351,11 +351,11 @@ export function createHubApiHandler(context: HubApiContext) {
       const projectId = decodeURIComponent(hubProjectMatch[1]!);
       const body = await readBody(req);
       const existing = readHubConfig().projects.find((p) => p.id === projectId);
-      if (!existing) throw new WorkbenchError("not_found", `未找到已注册的项目: ${projectId}`);
+      if (!existing) throw new MangosteenError("not_found", `未找到已注册的项目: ${projectId}`);
       if (typeof body.root === "string") {
         const candidateRoot = canonicalRoot(body.root.trim());
         if (candidateRoot !== existing.root && executor.listActiveRuns(existing.root).length > 0) {
-          throw new WorkbenchError("invalid_transition", "该项目有正在运行的任务，请先停止后再修改目录路径");
+          throw new MangosteenError("invalid_transition", "该项目有正在运行的任务，请先停止后再修改目录路径");
         }
       }
       const { project, previousRoot } = updateHubProject(projectId, {
@@ -382,9 +382,9 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "DELETE" && hubProjectMatch) {
       const projectId = decodeURIComponent(hubProjectMatch[1]!);
       const existing = readHubConfig().projects.find((p) => p.id === projectId);
-      if (!existing) throw new WorkbenchError("not_found", `未找到已注册的项目: ${projectId}`);
+      if (!existing) throw new MangosteenError("not_found", `未找到已注册的项目: ${projectId}`);
       if (executor.listActiveRuns(existing.root).length > 0) {
-        throw new WorkbenchError("invalid_transition", "该项目有正在运行的任务，请先停止后再移除");
+        throw new MangosteenError("invalid_transition", "该项目有正在运行的任务，请先停止后再移除");
       }
       stopProjectPreviews?.(existing.root);
       closeWatcherFor?.(existing.root);
@@ -439,7 +439,7 @@ export function createHubApiHandler(context: HubApiContext) {
       if (method === "DELETE" && !subAction) {
         const res = deleteCustomAcpAgent(agentId);
         if (!res.removed) {
-          throw new WorkbenchError("not_found", `未找到自定义 ACP Agent: ${agentId}`);
+          throw new MangosteenError("not_found", `未找到自定义 ACP Agent: ${agentId}`);
         }
         executor.triggerHarnessesCheck();
         broadcastUi({ type: "hub.updated", reason: "acp_agents.updated", at: Date.now() });
@@ -453,7 +453,7 @@ export function createHubApiHandler(context: HubApiContext) {
         const cfg = readAcpConfigFile();
         const agent = cfg.agents.find((a) => a.id === agentId);
         if (!agent) {
-          throw new WorkbenchError("not_found", `未找到自定义 ACP Agent: ${agentId}`);
+          throw new MangosteenError("not_found", `未找到自定义 ACP Agent: ${agentId}`);
         }
         const result = await testCustomAcpAgent(agent, { cwd: defaultRoot });
         return jsonResponse(result);

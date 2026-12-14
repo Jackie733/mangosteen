@@ -2,14 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import { atomicWriteBuffer, canonicalRoot, readJsonStrict, resolveSafePath } from "./fs.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_ATTACHMENTS_PER_ITEM,
   MAX_ATTACHMENT_TOTAL_BYTES,
-  WORKBENCH_DIR,
+  MANGOSTEEN_DIR,
   type AttachmentMeta,
 } from "./types.ts";
 
@@ -77,7 +77,7 @@ export function attachmentMimeType(name: string): string {
   const ext = attachmentExtension(name);
   const mime = ATTACHMENT_MIME_BY_EXT[ext];
   if (!mime) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "invalid_input",
       `不支持的附件类型: .${ext || "(无扩展名)"}；仅允许图片 ${ATTACHMENT_ALLOWED_EXTENSIONS.filter((e) => ATTACHMENT_MIME_BY_EXT[e]!.startsWith("image/")).join("/")} 与文件 ${ATTACHMENT_ALLOWED_EXTENSIONS.filter((e) => !ATTACHMENT_MIME_BY_EXT[e]!.startsWith("image/")).join("/")}`,
     );
@@ -89,7 +89,7 @@ export function attachmentFileName(meta: AttachmentMeta): string {
   const ext = attachmentExtension(meta.name);
   const mime = ATTACHMENT_MIME_BY_EXT[ext];
   if (!mime || mime !== meta.mimeType) {
-    throw new WorkbenchError("corrupt_record", `附件 ${meta.id} 的类型元数据损坏`);
+    throw new MangosteenError("corrupt_record", `附件 ${meta.id} 的类型元数据损坏`);
   }
   return `${meta.id}.${ext}`;
 }
@@ -101,27 +101,27 @@ export function formatAttachmentSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-/** 任务附件目录：.workbench/tasks/<taskId>/attachments/ */
+/** 任务附件目录：.mangosteen/tasks/<taskId>/attachments/ */
 export function taskAttachmentsDir(root: string, taskId: string): string {
-  return resolveSafePath(root, WORKBENCH_DIR, "tasks", taskId, "attachments");
+  return resolveSafePath(root, MANGOSTEEN_DIR, "tasks", taskId, "attachments");
 }
 
 export function attachmentsStagingRoot(): string {
-  const custom = process.env.WORKBENCH_HUB_DIR?.trim();
-  const hubDir = custom ? path.resolve(custom) : path.join(os.homedir(), ".workbench-hub");
+  const custom = process.env.MANGOSTEEN_HUB_DIR?.trim();
+  const hubDir = custom ? path.resolve(custom) : path.join(os.homedir(), ".mangosteen-hub");
   return path.join(hubDir, "uploads");
 }
 
 function assertAttachmentSetWithinLimits(metas: AttachmentMeta[], label = "附件"): void {
   if (metas.length > MAX_ATTACHMENTS_PER_ITEM) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "invalid_input",
       `${label}最多 ${MAX_ATTACHMENTS_PER_ITEM} 个，当前 ${metas.length} 个`,
     );
   }
   const total = metas.reduce((sum, m) => sum + m.size, 0);
   if (total > MAX_ATTACHMENT_TOTAL_BYTES) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "payload_too_large",
       `${label}合计大小超过 ${formatAttachmentSize(MAX_ATTACHMENT_TOTAL_BYTES)} 上限`,
     );
@@ -142,18 +142,18 @@ function isSafeDisplayName(value: unknown): value is string {
 export function normalizeAttachments(raw: unknown): AttachmentMeta[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) {
-    throw new WorkbenchError("corrupt_record", "attachments 字段必须是数组");
+    throw new MangosteenError("corrupt_record", "attachments 字段必须是数组");
   }
   const ids = new Set<string>();
   const out: AttachmentMeta[] = [];
   for (const entry of raw) {
     if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new WorkbenchError("corrupt_record", "attachments 中的记录必须是对象");
+      throw new MangosteenError("corrupt_record", "attachments 中的记录必须是对象");
     }
     const obj = entry as Record<string, unknown>;
     const keys = Object.keys(obj);
     if (keys.some((k) => !["id", "name", "mimeType", "size", "sha256", "addedAt"].includes(k))) {
-      throw new WorkbenchError("corrupt_record", "attachments 记录包含未知字段");
+      throw new MangosteenError("corrupt_record", "attachments 记录包含未知字段");
     }
     if (
       !isAttachmentId(obj.id) ||
@@ -167,15 +167,15 @@ export function normalizeAttachments(raw: unknown): AttachmentMeta[] | undefined
       !Number.isSafeInteger(obj.addedAt) ||
       (obj.addedAt as number) < 0
     ) {
-      throw new WorkbenchError("corrupt_record", "attachments 记录字段损坏");
+      throw new MangosteenError("corrupt_record", "attachments 记录字段损坏");
     }
     const ext = attachmentExtension(obj.name);
     const expectedMime = ATTACHMENT_MIME_BY_EXT[ext];
     if (!expectedMime || expectedMime !== obj.mimeType) {
-      throw new WorkbenchError("corrupt_record", `附件 ${String(obj.id)} 的文件名或 MIME 不在白名单内`);
+      throw new MangosteenError("corrupt_record", `附件 ${String(obj.id)} 的文件名或 MIME 不在白名单内`);
     }
     if (ids.has(obj.id as string)) {
-      throw new WorkbenchError("corrupt_record", `附件 ID 重复: ${String(obj.id)}`);
+      throw new MangosteenError("corrupt_record", `附件 ID 重复: ${String(obj.id)}`);
     }
     ids.add(obj.id as string);
     out.push({
@@ -225,10 +225,10 @@ export interface StageUploadInput {
 /** 校验并写入 hub 暂存区，返回附件元数据。 */
 export function stageUpload(files: StageUploadInput[]): AttachmentMeta[] {
   if (files.length === 0) {
-    throw new WorkbenchError("invalid_input", "请选择至少一个附件文件");
+    throw new MangosteenError("invalid_input", "请选择至少一个附件文件");
   }
   if (files.length > MAX_ATTACHMENTS_PER_ITEM) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "invalid_input",
       `单次最多上传 ${MAX_ATTACHMENTS_PER_ITEM} 个附件，当前 ${files.length} 个`,
     );
@@ -240,7 +240,7 @@ export function stageUpload(files: StageUploadInput[]): AttachmentMeta[] {
     const mimeType = attachmentMimeType(name);
     const bytes = Buffer.isBuffer(file.bytes) ? file.bytes : Buffer.from(file.bytes);
     if (bytes.length > MAX_ATTACHMENT_BYTES) {
-      throw new WorkbenchError(
+      throw new MangosteenError(
         "payload_too_large",
         `文件 ${name} 超过单文件 ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} 上限`,
       );
@@ -249,7 +249,7 @@ export function stageUpload(files: StageUploadInput[]): AttachmentMeta[] {
   });
   const total = prepared.reduce((sum, p) => sum + p.bytes.length, 0);
   if (total > MAX_ATTACHMENT_TOTAL_BYTES) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "payload_too_large",
       `附件合计大小超过 ${formatAttachmentSize(MAX_ATTACHMENT_TOTAL_BYTES)} 上限`,
     );
@@ -271,7 +271,7 @@ export function stageUpload(files: StageUploadInput[]): AttachmentMeta[] {
           break;
         }
       }
-      if (!id) throw new WorkbenchError("execution_failed", "无法生成唯一附件 ID，请重试");
+      if (!id) throw new MangosteenError("execution_failed", "无法生成唯一附件 ID，请重试");
       const dir = resolveSafePath(stagingRoot, id);
       fs.mkdirSync(dir, { recursive: false, mode: 0o700 });
       created.push(dir);
@@ -302,30 +302,30 @@ export function stageUpload(files: StageUploadInput[]): AttachmentMeta[] {
 
 function readStagedMeta(id: string): { meta: AttachmentMeta; dir: string; filePath: string } {
   if (!isAttachmentId(id)) {
-    throw new WorkbenchError("invalid_input", `无效的附件 ID: ${id}`);
+    throw new MangosteenError("invalid_input", `无效的附件 ID: ${id}`);
   }
   const root = attachmentsStagingRoot();
   if (!fs.existsSync(root)) {
-    throw new WorkbenchError("not_found", "附件暂存区不存在或附件已过期");
+    throw new MangosteenError("not_found", "附件暂存区不存在或附件已过期");
   }
   const stagingRoot = canonicalRoot(root);
   const dir = path.join(stagingRoot, id);
   if (!fs.existsSync(dir) || fs.lstatSync(dir).isSymbolicLink()) {
-    throw new WorkbenchError("not_found", "附件不存在或已过期，请重新上传");
+    throw new MangosteenError("not_found", "附件不存在或已过期，请重新上传");
   }
   const metaPath = resolveSafePath(stagingRoot, id, "meta.json");
   if (!fs.existsSync(metaPath)) {
-    throw new WorkbenchError("not_found", "附件元数据已过期，请重新上传");
+    throw new MangosteenError("not_found", "附件元数据已过期，请重新上传");
   }
   const parsed = readJsonStrict<unknown>(metaPath, 16 * 1024);
   const metas = normalizeAttachments([parsed]);
   const meta = metas?.[0];
   if (!meta || meta.id !== id) {
-    throw new WorkbenchError("corrupt_record", "附件暂存元数据损坏");
+    throw new MangosteenError("corrupt_record", "附件暂存元数据损坏");
   }
   const filePath = resolveSafePath(stagingRoot, id, attachmentFileName(meta));
   if (!fs.existsSync(filePath)) {
-    throw new WorkbenchError("not_found", "附件文件不存在或已过期，请重新上传");
+    throw new MangosteenError("not_found", "附件文件不存在或已过期，请重新上传");
   }
   return { meta, dir, filePath };
 }
@@ -369,13 +369,13 @@ export function claimAttachments(
   const uniqueIds: string[] = [];
   for (const raw of attachmentIds) {
     if (!isAttachmentId(raw)) {
-      throw new WorkbenchError("not_found", `附件不存在或已过期: ${String(raw)}`);
+      throw new MangosteenError("not_found", `附件不存在或已过期: ${String(raw)}`);
     }
     if (!uniqueIds.includes(raw)) uniqueIds.push(raw);
   }
   if (uniqueIds.length === 0) return [];
   if (existing.length + uniqueIds.length > MAX_ATTACHMENTS_PER_ITEM) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "invalid_input",
       `单条记录最多 ${MAX_ATTACHMENTS_PER_ITEM} 个附件，已有 ${existing.length} 个，无法再添加 ${uniqueIds.length} 个`,
     );
@@ -385,13 +385,13 @@ export function claimAttachments(
   const mergedBytes =
     existing.reduce((sum, m) => sum + m.size, 0) + staged.reduce((sum, s) => sum + s.meta.size, 0);
   if (mergedBytes > MAX_ATTACHMENT_TOTAL_BYTES) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "payload_too_large",
       `附件合计大小超过 ${formatAttachmentSize(MAX_ATTACHMENT_TOTAL_BYTES)} 上限`,
     );
   }
   if (existing.some((m) => uniqueIds.includes(m.id))) {
-    throw new WorkbenchError("invalid_input", "附件 ID 已存在于目标记录");
+    throw new MangosteenError("invalid_input", "附件 ID 已存在于目标记录");
   }
 
   const target = ensureDir(targetDir);
@@ -401,7 +401,7 @@ export function claimAttachments(
     for (const item of staged) {
       const dest = resolveSafePath(target, attachmentFileName(item.meta));
       if (fs.existsSync(dest)) {
-        throw new WorkbenchError("invalid_input", `目标位置已存在同名附件: ${item.meta.id}`);
+        throw new MangosteenError("invalid_input", `目标位置已存在同名附件: ${item.meta.id}`);
       }
       moveFile(item.filePath, dest);
       moved.push(dest);
@@ -432,7 +432,7 @@ export function copyAttachments(
   if (metas.length === 0) return [];
   assertAttachmentSetWithinLimits(metas);
   if (!fs.existsSync(sourceDir)) {
-    throw new WorkbenchError("not_found", "源附件目录不存在");
+    throw new MangosteenError("not_found", "源附件目录不存在");
   }
   const source = canonicalRoot(sourceDir);
   const target = ensureDir(targetDir);
@@ -442,12 +442,12 @@ export function copyAttachments(
       const src = resolveSafePath(source, attachmentFileName(meta));
       const stat = fs.lstatSync(src);
       if (stat.isSymbolicLink() || !stat.isFile()) {
-        throw new WorkbenchError("symlink_not_allowed", `附件不是普通文件: ${meta.name}`);
+        throw new MangosteenError("symlink_not_allowed", `附件不是普通文件: ${meta.name}`);
       }
       const bytes = fs.readFileSync(src);
       const digest = createHash("sha256").update(bytes).digest("hex");
       if (digest !== meta.sha256) {
-        throw new WorkbenchError("corrupt_record", `附件 ${meta.name} 内容摘要校验失败`);
+        throw new MangosteenError("corrupt_record", `附件 ${meta.name} 内容摘要校验失败`);
       }
       const dest = resolveSafePath(target, attachmentFileName(meta));
       atomicWriteBuffer(dest, bytes, 0o600);
@@ -517,19 +517,19 @@ export function readAttachmentForServe(
 ): ServedAttachment {
   const meta = metas.find((m) => m.id === attId);
   if (!meta || !isAttachmentId(attId)) {
-    throw new WorkbenchError("not_found", "附件不存在");
+    throw new MangosteenError("not_found", "附件不存在");
   }
   if (!fs.existsSync(baseDir)) {
-    throw new WorkbenchError("not_found", "附件不存在");
+    throw new MangosteenError("not_found", "附件不存在");
   }
   const base = canonicalRoot(baseDir);
   const filePath = resolveSafePath(base, attachmentFileName(meta));
   if (!fs.existsSync(filePath)) {
-    throw new WorkbenchError("not_found", "附件文件不存在");
+    throw new MangosteenError("not_found", "附件文件不存在");
   }
   const stat = fs.lstatSync(filePath);
   if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new WorkbenchError("not_found", "附件文件不存在");
+    throw new MangosteenError("not_found", "附件文件不存在");
   }
   return servedAttachment(meta, fs.readFileSync(filePath));
 }
@@ -548,15 +548,15 @@ export function removeAttachment(
 ): AttachmentMeta[] {
   const meta = metas.find((m) => m.id === attId);
   if (!meta || !isAttachmentId(attId)) {
-    throw new WorkbenchError("not_found", "附件不存在");
+    throw new MangosteenError("not_found", "附件不存在");
   }
   const base = canonicalRoot(baseDir);
   const filePath = resolveSafePath(base, attachmentFileName(meta));
   if (!fs.existsSync(filePath)) {
-    throw new WorkbenchError("not_found", "附件文件不存在");
+    throw new MangosteenError("not_found", "附件文件不存在");
   }
   if (fs.lstatSync(filePath).isSymbolicLink()) {
-    throw new WorkbenchError("symlink_not_allowed", "拒绝删除符号链接附件");
+    throw new MangosteenError("symlink_not_allowed", "拒绝删除符号链接附件");
   }
   fs.rmSync(filePath, { force: true });
   return metas.filter((m) => m.id !== attId);

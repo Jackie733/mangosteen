@@ -1,4 +1,4 @@
-# Workbench 架构与产品设计规范（v7.0：对话驱动异步多 Worktree 指挥台）
+# Mangosteen 架构与产品设计规范（v7.0：对话驱动异步多 Worktree 指挥台）
 
 > 状态：当前权威设计基线（v7.0 彻底瘦身版）。数据契约见 [DOMAIN_CONTRACT.md](DOMAIN_CONTRACT.md)，L1 执行与回收流程见 [FLOW.md](FLOW.md)。
 
@@ -8,7 +8,7 @@
 
 **定位**：本地优先、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。
 
-开发者通过统一会话入口指挥多个本地 Git 项目与多份 AI CLI 订阅算力（Codex、QoderCN、OpenCode、AGY、OMP 以及通过 `~/.workbench-hub/acp.json` 动态接入的自定义 ACP Agent），每个任务默认在独立 Git Worktree 沙箱中并行执行，后台自动完成 WIP 检查点与透明 Checks 自愈，人类按需手动触发代码审查、随时查看 Diff 一键交付。
+开发者通过统一会话入口指挥多个本地 Git 项目与多份 AI CLI 订阅算力（Codex、QoderCN、OpenCode、AGY、OMP 以及通过 `~/.mangosteen-hub/acp.json` 动态接入的自定义 ACP Agent），每个任务默认在独立 Git Worktree 沙箱中并行执行，后台自动完成 WIP 检查点与透明 Checks 自愈，人类按需手动触发代码审查、随时查看 Diff 一键交付。
 
 ### 核心设计原则
 1. **L1 对话即执行（方案 A）**：消除重型工单状态机与顶部固定阶段按钮栏。默认 `Auto` 模式下由自然对话决定讨论还是写码；切换 `Plan` 或输入 `/plan` 可在源码只读的环境下调研和产出可选的 `plan.md`。
@@ -36,5 +36,5 @@
 - **`src/core/`**：Schema v7 领域模型与原子存储（`task_store.ts`、`task_engine.ts`、`task_worktree.ts`、`task_delivery.ts`、`skills.ts`、`git/`、`github.ts`、`gitee.ts`、`attachments.ts`）。
 - **`src/hub/`**：统一 L1 执行器（`executor.ts`）、上下文简报与常活交接档案（`context_brief.ts`）、精简 Prompt 与 Review 解析（`prompt.ts`）、多 CLI 双向驱动（`drivers/`、`codex_app_server.ts`）、自定义 ACP 配置（`acp_config.ts`）、持久化终端管理（`terminal.ts`）、后台 PR Watcher（`pr_watcher.ts`）、离线脱敏诊断打包（`diagnostics.ts`）、`ElicitationBroker`、精准人类介入通知与 Webhook 分发（`notifications.ts`）、`routing.ts`、`discovery/`、`pricing.ts`、`telemetry.ts`、`preview.ts`。
 - **`src/server/`**：HTTP/WS Hub 服务与项目级 Task API（`project_routes.ts`、`task_routes.ts`、`task_delivery_routes.ts`、`run_elicitation_routes.ts`），移除旧 MCP 服务。
-- **`src/cli/`**：精简 `wb` CLI（`start/stop/restart/status/open/serve/init/tasks/diagnose/service`）。
-- **`src/web/`**：React 19 + TanStack Query + Zustand + coss UI (`src/web/components/workbench/`)。
+- **`src/cli/`**：精简 `mgs` CLI（`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service`）。
+- **`src/web/`**：React 19 + TanStack Query + Zustand + coss UI (`src/web/components/mangosteen/`)。

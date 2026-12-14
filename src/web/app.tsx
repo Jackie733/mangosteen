@@ -11,17 +11,17 @@ import { Input } from "./components/ui/input.tsx";
 import { Label } from "./components/ui/label.tsx";
 import { AnchoredToastProvider, ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
-import { GlobalSettingsModal } from "./components/workbench/GlobalSettingsModal.tsx";
-import { AddProjectModal, ProjectSettingsModal } from "./components/workbench/Modals.tsx";
-import { Sidebar } from "./components/workbench/Sidebar.tsx";
-import { WorkbenchWorkspace } from "./components/workbench/WorkbenchWorkspace.tsx";
+import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
+import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/Modals.tsx";
+import { Sidebar } from "./components/mangosteen/Sidebar.tsx";
+import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
 import {
   focusComposerInput,
   isQuickNewTaskShortcut,
   resolveQuickNewTaskTarget,
 } from "./lib/quickNewTask.ts";
 import { readCurrentTaskRoute } from "./lib/taskRoute.ts";
-import { connectWorkbenchWs, queryClient, useAuthQuery, useHubStateQuery } from "./queries.ts";
+import { connectMangosteenWs, queryClient, useAuthQuery, useHubStateQuery } from "./queries.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 
 class RootErrorBoundary extends Component<
@@ -38,7 +38,7 @@ class RootErrorBoundary extends Component<
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error("[workbench] UI render error:", error, info.componentStack);
+    console.error("[mangosteen] UI render error:", error, info.componentStack);
   }
 
   override render() {
@@ -110,7 +110,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
           <CardHeader className="gap-2.5">
             <div className="flex items-center gap-2.5">
               <BrandMark className="size-6" />
-              <CardTitle>Workbench 登录</CardTitle>
+              <CardTitle>Mangosteen 登录</CardTitle>
             </div>
             <CardDescription className="text-xs">
               当前 Hub 已开放局域网访问，请输入访问密码继续。
@@ -157,7 +157,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
-function WorkbenchShell() {
+function MangosteenShell() {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
@@ -169,7 +169,7 @@ function WorkbenchShell() {
 
   useEffect(() => {
     if (!authed) return;
-    return connectWorkbenchWs();
+    return connectMangosteenWs();
   }, [authed]);
 
   useEffect(() => {
@@ -232,7 +232,7 @@ function WorkbenchShell() {
   return (
     <div className="relative flex h-dvh w-screen overflow-hidden bg-background text-foreground">
       <Sidebar />
-      <WorkbenchWorkspace />
+      <MangosteenWorkspace />
       <AddProjectModal />
       <GlobalSettingsModal />
       <ProjectSettingsModal />
@@ -247,7 +247,7 @@ function App() {
         <TooltipProvider delay={300}>
           <ToastProvider position="bottom-right">
             <AnchoredToastProvider>
-              <WorkbenchShell />
+              <MangosteenShell />
             </AnchoredToastProvider>
           </ToastProvider>
         </TooltipProvider>

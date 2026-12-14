@@ -7,19 +7,19 @@ import { appendTaskMessage, createTask, createTaskWorktree, getTask, getTaskDiff
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness, waitForComposerSettled, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser E2E — Diff & Review", () => {
+describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
   runTest("strips legacy routing on settings save and executes manual review from RightPanel and /review with selected models", async () => {
     const repoRoot = makeTempGitRepo();
     const project = await initProject(repoRoot, {
       automation: { autoCheck: false, autoHeal: false },
       checks: { commands: [] },
     });
-    const projectFile = path.join(repoRoot, ".workbench", "project.json");
+    const projectFile = path.join(repoRoot, ".mangosteen", "project.json");
     fs.writeFileSync(
       projectFile,
       JSON.stringify({
@@ -95,7 +95,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       ],
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -171,8 +171,8 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       await page.waitForSelector(`[data-testid="sidebar-task-${created.id}"]`);
       await page.click(`[data-testid="sidebar-task-${created.id}"]`);
       await page.waitForSelector('[data-testid="composer-input"]');
-      await page.waitForSelector("#wb-right-panel-toggle");
-      await page.click("#wb-right-panel-toggle");
+      await page.waitForSelector("#mgs-right-panel-toggle");
+      await page.click("#mgs-right-panel-toggle");
       await page.waitForSelector('[data-testid="right-tab-checks"]');
       await page.click('[data-testid="right-tab-checks"]');
       await page.waitForSelector('[data-testid="manual-review-select-trigger"]');
@@ -288,7 +288,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -311,7 +311,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="wb-sidebar"]');
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
       await page.waitForSelector('[data-testid="toggle-right-panel-btn"]');
       expect(await page.$('[data-testid="header-diff-pill"]')).toBeNull();
@@ -419,7 +419,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
     };
 
     const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       writeDiscovery: false,
@@ -442,7 +442,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="wb-sidebar"]');
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
       await page.waitForSelector('[data-testid="toggle-right-panel-btn"]');
       // 尚未 dispatch 时没有改动，顶栏不显示空的 Diff 胶囊。
@@ -592,7 +592,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       initialHarnesses: [],
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       hubMode: false,
       writeDiscovery: false,
@@ -700,10 +700,10 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
 
     // Seed a completed run with usage/cost and a raw log file so RunsTab KPI strip & log toggle can be verified.
     const runId = "run-ui-qa-1";
-    const runsDir = path.join(repoRoot, ".workbench", "tasks", created.id, "runs");
+    const runsDir = path.join(repoRoot, ".mangosteen", "tasks", created.id, "runs");
     fs.mkdirSync(runsDir, { recursive: true });
     fs.writeFileSync(path.join(runsDir, `${runId}.log`), "hello from raw run log\n", "utf8");
-    const taskPath = path.join(repoRoot, ".workbench", "tasks", created.id, "task.json");
+    const taskPath = path.join(repoRoot, ".mangosteen", "tasks", created.id, "task.json");
     const taskJson = JSON.parse(fs.readFileSync(taskPath, "utf8")) as { runs: unknown[] };
     taskJson.runs.push({
       id: runId,
@@ -741,7 +741,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       initialHarnesses: [],
       driverRegistry: new RunDriverRegistry([]),
     });
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       hubMode: false,
       port: 0,
@@ -877,7 +877,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
     const betaFileUrl = `file://${path.join(wtRoot, "src", "beta.ts")}#L2`;
     const alphaFileUrl = `file://${path.join(wtRoot, "alpha.ts")}`;
     const unchangedFileUrl = `file://${path.join(wtRoot, "unchanged.ts")}`;
-    const planFileUrl = `file://${path.join(repoRoot, ".workbench", "tasks", taskId, "plan.md")}`;
+    const planFileUrl = `file://${path.join(repoRoot, ".mangosteen", "tasks", taskId, "plan.md")}`;
 
     await appendTaskMessage(repoRoot, taskId, {
       role: "assistant",
@@ -924,7 +924,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       reviewReport,
     });
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       hubMode: false,
@@ -982,7 +982,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
       });
       await page.waitForFunction(
         () => {
-          const panel = document.getElementById("wb-right-panel");
+          const panel = document.getElementById("mgs-right-panel");
           const selected = document.querySelector('[data-testid="task-diff-selected"]')?.textContent ?? "";
           const targeted = document.querySelector('.task-diff-line[data-targeted="true"]')?.textContent ?? "";
           return (
@@ -1057,7 +1057,7 @@ describe("Workbench v7 Browser E2E — Diff & Review", () => {
         await page.$eval('[data-testid="task-diff-selected"]', (el) => el.textContent ?? ""),
       ).toContain("alpha.ts");
 
-      // 6. Click explicit .workbench/tasks/<id>/plan.md file:// link -> switches back to Plan tab.
+      // 6. Click explicit .mangosteen/tasks/<id>/plan.md file:// link -> switches back to Plan tab.
       await page.evaluate(() => {
         const link = document.querySelector<HTMLElement>(
           '[data-testid="message-feed"] a[data-file-link$="/plan.md"]',

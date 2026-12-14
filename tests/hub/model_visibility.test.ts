@@ -25,11 +25,11 @@ import {
 } from "../../src/web/lib/models.ts";
 
 const tempDirs: string[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 afterEach(() => {
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -244,9 +244,9 @@ describe("model visibility helpers", () => {
 
 describe("hub persistence and catalog probe skipping", () => {
   test("persists and clears modelVisibility in hub.json", () => {
-    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-vis-hub-"));
+    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-vis-hub-"));
     tempDirs.push(hubDir);
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
     updateHubPreferences({
       modelVisibility: {
@@ -268,7 +268,7 @@ describe("hub persistence and catalog probe skipping", () => {
   });
 
   test("HarnessCatalog skips background probes for disabled harnesses until re-enabled or force-refreshed", async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-vis-catalog-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-vis-catalog-"));
     tempDirs.push(root);
     const homeDir = path.join(root, "home");
     const hubDir = path.join(root, "hub");

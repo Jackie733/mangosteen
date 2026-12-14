@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import type { AgentAction, AgentRunRecord } from "../core/types.ts";
 import { atomicWriteJson, readJsonStrict, withFileLockSync } from "../core/fs.ts";
 import { resolveQuotaPool } from "./pricing.ts";
@@ -88,7 +88,7 @@ function readModelTelemetryCached(): ModelTelemetrySnapshot {
   }
   if (st.isSymbolicLink()) {
     telemetryCache = null;
-    throw new WorkbenchError("symlink_not_allowed", `不允许读取符号链接文件: ${filePath}`);
+    throw new MangosteenError("symlink_not_allowed", `不允许读取符号链接文件: ${filePath}`);
   }
   const sig = `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
   if (telemetryCache && telemetryCache.filePath === filePath && telemetryCache.sig === sig) {
@@ -135,10 +135,10 @@ function readModelTelemetryCached(): ModelTelemetrySnapshot {
     return snapshot;
   } catch (error) {
     telemetryCache = null;
-    if (error instanceof WorkbenchError && error.code === "not_found") {
+    if (error instanceof MangosteenError && error.code === "not_found") {
       return emptySnapshot();
     }
-    if (error instanceof WorkbenchError && error.code === "symlink_not_allowed") {
+    if (error instanceof MangosteenError && error.code === "symlink_not_allowed") {
       throw error;
     }
     return emptySnapshot();

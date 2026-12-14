@@ -1,11 +1,11 @@
 import { describe, expect } from "bun:test";
 import { createTask, createTaskWorktree, initProject } from "../../src/core/engine.ts";
-import { startWorkbenchServer } from "../../src/server/index.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Workbench v7 Browser E2E — Persistent Worktree Terminal (M5)", () => {
+describe("Mangosteen v7 Browser E2E — Persistent Worktree Terminal (M5)", () => {
   runTest("opens lazy Terminal tab, runs a command, and preserves output across tab switches", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -16,7 +16,7 @@ describe("Workbench v7 Browser E2E — Persistent Worktree Terminal (M5)", () =>
     const task = await createTask(repoRoot, { title: "Terminal persistence task" });
     await createTaskWorktree(repoRoot, task.id);
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       hubMode: false,
@@ -41,8 +41,8 @@ describe("Workbench v7 Browser E2E — Persistent Worktree Terminal (M5)", () =>
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
 
       // Open right panel via Diff toggle, then switch to Terminal tab
-      await page.waitForSelector("#wb-right-panel-toggle");
-      await page.click("#wb-right-panel-toggle");
+      await page.waitForSelector("#mgs-right-panel-toggle");
+      await page.click("#mgs-right-panel-toggle");
       await page.waitForSelector('[data-testid="right-tab-terminal"]');
       await page.click('[data-testid="right-tab-terminal"]');
 
@@ -55,14 +55,14 @@ describe("Workbench v7 Browser E2E — Persistent Worktree Terminal (M5)", () =>
 
       // Focus xterm and type a command
       await page.click('[data-testid="terminal-xterm-host"]');
-      await page.keyboard.type("echo WB_E2E_PERSIST_99", { delay: 10 });
+      await page.keyboard.type("echo MGS_E2E_PERSIST_99", { delay: 10 });
       await page.keyboard.press("Enter");
 
       // Wait for output to appear in xterm rows
       await page.waitForFunction(
         () => {
           const el = document.querySelector('[data-testid="terminal-xterm-host"]');
-          return Boolean(el?.textContent?.includes("WB_E2E_PERSIST_99"));
+          return Boolean(el?.textContent?.includes("MGS_E2E_PERSIST_99"));
         },
         { timeout: 10_000 },
       );
@@ -76,7 +76,7 @@ describe("Workbench v7 Browser E2E — Persistent Worktree Terminal (M5)", () =>
       await page.waitForFunction(
         () => {
           const el = document.querySelector('[data-testid="terminal-xterm-host"]');
-          return Boolean(el?.textContent?.includes("WB_E2E_PERSIST_99"));
+          return Boolean(el?.textContent?.includes("MGS_E2E_PERSIST_99"));
         },
         { timeout: 10_000 },
       );

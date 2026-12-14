@@ -21,7 +21,7 @@ import {
 } from "../../src/core/types.ts";
 
 const tempDirs: string[] = [];
-const origHubDir = process.env.WORKBENCH_HUB_DIR;
+const origHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -41,12 +41,12 @@ function expectCode(fn: () => unknown, code: string): void {
 }
 
 beforeEach(() => {
-  process.env.WORKBENCH_HUB_DIR = makeTempDir("wb-att-hub-");
+  process.env.MANGOSTEEN_HUB_DIR = makeTempDir("mgs-att-hub-");
 });
 
 afterEach(() => {
-  if (origHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = origHubDir;
+  if (origHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = origHubDir;
   while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -107,7 +107,7 @@ describe("附件核心模块", () => {
   });
 
   test("暂存 → 认领 → 读取 → 删除完整往返，sha256 与响应头正确", () => {
-    const target = makeTempDir("wb-att-target-");
+    const target = makeTempDir("mgs-att-target-");
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     const pdfBytes = Buffer.from("%PDF-1.4\n附件");
     const metas = stageUpload([
@@ -116,7 +116,7 @@ describe("附件核心模块", () => {
     ]);
 
     expect(metas[0]!.sha256).toHaveLength(64);
-    expect(fs.existsSync(path.join(process.env.WORKBENCH_HUB_DIR!, "uploads", metas[0]!.id))).toBe(true);
+    expect(fs.existsSync(path.join(process.env.MANGOSTEEN_HUB_DIR!, "uploads", metas[0]!.id))).toBe(true);
 
     const claimed = claimAttachments(
       metas.map((m) => m.id),
@@ -159,7 +159,7 @@ describe("附件核心模块", () => {
   });
 
   test("路径穿越 attId 一律拒绝，未知附件返回 not_found", () => {
-    const target = makeTempDir("wb-att-safe-");
+    const target = makeTempDir("mgs-att-safe-");
     const metas = stageUpload([{ name: "ok.txt", bytes: Buffer.from("ok") }]);
     const claimed = claimAttachments([metas[0]!.id], target);
 
@@ -170,14 +170,14 @@ describe("附件核心模块", () => {
   });
 
   test("暂存 TTL 惰性清扫与合并上限复检", () => {
-    const expired = path.join(process.env.WORKBENCH_HUB_DIR!, "uploads", "ATT-expired");
+    const expired = path.join(process.env.MANGOSTEEN_HUB_DIR!, "uploads", "ATT-expired");
     fs.mkdirSync(expired, { recursive: true });
     const old = Date.now() - 25 * 60 * 60 * 1000;
     fs.utimesSync(expired, old / 1000, old / 1000);
     expect(sweepStagedUploads()).toBe(1);
     expect(fs.existsSync(expired)).toBe(false);
 
-    const target = makeTempDir("wb-att-merge-");
+    const target = makeTempDir("mgs-att-merge-");
     const first = stageUpload(
       Array.from({ length: MAX_ATTACHMENTS_PER_ITEM }, (_, i) => ({
         name: `a-${i}.txt`,

@@ -14,7 +14,7 @@ import { isBranchContentLanded } from "../../src/core/git.ts";
 const tempDirs: string[] = [];
 
 function makeTempGitRepo(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-squash-detect-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-squash-detect-"));
   tempDirs.push(dir);
   Bun.spawnSync(["git", "init", "-b", "main"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: dir });

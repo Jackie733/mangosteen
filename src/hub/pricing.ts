@@ -409,7 +409,7 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
   let thinkingCount = 0;
   let toolCallsCount = 0;
   let toolErrorCount = 0;
-  let inWorkbenchHeader = true;
+  let inMangosteenHeader = true;
   let seenLauncherCmd = false;
 
   const lines = cleaned.split(/\r?\n/);
@@ -418,26 +418,26 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    if (trimmed.startsWith("[workbench:")) {
-      inWorkbenchHeader = true;
+    if (trimmed.startsWith("[mangosteen:")) {
+      inMangosteenHeader = true;
       continue;
     }
 
     if (OPENCODE_STEP_LINE_RE.test(trimmed)) {
-      inWorkbenchHeader = false;
+      inMangosteenHeader = false;
       stepCount++;
       continue;
     }
 
     if (trimmed === "thinking" || /^Thinking:/i.test(trimmed)) {
-      inWorkbenchHeader = false;
+      inMangosteenHeader = false;
       thinkingCount++;
       continue;
     }
 
     const ocTool = trimmed.match(OPENCODE_TOOL_LINE_RE);
     if (ocTool) {
-      inWorkbenchHeader = false;
+      inMangosteenHeader = false;
       toolCallsCount++;
       if (/\b(error|failed|enoent|exit\s+[1-9])\b/i.test(ocTool[2] ?? "")) {
         toolErrorCount++;
@@ -446,18 +446,18 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
     }
 
     if (SHELL_CMD_LINE_RE.test(trimmed)) {
-      if (!seenLauncherCmd && inWorkbenchHeader) {
+      if (!seenLauncherCmd && inMangosteenHeader) {
         seenLauncherCmd = true;
         continue;
       }
       seenLauncherCmd = true;
-      inWorkbenchHeader = false;
+      inMangosteenHeader = false;
       toolCallsCount++;
       continue;
     }
 
     if (trimmed === "exec" || trimmed.startsWith("\ud83d\udd27")) {
-      inWorkbenchHeader = false;
+      inMangosteenHeader = false;
       toolCallsCount++;
       continue;
     }
@@ -467,7 +467,7 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
     }
 
     if (trimmed.startsWith("> ") || trimmed.startsWith("assistant:")) {
-      inWorkbenchHeader = false;
+      inMangosteenHeader = false;
     }
   }
 

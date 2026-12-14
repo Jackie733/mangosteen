@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { WorkbenchError } from "../../src/core/errors.ts";
+import { MangosteenError } from "../../src/core/errors.ts";
 import {
   createOrUpdateGiteePr,
   detectGitRemoteProvider,
@@ -23,7 +23,7 @@ const LEGACY_PRIVATE_TOKEN = "private-secret-value";
 const tempDirs: string[] = [];
 
 function tempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-gitee-core-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-gitee-core-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -64,7 +64,7 @@ function mockEnterprise(
     expect(url).not.toContain(LEGACY_PRIVATE_TOKEN);
     const headers = new Headers(init?.headers);
     expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
-    expect(headers.get("User-Agent")).toBe("mcp-gitee-ent workbench");
+    expect(headers.get("User-Agent")).toBe("mcp-gitee-ent mangosteen");
 
     const response = respond(parsed, method, body);
     if (response) return response;
@@ -72,7 +72,7 @@ function mockEnterprise(
       return options.enterpriseListPage?.(parsed) ??
         json({
           total_count: 2,
-          data: [{ id: 456, name: "Workbench", path: "workbench" }, { id: 456, path: "openstring" }],
+          data: [{ id: 456, name: "Mangosteen", path: "mangosteen" }, { id: 456, path: "openstring" }],
         });
     }
     if (parsed.pathname === "/enterprises/users") {
@@ -109,10 +109,10 @@ describe("Gitee remote and work item reference parsing", () => {
     expect(parseGiteeRepoFromRemoteUrl("https://gitee.com/openstring/deepmdt-frontend-pc")).toBe(
       "openstring/deepmdt-frontend-pc",
     );
-    expect(parseGiteeRepoFromRemoteUrl("git@github.com:Jackie733/workbench.git")).toBeNull();
+    expect(parseGiteeRepoFromRemoteUrl("git@github.com:Jackie733/mangosteen.git")).toBeNull();
 
     expect(detectGitRemoteProvider("git@gitee.com:openstring/deepmdt-frontend-pc.git")).toBe("gitee");
-    expect(detectGitRemoteProvider("git@github.com:Jackie733/workbench.git")).toBe("github");
+    expect(detectGitRemoteProvider("git@github.com:Jackie733/mangosteen.git")).toBe("github");
     expect(detectGitRemoteProvider("https://example.com/foo/bar.git")).toBeNull();
 
     expect(parseGiteeIssueRef("#I8ABCD", { enterprise: "openstring" })).toEqual({
@@ -177,11 +177,11 @@ describe("Gitee enterprise import options", () => {
                 total_count: 101,
                 data: Array.from({ length: 100 }, (_, index) => ({ id: index + 1, path: `other-${index}` })),
               })
-            : json({ total_count: 101, data: [{ id: 456, path: "workbench" }] }),
+            : json({ total_count: 101, data: [{ id: 456, path: "mangosteen" }] }),
       },
     );
 
-    const options = await listGiteeImportOptions({ enterprise: "workbench" }, deps);
+    const options = await listGiteeImportOptions({ enterprise: "mangosteen" }, deps);
     expect(options.enterpriseEnabled).toBe(true);
     expect(options.states.map((state) => state.id)).toEqual(states.map((state) => state.id).reverse());
     expect(options.states[0]).toEqual({
@@ -216,7 +216,7 @@ describe("Gitee enterprise import options", () => {
       return undefined;
     });
 
-    const result = await listGiteeImportOptions({ enterprise: "workbench" }, deps);
+    const result = await listGiteeImportOptions({ enterprise: "mangosteen" }, deps);
     expect(result.states.map((state) => state.id)).toEqual([2, 9, 1]);
     expect(result.programs).toEqual([]);
     expect(
@@ -232,7 +232,7 @@ describe("Gitee enterprise import options", () => {
         const fetch: NonNullable<GiteeApiDeps["fetch"]> = async () => {
           throw new Error("No request allowed without an explicit token");
         };
-        expect(await listGiteeImportOptions({ enterprise: "workbench" }, { enterpriseToken, fetch })).toEqual({
+        expect(await listGiteeImportOptions({ enterprise: "mangosteen" }, { enterpriseToken, fetch })).toEqual({
           enterpriseEnabled: false,
           states: [],
           programs: [],
@@ -254,7 +254,7 @@ describe("Gitee enterprise issue pages", () => {
 
     const result = await listGiteeIssues(
       {
-        enterprise: "workbench",
+        enterprise: "mangosteen",
         filter: "collaborator",
         state: "all",
         search: "  search text  ",
@@ -278,7 +278,7 @@ describe("Gitee enterprise issue pages", () => {
     });
     expect(result).toMatchObject({
       account: "mcp-owner",
-      enterprise: "workbench",
+      enterprise: "mangosteen",
       page: 2,
       perPage: 10,
       totalCount: 36,
@@ -286,7 +286,7 @@ describe("Gitee enterprise issue pages", () => {
     });
     expect(result.items[0]).toMatchObject({
       ident: "IABC12",
-      url: "https://e.gitee.com/workbench/issues/list?issue=IABC12",
+      url: "https://e.gitee.com/mangosteen/issues/list?issue=IABC12",
       body: "",
       bodyLoaded: false,
       stateId: 12,
@@ -308,7 +308,7 @@ describe("Gitee enterprise issue pages", () => {
     const { calls, deps } = mockEnterprise((url) =>
       url.pathname.endsWith("/issues") ? json({ total_count: 0, data: [] }) : undefined,
     );
-    await listGiteeIssues({ enterprise: "workbench", filter }, deps);
+    await listGiteeIssues({ enterprise: "mangosteen", filter }, deps);
 
     const params = calls.find((call) => call.url.pathname.endsWith("/issues"))!.url.searchParams;
     expect(params.get(key)).toBe(value);
@@ -330,7 +330,7 @@ describe("Gitee enterprise issue pages", () => {
       const { calls, deps } = mockEnterprise((url) =>
         url.pathname.endsWith("/issues") ? json({ total_count: 0, data: [] }) : undefined,
       );
-      await listGiteeIssues({ enterprise: "workbench", state }, deps);
+      await listGiteeIssues({ enterprise: "mangosteen", state }, deps);
       const params = calls.find((call) => call.url.pathname.endsWith("/issues"))!.url.searchParams;
       expect(params.get("state")).toBe(expected);
     }
@@ -342,9 +342,9 @@ describe("Gitee enterprise issue pages", () => {
       const page = Number(url.searchParams.get("page"));
       return json({ total_count: 21, data: page === 1 ? [rawIssue()] : [] });
     });
-    const first = await listGiteeIssues({ enterprise: "workbench", page: 1, perPage: 10 }, deps);
-    const sparse = await listGiteeIssues({ enterprise: "workbench", page: 2, perPage: 10 }, deps);
-    const last = await listGiteeIssues({ enterprise: "workbench", page: 3, perPage: 10 }, deps);
+    const first = await listGiteeIssues({ enterprise: "mangosteen", page: 1, perPage: 10 }, deps);
+    const sparse = await listGiteeIssues({ enterprise: "mangosteen", page: 2, perPage: 10 }, deps);
+    const last = await listGiteeIssues({ enterprise: "mangosteen", page: 3, perPage: 10 }, deps);
     expect(first.hasMore).toBe(true);
     expect(sparse.items).toEqual([]);
     expect(sparse.hasMore).toBe(true);
@@ -374,7 +374,7 @@ describe("Gitee enterprise issue pages", () => {
       return undefined;
     });
 
-    const result = await listGiteeIssues({ enterprise: "workbench" }, deps);
+    const result = await listGiteeIssues({ enterprise: "mangosteen" }, deps);
     expect(result.items[0]).toMatchObject({
       programId: 101,
       programName: "Business project",
@@ -397,7 +397,7 @@ describe("Gitee enterprise issue pages", () => {
     { perPage: 101 },
   ])("rejects invalid IDs and pagination before querying", async (filters) => {
     const { calls, deps } = mockEnterprise(() => undefined);
-    await expect(listGiteeIssues({ enterprise: "workbench", ...filters }, deps)).rejects.toMatchObject({
+    await expect(listGiteeIssues({ enterprise: "mangosteen", ...filters }, deps)).rejects.toMatchObject({
       code: "invalid_input",
     });
     expect(calls).toEqual([]);
@@ -405,7 +405,7 @@ describe("Gitee enterprise issue pages", () => {
 
   test("does not broaden an explicitly empty selection", async () => {
     const { calls, deps } = mockEnterprise(() => undefined);
-    const result = await listGiteeIssues({ enterprise: "workbench", stateIds: [] }, deps);
+    const result = await listGiteeIssues({ enterprise: "mangosteen", stateIds: [] }, deps);
     expect(result).toMatchObject({ items: [], totalCount: 0, hasMore: false });
     expect(calls.some((call) => call.url.pathname.endsWith("/issues"))).toBe(false);
   });
@@ -562,13 +562,13 @@ describe("Gitee enterprise environment status", () => {
       }
       return undefined;
     });
-    const result = await listGiteeIssues({ enterprise: "workbench" }, deps);
+    const result = await listGiteeIssues({ enterprise: "mangosteen" }, deps);
     expect(result.items[0]?.title).toBe("[REDACTED]");
     expect(result.items[0]?.body).toBe("prefix [REDACTED]");
 
     try {
       await listGiteeImportOptions(
-        { enterprise: "workbench" },
+        { enterprise: "mangosteen" },
         {
           enterpriseToken: ENTERPRISE_TOKEN,
           fetch: async () => {
@@ -578,10 +578,10 @@ describe("Gitee enterprise environment status", () => {
       );
       throw new Error("Expected network error");
     } catch (error) {
-      expect(error).toBeInstanceOf(WorkbenchError);
-      const serialized = JSON.stringify((error as WorkbenchError).toJSON());
+      expect(error).toBeInstanceOf(MangosteenError);
+      const serialized = JSON.stringify((error as MangosteenError).toJSON());
       expect(serialized).not.toContain(ENTERPRISE_TOKEN);
-      expect((error as WorkbenchError).details?.upstreamErrorCode).toBe("gitee_enterprise_network_error");
+      expect((error as MangosteenError).details?.upstreamErrorCode).toBe("gitee_enterprise_network_error");
     }
   });
 
@@ -589,7 +589,7 @@ describe("Gitee enterprise environment status", () => {
     const { calls, deps } = mockEnterprise(() => undefined, {
       enterpriseListPage: () => json({ total_count: 1, data: [{ id: 1, path: "different" }] }),
     });
-    await expect(listGiteeImportOptions({ enterprise: "workbench" }, deps)).rejects.toMatchObject({
+    await expect(listGiteeImportOptions({ enterprise: "mangosteen" }, deps)).rejects.toMatchObject({
       code: "not_found",
       details: { upstreamErrorCode: "gitee_enterprise_not_accessible" },
     });
@@ -599,7 +599,7 @@ describe("Gitee enterprise environment status", () => {
   test("requires the MCP user ID and never substitutes the enterprise ID", async () => {
     const { calls, deps } = mockEnterprise(() => undefined, { user: { login: "mcp-owner" } });
     await expect(
-      listGiteeIssues({ enterprise: "workbench", filter: "collaborator" }, deps),
+      listGiteeIssues({ enterprise: "mangosteen", filter: "collaborator" }, deps),
     ).rejects.toMatchObject({ details: { upstreamErrorCode: "gitee_enterprise_invalid_response" } });
     expect(calls.some((call) => call.url.pathname.endsWith("/issues"))).toBe(false);
   });
@@ -611,15 +611,15 @@ describe("Gitee enterprise environment status", () => {
         : undefined,
     );
     try {
-      await listGiteeIssues({ enterprise: "workbench", filter: "collaborator" }, deps);
+      await listGiteeIssues({ enterprise: "mangosteen", filter: "collaborator" }, deps);
       throw new Error("Expected authorization error");
     } catch (error) {
-      expect(error).toBeInstanceOf(WorkbenchError);
-      expect((error as WorkbenchError).details).toMatchObject({
+      expect(error).toBeInstanceOf(MangosteenError);
+      expect((error as MangosteenError).details).toMatchObject({
         httpStatus: 403,
         upstreamErrorCode: "gitee_enterprise_http_error",
       });
-      expect(JSON.stringify((error as WorkbenchError).toJSON())).not.toContain(ENTERPRISE_TOKEN);
+      expect(JSON.stringify((error as MangosteenError).toJSON())).not.toContain(ENTERPRISE_TOKEN);
     }
     expect(
       calls.some(

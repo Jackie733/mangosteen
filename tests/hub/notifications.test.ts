@@ -9,10 +9,10 @@ import {
 const sampleEvent: AttentionNotificationEvent = {
   kind: "review_block",
   projectId: "proj-1",
-  projectName: "workbench",
+  projectName: "mangosteen",
   taskId: "task-abc",
   taskTitle: "优化并发检查队列",
-  title: "Workbench · 异构审查发现阻塞项",
+  title: "Mangosteen · 异构审查发现阻塞项",
   body: "发现 2 条高优建议",
   at: 1700000000000,
 };

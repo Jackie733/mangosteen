@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import type {
   AgentAction,
@@ -316,10 +316,10 @@ export class ElicitationBroker {
   }): ElicitationResolvedPayload {
     const entry = this.pendingById.get(input.elicitationId);
     if (!entry || entry.item.runId !== input.runId) {
-      throw new WorkbenchError("revision_conflict", "该交互提问已处理或已失效，请刷新当前状态");
+      throw new MangosteenError("revision_conflict", "该交互提问已处理或已失效，请刷新当前状态");
     }
     if (input.root && canonicalRoot(input.root) !== entry.item.root) {
-      throw new WorkbenchError("invalid_input", "项目路径不匹配，无法提交该交互提问");
+      throw new MangosteenError("invalid_input", "项目路径不匹配，无法提交该交互提问");
     }
 
     this.pendingById.delete(input.elicitationId);

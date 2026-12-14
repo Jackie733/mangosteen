@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import { EXCLUDE_PATHSPECS, GIT_REF_RE, GIT_TIMEOUT_MS, execGit, parsePorcelainZ, resolveGitCommitEnv, resolveGitToplevel } from "./commands.ts";
 import { observeGitSnapshot } from "./snapshot.ts";
@@ -11,7 +11,7 @@ export async function commitFilesInGit(
 ): Promise<{ commitHash: string; shortHash: string; branch: string | null }> {
   const base = canonicalRoot(root);
   if (files.length === 0) {
-    throw new WorkbenchError("invalid_input", "请至少选择 1 个要提交的文件", {
+    throw new MangosteenError("invalid_input", "请至少选择 1 个要提交的文件", {
       messageKey: "git.errCommitNoFiles",
     });
   }
@@ -19,7 +19,7 @@ export async function commitFilesInGit(
   const addRes = await execGit(gitRoot, ["add", "--", ...files], 30_000);
   if (addRes.code !== 0) {
     const msg = addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim();
-    throw new WorkbenchError("execution_failed", `暂存文件失败: ${msg || "git add 返回非零"}`, {
+    throw new MangosteenError("execution_failed", `暂存文件失败: ${msg || "git add 返回非零"}`, {
       messageKey: msg ? "git.errStageFailedDetail" : "git.errStageFailed",
       ...(msg ? { messageParams: { detail: msg } } : {}),
     });
@@ -28,7 +28,7 @@ export async function commitFilesInGit(
   const commitRes = await execGit(gitRoot, ["commit", "--only", "-F", "-", "--", ...files], 30_000, commitMessage);
   if (commitRes.code !== 0) {
     const msg = commitRes.stderr.toString("utf8").trim() || commitRes.stdout.toString("utf8").trim();
-    throw new WorkbenchError("execution_failed", `创建 Git 提交失败: ${msg || "git commit 返回非零"}`, {
+    throw new MangosteenError("execution_failed", `创建 Git 提交失败: ${msg || "git commit 返回非零"}`, {
       messageKey: msg ? "git.errCommitFailedDetail" : "git.errCommitFailed",
       ...(msg ? { messageParams: { detail: msg } } : {}),
     });
@@ -42,7 +42,7 @@ export async function commitFilesInGit(
   const rawBranch = branchRes.code === 0 ? branchRes.stdout.toString("utf8").trim() : "";
   const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
   if (!commitHash) {
-    throw new WorkbenchError("execution_failed", "提交已创建但无法读取提交哈希", {
+    throw new MangosteenError("execution_failed", "提交已创建但无法读取提交哈希", {
       messageKey: "git.errCommitNoHash",
     });
   }
@@ -66,8 +66,8 @@ export async function countWipCommitsBetween(root: string, baseRef: string, head
 }
 
 /**
- * Squashes all commits since `baseRef` plus any non-workbench working-tree edits on a sandbox branch
- * into a single clean commit with `commitMessage`, verifying that the content-tree fingerprint is unchanged (WB-20).
+ * Squashes all commits since `baseRef` plus any non-mangosteen working-tree edits on a sandbox branch
+ * into a single clean commit with `commitMessage`, verifying that the content-tree fingerprint is unchanged.
  */
 export async function squashBranchCommitsToSingleCommit(
   wtDir: string,
@@ -103,7 +103,7 @@ export async function squashBranchCommitsToSingleCommit(
   const resetRes = await execGit(wt, ["reset", "--soft", baseRef], 30_000);
   if (resetRes.code !== 0) {
     const msg = resetRes.stderr.toString("utf8").trim() || resetRes.stdout.toString("utf8").trim();
-    throw new WorkbenchError("execution_failed", `压缩沙箱提交历史失败: ${msg || "git reset --soft 失败"}`);
+    throw new MangosteenError("execution_failed", `压缩沙箱提交历史失败: ${msg || "git reset --soft 失败"}`);
   }
 
   try {
@@ -112,11 +112,11 @@ export async function squashBranchCommitsToSingleCommit(
       const addRes = await execGit(gitRoot, ["--literal-pathspecs", "add", "-A", "--", ...chunk], 30_000);
       if (addRes.code !== 0) {
         const msg = addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim();
-        throw new WorkbenchError("execution_failed", `暂存压缩提交文件失败: ${msg || "git add 失败"}`);
+        throw new MangosteenError("execution_failed", `暂存压缩提交文件失败: ${msg || "git add 失败"}`);
       }
     }
-    // Never include Workbench metadata or node_modules in squashed delivery commits.
-    await execGit(gitRoot, ["reset", "-q", "HEAD", "--", ".workbench", ".omp/workbench", "node_modules"], GIT_TIMEOUT_MS).catch(() => null);
+    // Never include Mangosteen metadata or node_modules in squashed delivery commits.
+    await execGit(gitRoot, ["reset", "-q", "HEAD", "--", ".mangosteen", ".omp/mangosteen", "node_modules"], GIT_TIMEOUT_MS).catch(() => null);
 
     const stagedRes = await execGit(wt, ["diff", "--cached", "--name-only", "-z"]);
     const stagedFiles =
@@ -129,26 +129,26 @@ export async function squashBranchCommitsToSingleCommit(
                 p &&
                 p !== "node_modules" &&
                 !p.startsWith("node_modules/") &&
-                p !== ".workbench" &&
-                !p.startsWith(".workbench/") &&
-                p !== ".omp/workbench" &&
-                !p.startsWith(".omp/workbench/"),
+                p !== ".mangosteen" &&
+                !p.startsWith(".mangosteen/") &&
+                p !== ".omp/mangosteen" &&
+                !p.startsWith(".omp/mangosteen/"),
             )
         : [];
     if (stagedFiles.length === 0) {
-      throw new WorkbenchError("invalid_input", "沙箱相对基线没有可压缩交付的代码改动");
+      throw new MangosteenError("invalid_input", "沙箱相对基线没有可压缩交付的代码改动");
     }
 
     const commitEnv = resolveGitCommitEnv(wt);
     const commitRes = await execGit(wt, ["commit", "--no-verify", "-F", "-"], 30_000, commitMessage, commitEnv);
     if (commitRes.code !== 0) {
       const msg = commitRes.stderr.toString("utf8").trim() || commitRes.stdout.toString("utf8").trim();
-      throw new WorkbenchError("execution_failed", `创建压缩交付提交失败: ${msg || "git commit 失败"}`);
+      throw new MangosteenError("execution_failed", `创建压缩交付提交失败: ${msg || "git commit 失败"}`);
     }
 
     const headInfo = await getHeadCommitInfo(wt);
     if (!headInfo) {
-      throw new WorkbenchError("execution_failed", "压缩提交已创建但无法读取提交哈希");
+      throw new MangosteenError("execution_failed", "压缩提交已创建但无法读取提交哈希");
     }
     const afterSnap = await observeGitSnapshot(wt);
     return {
@@ -228,7 +228,7 @@ export async function countCommitsBetween(root: string, baseRef: string, headRef
   }
 }
 
-/** Lists non-workbench files changed between baseRef and headRef. */
+/** Lists non-mangosteen files changed between baseRef and headRef. */
 export async function listCommittedFilesBetween(root: string, baseRef: string, headRef = "HEAD"): Promise<string[]> {
   const base = canonicalRoot(root);
   if (!baseRef || baseRef.includes("..") || !GIT_REF_RE.test(baseRef)) return [];

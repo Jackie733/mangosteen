@@ -23,7 +23,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-paste-blocks-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-paste-blocks-"));
   tempDirs.push(dir);
   return dir;
 }

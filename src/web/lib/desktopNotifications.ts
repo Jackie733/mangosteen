@@ -40,17 +40,17 @@ export function buildRunEndedNotification(input: RunEndedNoticeInput): DesktopNo
   const subject = input.taskTitle ? `「${input.taskTitle}」` : input.taskId;
   if (input.status === "failed") {
     return {
-      title: `Workbench · ${label}失败`,
+      title: `Mangosteen · ${label}失败`,
       body: input.error ? `${subject}：${input.error}` : `${subject} 运行失败，请查看详情`,
-      tag: `wb-run-${input.runId}`,
+      tag: `mgs-run-${input.runId}`,
       projectId: input.projectId,
       taskId: input.taskId,
     };
   }
   return {
-    title: `Workbench · ${label}已完成`,
+    title: `Mangosteen · ${label}已完成`,
     body: `${subject} 已完成，等待你查看或继续下一步`,
-    tag: `wb-run-${input.runId}`,
+    tag: `mgs-run-${input.runId}`,
     projectId: input.projectId,
     taskId: input.taskId,
   };
@@ -62,9 +62,9 @@ export function buildElicitationNotification(
 ): DesktopNotificationPayload {
   const subject = taskTitle ? `「${taskTitle}」` : item.taskId;
   return {
-    title: "Workbench · 需要你确认信息",
+    title: "Mangosteen · 需要你确认信息",
     body: `${subject}：${item.message}`,
-    tag: `wb-elicitation-${item.elicitationId}`,
+    tag: `mgs-elicitation-${item.elicitationId}`,
     projectId: item.projectId ?? null,
     taskId: item.taskId,
   };
@@ -85,7 +85,7 @@ export function buildAttentionNotification(input: {
   return {
     title: input.title,
     body: input.body ? `${subject}：${input.body}` : subject,
-    tag: `wb-attention-${input.kind}-${input.taskId}-${Math.floor(input.at / 5000)}`,
+    tag: `mgs-attention-${input.kind}-${input.taskId}-${Math.floor(input.at / 5000)}`,
     projectId: input.projectId,
     taskId: input.taskId,
   };

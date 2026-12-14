@@ -299,7 +299,7 @@ export class RunTraceCollector {
             this.warnedContextBloat = true;
             this.healthWarnings.push(`context_bloat:单轮上下文达到 ${input.contextTokens} tokens（窗口 85% 阈值 ${bloatThreshold}）`);
             this.opts.onWarning?.(
-              `[workbench] ⚠️ 上下文接近窗口上限：单轮上下文已达 ${input.contextTokens} tokens（窗口 ${this.opts.modelSpec.contextWindow}），建议收敛并完成当前任务。\n`,
+              `[mangosteen] ⚠️ 上下文接近窗口上限：单轮上下文已达 ${input.contextTokens} tokens（窗口 ${this.opts.modelSpec.contextWindow}），建议收敛并完成当前任务。\n`,
             );
           }
         }
@@ -313,7 +313,7 @@ export class RunTraceCollector {
           this.warnedPureReadDrift = true;
           this.healthWarnings.push("pure_read_drift:连续15+轮未产生任何代码写操作");
           this.opts.onWarning?.(
-            `[workbench] ⚠️ 探索漂移告警：已连续 ${effectiveTurns} 轮未产生任何代码修改，请收敛范围直接定位并修改目标文件。\n`,
+            `[mangosteen] ⚠️ 探索漂移告警：已连续 ${effectiveTurns} 轮未产生任何代码修改，请收敛范围直接定位并修改目标文件。\n`,
           );
         }
         this.sawExplicitCompactionInTurn = false;
@@ -335,7 +335,7 @@ export class RunTraceCollector {
         }
         if (
           input.category === "write" ||
-          /^(edit|write|patch|apply_patch|multiedit|notebookedit|wb_propose)/i.test(input.toolName)
+          /^(edit|write|patch|apply_patch|multiedit|notebookedit|mgs_propose)/i.test(input.toolName)
         ) {
           this.hasWriteActivity = true;
         }

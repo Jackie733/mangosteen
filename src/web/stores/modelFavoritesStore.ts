@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 /** 收藏以“一条一个键”保存，与既有本地收藏完全兼容。 */
-export const MODEL_FAVORITE_KEY_PREFIX = "wb-model-favorite::";
+export const MODEL_FAVORITE_KEY_PREFIX = "mgs-model-favorite::";
 
 interface StorageLike {
   readonly length: number;

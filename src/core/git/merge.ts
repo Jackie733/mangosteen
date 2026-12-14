@@ -67,10 +67,10 @@ export async function inspectMergeTreeConflict(
             .filter(
               (s) =>
                 s.length > 0 &&
-                s !== ".workbench" &&
-                !s.startsWith(".workbench/") &&
-                s !== ".omp/workbench" &&
-                !s.startsWith(".omp/workbench/") &&
+                s !== ".mangosteen" &&
+                !s.startsWith(".mangosteen/") &&
+                s !== ".omp/mangosteen" &&
+                !s.startsWith(".omp/mangosteen/") &&
                 s !== "node_modules" &&
                 !s.startsWith("node_modules/"),
             ),

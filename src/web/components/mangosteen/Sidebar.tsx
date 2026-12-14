@@ -53,7 +53,7 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/men
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { TaskListErrorState, TaskListSkeleton } from "./LoadingStates.tsx";
-import { WorkbenchPanel } from "./WorkbenchPanel.tsx";
+import { MangosteenPanel } from "./MangosteenPanel.tsx";
 
 function statusDotClass(status: TaskDerivedStatus): string {
   switch (status) {
@@ -460,7 +460,7 @@ export function Sidebar() {
   };
 
   return (
-    <WorkbenchPanel side="left" open={sidebarOpen} width={sidebarWidth}>
+    <MangosteenPanel side="left" open={sidebarOpen} width={sidebarWidth}>
       {/* Top Bar */}
       <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-3">
         <button
@@ -469,7 +469,7 @@ export function Sidebar() {
           onClick={() => selectTask(null, activeProjectId)}
         >
           <BrandMark className="size-5" />
-          <span className="app-brand-name">Workbench</span>
+          <span className="app-brand-name">Mangosteen</span>
         </button>
         <Button
           ref={collapseButtonRef}
@@ -477,7 +477,7 @@ export function Sidebar() {
           variant="ghost"
           title="折叠侧边栏"
           aria-label="折叠侧边栏"
-          aria-controls="wb-sidebar"
+          aria-controls="mgs-sidebar"
           aria-expanded={sidebarOpen}
           data-testid="sidebar-collapse-btn"
           onClick={() => setSidebarOpen(false)}
@@ -811,7 +811,7 @@ export function Sidebar() {
           <AlertDialogHeader>
             <AlertDialogTitle>从 Hub 移除项目？</AlertDialogTitle>
             <AlertDialogDescription>
-              确定将「{removeProjectTarget?.name}」从 Workbench Hub 移除吗？不会删除你本地磁盘上的代码文件。
+              确定将「{removeProjectTarget?.name}」从 Mangosteen Hub 移除吗？不会删除你本地磁盘上的代码文件。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -822,6 +822,6 @@ export function Sidebar() {
           </AlertDialogFooter>
         </AlertDialogPopup>
       </AlertDialog>
-    </WorkbenchPanel>
+    </MangosteenPanel>
   );
 }

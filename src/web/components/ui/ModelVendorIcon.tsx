@@ -2,7 +2,7 @@
  * Color vendor glyphs for model pickers.
  *
  * Path data is copied unmodified from @lobehub/icons-static-svg@1.107.0
- * (MIT License, Copyright (c) LobeHub) so the Workbench bundle does not need
+ * (MIT License, Copyright (c) LobeHub) so the Mangosteen bundle does not need
  * a new runtime dependency. Monochrome glyphs use currentColor so they remain
  * visible in both light and dark themes.
  */

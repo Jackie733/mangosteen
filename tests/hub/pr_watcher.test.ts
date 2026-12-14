@@ -12,12 +12,12 @@ import {
 import type { GitHubCommandDeps } from "../../src/core/github.ts";
 import type { PendingElicitationItem, TaskSummary } from "../../src/core/types.ts";
 import { PrWatcher } from "../../src/hub/pr_watcher.ts";
-import { buildAttentionQueueItems } from "../../src/web/components/workbench/AttentionQueueDialog.tsx";
+import { buildAttentionQueueItems } from "../../src/web/components/mangosteen/AttentionQueueDialog.tsx";
 
 const tempDirs: string[] = [];
 
 function makeTempGitRepo(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-pr-watcher-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-pr-watcher-"));
   tempDirs.push(dir);
   Bun.spawnSync(["git", "init", "-b", "main"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: dir });

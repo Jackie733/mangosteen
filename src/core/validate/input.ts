@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 import { CONTROL_CHARS, LONE_SURROGATE, isSafeText } from "./primitives.ts";
 import { MAX_HANDOFF_BYTES, MAX_PLAN_BYTES, MAX_REASON_CHARS, MAX_TITLE_CHARS } from "../types/shared.ts";
 
@@ -19,11 +19,11 @@ export function deriveTitleFromPrompt(text: string): string {
 export function normalizeTitle(title: string): string {
   const clean = title.replace(/\s+/g, " ").trim();
   if (!clean) {
-    throw new WorkbenchError("invalid_input", "任务标题不能为空");
+    throw new MangosteenError("invalid_input", "任务标题不能为空");
   }
   const chars = Array.from(clean);
   if (chars.length > MAX_TITLE_CHARS || CONTROL_CHARS.test(clean) || LONE_SURROGATE.test(clean)) {
-    throw new WorkbenchError("invalid_input", `任务标题无效或超过 ${MAX_TITLE_CHARS} 字符`);
+    throw new MangosteenError("invalid_input", `任务标题无效或超过 ${MAX_TITLE_CHARS} 字符`);
   }
   return clean;
 }
@@ -31,10 +31,10 @@ export function normalizeTitle(title: string): string {
 export function normalizeReason(reason: string, label = "原因"): string {
   const clean = reason.trim();
   if (!clean) {
-    throw new WorkbenchError("invalid_input", `${label}不能为空`);
+    throw new MangosteenError("invalid_input", `${label}不能为空`);
   }
   if (Array.from(clean).length > MAX_REASON_CHARS || CONTROL_CHARS.test(clean) || LONE_SURROGATE.test(clean)) {
-    throw new WorkbenchError("invalid_input", `${label}无效或超过 ${MAX_REASON_CHARS} 字符`);
+    throw new MangosteenError("invalid_input", `${label}无效或超过 ${MAX_REASON_CHARS} 字符`);
   }
   return clean;
 }
@@ -46,7 +46,7 @@ export function validateMarkdownContent(
 ): string {
   const maxBytes = kind === "plan" ? MAX_PLAN_BYTES : MAX_HANDOFF_BYTES;
   if (!isSafeText(content, maxBytes, allowEmpty)) {
-    throw new WorkbenchError("invalid_input", `${kind}.md 内容无效或超出 ${maxBytes} 字节上限`);
+    throw new MangosteenError("invalid_input", `${kind}.md 内容无效或超出 ${maxBytes} 字节上限`);
   }
   return content;
 }

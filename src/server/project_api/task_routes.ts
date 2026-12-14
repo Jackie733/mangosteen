@@ -25,7 +25,7 @@ import {
   updateQueuedTurn,
   updateTaskMeta,
 } from "../../core/engine.ts";
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import type {
   ModelTarget,
   TaskFileMention,
@@ -166,7 +166,7 @@ export async function handleTaskRoutes(
     }>(req);
     const text = (body.text ?? "").trim();
     if (!text) {
-      throw new WorkbenchError("invalid_input", "消息内容不能为空");
+      throw new MangosteenError("invalid_input", "消息内容不能为空");
     }
     const attachmentIds = readStringArray(body.stagedAttachmentIds, 12);
     const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, taskId, attachmentIds) : [];
@@ -229,7 +229,7 @@ export async function handleTaskRoutes(
     }
     if (method === "PATCH" && !queueAction) {
       const body = await readBody<{ text?: string }>(req);
-      if (!body.text?.trim()) throw new WorkbenchError("invalid_input", "消息内容不能为空");
+      if (!body.text?.trim()) throw new MangosteenError("invalid_input", "消息内容不能为空");
       await updateQueuedTurn(base, taskId, queuedId, body.text.trim());
       ctx.broadcastUi({ type: "task.updated", root: base, taskId });
       return jsonResponse({ detail: getTask(base, taskId, { runtime: ctx.executor.getRuntimeSignalsForRoot(base).get(taskId) }) });
@@ -237,7 +237,7 @@ export async function handleTaskRoutes(
     if (method === "POST" && queueAction === "steer") {
       const state = readTaskState(base, taskId);
       const item = state.queuedTurns.find((q) => q.id === queuedId);
-      if (!item) throw new WorkbenchError("not_found", "排队消息不存在");
+      if (!item) throw new MangosteenError("not_found", "排队消息不存在");
       await removeQueuedTurn(base, taskId, queuedId);
       const result = await ctx.executor.dispatchTaskTurn(base, taskId, {
         text: item.text,
@@ -293,7 +293,7 @@ export async function handleTaskRoutes(
     ctx.terminalManager?.closeByTask(base, taskId);
     const cleanup = await cleanupTaskWorktree(base, taskId, { force, deleteBranch: true });
     if (cleanup.hadUnsavedWork && !force) {
-      throw new WorkbenchError("conflict", "沙箱内存在未合并代码改动，请确认后再强制删除任务");
+      throw new MangosteenError("conflict", "沙箱内存在未合并代码改动，请确认后再强制删除任务");
     }
     await deleteTask(base, taskId);
     ctx.broadcastUi({ type: "task.deleted", root: base, taskId });

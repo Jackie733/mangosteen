@@ -81,7 +81,7 @@ export function getStepCategoryLabel(step: ExecutionStepItem): string {
       return "编辑";
     case "bash":
       return "命令";
-    case "wb_cli":
+    case "mgs_cli":
       return "工作台";
     case "web":
       return "联网";
@@ -249,7 +249,7 @@ function StepIcon({ step }: { step: ExecutionStepItem }) {
     case "write":
       return <FilePenLine className="size-3.5 shrink-0 text-emerald-600/85 dark:text-emerald-400/85" />;
     case "bash":
-    case "wb_cli":
+    case "mgs_cli":
       return <Terminal className="size-3.5 shrink-0 text-muted-foreground" />;
     case "web":
       return <Globe className="size-3.5 shrink-0 text-muted-foreground" />;

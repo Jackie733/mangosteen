@@ -25,7 +25,7 @@ export interface ResolvedSessionContext {
 }
 
 /**
- * Coordinates WB-26 provider session lookup, persisted task-level monotonic
+ * Coordinates provider session lookup, persisted task-level monotonic
  * dispatch sequencing (surviving Hub restarts), cursor watermarks, and
  * unhealthy-session invalidation.
  */

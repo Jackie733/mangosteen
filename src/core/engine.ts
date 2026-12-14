@@ -1,5 +1,5 @@
 export {
-  workbenchDir,
+  mangosteenDir,
   projectMetaPath,
   tasksRootDir,
   tasksIndexPath,

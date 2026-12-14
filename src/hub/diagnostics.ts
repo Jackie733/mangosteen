@@ -107,7 +107,7 @@ export function isPidAlive(pid: number): boolean {
 }
 
 /**
- * Append a structured JSON event line to ~/.workbench-hub/hub.log.
+ * Append a structured JSON event line to ~/.mangosteen-hub/hub.log.
  */
 export function appendHubLifecycleEvent(event: string, payload: Record<string, unknown> = {}): void {
   try {
@@ -193,7 +193,7 @@ export interface DiagnosticsBundle {
   generatedAt: string;
   truncated: boolean;
   meta: {
-    workbenchVersion: string;
+    mangosteenVersion: string;
     bunVersion: string;
     platform: string;
     arch: string;
@@ -361,7 +361,7 @@ export async function collectDiagnostics(
   candidateRuns.sort((a, b) => b.startedAt - a.startedAt);
   const selectedRuns = candidateRuns.slice(0, MAX_FAILED_RUN_SAMPLES);
   const failedRuns: DiagnosticRunSample[] = selectedRuns.map(({ sample, projectRoot }) => {
-    const runsDir = path.join(projectRoot, ".workbench", "tasks", sample.taskId, "runs");
+    const runsDir = path.join(projectRoot, ".mangosteen", "tasks", sample.taskId, "runs");
     const logFile = path.join(runsDir, `${sample.runId}.log`);
     const traceFile = path.join(runsDir, `${sample.runId}.events.jsonl`);
     const logTailRaw = readTailLines(logFile, 200, MAX_RUN_LOG_TAIL_BYTES).text;
@@ -400,7 +400,7 @@ export async function collectDiagnostics(
     generatedAt: new Date().toISOString(),
     truncated: hubLogRead.truncated,
     meta: {
-      workbenchVersion: packageInfo.version,
+      mangosteenVersion: packageInfo.version,
       bunVersion: typeof Bun !== "undefined" ? Bun.version : process.version,
       platform: process.platform,
       arch: process.arch,
@@ -492,7 +492,7 @@ export async function writeDiagnosticsBundle(
   const bundle = await collectDiagnostics(options);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const targetPath = path.resolve(
-    options.outPath?.trim() || path.join(process.cwd(), `workbench-diagnose-${stamp}.json`),
+    options.outPath?.trim() || path.join(process.cwd(), `mangosteen-diagnose-${stamp}.json`),
   );
   const serialized = `${JSON.stringify(bundle, null, 2)}\n`;
   if (targetPath.endsWith(".gz")) {

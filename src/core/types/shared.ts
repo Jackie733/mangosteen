@@ -1,6 +1,6 @@
 export const SCHEMA_VERSION = 7 as const;
 
-export const WORKBENCH_DIR = ".workbench" as const;
+export const MANGOSTEEN_DIR = ".mangosteen" as const;
 
 export const MAX_PLAN_BYTES = 256 * 1024;
 

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 
 export const MAX_TERMINAL_SCROLLBACK_CHARS = 64 * 1024;
@@ -111,7 +111,7 @@ export function validateTerminalDimensions(
     r < TERMINAL_MIN_DIM ||
     r > TERMINAL_MAX_DIM
   ) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "invalid_input",
       `终端尺寸必须在 ${TERMINAL_MIN_DIM}..${TERMINAL_MAX_DIM} 之间`,
     );
@@ -173,7 +173,7 @@ function buildCleanShellEnv(taskId: string, shellPath: string): Record<string, s
   env.SHELL = shellPath;
   env.TERM = "xterm-256color";
   env.COLORTERM = "truecolor";
-  env.WORKBENCH_TASK_ID = taskId;
+  env.MANGOSTEEN_TASK_ID = taskId;
   return env;
 }
 
@@ -269,7 +269,7 @@ export class TerminalManager {
     const { cols, rows } = validateTerminalDimensions(options.cols, options.rows);
 
     if (!fs.existsSync(options.cwd) || !fs.statSync(options.cwd).isDirectory()) {
-      throw new WorkbenchError("not_found", `终端工作目录不存在：${options.cwd}`);
+      throw new MangosteenError("not_found", `终端工作目录不存在：${options.cwd}`);
     }
 
     const existingForTask = Array.from(this.sessions.values()).filter(
@@ -285,7 +285,7 @@ export class TerminalManager {
     // Prune exited sessions if at cap, otherwise reject creating too many live PTYs
     const liveCount = existingForTask.filter((s) => s.status === "running").length;
     if (liveCount >= MAX_TERMINALS_PER_TASK) {
-      throw new WorkbenchError(
+      throw new MangosteenError(
         "invalid_input",
         `单个任务最多同时打开 ${MAX_TERMINALS_PER_TASK} 个终端会话`,
       );
@@ -386,10 +386,10 @@ export class TerminalManager {
 
   write(termId: string, data: string): void {
     const s = this.sessions.get(termId);
-    if (!s) throw new WorkbenchError("not_found", "终端会话不存在");
+    if (!s) throw new MangosteenError("not_found", "终端会话不存在");
     if (s.status !== "running") return;
     if (Buffer.byteLength(data, "utf8") > MAX_TERMINAL_INPUT_BYTES) {
-      throw new WorkbenchError("invalid_input", "单次终端输入超过 1 MiB 限制");
+      throw new MangosteenError("invalid_input", "单次终端输入超过 1 MiB 限制");
     }
     try {
       s.proc.terminal?.write(data);
@@ -400,7 +400,7 @@ export class TerminalManager {
 
   resize(termId: string, cols: number, rows: number): void {
     const s = this.sessions.get(termId);
-    if (!s) throw new WorkbenchError("not_found", "终端会话不存在");
+    if (!s) throw new MangosteenError("not_found", "终端会话不存在");
     const validated = validateTerminalDimensions(cols, rows);
     s.cols = validated.cols;
     s.rows = validated.rows;

@@ -24,20 +24,20 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { DriverAttachOptions, DriverResolveContext, HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
 const tempDirs: string[] = [];
-const serverHandles: WorkbenchServerHandle[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const serverHandles: MangosteenServerHandle[] = [];
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
-function makeTempGitRepo(prefix = "wb-p0-"): string {
+function makeTempGitRepo(prefix = "mgs-p0-"): string {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
 
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
@@ -99,8 +99,8 @@ async function waitForIdle(executor: HubExecutor, root: string, taskId: string, 
 
 afterEach(() => {
   while (serverHandles.length > 0) serverHandles.pop()!.stop();
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     try {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -112,7 +112,7 @@ afterEach(() => {
 
 describe("P0-1: Safe unified PR sync and fail-closed worktree cleanup", () => {
   test("manual syncTaskPrStatus retains dirty worktree by default instead of force-deleting local edits", async () => {
-    const repo = makeTempGitRepo("wb-p01-dirty-");
+    const repo = makeTempGitRepo("mgs-p01-dirty-");
     await initProject(repo);
     const task = await createTask(repo, { title: "Manual sync dirty PR" });
     await createTaskWorktree(repo, task.id);
@@ -155,7 +155,7 @@ describe("P0-1: Safe unified PR sync and fail-closed worktree cleanup", () => {
   });
 
   test("manual syncTaskPrStatus retains worktree when local HEAD advanced beyond delivered commit", async () => {
-    const repo = makeTempGitRepo("wb-p01-diverged-");
+    const repo = makeTempGitRepo("mgs-p01-diverged-");
     await initProject(repo);
     const task = await createTask(repo, { title: "Manual sync diverged PR" });
     await createTaskWorktree(repo, task.id);
@@ -195,7 +195,7 @@ describe("P0-1: Safe unified PR sync and fail-closed worktree cleanup", () => {
   });
 
   test("PR sync fails closed when Git state is unreadable or when worktree is locked/busy", async () => {
-    const repo = makeTempGitRepo("wb-p01-failclosed-");
+    const repo = makeTempGitRepo("mgs-p01-failclosed-");
     await initProject(repo);
     const task = await createTask(repo, { title: "Fail-closed PR sync" });
     await createTaskWorktree(repo, task.id);
@@ -268,7 +268,7 @@ describe("P0-1: Safe unified PR sync and fail-closed worktree cleanup", () => {
   });
 
   test("POST /api/tasks/:id/deliver/sync-pr protects dirty worktree by default and only discards on explicit opt-in", async () => {
-    const repo = makeTempGitRepo("wb-p01-http-");
+    const repo = makeTempGitRepo("mgs-p01-http-");
     await initProject(repo);
     const task = await createTask(repo, { title: "HTTP manual PR sync" });
     await createTaskWorktree(repo, task.id);
@@ -294,7 +294,7 @@ describe("P0-1: Safe unified PR sync and fail-closed worktree cleanup", () => {
 
     fs.writeFileSync(path.join(wt, "extra.ts"), "export const extra = 1;\n", "utf8");
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repo,
       port: 0,
       hubMode: false,
@@ -334,7 +334,7 @@ describe("P0-1: Safe unified PR sync and fail-closed worktree cleanup", () => {
 
 describe("P0-2: Persistent monotonic dispatchSeq across Hub restarts", () => {
   test("new HubExecutor instance after restart updates provider session cursor above high historical dispatchSeq", async () => {
-    const repo = makeTempGitRepo("wb-p02-seq-");
+    const repo = makeTempGitRepo("mgs-p02-seq-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Restart cursor continuity" });
     await createTaskWorktree(repo, task.id);
@@ -407,7 +407,7 @@ describe("P0-2: Persistent monotonic dispatchSeq across Hub restarts", () => {
 
 describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure preservation)", () => {
   test("queued /check and /compact execute in order and continue draining subsequent LLM turns", async () => {
-    const repo = makeTempGitRepo("wb-p03-slash-");
+    const repo = makeTempGitRepo("mgs-p03-slash-");
     await initProject(repo, {
       automation: { autoCheck: false, autoHeal: false },
       checks: { commands: [{ id: "smoke", name: "Smoke", command: "echo ok", runOnAutoCheck: true }] },
@@ -474,7 +474,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
   });
 
   test("queued turn is preserved (not lost and no duplicate user message) if startup fails, and lock stays clean", async () => {
-    const repo = makeTempGitRepo("wb-p03-fail-");
+    const repo = makeTempGitRepo("mgs-p03-fail-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Queue startup failure preservation" });
     await createTaskWorktree(repo, task.id);
@@ -548,7 +548,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
   });
 
   test("interactive /check holds busy reservation so concurrent turns queue and drain cleanly afterwards", async () => {
-    const repo = makeTempGitRepo("wb-p03-check-busy-");
+    const repo = makeTempGitRepo("mgs-p03-check-busy-");
     await initProject(repo, {
       automation: { autoCheck: false, autoHeal: false },
       checks: {
@@ -599,7 +599,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
 
 describe("P0-4: Check skipped transparency and immutable pre-review code snapshot", () => {
   test("skipped checks record outcome='skipped' and are never reported as passed in PR body or delivery suggest", async () => {
-    const repo = makeTempGitRepo("wb-p04-skipped-");
+    const repo = makeTempGitRepo("mgs-p04-skipped-");
     await initProject(repo, {
       automation: { autoCheck: false, autoHeal: false },
       checks: {
@@ -645,7 +645,7 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
   });
 
   test("review binds to immutable pre-review snapshot so mid-review edits mark review stale", async () => {
-    const repo = makeTempGitRepo("wb-p04-review-");
+    const repo = makeTempGitRepo("mgs-p04-review-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Mid-review edit staleness" });
     const wt = await createTaskWorktree(repo, task.id);
@@ -674,7 +674,7 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
           await new Promise<void>((resolve) => {
             releaseReview = resolve;
           });
-          options.onReplyText("```workbench-review\n{\"verdict\":\"pass\",\"summary\":\"Looks good on version A\",\"findings\":[]}\n```");
+          options.onReplyText("```mangosteen-review\n{\"verdict\":\"pass\",\"summary\":\"Looks good on version A\",\"findings\":[]}\n```");
           return { exitCode: 0 };
         })(),
         cancel: () => {},
@@ -712,7 +712,7 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
 
 describe("P0-5: Run handle eviction, startup lock safety, and childPid persistence", () => {
   test("completed runs are evicted from memory while persisted logs and traces remain readable from disk", async () => {
-    const repo = makeTempGitRepo("wb-p05-evict-");
+    const repo = makeTempGitRepo("mgs-p05-evict-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Memory eviction" });
     await createTaskWorktree(repo, task.id);
@@ -757,7 +757,7 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
   });
 
   test("faults during resolveSpawn or driver.attach release code-root lock and leave zero lingering active state", async () => {
-    const repo = makeTempGitRepo("wb-p05-fault-");
+    const repo = makeTempGitRepo("mgs-p05-fault-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Startup fault rollback" });
     const wt = await createTaskWorktree(repo, task.id);
@@ -820,7 +820,7 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
   });
 
   test("persists childPid on live runs and recoverOrphanedRuns marks dead-hub runs failed with attentionReason", async () => {
-    const repo = makeTempGitRepo("wb-p05-orphan-");
+    const repo = makeTempGitRepo("mgs-p05-orphan-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Orphan recovery & childPid" });
     await createTaskWorktree(repo, task.id);

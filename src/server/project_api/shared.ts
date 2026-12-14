@@ -2,7 +2,7 @@ import {
   getProjectStatus,
   listTasks,
 } from "../../core/engine.ts";
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type { GiteeApiDeps } from "../../core/gitee.ts";
 import type { GitHubCommandDeps } from "../../core/github.ts";
@@ -68,7 +68,7 @@ export function jsonResponse(data: unknown, status = 200): Response {
 }
 
 export function httpStatusForError(error: unknown): number {
-  if (error instanceof WorkbenchError) {
+  if (error instanceof MangosteenError) {
     switch (error.code) {
       case "invalid_input":
       case "invalid_path":
@@ -101,7 +101,7 @@ export async function readBody<T = Record<string, unknown>>(req: Request): Promi
   try {
     return JSON.parse(text) as T;
   } catch {
-    throw new WorkbenchError("invalid_input", "请求体不是合法的 JSON");
+    throw new MangosteenError("invalid_input", "请求体不是合法的 JSON");
   }
 }
 

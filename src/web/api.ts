@@ -186,14 +186,14 @@ export interface BrowseDirEntry {
   path: string;
   isDirectory: boolean;
   isGitRepo: boolean;
-  workbenchInitialized: boolean;
+  mangosteenInitialized: boolean;
 }
 
 export interface BrowseDirResponse {
   currentPath: string;
   parentPath: string | null;
   isGitRepo: boolean;
-  workbenchInitialized: boolean;
+  mangosteenInitialized: boolean;
   entries: BrowseDirEntry[];
 }
 

@@ -88,8 +88,8 @@ describe("quickNewTask helpers", () => {
     expect(formatQuickNewTaskTooltip({ projectName: null, disabled: true }, "⌘⇧O")).toBe(
       "请先添加本地项目",
     );
-    expect(formatQuickNewTaskTooltip({ projectName: "Workbench", disabled: false }, "⌘⇧O")).toBe(
-      "新建任务（Workbench） (⌘⇧O)",
+    expect(formatQuickNewTaskTooltip({ projectName: "Mangosteen", disabled: false }, "⌘⇧O")).toBe(
+      "新建任务（Mangosteen） (⌘⇧O)",
     );
     expect(formatQuickNewTaskTooltip({ projectName: null, disabled: false }, "Ctrl+Shift+O")).toBe(
       "新建任务 (Ctrl+Shift+O)",

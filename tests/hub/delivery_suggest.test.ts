@@ -23,16 +23,16 @@ import { buildDeliverySummaryPrompt, parseDeliverySuggestionFromReply } from "..
 import type { HarnessInfo } from "../../src/hub/types.ts";
 
 const tempDirs: string[] = [];
-const prevHubDir = process.env.WORKBENCH_HUB_DIR;
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
 
 function makeTempGitRepo(): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-delivery-suggest-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-delivery-suggest-"));
   const repoRoot = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
   fs.mkdirSync(repoRoot, { recursive: true });
   fs.mkdirSync(hubDir, { recursive: true });
   tempDirs.push(root);
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
   execFileSync("git", ["config", "user.email", "tester@example.com"], { cwd: repoRoot, stdio: "ignore" });
@@ -44,8 +44,8 @@ function makeTempGitRepo(): string {
 }
 
 afterEach(() => {
-  if (prevHubDir === undefined) delete process.env.WORKBENCH_HUB_DIR;
-  else process.env.WORKBENCH_HUB_DIR = prevHubDir;
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
     try {
       fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -80,9 +80,9 @@ function makeHarness(id: HarnessInfo["id"], model: string): HarnessInfo {
 }
 
 describe("delivery suggestion parsing", () => {
-  test("parses a fenced workbench-delivery JSON block", () => {
+  test("parses a fenced mangosteen-delivery JSON block", () => {
     const parsed = parseDeliverySuggestionFromReply({
-      replyText: "```workbench-delivery\n{\"subject\":\"feat(core): 更新 x\",\"body\":\"- 修改 app.ts\\n- 补充说明\"}\n```",
+      replyText: "```mangosteen-delivery\n{\"subject\":\"feat(core): 更新 x\",\"body\":\"- 修改 app.ts\\n- 补充说明\"}\n```",
       fallbackSubject: "请帮我修改 x",
     });
     expect(parsed).toEqual({ subject: "feat(core): 更新 x", body: "- 修改 app.ts\n- 补充说明" });
@@ -112,7 +112,7 @@ describe("delivery suggestion parsing", () => {
   test("normalizes an over-long multi-word subject to a single line within 120 chars without trailing period", () => {
     const long = `${"word ".repeat(40)}end.`;
     const parsed = parseDeliverySuggestionFromReply({
-      replyText: `\`\`\`workbench-delivery\n${JSON.stringify({ subject: long, body: "" })}\n\`\`\``,
+      replyText: `\`\`\`mangosteen-delivery\n${JSON.stringify({ subject: long, body: "" })}\n\`\`\``,
     });
     expect(parsed?.subject).not.toContain("\n");
     expect(Array.from(parsed!.subject).length).toBeLessThanOrEqual(120);
@@ -128,7 +128,7 @@ describe("delivery suggestion parsing", () => {
       ...Array.from({ length: 12 }, (_, i) => `- 第 ${i} 项`),
     ].join("\n");
     const parsed = parseDeliverySuggestionFromReply({
-      replyText: `\`\`\`workbench-delivery\n${JSON.stringify({ subject: "feat: x", body })}\n\`\`\``,
+      replyText: `\`\`\`mangosteen-delivery\n${JSON.stringify({ subject: "feat: x", body })}\n\`\`\``,
     });
     const lines = parsed!.body.split("\n");
     expect(lines.length).toBeLessThanOrEqual(8);
@@ -156,7 +156,7 @@ describe("delivery summary prompt", () => {
     expect(prompt).toContain("feat(core): init app");
     expect(prompt).toContain("NEVER copy the first user message");
     expect(prompt).toContain("sole source of truth");
-    expect(prompt).toContain("workbench-delivery");
+    expect(prompt).toContain("mangosteen-delivery");
   });
 
   test("only cites checks/review when the fingerprint matches", () => {
@@ -272,7 +272,7 @@ describe("HubExecutor.summarizeDelivery", () => {
     await initProject(repoRoot);
     const task = await createTask(repoRoot, { title: "请帮我修改 x" });
     const worktree = await createTaskWorktree(repoRoot, task.id);
-    const wtPath = path.join(repoRoot, ".workbench", "worktrees", task.id);
+    const wtPath = path.join(repoRoot, ".mangosteen", "worktrees", task.id);
     const codeRoot = worktree.path ?? wtPath;
     fs.writeFileSync(path.join(codeRoot, "app.ts"), "export const x = 2;\n", "utf8");
     return { task, codeRoot };
@@ -290,7 +290,7 @@ describe("HubExecutor.summarizeDelivery", () => {
       lastDispatchId: "run-keep",
       healthy: true,
     });
-    const taskDir = path.join(repoRoot, ".workbench", "tasks", task.id);
+    const taskDir = path.join(repoRoot, ".mangosteen", "tasks", task.id);
     const handoffPath = path.join(taskDir, "handoff.md");
     fs.mkdirSync(taskDir, { recursive: true });
     fs.writeFileSync(handoffPath, "ORIGINAL HANDOFF", "utf8");
@@ -301,7 +301,7 @@ describe("HubExecutor.summarizeDelivery", () => {
       policies: [] as string[],
       resumed: undefined as string | undefined,
       targets: [] as Array<{ harness: string; model: string; reasoningEffort?: string }>,
-      reply: "```workbench-delivery\n{\"subject\":\"feat(core): 更新 x 为 2\",\"body\":\"- 修改 app.ts\"}\n```",
+      reply: "```mangosteen-delivery\n{\"subject\":\"feat(core): 更新 x 为 2\",\"body\":\"- 修改 app.ts\"}\n```",
     };
     const executor = new HubExecutor({
       initialHarnesses: [makeHarness("codex", "gpt")],
@@ -345,7 +345,7 @@ describe("HubExecutor.summarizeDelivery", () => {
       calls: 0,
       policies: [] as string[],
       targets: [] as Array<{ harness: string; model: string; reasoningEffort?: string }>,
-      reply: "```workbench-delivery\n{\"subject\":\"feat(core): 更新 x 为 2\",\"body\":\"- 修改 app.ts\"}\n```",
+      reply: "```mangosteen-delivery\n{\"subject\":\"feat(core): 更新 x 为 2\",\"body\":\"- 修改 app.ts\"}\n```",
     };
     const executor = new HubExecutor({
       initialHarnesses: [makeHarness("codex", "gpt")],
@@ -418,7 +418,7 @@ describe("HubExecutor.summarizeDelivery", () => {
         const done = (async () => {
           if (isSummarizeCall) {
             await gate;
-            options.onReplyText("```workbench-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```");
+            options.onReplyText("```mangosteen-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```");
           } else {
             options.onReplyText("已按排队请求修改代码。");
           }
@@ -500,7 +500,7 @@ describe("HubExecutor.summarizeDelivery", () => {
             await new Promise<void>((resolve) => {
               summarizeGates.push(resolve);
             });
-            options.onReplyText("```workbench-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```");
+            options.onReplyText("```mangosteen-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```");
           } else {
             options.onReplyText("已按排队请求修改代码。");
           }
@@ -654,8 +654,8 @@ describe("HubExecutor.summarizeDelivery", () => {
     // Force the real startup-failure path: with the OS sandbox disabled and a
     // driver without native sandboxing, startRunInternal throws after the
     // reservation is taken but before any run is registered or spawned.
-    const prevSandboxEnv = process.env.WORKBENCH_DISABLE_OS_SANDBOX;
-    process.env.WORKBENCH_DISABLE_OS_SANDBOX = "1";
+    const prevSandboxEnv = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
+    process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
     let executor!: HubExecutor;
     let summarizeResolveCalls = 0;
     let turnAttachCalls = 0;
@@ -742,8 +742,8 @@ describe("HubExecutor.summarizeDelivery", () => {
       expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
       expect(getTask(repoRoot, task.id).state.queuedTurns).toHaveLength(0);
     } finally {
-      if (prevSandboxEnv === undefined) delete process.env.WORKBENCH_DISABLE_OS_SANDBOX;
-      else process.env.WORKBENCH_DISABLE_OS_SANDBOX = prevSandboxEnv;
+      if (prevSandboxEnv === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
+      else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = prevSandboxEnv;
     }
   });
 
@@ -785,7 +785,7 @@ describe("HubExecutor.summarizeDelivery", () => {
         calls += 1;
         const done = (async () => {
           await gate;
-          options.onReplyText("```workbench-delivery\n{\"subject\":\"feat: late\",\"body\":\"- x\"}\n```");
+          options.onReplyText("```mangosteen-delivery\n{\"subject\":\"feat: late\",\"body\":\"- x\"}\n```");
           return { exitCode: 0 };
         })();
         return {
@@ -958,7 +958,7 @@ describe("HubExecutor.summarizeDelivery", () => {
       calls: 0,
       policies: [] as string[],
       targets: [] as Array<{ harness: string; model: string; reasoningEffort?: string }>,
-      reply: "```workbench-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```",
+      reply: "```mangosteen-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```",
     };
     const executor = new HubExecutor({
       initialHarnesses: [makeHarness("codex", "gpt")],

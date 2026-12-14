@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import type {
   ApprovalKind,
   ElicitationResponsePayload,
@@ -21,7 +21,7 @@ import { buildHarnessIsolationArgs } from "../harness_cmd.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
-  extractWbCommand,
+  extractMgsCommand,
   formatToolInputBounded,
   formatToolOutputBounded,
   formatTraceTextBounded,
@@ -85,7 +85,7 @@ interface ActiveToolState {
   files: string[];
   rawInput?: unknown;
   command?: string;
-  wbCommand?: string;
+  mgsCommand?: string;
   ended: boolean;
 }
 
@@ -434,7 +434,7 @@ export function driveAcpProcess(
       const rawInput = update.rawInput;
       const summary = summarizeToolInput(rawInput) || rawTitle;
       const category = classifyToolName(toolKind || toolName, rawInput);
-      const wbCommand = extractWbCommand(toolName, rawInput);
+      const mgsCommand = extractMgsCommand(toolName, rawInput);
       const files = Array.from(
         new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
       ).slice(0, 24);
@@ -449,7 +449,7 @@ export function driveAcpProcess(
         files,
         rawInput,
         command: extractCommandFromRawInput(rawInput),
-        wbCommand,
+        mgsCommand,
         ended: false,
       });
 
@@ -463,7 +463,7 @@ export function driveAcpProcess(
         ...(inp.text !== undefined ? { inputText: inp.text } : {}),
         ...(inp.truncated ? { inputTruncated: true } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
-        ...(wbCommand ? { wbCommand } : {}),
+        ...(mgsCommand ? { mgsCommand } : {}),
       });
       return;
     }
@@ -483,7 +483,7 @@ export function driveAcpProcess(
         const rawInput = update.rawInput;
         const summary = summarizeToolInput(rawInput) || rawTitle;
         const category = classifyToolName(toolKind || toolName, rawInput);
-        const wbCommand = extractWbCommand(toolName, rawInput);
+        const mgsCommand = extractMgsCommand(toolName, rawInput);
         const files = Array.from(
           new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
         ).slice(0, 24);
@@ -498,7 +498,7 @@ export function driveAcpProcess(
           files,
           rawInput,
           command: extractCommandFromRawInput(rawInput),
-          wbCommand,
+          mgsCommand,
           ended: false,
         };
         activeTools.set(callId, created);
@@ -512,7 +512,7 @@ export function driveAcpProcess(
           ...(inp.text !== undefined ? { inputText: inp.text } : {}),
           ...(inp.truncated ? { inputTruncated: true } : {}),
           ...(files.length > 0 ? { filesTouched: files } : {}),
-          ...(wbCommand ? { wbCommand } : {}),
+          ...(mgsCommand ? { mgsCommand } : {}),
         });
       }
 
@@ -544,7 +544,7 @@ export function driveAcpProcess(
           ...(isError ? { isError: true } : {}),
           durationMs: Math.max(0, Date.now() - targetTool.startedAt),
           ...(files.length > 0 ? { filesTouched: files } : {}),
-          ...(targetTool.wbCommand ? { wbCommand: targetTool.wbCommand } : {}),
+          ...(targetTool.mgsCommand ? { mgsCommand: targetTool.mgsCommand } : {}),
         });
         options.onDisplayText?.(
           `🔧 调用工具: ${targetTool.toolName}${targetTool.summary ? ` (${targetTool.summary})` : ""}\n`,
@@ -706,7 +706,7 @@ export function driveAcpProcess(
       await sendRequest("initialize", {
         protocolVersion: 1,
         clientCapabilities: options.onElicitationRequest ? { elicitation: { form: {} } } : {},
-        clientInfo: { name: "workbench", version: "5.0.0" },
+        clientInfo: { name: "mangosteen", version: "5.0.0" },
       });
 
       let sessionResult: Record<string, unknown> | null = null;
@@ -730,7 +730,7 @@ export function driveAcpProcess(
       if (!sessionResult) {
         if (options.resumedSessionId) {
           actuallyResumed = false;
-          options.onWarning?.(`[workbench] ⚠️ ${profile.logName} 原生会话已失效，已自动切换为完整交接上下文重建会话\n`);
+          options.onWarning?.(`[mangosteen] ⚠️ ${profile.logName} 原生会话已失效，已自动切换为完整交接上下文重建会话\n`);
         }
         sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
           cwd: options.cwd,
@@ -780,12 +780,12 @@ export function driveAcpProcess(
               value: targetModel,
             });
           } catch (err) {
-            const note = `[workbench] ⚠️ ${profile.logName} 切换模型 ${targetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
+            const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${targetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
             options.onWarning?.(note);
           }
         } else if (!modelSupported) {
           options.onWarning?.(
-            `[workbench] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
+            `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
           );
         }
       }
@@ -810,7 +810,7 @@ export function driveAcpProcess(
             });
           } catch (err) {
             options.onWarning?.(
-              `[workbench] ⚠️ ${profile.logName} 切换权限模式 ${desiredMode} 失败 (${err instanceof Error ? err.message : String(err)})\n`,
+              `[mangosteen] ⚠️ ${profile.logName} 切换权限模式 ${desiredMode} 失败 (${err instanceof Error ? err.message : String(err)})\n`,
             );
           }
         }
@@ -847,7 +847,7 @@ export function driveAcpProcess(
                 value: targetEffort,
               });
             } catch (err) {
-              const note = `[workbench] ⚠️ ${profile.logName} 设置思考深度 ${targetEffort} 失败 (${err instanceof Error ? err.message : String(err)})\n`;
+              const note = `[mangosteen] ⚠️ ${profile.logName} 设置思考深度 ${targetEffort} 失败 (${err instanceof Error ? err.message : String(err)})\n`;
               options.onWarning?.(note);
             }
           }
@@ -900,7 +900,7 @@ export function driveAcpProcess(
               isError: true,
               durationMs: Math.max(0, nowTs - tool.startedAt),
               ...(tool.files.length > 0 ? { filesTouched: tool.files } : {}),
-              ...(tool.wbCommand ? { wbCommand: tool.wbCommand } : {}),
+              ...(tool.mgsCommand ? { mgsCommand: tool.mgsCommand } : {}),
             });
           }
           activeTools.clear();
@@ -1104,14 +1104,14 @@ export function createCustomAcpDriver(options: { hubDir?: string } = {}): Harnes
   const resolveAgentForModel = (modelId: string): { agent: CustomAcpAgentConfig; bareModel?: string } => {
     const parsed = parseCustomAcpModelId(modelId);
     if (!parsed) {
-      throw new WorkbenchError("invalid_input", `无效的自定义 ACP 模型标识：${modelId}`);
+      throw new MangosteenError("invalid_input", `无效的自定义 ACP 模型标识：${modelId}`);
     }
     const cfg = readAcpConfigFile(options.hubDir);
     const agent = cfg.agents.find((a) => a.id === parsed.agentId);
     if (!agent || agent.enabled === false) {
-      throw new WorkbenchError(
+      throw new MangosteenError(
         "not_found",
-        `未找到已启用的自定义 ACP Agent：${parsed.agentId}（请检查 ~/.workbench-hub/acp.json）`,
+        `未找到已启用的自定义 ACP Agent：${parsed.agentId}（请检查 ~/.mangosteen-hub/acp.json）`,
       );
     }
     return { agent, bareModel: parsed.model ?? agent.defaultModel };

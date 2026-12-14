@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 
 export const GIT_REF_RE = /^[0-9a-f]{7,64}$/i;
 
@@ -13,7 +13,7 @@ export const GIT_BRANCH_RE = /^(?![-.])(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]{1,128}
 export function validateGitHubRepoSlug(repo: string): string {
   const trimmed = repo.trim();
   if (!GITHUB_REPO_RE.test(trimmed)) {
-    throw new WorkbenchError("invalid_input", `无效的 GitHub 仓库标识（应为 owner/repo）: ${repo}`, {
+    throw new MangosteenError("invalid_input", `无效的 GitHub 仓库标识（应为 owner/repo）: ${repo}`, {
       messageKey: "github.errInvalidRepo",
       messageParams: { repo },
     });
@@ -24,7 +24,7 @@ export function validateGitHubRepoSlug(repo: string): string {
 export function validateGiteeRepoSlug(repo: string): string {
   const trimmed = repo.trim();
   if (!GITHUB_REPO_RE.test(trimmed)) {
-    throw new WorkbenchError("invalid_input", `无效的 Gitee 仓库标识（应为 owner/repo）: ${repo}`, {
+    throw new MangosteenError("invalid_input", `无效的 Gitee 仓库标识（应为 owner/repo）: ${repo}`, {
       messageKey: "gitee.errInvalidRepo",
       messageParams: { repo },
     });
@@ -35,7 +35,7 @@ export function validateGiteeRepoSlug(repo: string): string {
 export function validateGiteeEnterpriseSlug(enterprise: string): string {
   const trimmed = enterprise.trim();
   if (!GITEE_ENTERPRISE_RE.test(trimmed)) {
-    throw new WorkbenchError("invalid_input", `无效的 Gitee 企业空间标识: ${enterprise}`, {
+    throw new MangosteenError("invalid_input", `无效的 Gitee 企业空间标识: ${enterprise}`, {
       messageKey: "gitee.errInvalidEnterprise",
       messageParams: { enterprise },
     });
@@ -46,7 +46,7 @@ export function validateGiteeEnterpriseSlug(enterprise: string): string {
 export function validateGiteeIssueIdent(ident: string): string {
   const trimmed = ident.trim().replace(/^#/, "");
   if (!GITEE_ISSUE_IDENT_RE.test(trimmed)) {
-    throw new WorkbenchError("invalid_input", `无效的 Gitee 工作项编号: ${ident}`, {
+    throw new MangosteenError("invalid_input", `无效的 Gitee 工作项编号: ${ident}`, {
       messageKey: "gitee.errInvalidIssueIdent",
       messageParams: { ident },
     });
@@ -57,7 +57,7 @@ export function validateGiteeIssueIdent(ident: string): string {
 export function validateGitBranchName(branch: string): string {
   const trimmed = branch.trim();
   if (!GIT_BRANCH_RE.test(trimmed) || trimmed.includes("//") || trimmed === "HEAD") {
-    throw new WorkbenchError("invalid_input", `非法的 Git 分支名: ${branch}`, {
+    throw new MangosteenError("invalid_input", `非法的 Git 分支名: ${branch}`, {
       messageKey: "git.errInvalidBranch",
       messageParams: { branch },
     });

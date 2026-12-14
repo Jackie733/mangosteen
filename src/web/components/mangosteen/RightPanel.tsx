@@ -48,8 +48,8 @@ import { ContextTab } from "./ContextTab.tsx";
 import { PlanDocumentPreview } from "./PlanDocumentPreview.tsx";
 import { RunsTab } from "./RunsTab.tsx";
 import { TaskDiffView } from "./TaskDiffView.tsx";
-import { WorkbenchPanel } from "./WorkbenchPanel.tsx";
-import type { DiffFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./WorkbenchWorkspace.tsx";
+import { MangosteenPanel } from "./MangosteenPanel.tsx";
+import type { DiffFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./MangosteenWorkspace.tsx";
 
 const LazyTerminalTab = lazy(() => import("./TerminalTab.tsx"));
 
@@ -68,7 +68,7 @@ function RightPanelFrame({ open, children }: { open: boolean; children?: ReactNo
     if (!open) return;
     const handle = handleRef.current!;
     const panel = handle.parentElement!;
-    const workspace = handle.closest(".workbench-workspace")!;
+    const workspace = handle.closest(".mangosteen-workspace")!;
     const updateLimit = () => setLimit(resizeLimit(panel));
     updateLimit();
     const observer = new ResizeObserver(updateLimit);
@@ -124,7 +124,7 @@ function RightPanelFrame({ open, children }: { open: boolean; children?: ReactNo
   }
 
   return (
-    <WorkbenchPanel side="right" open={open} width={width}>
+    <MangosteenPanel side="right" open={open} width={width}>
       <div
         ref={handleRef}
         className="right-panel-resizer"
@@ -132,7 +132,7 @@ function RightPanelFrame({ open, children }: { open: boolean; children?: ReactNo
         tabIndex={0}
         title="拖动调整右侧工程面板宽度"
         aria-label="调整右侧工程面板宽度"
-        aria-controls="wb-right-panel"
+        aria-controls="mgs-right-panel"
         aria-orientation="vertical"
         aria-valuemin={Math.min(RIGHT_PANEL_MIN_WIDTH, limit ?? RIGHT_PANEL_MIN_WIDTH)}
         aria-valuemax={limit}
@@ -148,7 +148,7 @@ function RightPanelFrame({ open, children }: { open: boolean; children?: ReactNo
         onKeyDown={resizeWithKeyboard}
       />
       {children}
-    </WorkbenchPanel>
+    </MangosteenPanel>
   );
 }
 
@@ -354,7 +354,7 @@ export function RightPanel({
           title="收起面板"
           onClick={() => {
             setRightPanelOpen(false);
-            document.getElementById("wb-right-panel-toggle")?.focus();
+            document.getElementById("mgs-right-panel-toggle")?.focus();
           }}
         >
           <X className="size-4" />
@@ -372,7 +372,7 @@ export function RightPanel({
           onTargetConsumed={onConsumeDiffTarget}
           onMention={(path) => {
             addMention(selectedTaskId, { path });
-            document.getElementById("wb-composer-input")?.focus();
+            document.getElementById("mgs-composer-input")?.focus();
           }}
           diffComments={diffComments}
           canComment={!isClosed}
@@ -396,7 +396,7 @@ export function RightPanel({
             }
             clearDiffComments(selectedTaskId);
             showToast("已将 Diff 批注放入输入框", "success");
-            document.getElementById("wb-composer-input")?.focus();
+            document.getElementById("mgs-composer-input")?.focus();
           }}
           onSendDiffCommentsFix={() => {
             const prompt = formatDiffCommentsPrompt(diffComments);

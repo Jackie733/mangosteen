@@ -7,7 +7,7 @@ export interface ParsedArgs {
 }
 
 /**
- * 前台 `wb serve` 的默认地址必须保持稳定：浏览器 localStorage 按 origin 隔离，
+ * 前台 `mgs serve` 的默认地址必须保持稳定：浏览器 localStorage 按 origin 隔离，
  * 每次重启都换随机端口会让同一仓库的 Gitee 筛选偏好看起来“丢失”。
  * 仍可通过显式 `--port 0` 申请随机端口。
  */
@@ -28,6 +28,7 @@ const BOOLEAN_FLAGS: Record<string, true> = {
   sota: true,
   global: true,
   hub: true,
+  single: true,
   "keep-home": true,
 };
 

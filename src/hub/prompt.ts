@@ -133,7 +133,7 @@ function buildRolePrefix(input: {
 }): string {
   if (input.mode === "plan") {
     return [
-      `You are working inside Workbench task \`${input.taskId}\` in **Plan Mode**.`,
+      `You are working inside Mangosteen task \`${input.taskId}\` in **Plan Mode**.`,
       `- Working directory: \`${input.codeRoot}\``,
       `- Project source and Git metadata are read-only. Do not modify source, run destructive commands, or run \`git push\`.`,
       `- Inspect the codebase as needed, align on requirements/architecture with the user, and write or update the optional plan document at \`${input.planFile}\` when producing a concrete plan.`,
@@ -141,7 +141,7 @@ function buildRolePrefix(input: {
     ].join("\n");
   }
   return [
-    `You are working inside Workbench task \`${input.taskId}\` in an isolated workspace.`,
+    `You are working inside Mangosteen task \`${input.taskId}\` in an isolated workspace.`,
     `- Working directory: \`${input.codeRoot}\``,
     `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests.`,
     `- Never run \`git push\`, never modify branches outside this worktree, and never touch \`.git/\` metadata directly.`,
@@ -412,7 +412,7 @@ export function buildReviewPromptWithMetrics(input: {
       "审查角色指令",
       0,
       [
-        `You are an independent heterogeneous **Code Reviewer** inspecting Workbench task \`${input.task.id}\` ("${input.task.title}").`,
+        `You are an independent heterogeneous **Code Reviewer** inspecting Mangosteen task \`${input.task.id}\` ("${input.task.title}").`,
         `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
         `- Focus on real bugs, regressions, security issues, missing edge cases, and test validity. Avoid nitpicks.`,
         `- Trace confirmed issues through related callers and edge cases. A pre-existing issue that this task does not make worse must not affect the verdict.`,
@@ -499,8 +499,8 @@ export function buildReviewPromptWithMetrics(input: {
       9,
       [
         "### Output Format",
-        "Provide a concise review in Markdown, followed by a fenced `workbench-review` JSON block:",
-        "```workbench-review",
+        "Provide a concise review in Markdown, followed by a fenced `mangosteen-review` JSON block:",
+        "```mangosteen-review",
         JSON.stringify(
           {
             verdict: "pass | concern | block",
@@ -539,7 +539,7 @@ export function parseReviewReportFromReply(input: {
   reviewerSessionId?: string;
 }): ReviewReport {
   const raw = input.replyText.trim();
-  const blockRe = /```workbench-review\s*\n([\s\S]*?)```/i;
+  const blockRe = /```mangosteen-review\s*\n([\s\S]*?)```/i;
   const match = blockRe.exec(raw);
 
   let verdict: ReviewVerdict = "pass";
@@ -639,7 +639,7 @@ export function buildDeliverySummaryPrompt(input: {
   const clippedDiff = clipHeadTailUtf8(input.diffText || "(no diff)", 24_000, 12_000).text;
   const sections: string[] = [
     [
-      `You are drafting the final **delivery commit text** for Workbench task \`${input.task.id}\`.`,
+      `You are drafting the final **delivery commit text** for Mangosteen task \`${input.task.id}\`.`,
       `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files).`,
       `- The Diff below is the sole source of truth: describe only changes actually present in it. Never claim changes that are not in the Diff.`,
       `- The task title and conversation are weak background hints only. NEVER copy the first user message (it is the original request, often phrased as an instruction) as the subject.`,
@@ -685,8 +685,8 @@ export function buildDeliverySummaryPrompt(input: {
   sections.push(
     [
       "### Output Format",
-      "Reply with ONLY a fenced `workbench-delivery` JSON block (no prose outside the fence):",
-      "```workbench-delivery",
+      "Reply with ONLY a fenced `mangosteen-delivery` JSON block (no prose outside the fence):",
+      "```mangosteen-delivery",
       JSON.stringify(
         {
           subject: "One-line commit subject describing the delivered result (not the original request)",
@@ -737,7 +737,7 @@ export function parseDeliverySuggestionFromReply(input: {
   const raw = input.replyText.trim();
   if (!raw) return null;
 
-  const fenceRe = /```workbench-delivery\s*\n([\s\S]*?)```/i;
+  const fenceRe = /```mangosteen-delivery\s*\n([\s\S]*?)```/i;
   const fence = fenceRe.exec(raw)?.[1];
   const candidates = [
     ...(fence ? [fence.trim()] : []),

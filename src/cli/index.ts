@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import { parseCliArgs } from "./args.ts";
 import { executeCliCommand } from "./commands.ts";
@@ -20,7 +20,7 @@ export async function runCli(argv: string[], services: Pick<typeof userService, 
   try {
     const rootArg = parsed.flags.get("root");
     const root =
-      parsed.command === "service"
+      parsed.command === "service" || parsed.command === "check"
         ? process.cwd()
         : typeof rootArg === "string"
           ? canonicalRoot(rootArg)
@@ -29,7 +29,7 @@ export async function runCli(argv: string[], services: Pick<typeof userService, 
     return await executeCliCommand(parsed, root, asJson, services);
   } catch (error) {
     const errPayload =
-      error instanceof WorkbenchError
+      error instanceof MangosteenError
         ? error.toJSON()
         : { code: "execution_failed", message: error instanceof Error ? error.message : String(error) };
     if (asJson) {

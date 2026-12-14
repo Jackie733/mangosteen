@@ -68,7 +68,7 @@ interface UiState {
 
 function readStoredTheme(): ThemeMode {
   if (typeof window === "undefined") return "light";
-  const saved = window.localStorage.getItem("wb.theme");
+  const saved = window.localStorage.getItem("mgs.theme");
   if (saved === "dark" || saved === "light") return saved;
   return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
@@ -76,13 +76,13 @@ function readStoredTheme(): ThemeMode {
 function applyThemeToDom(theme: ThemeMode): void {
   if (typeof document !== "undefined") {
     document.documentElement.setAttribute("data-theme", theme);
-    window.localStorage.setItem("wb.theme", theme);
+    window.localStorage.setItem("mgs.theme", theme);
   }
 }
 
 function readStoredDesktopNotifications(): boolean {
   if (typeof window === "undefined") return false;
-  return window.localStorage.getItem("wb.desktopNotifications") === "1";
+  return window.localStorage.getItem("mgs.desktopNotifications") === "1";
 }
 
 const initialTheme = readStoredTheme();
@@ -120,7 +120,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   },
   setDesktopNotifications: (desktopNotifications) => {
     if (typeof window !== "undefined") {
-      window.localStorage.setItem("wb.desktopNotifications", desktopNotifications ? "1" : "0");
+      window.localStorage.setItem("mgs.desktopNotifications", desktopNotifications ? "1" : "0");
     }
     set({ desktopNotifications });
   },

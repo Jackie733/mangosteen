@@ -5,7 +5,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { WorkbenchError } from "../core/errors.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
 import { hubBindUrl } from "../core/net.ts";
 import { readDaemonInfo, resolveHubDir } from "../hub/registry.ts";
@@ -38,6 +38,7 @@ export interface ServiceStatus {
   url: string | null;
   lanUrl?: string | null;
   definitionPath: string | null;
+  generatedPassword?: string;
 }
 export interface ServiceCommandResult { exitCode: number; stdout: string; stderr: string }
 export interface UserServiceManager {
@@ -56,15 +57,15 @@ export interface UserServiceOptions {
   runCommand?: (command: string, args: string[]) => Promise<ServiceCommandResult>;
 }
 const NOT_INSTALLED: ServiceStatus = { installed: false, manager: null, id: null, active: false, healthy: false, url: null, definitionPath: null };
-const MARKER = "Workbench managed user Hub; schemaVersion=1";
+const MARKER = "Mangosteen managed user Hub; schemaVersion=1";
 // Managed services do not inherit the installing shell's environment. Persist only the standard
 // proxy variables (both casings are used by different agent CLIs) so model traffic can reach the
 // network through the user's system proxy.
 const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] as const;
 
-function fail(message: string): never { throw new WorkbenchError("execution_failed", message); }
+function fail(message: string): never { throw new MangosteenError("execution_failed", message); }
 function validateText(value: string): string {
-  if (/[\0\r\n]/.test(value)) throw new WorkbenchError("invalid_input", "服务路径和环境值不能包含 NUL、CR 或 LF");
+  if (/[\0\r\n]/.test(value)) throw new MangosteenError("invalid_input", "服务路径和环境值不能包含 NUL、CR 或 LF");
   return value;
 }
 function canonicalPath(value: string): string {
@@ -74,19 +75,19 @@ function canonicalPath(value: string): string {
   return parent === absolute ? absolute : path.join(canonicalPath(parent), path.basename(absolute));
 }
 function validPort(port: number): void {
-  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new WorkbenchError("invalid_input", `无效端口号: ${String(port)}`);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) throw new MangosteenError("invalid_input", `无效端口号: ${String(port)}`);
 }
 function validHost(host: string): void {
   validateText(host);
   if (!host || host.length > 253 || !/^[A-Za-z0-9.[\]:-]+$/.test(host)) {
-    throw new WorkbenchError("invalid_input", `无效监听地址: ${host}（可用 127.0.0.1、0.0.0.0、局域网 IP 或主机名）`);
+    throw new MangosteenError("invalid_input", `无效监听地址: ${host}（可用 127.0.0.1、0.0.0.0、局域网 IP 或主机名）`);
   }
 }
 
 export async function assertPortAvailable(port: number, host: string): Promise<void> {
   const { promise, resolve, reject } = Promise.withResolvers<void>();
   const server = net.createServer();
-  server.once("error", (error) => reject(new WorkbenchError("execution_failed", `端口 ${host}:${port} 不可用；不会自动换端口: ${error.message}`)));
+  server.once("error", (error) => reject(new MangosteenError("execution_failed", `端口 ${host}:${port} 不可用；不会自动换端口: ${error.message}`)));
   server.listen({ host, port, exclusive: true }, () => server.close((error) => error ? reject(error) : resolve()));
   await promise;
 }
@@ -115,18 +116,18 @@ function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> | undef
 }
 function definition(s: ServiceInstallation): string {
   // Fixed keys come last so a tampered record can never override PATH/HOME.
-  const environment = { ...(s.proxyEnv ?? {}), PATH: s.path, HOME: s.workingDirectory, WORKBENCH_HUB_DIR: s.hubDir };
+  const environment = { ...(s.proxyEnv ?? {}), PATH: s.path, HOME: s.workingDirectory, MANGOSTEEN_HUB_DIR: s.hubDir };
   if (s.manager === "launchd") {
     const log = path.join(s.hubDir, "service.log");
     return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${MARKER} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>${xml(s.id)}</string>\n<key>ProgramArguments</key><array>${serviceArgs(s).map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(s.workingDirectory)}</string>\n<key>EnvironmentVariables</key><dict>${Object.entries(environment).map(([key, value]) => `<key>${key}</key><string>${xml(value)}</string>`).join("")}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>StandardOutPath</key><string>${xml(log)}</string>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n`;
   }
-  return `# ${MARKER}\n[Unit]\nDescription=Workbench user Hub\n\n[Service]\nType=simple\nExecStart=${serviceArgs(s).map((arg) => unit(arg, true)).join(" ")}\nWorkingDirectory=${validateText(s.workingDirectory)}\n${Object.entries(environment).map(([key, value]) => `Environment=${unit(`${key}=${value}`)}`).join("\n")}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n`;
+  return `# ${MARKER}\n[Unit]\nDescription=Mangosteen user Hub\n\n[Service]\nType=simple\nExecStart=${serviceArgs(s).map((arg) => unit(arg, true)).join(" ")}\nWorkingDirectory=${validateText(s.workingDirectory)}\n${Object.entries(environment).map(([key, value]) => `Environment=${unit(`${key}=${value}`)}`).join("\n")}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n`;
 }
 function execute(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<ServiceCommandResult> {
   const { promise, resolve, reject } = Promise.withResolvers<ServiceCommandResult>();
   execFile(command, args, { env, encoding: "utf8", timeout: 15_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
     if (error && (typeof error.code !== "number" || error.killed)) {
-      reject(new WorkbenchError("execution_failed", `${command} ${args.join(" ")}: ${error.message}${stderr ? `\n${stderr.trim()}` : ""}`));
+      reject(new MangosteenError("execution_failed", `${command} ${args.join(" ")}: ${error.message}${stderr ? `\n${stderr.trim()}` : ""}`));
     } else resolve({ exitCode: error ? Number(error.code) : 0, stdout, stderr });
   });
   return promise;
@@ -152,7 +153,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
   }
   function identity(kind: Manager): { id: string; definitionPath: string } {
     const hash = createHash("sha256").update(hubDir).digest("hex").slice(0, 12);
-    const id = kind === "launchd" ? `com.workbench.hub-${hash}` : `workbench-hub-${hash}.service`;
+    const id = kind === "launchd" ? `com.mangosteen.hub-${hash}` : `mangosteen-hub-${hash}.service`;
     if (!path.isAbsolute(home)) fail("HOME 必须是绝对路径");
     const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config");
     if (kind === "systemd" && !path.isAbsolute(configHome)) fail("XDG_CONFIG_HOME 必须是绝对路径");
@@ -191,7 +192,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (s.id !== expected.id || s.definitionPath !== expected.definitionPath || s.hubDir !== hubDir || s.workingDirectory !== home || !path.isAbsolute(s.bunPath) || !path.isAbsolute(s.cliPath) || s.path.split(path.delimiter).some((part) => !path.isAbsolute(part))) fail(`服务安装记录与当前用户/Hub 不匹配: ${configPath}`);
     if (!fs.existsSync(s.definitionPath)) fail(`服务定义缺失: ${s.definitionPath}；请恢复定义后卸载或重新安装`);
     assertRegular(s.definitionPath);
-    if (fs.readFileSync(s.definitionPath, "utf8") !== definition(s)) fail(`拒绝修改不属于当前 Workbench 安装的服务定义: ${s.definitionPath}`);
+    if (fs.readFileSync(s.definitionPath, "utf8") !== definition(s)) fail(`拒绝修改不属于当前 Mangosteen 安装的服务定义: ${s.definitionPath}`);
     return s;
   }
   async function command(kind: Manager, args: string[]): Promise<ServiceCommandResult> {
@@ -204,7 +205,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (platform === "linux" && !wsl) {
       try { wsl = /microsoft|wsl/i.test(fs.readFileSync("/proc/sys/kernel/osrelease", "utf8")); } catch { /* Not WSL. */ }
     }
-    return platform === "darwin" ? "需要当前用户的图形登录会话 (launchctl gui/<uid>)。" : wsl ? "WSL2 需要启用 systemd 并具有可用的 systemctl --user 会话；参见 https://learn.microsoft.com/en-us/windows/wsl/systemd 。安装程序不会修改 /etc/wsl.conf 或启用 linger。" : "需要可用的 systemd --user 会话总线；不会自动启用 linger。可主动使用 wb serve --hub --port 4318 前台运行。";
+    return platform === "darwin" ? "需要当前用户的图形登录会话 (launchctl gui/<uid>)。" : wsl ? "WSL2 需要启用 systemd 并具有可用的 systemctl --user 会话；参见 https://learn.microsoft.com/en-us/windows/wsl/systemd 。安装程序不会修改 /etc/wsl.conf 或启用 linger。" : "需要可用的 systemd --user 会话总线；不会自动启用 linger。可主动使用 mgs serve --port 4318 前台运行。";
   }
   async function checked(kind: Manager, args: string[]): Promise<ServiceCommandResult> {
     const result = await command(kind, args);
@@ -250,7 +251,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       if (current.healthy) return current;
       await delay(150);
     }
-    fail(`用户服务未在 30 秒内通过健康检查（端口 ${s.port}，不会自动换端口）。检查 ${s.manager === "launchd" ? path.join(hubDir, "service.log") : `journalctl --user -u ${s.id}`}；安装记录已保留，可运行 wb service status/uninstall。`);
+    fail(`用户服务未在 30 秒内通过健康检查（端口 ${s.port}，不会自动换端口）。检查 ${s.manager === "launchd" ? path.join(hubDir, "service.log") : `journalctl --user -u ${s.id}`}；安装记录已保留，可运行 mgs service status/uninstall。`);
   }
   async function start(s: ServiceInstallation, restart = false): Promise<ServiceStatus> {
     // A stale source/Bun location must not trigger executable discovery or detached fallback.
@@ -277,13 +278,13 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
   }
   async function installUserService(installOptions: { port?: number; host?: string } = {}): Promise<ServiceStatus> {
     const kind = manager();
-    const port = installOptions.port ?? 4318;
+    const existing = readServiceInstallation();
+    const port = installOptions.port ?? existing?.port ?? 4318;
     validPort(port);
-    const rawHost = installOptions.host?.trim();
+    const rawHost = installOptions.host !== undefined ? installOptions.host.trim() : existing?.host;
     if (rawHost !== undefined) validHost(rawHost);
     const host = rawHost && rawHost !== "127.0.0.1" ? rawHost : undefined;
     const bindHost = host ?? "127.0.0.1";
-    const existing = readServiceInstallation();
     const id = identity(kind);
     validateText(home);
     try { if (!fs.statSync(home).isDirectory()) fail("HOME 不是目录"); fs.accessSync(home, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK); } catch { fail(`用户 HOME 不可访问: ${home}`); }
@@ -295,7 +296,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       fs.accessSync(cliPath, fs.constants.R_OK);
       fs.accessSync(path.resolve(path.dirname(cliPath), "../../package.json"), fs.constants.R_OK);
       fs.accessSync(path.resolve(path.dirname(cliPath), "../server/index.ts"), fs.constants.R_OK);
-    } catch { fail("Bun 或 Workbench 源码不完整/不可读；请保留固定源码目录及其依赖后重装"); }
+    } catch { fail("Bun 或 Mangosteen 源码不完整/不可读；请保留固定源码目录及其依赖后重装"); }
     const git = await run("git", ["--version"]);
     if (git.exitCode !== 0) fail(`Git 不可用: ${git.stderr || git.stdout}`);
     await ensureManager(kind);
@@ -307,35 +308,41 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (!existing) {
       try { fs.lstatSync(id.definitionPath); fail(`拒绝覆盖未知服务定义: ${id.definitionPath}`); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       const info = daemonInfo();
-      if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 wb stop，避免中断正在运行的任务，再安装用户服务。");
+      if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 mgs stop，避免中断正在运行的任务，再安装用户服务。");
       await assertPortAvailable(port, bindHost);
     } else if (JSON.stringify(existing) === JSON.stringify(next)) {
       const current = await status(existing);
       if (current.healthy) return current;
       const info = daemonInfo();
-      if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 wb stop，避免中断正在运行的任务，再安装用户服务。");
+      if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 mgs stop，避免中断正在运行的任务，再安装用户服务。");
       await assertPortAvailable(port, bindHost);
-      if (!isLoopbackBind(bindHost)) ensureAuthCredentials(hubDir);
+      let generatedPassword: string | undefined;
+      if (!isLoopbackBind(bindHost)) {
+        generatedPassword = ensureAuthCredentials(hubDir).password ?? undefined;
+      }
       if (kind === "systemd") {
         await checked(kind, ["daemon-reload"]);
         await checked(kind, ["enable", "--now", existing.id]);
-        return waitHealthy(existing);
+        const healthyStatus = await waitHealthy(existing);
+        return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
       }
-      return start(existing);
+      const healthyStatus = await start(existing);
+      return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
     } else {
       const prevState = await nativeState(existing);
       if (existing.port !== port || !prevState.active) {
         await assertPortAvailable(port, bindHost);
       }
-      process.stderr.write("Workbench 服务配置变更，正在停止并重新安装；运行中的任务将被中断。\n");
+      process.stderr.write("Mangosteen 服务配置变更，正在停止并重新安装；运行中的任务将被中断。\n");
       await stop(existing);
       if (existing.port === port && prevState.active) {
         await assertPortAvailable(port, bindHost);
       }
     }
     fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 });
+    let generatedPassword: string | undefined;
     if (!isLoopbackBind(bindHost)) {
-      ensureAuthCredentials(hubDir);
+      generatedPassword = ensureAuthCredentials(hubDir).password ?? undefined;
     }
     // Proxy URLs may embed credentials. systemd --user and launchd gui load the file as the same
     // user, so a private mode does not affect service startup.
@@ -345,15 +352,17 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (kind === "systemd") {
       await checked(kind, ["daemon-reload"]);
       await checked(kind, ["enable", "--now", next.id]);
-      return waitHealthy(next);
+      const healthyStatus = await waitHealthy(next);
+      return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
     }
-    return start(next);
+    const healthyStatus = await start(next);
+    return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
   }
   async function controlUserService(action: Action): Promise<ServiceStatus> {
     const s = readServiceInstallation();
     if (!s) {
       if (action === "status" || action === "uninstall") return { ...NOT_INSTALLED };
-      fail("尚未安装用户服务；运行 wb service install");
+      fail("尚未安装用户服务；运行 mgs service install");
     }
     await ensureManager(s.manager);
     if (action === "status") return status(s);

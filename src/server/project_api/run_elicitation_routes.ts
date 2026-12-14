@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import type { ElicitationResponsePayload } from "../../core/types.ts";
 import { jsonResponse, readBody, type ProjectApiContext } from "./shared.ts";
 
@@ -16,7 +16,7 @@ export async function handleRunElicitationRoutes(
     const elicitationId = elicitMatch[2]!;
     const body = await readBody<ElicitationResponsePayload>(req);
     if (body.action !== "accept" && body.action !== "decline" && body.action !== "cancel") {
-      throw new WorkbenchError("invalid_input", `无效的提问响应动作: ${String(body.action)}`);
+      throw new MangosteenError("invalid_input", `无效的提问响应动作: ${String(body.action)}`);
     }
     const payload = ctx.executor.resolveElicitation(runId, elicitationId, body);
     return jsonResponse(payload);

@@ -9,7 +9,7 @@ import {
   emptyResult,
   errorLineResult,
   extractTouchedFiles,
-  extractWbCommand,
+  extractMgsCommand,
   formatToolDisplay,
   formatToolOutputBounded,
   normalizeUsageAgy,
@@ -187,11 +187,11 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
           const summary = pending?.summary ?? summarizeToolInput(rawIn);
           const category = pending?.category ?? classifyToolName(toolName, rawIn);
           const files = pending?.files ?? extractTouchedFiles(toolName, rawIn).all;
-          const wbCommand = pending?.wbCommand ?? extractWbCommand(toolName, rawIn);
+          const mgsCommand = pending?.mgsCommand ?? extractMgsCommand(toolName, rawIn);
           const effectiveTurn = pending?.turnIndex ?? turn;
 
           if (!pending) {
-            events.push(buildToolStartEvent({ turnIndex: effectiveTurn, callId, toolName, category, summary, rawInput: rawIn, files, wbCommand }));
+            events.push(buildToolStartEvent({ turnIndex: effectiveTurn, callId, toolName, category, summary, rawInput: rawIn, files, mgsCommand }));
             displayParts.push(formatToolDisplay(toolName, summary));
           }
 
@@ -215,7 +215,7 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
               isError,
               durationMs,
               files,
-              wbCommand,
+              mgsCommand,
             }),
           );
 

@@ -8,14 +8,14 @@ import {
   TerminalRingBuffer,
   validateTerminalDimensions,
 } from "../../src/hub/terminal.ts";
-import { startWorkbenchServer, type WorkbenchServerHandle } from "../../src/server/index.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
 const tempDirs: string[] = [];
-const handles: WorkbenchServerHandle[] = [];
+const handles: MangosteenServerHandle[] = [];
 const managers: TerminalManager[] = [];
 
 function makeTempGitRepo(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-term-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-term-test-"));
   tempDirs.push(dir);
   Bun.spawnSync(["git", "init", "-b", "main"], { cwd: dir });
   Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: dir });
@@ -119,7 +119,7 @@ describe("M5 TerminalRingBuffer & TerminalManager", () => {
     const task = await createTask(repoRoot, { title: "Terminal API Task" });
     await createTaskWorktree(repoRoot, task.id);
 
-    const server = await startWorkbenchServer({
+    const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
       hubMode: false,

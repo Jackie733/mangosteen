@@ -16,7 +16,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempGitRepo(): { repoDir: string; hubDir: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "wb-check-overlap-"));
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-check-overlap-"));
   tempDirs.push(root);
   const repoDir = path.join(root, "repo");
   const hubDir = path.join(root, "hub");
@@ -36,8 +36,8 @@ function makeTempGitRepo(): { repoDir: string; hubDir: string } {
 }
 
 afterEach(() => {
-  delete process.env.WORKBENCH_HUB_DIR;
-  delete process.env.WORKBENCH_CHECK_CONCURRENCY;
+  delete process.env.MANGOSTEEN_HUB_DIR;
+  delete process.env.MANGOSTEEN_CHECK_CONCURRENCY;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     fs.rmSync(dir, { recursive: true, force: true });
@@ -58,7 +58,7 @@ describe("matchesCheckPathPatterns", () => {
 describe("runTaskChecks matchPaths & global queue + worktree overlap radar", () => {
   test("skips unmatched path-scoped checks and runs when matched or forced", async () => {
     const { repoDir, hubDir } = makeTempGitRepo();
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
     await initProject(repoDir, { name: "test-repo", privacyMode: "local" });
     await updateProjectConfig(repoDir, {
       checks: {
@@ -102,10 +102,10 @@ describe("runTaskChecks matchPaths & global queue + worktree overlap radar", () 
     expect(ui2.outputPreview).toContain("ui-ok");
   });
 
-  test("serializes concurrent runTaskChecks when WORKBENCH_CHECK_CONCURRENCY=1", async () => {
+  test("serializes concurrent runTaskChecks when MANGOSTEEN_CHECK_CONCURRENCY=1", async () => {
     const { repoDir, hubDir } = makeTempGitRepo();
-    process.env.WORKBENCH_HUB_DIR = hubDir;
-    process.env.WORKBENCH_CHECK_CONCURRENCY = "1";
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+    process.env.MANGOSTEEN_CHECK_CONCURRENCY = "1";
     await initProject(repoDir, { name: "test-queue", privacyMode: "local" });
     await updateProjectConfig(repoDir, {
       checks: {
@@ -144,7 +144,7 @@ describe("runTaskChecks matchPaths & global queue + worktree overlap radar", () 
 
   test("detectWorktreeFileOverlaps identifies shared edited files across parallel worktrees", async () => {
     const { repoDir, hubDir } = makeTempGitRepo();
-    process.env.WORKBENCH_HUB_DIR = hubDir;
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
     await initProject(repoDir, { name: "test-overlaps", privacyMode: "local" });
 
     const t1 = await createTask(repoDir, { title: "Task Alpha" });

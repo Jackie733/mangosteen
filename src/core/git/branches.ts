@@ -1,4 +1,4 @@
-import { WorkbenchError, type StructuredMessageRef } from "../errors.ts";
+import { MangosteenError, type StructuredMessageRef } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import { sanitizeOutput, validateGitBranchName } from "../validate.ts";
 import { execGit, revParseCommit } from "./commands.ts";
@@ -99,7 +99,7 @@ export async function createFeatureBranchAtHead(root: string, branchName: string
 
   const exists = await execGit(base, ["rev-parse", "--verify", `refs/heads/${safeBranch}`]);
   if (exists.code === 0) {
-    throw new WorkbenchError("revision_conflict", `本地分支 ${safeBranch} 已存在，请换用其他分支名或先切换过去`, {
+    throw new MangosteenError("revision_conflict", `本地分支 ${safeBranch} 已存在，请换用其他分支名或先切换过去`, {
       messageKey: "git.errBranchExists",
       messageParams: { branch: safeBranch },
     });
@@ -107,7 +107,7 @@ export async function createFeatureBranchAtHead(root: string, branchName: string
   const createRes = await execGit(base, ["checkout", "-b", safeBranch], 15_000);
   if (createRes.code !== 0) {
     const msg = sanitizeOutput(createRes.stderr.toString("utf8").trim() || createRes.stdout.toString("utf8").trim(), 512).text;
-    throw new WorkbenchError("execution_failed", `创建分支 ${safeBranch} 失败: ${msg || "git checkout -b 返回非零"}`, {
+    throw new MangosteenError("execution_failed", `创建分支 ${safeBranch} 失败: ${msg || "git checkout -b 返回非零"}`, {
       messageKey: msg ? "git.errCreateBranchFailedDetail" : "git.errCreateBranchFailed",
       messageParams: msg ? { branch: safeBranch, detail: msg } : { branch: safeBranch },
     });
@@ -131,7 +131,7 @@ export async function pushBranchToRemote(
   if (res.code !== 0) {
     const raw = res.stderr.toString("utf8").trim() || res.stdout.toString("utf8").trim();
     const msg = sanitizeOutput(raw, 800).text;
-    throw new WorkbenchError("execution_failed", `推送分支 ${safeBranch} 至 ${remote} 失败: ${msg || "git push 返回非零"}`, {
+    throw new MangosteenError("execution_failed", `推送分支 ${safeBranch} 至 ${remote} 失败: ${msg || "git push 返回非零"}`, {
       messageKey: msg ? "git.errPushFailedDetail" : "git.errPushFailed",
       messageParams: msg ? { branch: safeBranch, remote, detail: msg } : { branch: safeBranch, remote },
     });

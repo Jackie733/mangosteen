@@ -16,7 +16,7 @@ export interface ServerRuntimeInfo {
 
 function runtimeBaseDir(): string {
   const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-  return path.join(os.tmpdir(), `workbench-${uid}`);
+  return path.join(os.tmpdir(), `mangosteen-${uid}`);
 }
 
 export function serverDiscoveryPath(root: string): string {
@@ -91,7 +91,7 @@ async function isHealthyServer(info: ServerRuntimeInfo): Promise<boolean> {
   }
 }
 
-/** Reuses a live local Workbench server for this project or starts one in the background. */
+/** Reuses a live local Mangosteen server for this project or starts one in the background. */
 export async function ensureServerForProject(
   root: string,
   cliEntryPath = path.resolve(import.meta.dir, "../cli/index.ts"),
@@ -118,5 +118,5 @@ export async function ensureServerForProject(
     }
     await delay(80);
   }
-  throw new Error("启动本地 Workbench Web 服务超时");
+  throw new Error("启动本地 Mangosteen Web 服务超时");
 }

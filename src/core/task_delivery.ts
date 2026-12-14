@@ -3,7 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withCodeRootLock } from "./code_lock.ts";
-import { WorkbenchError } from "./errors.ts";
+import { MangosteenError } from "./errors.ts";
 import { atomicWriteFile, canonicalRoot } from "./fs.ts";
 import {
   createEmptyGitObservation,
@@ -57,7 +57,7 @@ import { sanitizeOutput } from "./validate.ts";
 const DEFAULT_CHECK_TIMEOUT_MS = 5 * 60_000;
 
 function resolveMaxConcurrentChecks(): number {
-  const raw = Number(process.env.WORKBENCH_CHECK_CONCURRENCY ?? "");
+  const raw = Number(process.env.MANGOSTEEN_CHECK_CONCURRENCY ?? "");
   if (Number.isFinite(raw) && raw >= 1) return Math.floor(raw);
   return 1;
 }
@@ -633,7 +633,7 @@ export async function mergeTaskToMain(
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
-    throw new WorkbenchError("invalid_input", "当前任务没有可合入主干的独立 Worktree 沙箱");
+    throw new MangosteenError("invalid_input", "当前任务没有可合入主干的独立 Worktree 沙箱");
   }
   const wt = canonicalRoot(state.worktree.path);
   const branch = state.worktree.branch;
@@ -642,10 +642,10 @@ export async function mergeTaskToMain(
   // Safety check: ensure main checkout does not have dirty uncommitted edits that would be overwritten.
   const mainSnap = await observeGitSnapshot(base);
   if (!mainSnap) {
-    throw new WorkbenchError("invalid_input", "项目根目录不是有效的 Git 仓库");
+    throw new MangosteenError("invalid_input", "项目根目录不是有效的 Git 仓库");
   }
   if (mainSnap.dirty) {
-    throw new WorkbenchError("conflict", "主仓库工作区存在未提交改动，请先清理或暂存主仓库后再合入");
+    throw new MangosteenError("conflict", "主仓库工作区存在未提交改动，请先清理或暂存主仓库后再合入");
   }
 
   // Commit any unstaged edits in the worktree first.
@@ -653,7 +653,7 @@ export async function mergeTaskToMain(
 
   const wtInspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
   if (wtInspection.aheadCommits === 0 && !wtInspection.dirty) {
-    throw new WorkbenchError("invalid_input", "当前沙箱相对主干没有代码改动可合入");
+    throw new MangosteenError("invalid_input", "当前沙箱相对主干没有代码改动可合入");
   }
 
   // Keep incorporated upstream commits out of the squashed task commit.
@@ -707,7 +707,7 @@ export async function mergeTaskToMain(
         // Ignore.
       }
       const msg = err instanceof Error ? err.message : String(err);
-      throw new WorkbenchError(
+      throw new MangosteenError(
         "conflict",
         `合入主干遇到冲突，已自动中止合并。建议先同步主干并在对话中让 Agent 解决冲突：${sanitizeOutput(msg, 500).text}`,
       );
@@ -753,18 +753,18 @@ export async function createTaskPr(
   const projectMeta = readProjectMeta(base);
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
-    throw new WorkbenchError("invalid_input", "当前任务没有活跃的 Worktree 沙箱");
+    throw new MangosteenError("invalid_input", "当前任务没有活跃的 Worktree 沙箱");
   }
   const remote = await detectRemoteProvider(base, projectMeta);
   if (!remote.provider || !remote.repo) {
-    throw new WorkbenchError("invalid_input", "未检测到有效的 GitHub 或 Gitee 远程仓库配置");
+    throw new MangosteenError("invalid_input", "未检测到有效的 GitHub 或 Gitee 远程仓库配置");
   }
 
   const wt = canonicalRoot(state.worktree.path);
   const branch = state.worktree.branch;
   const commitMessage = (opts.commitMessage?.trim() || state.title || `Task ${taskId}`).trim();
   const prTitle = (opts.prTitle?.trim() || commitMessage).trim();
-  const prBody = opts.prBody?.trim() || `Created by Workbench for ${taskId}.`;
+  const prBody = opts.prBody?.trim() || `Created by Mangosteen for ${taskId}.`;
   const baseBranch =
     opts.baseBranch?.trim() ||
     projectMeta.github?.defaultBaseBranch ||
@@ -776,7 +776,7 @@ export async function createTaskPr(
   await commitTaskWipCheckpoint(base, taskId, "pr");
   const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
   if (inspection.aheadCommits === 0 && !inspection.dirty) {
-    throw new WorkbenchError("invalid_input", "当前沙箱没有可推送的代码改动");
+    throw new MangosteenError("invalid_input", "当前沙箱没有可推送的代码改动");
   }
 
   const squashBase = inspection.baseHead;
@@ -899,7 +899,7 @@ export async function syncTaskPrStatus(
   const state = readTaskState(base, taskId);
   const existingPr = state.delivery?.pr;
   if (!existingPr) {
-    throw new WorkbenchError("not_found", "当前任务尚未关联 PR");
+    throw new MangosteenError("not_found", "当前任务尚未关联 PR");
   }
 
   let updatedPr: TaskPrLink;
@@ -946,7 +946,7 @@ export async function syncTaskPrStatus(
 
     if (hasWorktree && forceDiscard) {
       if (opts.isTaskBusy) {
-        throw new WorkbenchError("revision_conflict", "当前任务正在运行，无法强制清理 Worktree");
+        throw new MangosteenError("revision_conflict", "当前任务正在运行，无法强制清理 Worktree");
       }
       const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
       cleanedWorktree = cleanup.cleaned;
@@ -1044,7 +1044,7 @@ export async function syncTaskPrStatus(
             evaluateAndCleanSafely,
           );
         } catch (err) {
-          if (err instanceof WorkbenchError && err.code === "revision_conflict") {
+          if (err instanceof MangosteenError && err.code === "revision_conflict") {
             outcome = { cleaned: false, retainReason: "worktree_locked" };
           } else {
             throw err;

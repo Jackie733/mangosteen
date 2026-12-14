@@ -7,7 +7,7 @@ import { discoverHarnesses, discoverHarnessesQuick, harnessesSnapshotPath } from
 import { HarnessCatalog } from "../../src/hub/harness_catalog.ts";
 import type { HarnessId } from "../../src/hub/types.ts";
 
-const envKeys = ["HOME", "WORKBENCH_HUB_DIR", "SSH_CONNECTION", "SSH_CLIENT"] as const;
+const envKeys = ["HOME", "MANGOSTEEN_HUB_DIR", "SSH_CONNECTION", "SSH_CLIENT"] as const;
 const catalogs: HarnessCatalog[] = [];
 const changeEvents = new WeakMap<HarnessCatalog, EventEmitter>();
 const watchers = new Set<fs.FSWatcher>();
@@ -18,12 +18,12 @@ let hubDir: string;
 
 beforeEach(() => {
   originalEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
-  home = fs.mkdtempSync(path.join(os.tmpdir(), "wb-discovery-"));
+  home = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-discovery-"));
   bin = path.join(home, "bin");
   hubDir = path.join(home, "hub");
   fs.mkdirSync(bin);
   process.env.HOME = home;
-  process.env.WORKBENCH_HUB_DIR = hubDir;
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
   delete process.env.SSH_CONNECTION;
   delete process.env.SSH_CLIENT;
 });

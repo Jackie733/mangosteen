@@ -174,8 +174,8 @@ async function buildWebBundle(webDir: string, isDevWeb: boolean): Promise<WebBun
     },
     define: {
       "process.env.NODE_ENV": JSON.stringify(isDevWeb ? "development" : "production"),
-      __WORKBENCH_BUILD_COMMIT__: JSON.stringify(buildCommit),
-      __WORKBENCH_BUILD_TIME__: JSON.stringify(buildTime),
+      __MANGOSTEEN_BUILD_COMMIT__: JSON.stringify(buildCommit),
+      __MANGOSTEEN_BUILD_TIME__: JSON.stringify(buildTime),
     },
   });
   if (!build.success || build.outputs.length === 0) {
@@ -254,7 +254,7 @@ export async function createWebAssets(
     if (isDevWeb) cachedDevSig = nextSig;
     if (!isDevWeb) initialWebBundles.set(webDir, Promise.resolve(rebuilt));
     if (opts?.broadcast !== false) {
-      broadcastUi({ type: "workbench.reload_ui", manual: opts?.manual === true, at: Date.now() });
+      broadcastUi({ type: "mangosteen.reload_ui", manual: opts?.manual === true, at: Date.now() });
     }
     return { reloaded: true };
   };
@@ -320,7 +320,7 @@ export async function createWebAssets(
       }
 
       if (!cachedWeb) {
-        const html = "<!doctype html><html><meta charset='utf-8'><title>Workbench</title><body><h1>Workbench Core Running</h1><p>Web UI assets not built yet.</p></body></html>";
+        const html = "<!doctype html><html><meta charset='utf-8'><title>Mangosteen</title><body><h1>Mangosteen Core Running</h1><p>Web UI assets not built yet.</p></body></html>";
         return new Response(req.method === "HEAD" ? null : html, {
           headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
         });

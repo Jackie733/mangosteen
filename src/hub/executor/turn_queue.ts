@@ -11,7 +11,7 @@ import {
   taskHandoffPath,
   updateTaskMeta,
 } from "../../core/engine.ts";
-import { WorkbenchError } from "../../core/errors.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteFile, canonicalRoot } from "../../core/fs.ts";
 import type { TaskInteractionMode } from "../../core/types.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "../context_brief.ts";
@@ -111,7 +111,7 @@ export class TurnDispatcher {
     const base = canonicalRoot(root);
     const state = readTaskState(base, taskId);
     if (state.status === "closed") {
-      throw new WorkbenchError("invalid_transition", "任务已关闭，请先重新打开后再继续对话");
+      throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再继续对话");
     }
 
     const { command, rest } = parseSlashCommand(input.text);

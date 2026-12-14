@@ -22,7 +22,7 @@ export interface HarnessIsolationCapability {
 
 /**
  * Explicit per-harness support matrix for isolating unrelated user-global skills/hooks/extensions
- * during headless Workbench runs while preserving repository instructions and normal read/write tools (WB-17 / FLOW §1.6).
+ * during headless Mangosteen runs while preserving repository instructions and normal read/write tools (FLOW §1.6).
  */
 export const HARNESS_ISOLATION_MATRIX: Readonly<Record<HarnessId, HarnessIsolationCapability>> = {
   omp: {
@@ -163,10 +163,10 @@ export function resolveRunTimeouts(
   };
 }
 
-export function ensureWbShim(cliEntryPath: string): string {
+export function ensureMgsShim(cliEntryPath: string): string {
   const binDir = path.join(resolveHubDir(), "bin");
   fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
-  const shimPath = path.join(binDir, "wb");
+  const shimPath = path.join(binDir, "mgs");
   const content = `#!/usr/bin/env bash\nexec bun run ${JSON.stringify(cliEntryPath)} "$@"\n`;
   if (!fs.existsSync(shimPath) || fs.readFileSync(shimPath, "utf8") !== content) {
     atomicWriteFile(shimPath, content, 0o755);
@@ -248,7 +248,7 @@ export function buildHarnessCommand(
     allowResumeOnReview?: boolean;
     harnesses: HarnessInfo[];
     structuredJson?: boolean;
-    /** Defaults to true: inject harness-specific global skill/hook isolation flags where supported (WB-17). */
+    /** Defaults to true: inject harness-specific global skill/hook isolation flags where supported. */
     isolateGlobalConfig?: boolean;
   },
 ): BuiltCommand {

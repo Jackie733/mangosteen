@@ -16,7 +16,7 @@ document.body.dataset.label = "执行洞察";
 `;
 
 function makeWebDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-web-delivery-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-web-delivery-"));
   dirs.push(dir);
   fs.writeFileSync(path.join(dir, "index.html"), html);
   fs.writeFileSync(path.join(dir, "styles.css"), css);

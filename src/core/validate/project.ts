@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 import {
   HARNESS_IDS,
   OUTPUT_LANGUAGES,
@@ -21,49 +21,49 @@ import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, TOKEN_ID_RE }
 
 function validateProjectGitHubConfig(raw: unknown): ProjectGitHubConfig | undefined {
   if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "project.json github 配置必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json github 配置必须是对象");
   assertSafeExtensionKeys(raw, "project.github");
   if (raw.repo !== undefined && (typeof raw.repo !== "string" || !GITHUB_REPO_RE.test(raw.repo.trim()))) {
-    throw new WorkbenchError("corrupt_record", "project.github.repo 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.github.repo 格式不合法");
   }
   if (
     raw.defaultBaseBranch !== undefined &&
     (typeof raw.defaultBaseBranch !== "string" || !GIT_BRANCH_RE.test(raw.defaultBaseBranch.trim()) || raw.defaultBaseBranch.includes("//"))
   ) {
-    throw new WorkbenchError("corrupt_record", "project.github.defaultBaseBranch 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.github.defaultBaseBranch 格式不合法");
   }
   return raw as unknown as ProjectGitHubConfig;
 }
 
 function validateProjectGiteeConfig(raw: unknown): ProjectGiteeConfig | undefined {
   if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "project.json gitee 配置必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json gitee 配置必须是对象");
   assertSafeExtensionKeys(raw, "project.gitee");
   if (raw.repo !== undefined && (typeof raw.repo !== "string" || !GITHUB_REPO_RE.test(raw.repo.trim()))) {
-    throw new WorkbenchError("corrupt_record", "project.gitee.repo 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.gitee.repo 格式不合法");
   }
   if (raw.enterprise !== undefined && (typeof raw.enterprise !== "string" || !GITEE_ENTERPRISE_RE.test(raw.enterprise.trim()))) {
-    throw new WorkbenchError("corrupt_record", "project.gitee.enterprise 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.gitee.enterprise 格式不合法");
   }
   if (
     raw.defaultBaseBranch !== undefined &&
     (typeof raw.defaultBaseBranch !== "string" || !GIT_BRANCH_RE.test(raw.defaultBaseBranch.trim()) || raw.defaultBaseBranch.includes("//"))
   ) {
-    throw new WorkbenchError("corrupt_record", "project.gitee.defaultBaseBranch 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.gitee.defaultBaseBranch 格式不合法");
   }
   return raw as unknown as ProjectGiteeConfig;
 }
 
 function validateProjectAutomationConfig(raw: unknown): ProjectAutomationConfig | undefined {
   if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "project.json automation 配置必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json automation 配置必须是对象");
   assertSafeExtensionKeys(raw, "project.automation");
   if (
     typeof raw.autoCheck !== "boolean" ||
     typeof raw.autoHeal !== "boolean" ||
     (raw.autoReview !== undefined && typeof raw.autoReview !== "boolean")
   ) {
-    throw new WorkbenchError("corrupt_record", "project.automation 字段必须是布尔值");
+    throw new MangosteenError("corrupt_record", "project.automation 字段必须是布尔值");
   }
   return {
     autoCheck: raw.autoCheck,
@@ -73,15 +73,15 @@ function validateProjectAutomationConfig(raw: unknown): ProjectAutomationConfig 
 
 function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefined {
   if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "project.json checks 配置必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json checks 配置必须是对象");
   assertSafeExtensionKeys(raw, "project.checks");
   if (!Array.isArray(raw.commands) || raw.commands.length > 16) {
-    throw new WorkbenchError("corrupt_record", "project.checks.commands 必须是最多 16 条的数组");
+    throw new MangosteenError("corrupt_record", "project.checks.commands 必须是最多 16 条的数组");
   }
   const commands: ProjectCheckCommand[] = [];
   const used = new Set<string>();
   for (const entry of raw.commands) {
-    if (!isRecord(entry)) throw new WorkbenchError("corrupt_record", "check command 必须是对象");
+    if (!isRecord(entry)) throw new MangosteenError("corrupt_record", "check command 必须是对象");
     assertSafeExtensionKeys(entry, "project.checks.command");
     if (
       typeof entry.id !== "string" ||
@@ -91,7 +91,7 @@ function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefi
       !isSafeText(entry.command, 512) ||
       (entry.runOnAutoCheck !== undefined && typeof entry.runOnAutoCheck !== "boolean")
     ) {
-      throw new WorkbenchError("corrupt_record", "project.checks.command 字段不合法");
+      throw new MangosteenError("corrupt_record", "project.checks.command 字段不合法");
     }
     used.add(entry.id);
     commands.push({
@@ -106,44 +106,44 @@ function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefi
 
 function validateProjectWorktreeConfig(raw: unknown): ProjectWorktreeConfig | undefined {
   if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "project.json worktree 配置必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json worktree 配置必须是对象");
   assertSafeExtensionKeys(raw, "project.worktree");
   if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") {
-    throw new WorkbenchError("corrupt_record", "project.worktree.enabled 必须是布尔值");
+    throw new MangosteenError("corrupt_record", "project.worktree.enabled 必须是布尔值");
   }
   if (raw.copyFiles !== undefined) {
     if (!Array.isArray(raw.copyFiles) || raw.copyFiles.length > 64 || raw.copyFiles.some((f) => !isSafeText(f, 256))) {
-      throw new WorkbenchError("corrupt_record", "project.worktree.copyFiles 格式不合法");
+      throw new MangosteenError("corrupt_record", "project.worktree.copyFiles 格式不合法");
     }
   }
   if (raw.setupScript !== undefined && !isSafeText(raw.setupScript, 2048, true)) {
-    throw new WorkbenchError("corrupt_record", "project.worktree.setupScript 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.worktree.setupScript 格式不合法");
   }
   if (raw.previewCommand !== undefined && !isSafeText(raw.previewCommand, 2048, true)) {
-    throw new WorkbenchError("corrupt_record", "project.worktree.previewCommand 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.worktree.previewCommand 格式不合法");
   }
   if (raw.autoCleanupIdleHours !== undefined && !isSafeInt(raw.autoCleanupIdleHours, 0)) {
-    throw new WorkbenchError("corrupt_record", "project.worktree.autoCleanupIdleHours 必须是非负整数");
+    throw new MangosteenError("corrupt_record", "project.worktree.autoCleanupIdleHours 必须是非负整数");
   }
   return raw as unknown as ProjectWorktreeConfig;
 }
 
 export function validateModelTarget(raw: unknown, label: string): ModelTarget {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", `${label} 必须是对象`);
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", `${label} 必须是对象`);
   assertSafeExtensionKeys(raw, label);
   const rawHarness = typeof raw.harness === "string" ? raw.harness.trim() : "";
   const rawModel = typeof raw.model === "string" ? raw.model.trim() : "";
   if (!(HARNESS_IDS as readonly string[]).includes(rawHarness)) {
-    throw new WorkbenchError("corrupt_record", `${label}.harness 格式不合法: ${String(raw.harness)}`);
+    throw new MangosteenError("corrupt_record", `${label}.harness 格式不合法: ${String(raw.harness)}`);
   }
   if (!isSafeText(rawModel, 200)) {
-    throw new WorkbenchError("corrupt_record", `${label}.model 格式不合法`);
+    throw new MangosteenError("corrupt_record", `${label}.model 格式不合法`);
   }
   if (
     raw.reasoningEffort !== undefined &&
     (typeof raw.reasoningEffort !== "string" || !(REASONING_EFFORTS as readonly string[]).includes(raw.reasoningEffort))
   ) {
-    throw new WorkbenchError("corrupt_record", `${label}.reasoningEffort 格式不合法`);
+    throw new MangosteenError("corrupt_record", `${label}.reasoningEffort 格式不合法`);
   }
   return {
     harness: rawHarness as HarnessId,
@@ -153,10 +153,10 @@ export function validateModelTarget(raw: unknown, label: string): ModelTarget {
 }
 
 export function validateProjectMetadata(raw: unknown): ProjectMetadata {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "project.json 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json 必须是对象");
   assertSafeExtensionKeys(raw, "project.json");
   if (raw.schemaVersion !== SCHEMA_VERSION) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "schema_mismatch",
       `不支持的 project.json schemaVersion: ${String(raw.schemaVersion)}（当前需要 v${SCHEMA_VERSION}）`,
     );
@@ -169,13 +169,13 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
     !isSafeInt(raw.createdAt, 0) ||
     !isSafeInt(raw.updatedAt, 0)
   ) {
-    throw new WorkbenchError("corrupt_record", "project.json 字段损坏或缺失");
+    throw new MangosteenError("corrupt_record", "project.json 字段损坏或缺失");
   }
   if (
     raw.outputLanguage !== undefined &&
     (typeof raw.outputLanguage !== "string" || !(OUTPUT_LANGUAGES as readonly string[]).includes(raw.outputLanguage))
   ) {
-    throw new WorkbenchError("corrupt_record", "project.json outputLanguage 格式不合法");
+    throw new MangosteenError("corrupt_record", "project.json outputLanguage 格式不合法");
   }
   // Tolerate legacy `routing` on disk while stripping it from the normalized metadata view.
   const automation = validateProjectAutomationConfig(raw.automation);

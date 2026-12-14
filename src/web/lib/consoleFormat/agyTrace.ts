@@ -5,7 +5,7 @@ function classifyAgyTool(toolName: string, input: unknown): RunToolCategory {
   if (input && typeof input === "object") {
     const rec = input as Record<string, unknown>;
     const cmd = typeof rec.CommandLine === "string" ? rec.CommandLine : typeof rec.command === "string" ? rec.command : "";
-    if (/(?:^|[;&|\s(])wb\s+(propose|verify|tasks|screenshot|get|list|show)\b/.test(cmd)) return "wb_cli";
+    if (/(?:^|[;&|\s(])mgs\s+(propose|verify|tasks|screenshot|get|list|show)\b/.test(cmd)) return "mgs_cli";
   }
   const lower = toolName.trim().toLowerCase();
   if (/^(?:bash|sh|shell|exec|run_command|execute|terminal)$/.test(lower)) return "bash";
@@ -259,9 +259,9 @@ export function reconstructAgyTraceEvents(
                 ? paramsRec.cmd
                 : "";
         const lowerTool = toolName.trim().toLowerCase();
-        const wbToolMatch = /^(?:mcp__.*__)?wb_(list|get|propose|update_tasks|verify|screenshot)$/.exec(lowerTool);
-        const wbCmdMatch = /(?:^|[;&|\s(])wb\s+(propose|verify|tasks|screenshot|get|list|show)\b/.exec(cmdStr);
-        const wbCommand = wbToolMatch ? `wb_${wbToolMatch[1]}` : wbCmdMatch ? `wb ${wbCmdMatch[1]}` : undefined;
+        const mgsToolMatch = /^(?:mcp__.*__)?mgs_(list|get|propose|update_tasks|verify|screenshot)$/.exec(lowerTool);
+        const mgsCmdMatch = /(?:^|[;&|\s(])mgs\s+(propose|verify|tasks|screenshot|get|list|show)\b/.exec(cmdStr);
+        const mgsCommand = mgsToolMatch ? `mgs_${mgsToolMatch[1]}` : mgsCmdMatch ? `mgs ${mgsCmdMatch[1]}` : undefined;
         const turn = turnIndex > 0 ? turnIndex : ensureTurn(stepIdx, line.ts);
 
         if ((state === "ACTIVE" || state === "DONE" || state === "ERROR") && !startedTools.has(callId)) {
@@ -284,7 +284,7 @@ export function reconstructAgyTraceEvents(
               summary,
               ...(inputText ? { inputText } : {}),
               ...(files.length > 0 ? { filesTouched: files } : {}),
-              ...(wbCommand ? { wbCommand } : {}),
+              ...(mgsCommand ? { mgsCommand } : {}),
             },
             line.ts,
           );
@@ -309,7 +309,7 @@ export function reconstructAgyTraceEvents(
               ...(isError ? { isError: true } : {}),
               ...(durationMs !== undefined ? { durationMs } : {}),
               ...(files.length > 0 ? { filesTouched: files } : {}),
-              ...(wbCommand ? { wbCommand } : {}),
+              ...(mgsCommand ? { mgsCommand } : {}),
             },
             line.ts,
           );

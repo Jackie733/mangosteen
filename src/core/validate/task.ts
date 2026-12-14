@@ -1,4 +1,4 @@
-import { WorkbenchError } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 import {
   REVIEW_CHECK_STATUSES,
   REVIEW_FINDING_SEVERITIES,
@@ -39,7 +39,7 @@ import { validateModelTarget } from "./project.ts";
 import { validateAgentRunRecord, validateProviderSessions } from "./runs.ts";
 
 export function validateAttachmentMeta(raw: unknown): AttachmentMeta {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "attachment 元数据必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "attachment 元数据必须是对象");
   assertSafeExtensionKeys(raw, "attachment");
   if (
     typeof raw.id !== "string" ||
@@ -52,13 +52,13 @@ export function validateAttachmentMeta(raw: unknown): AttachmentMeta {
     !SHA256_RE.test(raw.sha256) ||
     !isSafeInt(raw.addedAt, 0)
   ) {
-    throw new WorkbenchError("corrupt_record", "attachment 元数据字段损坏");
+    throw new MangosteenError("corrupt_record", "attachment 元数据字段损坏");
   }
   return raw as unknown as AttachmentMeta;
 }
 
 export function validateReviewReport(raw: unknown): ReviewReport {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "reviewReport 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "reviewReport 必须是对象");
   assertSafeExtensionKeys(raw, "reviewReport");
   if (
     typeof raw.id !== "string" ||
@@ -73,11 +73,11 @@ export function validateReviewReport(raw: unknown): ReviewReport {
       !isSafeText(raw.reviewedCodeTreeHash, 128)) ||
     !isSafeInt(raw.reviewedAt, 0)
   ) {
-    throw new WorkbenchError("corrupt_record", "reviewReport 字段损坏");
+    throw new MangosteenError("corrupt_record", "reviewReport 字段损坏");
   }
   if (raw.findings !== undefined) {
     if (!Array.isArray(raw.findings) || raw.findings.length > 64) {
-      throw new WorkbenchError("corrupt_record", "reviewReport.findings 必须是数组");
+      throw new MangosteenError("corrupt_record", "reviewReport.findings 必须是数组");
     }
     for (const f of raw.findings) {
       if (
@@ -86,13 +86,13 @@ export function validateReviewReport(raw: unknown): ReviewReport {
         !(REVIEW_FINDING_SEVERITIES as readonly string[]).includes(String(f.severity)) ||
         !isSafeText(f.title, 400)
       ) {
-        throw new WorkbenchError("corrupt_record", "reviewReport.findings 项损坏");
+        throw new MangosteenError("corrupt_record", "reviewReport.findings 项损坏");
       }
     }
   }
   if (raw.verifiedChecks !== undefined) {
     if (!Array.isArray(raw.verifiedChecks) || raw.verifiedChecks.length > 64) {
-      throw new WorkbenchError("corrupt_record", "reviewReport.verifiedChecks 必须是数组");
+      throw new MangosteenError("corrupt_record", "reviewReport.verifiedChecks 必须是数组");
     }
     for (const c of raw.verifiedChecks) {
       if (
@@ -100,7 +100,7 @@ export function validateReviewReport(raw: unknown): ReviewReport {
         !isSafeText(c.name, 200) ||
         !(REVIEW_CHECK_STATUSES as readonly string[]).includes(String(c.status))
       ) {
-        throw new WorkbenchError("corrupt_record", "reviewReport.verifiedChecks 项损坏");
+        throw new MangosteenError("corrupt_record", "reviewReport.verifiedChecks 项损坏");
       }
     }
   }
@@ -108,7 +108,7 @@ export function validateReviewReport(raw: unknown): ReviewReport {
 }
 
 export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "checksSnapshot 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "checksSnapshot 必须是对象");
   assertSafeExtensionKeys(raw, "checksSnapshot");
   if (
     typeof raw.id !== "string" ||
@@ -118,14 +118,14 @@ export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
     typeof raw.allPassed !== "boolean" ||
     !Array.isArray(raw.results)
   ) {
-    throw new WorkbenchError("corrupt_record", "checksSnapshot 字段损坏");
+    throw new MangosteenError("corrupt_record", "checksSnapshot 字段损坏");
   }
   for (const item of raw.results) {
     if (
       !isRecord(item) ||
       (item.outcome !== undefined && !(CHECK_OUTCOMES as readonly string[]).includes(String(item.outcome)))
     ) {
-      throw new WorkbenchError("corrupt_record", "checksSnapshot.results 项损坏");
+      throw new MangosteenError("corrupt_record", "checksSnapshot.results 项损坏");
     }
   }
   return raw as unknown as TaskChecksSnapshot;
@@ -133,7 +133,7 @@ export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
 
 function validatePasteBlocks(raw: unknown, textLength: number, label: string): TaskPasteBlock[] {
   if (!Array.isArray(raw) || raw.length > MAX_PASTE_BLOCKS) {
-    throw new WorkbenchError("corrupt_record", `${label}.pasteBlocks 损坏`);
+    throw new MangosteenError("corrupt_record", `${label}.pasteBlocks 损坏`);
   }
   let prevEnd = 0;
   for (const item of raw) {
@@ -147,7 +147,7 @@ function validatePasteBlocks(raw: unknown, textLength: number, label: string): T
       item.start < prevEnd ||
       (item.kind !== undefined && item.kind !== "code" && item.kind !== "text")
     ) {
-      throw new WorkbenchError("corrupt_record", `${label}.pasteBlocks 项损坏`);
+      throw new MangosteenError("corrupt_record", `${label}.pasteBlocks 项损坏`);
     }
     prevEnd = item.end;
   }
@@ -155,7 +155,7 @@ function validatePasteBlocks(raw: unknown, textLength: number, label: string): T
 }
 
 export function validateTaskMessage(raw: unknown): TaskMessage {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "taskMessage 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "taskMessage 必须是对象");
   assertSafeExtensionKeys(raw, "taskMessage");
   if (
     typeof raw.id !== "string" ||
@@ -164,11 +164,11 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
     !isSafeInt(raw.at, 0) ||
     !isSafeText(raw.text, 512 * 1024, true)
   ) {
-    throw new WorkbenchError("corrupt_record", "taskMessage 字段损坏");
+    throw new MangosteenError("corrupt_record", "taskMessage 字段损坏");
   }
   if (raw.attachments !== undefined) {
     if (!Array.isArray(raw.attachments) || raw.attachments.length > MAX_ATTACHMENTS_PER_ITEM) {
-      throw new WorkbenchError("corrupt_record", "taskMessage.attachments 损坏");
+      throw new MangosteenError("corrupt_record", "taskMessage.attachments 损坏");
     }
     raw.attachments.forEach(validateAttachmentMeta);
   }
@@ -181,7 +181,7 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
 }
 
 export function validateQueuedTurn(raw: unknown): QueuedTurn {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "queuedTurn 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "queuedTurn 必须是对象");
   assertSafeExtensionKeys(raw, "queuedTurn");
   if (
     typeof raw.id !== "string" ||
@@ -190,7 +190,7 @@ export function validateQueuedTurn(raw: unknown): QueuedTurn {
     !isSafeText(raw.text, 256 * 1024, true) ||
     !(TASK_INTERACTION_MODES as readonly string[]).includes(String(raw.mode))
   ) {
-    throw new WorkbenchError("corrupt_record", "queuedTurn 字段损坏");
+    throw new MangosteenError("corrupt_record", "queuedTurn 字段损坏");
   }
   if (raw.runnerOverride !== undefined) {
     validateModelTarget(raw.runnerOverride, "queuedTurn.runnerOverride");
@@ -199,16 +199,16 @@ export function validateQueuedTurn(raw: unknown): QueuedTurn {
     validatePasteBlocks(raw.pasteBlocks, String(raw.text).length, "queuedTurn");
   }
   if (raw.slashCommand !== undefined && !(SLASH_COMMANDS as readonly string[]).includes(String(raw.slashCommand))) {
-    throw new WorkbenchError("corrupt_record", "queuedTurn.slashCommand 无效");
+    throw new MangosteenError("corrupt_record", "queuedTurn.slashCommand 无效");
   }
   return raw as unknown as QueuedTurn;
 }
 
 export function validateTaskState(raw: unknown): TaskState {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "task.json 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "task.json 必须是对象");
   assertSafeExtensionKeys(raw, "task.json");
   if (raw.schemaVersion !== SCHEMA_VERSION) {
-    throw new WorkbenchError(
+    throw new MangosteenError(
       "schema_mismatch",
       `不支持的 task.json schemaVersion: ${String(raw.schemaVersion)}（当前需要 v${SCHEMA_VERSION}）`,
     );
@@ -233,7 +233,7 @@ export function validateTaskState(raw: unknown): TaskState {
     !isSafeInt(raw.createdAt, 0) ||
     !isSafeInt(raw.updatedAt, 0)
   ) {
-    throw new WorkbenchError("corrupt_record", "task.json 字段损坏或缺失");
+    throw new MangosteenError("corrupt_record", "task.json 字段损坏或缺失");
   }
   raw.messages.forEach(validateTaskMessage);
   raw.queuedTurns.forEach(validateQueuedTurn);
@@ -241,14 +241,14 @@ export function validateTaskState(raw: unknown): TaskState {
   raw.attachments.forEach(validateAttachmentMeta);
   validateProviderSessions(raw.providerSessions ?? {});
   if (raw.nextDispatchSeq !== undefined && !isSafeInt(raw.nextDispatchSeq, 0)) {
-    throw new WorkbenchError("corrupt_record", "task.json nextDispatchSeq 字段损坏");
+    throw new MangosteenError("corrupt_record", "task.json nextDispatchSeq 字段损坏");
   }
   if (
     raw.compactedUpToMessageId !== undefined &&
     raw.compactedUpToMessageId !== null &&
     !isSafeText(raw.compactedUpToMessageId, 128)
   ) {
-    throw new WorkbenchError("corrupt_record", "task.json compactedUpToMessageId 字段损坏");
+    throw new MangosteenError("corrupt_record", "task.json compactedUpToMessageId 字段损坏");
   }
   if (raw.compactedFiles !== undefined && raw.compactedFiles !== null) {
     if (
@@ -260,7 +260,7 @@ export function validateTaskState(raw: unknown): TaskState {
       !raw.compactedFiles.modified.every((p) => isSafeText(p, 512)) ||
       !raw.compactedFiles.read.every((p) => isSafeText(p, 512))
     ) {
-      throw new WorkbenchError("corrupt_record", "task.json compactedFiles 字段损坏");
+      throw new MangosteenError("corrupt_record", "task.json compactedFiles 字段损坏");
     }
   }
   if (raw.latestChecks !== null && raw.latestChecks !== undefined) {
@@ -280,15 +280,15 @@ export function validateTaskState(raw: unknown): TaskState {
 }
 
 export function validateTaskIndex(raw: unknown): TaskIndexFile {
-  if (!isRecord(raw)) throw new WorkbenchError("corrupt_record", "tasks/index.json 必须是对象");
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "tasks/index.json 必须是对象");
   assertSafeExtensionKeys(raw, "tasks/index.json");
   if (raw.schemaVersion !== SCHEMA_VERSION || !Array.isArray(raw.tasks)) {
-    throw new WorkbenchError("corrupt_record", "tasks/index.json 版本或结构不合法");
+    throw new MangosteenError("corrupt_record", "tasks/index.json 版本或结构不合法");
   }
   const tasks: TaskIndexEntry[] = [];
   for (const item of raw.tasks) {
     if (!isRecord(item) || typeof item.id !== "string" || !TASK_ID_RE.test(item.id) || !isSafeText(item.title, 256)) {
-      throw new WorkbenchError("corrupt_record", "tasks/index.json 条目损坏");
+      throw new MangosteenError("corrupt_record", "tasks/index.json 条目损坏");
     }
     tasks.push(item as unknown as TaskIndexEntry);
   }

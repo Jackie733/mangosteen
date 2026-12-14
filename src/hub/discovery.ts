@@ -283,7 +283,7 @@ function buildCustomAcpHarness(
     defaultModel: models[0]?.id ?? null,
     detectedAt: now,
     ...(models.length === 0
-      ? { note: "已配置自定义 ACP Agent，但未找到可执行命令，请检查 ~/.workbench-hub/acp.json" }
+      ? { note: "已配置自定义 ACP Agent，但未找到可执行命令，请检查 ~/.mangosteen-hub/acp.json" }
       : {}),
   };
 }

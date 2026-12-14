@@ -68,7 +68,7 @@ export interface ProjectWorktreeConfig {
   copyFiles?: string[];
   /** Optional shell command executed once inside a newly created worktree (e.g. offline install / CoW clone). */
   setupScript?: string;
-  /** Optional shell command to start an interactive sandbox preview in codeRoot with PORT / WORKBENCH_PREVIEW_PORT / HOST=127.0.0.1 injected. */
+  /** Optional shell command to start an interactive sandbox preview in codeRoot with PORT / MANGOSTEEN_PREVIEW_PORT / HOST=127.0.0.1 injected. */
   previewCommand?: string;
   /** Automatically recycle idle zero-change worktrees after this many hours (0 disables; defaults to 24). */
   autoCleanupIdleHours?: number;

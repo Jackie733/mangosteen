@@ -199,9 +199,9 @@ export function TaskDeliveryDialog({
             )}
 
             <div className="space-y-1.5">
-              <Label htmlFor="wb-delivery-message">标题</Label>
+              <Label htmlFor="mgs-delivery-message">标题</Label>
               <Input
-                id="wb-delivery-message"
+                id="mgs-delivery-message"
                 data-testid="delivery-subject-input"
                 disabled={submitting}
                 value={subject}
@@ -210,9 +210,9 @@ export function TaskDeliveryDialog({
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="wb-delivery-body">提交信息正文</Label>
+              <Label htmlFor="mgs-delivery-body">提交信息正文</Label>
               <Textarea
-                id="wb-delivery-body"
+                id="mgs-delivery-body"
                 data-testid="delivery-body-input"
                 rows={4}
                 disabled={submitting}
@@ -223,9 +223,9 @@ export function TaskDeliveryDialog({
 
             {mode === "pr" && (
               <div className="space-y-1.5">
-                <Label htmlFor="wb-delivery-pr-body">PR 正文</Label>
+                <Label htmlFor="mgs-delivery-pr-body">PR 正文</Label>
                 <Textarea
-                  id="wb-delivery-pr-body"
+                  id="mgs-delivery-pr-body"
                   data-testid="delivery-pr-body-input"
                   rows={6}
                   disabled={submitting}
