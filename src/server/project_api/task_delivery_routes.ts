@@ -5,6 +5,7 @@ import {
   createTaskPr,
   getTask,
   getTaskDiff,
+  isGeneralWorkspace,
   mergeTaskToMain,
   readProjectMeta,
   readTaskIndex,
@@ -61,6 +62,9 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "deliver/suggest") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持生成交付文本");
+    }
     const body = await readBody<{ target?: unknown; force?: boolean }>(req);
     // An explicitly supplied target that fails validation is a client error (422 via corrupt_record),
     // never silently downgraded to the fallback chain.
@@ -162,11 +166,14 @@ export async function handleTaskDeliveryRoutes(
       return jsonResponse({ preview: ctx.previewManager.getPreview(base, taskId, command) });
     }
     if (method === "POST") {
+      if (isGeneralWorkspace(base)) {
+        throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持沙箱预览");
+      }
       if (!command) {
         throw new MangosteenError("invalid_input", "项目尚未配置 worktree.previewCommand");
       }
       const state = readTaskState(base, taskId);
-      const codeRoot = resolveTaskCodeRoot(base, state.worktree);
+      const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
       const preview = await ctx.previewManager.startPreview({
         projectRoot: base,
         taskId,

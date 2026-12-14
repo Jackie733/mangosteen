@@ -1,6 +1,7 @@
 import { MangosteenError } from "../core/errors.ts";
-import { initProject, listTasks } from "../core/engine.ts";
+import { ensureGeneralWorkspaceInitializedSync, initProject, listTasks } from "../core/engine.ts";
 import { normalizeOutputLanguage } from "../core/language.ts";
+import { GENERAL_WORKSPACE_ID } from "../core/types.ts";
 import { collectDiagnostics, writeDiagnosticsBundle } from "../hub/diagnostics.ts";
 import { isAutoRegistrableProjectRoot, registerHubProject } from "../hub/registry.ts";
 import { ensureAuthCredentials, isLoopbackBind, resetAuthPassword } from "../server/auth.ts";
@@ -75,15 +76,17 @@ export async function executeCliCommand(
         flags.get("scope") === "closed" || flags.get("scope") === "all"
           ? (flags.get("scope") as "closed" | "all")
           : "open";
-      const items = listTasks(root, { scope });
+      const useGeneral = flags.get("general") === true;
+      const targetRoot = useGeneral ? ensureGeneralWorkspaceInitializedSync().root : root;
+      const items = listTasks(targetRoot, { scope });
       if (asJson) {
-        printJson({ items });
+        printJson({ items, ...(useGeneral ? { projectId: GENERAL_WORKSPACE_ID } : {}) });
       } else if (items.length === 0) {
-        process.stdout.write("暂无任务。\n");
+        process.stdout.write(useGeneral ? "暂无通用会话。\n" : "暂无任务。\n");
       } else {
         for (const item of items) {
           const diff =
-            item.diffStats.filesChanged > 0
+            !useGeneral && item.diffStats.filesChanged > 0
               ? ` (+${item.diffStats.additions} -${item.diffStats.deletions})`
               : "";
           process.stdout.write(`[${item.derivedStatus}] ${item.id}  ${item.title}${diff}\n`);
@@ -287,17 +290,24 @@ export async function executeCliCommand(
           );
         }
       }
-      const maybeGitOrMgs = isAutoRegistrableProjectRoot(root);
+      const openGeneral = flags.get("general") === true;
+      const withGeneralRoute = (url: string) => {
+        if (!openGeneral) return url;
+        const parsedUrl = new URL(url);
+        parsedUrl.searchParams.set("project", GENERAL_WORKSPACE_ID);
+        return parsedUrl.toString();
+      };
+      const maybeGitOrMgs = !openGeneral && isAutoRegistrableProjectRoot(root);
       if (maybeGitOrMgs) {
         registerHubProject(root, { activate: true });
       }
       if (installation) {
         const service = await services.controlUserService("start");
         if (!service.healthy || !service.url) throw new MangosteenError("execution_failed", "用户服务未通过健康检查，不能打开 Web");
-        const openUrl = localBrowserUrl(service.url);
+        const openUrl = withGeneralRoute(localBrowserUrl(service.url));
         openUrlInBrowser(openUrl);
         if (asJson) {
-          printJson({ url: service.url, service });
+          printJson({ url: openUrl, service });
         } else {
           const lines = [`已打开 Mangosteen：${openUrl}`];
           if (service.lanUrl) lines.push(`  局域网地址：${service.lanUrl}`);
@@ -318,10 +328,10 @@ export async function executeCliCommand(
         ...(hostname ? { hostname: hostname.trim() } : {}),
         registerRoot: maybeGitOrMgs ? root : undefined,
       });
-      const openUrl = localBrowserUrl(res.info.url);
+      const openUrl = withGeneralRoute(localBrowserUrl(res.info.url));
       openUrlInBrowser(openUrl);
       if (asJson) {
-        printJson({ url: res.info.url, pid: res.info.pid });
+        printJson({ url: openUrl, pid: res.info.pid });
       } else {
         process.stdout.write(`已打开 Mangosteen：${openUrl} (PID ${res.info.pid})\n`);
       }

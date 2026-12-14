@@ -108,4 +108,22 @@ export {
   type TaskDiffResponse,
 } from "./task_delivery.ts";
 
-export { discoverProjectSkills, loadSkillPromptContent } from "./skills.ts";
+export {
+  GENERAL_PROJECT_META_ID,
+  resolveHubBaseDir,
+  generalWorkspaceRoot,
+  generalScratchRoot,
+  generalTaskScratchDirPath,
+  ensureGeneralTaskScratchDir,
+  removeGeneralTaskScratchDir,
+  resolveWorkspaceKind,
+  isGeneralWorkspaceMeta,
+  isGeneralWorkspace,
+  isGeneralWorkspacePath,
+  ensureGeneralWorkspaceInitializedSync,
+  listGeneralTaskScratchFiles,
+  readGeneralTaskScratchFile,
+  type ScratchFileEntry,
+} from "./general_workspace.ts";
+
+export { discoverProjectSkills, discoverUserSkills, loadSkillPromptContent } from "./skills.ts";

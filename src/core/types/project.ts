@@ -2,6 +2,14 @@ import type { SCHEMA_VERSION } from "./shared.ts";
 
 export type PrivacyMode = "local" | "tracked";
 
+export const WORKSPACE_KINDS = ["project", "general"] as const;
+
+export type WorkspaceKind = (typeof WORKSPACE_KINDS)[number];
+
+export const GENERAL_WORKSPACE_ID = "__general__";
+
+export const GENERAL_WORKSPACE_NAME = "通用会话";
+
 export const OUTPUT_LANGUAGES = ["zh-CN", "en", "auto"] as const;
 
 export type OutputLanguage = (typeof OUTPUT_LANGUAGES)[number];
@@ -77,6 +85,7 @@ export interface ProjectWorktreeConfig {
 export interface ProjectMetadata {
   schemaVersion: typeof SCHEMA_VERSION;
   projectId: string;
+  kind?: WorkspaceKind;
   name: string;
   privacyMode: PrivacyMode;
   outputLanguage?: OutputLanguage;

@@ -23,6 +23,7 @@ const BOOLEAN_FLAGS: Record<string, true> = {
   local: true,
   tracked: true,
   all: true,
+  general: true,
   help: true,
   "fast-track": true,
   sota: true,

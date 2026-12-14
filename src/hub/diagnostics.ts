@@ -3,8 +3,9 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import packageInfo from "../../package.json";
-import { listTasks, readTaskState } from "../core/engine.ts";
+import { generalWorkspaceRoot, listTasks, readTaskState } from "../core/engine.ts";
 import { atomicWriteFile, canonicalRoot } from "../core/fs.ts";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../core/types.ts";
 import { discoverHarnesses } from "./discovery.ts";
 import {
   daemonInfoPath,
@@ -275,6 +276,21 @@ export async function collectDiagnostics(
   const projectRoots = new Map<string, { id: string; name: string; root: string }>();
   for (const p of hubConfig.projects) {
     projectRoots.set(p.root, { id: p.id, name: p.name, root: p.root });
+  }
+  const generalDir = generalWorkspaceRoot();
+  if (fs.existsSync(generalDir)) {
+    try {
+      const generalCanon = canonicalRoot(generalDir);
+      if (!projectRoots.has(generalCanon)) {
+        projectRoots.set(generalCanon, {
+          id: GENERAL_WORKSPACE_ID,
+          name: GENERAL_WORKSPACE_NAME,
+          root: generalCanon,
+        });
+      }
+    } catch {
+      // Ignore unreadable general workspace root during offline diagnostics.
+    }
   }
   if (options.root) {
     try {

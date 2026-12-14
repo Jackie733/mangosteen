@@ -9,6 +9,7 @@ import {
   FolderGit2,
   FolderPlus,
   GitCompareArrows,
+  MessageSquare,
   Moon,
   MoreHorizontal,
   PanelLeftClose,
@@ -22,7 +23,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { TaskDerivedStatus, TaskSummary } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, type TaskDerivedStatus, type TaskSummary } from "../../../core/types.ts";
 import { api, type HubProjectSummary } from "../../api.ts";
 import { ApiError } from "../../api_error.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
@@ -104,12 +105,14 @@ function formatRelative(ts: number): string {
 
 function ProjectTaskRows({
   projectId,
+  isGeneral = false,
   filter,
   searchQuery,
   onDirtyClosePrompt,
   onForceDeletePrompt,
 }: {
   projectId: string | null;
+  isGeneral?: boolean;
   filter: TaskListFilter;
   searchQuery: string;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
@@ -122,7 +125,10 @@ function ProjectTaskRows({
 
   const apiScope = filter === "closed" ? "closed" : "open";
   const { data, isLoading, isError, error, refetch } = useTasksQuery(projectId, apiScope, searchQuery, true);
-  const { data: overlapData } = useWorktreeOverlapsQuery(projectId, apiScope === "open" && (data?.items?.length ?? 0) >= 2);
+  const { data: overlapData } = useWorktreeOverlapsQuery(
+    projectId,
+    !isGeneral && apiScope === "open" && (data?.items?.length ?? 0) >= 2,
+  );
   const overlapsByTask = overlapData?.overlaps ?? {};
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
@@ -155,7 +161,17 @@ function ProjectTaskRows({
   if (items.length === 0) {
     return (
       <div className="px-3 py-1.5 text-xs text-muted-foreground/70">
-        {filter === "attention" ? "暂无待处理任务" : filter === "closed" ? "暂无已关闭任务" : "暂无活跃任务"}
+        {isGeneral
+          ? filter === "attention"
+            ? "暂无待处理会话"
+            : filter === "closed"
+              ? "暂无已关闭会话"
+              : "暂无活跃会话"
+          : filter === "attention"
+            ? "暂无待处理任务"
+            : filter === "closed"
+              ? "暂无已关闭任务"
+              : "暂无活跃任务"}
       </div>
     );
   }
@@ -181,7 +197,10 @@ function ProjectTaskRows({
       const res = await api.closeTask(task.id, {}, projectId);
       invalidateProjectTasks(projectId, task.id);
       if (selectedTaskId === task.id) selectTask(null, projectId);
-      showToast(res.worktreeCleaned ? "已关闭并自动清理空 Worktree" : "已关闭任务", "success");
+      showToast(
+        isGeneral ? "已关闭会话" : res.worktreeCleaned ? "已关闭并自动清理空 Worktree" : "已关闭任务",
+        "success",
+      );
     } catch (err) {
       if (err instanceof ApiError && err.status === 409 && err.details?.needsWorktreeDecision) {
         onDirtyClosePrompt(task, projectId);
@@ -206,7 +225,7 @@ function ProjectTaskRows({
       await api.deleteTask(task.id, false, projectId);
       invalidateProjectTasks(projectId, task.id);
       if (selectedTaskId === task.id) selectTask(null, projectId, { history: "replace" });
-      showToast("已删除任务", "success");
+      showToast(isGeneral ? "已删除会话" : "已删除任务", "success");
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         onForceDeletePrompt(task, projectId);
@@ -220,8 +239,9 @@ function ProjectTaskRows({
     <div className="flex flex-col gap-0.5 px-2">
       {items.map((task) => {
         const isSelected = selectedTaskId === task.id && (activeProjectId ?? null) === (projectId ?? null);
-        const hasDiff = task.diffStats.additions > 0 || task.diffStats.deletions > 0 || task.diffStats.filesChanged > 0;
-        const overlaps = overlapsByTask[task.id];
+        const hasDiff =
+          !isGeneral && (task.diffStats.additions > 0 || task.diffStats.deletions > 0 || task.diffStats.filesChanged > 0);
+        const overlaps = isGeneral ? undefined : overlapsByTask[task.id];
         const overlapCount = overlaps?.length ?? 0;
         const overlapTooltip = overlapCount
           ? `与 ${overlapCount} 个并行任务共享修改文件：\n${overlaps!
@@ -341,7 +361,7 @@ function ProjectTaskRows({
                     {task.status === "open" ? (
                       <MenuItem onClick={() => void handleClose(task)}>
                         <Archive aria-hidden="true" className="size-3.5" />
-                        <span>关闭任务</span>
+                        <span>{isGeneral ? "关闭会话" : "关闭任务"}</span>
                       </MenuItem>
                     ) : (
                       <MenuItem onClick={() => void handleReopen(task)}>
@@ -406,6 +426,8 @@ export function Sidebar() {
   const quickShortcutHint = getQuickNewTaskShortcutHint();
   const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, quickShortcutHint);
   const isNewTaskCanvasActive = selectedTaskId === null && !quickTarget.disabled;
+  const isQuickTargetGeneral = quickTarget.projectId === GENERAL_WORKSPACE_ID;
+  const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
 
   const handleQuickNewTask = () => {
     if (quickTarget.disabled) return;
@@ -516,7 +538,13 @@ export function Sidebar() {
           variant={isNewTaskCanvasActive ? "secondary" : "outline"}
           disabled={quickTarget.disabled}
           title={quickNewTaskTooltip}
-          aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
+          aria-label={
+            isQuickTargetGeneral
+              ? `新建会话（${quickTarget.projectName ?? "通用会话"}）`
+              : quickTarget.projectName
+                ? `新建任务（${quickTarget.projectName}）`
+                : "新建任务"
+          }
           data-testid="sidebar-new-task-btn"
           onClick={handleQuickNewTask}
           className={cn(
@@ -526,7 +554,7 @@ export function Sidebar() {
         >
           <span className="flex min-w-0 items-center gap-1.5">
             <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
-            <span>新建任务</span>
+            <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
           </span>
           {quickTarget.isMultiProject && quickTarget.projectName && (
             <span
@@ -543,10 +571,10 @@ export function Sidebar() {
             <InputGroupInput
               type="search"
               size="sm"
-              aria-label="搜索任务或分支"
+              aria-label="搜索会话、任务或分支"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索任务或分支..."
+              placeholder="搜索会话、任务或分支..."
               className="text-xs"
             />
             <InputGroupAddon align="inline-start">
@@ -604,22 +632,91 @@ export function Sidebar() {
         </SegmentedControl>
       </div>
 
-      {/* Project -> Task Tree inside coss ScrollArea */}
+      {/* General Conversations + Project -> Task Tree inside coss ScrollArea */}
       <ScrollArea className="min-h-0 flex-1" scrollFade>
         <div className="pb-4">
+          {generalWorkspace && (
+            <Collapsible
+              open={!collapsed[GENERAL_WORKSPACE_ID]}
+              onOpenChange={(open) => setCollapsed((prev) => ({ ...prev, [GENERAL_WORKSPACE_ID]: !open }))}
+              data-testid="sidebar-general-section"
+              className="mb-2 border-b border-border/60 pb-2"
+            >
+              <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
+                <CollapsibleTrigger
+                  render={
+                    <button
+                      type="button"
+                      className={cn(
+                        "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left text-[11.5px] font-semibold tracking-tight transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                        activeProjectId === GENERAL_WORKSPACE_ID
+                          ? "text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    />
+                  }
+                >
+                  {collapsed[GENERAL_WORKSPACE_ID] ? (
+                    <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+                  ) : (
+                    <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
+                  )}
+                  <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
+                  <span className="truncate">{generalWorkspace.name}</span>
+                  {generalWorkspace.runningCount > 0 && (
+                    <Badge size="sm" variant="info" className="ms-1 tabular-nums">
+                      {generalWorkspace.runningCount}
+                    </Badge>
+                  )}
+                </CollapsibleTrigger>
+
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <Button
+                    type="button"
+                    size="icon-xs"
+                    variant="ghost"
+                    data-testid={`new-task-btn-${GENERAL_WORKSPACE_ID}`}
+                    aria-label={`新建${generalWorkspace.name}`}
+                    title={`新建${generalWorkspace.name}`}
+                    className="size-6"
+                    onClick={async () => {
+                      if (activeProjectId !== GENERAL_WORKSPACE_ID) {
+                        await api.activateHubProject(GENERAL_WORKSPACE_ID).catch(() => {});
+                      }
+                      selectTask(null, GENERAL_WORKSPACE_ID);
+                      focusComposerInput();
+                    }}
+                  >
+                    <Plus aria-hidden="true" className="size-3.5" />
+                  </Button>
+                </div>
+              </div>
+              <CollapsiblePanel>
+                <ProjectTaskRows
+                  projectId={GENERAL_WORKSPACE_ID}
+                  isGeneral
+                  filter={taskFilter}
+                  searchQuery={searchQuery}
+                  onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
+                  onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
+                />
+              </CollapsiblePanel>
+            </Collapsible>
+          )}
+
           {projects.length === 0 ? (
-            <Empty className="px-4 py-10">
+            <Empty className={generalWorkspace ? "px-4 py-6" : "px-4 py-10"}>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <FolderGit2 aria-hidden="true" />
                 </EmptyMedia>
-                <EmptyTitle className="text-base">尚未纳管项目</EmptyTitle>
+                <EmptyTitle className={generalWorkspace ? "text-sm" : "text-base"}>尚未纳管项目</EmptyTitle>
                 <EmptyDescription className="text-xs">
-                  添加一个本地 Git 仓库以开始并行对话与 Worktree 交付。
+                  添加一个本地 Git 仓库以解锁并行开发与 Worktree 交付。
                 </EmptyDescription>
               </EmptyHeader>
               <EmptyContent>
-                <Button size="sm" onClick={() => setAddProjectOpen(true)}>
+                <Button size="sm" variant={generalWorkspace ? "outline" : "default"} onClick={() => setAddProjectOpen(true)}>
                   <FolderPlus aria-hidden="true" className="size-3.5" />
                   <span>添加本地项目</span>
                 </Button>

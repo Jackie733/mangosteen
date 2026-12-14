@@ -4,7 +4,9 @@ import * as path from "node:path";
 import { acquireCodeRootLock } from "../../core/code_lock.ts";
 import {
   finalizeRunStartCommit,
+  generalScratchRoot,
   readTaskState,
+  resolveHubBaseDir,
   taskDir,
   taskRunsDir,
   updateTaskMeta,
@@ -26,12 +28,13 @@ import {
   type RunHandoffMode,
   type RunTokenUsage,
   type RunTraceEvent,
+  type WorkspaceKind,
 } from "../../core/types.ts";
 import { createRunApprovalPolicy } from "../approval_policy.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
 import type { HarnessRunDriver, RunPermissionPolicy } from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
-import { buildHarnessCommand } from "../harness_cmd.ts";
+import { buildHarnessCommand, buildHarnessIsolationEnv, buildHarnessSessionEnv } from "../harness_cmd.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
 import { buildAgentGitGuardEnv, wrapSpawnWithOsSandbox } from "../sandbox_guard.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
@@ -53,6 +56,7 @@ export interface LaunchRunInput {
   base: string;
   taskId: string;
   codeRoot: string;
+  workspaceKind?: WorkspaceKind;
   runId: string;
   action: AgentAction;
   dispatchReason: RunDispatchReason;
@@ -506,22 +510,42 @@ export class RunSupervisor {
     const driverPlan = this.deps.driverRegistry.resolve(resolveCtx);
     const driver = driverPlan.driver;
 
+    const isGeneral = input.workspaceKind === "general";
     // Plan needs writable task data but read-only code, even when a driver can sandbox itself.
+    // General Auto mode confines writes to the task's isolated scratch dir and task metadata dir when OS sandbox is available.
     const nativeReadOnlyReview = isReadOnlyAction && driverPlan.capabilities.osSandbox === "native";
     const wantsHubSandbox = isPlan || (isReadOnlyAction && !nativeReadOnlyReview);
+    const wantsGeneralAutoSandbox = isGeneral && !isPlan && !isReadOnlyAction;
     const sandboxed = wantsHubSandbox
       ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
           readOnly: true,
           allowedWriteRoots: [taskDir(input.base, input.taskId)],
           readOnlyRoots: [
-            ...new Set([...(isPlan ? [input.base] : []), input.codeRoot, ...resolveGitCommonDirs(input.codeRoot)]),
+            ...new Set([
+              ...(isPlan ? [input.base] : []),
+              input.codeRoot,
+              ...(isGeneral ? [] : resolveGitCommonDirs(input.codeRoot)),
+            ]),
           ],
         })
-      : { spawn: driverPlan.spawn, wrapped: false };
+      : wantsGeneralAutoSandbox
+        ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
+            readOnly: false,
+            allowedWriteRoots: [input.codeRoot, taskDir(input.base, input.taskId)],
+            readOnlyRoots: [input.base, generalScratchRoot()],
+          })
+        : { spawn: driverPlan.spawn, wrapped: false };
+    const allowUnsandboxedGeneral = process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL === "1";
     if (wantsHubSandbox && !sandboxed.wrapped) {
       throw new MangosteenError(
         "invalid_transition",
         isPlan ? "所需系统沙箱不可用，无法运行源码只读的 Plan" : "所需系统沙箱不可用，无法安全启动 Agent",
+      );
+    }
+    if (wantsGeneralAutoSandbox && !sandboxed.wrapped && !allowUnsandboxedGeneral) {
+      throw new MangosteenError(
+        "invalid_transition",
+        "所需系统沙箱不可用，无法在隔离沙箱中启动通用会话 Auto 模式（请启用系统沙箱、切换到 Plan 模式，或显式设置 MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL=1）",
       );
     }
 
@@ -618,8 +642,11 @@ export class RunSupervisor {
         stdio: spawnSpec.stdioPipe ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
+          ...buildHarnessIsolationEnv(input.target.harness),
+          ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
           ...(driverPlan.spawn.env ?? {}),
           ...buildAgentGitGuardEnv(process.env),
+          ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
           MANGOSTEEN_TASK_ID: input.taskId,
           MANGOSTEEN_RUN_ID: input.runId,
           MANGOSTEEN_ROOT: input.base,
@@ -633,6 +660,7 @@ export class RunSupervisor {
       const traceCollector = new RunTraceCollector({
         runId: input.runId,
         action: input.action,
+        workspaceKind: input.workspaceKind,
         traceFilePath: input.tracePath,
         startedAt: input.startedAt,
         billingMode: input.billingMode,

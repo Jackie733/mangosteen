@@ -1,12 +1,30 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readStagedAttachmentForServe, stageUpload } from "../core/attachments.ts";
-import { getProjectStatus, initProject, isProjectInitialized, updateProjectConfig } from "../core/engine.ts";
+import {
+  ensureGeneralWorkspaceInitializedSync,
+  getProjectStatus,
+  getTask,
+  initProject,
+  isGeneralWorkspacePath,
+  isProjectInitialized,
+  listTasks,
+  updateProjectConfig,
+} from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import { DEFAULT_OUTPUT_LANGUAGE, normalizeOutputLanguage } from "../core/language.ts";
-import { MAX_ATTACHMENT_TOTAL_BYTES, type PrivacyMode } from "../core/types.ts";
+import {
+  GENERAL_WORKSPACE_ID,
+  GENERAL_WORKSPACE_NAME,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  type ModelTarget,
+  type PrivacyMode,
+  type TaskSummary,
+  type WorkspaceKind,
+} from "../core/types.ts";
 import type { HubExecutor } from "../hub/executor.ts";
+import { promoteGeneralTaskToProject } from "../hub/promote.ts";
 import {
   deleteCustomAcpAgent,
   readAcpConfigFile,
@@ -20,6 +38,7 @@ import {
   readHubConfig,
   registerHubProject,
   removeHubProject,
+  setActiveGeneralWorkspace,
   setActiveHubProject,
   updateHubPreferences,
   updateHubProject,
@@ -37,8 +56,10 @@ import {
 } from "../hub/types.ts";
 import { buildLocalProjectSnapshot, jsonResponse, readBody, type LocalProjectSnapshot } from "./project_api.ts";
 
-export const findProjectId = (cfg: HubConfig, root: string): string | undefined =>
-  cfg.projects.find((project) => project.root === root)?.id;
+export const findProjectId = (cfg: HubConfig, root: string): string | undefined => {
+  if (root && isGeneralWorkspacePath(root)) return GENERAL_WORKSPACE_ID;
+  return cfg.projects.find((project) => project.root === root)?.id;
+};
 
 interface HubApiContext {
   defaultRoot: string;
@@ -72,6 +93,12 @@ export function createHubApiHandler(context: HubApiContext) {
     handleProjectApi,
   } = context;
 
+  const resolveGeneralTarget = (): { root: string; projectId: string } => {
+    const { root } = ensureGeneralWorkspaceInitializedSync();
+    ensureWatcherFor(root);
+    return { root, projectId: GENERAL_WORKSPACE_ID };
+  };
+
   const resolveRequestTarget = (
     req: Request,
     url: URL,
@@ -79,6 +106,9 @@ export function createHubApiHandler(context: HubApiContext) {
   ): { root: string; projectId: string | null } | null => {
     const param = url.searchParams.get("project") ?? req.headers.get("x-mangosteen-project");
     if (param) {
+      if (hubMode && param === GENERAL_WORKSPACE_ID) {
+        return resolveGeneralTarget();
+      }
       const cfg = readHubConfig();
       const byId = cfg.projects.find((p) => p.id === param);
       if (byId) return { root: byId.root, projectId: byId.id };
@@ -88,10 +118,12 @@ export function createHubApiHandler(context: HubApiContext) {
     }
     if (hubMode) {
       const cfg = readHubConfig();
+      if (cfg.activeProjectId === GENERAL_WORKSPACE_ID) {
+        return resolveGeneralTarget();
+      }
       const active = cfg.projects.find((p) => p.id === cfg.activeProjectId) ?? cfg.projects[0];
       if (active) return { root: active.root, projectId: active.id };
-      if (allowEmpty) return null;
-      throw new MangosteenError("not_found", "当前 Hub 尚未纳管任何项目，请先添加本地项目");
+      return resolveGeneralTarget();
     }
     return { root: defaultRoot, projectId: null };
   };
@@ -120,6 +152,31 @@ export function createHubApiHandler(context: HubApiContext) {
         runningCount: localRunCounts.get(entry.root) ?? 0,
       };
     });
+  };
+
+  const buildGeneralWorkspaceSummary = (opts: { forceRefresh?: boolean } = {}) => {
+    if (!hubMode) return null;
+    const { root } = ensureGeneralWorkspaceInitializedSync();
+    ensureWatcherFor(root);
+    const now = Date.now();
+    const cached = projectSnapshotCache.get(root);
+    const snap =
+      opts.forceRefresh || !cached || now - cached.at > PROJECT_SNAPSHOT_TTL_MS
+        ? (() => {
+            const next = buildLocalProjectSnapshot(root, executor);
+            projectSnapshotCache.set(root, { snapshot: next, at: now });
+            return next;
+          })()
+        : cached.snapshot;
+    const runningCount = executor.listActiveRuns(root).length;
+    return {
+      id: GENERAL_WORKSPACE_ID,
+      kind: "general" as const,
+      name: GENERAL_WORKSPACE_NAME,
+      openCount: snap.openCount,
+      attentionCount: snap.attentionCount,
+      runningCount,
+    };
   };
 
   const buildHubProjectsSnapshot = (opts: { forceRefresh?: boolean } = {}) => {
@@ -197,10 +254,18 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "GET" && pathname === "/api/hub/state") {
-      const { cfg, projects } = buildHubProjectsSnapshot({ forceRefresh: url.searchParams.get("stats") === "1" });
+      const forceStats = url.searchParams.get("stats") === "1";
+      const { cfg, projects } = buildHubProjectsSnapshot({ forceRefresh: forceStats });
+      const generalWorkspace = buildGeneralWorkspaceSummary({ forceRefresh: forceStats });
       const harnesses = executor.getHarnessesSnapshot();
       const telemetry = summarizeTelemetry();
-      const activeId = hubMode ? (cfg.activeProjectId ?? projects[0]?.id ?? null) : null;
+      const activeId = hubMode
+        ? cfg.activeProjectId === GENERAL_WORKSPACE_ID
+          ? GENERAL_WORKSPACE_ID
+          : cfg.activeProjectId && projects.some((p) => p.id === cfg.activeProjectId)
+            ? cfg.activeProjectId
+            : (projects[0]?.id ?? GENERAL_WORKSPACE_ID)
+        : null;
       const activeRuns = executor.listActiveRuns().map((run) => ({
         ...run,
         projectId: findProjectId(cfg, run.root),
@@ -209,6 +274,7 @@ export function createHubApiHandler(context: HubApiContext) {
       return jsonResponse({
         hubMode,
         activeProjectId: activeId,
+        generalWorkspace,
         projects: hubMode ? projects : [],
         harnesses,
         outputLanguage: cfg.outputLanguage ?? DEFAULT_OUTPUT_LANGUAGE,
@@ -328,16 +394,38 @@ export function createHubApiHandler(context: HubApiContext) {
     const hubActivateMatch = /^\/api\/hub\/projects\/([^/]+)\/activate$/.exec(pathname);
     if (method === "POST" && hubActivateMatch) {
       const projectId = decodeURIComponent(hubActivateMatch[1]!);
+      if (hubMode && projectId === GENERAL_WORKSPACE_ID) {
+        const { root } = ensureGeneralWorkspaceInitializedSync();
+        setActiveGeneralWorkspace();
+        ensureWatcherFor(root);
+        broadcastUi({ type: "hub.updated", reason: "project.activated", projectId: GENERAL_WORKSPACE_ID, at: Date.now() });
+        const { projects } = buildHubProjectsSnapshot();
+        const generalWorkspace = buildGeneralWorkspaceSummary();
+        return jsonResponse({
+          project: generalWorkspace,
+          activeProjectId: GENERAL_WORKSPACE_ID,
+          generalWorkspace,
+          projects,
+        });
+      }
       const { project } = setActiveHubProject(projectId);
       ensureWatcherFor(project.root);
       broadcastUi({ type: "hub.updated", reason: "project.activated", projectId: project.id, at: project.lastOpenedAt });
       const { cfg, projects } = buildHubProjectsSnapshot();
-      return jsonResponse({ project, activeProjectId: cfg.activeProjectId, projects });
+      return jsonResponse({
+        project,
+        activeProjectId: cfg.activeProjectId,
+        generalWorkspace: buildGeneralWorkspaceSummary(),
+        projects,
+      });
     }
 
     if (method === "POST" && pathname === "/api/hub/projects/meta") {
       const body = await readBody(req);
       const id = typeof body.projectId === "string" ? body.projectId.trim() : "";
+      if (id === GENERAL_WORKSPACE_ID) {
+        throw new MangosteenError("invalid_input", "内置通用会话空间不支持修改项目属性");
+      }
       if (!id || typeof body.pinned !== "boolean") {
         throw new MangosteenError("invalid_input", "请提供 projectId 与 pinned 字段");
       }
@@ -349,6 +437,9 @@ export function createHubApiHandler(context: HubApiContext) {
     const hubProjectMatch = /^\/api\/hub\/projects\/([^/]+)$/.exec(pathname);
     if (method === "PATCH" && hubProjectMatch) {
       const projectId = decodeURIComponent(hubProjectMatch[1]!);
+      if (projectId === GENERAL_WORKSPACE_ID) {
+        throw new MangosteenError("invalid_input", "内置通用会话空间不支持重命名或修改目录");
+      }
       const body = await readBody(req);
       const existing = readHubConfig().projects.find((p) => p.id === projectId);
       if (!existing) throw new MangosteenError("not_found", `未找到已注册的项目: ${projectId}`);
@@ -381,6 +472,9 @@ export function createHubApiHandler(context: HubApiContext) {
 
     if (method === "DELETE" && hubProjectMatch) {
       const projectId = decodeURIComponent(hubProjectMatch[1]!);
+      if (projectId === GENERAL_WORKSPACE_ID) {
+        throw new MangosteenError("invalid_input", "内置通用会话空间不可移除");
+      }
       const existing = readHubConfig().projects.find((p) => p.id === projectId);
       if (!existing) throw new MangosteenError("not_found", `未找到已注册的项目: ${projectId}`);
       if (executor.listActiveRuns(existing.root).length > 0) {
@@ -391,7 +485,11 @@ export function createHubApiHandler(context: HubApiContext) {
       projectSnapshotCache.delete(existing.root);
       const cfg = removeHubProject(projectId);
       broadcastUi({ type: "hub.updated", reason: "project.removed", projectId, at: Date.now() });
-      return jsonResponse({ activeProjectId: cfg.activeProjectId, projects: buildHubProjectsSnapshot().projects });
+      return jsonResponse({
+        activeProjectId: cfg.activeProjectId ?? (hubMode ? GENERAL_WORKSPACE_ID : null),
+        generalWorkspace: buildGeneralWorkspaceSummary(),
+        projects: buildHubProjectsSnapshot().projects,
+      });
     }
 
     if (method === "GET" && pathname === "/api/fs/browse") {
@@ -486,6 +584,168 @@ export function createHubApiHandler(context: HubApiContext) {
         ...(cfg ? { projectId: findProjectId(cfg, item.root) } : {}),
       }));
       return jsonResponse({ elicitations });
+    }
+
+    // Hub-wide cross-workspace attention queue (general workspace + all registered projects)
+    if (method === "GET" && pathname === "/api/hub/attention") {
+      const cfg = hubMode ? readHubConfig() : null;
+      const workspaces: Array<{
+        projectId: string | null;
+        projectName: string;
+        workspaceKind: WorkspaceKind;
+        root: string;
+      }> = [];
+      if (hubMode && cfg) {
+        const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+        workspaces.push({
+          projectId: GENERAL_WORKSPACE_ID,
+          projectName: GENERAL_WORKSPACE_NAME,
+          workspaceKind: "general",
+          root: generalRoot,
+        });
+        for (const proj of cfg.projects) {
+          workspaces.push({
+            projectId: proj.id,
+            projectName: proj.name,
+            workspaceKind: "project",
+            root: proj.root,
+          });
+        }
+      } else {
+        const localStatus = getProjectStatus(defaultRoot);
+        workspaces.push({
+          projectId: null,
+          projectName: localStatus.project?.name || path.basename(defaultRoot) || "当前项目",
+          workspaceKind: "project",
+          root: defaultRoot,
+        });
+      }
+
+      const attentionStatuses = new Set(["needs_attention", "checks_failed", "review_concern", "ready_to_deliver"]);
+      const tasks: Array<
+        TaskSummary & { projectId: string | null; projectName: string; workspaceKind: WorkspaceKind }
+      > = [];
+      const workspaceByRoot = new Map<string, { projectId: string | null; projectName: string; workspaceKind: WorkspaceKind }>();
+
+      for (const ws of workspaces) {
+        workspaceByRoot.set(ws.root, {
+          projectId: ws.projectId,
+          projectName: ws.projectName,
+          workspaceKind: ws.workspaceKind,
+        });
+        try {
+          const runtime = executor.getRuntimeSignalsForRoot(ws.root);
+          const openTasks = listTasks(ws.root, { scope: "open", runtimeByTaskId: runtime });
+          for (const task of openTasks) {
+            if (!attentionStatuses.has(task.derivedStatus)) continue;
+            tasks.push({
+              ...task,
+              projectId: ws.projectId,
+              projectName: ws.projectName,
+              workspaceKind: ws.workspaceKind,
+            });
+          }
+        } catch {
+          // Skip unreadable or uninitialized workspaces.
+        }
+      }
+
+      const elicitations = executor.listPendingElicitations().map((item) => {
+        const ws = workspaceByRoot.get(item.root);
+        return {
+          ...item,
+          projectId: ws ? ws.projectId : (cfg ? findProjectId(cfg, item.root) : undefined),
+          projectName: ws?.projectName,
+          workspaceKind: ws?.workspaceKind,
+        };
+      });
+
+      return jsonResponse({ tasks, elicitations });
+    }
+
+    // Promote a general conversation into a project task (cross-root)
+    const promoteMatch = /^\/api\/tasks\/(task-[a-z0-9]{6,24})\/promote$/.exec(pathname);
+    if (method === "POST" && promoteMatch) {
+      if (!hubMode) {
+        throw new MangosteenError("invalid_input", "仅多项目 Hub 模式支持将通用会话转入项目");
+      }
+      const sourceTaskId = promoteMatch[1]!;
+      const sourceTarget = resolveRequestTarget(req, url)!;
+      if (sourceTarget.projectId !== GENERAL_WORKSPACE_ID) {
+        throw new MangosteenError("invalid_input", "仅支持从通用会话转入本地项目");
+      }
+      const body = await readBody<{
+        targetProjectId?: string;
+        title?: string;
+        useWorktree?: boolean;
+        initialPrompt?: string;
+        runnerOverride?: ModelTarget;
+      }>(req);
+      const targetProjectId = typeof body.targetProjectId === "string" ? body.targetProjectId.trim() : "";
+      if (!targetProjectId || targetProjectId === GENERAL_WORKSPACE_ID) {
+        throw new MangosteenError("invalid_input", "请选择有效的目标本地项目");
+      }
+      const cfg = readHubConfig();
+      const targetProject = cfg.projects.find((p) => p.id === targetProjectId);
+      if (!targetProject) {
+        throw new MangosteenError("not_found", `未找到目标项目: ${targetProjectId}`);
+      }
+
+      const promoted = await promoteGeneralTaskToProject({
+        sourceRoot: sourceTarget.root,
+        sourceTaskId,
+        targetRoot: targetProject.root,
+        title: typeof body.title === "string" ? body.title : undefined,
+        useWorktree: body.useWorktree,
+      });
+
+      setActiveHubProject(targetProject.id);
+      ensureWatcherFor(targetProject.root);
+
+      let dispatchResult = null;
+      let dispatchError: string | null = null;
+      if (typeof body.initialPrompt === "string" && body.initialPrompt.trim()) {
+        try {
+          dispatchResult = await executor.dispatchTaskTurn(targetProject.root, promoted.task.id, {
+            text: body.initialPrompt.trim(),
+            mode: "auto",
+            runnerOverride: body.runnerOverride,
+            dispatch: "send",
+          });
+        } catch (err) {
+          dispatchError = err instanceof Error ? err.message : String(err);
+        }
+      }
+
+      const runtime = executor.getRuntimeSignalsForRoot(targetProject.root).get(promoted.task.id);
+      const detail = getTask(targetProject.root, promoted.task.id, { runtime });
+      projectSnapshotCache.delete(targetProject.root);
+      broadcastUi({
+        type: "task.updated",
+        root: targetProject.root,
+        projectId: targetProject.id,
+        taskId: promoted.task.id,
+      });
+      broadcastUi({
+        type: "hub.updated",
+        reason: "task.promoted",
+        projectId: targetProject.id,
+        at: Date.now(),
+      });
+
+      return jsonResponse(
+        {
+          projectId: targetProject.id,
+          projectName: targetProject.name,
+          detail,
+          copiedPlan: promoted.copiedPlan,
+          copiedAttachmentsCount: promoted.copiedAttachmentsCount,
+          hasSummary: promoted.hasSummary,
+          dispatch: dispatchResult,
+          ...(dispatchError ? { dispatchError } : {}),
+        },
+        201,
+      );
     }
 
     // Project-scoped routes (?project=<id> or default)

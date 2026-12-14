@@ -3,6 +3,7 @@ import {
   clearTaskProviderSessions,
   enqueueTurn,
   inspectTaskWorktree,
+  isGeneralWorkspace,
   peekQueuedTurn,
   readTaskState,
   removeQueuedTurn,
@@ -115,6 +116,13 @@ export class TurnDispatcher {
     }
 
     const { command, rest } = parseSlashCommand(input.text);
+    const isGeneral = isGeneralWorkspace(base);
+    if (isGeneral && command === "check") {
+      throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持 /check 命令");
+    }
+    if (isGeneral && command === "review") {
+      throw new MangosteenError("invalid_input", "通用会话未绑定代码仓库，不支持 /review 命令");
+    }
     const effectiveMode: TaskInteractionMode = command === "plan" ? "plan" : input.mode ?? state.mode;
     const key = makeTaskKey(base, taskId);
     const activeHandle = this.deps.supervisor.getActiveHandle(base, taskId);
@@ -222,7 +230,10 @@ export class TurnDispatcher {
           taskId,
           action: effectiveMode === "plan" ? "plan" : "turn",
           dispatchReason: command === "plan" ? "slash_plan" : "user",
-          userText: command === "plan" ? rest || "请分析当前需求并撰写或更新技术方案（plan.md）。" : input.text.trim(),
+          userText:
+            command === "plan"
+              ? rest || (isGeneral ? "请梳理当前讨论并撰写或更新结构化方案文档（plan.md）。" : "请分析当前需求并撰写或更新技术方案（plan.md）。")
+              : input.text.trim(),
           mode: effectiveMode,
           attachments: input.attachments,
           mentions: input.mentions,
@@ -267,11 +278,17 @@ export class TurnDispatcher {
       if (!nextTurn) return;
 
       const { command, rest } = parseSlashCommand(nextTurn.text);
+      const isGeneral = isGeneralWorkspace(base);
       const effectiveMode: TaskInteractionMode = command === "plan" ? "plan" : nextTurn.mode ?? peeked.mode;
 
       this.deps.supervisor.addPendingStart(key);
       let appendedUserMsgId: string | undefined;
       try {
+        if (isGeneral && (command === "check" || command === "review")) {
+          await removeQueuedTurn(base, taskId, nextTurn.id);
+          this.deps.emit({ type: "task.updated", root: base, taskId });
+          continue;
+        }
         if (command === "check") {
           const { cancelled } = await this.executeCheckCommand(base, taskId, nextTurn.text);
           await removeQueuedTurn(base, taskId, nextTurn.id);
@@ -323,7 +340,10 @@ export class TurnDispatcher {
           taskId,
           action: effectiveMode === "plan" ? "plan" : "turn",
           dispatchReason: command === "plan" ? "slash_plan" : "user",
-          userText: command === "plan" ? rest || "请分析当前需求并撰写或更新技术方案（plan.md）。" : nextTurn.text.trim(),
+          userText:
+            command === "plan"
+              ? rest || (isGeneral ? "请梳理当前讨论并撰写或更新结构化方案文档（plan.md）。" : "请分析当前需求并撰写或更新技术方案（plan.md）。")
+              : nextTurn.text.trim(),
           mode: effectiveMode,
           attachments: nextTurn.attachments,
           mentions: nextTurn.mentions,

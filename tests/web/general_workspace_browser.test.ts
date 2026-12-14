@@ -1,0 +1,426 @@
+import { describe, expect } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { Page } from "puppeteer-core";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../src/core/types.ts";
+import {
+  ensureGeneralWorkspaceInitializedSync,
+  generalTaskScratchDirPath,
+  taskPlanPath,
+  updateTaskMeta,
+} from "../../src/core/engine.ts";
+import { HubExecutor } from "../../src/hub/executor.ts";
+import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
+import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
+import { registerHubProject } from "../../src/hub/registry.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
+import { createBrowserTestHarness } from "./browser_helpers.ts";
+
+const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
+
+function makeGeneralMockDriver(generalRootRef: { root: string }): HarnessRunDriver {
+  return {
+    id: "headless_cli",
+    canHandle: () => true,
+    resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+    capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
+    attach: (_child, options) => {
+      const done = (async () => {
+        if (options.prompt.includes("触发提问确认")) {
+          const answer = await options.onElicitationRequest?.({
+            message: "确认是否继续执行？",
+            requestedSchema: {
+              type: "object",
+              properties: { choice: { type: "string", title: "选项", enum: ["yes", "no"] } },
+              required: ["choice"],
+            },
+          });
+          options.onReplyText(`已收到确认：${String(answer?.content?.choice ?? "unknown")}`);
+          return { exitCode: 0 };
+        }
+        if (options.prompt.includes("Plan / Document Mode")) {
+          const taskId = path.basename(options.cwd);
+          const planFile = taskPlanPath(generalRootRef.root, taskId);
+          fs.writeFileSync(planFile, "# 架构讨论方案\n\n- 结论：采用轻量分层设计。\n", "utf8");
+          options.onReplyText("已将方案文档写入 `plan.md`。");
+          return { exitCode: 0 };
+        }
+        fs.writeFileSync(path.join(options.cwd, "notes.md"), "# 调研笔记\n\n临时文件预览正常。\n", "utf8");
+        options.onDelta("text", "这是一段通用会话回复，无需绑定代码仓库。");
+        options.onReplyText("这是一段通用会话回复，无需绑定代码仓库。");
+        return { exitCode: 0 };
+      })();
+      return {
+        driverId: "headless_cli",
+        capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
+        done,
+        cancel: () => {},
+        steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
+        flush: () => {},
+        readReplyTail: () => "",
+      };
+    },
+  };
+}
+
+describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversations)", () => {
+  runTest("supports zero-project onboarding, general conversation flow, plan auto-open, and clean right panel", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-browser-gen-"));
+    const plainDir = path.join(tempRoot, "plain");
+    const hubDir = path.join(tempRoot, "hub");
+    fs.mkdirSync(plainDir, { recursive: true });
+    fs.mkdirSync(hubDir, { recursive: true });
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+    const generalRootRef = { root: path.join(hubDir, "general") };
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([makeGeneralMockDriver(generalRootRef)]),
+    });
+    const server = await startMangosteenServer({
+      root: plainDir,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    const failedApiStatuses: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+      page.on("response", (res) => {
+        if (res.url().includes("/api/") && res.status() >= 400) {
+          failedApiStatuses.push(`${res.status()} ${res.url()}`);
+        }
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      // 1. Zero-project boot lands directly on usable 通用会话 canvas with zero API errors.
+      await page.waitForSelector('[data-testid="sidebar-general-section"]');
+      await page.waitForSelector('[data-testid="new-task-canvas"]');
+      expect(failedApiStatuses).toEqual([]);
+
+      const newTaskBtnDisabled = await page.$eval(
+        '[data-testid="sidebar-new-task-btn"]',
+        (el) => (el as HTMLButtonElement).disabled,
+      );
+      expect(newTaskBtnDisabled).toBe(false);
+
+      const canvasText = await page.$eval('[data-testid="new-task-canvas"]', (el) => el.textContent ?? "");
+      expect(canvasText).toContain("开始自由对话");
+
+      // Worktree toggle is hidden; workspace switcher shows 通用会话.
+      expect(await page.$('[data-testid="composer-worktree-toggle"]')).toBeNull();
+      const switcherText = await page.$eval('[data-testid="composer-project-btn"]', (el) => el.textContent?.trim() ?? "");
+      expect(switcherText).toContain(GENERAL_WORKSPACE_NAME);
+
+      // 2. Slash menu only shows /plan and /compact (no /review or /check).
+      await page.click('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "/");
+      await page.waitForSelector('[data-testid="composer-slash-menu"]');
+      const slashText = await page.$eval('[data-testid="composer-slash-menu"]', (el) => el.textContent ?? "");
+      expect(slashText).toContain("/plan");
+      expect(slashText).toContain("/compact");
+      expect(slashText).not.toContain("/review");
+      expect(slashText).not.toContain("/check");
+
+      // 3. Send a normal general message and verify reply + clean UI (no DeliveryBar / Diff / Checks).
+      await page.keyboard.down("Control");
+      await page.keyboard.press("KeyA");
+      await page.keyboard.up("Control");
+      await page.keyboard.press("Backspace");
+      await page.type('[data-testid="composer-input"]', "对比一下事件溯源和传统 CRUD");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      await page.waitForFunction(
+        () => (document.body.textContent ?? "").includes("这是一段通用会话回复，无需绑定代码仓库。"),
+        { timeout: 10_000 },
+      );
+
+      await page.waitForSelector('[data-testid="header-general-badge"]');
+      expect(await page.$('[data-testid="header-diff-pill"]')).toBeNull();
+      expect(await page.$('[data-testid="header-checks-pill"]')).toBeNull();
+
+      // 4. Header shows 文件 pill for generated scratch artifact; RightPanel shows Files, Context, Runs (no Diff/Checks/Terminal).
+      await page.waitForSelector('[data-testid="header-files-pill"]', { timeout: 10_000 });
+      await page.click('[data-testid="header-files-pill"]');
+      await page.waitForSelector('[data-testid="right-tab-files"]');
+      await page.waitForSelector('[data-testid="right-tab-context"]');
+      await page.waitForSelector('[data-testid="right-tab-runs"]');
+      expect(await page.$('[data-testid="right-tab-diff"]')).toBeNull();
+      expect(await page.$('[data-testid="right-tab-checks"]')).toBeNull();
+      expect(await page.$('[data-testid="right-tab-terminal"]')).toBeNull();
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="scratch-file-preview"]')?.textContent ?? "").includes("临时文件预览正常"),
+        { timeout: 10_000 },
+      );
+      expect(await page.$('[data-testid="scratch-file-download-btn"]')).not.toBeNull();
+
+      // Overwrite the selected scratch file at the same path and click Refresh -> preview updates immediately.
+      const currentTaskId = new URL(page.url()).searchParams.get("task")!;
+      fs.writeFileSync(
+        path.join(generalTaskScratchDirPath(currentTaskId), "notes.md"),
+        "# 调研笔记\n\n刷新后的最新预览内容。\n",
+        "utf8",
+      );
+      await page.waitForFunction(() => {
+        const btn = document.querySelector<HTMLButtonElement>('[data-testid="scratch-files-refresh-btn"]');
+        if (!btn || btn.disabled) return false;
+        const rect = btn.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= window.innerWidth;
+      }, { timeout: 10_000 });
+      await page.click('[data-testid="scratch-files-refresh-btn"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="scratch-file-preview"]')?.textContent ?? "").includes("刷新后的最新预览内容"),
+        { timeout: 10_000 },
+      );
+
+      // Close right panel, then run /plan and confirm Plan tab auto-opens with plan.md content.
+      await page.click('[data-testid="toggle-right-panel-btn"]');
+      await page.click('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "/plan 整理架构方案");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
+      await page.waitForFunction(
+        () => (document.querySelector("#mgs-right-panel")?.textContent ?? "").includes("架构讨论方案"),
+        { timeout: 10_000 },
+      );
+
+      expect(pageErrors).toEqual([]);
+      expect(failedApiStatuses).toEqual([]);
+    } finally {
+      await browser.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  runTest("switches smoothly between 通用会话 and a registered Git project on the new-conversation canvas", async () => {
+    const repoRoot = makeTempGitRepo();
+    const { project } = registerHubProject(repoRoot, { name: "DemoRepo", activate: true });
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([]),
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="sidebar-general-section"]');
+      await page.waitForSelector('[data-testid="composer-worktree-toggle"]');
+
+      // Switch from DemoRepo to 通用会话 via Composer switcher.
+      await page.click('[data-testid="composer-project-btn"]');
+      await page.waitForSelector(`[data-testid="composer-project-option-${GENERAL_WORKSPACE_ID}"]`);
+      await page.click(`[data-testid="composer-project-option-${GENERAL_WORKSPACE_ID}"]`);
+
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="new-task-canvas"]')?.textContent ?? "").includes("开始自由对话"),
+        { timeout: 5_000 },
+      );
+      expect(await page.$('[data-testid="composer-worktree-toggle"]')).toBeNull();
+
+      // Switch back to DemoRepo via Composer switcher.
+      await page.click('[data-testid="composer-project-btn"]');
+      await page.waitForSelector(`[data-testid="composer-project-option-${project.id}"]`);
+      await page.click(`[data-testid="composer-project-option-${project.id}"]`);
+
+      await page.waitForSelector('[data-testid="composer-worktree-toggle"]', { timeout: 5_000 });
+      const canvasText = await page.$eval('[data-testid="new-task-canvas"]', (el) => el.textContent ?? "");
+      expect(canvasText).toContain("开始一个新任务");
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  });
+
+  runTest("promotes a general conversation with plan.md to a Git project and surfaces cross-workspace items in Mod+Shift+J", async () => {
+    const repoRoot = makeTempGitRepo();
+    const { project } = registerHubProject(repoRoot, { name: "PromoUI", activate: false });
+    const generalRootRef = { root: ensureGeneralWorkspaceInitializedSync().root };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([makeGeneralMockDriver(generalRootRef)]),
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      // Open directly in 通用会话 via URL route.
+      await page.goto(`${server.url}/?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`, {
+        waitUntil: "networkidle0",
+      });
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "/plan 设计缓存策略");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="header-promote-btn"]');
+
+      // Capture the general chat's taskId from URL before promoting.
+      const generalTaskId = new URL(page.url()).searchParams.get("task")!;
+      expect(generalTaskId).toMatch(/^task-/);
+
+      // Promote to PromoUI; verify a background Hub refresh does not wipe user edits in the dialog.
+      await page.click('[data-testid="header-promote-btn"]');
+      await page.waitForSelector('[data-testid="promote-task-dialog"]');
+      await page.waitForSelector('[data-testid="promote-task-title-input"]');
+      await page.click('[data-testid="promote-task-title-input"]', { count: 3 });
+      await page.type('[data-testid="promote-task-title-input"]', "自定义缓存任务标题");
+      await page.type('[data-testid="promote-initial-prompt-input"]', "请保留这段用户输入");
+
+      // Trigger a real Hub refresh while the dialog is open (pins project -> broadcasts hub.updated).
+      const metaRes = await fetch(`${server.url}/api/hub/projects/meta`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ projectId: project.id, pinned: true }),
+      });
+      expect(metaRes.status).toBe(200);
+      await new Promise((r) => setTimeout(r, 250));
+      expect(await page.$eval('[data-testid="promote-task-title-input"]', (el) => (el as HTMLInputElement).value)).toBe(
+        "自定义缓存任务标题",
+      );
+      expect(await page.$eval('[data-testid="promote-initial-prompt-input"]', (el) => (el as HTMLTextAreaElement).value)).toBe(
+        "请保留这段用户输入",
+      );
+
+      // Clear initialPrompt so promote finishes cleanly without kicking off an extra run, then submit.
+      await page.click('[data-testid="promote-initial-prompt-input"]', { count: 3 });
+      await page.keyboard.press("Backspace");
+      await page.click(`[data-testid="promote-project-option-${project.id}"]`);
+      await page.click('[data-testid="promote-submit-btn"]');
+
+      // Browser switches to PromoUI with the promoted task and shows inherited provenance message & Plan pill.
+      await page.waitForFunction(
+        (targetProjId: string) => {
+          const params = new URLSearchParams(window.location.search);
+          return params.get("project") === targetProjId && Boolean(params.get("task"));
+        },
+        { timeout: 10_000 },
+        project.id,
+      );
+      await page.waitForFunction(
+        () => (document.body.textContent ?? "").includes("已从通用会话"),
+        { timeout: 10_000 },
+      );
+
+      // Mark the original general conversation as needing attention, then open Mod+Shift+J while in PromoUI.
+      await updateTaskMeta(generalRootRef.root, generalTaskId, { attentionReason: "通用会话待确认" });
+      await page.keyboard.down("Control");
+      await page.keyboard.down("Shift");
+      await page.keyboard.press("KeyJ");
+      await page.keyboard.up("Shift");
+      await page.keyboard.up("Control");
+
+      await page.waitForSelector(`[data-testid="attention-item-${generalTaskId}"]`, { timeout: 10_000 });
+      const itemText = await page.$eval(
+        `[data-testid="attention-item-${generalTaskId}"]`,
+        (el) => el.textContent ?? "",
+      );
+      expect(itemText).toContain(GENERAL_WORKSPACE_NAME);
+
+      // Clicking 前往 jumps straight back to the general conversation.
+      await page.click(`[data-testid="attention-jump-${generalTaskId}"]`);
+      await page.waitForFunction(
+        (expectedTaskId: string, genId: string) => {
+          const params = new URLSearchParams(window.location.search);
+          return params.get("project") === genId && params.get("task") === expectedTaskId;
+        },
+        { timeout: 10_000 },
+        generalTaskId,
+        GENERAL_WORKSPACE_ID,
+      );
+
+      // Trigger an elicitation in the general conversation, open Mod+Shift+J, answer it, and verify it disappears.
+      await page.click('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "触发提问确认");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid^="elicitation-card-"]', { timeout: 10_000 });
+
+      await page.keyboard.down("Control");
+      await page.keyboard.down("Shift");
+      await page.keyboard.press("KeyJ");
+      await page.keyboard.up("Shift");
+      await page.keyboard.up("Control");
+
+      await page.waitForSelector('[data-testid="attention-queue-dialog"] [data-testid^="elicitation-card-"]', {
+        timeout: 10_000,
+      });
+      // Click the primary confirm button inside the attention queue's elicitation card.
+      const clickedConfirm = await page.evaluate(() => {
+        const dialog = document.querySelector('[data-testid="attention-queue-dialog"]');
+        const btns = Array.from(dialog?.querySelectorAll("button") ?? []);
+        const target = btns.find((b) => (b.textContent ?? "").includes("确认并继续"));
+        if (!target) return false;
+        target.click();
+        return true;
+      });
+      expect(clickedConfirm).toBe(true);
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="attention-queue-dialog"] [data-testid^="elicitation-card-"]') === null,
+        { timeout: 10_000 },
+      );
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  });
+});

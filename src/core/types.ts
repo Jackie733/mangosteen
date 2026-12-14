@@ -72,6 +72,9 @@ export type {
 } from "./types/review.ts";
 
 export {
+  WORKSPACE_KINDS,
+  GENERAL_WORKSPACE_ID,
+  GENERAL_WORKSPACE_NAME,
   OUTPUT_LANGUAGES,
   GIT_REMOTE_PROVIDERS,
   HARNESS_IDS,
@@ -81,6 +84,7 @@ export {
 
 export type {
   PrivacyMode,
+  WorkspaceKind,
   OutputLanguage,
   GitRemoteProvider,
   HarnessId,

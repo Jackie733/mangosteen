@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import type { ModelTarget } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, type ModelTarget } from "../../../core/types.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type ProjectStatusResponse, type TaskDetailResponse, type TaskDiffResponse } from "../../api.ts";
 import { resolveFileLinkTarget, type ParsedFileLink } from "../../lib/markdownLinks.ts";
@@ -152,17 +152,23 @@ export function MangosteenWorkspace() {
 
   // Enable diff query when right panel is open, when delivery dialog is open,
   // or (while panel is closed) only for the selected idle task with a delivery candidate.
+  const isGeneralWorkspace = activeProjectId === GENERAL_WORKSPACE_ID;
   const hasWorktree = Boolean(
-    detail?.state.worktree.enabled && detail.state.worktree.path && detail.state.worktree.branch,
+    !isGeneralWorkspace &&
+      detail?.state.worktree.enabled &&
+      detail.state.worktree.path &&
+      detail.state.worktree.branch,
   );
   const hasDetailDeliveryCandidate = Boolean(
-    detail &&
+    !isGeneralWorkspace &&
+      detail &&
       detail.state.status !== "closed" &&
       hasWorktree &&
       (hasDiffChanges(detail.diffStats) ||
         Boolean(detail.state.delivery?.pr && detail.state.delivery.pr.state !== "merged")),
   );
   const diffQueryEnabled =
+    !isGeneralWorkspace &&
     Boolean(selectedTaskId) &&
     (rightPanelOpen || dialogMode !== null || (!isRunning && !waitingForUser && hasDetailDeliveryCandidate));
 

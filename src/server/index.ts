@@ -2,12 +2,17 @@ import packageInfo from "../../package.json";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ServerWebSocket } from "bun";
+import {
+  ensureGeneralWorkspaceInitializedSync,
+  generalWorkspaceRoot,
+  isGeneralWorkspacePath,
+} from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import type { GiteeApiDeps } from "../core/gitee.ts";
 import type { GitHubCommandDeps } from "../core/github.ts";
 import { hubBindUrl } from "../core/net.ts";
-import { MANGOSTEEN_DIR } from "../core/types.ts";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MANGOSTEEN_DIR } from "../core/types.ts";
 import { appendHubLifecycleEvent, isPidAlive } from "../hub/diagnostics.ts";
 import { HubExecutor } from "../hub/executor.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
@@ -92,9 +97,23 @@ export async function startMangosteenServer(options: {
   if (hubMode && isAutoRegistrableProjectRoot(defaultRoot)) {
     registerHubProject(defaultRoot, { activate: false });
   }
+  if (hubMode) {
+    ensureGeneralWorkspaceInitializedSync();
+  }
 
-  const getManagedRoots = () =>
-    hubMode ? Array.from(new Set([defaultRoot, ...readHubConfig().projects.map((p) => p.root)])) : [defaultRoot];
+  const getManagedRoots = () => {
+    if (!hubMode) return [defaultRoot];
+    const roots = [defaultRoot, ...readHubConfig().projects.map((p) => p.root)];
+    const generalDir = generalWorkspaceRoot();
+    if (fs.existsSync(generalDir)) {
+      try {
+        roots.push(canonicalRoot(generalDir));
+      } catch {
+        // Ignore unreadable general workspace dir.
+      }
+    }
+    return Array.from(new Set(roots));
+  };
 
   const uiSockets = new Set<ServerWebSocket<WsClientData>>();
   const watchers = new Map<string, fs.FSWatcher>();
@@ -188,11 +207,12 @@ export async function startMangosteenServer(options: {
       const cfg = readHubConfig();
       if (cfg.notifications?.webhookEnabled && cfg.notifications.webhookUrl) {
         const rootStr = typeof ev.root === "string" ? ev.root : "";
-        const project = hubMode && rootStr ? cfg.projects.find((p) => p.root === rootStr) : undefined;
+        const isGeneralRoot = Boolean(hubMode && rootStr && isGeneralWorkspacePath(rootStr));
+        const project = hubMode && rootStr && !isGeneralRoot ? cfg.projects.find((p) => p.root === rootStr) : undefined;
         void sendWebhookNotification(cfg.notifications, {
           kind: (ev.kind as AttentionNotificationKind) ?? "attention",
-          projectId: project?.id ?? null,
-          projectName: project?.name,
+          projectId: isGeneralRoot ? GENERAL_WORKSPACE_ID : (project?.id ?? null),
+          projectName: isGeneralRoot ? GENERAL_WORKSPACE_NAME : project?.name,
           taskId: ev.taskId,
           taskTitle: typeof ev.taskTitle === "string" ? ev.taskTitle : ev.taskId,
           title: ev.title,

@@ -63,6 +63,42 @@ describe("quickNewTask helpers", () => {
     });
   });
 
+  test("targets built-in general workspace when 0 projects or when general workspace is active", () => {
+    const generalWorkspace = { id: "__general__", name: "通用会话" };
+    expect(
+      resolveQuickNewTaskTarget(
+        { hubMode: true, activeProjectId: "__general__", generalWorkspace, projects: [] },
+        null,
+      ),
+    ).toEqual({
+      projectId: "__general__",
+      projectName: "通用会话",
+      disabled: false,
+      isMultiProject: false,
+    });
+
+    expect(
+      resolveQuickNewTaskTarget(
+        {
+          hubMode: true,
+          activeProjectId: "proj-a",
+          generalWorkspace,
+          projects: [{ id: "proj-a", name: "Alpha" }],
+        },
+        "__general__",
+      ),
+    ).toEqual({
+      projectId: "__general__",
+      projectName: "通用会话",
+      disabled: false,
+      isMultiProject: true,
+    });
+
+    expect(
+      formatQuickNewTaskTooltip({ projectId: "__general__", projectName: "通用会话", disabled: false }, "⌘⇧O"),
+    ).toBe("新建会话（通用会话） (⌘⇧O)");
+  });
+
   test("handles single-project mode and pre-hub-load URL state", () => {
     expect(
       resolveQuickNewTaskTarget(

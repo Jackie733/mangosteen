@@ -53,9 +53,10 @@ export class SessionCoordinator {
         input.action !== "review" &&
         input.action !== "summarize",
     );
+    const hasPromotedSummary = Boolean(input.task.compactedSummary?.trim()) && !input.task.compactedUpToMessageId;
     const handoffMode: RunHandoffMode = canResume
       ? "native_resume"
-      : input.task.runs.length === 0
+      : input.task.runs.length === 0 && !hasPromotedSummary
         ? "first_run"
         : "fresh_handoff";
 
@@ -72,6 +73,8 @@ export class SessionCoordinator {
       handoffReason = "新建会话：强制触发 Fresh Handoff（二次自愈或过期降级）";
     } else if (matchedCursor && !matchedCursor.healthy) {
       handoffReason = "新建会话：原原生会话已失效，降级为 Hot Brief + handoff.md 交接";
+    } else if (input.task.runs.length === 0 && hasPromotedSummary) {
+      handoffReason = "新建会话：已继承通用会话讨论摘要，基于 Hot Brief + handoff.md 启动";
     } else if (input.task.compactedSummary && Object.keys(input.task.providerSessions).length === 0) {
       handoffReason = "新建会话：已执行 /compact 压缩，基于紧凑摘要重建上下文";
     } else {

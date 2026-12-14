@@ -8,6 +8,7 @@ import {
   type RunCostSummary,
   type RunTokenUsage,
   type RunTraceEvent,
+  type WorkspaceKind,
 } from "../core/types.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "./pricing.ts";
 import type { PartialTraceEvent } from "./stream_adapters.ts";
@@ -15,6 +16,7 @@ import type { PartialTraceEvent } from "./stream_adapters.ts";
 export interface TraceCollectorOptions {
   runId: string;
   action?: AgentAction;
+  workspaceKind?: WorkspaceKind;
   traceFilePath: string;
   startedAt: number;
   billingMode: RunBillingMode;
@@ -305,6 +307,7 @@ export class RunTraceCollector {
         }
         const effectiveTurns = Math.max(this.turnsCount, this.maxTurnIndexSeen);
         if (
+          this.opts.workspaceKind !== "general" &&
           (this.opts.action === "turn" || this.opts.action === "heal") &&
           !this.hasWriteActivity &&
           effectiveTurns >= 15 &&

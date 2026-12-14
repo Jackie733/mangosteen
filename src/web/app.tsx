@@ -216,11 +216,14 @@ function MangosteenShell() {
       }
       return;
     }
-    const valid = activeProjectId !== null && hub.projects.some((p) => p.id === activeProjectId);
-    if (valid) return;
+    const generalId = hub.generalWorkspace?.id ?? null;
+    const isValidTarget = (id: string | null) =>
+      Boolean(id && ((generalId && id === generalId) || hub.projects.some((p) => p.id === id)));
+    if (isValidTarget(activeProjectId)) return;
     const fallbackProjectId =
-      (hub.activeProjectId && hub.projects.some((p) => p.id === hub.activeProjectId) ? hub.activeProjectId : null) ??
+      (isValidTarget(hub.activeProjectId) ? hub.activeProjectId : null) ??
       hub.projects[0]?.id ??
+      generalId ??
       null;
     if (activeProjectId !== null) {
       selectTask(null, fallbackProjectId, { history: "replace" });

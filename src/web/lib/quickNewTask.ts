@@ -1,8 +1,10 @@
-import type { HubProjectSummary } from "../api.ts";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../core/types.ts";
+import type { HubGeneralWorkspaceSummary, HubProjectSummary } from "../api.ts";
 
 export interface QuickNewTaskHubSnapshot {
   hubMode: boolean;
   activeProjectId: string | null;
+  generalWorkspace?: Pick<HubGeneralWorkspaceSummary, "id" | "name"> | null;
   projects: Pick<HubProjectSummary, "id" | "name">[];
 }
 
@@ -18,7 +20,9 @@ export function resolveQuickNewTaskTarget(
   activeProjectId: string | null,
 ): QuickNewTaskTarget {
   if (hub?.hubMode) {
-    if (hub.projects.length === 0) {
+    const general = hub.generalWorkspace ?? null;
+    const totalSpaces = hub.projects.length + (general ? 1 : 0);
+    if (totalSpaces === 0) {
       return {
         projectId: null,
         projectName: null,
@@ -26,15 +30,21 @@ export function resolveQuickNewTaskTarget(
         isMultiProject: false,
       };
     }
+    const resolveById = (id: string | null) => {
+      if (!id) return undefined;
+      if (general && id === general.id) return general;
+      return hub.projects.find((p) => p.id === id);
+    };
     const target =
-      (activeProjectId ? hub.projects.find((p) => p.id === activeProjectId) : undefined) ??
-      (hub.activeProjectId ? hub.projects.find((p) => p.id === hub.activeProjectId) : undefined) ??
-      hub.projects[0]!;
+      resolveById(activeProjectId) ??
+      resolveById(hub.activeProjectId) ??
+      hub.projects[0] ??
+      general!;
     return {
       projectId: target.id,
       projectName: target.name,
       disabled: false,
-      isMultiProject: hub.projects.length > 1,
+      isMultiProject: totalSpaces > 1,
     };
   }
 
@@ -57,13 +67,18 @@ export function getQuickNewTaskShortcutHint(): string {
 }
 
 export function formatQuickNewTaskTooltip(
-  target: Pick<QuickNewTaskTarget, "projectName" | "disabled">,
+  target: Pick<QuickNewTaskTarget, "projectName" | "disabled"> & { projectId?: string | null },
   shortcutHint?: string,
 ): string {
   if (target.disabled) {
     return "请先添加本地项目";
   }
-  const base = target.projectName ? `新建任务（${target.projectName}）` : "新建任务";
+  const isGeneral = target.projectId === GENERAL_WORKSPACE_ID || target.projectName === GENERAL_WORKSPACE_NAME;
+  const base = isGeneral
+    ? `新建会话（${target.projectName ?? GENERAL_WORKSPACE_NAME}）`
+    : target.projectName
+      ? `新建任务（${target.projectName}）`
+      : "新建任务";
   return shortcutHint ? `${base} (${shortcutHint})` : base;
 }
 

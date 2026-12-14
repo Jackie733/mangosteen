@@ -18,7 +18,8 @@ import type {
 } from "../../../core/types.ts";
 import { api, stagedAttachmentUrl } from "../../api.ts";
 import { cn } from "../../lib/utils.ts";
-import { invalidateProjectTasks } from "../../queries.ts";
+import { invalidateProjectTasks, pruneResolvedElicitationFromCache, qk, queryClient } from "../../queries.ts";
+import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -196,6 +197,10 @@ export function ElicitationCard({
         action === "accept" ? { action: "accept", content: values } : { action: "decline" },
         projectId,
       );
+      useStreamStore.getState().handleElicitationResolved(item.elicitationId);
+      pruneResolvedElicitationFromCache(item.elicitationId);
+      void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
     } catch (err) {
       showToast(err instanceof Error ? err.message : "提交回复失败", "error");
     } finally {

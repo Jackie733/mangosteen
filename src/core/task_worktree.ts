@@ -1,11 +1,18 @@
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteBuffer, atomicWriteFile, canonicalRoot, readBoundedText, resolveSafePath } from "./fs.ts";
+import {
+  ensureGeneralTaskScratchDir,
+  generalTaskScratchDirPath,
+  isGeneralWorkspace,
+  isGeneralWorkspaceMeta,
+  resolveHubBaseDir,
+  resolveValidatedTaskScratchDir,
+} from "./general_workspace.ts";
 import {
   countCommitsBetween,
   isBranchContentLanded,
@@ -54,11 +61,6 @@ export interface WorktreeFileOverlap {
   taskId: string;
   taskTitle: string;
   files: string[];
-}
-
-function resolveHubBaseDir(): string {
-  const custom = process.env.MANGOSTEEN_HUB_DIR?.trim();
-  return custom ? path.resolve(custom) : path.join(os.homedir(), ".mangosteen-hub");
 }
 
 export function taskWorktreesRootDir(): string {
@@ -240,8 +242,19 @@ function ensureLocalWorktreeExclude(wtPath: string): void {
   }
 }
 
-export function resolveTaskCodeRoot(projectRoot: string, worktree: TaskWorktreeState): string {
+export function resolveTaskCodeRoot(
+  projectRoot: string,
+  worktree: TaskWorktreeState,
+  taskId?: string,
+  opts: { createScratch?: boolean } = {},
+): string {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base) && taskId) {
+    if (opts.createScratch) {
+      return ensureGeneralTaskScratchDir(taskId);
+    }
+    return resolveValidatedTaskScratchDir(taskId) ?? generalTaskScratchDirPath(taskId);
+  }
   if (worktree.enabled && worktree.path && fs.existsSync(worktree.path)) {
     return canonicalRoot(worktree.path);
   }
@@ -260,7 +273,7 @@ export async function createTaskWorktree(
   assertTaskId(taskId);
   const base = canonicalRoot(projectRoot);
   const projectMeta = readProjectMetaOrNull(base);
-  const worktreeEnabled = projectMeta?.worktree?.enabled !== false;
+  const worktreeEnabled = !isGeneralWorkspaceMeta(projectMeta) && projectMeta?.worktree?.enabled !== false;
 
   if (!worktreeEnabled || !isGitRepoDir(base)) {
     const fallback: TaskWorktreeState = {
@@ -385,6 +398,10 @@ export async function ensureTaskWorktreeMounted(projectRoot: string, taskId: str
 }> {
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
+  if (isGeneralWorkspace(base)) {
+    const scratchDir = ensureGeneralTaskScratchDir(taskId);
+    return { codeRoot: scratchDir, worktree: state.worktree, remounted: false };
+  }
   if (!state.worktree.enabled) {
     return { codeRoot: base, worktree: state.worktree, remounted: false };
   }
@@ -563,6 +580,22 @@ export async function inspectTaskWorktree(
 ): Promise<TaskWorktreeInspection> {
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
+  if (isGeneralWorkspace(base)) {
+    return {
+      exists: false,
+      isGitRepo: false,
+      codeRoot: resolveTaskCodeRoot(base, state.worktree, taskId),
+      branch: null,
+      head: null,
+      baseHead: null,
+      codeTreeHash: null,
+      dirty: false,
+      aheadCommits: 0,
+      hasUnsavedWork: false,
+      diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
+      changedFiles: [],
+    };
+  }
   const wt = state.worktree;
   const exists = Boolean(wt.enabled && wt.path && fs.existsSync(wt.path));
   const hasOwnCodeTree = exists || !wt.enabled;
@@ -749,6 +782,7 @@ export async function detectWorktreeFileOverlaps(
   opts: { concurrency?: number } = {},
 ): Promise<Record<string, WorktreeFileOverlap[]>> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return {};
   const index = readTaskIndex(base);
   const candidates = index.tasks.filter(
     (entry) =>
@@ -826,6 +860,7 @@ export async function commitTaskWipCheckpoint(
   label = "turn",
 ): Promise<{ committed: boolean; commitHash?: string }> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return { committed: false };
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     return { committed: false };
@@ -854,6 +889,7 @@ export async function commitTaskWipCheckpoint(
 
 export function listTaskWipCheckpoints(projectRoot: string, taskId: string): CommitInfo[] {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return [];
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     return [];
@@ -894,6 +930,9 @@ export async function rollbackTaskToWipCheckpoint(
   targetCommit: string,
 ): Promise<{ head: string; diffStats: TaskDiffStats }> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持 Worktree 回滚操作");
+  }
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");
@@ -933,6 +972,9 @@ export async function cleanupTaskWorktree(
   opts: { force?: boolean; deleteBranch?: boolean; markRecycled?: boolean } = {},
 ): Promise<{ cleaned: boolean; hadUnsavedWork: boolean; contentAlreadyLanded?: boolean; reason?: string }> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    return { cleaned: false, hadUnsavedWork: false, reason: "no_worktree" };
+  }
   const state = readTaskState(base, taskId);
   const wt = state.worktree;
   if (!wt.path && !wt.branch) {
@@ -1007,7 +1049,7 @@ export async function recycleIdleCleanWorktrees(
 ): Promise<string[]> {
   const base = canonicalRoot(projectRoot);
   const meta = readProjectMetaOrNull(base);
-  if (!meta) return [];
+  if (!meta || isGeneralWorkspaceMeta(meta)) return [];
   const idleHours = opts.overrideIdleHours ?? meta.worktree?.autoCleanupIdleHours ?? 24;
   if (idleHours <= 0) return [];
 
@@ -1046,7 +1088,7 @@ export async function cascadeFastForwardCleanWorktrees(
   activeTaskIds?: ReadonlySet<string>,
 ): Promise<CascadeSyncItemResult[]> {
   const base = canonicalRoot(projectRoot);
-  if (!isGitRepoDir(base)) return [];
+  if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return [];
   let mainHead: string;
   try {
     mainHead = gitRun(base, ["rev-parse", "HEAD"]);
@@ -1103,6 +1145,9 @@ export async function syncTaskWorktreeWithMain(
   taskId: string,
 ): Promise<{ synced: boolean; conflict: boolean; head: string; message: string }> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持主干同步操作");
+  }
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");

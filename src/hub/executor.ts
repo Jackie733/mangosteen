@@ -4,15 +4,18 @@ import {
   ensureTaskWorktreeMounted,
   getTaskDiff,
   inspectTaskWorktree,
+  isGeneralWorkspaceMeta,
   listRecentCommitSubjects,
   makeRunId,
   readProjectMeta,
   readTaskState,
   recycleIdleCleanWorktrees,
   resolveTaskCodeRoot,
+  resolveWorkspaceKind,
   taskHandoffPath,
   taskRunsDir,
 } from "../core/engine.ts";
+import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
 import { resolveEffectiveOutputLanguage } from "../core/language.ts";
 import {
@@ -325,8 +328,10 @@ export class HubExecutor {
     const base = canonicalRoot(root);
     const harnesses = this.getHarnessesSnapshot();
     const projectMeta = readProjectMeta(base);
+    const workspaceKind = resolveWorkspaceKind(projectMeta);
+    const isGeneral = isGeneralWorkspaceMeta(projectMeta);
     const task = readTaskState(base, taskId);
-    const codeRoot = resolveTaskCodeRoot(base, task.worktree);
+    const codeRoot = resolveTaskCodeRoot(base, task.worktree, taskId);
     const effectiveMode: TaskInteractionMode = opts.mode ?? task.mode;
     const requestedTarget =
       opts.target ?? resolveConversationTarget(harnesses, task.runs, this.getHubPreferences().modelVisibility);
@@ -339,7 +344,7 @@ export class HubExecutor {
       harnesses,
     });
 
-    const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+    const insp = isGeneral ? null : await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
     const workspace: WorkspaceSignalSummary | undefined = insp
       ? {
           branch: insp.branch,
@@ -350,7 +355,7 @@ export class HubExecutor {
         }
       : undefined;
     const externalCodeChanges =
-      canResume && insp ? await detectExternalCodeChanges(codeRoot, existingCursor, insp) : undefined;
+      !isGeneral && canResume && insp ? await detectExternalCodeChanges(codeRoot, existingCursor, insp) : undefined;
 
     const hubPrefs = this.getHubPreferences();
     const outputLanguage = resolveEffectiveOutputLanguage({
@@ -364,6 +369,7 @@ export class HubExecutor {
       task,
       userText: "（下一条用户消息占位预览）",
       mode: effectiveMode,
+      workspaceKind,
       handoffMode,
       lastSyncedMessageId: canResume ? existingCursor?.lastSyncedMessageId : undefined,
       cursor: canResume ? existingCursor : undefined,
@@ -443,6 +449,11 @@ export class HubExecutor {
     const base = canonicalRoot(opts.root);
     const harnesses = this.getHarnessesSnapshot();
     const projectMeta = readProjectMeta(base);
+    const workspaceKind = resolveWorkspaceKind(projectMeta);
+    const isGeneral = isGeneralWorkspaceMeta(projectMeta);
+    if (isGeneral && (opts.action === "review" || opts.action === "summarize")) {
+      throw new MangosteenError("invalid_input", "通用会话未绑定代码仓库，不支持代码审查或交付总结");
+    }
     const { codeRoot } = await ensureTaskWorktreeMounted(base, opts.taskId);
     opts.summarySignal?.throwIfAborted();
     const task = readTaskState(base, opts.taskId);
@@ -573,19 +584,22 @@ export class HubExecutor {
         });
       }
     } else {
-      const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: false });
-      codeTreeBefore = insp.codeTreeHash;
-      headBefore = insp.head;
-      workspaceBefore = {
-        branch: insp.branch,
-        baseBranch: task.worktree.baseBranch,
-        diffStats: insp.diffStats,
-        changedFiles: insp.changedFiles,
-        codeTreeHash: insp.codeTreeHash,
-      };
-      const externalCodeChanges = canResume
-        ? await detectExternalCodeChanges(codeRoot, existingCursor, insp)
+      const insp = isGeneral ? null : await inspectTaskWorktree(base, opts.taskId, { syncIndex: false });
+      codeTreeBefore = insp?.codeTreeHash ?? null;
+      headBefore = insp?.head ?? null;
+      workspaceBefore = insp
+        ? {
+            branch: insp.branch,
+            baseBranch: task.worktree.baseBranch,
+            diffStats: insp.diffStats,
+            changedFiles: insp.changedFiles,
+            codeTreeHash: insp.codeTreeHash,
+          }
         : undefined;
+      const externalCodeChanges =
+        !isGeneral && canResume && insp
+          ? await detectExternalCodeChanges(codeRoot, existingCursor, insp)
+          : undefined;
       const effectiveMode = opts.action === "plan" ? "plan" : "auto";
       const builtTurn = buildTurnPromptWithMetrics({
         projectRoot: base,
@@ -593,6 +607,7 @@ export class HubExecutor {
         task,
         userText: opts.userText,
         mode: effectiveMode,
+        workspaceKind,
         handoffMode,
         lastSyncedMessageId: canResume ? existingCursor?.lastSyncedMessageId : undefined,
         cursor: canResume ? existingCursor : undefined,
@@ -614,6 +629,7 @@ export class HubExecutor {
           task,
           userText: opts.userText,
           mode: effectiveMode,
+          workspaceKind,
           handoffMode: "fresh_handoff",
           workspace: workspaceBefore,
           mentions: opts.mentions,
@@ -664,6 +680,7 @@ export class HubExecutor {
       base,
       taskId: opts.taskId,
       codeRoot,
+      workspaceKind,
       runId,
       action: opts.action,
       dispatchReason: opts.dispatchReason,

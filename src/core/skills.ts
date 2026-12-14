@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { canonicalRoot, readBoundedText } from "./fs.ts";
+import { isGeneralWorkspace } from "./general_workspace.ts";
 import type { DiscoveredSkill } from "./types.ts";
 
 const MAX_SKILL_MD_BYTES = 64 * 1024;
@@ -74,11 +75,31 @@ function scanSkillsDirectory(
 }
 
 /**
+ * Discovers user-global SKILL.md definitions (`~/.agents/skills`, `~/.claude/skills`).
+ */
+export function discoverUserSkills(): DiscoveredSkill[] {
+  const home = os.homedir();
+  const seen = new Map<string, DiscoveredSkill>();
+  const userDirs = [
+    path.join(home, ".agents", "skills"),
+    path.join(home, ".claude", "skills"),
+  ];
+  for (const dir of userDirs) {
+    scanSkillsDirectory(dir, "user", seen);
+  }
+  return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/**
  * Discovers portable SKILL.md definitions across standard project and user directories.
  * Project-local skills take precedence over user-global skills with the same name.
+ * For the built-in general workspace, only user-global skills are returned.
  */
 export function discoverProjectSkills(projectRoot: string): DiscoveredSkill[] {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    return discoverUserSkills();
+  }
   const home = os.homedir();
   const seen = new Map<string, DiscoveredSkill>();
 

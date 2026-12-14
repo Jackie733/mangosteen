@@ -32,6 +32,7 @@ import type {
   TaskPrLink,
   TaskSummary,
   TaskTier,
+  WorkspaceKind,
 } from "../core/types.ts";
 import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
 import type {
@@ -78,9 +79,19 @@ export interface LiveRunInfo {
   waitingElicitationCount: number;
 }
 
+export interface HubGeneralWorkspaceSummary {
+  id: string;
+  kind: "general";
+  name: string;
+  openCount: number;
+  attentionCount: number;
+  runningCount: number;
+}
+
 export interface HubStateResponse {
   hubMode: boolean;
   activeProjectId: string | null;
+  generalWorkspace?: HubGeneralWorkspaceSummary | null;
   projects: HubProjectSummary[];
   harnesses: HarnessInfo[];
   outputLanguage: OutputLanguage;
@@ -136,6 +147,7 @@ export interface CustomAcpTestResult {
 export interface ProjectStatusResponse {
   initialized: boolean;
   root: string;
+  workspaceKind?: WorkspaceKind;
   project: ProjectMetadata | null;
   currentBranch?: string | null;
   defaultBranch?: string | null;
@@ -195,6 +207,49 @@ export interface BrowseDirResponse {
   isGitRepo: boolean;
   mangosteenInitialized: boolean;
   entries: BrowseDirEntry[];
+}
+
+export interface ScratchFileEntry {
+  path: string;
+  name: string;
+  size: number;
+  mtimeMs: number;
+  isText: boolean;
+  isImage: boolean;
+  mimeType: string;
+}
+
+export interface ScratchFilePreviewResponse {
+  file: ScratchFileEntry;
+  content: string | null;
+  truncated: boolean;
+}
+
+export interface HubAttentionTaskSummary extends TaskSummary {
+  projectId: string | null;
+  projectName: string;
+  workspaceKind: WorkspaceKind;
+}
+
+export interface HubAttentionElicitation extends PendingElicitationItem {
+  projectName?: string;
+  workspaceKind?: WorkspaceKind;
+}
+
+export interface HubAttentionResponse {
+  tasks: HubAttentionTaskSummary[];
+  elicitations: HubAttentionElicitation[];
+}
+
+export interface PromoteTaskResponse {
+  projectId: string;
+  projectName: string;
+  detail: TaskDetail;
+  copiedPlan: boolean;
+  copiedAttachmentsCount: number;
+  hasSummary: boolean;
+  dispatch: { kind: string; runId?: string; queuedId?: string } | null;
+  dispatchError?: string | null;
 }
 
 export interface TaskContextPreview {
@@ -266,6 +321,19 @@ export function stagedAttachmentUrl(attachmentId: string): string {
   return `/api/uploads/${encodeURIComponent(attachmentId)}`;
 }
 
+export function scratchFileUrl(
+  taskId: string,
+  relPath: string,
+  opts: { download?: boolean; raw?: boolean; v?: number } = {},
+  projectId?: string | null,
+): string {
+  const params = new URLSearchParams({ path: relPath });
+  if (opts.download) params.set("download", "1");
+  if (opts.raw) params.set("raw", "1");
+  if (opts.v !== undefined) params.set("v", String(opts.v));
+  return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/scratch-files/content?${params.toString()}`, projectId);
+}
+
 export const api = {
   // Auth
   authStatus: () => reqJson<{ required: boolean; authenticated: boolean }>("/api/auth/status"),
@@ -274,6 +342,7 @@ export const api = {
 
   // Hub
   hubState: (stats = false) => reqJson<HubStateResponse>(`/api/hub/state${stats ? "?stats=1" : ""}`),
+  hubAttention: () => reqJson<HubAttentionResponse>("/api/hub/attention"),
   updateHubPreferences: (payload: {
     outputLanguage?: OutputLanguage;
     modelVisibility?: HubModelVisibilityConfig | null;
@@ -591,6 +660,34 @@ export const api = {
     reqJson<{ preview: SandboxPreviewInfo }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/preview`, projectId),
       { method: "DELETE" },
+    ),
+
+  // Scratch artifacts & Promote from general conversation
+  listScratchFiles: (taskId: string, projectId?: string | null) =>
+    reqJson<{ files: ScratchFileEntry[] }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/scratch-files`, projectId),
+    ),
+  getScratchFilePreview: (taskId: string, relPath: string, projectId?: string | null) =>
+    reqJson<ScratchFilePreviewResponse>(
+      projectUrl(
+        `/api/tasks/${encodeURIComponent(taskId)}/scratch-files/content?path=${encodeURIComponent(relPath)}`,
+        projectId,
+      ),
+    ),
+  promoteTask: (
+    taskId: string,
+    input: {
+      targetProjectId: string;
+      title?: string;
+      useWorktree?: boolean;
+      initialPrompt?: string;
+      runnerOverride?: ModelTarget;
+    },
+    projectId?: string | null,
+  ) =>
+    reqJson<PromoteTaskResponse>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/promote`, projectId),
+      { method: "POST", body: JSON.stringify(input) },
     ),
 
   // Elicitations

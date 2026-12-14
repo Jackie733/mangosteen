@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, ArrowRightLeft, FileDiff, Info, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
-import type { AgentRunRecord, ModelTarget, RunFailureCategory, TaskDetail } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, type AgentRunRecord, type ModelTarget, type RunFailureCategory, type TaskDetail } from "../../../core/types.ts";
 import { pickRecommendedFailoverTarget, resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
 import { formatModelLabel } from "../../lib/models.ts";
@@ -85,9 +85,10 @@ export function TaskRecoveryBanner({
   const isRateOrQuota = category === "rate_limit" || category === "quota_exhausted";
   const isInterrupted = category === "hub_interrupted";
   const isContextOverflow = category === "context_overflow";
+  const isGeneral = projectId === GENERAL_WORKSPACE_ID;
   const hasDiff =
-    detail.diffStats.filesChanged > 0 || detail.diffStats.additions > 0 || detail.diffStats.deletions > 0;
-  const draftKey = `${projectId ?? "__local__"}::${state.id}`;
+    !isGeneral && (detail.diffStats.filesChanged > 0 || detail.diffStats.additions > 0 || detail.diffStats.deletions > 0);
+  const draftKey = state.id;
 
   const alertVariant: "info" | "warning" | "error" = !hasAttentionFailure
     ? "info"

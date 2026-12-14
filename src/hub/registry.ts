@@ -4,8 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readJsonStrict } from "../core/fs.ts";
+import { isGeneralWorkspacePath } from "../core/general_workspace.ts";
 import { DEFAULT_OUTPUT_LANGUAGE, normalizeOutputLanguage } from "../core/language.ts";
-import { MANGOSTEEN_DIR, type OutputLanguage, type RunBillingMode } from "../core/types.ts";
+import { GENERAL_WORKSPACE_ID, MANGOSTEEN_DIR, type OutputLanguage, type RunBillingMode } from "../core/types.ts";
 import { isSafeText } from "../core/validate.ts";
 import {
   type BrowseEntry,
@@ -111,6 +112,7 @@ function readHubConfigEntry(): HubConfigCacheEntry {
       if (!p || typeof p !== "object") continue;
       const obj = p as Record<string, unknown>;
       if (typeof obj.id !== "string" || typeof obj.root !== "string") continue;
+      if (obj.id === GENERAL_WORKSPACE_ID) continue;
       if (obj.nodeId !== undefined && obj.nodeId !== "local") continue;
       let root: string;
       try {
@@ -118,6 +120,7 @@ function readHubConfigEntry(): HubConfigCacheEntry {
       } catch {
         continue;
       }
+      if (isGeneralWorkspacePath(root)) continue;
       if (seenKeys.has(root)) continue;
       seenKeys.add(root);
       const pinned = obj.pinned === true ? true : undefined;
@@ -132,9 +135,11 @@ function readHubConfigEntry(): HubConfigCacheEntry {
     }
 
     const activeId =
-      typeof raw.activeProjectId === "string" && projects.some((p) => p.id === raw.activeProjectId)
-        ? raw.activeProjectId
-        : (projects[0]?.id ?? null);
+      raw.activeProjectId === GENERAL_WORKSPACE_ID
+        ? GENERAL_WORKSPACE_ID
+        : typeof raw.activeProjectId === "string" && projects.some((p) => p.id === raw.activeProjectId)
+          ? raw.activeProjectId
+          : (projects[0]?.id ?? null);
 
     const outputLanguage = normalizeOutputLanguage(raw.outputLanguage) ?? DEFAULT_OUTPUT_LANGUAGE;
     const modelVisibility = normalizeModelVisibilityConfig(raw.modelVisibility);
@@ -178,6 +183,7 @@ export function findHubProjectByRoot(root: string): HubProjectEntry | undefined 
 }
 
 export function findHubProjectIdByRoot(root: string): string | undefined {
+  if (root && isGeneralWorkspacePath(root)) return GENERAL_WORKSPACE_ID;
   return findHubProjectByRoot(root)?.id;
 }
 
@@ -200,6 +206,9 @@ export function registerHubProject(
   options: { name?: string; activate?: boolean } = {},
 ): { config: HubConfig; project: HubProjectEntry } {
   const base = canonicalRoot(root);
+  if (isGeneralWorkspacePath(base)) {
+    throw new MangosteenError("invalid_input", "不能将内置通用会话目录注册为普通项目");
+  }
   const config = readHubConfig();
   const now = Date.now();
   const existingIdx = config.projects.findIndex((p) => p.root === base);
@@ -264,6 +273,12 @@ export function setActiveHubProject(projectId: string): { config: HubConfig; pro
   return { config, project: found };
 }
 
+export function setActiveGeneralWorkspace(): HubConfig {
+  const config = readHubConfig();
+  config.activeProjectId = GENERAL_WORKSPACE_ID;
+  return writeHubConfig(config);
+}
+
 export function updateHubProject(
   projectId: string,
   patch: { name?: string; root?: string; pinned?: boolean },
@@ -287,6 +302,9 @@ export function updateHubProject(
 
   if (patch.root !== undefined) {
     const nextRoot = canonicalRoot(patch.root.trim());
+    if (isGeneralWorkspacePath(nextRoot)) {
+      throw new MangosteenError("invalid_input", "不能将项目目录修改为内置通用会话目录");
+    }
     if (config.projects.some((p) => p.id !== projectId && p.root === nextRoot)) {
       throw new MangosteenError("invalid_input", `该项目目录已在 Hub 中注册: ${nextRoot}`, {
         messageKey: "projectManage.errDuplicatePath",

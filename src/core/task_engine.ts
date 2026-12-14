@@ -10,6 +10,7 @@ import {
 } from "./attachments.ts";
 import { MangosteenError } from "./errors.ts";
 import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
+import { isGeneralWorkspace, removeGeneralTaskScratchDir } from "./general_workspace.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
   MAX_AGENT_RUNS,
@@ -370,13 +371,16 @@ export async function createTask(
   if (!isProjectInitialized(base)) {
     await initProject(base);
   }
+  const isGeneral = isGeneralWorkspace(base);
   const now = Date.now();
   const id = generateTaskId();
   const title = input.title?.trim()
     ? normalizeTitle(input.title)
     : input.initialPrompt?.trim()
       ? deriveTitleFromPrompt(input.initialPrompt)
-      : "新任务";
+      : isGeneral
+        ? "新对话"
+        : "新任务";
 
   const state: TaskState = {
     schemaVersion: SCHEMA_VERSION,
@@ -386,16 +390,24 @@ export async function createTask(
     revision: 1,
     mode: input.mode ?? "auto",
     tier: input.tier ?? "standard",
-    worktree: {
-      enabled: input.worktree?.enabled ?? true,
-      path: input.worktree?.path ?? null,
-      branch: input.worktree?.branch ?? null,
-      baseBranch: input.worktree?.baseBranch ?? null,
-      baseHead: input.worktree?.baseHead ?? null,
-      ...(input.worktree?.setupStatus ? { setupStatus: input.worktree.setupStatus } : {}),
-      ...(input.worktree?.setupError ? { setupError: input.worktree.setupError } : {}),
-      ...(input.worktree?.copiedFiles ? { copiedFiles: input.worktree.copiedFiles } : {}),
-    },
+    worktree: isGeneral
+      ? {
+          enabled: false,
+          path: null,
+          branch: null,
+          baseBranch: null,
+          baseHead: null,
+        }
+      : {
+          enabled: input.worktree?.enabled ?? true,
+          path: input.worktree?.path ?? null,
+          branch: input.worktree?.branch ?? null,
+          baseBranch: input.worktree?.baseBranch ?? null,
+          baseHead: input.worktree?.baseHead ?? null,
+          ...(input.worktree?.setupStatus ? { setupStatus: input.worktree.setupStatus } : {}),
+          ...(input.worktree?.setupError ? { setupError: input.worktree.setupError } : {}),
+          ...(input.worktree?.copiedFiles ? { copiedFiles: input.worktree.copiedFiles } : {}),
+        },
     messages: [],
     queuedTurns: [],
     runs: [],
@@ -952,7 +964,11 @@ export async function reopenTask(root: string, taskId: string): Promise<TaskStat
 }
 
 export async function deleteTask(root: string, taskId: string): Promise<void> {
+  const isGeneral = isGeneralWorkspace(root);
   await deleteTaskRecord(root, taskId);
+  if (isGeneral) {
+    removeGeneralTaskScratchDir(taskId);
+  }
 }
 
 export async function claimTaskAttachments(

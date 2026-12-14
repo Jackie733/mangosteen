@@ -8,13 +8,17 @@ import {
   FileCode2,
   Folder,
   FolderGit2,
+  FolderPlus,
   GitBranch,
   ListPlus,
+  MessageSquare,
   Paperclip,
   Sparkles,
   Square,
 } from "lucide-react";
 import {
+  GENERAL_WORKSPACE_ID,
+  GENERAL_WORKSPACE_NAME,
   LARGE_PASTE_THRESHOLD_BYTES,
   type DiscoveredSkill,
   type HarnessId,
@@ -64,7 +68,7 @@ import {
   ComposerActions,
   ComposerInput,
 } from "../ui/composer.tsx";
-import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu.tsx";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ModelPickerMenu } from "../ui/ModelPickerMenu.tsx";
 import { ModelVendorIcon } from "../ui/ModelVendorIcon.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
@@ -95,6 +99,11 @@ const CORE_SLASH_COMMANDS: SlashEntry[] = [
   { kind: "command", id: "plan", label: "/plan", description: "源码只读，可以产出或更新 plan.md", insertText: "/plan " },
   { kind: "command", id: "review", label: "/review", description: "使用当前所选模型审查当前 Worktree Diff", insertText: "/review" },
   { kind: "command", id: "check", label: "/check", description: "立即运行项目 Checks（零 LLM 消耗）", insertText: "/check" },
+  { kind: "command", id: "compact", label: "/compact", description: "收敛压缩上下文并在新会话继续", insertText: "/compact" },
+];
+
+const GENERAL_SLASH_COMMANDS: SlashEntry[] = [
+  { kind: "command", id: "plan", label: "/plan", description: "聚焦方案与文档整理，可产出或更新右侧文档", insertText: "/plan " },
   { kind: "command", id: "compact", label: "/compact", description: "收敛压缩上下文并在新会话继续", insertText: "/compact" },
 ];
 
@@ -143,6 +152,7 @@ export function Composer({
 
   const selectTask = useUiStore((s) => s.selectTask);
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
+  const setAddProjectOpen = useUiStore((s) => s.setAddProjectOpen);
   const showToast = useUiStore((s) => s.showToast);
   const registerPlanRun = usePlanAutoOpenStore((s) => s.registerPlanRun);
 
@@ -152,6 +162,7 @@ export function Composer({
   const { data: hub } = useHubStateQuery();
   const { data: projectData } = useProjectQuery(projectId);
   const skills: DiscoveredSkill[] = projectData?.skills ?? [];
+  const isGeneral = projectId === GENERAL_WORKSPACE_ID || projectData?.workspaceKind === "general";
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -207,9 +218,9 @@ export function Composer({
       label: `/${s.name}`,
       description: s.description || `${s.source === "project" ? "项目" : "全局"} Skill`,
     }));
-    const all = [...CORE_SLASH_COMMANDS, ...skillEntries];
+    const all = [...(isGeneral ? GENERAL_SLASH_COMMANDS : CORE_SLASH_COMMANDS), ...skillEntries];
     return q ? all.filter((item) => item.id.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) : all;
-  }, [skills, slashQuery]);
+  }, [skills, slashQuery, isGeneral]);
 
   const harnesses = hub?.harnesses ?? [];
   const modelVisibility = hub?.modelVisibility;
@@ -340,7 +351,7 @@ export function Composer({
           {
             initialPrompt: text,
             mode: "auto",
-            useWorktree: draft.useWorktree,
+            useWorktree: isGeneral ? false : draft.useWorktree,
             stagedAttachmentIds,
             mentions: draft.mentions,
             ...(pasteBlockHints.length > 0 ? { pasteBlockHints } : {}),
@@ -481,32 +492,39 @@ export function Composer({
       (option) => option.harnessId === activeTarget.harness && option.modelId === activeTarget.model,
     )?.provider,
   });
-  const fileMentionHint = taskId ? " · 输入 @ 引用文件" : "";
+  const fileMentionHint = !isGeneral && taskId ? " · 输入 @ 引用文件" : "";
 
   const hubProjects = hub?.hubMode ? (hub.projects ?? []) : [];
-  const activeHubProject = hub?.hubMode && projectId
+  const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
+  const activeHubProject = hub?.hubMode && projectId && !isGeneral
     ? hubProjects.find((p) => p.id === projectId) ?? null
     : null;
-  const projectRoot = projectData?.root ?? activeHubProject?.root ?? null;
+  const projectRoot = isGeneral ? null : (projectData?.root ?? activeHubProject?.root ?? null);
   const dirBasename = projectRoot
     ? (projectRoot.split(/[\\/]/).filter(Boolean).pop() ?? projectRoot)
     : null;
-  const projectName = activeHubProject?.name || projectData?.project?.name || dirBasename;
-  const mainBranchName = projectData?.currentBranch ?? projectData?.defaultBranch ?? null;
-  const isGitProject = activeHubProject
-    ? activeHubProject.isGitRepo
-    : projectData !== undefined
-      ? Boolean(projectData.currentBranch || projectData.defaultBranch)
-      : true;
-  const ProjectIcon = isGitProject ? FolderGit2 : Folder;
-  const canSwitchProject = !taskId && Boolean(hub?.hubMode) && hubProjects.length > 1;
-  const projectTooltip = [
-    projectName ? `项目：${projectName}` : null,
-    projectRoot ? `目录：${projectRoot}` : null,
-    taskId && worktreePath ? `Worktree：${worktreePath}` : null,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const projectName = isGeneral
+    ? (generalWorkspace?.name ?? GENERAL_WORKSPACE_NAME)
+    : (activeHubProject?.name || projectData?.project?.name || dirBasename);
+  const mainBranchName = isGeneral ? null : (projectData?.currentBranch ?? projectData?.defaultBranch ?? null);
+  const isGitProject = isGeneral
+    ? false
+    : activeHubProject
+      ? activeHubProject.isGitRepo
+      : projectData !== undefined
+        ? Boolean(projectData.currentBranch || projectData.defaultBranch)
+        : true;
+  const ProjectIcon = isGeneral ? MessageSquare : isGitProject ? FolderGit2 : Folder;
+  const canSwitchProject = !taskId && Boolean(hub?.hubMode) && (Boolean(generalWorkspace) || hubProjects.length > 1);
+  const projectTooltip = isGeneral
+    ? `${GENERAL_WORKSPACE_NAME}：不绑定代码仓库，独立沙箱自由对话`
+    : [
+        projectName ? `项目：${projectName}` : null,
+        projectRoot ? `目录：${projectRoot}` : null,
+        taskId && worktreePath ? `Worktree：${worktreePath}` : null,
+      ]
+        .filter(Boolean)
+        .join("\n");
   const nonWorktreeLabel = mainBranchName ?? "主目录";
   const worktreeToggleTitle = draft.useWorktree
     ? mainBranchName
@@ -559,7 +577,7 @@ export function Composer({
         )}
 
         {/* @File Fuzzy Mention Popover Menu */}
-        {mentionQuery !== null && taskId && (
+        {mentionQuery !== null && taskId && (!isGeneral || mentionFiles.length > 0) && (
           <div
             role="listbox"
             aria-label="引用文件"
@@ -633,14 +651,24 @@ export function Composer({
             rows={2}
             placeholder={
               taskClosed
-                ? "任务已关闭（如需继续请先在左栏重新打开）"
+                ? isGeneral
+                  ? "会话已关闭（如需继续请先在左栏重新打开）"
+                  : "任务已关闭（如需继续请先在左栏重新打开）"
                 : isRunning
                   ? canSteer
-                    ? `输入下一条指令（Enter 排队 · Cmd/Ctrl+Enter 立即插话）${fileMentionHint}...`
-                    : `输入下一条指令（Enter 加入待发队列）${fileMentionHint}...`
+                    ? isGeneral
+                      ? "输入下一条消息（Enter 排队 · Cmd/Ctrl+Enter 立即插话）..."
+                      : `输入下一条指令（Enter 排队 · Cmd/Ctrl+Enter 立即插话）${fileMentionHint}...`
+                    : isGeneral
+                      ? "输入下一条消息（Enter 加入待发队列）..."
+                      : `输入下一条指令（Enter 加入待发队列）${fileMentionHint}...`
                   : isBusy
-                    ? `后台处理中，输入下一条指令将加入待发队列${fileMentionHint}...`
-                    : `描述需求、问题，或输入 /plan（Shift+Tab）、/review、/check${fileMentionHint}...`
+                    ? isGeneral
+                      ? "后台处理中，输入下一条消息将加入待发队列..."
+                      : `后台处理中，输入下一条指令将加入待发队列${fileMentionHint}...`
+                    : isGeneral
+                      ? "输入问题或想法，支持 /plan（Shift+Tab）、/compact 或粘贴附件..."
+                      : `描述需求、问题，或输入 /plan（Shift+Tab）、/review、/check${fileMentionHint}...`
             }
             className="text-[14px] leading-relaxed"
             onPaste={(e) => {
@@ -780,7 +808,33 @@ export function Composer({
                         </Button>
                       }
                     />
-                    <MenuPopup align="start" side="top" sideOffset={6} className="max-w-80 min-w-52">
+                    <MenuPopup align="start" side="top" sideOffset={6} className="max-w-80 min-w-56">
+                      {generalWorkspace && (
+                        <>
+                          <MenuItem
+                            data-testid={`composer-project-option-${GENERAL_WORKSPACE_ID}`}
+                            onClick={() => {
+                              if (projectId === GENERAL_WORKSPACE_ID) return;
+                              selectTask(null, GENERAL_WORKSPACE_ID);
+                              void api.activateHubProject(GENERAL_WORKSPACE_ID).catch(() => {});
+                            }}
+                          >
+                            <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                            <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
+                              <span className="max-w-full truncate font-medium text-foreground">
+                                {generalWorkspace.name}
+                              </span>
+                              <span className="max-w-full truncate text-[11px] text-muted-foreground">
+                                不绑定代码仓库，独立沙箱自由对话
+                              </span>
+                            </div>
+                            {projectId === GENERAL_WORKSPACE_ID && (
+                              <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+                            )}
+                          </MenuItem>
+                          {hubProjects.length > 0 && <MenuSeparator />}
+                        </>
+                      )}
                       {hubProjects.map((proj) => {
                         const isCurrent = proj.id === projectId;
                         return (
@@ -808,6 +862,18 @@ export function Composer({
                           </MenuItem>
                         );
                       })}
+                      {hub?.hubMode && (
+                        <>
+                          <MenuSeparator />
+                          <MenuItem
+                            data-testid="composer-add-project-option"
+                            onClick={() => setAddProjectOpen(true)}
+                          >
+                            <FolderPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span>添加本地项目…</span>
+                          </MenuItem>
+                        </>
+                      )}
                     </MenuPopup>
                   </Menu>
                 ) : (
@@ -822,8 +888,8 @@ export function Composer({
                 )
               )}
 
-              {/* New-task Worktree / Main-Branch Toggle */}
-              {!taskId && (
+              {/* New-task Worktree / Main-Branch Toggle (hidden for general workspace & non-Git directories) */}
+              {!taskId && !isGeneral && isGitProject && (
                 <Button
                   type="button"
                   size="xs"

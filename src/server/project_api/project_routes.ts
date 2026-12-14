@@ -1,12 +1,17 @@
 import {
   detectWorktreeFileOverlaps,
   discoverProjectSkills,
+  discoverUserSkills,
   getProjectStatus,
   initProject,
+  isGeneralWorkspace,
+  isGeneralWorkspaceMeta,
   recycleIdleCleanWorktrees,
+  resolveWorkspaceKind,
   updateProjectConfig,
   type WorktreeFileOverlap,
 } from "../../core/engine.ts";
+import { MangosteenError } from "../../core/errors.ts";
 import { readCurrentGitBranch, resolveDefaultBaseBranch } from "../../core/git.ts";
 import { normalizeOutputLanguage } from "../../core/language.ts";
 import { type PrivacyMode, type ProjectAutomationConfig, type ProjectChecksConfig, type ProjectGitHubConfig, type ProjectGiteeConfig, type ProjectWorktreeConfig } from "../../core/types.ts";
@@ -25,18 +30,27 @@ export async function handleProjectRoutes(
 ): Promise<Response | null> {
   if (method === "GET" && pathname === "/api/project") {
     const status = getProjectStatus(base);
-    const skills = status.initialized ? discoverProjectSkills(base) : [];
-    const currentBranch = await readCurrentGitBranch(base);
-    const configuredDefaultBranch =
-      status.project?.github?.defaultBaseBranch?.trim() ||
-      status.project?.gitee?.defaultBaseBranch?.trim() ||
-      null;
-    const defaultBranch =
-      configuredDefaultBranch ||
-      (await resolveDefaultBaseBranch(base)) ||
-      currentBranch;
+    const workspaceKind = resolveWorkspaceKind(status.project);
+    const isGeneral = isGeneralWorkspaceMeta(status.project);
+    const skills = isGeneral
+      ? discoverUserSkills()
+      : status.initialized
+        ? discoverProjectSkills(base)
+        : [];
+    const currentBranch = isGeneral ? null : await readCurrentGitBranch(base);
+    const configuredDefaultBranch = isGeneral
+      ? null
+      : status.project?.github?.defaultBaseBranch?.trim() ||
+        status.project?.gitee?.defaultBaseBranch?.trim() ||
+        null;
+    const defaultBranch = isGeneral
+      ? null
+      : configuredDefaultBranch ||
+        (await resolveDefaultBaseBranch(base)) ||
+        currentBranch;
     return jsonResponse({
       ...status,
+      workspaceKind,
       currentBranch,
       defaultBranch,
       skills,
@@ -46,6 +60,9 @@ export async function handleProjectRoutes(
   }
 
   if (method === "POST" && pathname === "/api/project/init") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间无需手动初始化");
+    }
     const body = await readBody<{
       name?: string;
       privacyMode?: PrivacyMode;
@@ -62,6 +79,9 @@ export async function handleProjectRoutes(
   }
 
   if (method === "PATCH" && pathname === "/api/project") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持修改项目配置");
+    }
     const body = await readBody<{
       name?: string;
       privacyMode?: PrivacyMode;
@@ -95,6 +115,9 @@ export async function handleProjectRoutes(
   }
 
   if (method === "GET" && pathname === "/api/worktrees/overlaps") {
+    if (isGeneralWorkspace(base)) {
+      return jsonResponse({ overlaps: {} });
+    }
     const cached = overlapCache.get(base);
     const now = Date.now();
     if (cached && now - cached.at < OVERLAP_CACHE_TTL_MS) {
@@ -106,6 +129,9 @@ export async function handleProjectRoutes(
   }
 
   if (method === "POST" && pathname === "/api/worktrees/recycle") {
+    if (isGeneralWorkspace(base)) {
+      return jsonResponse({ recycled: [] });
+    }
     const body = await readBody<{ idleHours?: number }>(req);
     const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
     const recycled = await recycleIdleCleanWorktrees(base, {

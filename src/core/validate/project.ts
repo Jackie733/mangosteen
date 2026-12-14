@@ -3,6 +3,7 @@ import {
   HARNESS_IDS,
   OUTPUT_LANGUAGES,
   REASONING_EFFORTS,
+  WORKSPACE_KINDS,
   type HarnessId,
   type ModelTarget,
   type OutputLanguage,
@@ -14,6 +15,7 @@ import {
   type ProjectMetadata,
   type ProjectWorktreeConfig,
   type ReasoningEffort,
+  type WorkspaceKind,
 } from "../types/project.ts";
 import { SCHEMA_VERSION } from "../types/shared.ts";
 import { GIT_BRANCH_RE, GITEE_ENTERPRISE_RE, GITHUB_REPO_RE } from "./git.ts";
@@ -172,6 +174,12 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
     throw new MangosteenError("corrupt_record", "project.json 字段损坏或缺失");
   }
   if (
+    raw.kind !== undefined &&
+    (typeof raw.kind !== "string" || !(WORKSPACE_KINDS as readonly string[]).includes(raw.kind))
+  ) {
+    throw new MangosteenError("corrupt_record", "project.json kind 格式不合法");
+  }
+  if (
     raw.outputLanguage !== undefined &&
     (typeof raw.outputLanguage !== "string" || !(OUTPUT_LANGUAGES as readonly string[]).includes(raw.outputLanguage))
   ) {
@@ -186,6 +194,7 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
   const { routing: _legacyRouting, ...rest } = raw;
   return {
     ...(rest as unknown as ProjectMetadata),
+    ...(raw.kind !== undefined ? { kind: raw.kind as WorkspaceKind } : {}),
     ...(automation ? { automation } : {}),
     ...(raw.outputLanguage !== undefined ? { outputLanguage: raw.outputLanguage as OutputLanguage } : {}),
   };

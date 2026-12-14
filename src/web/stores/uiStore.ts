@@ -6,7 +6,7 @@ import {
   type TaskRouteHistoryMode,
 } from "../lib/taskRoute.ts";
 
-export type RightPanelTab = "diff" | "checks" | "plan" | "context" | "terminal" | "runs";
+export type RightPanelTab = "diff" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
 export type GlobalSettingsSection = "general" | "cli" | "workspace";
 export type TaskListFilter = "open" | "attention" | "closed";
 export type ThemeMode = "light" | "dark";

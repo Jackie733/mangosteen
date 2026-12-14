@@ -1,5 +1,5 @@
 import { QueryClient, useQuery } from "@tanstack/react-query";
-import { api, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
+import { api, type HubAttentionResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
 import { ApiError } from "./api_error.ts";
 import {
   buildAttentionNotification,
@@ -9,7 +9,15 @@ import {
 } from "./lib/desktopNotifications.ts";
 import { useStreamStore } from "./stores/streamStore.ts";
 import { useUiStore } from "./stores/uiStore.ts";
-import type { AgentAction, PendingElicitationItem, RunToolCategory, RunTraceEvent, TaskDiffStats, TaskSummary } from "../core/types.ts";
+import {
+  GENERAL_WORKSPACE_ID,
+  type AgentAction,
+  type PendingElicitationItem,
+  type RunToolCategory,
+  type RunTraceEvent,
+  type TaskDiffStats,
+  type TaskSummary,
+} from "../core/types.ts";
 
 export const queryClient = new QueryClient({
   defaultOptions: {
@@ -24,11 +32,15 @@ export const queryClient = new QueryClient({
 export const qk = {
   auth: ["auth"] as const,
   hub: ["hub"] as const,
+  hubAttention: ["hubAttention"] as const,
   project: (projectId: string | null) => ["project", projectId ?? "__local__"] as const,
   tasks: (projectId: string | null, scope: string, q: string) => ["tasks", projectId ?? "__local__", scope, q] as const,
   task: (projectId: string | null, taskId: string | null) => ["task", projectId ?? "__local__", taskId ?? "__none__"] as const,
   taskDiff: (projectId: string | null, taskId: string | null) => ["taskDiff", projectId ?? "__local__", taskId ?? "__none__"] as const,
   taskFiles: (projectId: string | null, taskId: string | null, q: string) => ["taskFiles", projectId ?? "__local__", taskId ?? "__none__", q] as const,
+  scratchFiles: (projectId: string | null, taskId: string | null) => ["scratchFiles", projectId ?? "__local__", taskId ?? "__none__"] as const,
+  scratchFilePreview: (projectId: string | null, taskId: string | null, relPath: string | null) =>
+    ["scratchFilePreview", projectId ?? "__local__", taskId ?? "__none__", relPath ?? ""] as const,
   worktreeOverlaps: (projectId: string | null) => ["worktreeOverlaps", projectId ?? "__local__"] as const,
 };
 
@@ -217,6 +229,38 @@ export function useTaskDiffQuery(projectId: string | null, taskId: string | null
   });
 }
 
+export function useHubAttentionQuery(enabled = true) {
+  return useQuery({
+    queryKey: qk.hubAttention,
+    enabled,
+    staleTime: 2_000,
+    queryFn: () => api.hubAttention(),
+  });
+}
+
+export function useScratchFilesQuery(projectId: string | null, taskId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: qk.scratchFiles(projectId, taskId),
+    enabled: enabled && Boolean(taskId),
+    staleTime: 3_000,
+    queryFn: () => api.listScratchFiles(taskId!, projectId),
+  });
+}
+
+export function useScratchFilePreviewQuery(
+  projectId: string | null,
+  taskId: string | null,
+  relPath: string | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.scratchFilePreview(projectId, taskId, relPath),
+    enabled: enabled && Boolean(taskId) && Boolean(relPath),
+    staleTime: 3_000,
+    queryFn: () => api.getScratchFilePreview(taskId!, relPath!, projectId),
+  });
+}
+
 export function useTaskFilesQuery(projectId: string | null, taskId: string | null, q: string, enabled: boolean) {
   return useQuery({
     queryKey: qk.taskFiles(projectId, taskId, q),
@@ -229,6 +273,15 @@ export function useTaskFilesQuery(projectId: string | null, taskId: string | nul
 /** 短窗合并同一任务的突发 WS 失效事件（如 run.ended + pipeline.phase + task.updated）。 */
 export const WS_TASK_INVALIDATION_COALESCE_MS = 100;
 
+export function pruneResolvedElicitationFromCache(elicitationId: string): void {
+  queryClient.setQueryData<HubAttentionResponse>(qk.hubAttention, (prev) => {
+    if (!prev) return prev;
+    const nextElicitations = prev.elicitations.filter((e) => e.elicitationId !== elicitationId);
+    if (nextElicitations.length === prev.elicitations.length) return prev;
+    return { ...prev, elicitations: nextElicitations };
+  });
+}
+
 export function invalidateProjectTasks(projectId: string | null, taskId?: string | null): void {
   if (projectId) {
     void queryClient.invalidateQueries({ queryKey: ["tasks", projectId] });
@@ -238,22 +291,31 @@ export function invalidateProjectTasks(projectId: string | null, taskId?: string
     void queryClient.invalidateQueries({ queryKey: ["worktreeOverlaps"] });
   }
   void queryClient.invalidateQueries({ queryKey: qk.hub });
+  void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
   if (taskId) {
     if (projectId) {
       void queryClient.invalidateQueries({ queryKey: qk.task(projectId, taskId) });
       void queryClient.invalidateQueries({ queryKey: qk.taskDiff(projectId, taskId) });
+      void queryClient.invalidateQueries({ queryKey: qk.scratchFiles(projectId, taskId) });
+      void queryClient.invalidateQueries({ queryKey: ["scratchFilePreview", projectId, taskId] });
     } else {
       void queryClient.invalidateQueries({
         predicate: (query) =>
-          (query.queryKey[0] === "task" || query.queryKey[0] === "taskDiff") && query.queryKey[2] === taskId,
+          (query.queryKey[0] === "task" ||
+            query.queryKey[0] === "taskDiff" ||
+            query.queryKey[0] === "scratchFiles" ||
+            query.queryKey[0] === "scratchFilePreview") &&
+          query.queryKey[2] === taskId,
       });
     }
   } else if (projectId) {
     void queryClient.invalidateQueries({ queryKey: ["task", projectId] });
     void queryClient.invalidateQueries({ queryKey: ["taskDiff", projectId] });
+    void queryClient.invalidateQueries({ queryKey: ["scratchFiles", projectId] });
   } else {
     void queryClient.invalidateQueries({ queryKey: ["task"] });
     void queryClient.invalidateQueries({ queryKey: ["taskDiff"] });
+    void queryClient.invalidateQueries({ queryKey: ["scratchFiles"] });
   }
 }
 
@@ -335,8 +397,15 @@ export function connectMangosteenWs(): () => void {
       switch (msg.type) {
         case "run.started": {
           const startedProjectId = (msg.projectId as string | undefined) ?? null;
-          if (msg.run) store.handleRunStarted(msg.run as LiveRunInfo, at);
+          if (msg.run) {
+            const run = msg.run as LiveRunInfo;
+            store.handleRunStarted(
+              startedProjectId && !run.projectId ? { ...run, projectId: startedProjectId } : run,
+              at,
+            );
+          }
           void queryClient.invalidateQueries({ queryKey: startedProjectId ? ["tasks", startedProjectId] : ["tasks"] });
+          void queryClient.invalidateQueries({ queryKey: qk.hub });
           break;
         }
         case "run.ended": {
@@ -411,10 +480,12 @@ export function connectMangosteenWs(): () => void {
             // Diff panel now instead of waiting for run.ended.
             if (typeof msg.taskId === "string" && traceEventMayHaveChangedCode(event)) {
               const projectId = (msg.projectId as string | undefined) ?? null;
-              const taskId = msg.taskId;
-              diffRefresh.schedule(`${projectId ?? "__local__"}/${taskId}`, () =>
-                invalidateLiveTaskDiff(projectId, taskId),
-              );
+              if (projectId !== GENERAL_WORKSPACE_ID) {
+                const taskId = msg.taskId;
+                diffRefresh.schedule(`${projectId ?? "__local__"}/${taskId}`, () =>
+                  invalidateLiveTaskDiff(projectId, taskId),
+                );
+              }
             }
           }
           break;
@@ -437,14 +508,19 @@ export function connectMangosteenWs(): () => void {
             );
           }
           void queryClient.invalidateQueries({ queryKey: elProjectId ? ["tasks", elProjectId] : ["tasks"] });
+          void queryClient.invalidateQueries({ queryKey: qk.hub });
+          void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
           break;
         }
         case "elicitation.resolved": {
           const elProjectId = (msg.projectId as string | undefined) ?? null;
           if (typeof msg.elicitationId === "string") {
             store.handleElicitationResolved(msg.elicitationId, at);
+            pruneResolvedElicitationFromCache(msg.elicitationId);
           }
           void queryClient.invalidateQueries({ queryKey: elProjectId ? ["tasks", elProjectId] : ["tasks"] });
+          void queryClient.invalidateQueries({ queryKey: qk.hub });
+          void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
           break;
         }
         case "task.attention": {

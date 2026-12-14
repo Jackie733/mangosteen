@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import {
   claimTaskAttachments,
   cleanupTaskWorktree,
@@ -12,9 +13,12 @@ import {
   getTask,
   initProject,
   inspectTaskWorktree,
+  isGeneralWorkspace,
   isProjectInitialized,
   listCodeRootFiles,
+  listGeneralTaskScratchFiles,
   listTasks,
+  readGeneralTaskScratchFile,
   readTaskPlanMarkdown,
   readTaskState,
   removeQueuedTurn,
@@ -75,16 +79,18 @@ export async function handleTaskRoutes(
       ctx.broadcastUi({ type: "project.updated", root: base });
     }
 
+    const isGeneral = isGeneralWorkspace(base);
+    const useWorktree = !isGeneral && body.useWorktree !== false;
     const created = await createTask(base, {
       title: body.title,
       initialPrompt: body.initialPrompt,
       mode: body.mode,
       tier: body.tier,
-      worktree: { enabled: body.useWorktree !== false },
+      worktree: { enabled: useWorktree },
     });
 
-    // Direct worktree provisioning on creation (unless explicitly disabled).
-    if (body.useWorktree !== false) {
+    // Direct worktree provisioning on creation (unless explicitly disabled or general workspace).
+    if (useWorktree) {
       await createTaskWorktree(base, created.id).catch(() => {});
     }
 
@@ -322,9 +328,40 @@ export async function handleTaskRoutes(
   if (method === "GET" && sub === "files") {
     const q = url.searchParams.get("q") ?? "";
     const state = readTaskState(base, taskId);
-    const codeRoot = resolveTaskCodeRoot(base, state.worktree);
+    const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
+    if (!fs.existsSync(codeRoot)) {
+      return jsonResponse({ files: [] });
+    }
     const files = listCodeRootFiles(codeRoot, q, 40);
     return jsonResponse({ files });
+  }
+
+  // General conversation scratch artifacts listing & safe preview/download
+  if (method === "GET" && sub === "scratch-files") {
+    if (!isGeneralWorkspace(base)) {
+      return jsonResponse({ files: [] });
+    }
+    readTaskState(base, taskId);
+    return jsonResponse({ files: listGeneralTaskScratchFiles(taskId) });
+  }
+
+  if (method === "GET" && sub === "scratch-files/content") {
+    if (!isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "仅通用会话支持临时文件浏览");
+    }
+    readTaskState(base, taskId);
+    const relPath = url.searchParams.get("path") ?? "";
+    const download = url.searchParams.get("download") === "1";
+    const raw = url.searchParams.get("raw") === "1";
+    const file = readGeneralTaskScratchFile(taskId, relPath, { download, raw });
+    if (download || raw) {
+      return new Response(new Uint8Array(file.bytes), { status: 200, headers: file.headers });
+    }
+    return jsonResponse({
+      file: file.entry,
+      content: file.text,
+      truncated: file.truncated,
+    });
   }
 
   // Next-turn / cross-model handoff context preview (read-only, zero LLM calls)
@@ -366,7 +403,7 @@ export async function handleTaskRoutes(
       const state = readTaskState(base, taskId);
       const cwd = state.worktree.enabled
         ? (await ensureTaskWorktreeMounted(base, taskId)).codeRoot
-        : resolveTaskCodeRoot(base, state.worktree);
+        : resolveTaskCodeRoot(base, state.worktree, taskId, { createScratch: true });
       const terminal = ctx.terminalManager.createOrGet({
         projectRoot: base,
         taskId,

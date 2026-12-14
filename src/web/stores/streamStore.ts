@@ -39,6 +39,7 @@ interface StreamStoreState {
   deltasByRun: Record<string, LiveDeltaState>;
   tracesByRun: Record<string, RunTraceEvent[]>;
   pendingElicitations: PendingElicitationItem[];
+  resolvedElicitationIds: Record<string, number>;
   phasesByTask: Record<string, PipelinePhaseInfo>;
   endedRunsByTask: Record<string, EndedRunInfo[]>;
 
@@ -75,6 +76,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   deltasByRun: {},
   tracesByRun: {},
   pendingElicitations: [],
+  resolvedElicitationIds: {},
   phasesByTask: {},
   endedRunsByTask: {},
 
@@ -89,7 +91,11 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         : state.activeRuns;
       return {
         activeRuns: nextRuns,
-        ...(elicitations ? { pendingElicitations: elicitations } : {}),
+        ...(elicitations
+          ? {
+              pendingElicitations: elicitations.filter((e) => !(e.elicitationId in state.resolvedElicitationIds)),
+            }
+          : {}),
       };
     }),
 
@@ -276,17 +282,35 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     }),
 
   handleElicitationPending: (item, at) =>
-    set((state) => ({
-      lastEventAt: Math.max(state.lastEventAt, at),
-      pendingElicitations: [
-        ...state.pendingElicitations.filter((e) => e.elicitationId !== item.elicitationId),
-        item,
-      ],
-    })),
+    set((state) => {
+      const nextResolved = { ...state.resolvedElicitationIds };
+      delete nextResolved[item.elicitationId];
+      return {
+        lastEventAt: Math.max(state.lastEventAt, at),
+        resolvedElicitationIds: nextResolved,
+        pendingElicitations: [
+          ...state.pendingElicitations.filter((e) => e.elicitationId !== item.elicitationId),
+          item,
+        ],
+      };
+    }),
 
   handleElicitationResolved: (elicitationId, at = Date.now()) =>
-    set((state) => ({
-      lastEventAt: Math.max(state.lastEventAt, at),
-      pendingElicitations: state.pendingElicitations.filter((e) => e.elicitationId !== elicitationId),
-    })),
+    set((state) => {
+      const nextResolved: Record<string, number> = { ...state.resolvedElicitationIds, [elicitationId]: at };
+      const keys = Object.keys(nextResolved);
+      if (keys.length > 100) {
+        const cutoff = at - 10 * 60_000;
+        for (const key of keys) {
+          if (key !== elicitationId && nextResolved[key]! < cutoff) {
+            delete nextResolved[key];
+          }
+        }
+      }
+      return {
+        lastEventAt: Math.max(state.lastEventAt, at),
+        resolvedElicitationIds: nextResolved,
+        pendingElicitations: state.pendingElicitations.filter((e) => e.elicitationId !== elicitationId),
+      };
+    }),
 }));

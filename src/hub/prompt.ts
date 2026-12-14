@@ -20,6 +20,7 @@ import {
   type TaskMessageStepSummary,
   type TaskState,
   type TaskDiffStats,
+  type WorkspaceKind,
 } from "../core/types.ts";
 import { clipHeadTailUtf8, sanitizeOutput } from "../core/validate.ts";
 import {
@@ -129,8 +130,25 @@ function buildRolePrefix(input: {
   codeRoot: string;
   planFile: string;
   mode: "auto" | "plan";
+  workspaceKind?: WorkspaceKind;
   outputLanguage?: OutputLanguage;
 }): string {
+  if (input.workspaceKind === "general") {
+    if (input.mode === "plan") {
+      return [
+        `You are collaborating in Mangosteen general conversation \`${input.taskId}\` in **Plan / Document Mode** (not attached to a code repository).`,
+        `- Focus on structured analysis, architecture, or specification drafting. Write or update the optional document at \`${input.planFile}\` when producing a concrete plan or spec.`,
+        `- Do not modify files outside \`${input.planFile}\`.`,
+        `- ${languageDirective(input.outputLanguage)}`,
+      ].join("\n");
+    }
+    return [
+      `You are an AI assistant in Mangosteen general conversation \`${input.taskId}\` (not attached to any code repository).`,
+      `- Help the user discuss, research, analyze, write, or brainstorm naturally. Do not assume there is a codebase to inspect unless the user provides files, attachments, or explicit paths.`,
+      `- A clean scratch directory is available at \`${input.codeRoot}\` if you need to run calculations, test snippets, or save temporary files.`,
+      `- ${languageDirective(input.outputLanguage)}`,
+    ].join("\n");
+  }
   if (input.mode === "plan") {
     return [
       `You are working inside Mangosteen task \`${input.taskId}\` in **Plan Mode**.`,
@@ -155,6 +173,7 @@ export function buildTurnPromptWithMetrics(input: {
   task: TaskState;
   userText: string;
   mode: "auto" | "plan";
+  workspaceKind?: WorkspaceKind;
   handoffMode: RunHandoffMode;
   lastSyncedMessageId?: string;
   /** Resumed provider session cursor for 4-watermark delta calculation. */
@@ -182,14 +201,20 @@ export function buildTurnPromptWithMetrics(input: {
     const cursor = input.cursor;
     // 1. Mode transition delta (0 bytes when unchanged).
     if (!cursor?.lastSyncedMode || cursor.lastSyncedMode !== input.mode) {
+      const modeSwitchText =
+        input.workspaceKind === "general"
+          ? input.mode === "plan"
+            ? `[Mode Switched -> Plan] Focus on discussion and structured document output; write any updates to \`${planFile}\` without modifying other files. ${languageDirective(input.outputLanguage)}`
+            : `[Mode Switched -> Auto] General conversation mode is active (scratch directory: \`${input.codeRoot}\`). ${languageDirective(input.outputLanguage)}`
+          : input.mode === "plan"
+            ? `[Mode Switched -> Plan] Repository source and Git metadata are now read-only; write any plan updates to \`${planFile}\`. ${languageDirective(input.outputLanguage)}`
+            : `[Mode Switched -> Auto] Full worktree write access is now enabled in \`${input.codeRoot}\`; implement cleanly and never run \`git push\`. ${languageDirective(input.outputLanguage)}`;
       entries.push(
         makeSectionEntry(
           "mode_switch",
           "模式切换提示",
           1,
-          input.mode === "plan"
-            ? `[Mode Switched -> Plan] Repository source and Git metadata are now read-only; write any plan updates to \`${planFile}\`. ${languageDirective(input.outputLanguage)}`
-            : `[Mode Switched -> Auto] Full worktree write access is now enabled in \`${input.codeRoot}\`; implement cleanly and never run \`git push\`. ${languageDirective(input.outputLanguage)}`,
+          modeSwitchText,
         ),
       );
     }
@@ -262,6 +287,7 @@ export function buildTurnPromptWithMetrics(input: {
           codeRoot: input.codeRoot,
           planFile,
           mode: input.mode,
+          workspaceKind: input.workspaceKind,
           outputLanguage: input.outputLanguage,
         }),
       ),
@@ -295,7 +321,23 @@ export function buildTurnPromptWithMetrics(input: {
   // References & Attachments.
   const mentionBlock = formatMentions(input.mentions);
   if (mentionBlock) entries.push(makeSectionEntry("mentions", "引用文件 (@)", 6, mentionBlock));
-  const attachBlock = formatAttachments(input.projectRoot, input.task.id, input.attachments);
+  const mergedAttachments: AttachmentMeta[] = [];
+  const seenAttachmentIds = new Set<string>();
+  // On first_run / fresh_handoff (including promoted general tasks and cross-model handoffs),
+  // expose task-level attachments so the model sees inherited specs/images on turn 1.
+  if (input.handoffMode !== "native_resume") {
+    for (const att of input.task.attachments) {
+      if (seenAttachmentIds.has(att.id)) continue;
+      seenAttachmentIds.add(att.id);
+      mergedAttachments.push(att);
+    }
+  }
+  for (const att of input.attachments ?? []) {
+    if (seenAttachmentIds.has(att.id)) continue;
+    seenAttachmentIds.add(att.id);
+    mergedAttachments.push(att);
+  }
+  const attachBlock = formatAttachments(input.projectRoot, input.task.id, mergedAttachments);
   if (attachBlock) entries.push(makeSectionEntry("attachments", "附件列表", 7, attachBlock));
 
   // Dynamic user message at the tail.

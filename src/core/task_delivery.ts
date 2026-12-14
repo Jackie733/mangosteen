@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteFile, canonicalRoot } from "./fs.ts";
+import { isGeneralWorkspace, isGeneralWorkspaceMeta } from "./general_workspace.ts";
 import {
   createEmptyGitObservation,
   getGitRemoteUrl,
@@ -195,6 +196,28 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
   const base = canonicalRoot(projectRoot);
   const projectMeta = readProjectMeta(base);
   const state = readTaskState(base, taskId);
+  if (isGeneralWorkspaceMeta(projectMeta)) {
+    const suggestedCommitMessage = state.title.trim() || `Update from ${state.id}`;
+    return {
+      taskId,
+      codeRoot: resolveTaskCodeRoot(base, state.worktree, taskId),
+      isWorktree: false,
+      branch: null,
+      baseBranch: null,
+      baseHead: null,
+      observation: createEmptyGitObservation({
+        isGitRepo: false,
+        diffStatus: "unavailable",
+        diffReason: "通用会话未绑定代码仓库，无 Diff 信息",
+      }),
+      diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
+      wipCheckpoints: [],
+      remoteProvider: null,
+      remoteRepo: null,
+      suggestedCommitMessage,
+      suggestedPrTitle: suggestedCommitMessage,
+    };
+  }
   const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: true });
   const hasActiveWorktree = inspection.exists;
   const usesLiveWorkingTree = hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed");
@@ -437,8 +460,11 @@ export async function runTaskChecks(
 ): Promise<TaskChecksSnapshot> {
   const base = canonicalRoot(projectRoot);
   const projectMeta = readProjectMeta(base);
+  if (isGeneralWorkspaceMeta(projectMeta)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持项目 Checks");
+  }
   const state = readTaskState(base, taskId);
-  const codeRoot = resolveTaskCodeRoot(base, state.worktree);
+  const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
   const allCommands: ProjectCheckCommand[] = projectMeta.checks?.commands ?? [];
   const selected = allCommands.filter((cmd) => {
     if (opts.checkIds && opts.checkIds.length > 0) return opts.checkIds.includes(cmd.id);
@@ -631,6 +657,9 @@ export async function mergeTaskToMain(
   cascadeResults: CascadeSyncItemResult[];
 }> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持合入主干操作");
+  }
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
     throw new MangosteenError("invalid_input", "当前任务没有可合入主干的独立 Worktree 沙箱");
@@ -751,6 +780,9 @@ export async function createTaskPr(
 ): Promise<{ delivery: TaskDeliveryState; pr: TaskPrLink }> {
   const base = canonicalRoot(projectRoot);
   const projectMeta = readProjectMeta(base);
+  if (isGeneralWorkspaceMeta(projectMeta)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持创建 PR 操作");
+  }
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
     throw new MangosteenError("invalid_input", "当前任务没有活跃的 Worktree 沙箱");
@@ -896,6 +928,9 @@ export async function syncTaskPrStatus(
   retainReason?: PrWorktreeRetainReason;
 }> {
   const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持同步 PR 状态");
+  }
   const state = readTaskState(base, taskId);
   const existingPr = state.delivery?.pr;
   if (!existingPr) {

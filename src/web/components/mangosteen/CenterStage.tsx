@@ -3,13 +3,16 @@ import {
   CheckCircle2,
   FileDiff,
   FileText,
+  FolderInput,
+  FolderOpen,
   GitBranch,
+  MessageSquare,
   PanelLeft,
   PanelRight,
   SquarePen,
   XCircle,
 } from "lucide-react";
-import type { ReviewFinding } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, type ReviewFinding } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { adoptPlanFallbackRun, evaluatePlanAutoOpen, type PendingPlanRun } from "../../lib/planAutoOpen.ts";
 import {
@@ -19,7 +22,7 @@ import {
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
 import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
-import { invalidateProjectTasks, useHubStateQuery, useTaskDetailQuery } from "../../queries.ts";
+import { invalidateProjectTasks, useHubStateQuery, useScratchFilesQuery, useTaskDetailQuery } from "../../queries.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -31,6 +34,7 @@ import { Skeleton } from "../ui/skeleton.tsx";
 import { Composer } from "./Composer.tsx";
 import { TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.tsx";
 import { MessageFeed } from "./MessageFeed.tsx";
+import { PromoteTaskDialog } from "./PromoteTaskDialog.tsx";
 import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
 import { TaskDeliveryBar } from "./TaskDeliveryBar.tsx";
 import { TaskRecoveryBanner } from "./TaskRecoveryBanner.tsx";
@@ -242,6 +246,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [promoteOpen, setPromoteOpen] = useState(false);
   const expandButtonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -282,13 +287,20 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   };
 
   const taskMessages = detail?.state.messages ?? [];
+  const isGeneral = activeProjectId === GENERAL_WORKSPACE_ID;
+  const { data: scratchFilesData } = useScratchFilesQuery(
+    activeProjectId,
+    selectedTaskId,
+    isGeneral && Boolean(selectedTaskId),
+  );
+  const scratchFileCount = scratchFilesData?.files?.length ?? 0;
   const isNewCanvas = !selectedTaskId
     ? true
     : Boolean(detail && taskMessages.length === 0 && !liveRun && !pipelinePhase && !backgroundBusy);
 
   const diffStats = detail?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 };
-  const hasDiff = diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0;
-  const latestChecks = detail?.state.latestChecks ?? null;
+  const hasDiff = !isGeneral && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0);
+  const latestChecks = isGeneral ? null : (detail?.state.latestChecks ?? null);
   const hasPlan = Boolean(detail?.planMarkdown);
 
   return (
@@ -355,17 +367,22 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           ) : selectedTaskId && taskLoading ? (
             <Skeleton className="h-4 w-36 rounded-md" data-testid="task-title-skeleton" />
           ) : selectedTaskId && taskError ? (
-            <span className="text-sm font-medium text-destructive-foreground">任务加载失败</span>
+            <span className="text-sm font-medium text-destructive-foreground">{isGeneral ? "会话加载失败" : "任务加载失败"}</span>
           ) : (
-            <span className="text-sm font-medium text-muted-foreground">新任务</span>
+            <span className="text-sm font-medium text-muted-foreground">{isGeneral ? "新对话" : "新任务"}</span>
           )}
 
-          {detail?.state.worktree.branch && (
+          {detail && isGeneral ? (
+            <Badge variant="secondary" size="sm" data-testid="header-general-badge" className="hidden sm:inline-flex">
+              <MessageSquare aria-hidden="true" className="size-3" />
+              <span>{GENERAL_WORKSPACE_NAME}</span>
+            </Badge>
+          ) : detail?.state.worktree.branch ? (
             <Badge variant="secondary" size="sm" className="hidden font-mono sm:inline-flex">
               <GitBranch aria-hidden="true" className="size-3" />
               <span>{detail.state.worktree.branch}</span>
             </Badge>
-          )}
+          ) : null}
         </div>
 
         {/* Right Header Pills: collapsed projection of RightPanel signals */}
@@ -411,6 +428,22 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     </Button>
                   )}
 
+                  {isGeneral && scratchFileCount > 0 && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      data-testid="header-files-pill"
+                      onClick={() => openRightPanelTab("files")}
+                    >
+                      <FolderOpen aria-hidden="true" className="size-3.5" />
+                      <span>文件</span>
+                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                        {scratchFileCount}
+                      </span>
+                    </Button>
+                  )}
+
                   {hasPlan && (
                     <Button
                       type="button"
@@ -426,13 +459,43 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 </>
               )}
 
+              {isGeneral && hub?.hubMode && detail.state.status !== "closed" && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="header-promote-btn"
+                  title="将当前通用会话转入本地项目任务"
+                  onClick={() => setPromoteOpen(true)}
+                >
+                  <FolderInput aria-hidden="true" className="size-3.5" />
+                  <span className="hidden sm:inline">转入项目</span>
+                </Button>
+              )}
+
               <Button
                 size="icon-xs"
                 variant={rightPanelOpen ? "secondary" : "ghost"}
                 id="mgs-right-panel-toggle"
                 data-testid="toggle-right-panel-btn"
-                aria-label={rightPanelOpen ? "收起右侧工程面板" : "展开右侧工程面板"}
-                title={rightPanelOpen ? "收起右侧工程面板" : "展开右侧工程面板"}
+                aria-label={
+                  isGeneral
+                    ? rightPanelOpen
+                      ? "收起右侧会话详情面板"
+                      : "展开右侧会话详情面板"
+                    : rightPanelOpen
+                      ? "收起右侧工程面板"
+                      : "展开右侧工程面板"
+                }
+                title={
+                  isGeneral
+                    ? rightPanelOpen
+                      ? "收起右侧会话详情面板"
+                      : "展开右侧会话详情面板"
+                    : rightPanelOpen
+                      ? "收起右侧工程面板"
+                      : "展开右侧工程面板"
+                }
                 aria-controls="mgs-right-panel"
                 aria-expanded={rightPanelOpen}
                 onClick={() => setRightPanelOpen(!rightPanelOpen)}
@@ -444,7 +507,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         </div>
       </header>
 
-      {detail && (
+      {detail && !isGeneral && (
         <TaskDeliveryBar
           view={delivery.view}
           busyAction={delivery.busyAction}
@@ -484,8 +547,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               <div className="mb-3 flex size-11 items-center justify-center rounded-2xl bg-brand-soft ring-1 ring-brand/15">
                 <BrandMark className="size-7" />
               </div>
-              <h2 className="text-xl font-semibold tracking-tight text-foreground">开始一个新任务</h2>
-              <p className="mt-1.5 text-sm text-muted-foreground">描述需求即可开始</p>
+              <h2 className="text-xl font-semibold tracking-tight text-foreground">
+                {isGeneral ? "开始自由对话" : "开始一个新任务"}
+              </h2>
+              <p className="mt-1.5 text-sm text-muted-foreground">
+                {isGeneral ? "探讨方案、调研问题或分析附件，无需绑定代码仓库" : "描述需求即可开始"}
+              </p>
             </div>
           </div>
         ) : (
@@ -520,6 +587,15 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
         {isNewCanvas && <div aria-hidden="true" className="flex-1 basis-0" />}
       </div>
+
+      {detail && isGeneral && (
+        <PromoteTaskDialog
+          open={promoteOpen}
+          onOpenChange={setPromoteOpen}
+          projectId={activeProjectId}
+          detail={detail}
+        />
+      )}
     </main>
   );
 }

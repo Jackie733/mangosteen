@@ -3,14 +3,17 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  FolderGit2,
   HelpCircle,
   Inbox,
+  MessageSquare,
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import type { PendingElicitationItem, TaskSummary } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, type PendingElicitationItem, type TaskSummary, type WorkspaceKind } from "../../../core/types.ts";
+import { api } from "../../api.ts";
 import { cn } from "../../lib/utils.ts";
-import { useTasksQuery } from "../../queries.ts";
+import { useHubAttentionQuery } from "../../queries.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
@@ -27,12 +30,25 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "../ui/empty.ts
 import { Kbd, KbdGroup } from "../ui/kbd.tsx";
 import { ElicitationCard } from "./ComposerDock.tsx";
 
+export type AttentionQueueTaskInput = TaskSummary & {
+  projectId?: string | null;
+  projectName?: string;
+  workspaceKind?: WorkspaceKind;
+};
+
+export type AttentionQueueElicitationInput = PendingElicitationItem & {
+  projectName?: string;
+  workspaceKind?: WorkspaceKind;
+};
+
 export interface AttentionQueueItem {
   key: string;
   priority: number;
   kind: "elicitation" | "needs_attention" | "checks_failed" | "review_concern" | "ready_to_deliver";
   taskId: string;
   projectId: string | null;
+  projectName?: string;
+  workspaceKind?: WorkspaceKind;
   title: string;
   subtitle: string;
   elicitation?: PendingElicitationItem;
@@ -41,22 +57,33 @@ export interface AttentionQueueItem {
 
 export function buildAttentionQueueItems(
   activeProjectId: string | null,
-  tasks: readonly TaskSummary[],
-  elicitations: readonly PendingElicitationItem[],
+  tasks: readonly AttentionQueueTaskInput[],
+  elicitations: readonly AttentionQueueElicitationInput[],
 ): AttentionQueueItem[] {
   const items: AttentionQueueItem[] = [];
-  const taskById = new Map(tasks.map((t) => [t.id, t]));
-  const elicitationTaskIds = new Set<string>();
+  const makeScopedKey = (pid: string | null, tid: string) => `${pid ?? "__local__"}::${tid}`;
+  const taskByScopedKey = new Map<string, AttentionQueueTaskInput>();
+  const taskById = new Map<string, AttentionQueueTaskInput>();
+  for (const t of tasks) {
+    const pid = t.projectId !== undefined ? t.projectId : activeProjectId;
+    taskByScopedKey.set(makeScopedKey(pid, t.id), t);
+    if (!taskById.has(t.id)) taskById.set(t.id, t);
+  }
+  const elicitationTaskKeys = new Set<string>();
 
   for (const el of elicitations) {
-    elicitationTaskIds.add(el.taskId);
-    const task = taskById.get(el.taskId);
+    const elProjectId = el.projectId !== undefined ? el.projectId : activeProjectId;
+    const scopedKey = makeScopedKey(elProjectId, el.taskId);
+    elicitationTaskKeys.add(scopedKey);
+    const task = taskByScopedKey.get(scopedKey) ?? taskById.get(el.taskId);
     items.push({
       key: `el:${el.elicitationId}`,
       priority: 0,
       kind: "elicitation",
       taskId: el.taskId,
-      projectId: el.projectId ?? activeProjectId,
+      projectId: elProjectId,
+      projectName: el.projectName ?? task?.projectName,
+      workspaceKind: el.workspaceKind ?? task?.workspaceKind,
       title: task?.title || el.taskId,
       subtitle: el.message || "Agent 等待你确认信息",
       elicitation: el,
@@ -66,47 +93,57 @@ export function buildAttentionQueueItems(
 
   for (const task of tasks) {
     if (task.status === "closed") continue;
+    const taskProjectId = task.projectId !== undefined ? task.projectId : activeProjectId;
+    const scopedKey = makeScopedKey(taskProjectId, task.id);
     if (task.derivedStatus === "needs_attention") {
-      if (elicitationTaskIds.has(task.id) && !task.attentionReason) continue;
+      if (elicitationTaskKeys.has(scopedKey) && !task.attentionReason) continue;
       items.push({
-        key: `att:${task.id}`,
+        key: `att:${scopedKey}`,
         priority: 1,
         kind: "needs_attention",
         taskId: task.id,
-        projectId: activeProjectId,
+        projectId: taskProjectId,
+        projectName: task.projectName,
+        workspaceKind: task.workspaceKind,
         title: task.title,
         subtitle: task.attentionReason || "需要人工介入处理",
         task,
       });
     } else if (task.derivedStatus === "checks_failed") {
       items.push({
-        key: `chk:${task.id}`,
+        key: `chk:${scopedKey}`,
         priority: 2,
         kind: "checks_failed",
         taskId: task.id,
-        projectId: activeProjectId,
+        projectId: taskProjectId,
+        projectName: task.projectName,
+        workspaceKind: task.workspaceKind,
         title: task.title,
         subtitle: "项目 Checks 存在失败项",
         task,
       });
     } else if (task.derivedStatus === "review_concern") {
       items.push({
-        key: `rev:${task.id}`,
+        key: `rev:${scopedKey}`,
         priority: 3,
         kind: "review_concern",
         taskId: task.id,
-        projectId: activeProjectId,
+        projectId: taskProjectId,
+        projectName: task.projectName,
+        workspaceKind: task.workspaceKind,
         title: task.title,
         subtitle: "异构代码审查存在阻塞或关注建议",
         task,
       });
     } else if (task.derivedStatus === "ready_to_deliver") {
       items.push({
-        key: `rdy:${task.id}`,
+        key: `rdy:${scopedKey}`,
         priority: 4,
         kind: "ready_to_deliver",
         taskId: task.id,
-        projectId: activeProjectId,
+        projectId: taskProjectId,
+        projectName: task.projectName,
+        workspaceKind: task.workspaceKind,
         title: task.title,
         subtitle:
           task.diffStats.filesChanged > 0
@@ -132,11 +169,26 @@ export function AttentionQueueDialog({
   const selectTask = useUiStore((s) => s.selectTask);
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
+  const resolvedElicitationIds = useStreamStore((s) => s.resolvedElicitationIds);
 
-  const { data: openTasksData } = useTasksQuery(activeProjectId, "open", "", open);
+  const { data: attentionData } = useHubAttentionQuery(open);
+  const mergedElicitations = useMemo<AttentionQueueElicitationInput[]>(() => {
+    const byId = new Map<string, AttentionQueueElicitationInput>();
+    for (const el of attentionData?.elicitations ?? []) {
+      if (el.elicitationId in resolvedElicitationIds) continue;
+      byId.set(el.elicitationId, el);
+    }
+    for (const el of pendingElicitations) {
+      if (el.elicitationId in resolvedElicitationIds) continue;
+      const existing = byId.get(el.elicitationId);
+      byId.set(el.elicitationId, existing ? { ...existing, ...el } : el);
+    }
+    return Array.from(byId.values());
+  }, [attentionData?.elicitations, pendingElicitations, resolvedElicitationIds]);
+
   const items = useMemo(
-    () => buildAttentionQueueItems(activeProjectId, openTasksData?.items ?? [], pendingElicitations),
-    [activeProjectId, openTasksData?.items, pendingElicitations],
+    () => buildAttentionQueueItems(activeProjectId, attentionData?.tasks ?? [], mergedElicitations),
+    [activeProjectId, attentionData?.tasks, mergedElicitations],
   );
 
   const [activeIdx, setActiveIdx] = useState(0);
@@ -153,11 +205,17 @@ export function AttentionQueueDialog({
   }, [activeIdx, items.length]);
 
   const jumpToItem = (item: AttentionQueueItem) => {
+    if (item.projectId && item.projectId !== activeProjectId) {
+      void api.activateHubProject(item.projectId).catch(() => {});
+    }
     selectTask(item.taskId, item.projectId);
-    if (item.kind === "ready_to_deliver" || item.kind === "review_concern") {
-      showRightPanelTab("diff");
-    } else if (item.kind === "checks_failed") {
-      showRightPanelTab("checks");
+    const isGeneral = item.workspaceKind === "general" || item.projectId === GENERAL_WORKSPACE_ID;
+    if (!isGeneral) {
+      if (item.kind === "ready_to_deliver" || item.kind === "review_concern") {
+        showRightPanelTab("diff");
+      } else if (item.kind === "checks_failed") {
+        showRightPanelTab("checks");
+      }
     }
     onOpenChange(false);
   };
@@ -214,7 +272,7 @@ export function AttentionQueueDialog({
             </KbdGroup>
           </DialogTitle>
           <DialogDescription>
-            汇总当前需要确认提问、修复失败、复核审查或交付合入的任务。使用 ↑/↓ 切换，Enter 直达任务，Esc 关闭。
+            跨通用会话与全部项目汇总需要确认提问、修复失败、复核审查或交付合入的事项。使用 ↑/↓ 切换，Enter 直达，Esc 关闭。
           </DialogDescription>
         </DialogHeader>
 
@@ -265,6 +323,16 @@ export function AttentionQueueDialog({
                             <span className="truncate text-xs font-semibold text-foreground">
                               {item.title}
                             </span>
+                            {item.projectName && (
+                              <Badge size="sm" variant="outline" className="gap-1 font-normal text-muted-foreground">
+                                {item.workspaceKind === "general" || item.projectId === GENERAL_WORKSPACE_ID ? (
+                                  <MessageSquare aria-hidden="true" className="size-2.5" />
+                                ) : (
+                                  <FolderGit2 aria-hidden="true" className="size-2.5" />
+                                )}
+                                <span className="max-w-[110px] truncate">{item.projectName}</span>
+                              </Badge>
+                            )}
                             <Badge
                               size="sm"
                               variant={

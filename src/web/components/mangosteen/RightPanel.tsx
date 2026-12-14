@@ -6,6 +6,7 @@ import {
   ExternalLink,
   FileDiff,
   FileText,
+  FolderOpen,
   GitBranch,
   GitCompareArrows,
   GitMerge,
@@ -19,9 +20,10 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { GENERAL_WORKSPACE_ID } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
-import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useTaskDetailQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
+import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";
 import { EMPTY_DRAFT, useDraftStore } from "../../stores/draftStore.ts";
@@ -47,6 +49,7 @@ import { ChecksTab } from "./ChecksTab.tsx";
 import { ContextTab } from "./ContextTab.tsx";
 import { PlanDocumentPreview } from "./PlanDocumentPreview.tsx";
 import { RunsTab } from "./RunsTab.tsx";
+import { ScratchFilesTab } from "./ScratchFilesTab.tsx";
 import { TaskDiffView } from "./TaskDiffView.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
 import type { DiffFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./MangosteenWorkspace.tsx";
@@ -186,9 +189,12 @@ export function RightPanel({
   const rememberedReviewer = useLastModelStore((s) => s.reviewerTargetsByProject[projectKey] ?? null);
   const rememberReviewerModel = useLastModelStore((s) => s.rememberReviewerModel);
   const { data: projectData } = useProjectQuery(activeProjectId, enabled);
+  const isGeneral = activeProjectId === GENERAL_WORKSPACE_ID || projectData?.workspaceKind === "general";
   const { data: taskData } = useTaskDetailQuery(activeProjectId, selectedTaskId, enabled);
   const { data: hubData } = useHubStateQuery(enabled);
-  const { data: overlapData } = useWorktreeOverlapsQuery(activeProjectId, enabled);
+  const { data: overlapData } = useWorktreeOverlapsQuery(activeProjectId, enabled && !isGeneral);
+  const { data: scratchFilesData } = useScratchFilesQuery(activeProjectId, selectedTaskId, enabled && isGeneral);
+  const scratchFileCount = scratchFilesData?.files?.length ?? 0;
   const taskOverlaps = selectedTaskId ? (overlapData?.overlaps?.[selectedTaskId] ?? []) : [];
   const { data: diffData, isLoading: diffLoading, isFetching: diffFetching, isError: diffFailed, refetch: refetchDiff } =
     diffQuery;
@@ -211,7 +217,23 @@ export function RightPanel({
       resolveConversationTarget(harnesses, state.runs, modelVisibility)
     : null;
   const hasPlan = detail.planMarkdown !== null;
-  const effectiveTab: RightPanelTab = rightTab === "plan" && !hasPlan && !editingPlan ? "diff" : rightTab;
+  const effectiveTab: RightPanelTab = isGeneral
+    ? rightTab === "plan" && (hasPlan || editingPlan)
+      ? "plan"
+      : rightTab === "files"
+        ? "files"
+        : rightTab === "runs"
+          ? "runs"
+          : rightTab === "context"
+            ? "context"
+            : hasPlan || editingPlan
+              ? "plan"
+              : scratchFileCount > 0
+                ? "files"
+                : "context"
+    : rightTab === "files" || (rightTab === "plan" && !hasPlan && !editingPlan)
+      ? "diff"
+      : rightTab;
   const diffStats = diffData?.diffStats ?? detail.diffStats;
   const hasChanges = diffStats.filesChanged > 0;
   const hasDiff = hasChanges || diffStats.additions > 0 || diffStats.deletions > 0;
@@ -304,41 +326,45 @@ export function RightPanel({
               variant="underline"
               className="h-12 gap-0.5 py-0 **:data-[slot=tab-indicator]:bg-brand"
             >
-              <TabsTab
-                value="diff"
-                data-testid="right-tab-diff"
-                title={diffTabTitle}
-                className="h-9 px-2 text-xs data-active:text-foreground"
-              >
-                <FileDiff aria-hidden="true" className="size-3.5" />
-                <span>Diff</span>
-                {hasChanges && (
-                  <span
-                    data-testid="right-tab-diff-count"
-                    className="rounded-sm bg-muted px-1 py-px font-mono text-[10px] tabular-nums text-muted-foreground"
+              {!isGeneral && (
+                <>
+                  <TabsTab
+                    value="diff"
+                    data-testid="right-tab-diff"
+                    title={diffTabTitle}
+                    className="h-9 px-2 text-xs data-active:text-foreground"
                   >
-                    {diffStats.filesChanged}
-                  </span>
-                )}
-              </TabsTab>
-              <TabsTab
-                value="checks"
-                data-testid="right-tab-checks"
-                data-checks-status={checksTabStatus}
-                title={checksTabTitle}
-                className="h-9 px-2 text-xs data-active:text-foreground"
-              >
-                {checksTabStatus === "failed" ? (
-                  <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
-                ) : checksTabStatus === "stale" ? (
-                  <CheckCircle2 aria-hidden="true" className="size-3.5 text-warning opacity-100" />
-                ) : checksTabStatus === "passed" ? (
-                  <CheckCircle2 aria-hidden="true" className="size-3.5 text-success opacity-100" />
-                ) : (
-                  <CheckCircle2 aria-hidden="true" className="size-3.5" />
-                )}
-                <span>Checks</span>
-              </TabsTab>
+                    <FileDiff aria-hidden="true" className="size-3.5" />
+                    <span>Diff</span>
+                    {hasChanges && (
+                      <span
+                        data-testid="right-tab-diff-count"
+                        className="rounded-sm bg-muted px-1 py-px font-mono text-[10px] tabular-nums text-muted-foreground"
+                      >
+                        {diffStats.filesChanged}
+                      </span>
+                    )}
+                  </TabsTab>
+                  <TabsTab
+                    value="checks"
+                    data-testid="right-tab-checks"
+                    data-checks-status={checksTabStatus}
+                    title={checksTabTitle}
+                    className="h-9 px-2 text-xs data-active:text-foreground"
+                  >
+                    {checksTabStatus === "failed" ? (
+                      <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
+                    ) : checksTabStatus === "stale" ? (
+                      <CheckCircle2 aria-hidden="true" className="size-3.5 text-warning opacity-100" />
+                    ) : checksTabStatus === "passed" ? (
+                      <CheckCircle2 aria-hidden="true" className="size-3.5 text-success opacity-100" />
+                    ) : (
+                      <CheckCircle2 aria-hidden="true" className="size-3.5" />
+                    )}
+                    <span>Checks</span>
+                  </TabsTab>
+                </>
+              )}
               {(hasPlan || editingPlan) && (
                 <TabsTab
                   value="plan"
@@ -349,6 +375,24 @@ export function RightPanel({
                   <span>Plan</span>
                 </TabsTab>
               )}
+              {isGeneral && (
+                <TabsTab
+                  value="files"
+                  data-testid="right-tab-files"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <FolderOpen aria-hidden="true" className="size-3.5" />
+                  <span>文件</span>
+                  {scratchFileCount > 0 && (
+                    <span
+                      data-testid="right-tab-files-count"
+                      className="rounded-sm bg-muted px-1 py-px font-mono text-[10px] tabular-nums text-muted-foreground"
+                    >
+                      {scratchFileCount}
+                    </span>
+                  )}
+                </TabsTab>
+              )}
               <TabsTab
                 value="context"
                 data-testid="right-tab-context"
@@ -357,14 +401,16 @@ export function RightPanel({
                 <Layers aria-hidden="true" className="size-3.5" />
                 <span>Context</span>
               </TabsTab>
-              <TabsTab
-                value="terminal"
-                data-testid="right-tab-terminal"
-                className="h-9 px-2 text-xs data-active:text-foreground"
-              >
-                <TerminalSquare aria-hidden="true" className="size-3.5" />
-                <span>终端</span>
-              </TabsTab>
+              {!isGeneral && (
+                <TabsTab
+                  value="terminal"
+                  data-testid="right-tab-terminal"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <TerminalSquare aria-hidden="true" className="size-3.5" />
+                  <span>终端</span>
+                </TabsTab>
+              )}
               <TabsTab
                 value="runs"
                 data-testid="right-tab-runs"
@@ -713,6 +759,14 @@ export function RightPanel({
                 />
               )}
             </div>
+          )}
+
+          {effectiveTab === "files" && (
+            <ScratchFilesTab
+              projectId={activeProjectId}
+              taskId={selectedTaskId}
+              isClosed={isClosed}
+            />
           )}
 
           {effectiveTab === "context" && (

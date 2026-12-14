@@ -2,6 +2,7 @@ import {
   appendTaskMessage,
   commitTaskWipCheckpoint,
   inspectTaskWorktree,
+  isGeneralWorkspaceMeta,
   readTaskState,
   recordTaskReview,
   runTaskChecks,
@@ -131,7 +132,9 @@ export class PostRunPipeline {
           this.deps.supervisor.clearActiveTaskRun(taskKey, runId);
 
           // Check if code changed & create automatic WIP checkpoint for worktree write turns.
-          const isCodingRun = opts.action === "turn" || opts.action === "heal";
+          const isGeneral = isGeneralWorkspaceMeta(projectMeta);
+          const isTurnOrHeal = opts.action === "turn" || opts.action === "heal";
+          const isCodingRun = !isGeneral && isTurnOrHeal;
           let codeChanged = false;
           let wipCommitHash: string | undefined;
           let afterCodeTreeHash: string | null = codeTreeBefore;
@@ -171,7 +174,7 @@ export class PostRunPipeline {
           const preCtxWin = preMetrics.contextWindow ?? modelSpec.contextWindow;
           const degradedEmptyReply = Boolean(
             baseSucceeded &&
-              isCodingRun &&
+              isTurnOrHeal &&
               !codeChanged &&
               rawReplyText === "" &&
               (preMetrics.toolCallsCount ?? 0) === 0 &&
