@@ -541,9 +541,14 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
         return Boolean(img && img.complete && img.naturalWidth > 0);
       }, { timeout: 10_000 });
 
-      // Click image opens Lightbox.
+      // Click image opens Lightbox cleanly (prompt caption collapsed by default; toggleable via Info button).
       await page.click('[data-testid="assistant-attachment-gallery"] [data-testid="attachment-image"]');
       await page.waitForSelector('[data-testid="attachment-lightbox"]', { timeout: 10_000 });
+      expect(await page.$('[data-testid="lightbox-caption-panel"]')).toBeNull();
+      await page.click('[data-testid="lightbox-caption-toggle"]');
+      await page.waitForSelector('[data-testid="lightbox-caption-panel"]', { timeout: 10_000 });
+      const captionPanelText = await page.$eval('[data-testid="lightbox-caption-panel"]', (el) => el.textContent ?? "");
+      expect(captionPanelText).toContain("写实风格的满月");
       await page.click('[data-testid="lightbox-close"]');
       await page.waitForFunction(() => !document.querySelector('[data-testid="attachment-lightbox"]'), { timeout: 10_000 });
 

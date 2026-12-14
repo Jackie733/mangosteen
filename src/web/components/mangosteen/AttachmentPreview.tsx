@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState, type MouseEvent, type PointerEvent, type WheelEvent } from "react";
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   ImagePlus,
+  Info,
   Paperclip,
   RotateCw,
   X,
@@ -12,6 +15,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { AttachmentMeta } from "../../../core/types.ts";
+import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
@@ -23,6 +27,7 @@ import {
   DialogPrimitive,
   DialogTitle,
 } from "../ui/dialog.tsx";
+import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Separator } from "../ui/separator.tsx";
 
 export const MIN_LIGHTBOX_SCALE = 0.5;
@@ -87,6 +92,9 @@ export function ImageLightbox({
   const [rotation, setRotation] = useState(0);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
+  const [showCaption, setShowCaption] = useState(false);
+  const [copiedCaption, setCopiedCaption] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -115,7 +123,15 @@ export function ImageLightbox({
 
   useEffect(() => {
     resetTransform();
+    setShowCaption(false);
+    setCopiedCaption(false);
   }, [activeId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeImage) return;
@@ -142,6 +158,9 @@ export function ImageLightbox({
       } else if (event.key === "r" || event.key === "R") {
         event.preventDefault();
         setRotation((prev) => nextLightboxRotation(prev));
+      } else if ((event.key === "i" || event.key === "I") && activeImage.caption) {
+        event.preventDefault();
+        setShowCaption((prev) => !prev);
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -312,6 +331,21 @@ export function ImageLightbox({
                 >
                   <RotateCw aria-hidden="true" className="size-4" />
                 </Button>
+                {displayedImage.caption && (
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    aria-label={showCaption ? "隐藏生成提示词" : "查看生成提示词"}
+                    aria-pressed={showCaption}
+                    title="生成提示词 (I)"
+                    data-testid="lightbox-caption-toggle"
+                    onClick={() => setShowCaption((prev) => !prev)}
+                    className={`${lightboxBtnClass} ${showCaption ? "bg-white/15 text-white" : ""}`}
+                  >
+                    <Info aria-hidden="true" className="size-4" />
+                  </Button>
+                )}
                 {isSameOriginDownloadUrl(displayedImage.downloadHref ?? displayedImage.src) && (
                   <Button
                     size="icon"
@@ -361,7 +395,7 @@ export function ImageLightbox({
               onPointerUp={endDrag}
               onPointerCancel={endDrag}
               data-testid="lightbox-stage"
-              className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-6 pt-4 pb-12 select-none touch-none sm:px-12 ${
+              className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-6 py-4 select-none touch-none sm:px-12 sm:py-6 ${
                 scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default"
               }`}
             >
@@ -411,11 +445,54 @@ export function ImageLightbox({
                   </Button>
                 </>
               )}
-              {displayedImage.caption && (
-                <div className="pointer-events-none absolute inset-x-6 bottom-3 flex justify-center">
-                  <div className="pointer-events-auto max-h-20 max-w-2xl overflow-y-auto rounded-lg bg-black/60 px-3 py-1.5 text-xs leading-relaxed text-white/85 backdrop-blur-sm">
-                    {displayedImage.caption}
+              {showCaption && displayedImage.caption && (
+                <div
+                  data-testid="lightbox-caption-panel"
+                  onClick={(event) => event.stopPropagation()}
+                  onWheel={(event) => event.stopPropagation()}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  className="absolute top-2 right-4 z-10 flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-white/15 bg-zinc-950/90 text-white shadow-2xl backdrop-blur-md"
+                >
+                  <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+                    <span className="text-xs font-medium text-white/90">生成提示词</span>
+                    <div className="flex items-center gap-0.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(displayedImage.caption ?? "");
+                          if (!ok) return;
+                          setCopiedCaption(true);
+                          if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                          copyTimerRef.current = setTimeout(() => setCopiedCaption(false), 1600);
+                        }}
+                        className={`h-6 px-2 text-[11px] ${lightboxBtnClass}`}
+                      >
+                        {copiedCaption ? <Check aria-hidden="true" className="size-3" /> : <Copy aria-hidden="true" className="size-3" />}
+                        <span>{copiedCaption ? "已复制" : "复制"}</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label="关闭提示词面板"
+                        onClick={() => setShowCaption(false)}
+                        className={`size-6 ${lightboxBtnClass}`}
+                      >
+                        <X aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    </div>
                   </div>
+                  <ScrollArea
+                    className="h-auto max-h-64 [&_[data-slot=scroll-area-thumb]]:bg-white/25"
+                    scrollFade
+                    overscrollContain
+                  >
+                    <p className="select-text px-3 py-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap text-white/80">
+                      {displayedImage.caption}
+                    </p>
+                  </ScrollArea>
                 </div>
               )}
             </div>
@@ -477,7 +554,7 @@ export function AttachmentPreview({
               type="button"
               data-testid="attachment-image"
               data-attachment-id={meta.id}
-              title={meta.caption ? `${meta.name} · ${formatSize(meta.size)}\n${meta.caption}` : `${meta.name} · ${formatSize(meta.size)}`}
+              title={`${meta.name} · ${formatSize(meta.size)}`}
               aria-label={`预览图片 ${meta.name}`}
               onClick={() => setPreviewId(meta.id)}
               className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
