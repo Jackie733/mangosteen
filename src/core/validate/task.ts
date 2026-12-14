@@ -9,6 +9,7 @@ import {
   MAX_AGENT_RUNS,
   MAX_ATTACHMENTS_PER_ITEM,
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_CAPTION_CHARS,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_QUEUED_TURNS,
   MAX_TASK_MESSAGES,
@@ -50,7 +51,9 @@ export function validateAttachmentMeta(raw: unknown): AttachmentMeta {
     raw.size > MAX_ATTACHMENT_BYTES ||
     typeof raw.sha256 !== "string" ||
     !SHA256_RE.test(raw.sha256) ||
-    !isSafeInt(raw.addedAt, 0)
+    !isSafeInt(raw.addedAt, 0) ||
+    (raw.source !== undefined && raw.source !== "user" && raw.source !== "assistant") ||
+    (raw.caption !== undefined && !isSafeText(raw.caption, MAX_ATTACHMENT_CAPTION_CHARS, true))
   ) {
     throw new MangosteenError("corrupt_record", "attachment 元数据字段损坏");
   }

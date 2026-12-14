@@ -2,6 +2,13 @@ import { randomBytes } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  buildServedImageResponse,
+  formatAttachmentSize,
+  serveWorktreeImage,
+  validateExactRelativeImagePath,
+  type ServedAttachment,
+} from "./attachments.ts";
 import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteFile, canonicalRoot } from "./fs.ts";
@@ -14,10 +21,12 @@ import {
   observeGitChanges,
   observeGitSnapshot,
   pushBranchToRemote,
+  readGitCommitFile,
   resolveDefaultBaseBranch,
   resolveGitCommitEnv,
   squashBranchCommitsToSingleCommit,
 } from "./git.ts";
+import { resolveGitToplevel } from "./git/commands.ts";
 import { createOrUpdateGiteePr, parseGiteeRepoFromRemoteUrl, viewGiteePr, type GiteeApiDeps } from "./gitee.ts";
 import { createOrUpdateGitHubPr, parseGitHubRepoFromRemoteUrl, viewGitHubPr, type GitHubCommandDeps } from "./github.ts";
 import {
@@ -40,6 +49,7 @@ import {
   resolveTaskCodeRoot,
 } from "./task_worktree.ts";
 import {
+  MAX_ATTACHMENT_BYTES,
   MAX_CHECK_LOG_BYTES,
   type CascadeSyncItemResult,
   type ChangedFile,
@@ -290,6 +300,68 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
     suggestedCommitMessage,
     suggestedPrTitle: suggestedCommitMessage,
   };
+}
+
+/**
+ * Serves an image for a project task's Diff / relative preview using the exact same revision
+ * source as `getTaskDiff`:
+ * - active worktree or live open task -> reads safely from the live working tree;
+ * - cleaned-up worktree / closed task -> reads from the exact delivered Git commit resolved by `getTaskDiff`.
+ */
+export async function serveTaskDiffImage(
+  projectRoot: string,
+  taskId: string,
+  relPath: string,
+  opts: { download?: boolean } = {},
+): Promise<ServedAttachment> {
+  const base = canonicalRoot(projectRoot);
+  const projectMeta = readProjectMeta(base);
+  if (isGeneralWorkspaceMeta(projectMeta)) {
+    throw new MangosteenError("invalid_input", "通用会话请通过临时文件接口访问产物");
+  }
+  const validated = validateExactRelativeImagePath(relPath);
+  const state = readTaskState(base, taskId);
+  const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+  const hasActiveWorktree = inspection.exists;
+  const usesLiveWorkingTree = hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed");
+
+  if (usesLiveWorkingTree) {
+    let liveRel = validated.relPath;
+    if (inspection.isGitRepo) {
+      const gitRoot = await resolveGitToplevel(inspection.codeRoot);
+      const subRel = path.relative(gitRoot, inspection.codeRoot).split(path.sep).join("/");
+      if (subRel && subRel !== "." && !subRel.startsWith("..") && liveRel.startsWith(`${subRel}/`)) {
+        liveRel = liveRel.slice(subRel.length + 1);
+      }
+    }
+    return serveWorktreeImage(inspection.codeRoot, liveRel, opts);
+  }
+
+  const candidates = resolveDeliveredCommitCandidates(state.delivery);
+  for (const candidate of candidates) {
+    const read = await readGitCommitFile(base, candidate, validated.relPath, MAX_ATTACHMENT_BYTES);
+    if (read.kind === "commit_missing") {
+      continue;
+    }
+    if (read.kind === "ok") {
+      return buildServedImageResponse(validated, read.bytes, opts);
+    }
+    if (read.kind === "symlink") {
+      throw new MangosteenError("symlink_not_allowed", "禁止读取符号链接图片");
+    }
+    if (read.kind === "not_file") {
+      throw new MangosteenError("invalid_input", "目标路径不是普通文件");
+    }
+    if (read.kind === "too_large") {
+      throw new MangosteenError(
+        "payload_too_large",
+        `图片超过 ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} 预览上限`,
+      );
+    }
+    throw new MangosteenError("not_found", `已交付提交中未找到图片: ${validated.relPath}`);
+  }
+
+  throw new MangosteenError("not_found", "该任务缺少可还原的交付提交记录");
 }
 
 export interface DeliveryVerificationSignal {

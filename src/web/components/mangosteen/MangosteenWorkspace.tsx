@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { GENERAL_WORKSPACE_ID, type ModelTarget } from "../../../core/types.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
-import { api, type ProjectStatusResponse, type TaskDetailResponse, type TaskDiffResponse } from "../../api.ts";
+import { api, type ProjectStatusResponse, type ScratchFileEntry, type TaskDetailResponse, type TaskDiffResponse } from "../../api.ts";
 import { resolveFileLinkTarget, type ParsedFileLink } from "../../lib/markdownLinks.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import {
@@ -33,6 +33,33 @@ export interface DiffFileTarget {
   path: string;
   line?: number;
   endLine?: number;
+}
+
+export interface ScratchFileTarget {
+  id: number;
+  path: string;
+}
+
+export function matchScratchFile(link: ParsedFileLink, files: readonly ScratchFileEntry[]): string | null {
+  if (files.length === 0) return null;
+  const normalized = link.path.replace(/^\/+/, "");
+  const exact = files.find((f) => f.path === link.path || f.path === normalized);
+  if (exact) return exact.path;
+  if (link.isAbsolute) {
+    const suffixMatches = files.filter((f) => link.path === f.path || link.path.endsWith(`/${f.path}`));
+    if (suffixMatches.length === 1) return suffixMatches[0]!.path;
+    if (suffixMatches.length > 1) {
+      const sorted = [...suffixMatches].sort((a, b) => b.path.length - a.path.length);
+      if (sorted[0]!.path.length > sorted[1]!.path.length) return sorted[0]!.path;
+    }
+    return null;
+  }
+  if (normalized.includes("/")) {
+    const suffixMatches = files.filter((f) => f.path.endsWith(`/${normalized}`));
+    return suffixMatches.length === 1 ? suffixMatches[0]!.path : null;
+  }
+  const baseMatches = files.filter((f) => f.name === normalized);
+  return baseMatches.length === 1 ? baseMatches[0]!.path : null;
 }
 
 export interface WorkspaceDiffQueryState {
@@ -135,6 +162,7 @@ export function MangosteenWorkspace() {
   const [busyByTask, setBusyByTask] = useState<Record<string, "merge" | "pr" | "sync-pr">>({});
   const [postSyncFocusToken, setPostSyncFocusToken] = useState(0);
   const [diffTarget, setDiffTarget] = useState<DiffFileTarget | null>(null);
+  const [scratchTarget, setScratchTarget] = useState<ScratchFileTarget | null>(null);
   const fileNavSeqRef = useRef(0);
 
   const inFlightTasksRef = useRef<Set<string>>(new Set());
@@ -239,6 +267,7 @@ export function MangosteenWorkspace() {
     setSubmitError(null);
     fileNavSeqRef.current += 1;
     setDiffTarget(null);
+    setScratchTarget(null);
   }, [taskKey]);
 
   // Abort any pending suggest request on unmount.
@@ -596,6 +625,10 @@ export function MangosteenWorkspace() {
     setDiffTarget((prev) => (prev?.id === id ? null : prev));
   }, []);
 
+  const handleConsumeScratchTarget = useCallback((id: number) => {
+    setScratchTarget((prev) => (prev?.id === id ? null : prev));
+  }, []);
+
   const handleOpenFileLink = useCallback((link: ParsedFileLink) => {
     const ctx = latestLinkContextRef.current;
     if (!ctx.selectedTaskId || !ctx.taskKey) return;
@@ -611,6 +644,55 @@ export function MangosteenWorkspace() {
       );
 
     const hasPlan = Boolean(ctx.detail && ctx.detail.planMarkdown !== null);
+
+    // General workspace has no Git diff: resolve plan.md or scratch files instead of hitting diffQuery.
+    if (originProjectId === GENERAL_WORKSPACE_ID) {
+      const planCheck = resolveFileLinkTarget(link, {
+        taskId: originTaskId,
+        hasPlan,
+        roots: collectRoots(null),
+        diffFiles: [],
+      });
+      if (planCheck.kind === "plan") {
+        ctx.showRightPanelTab("plan");
+        return;
+      }
+      if (planCheck.kind === "plan-missing") {
+        ctx.showToast("当前对话暂无 plan.md", "info");
+        return;
+      }
+
+      const cachedScratch = queryClient.getQueryData<{ files: ScratchFileEntry[] }>(
+        qk.scratchFiles(originProjectId, originTaskId),
+      )?.files;
+      const immediateMatch = cachedScratch ? matchScratchFile(link, cachedScratch) : null;
+      if (immediateMatch) {
+        setScratchTarget({ id: reqId, path: immediateMatch });
+        ctx.showRightPanelTab("files");
+        return;
+      }
+
+      void api
+        .listScratchFiles(originTaskId, originProjectId)
+        .then((res) => {
+          if (fileNavSeqRef.current !== reqId || currentTaskKeyRef.current !== originTaskKey) return;
+          queryClient.setQueryData(qk.scratchFiles(originProjectId, originTaskId), res);
+          const matched = matchScratchFile(link, res.files);
+          if (matched) {
+            setScratchTarget({ id: reqId, path: matched });
+            latestLinkContextRef.current.showRightPanelTab("files");
+          } else {
+            const display = link.isAbsolute ? (link.path.split("/").pop() ?? link.path) : link.path;
+            latestLinkContextRef.current.showToast(`沙箱临时文件中未找到：${display}`, "info");
+          }
+        })
+        .catch(() => {
+          if (fileNavSeqRef.current !== reqId || currentTaskKeyRef.current !== originTaskKey) return;
+          latestLinkContextRef.current.showToast("无法读取沙箱临时文件，请刷新重试", "error");
+        });
+      return;
+    }
+
     const initial = resolveFileLinkTarget(link, {
       taskId: originTaskId,
       hasPlan,
@@ -712,6 +794,8 @@ export function MangosteenWorkspace() {
           diffQuery={diffQueryState}
           diffTarget={diffTarget}
           onConsumeDiffTarget={handleConsumeDiffTarget}
+          scratchTarget={scratchTarget}
+          onConsumeScratchTarget={handleConsumeScratchTarget}
         />
         <TaskDeliveryDialog
         mode={dialogMode}

@@ -52,7 +52,7 @@ import { RunsTab } from "./RunsTab.tsx";
 import { ScratchFilesTab } from "./ScratchFilesTab.tsx";
 import { TaskDiffView } from "./TaskDiffView.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
-import type { DiffFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./MangosteenWorkspace.tsx";
+import type { DiffFileTarget, ScratchFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./MangosteenWorkspace.tsx";
 
 const LazyTerminalTab = lazy(() => import("./TerminalTab.tsx"));
 
@@ -160,11 +160,15 @@ export function RightPanel({
   diffQuery,
   diffTarget,
   onConsumeDiffTarget,
+  scratchTarget,
+  onConsumeScratchTarget,
 }: {
   delivery: WorkspaceDeliveryController;
   diffQuery: WorkspaceDiffQueryState;
   diffTarget?: DiffFileTarget | null;
   onConsumeDiffTarget?: (id: number) => void;
+  scratchTarget?: ScratchFileTarget | null;
+  onConsumeScratchTarget?: (id: number) => void;
 }) {
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const rightTab = useUiStore((s) => s.rightTab);
@@ -441,6 +445,8 @@ export function RightPanel({
       {effectiveTab === "diff" && (
         <TaskDiffView
           key={`${activeProjectId}/${selectedTaskId}`}
+          projectId={activeProjectId}
+          taskId={selectedTaskId}
           observation={diffData?.observation}
           stats={diffData?.diffStats ?? detail.diffStats}
           request={{ loading: diffLoading, fetching: diffFetching, failed: diffFailed, refresh: () => void refetchDiff() }}
@@ -766,6 +772,8 @@ export function RightPanel({
               projectId={activeProjectId}
               taskId={selectedTaskId}
               isClosed={isClosed}
+              targetFile={scratchTarget}
+              onTargetConsumed={onConsumeScratchTarget}
             />
           )}
 

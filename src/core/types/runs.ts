@@ -95,6 +95,7 @@ export type RunToolCategory =
   | "mgs_cli"
   | "subagent"
   | "web"
+  | "media"
   | "other";
 
 export interface RunTokenUsage {

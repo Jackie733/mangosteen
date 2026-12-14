@@ -13,6 +13,7 @@ import {
   resolveTaskCodeRoot,
   rollbackTaskToWipCheckpoint,
   runTaskChecks,
+  serveTaskDiffImage,
   syncTaskPrStatus,
   syncTaskWorktreeWithMain,
   taskChecksDir,
@@ -25,7 +26,7 @@ import { jsonResponse, readBody, type ProjectApiContext } from "./shared.ts";
 
 export async function handleTaskDeliveryRoutes(
   req: Request,
-  _url: URL,
+  url: URL,
   method: string,
   pathname: string,
   base: string,
@@ -39,6 +40,13 @@ export async function handleTaskDeliveryRoutes(
   if (method === "GET" && sub === "diff") {
     const diff = await getTaskDiff(base, taskId);
     return jsonResponse(diff);
+  }
+
+  if (method === "GET" && sub === "diff/file") {
+    const relPath = url.searchParams.get("path") ?? "";
+    const download = url.searchParams.get("download") === "1";
+    const served = await serveTaskDiffImage(base, taskId, relPath, { download });
+    return new Response(new Uint8Array(served.bytes), { status: 200, headers: served.headers });
   }
 
   if (method === "POST" && sub === "checks") {

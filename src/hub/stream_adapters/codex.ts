@@ -82,6 +82,28 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
           replyText: null,
         };
       }
+      if (itemType === "image_generation" || itemType === "image_generation_call" || itemType === "imageGeneration") {
+        const prompt =
+          typeof item.revised_prompt === "string"
+            ? item.revised_prompt
+            : typeof item.revisedPrompt === "string"
+              ? item.revisedPrompt
+              : "";
+        return {
+          events: [
+            {
+              type: "tool.start",
+              turnIndex: turn,
+              callId,
+              toolName: "image_gen",
+              category: "media",
+              summary: prompt.replace(/\s+/g, " ").trim().slice(0, 90) || "生成图片",
+            },
+          ],
+          displayText: "",
+          replyText: null,
+        };
+      }
       return emptyResult();
     }
 
@@ -186,6 +208,59 @@ export class CodexStreamAdapter implements HarnessStreamAdapter {
           ],
           displayText: `🔧 web_search (${summary})\n`,
           replyText: null,
+        };
+      }
+
+      if (itemType === "image_generation" || itemType === "image_generation_call" || itemType === "imageGeneration") {
+        const revisedPrompt =
+          typeof item.revised_prompt === "string"
+            ? item.revised_prompt.trim()
+            : typeof item.revisedPrompt === "string"
+              ? item.revisedPrompt.trim()
+              : "";
+        const savedPath =
+          typeof item.saved_path === "string" && item.saved_path.trim()
+            ? item.saved_path.trim()
+            : typeof item.savedPath === "string" && item.savedPath.trim()
+              ? item.savedPath.trim()
+              : undefined;
+        const base64Data =
+          typeof item.result === "string" && item.result.trim().length > 64 ? item.result.trim() : undefined;
+        const statusStr = typeof item.status === "string" ? item.status.toLowerCase() : "";
+        const isError = Boolean(item.failure) || statusStr === "failed" || statusStr === "error";
+        const summary = revisedPrompt.replace(/\s+/g, " ").trim().slice(0, 90) || "生成图片";
+        const events: PartialTraceEvent[] = [];
+        if (startedAt === undefined) {
+          events.push({ type: "tool.start", turnIndex: turn, callId, toolName: "image_gen", category: "media", summary });
+        }
+        events.push({
+          type: "tool.end",
+          turnIndex: turn,
+          callId,
+          toolName: "image_gen",
+          category: "media",
+          summary,
+          output: isError ? "图片生成失败" : savedPath || "图片已生成",
+          ...(isError ? { isError: true } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          ...(savedPath ? { filesTouched: [savedPath] } : {}),
+        });
+        return {
+          events,
+          displayText: isError ? "❌ image_gen 失败\n" : `🖼️ 生成图片: ${savedPath ?? summary}\n`,
+          replyText: null,
+          ...(!isError && (savedPath || base64Data)
+            ? {
+                generatedMedia: [
+                  {
+                    ...(savedPath ? { savedPath } : {}),
+                    ...(base64Data ? { base64Data } : {}),
+                    ...(revisedPrompt ? { caption: revisedPrompt } : {}),
+                    origin: "codex_image_gen" as const,
+                  },
+                ],
+              }
+            : {}),
         };
       }
 

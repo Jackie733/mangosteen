@@ -6,11 +6,13 @@ import { MangosteenError } from "./errors.ts";
 import { atomicWriteBuffer, canonicalRoot, readJsonStrict, resolveSafePath } from "./fs.ts";
 import {
   MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_CAPTION_CHARS,
   MAX_ATTACHMENT_NAME_CHARS,
   MAX_ATTACHMENTS_PER_ITEM,
   MAX_ATTACHMENT_TOTAL_BYTES,
   MANGOSTEEN_DIR,
   type AttachmentMeta,
+  type AttachmentSource,
 } from "./types.ts";
 
 /** 允许上传的扩展名 → 服务端 MIME 白名单。svg/html 及可执行类型一律不在此表中。 */
@@ -70,6 +72,77 @@ export function normalizeAttachmentName(raw: string): string {
     base = chars.slice(0, maxBaseChars).join("").trim() || "attachment";
   }
   return `${base}${suffix}`;
+}
+
+/** 通过文件魔数校验常见位图格式，拒绝伪装扩展名的损坏或非法文件。 */
+export function detectRasterImageFormat(bytes: Uint8Array): { mimeType: string; ext: string } | null {
+  if (bytes.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { mimeType: "image/png", ext: "png" };
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mimeType: "image/jpeg", ext: "jpg" };
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return { mimeType: "image/gif", ext: "gif" };
+  }
+  // WebP: RIFF....WEBP
+  if (
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { mimeType: "image/webp", ext: "webp" };
+  }
+  return null;
+}
+
+export function normalizeAttachmentCaption(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(LONE_SURROGATE, "")
+    .trim();
+  if (!cleaned) return undefined;
+  if (Buffer.byteLength(cleaned, "utf8") <= MAX_ATTACHMENT_CAPTION_CHARS) {
+    return cleaned;
+  }
+  const ellipsis = "…";
+  const budget = Math.max(0, MAX_ATTACHMENT_CAPTION_CHARS - Buffer.byteLength(ellipsis, "utf8"));
+  let used = 0;
+  let out = "";
+  for (const ch of cleaned) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > budget) break;
+    out += ch;
+    used += chBytes;
+  }
+  const result = `${out.trimEnd()}${ellipsis}`;
+  return Buffer.byteLength(result, "utf8") <= MAX_ATTACHMENT_CAPTION_CHARS ? result : undefined;
 }
 
 /** 按扩展名解析 MIME；不在白名单内直接拒绝。 */
@@ -152,7 +225,7 @@ export function normalizeAttachments(raw: unknown): AttachmentMeta[] | undefined
     }
     const obj = entry as Record<string, unknown>;
     const keys = Object.keys(obj);
-    if (keys.some((k) => !["id", "name", "mimeType", "size", "sha256", "addedAt"].includes(k))) {
+    if (keys.some((k) => !["id", "name", "mimeType", "size", "sha256", "addedAt", "source", "caption"].includes(k))) {
       throw new MangosteenError("corrupt_record", "attachments 记录包含未知字段");
     }
     if (
@@ -165,7 +238,13 @@ export function normalizeAttachments(raw: unknown): AttachmentMeta[] | undefined
       typeof obj.sha256 !== "string" ||
       !SHA256_RE.test(obj.sha256) ||
       !Number.isSafeInteger(obj.addedAt) ||
-      (obj.addedAt as number) < 0
+      (obj.addedAt as number) < 0 ||
+      (obj.source !== undefined && obj.source !== "user" && obj.source !== "assistant") ||
+      (obj.caption !== undefined &&
+        (typeof obj.caption !== "string" ||
+          CONTROL_CHARS.test(obj.caption) ||
+          LONE_SURROGATE.test(obj.caption) ||
+          Array.from(obj.caption).length > MAX_ATTACHMENT_CAPTION_CHARS))
     ) {
       throw new MangosteenError("corrupt_record", "attachments 记录字段损坏");
     }
@@ -185,6 +264,8 @@ export function normalizeAttachments(raw: unknown): AttachmentMeta[] | undefined
       size: obj.size as number,
       sha256: obj.sha256 as string,
       addedAt: obj.addedAt as number,
+      ...(obj.source === "user" || obj.source === "assistant" ? { source: obj.source } : {}),
+      ...(typeof obj.caption === "string" && obj.caption.trim() ? { caption: obj.caption } : {}),
     });
   }
   assertAttachmentSetWithinLimits(out);
@@ -358,6 +439,103 @@ function moveFile(source: string, target: string): void {
     fs.copyFileSync(source, target);
     fs.unlinkSync(source);
   }
+}
+
+/**
+ * 服务端受控入库（用于归档 Agent 生成的图片等产物）：
+ * - 按位图魔数核验真实格式，防止非图像文件冒充；
+ * - 按 sha256 与已有附件去重，避免同一产物反复落盘；
+ * - 原子写入目标目录并生成安全 AttachmentMeta。
+ */
+export function storeDirectAttachment(
+  targetDir: string,
+  input: {
+    name: string;
+    bytes: Buffer | Uint8Array;
+    source?: AttachmentSource;
+    caption?: string;
+    existing?: AttachmentMeta[];
+    requireRasterImage?: boolean;
+    /** 为 false 时仅允许按 sha256 复用已有附件，不创建新文件（用于已达任务上限时的去重场景）。 */
+    allowCreate?: boolean;
+  },
+): { meta: AttachmentMeta; reused: boolean } {
+  const bytes = Buffer.isBuffer(input.bytes) ? input.bytes : Buffer.from(input.bytes);
+  if (bytes.length === 0) {
+    throw new MangosteenError("invalid_input", "附件内容为空");
+  }
+  if (bytes.length > MAX_ATTACHMENT_BYTES) {
+    throw new MangosteenError(
+      "payload_too_large",
+      `文件超过单文件 ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} 上限`,
+    );
+  }
+
+  const detected = detectRasterImageFormat(bytes);
+  let name = normalizeAttachmentName(input.name);
+  let ext = attachmentExtension(name);
+  let mimeType = ATTACHMENT_MIME_BY_EXT[ext];
+
+  if (input.requireRasterImage || mimeType?.startsWith("image/")) {
+    if (!detected) {
+      throw new MangosteenError("invalid_input", `文件 ${name} 不是有效的 PNG/JPEG/GIF/WebP 图片`);
+    }
+    if (!mimeType || mimeType !== detected.mimeType) {
+      const base = ext ? name.slice(0, name.length - ext.length - 1) : name;
+      name = normalizeAttachmentName(`${base || "image"}.${detected.ext}`);
+      ext = detected.ext;
+      mimeType = detected.mimeType;
+    }
+  } else if (!mimeType) {
+    throw new MangosteenError("invalid_input", `不支持的附件类型: .${ext || "(无扩展名)"}`);
+  }
+
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const target = ensureDir(targetDir);
+  const caption = normalizeAttachmentCaption(input.caption);
+
+  if (input.existing && input.existing.length > 0) {
+    const dup = input.existing.find((m) => m.sha256 === sha256 && m.mimeType === mimeType);
+    if (dup) {
+      const existingPath = resolveSafePath(target, attachmentFileName(dup));
+      if (fs.existsSync(existingPath)) {
+        const meta: AttachmentMeta =
+          caption && !dup.caption ? { ...dup, caption } : dup;
+        return { meta, reused: true };
+      }
+    }
+  }
+
+  if (input.allowCreate === false) {
+    throw new MangosteenError("invalid_input", "已达单任务附件数量上限");
+  }
+
+  const now = Date.now();
+  let id = "";
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const candidate = `ATT-${now.toString(36)}-${randomUUID().replace(/-/g, "").slice(0, 6)}`;
+    const candidateFile = resolveSafePath(target, `${candidate}.${ext}`);
+    if (!fs.existsSync(candidateFile)) {
+      id = candidate;
+      break;
+    }
+  }
+  if (!id) {
+    throw new MangosteenError("execution_failed", "无法生成唯一附件 ID，请重试");
+  }
+
+  const meta: AttachmentMeta = {
+    id,
+    name,
+    mimeType,
+    size: bytes.length,
+    sha256,
+    addedAt: now,
+    ...(input.source ? { source: input.source } : {}),
+    ...(caption ? { caption } : {}),
+  };
+  atomicWriteBuffer(resolveSafePath(target, `${id}.${ext}`), bytes, 0o600);
+  return { meta, reused: false };
 }
 
 /** 凭 attachmentIds 从暂存区认领到目标目录，合并前复检数量与总量上限。 */
@@ -540,25 +718,149 @@ export function readStagedAttachmentForServe(attId: string): ServedAttachment {
   return servedAttachment(meta, fs.readFileSync(filePath));
 }
 
-/** 删除附件文件并返回剩余元数据。 */
+/** 删除附件元数据；除非 `keepFile` 为 true（例如仍有历史消息引用），同时删除磁盘文件。 */
 export function removeAttachment(
   baseDir: string,
   attId: string,
   metas: AttachmentMeta[],
+  opts: { keepFile?: boolean } = {},
 ): AttachmentMeta[] {
   const meta = metas.find((m) => m.id === attId);
   if (!meta || !isAttachmentId(attId)) {
     throw new MangosteenError("not_found", "附件不存在");
   }
-  const base = canonicalRoot(baseDir);
-  const filePath = resolveSafePath(base, attachmentFileName(meta));
-  if (!fs.existsSync(filePath)) {
-    throw new MangosteenError("not_found", "附件文件不存在");
+  if (!opts.keepFile) {
+    const base = canonicalRoot(baseDir);
+    const filePath = resolveSafePath(base, attachmentFileName(meta));
+    if (!fs.existsSync(filePath)) {
+      throw new MangosteenError("not_found", "附件文件不存在");
+    }
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new MangosteenError("symlink_not_allowed", "拒绝删除符号链接附件");
+    }
+    fs.rmSync(filePath, { force: true });
   }
-  if (fs.lstatSync(filePath).isSymbolicLink()) {
-    throw new MangosteenError("symlink_not_allowed", "拒绝删除符号链接附件");
-  }
-  fs.rmSync(filePath, { force: true });
   return metas.filter((m) => m.id !== attId);
+}
+
+const WORKTREE_IMAGE_MIME_BY_EXT: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml",
+};
+
+export interface ValidatedRelativeImagePath {
+  relPath: string;
+  segments: string[];
+  name: string;
+  ext: string;
+  mimeType: string;
+}
+
+/**
+ * 按原始相对路径精确校验（不做 trim 或反斜杠改写，以保留合法 Linux/Git 文件名字符）。
+ */
+export function validateExactRelativeImagePath(relPath: string): ValidatedRelativeImagePath {
+  if (!relPath || relPath.includes("\0") || relPath.startsWith("/") || relPath.endsWith("/")) {
+    throw new MangosteenError("invalid_input", "无效的图片路径");
+  }
+  const segments = relPath.split("/");
+  for (const seg of segments) {
+    if (!seg || seg === "." || seg === "..") {
+      throw new MangosteenError("invalid_input", "无效的图片路径");
+    }
+  }
+  const name = segments[segments.length - 1]!;
+  const ext = attachmentExtension(name);
+  const mimeType = WORKTREE_IMAGE_MIME_BY_EXT[ext];
+  if (!mimeType) {
+    throw new MangosteenError("invalid_input", `不支持的图片预览格式: .${ext || "(无扩展名)"}`);
+  }
+  return { relPath, segments, name, ext, mimeType };
+}
+
+export function buildServedImageResponse(
+  validated: Pick<ValidatedRelativeImagePath, "name" | "ext" | "mimeType">,
+  bytes: Buffer,
+  opts: { download?: boolean } = {},
+): ServedAttachment {
+  if (bytes.length > MAX_ATTACHMENT_BYTES) {
+    throw new MangosteenError(
+      "payload_too_large",
+      `图片超过 ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} 预览上限`,
+    );
+  }
+  if (validated.ext !== "svg" && !detectRasterImageFormat(bytes)) {
+    throw new MangosteenError("invalid_input", `文件 ${validated.name} 不是有效的图片内容`);
+  }
+  const disposition = opts.download ? "attachment" : "inline";
+  return {
+    bytes,
+    mimeType: validated.mimeType,
+    name: validated.name,
+    headers: {
+      "Content-Type": validated.mimeType,
+      "Content-Length": String(bytes.length),
+      "Content-Disposition": `${disposition}; ${contentDispositionFilename(validated.name)}`,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "sandbox",
+      "Cache-Control": "no-store",
+    },
+  };
+}
+
+/**
+ * 安全读取工作区内的图片文件（供项目 Diff 面板与受控相对图片预览使用）：
+ * - 严格限制在 canonical `codeRoot` 目录内，拒绝符号链接和路径穿越；
+ * - 保留精确相对路径字符，仅允许图片扩展名白名单；SVG/位图一律附加 `Content-Security-Policy: sandbox` 与 `nosniff`。
+ */
+export function serveWorktreeImage(
+  codeRoot: string,
+  relPath: string,
+  opts: { download?: boolean } = {},
+): ServedAttachment {
+  const validated = validateExactRelativeImagePath(relPath);
+  if (!fs.existsSync(codeRoot)) {
+    throw new MangosteenError("not_found", "任务工作区不存在");
+  }
+  const root = canonicalRoot(codeRoot);
+  let cursor = root;
+  for (const seg of validated.segments) {
+    if (path.sep === "\\" && seg.includes("\\")) {
+      throw new MangosteenError("invalid_input", "无效的图片路径");
+    }
+    cursor = path.join(cursor, seg);
+    let segStat: fs.Stats;
+    try {
+      segStat = fs.lstatSync(cursor);
+    } catch {
+      throw new MangosteenError("not_found", `未找到图片: ${validated.relPath}`);
+    }
+    if (segStat.isSymbolicLink()) {
+      throw new MangosteenError("symlink_not_allowed", "禁止读取符号链接图片");
+    }
+  }
+  if (!cursor.startsWith(`${root}${path.sep}`)) {
+    throw new MangosteenError("symlink_not_allowed", "目标图片越出任务工作区根目录");
+  }
+  const stat = fs.lstatSync(cursor);
+  if (!stat.isFile()) {
+    throw new MangosteenError("invalid_input", "目标路径不是普通文件");
+  }
+  const realFile = fs.realpathSync(cursor);
+  if (!realFile.startsWith(`${root}${path.sep}`)) {
+    throw new MangosteenError("symlink_not_allowed", "目标图片越出任务工作区根目录");
+  }
+  if (stat.size > MAX_ATTACHMENT_BYTES) {
+    throw new MangosteenError(
+      "payload_too_large",
+      `图片超过 ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} 预览上限`,
+    );
+  }
+  const bytes = fs.readFileSync(cursor);
+  return buildServedImageResponse(validated, bytes, opts);
 }
 

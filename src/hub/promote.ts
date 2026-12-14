@@ -16,7 +16,12 @@ import {
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, canonicalRoot } from "../core/fs.ts";
-import { MAX_ATTACHMENTS_PER_ITEM, type AttachmentMeta, type TaskState } from "../core/types.ts";
+import {
+  MAX_ATTACHMENTS_PER_ITEM,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  type AttachmentMeta,
+  type TaskState,
+} from "../core/types.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "./context_brief.ts";
 
 export interface PromoteGeneralTaskInput {
@@ -34,9 +39,12 @@ export interface PromoteGeneralTaskResult {
   hasSummary: boolean;
 }
 
-function collectExistingSourceAttachments(sourceRoot: string, sourceTask: TaskState): AttachmentMeta[] {
+function collectExistingSourceAttachments(
+  sourceRoot: string,
+  sourceTask: TaskState,
+): { selected: AttachmentMeta[]; skippedCount: number } {
   const dir = taskAttachmentsDir(sourceRoot, sourceTask.id);
-  if (!fs.existsSync(dir)) return [];
+  if (!fs.existsSync(dir)) return { selected: [], skippedCount: 0 };
   const byId = new Map<string, AttachmentMeta>();
   for (const att of sourceTask.attachments) {
     if (!byId.has(att.id)) byId.set(att.id, att);
@@ -46,14 +54,33 @@ function collectExistingSourceAttachments(sourceRoot: string, sourceTask: TaskSt
       if (!byId.has(att.id)) byId.set(att.id, att);
     }
   }
-  const existing: AttachmentMeta[] = [];
+  const available: AttachmentMeta[] = [];
   for (const att of byId.values()) {
     const fullPath = path.join(dir, attachmentFileName(att));
-    if (!fs.existsSync(fullPath)) continue;
-    existing.push(att);
-    if (existing.length >= MAX_ATTACHMENTS_PER_ITEM) break;
+    try {
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      available.push(att);
+    } catch {
+      continue;
+    }
   }
-  return existing;
+  if (available.length === 0) return { selected: [], skippedCount: 0 };
+
+  // Prefer the most recent attachments within both count and total-byte budgets
+  // so image-heavy general conversations stay promotable without failing mid-promotion.
+  const newestFirst = [...available].sort((a, b) => b.addedAt - a.addedAt);
+  const picked: AttachmentMeta[] = [];
+  let totalBytes = 0;
+  for (const att of newestFirst) {
+    if (picked.length >= MAX_ATTACHMENTS_PER_ITEM) break;
+    if (totalBytes + att.size > MAX_ATTACHMENT_TOTAL_BYTES) continue;
+    picked.push(att);
+    totalBytes += att.size;
+  }
+  const pickedIds = new Set(picked.map((a) => a.id));
+  const selected = available.filter((a) => pickedIds.has(a.id));
+  return { selected, skippedCount: available.length - selected.length };
 }
 
 /**
@@ -75,6 +102,8 @@ export async function promoteGeneralTaskToProject(
 
   const sourceTask = readTaskState(sourceBase, input.sourceTaskId);
   const sourcePlan = readTaskPlanMarkdown(sourceBase, input.sourceTaskId);
+  const { selected: sourceAttachments, skippedCount: skippedAttachmentsCount } =
+    collectExistingSourceAttachments(sourceBase, sourceTask);
 
   if (!isProjectInitialized(targetBase)) {
     await initProject(targetBase, { privacyMode: "local" });
@@ -97,7 +126,6 @@ export async function promoteGeneralTaskToProject(
     copiedPlan = true;
   }
 
-  const sourceAttachments = collectExistingSourceAttachments(sourceBase, sourceTask);
   let copiedAttachments: AttachmentMeta[] = [];
   if (sourceAttachments.length > 0) {
     copiedAttachments = copyAttachments(
@@ -139,6 +167,7 @@ export async function promoteGeneralTaskToProject(
   const carryParts: string[] = [];
   if (copiedPlan) carryParts.push("含方案文档 plan.md");
   if (copiedAttachments.length > 0) carryParts.push(`${copiedAttachments.length} 个附件`);
+  if (skippedAttachmentsCount > 0) carryParts.push(`跳过 ${skippedAttachmentsCount} 个超出大小预算的较早附件`);
   if (seededSummary) carryParts.push("讨论交接摘要");
   const detailNote = carryParts.length > 0 ? `（${carryParts.join(" · ")}）` : "";
   await appendTaskMessage(targetBase, created.id, {

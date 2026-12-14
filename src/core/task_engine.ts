@@ -5,6 +5,7 @@ import {
   claimAttachments,
   readAttachmentForServe,
   removeAttachment,
+  storeDirectAttachment,
   taskAttachmentsDir,
   type ServedAttachment,
 } from "./attachments.ts";
@@ -14,8 +15,10 @@ import { isGeneralWorkspace, removeGeneralTaskScratchDir } from "./general_works
 import {
   DEFAULT_PROJECT_AUTOMATION,
   MAX_AGENT_RUNS,
+  MAX_ATTACHMENTS_PER_ITEM,
   MAX_PASTE_BLOCKS,
   MAX_QUEUED_TURNS,
+  MAX_TASK_ATTACHMENTS,
   MAX_TASK_MESSAGES,
   SCHEMA_VERSION,
   type AgentRunRecord,
@@ -993,6 +996,76 @@ export async function claimTaskAttachments(
   return claimed;
 }
 
+export interface GeneratedAttachmentInput {
+  name: string;
+  bytes: Buffer | Uint8Array;
+  caption?: string;
+}
+
+/**
+ * 将 Agent 在本轮生成的受控媒体产物归档到任务附件目录：
+ * - 单条消息最多附带 MAX_ATTACHMENTS_PER_ITEM，任务级累计上限 MAX_TASK_ATTACHMENTS；
+ * - 按 sha256 与任务现有附件去重，确保重复扫描或重试不会膨胀磁盘与元数据。
+ */
+export async function ingestTaskGeneratedAttachments(
+  root: string,
+  taskId: string,
+  inputs: GeneratedAttachmentInput[],
+): Promise<AttachmentMeta[]> {
+  if (inputs.length === 0) return [];
+  const base = canonicalRoot(root);
+  const destDir = taskAttachmentsDir(base, taskId);
+  const ingested: AttachmentMeta[] = [];
+
+  await mutateTask(base, taskId, undefined, (current) => {
+    const nextAttachments = [...current.attachments];
+    const seenIds = new Set(nextAttachments.map((a) => a.id));
+    const batchSeenIds = new Set<string>();
+
+    for (const item of inputs) {
+      if (ingested.length >= MAX_ATTACHMENTS_PER_ITEM) break;
+      try {
+        const stored = storeDirectAttachment(destDir, {
+          name: item.name,
+          bytes: item.bytes,
+          source: "assistant",
+          caption: item.caption,
+          existing: nextAttachments,
+          requireRasterImage: true,
+          allowCreate: nextAttachments.length < MAX_TASK_ATTACHMENTS,
+        });
+        if (!seenIds.has(stored.meta.id)) {
+          seenIds.add(stored.meta.id);
+          nextAttachments.push(stored.meta);
+        } else if (stored.meta.caption) {
+          const idx = nextAttachments.findIndex((a) => a.id === stored.meta.id);
+          if (idx >= 0 && !nextAttachments[idx]!.caption) {
+            nextAttachments[idx] = stored.meta;
+          }
+        }
+        if (!batchSeenIds.has(stored.meta.id)) {
+          batchSeenIds.add(stored.meta.id);
+          ingested.push(stored.meta);
+        }
+      } catch {
+        // 单个非法/超限文件跳过，避免阻断正常回复落盘。
+      }
+    }
+
+    if (nextAttachments.length === current.attachments.length && ingested.every((m) => current.attachments.some((c) => c.id === m.id && c.caption === m.caption))) {
+      return { state: current, preserveUpdatedAt: true };
+    }
+    return {
+      state: {
+        ...current,
+        attachments: nextAttachments,
+      },
+    };
+  });
+
+  return ingested;
+}
+
 export function serveTaskAttachment(root: string, taskId: string, attachmentId: string): ServedAttachment {
   const base = canonicalRoot(root);
   const state = readTaskState(base, taskId);
@@ -1003,7 +1076,15 @@ export function serveTaskAttachment(root: string, taskId: string, attachmentId: 
 export async function deleteTaskAttachment(root: string, taskId: string, attachmentId: string): Promise<TaskState> {
   const base = canonicalRoot(root);
   return mutateTask(base, taskId, undefined, (current) => {
-    const remaining = removeAttachment(taskAttachmentsDir(base, taskId), attachmentId, current.attachments);
+    const referencedByMessages = current.messages.some((m) =>
+      (m.attachments ?? []).some((a) => a.id === attachmentId),
+    );
+    const remaining = removeAttachment(
+      taskAttachmentsDir(base, taskId),
+      attachmentId,
+      current.attachments,
+      { keepFile: referencedByMessages },
+    );
     return {
       state: {
         ...current,

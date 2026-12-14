@@ -12,6 +12,8 @@ export {
   observeCommitChanges,
   observeGitChanges,
   observeIncrementalDiff,
+  readGitCommitFile,
+  type ReadGitCommitFileResult,
 } from "./git/diff.ts";
 export {
   commitFilesInGit,

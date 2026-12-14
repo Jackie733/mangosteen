@@ -423,4 +423,212 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await browser.close();
     }
   });
+
+  runTest("renders Codex gallery & AGY inline generated images, routes general file links to Files tab, previews SVG, and previews project binary image Diff", async () => {
+    const VALID_PNG_BASE64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const VALID_PNG_BYTES = Buffer.from(VALID_PNG_BASE64, "base64");
+
+    const repoRoot = makeTempGitRepo();
+    const { project } = registerHubProject(repoRoot, { name: "MediaRepo", activate: false });
+
+    const mediaDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          if (options.prompt.includes("新增项目素材")) {
+            // Write a > 64 KiB valid PNG so git/diff.ts classifies this untracked file as `omitted`!
+            const heroPath = path.join(options.cwd, "hero.png");
+            const largePng = Buffer.concat([VALID_PNG_BYTES, Buffer.alloc(72 * 1024, 0x00)]);
+            fs.writeFileSync(heroPath, largePng);
+            options.onReplyText("已将 `hero.png` 写入项目仓库。");
+            return { exitCode: 0 };
+          }
+          if (options.prompt.includes("生成太阳")) {
+            const sunPath = path.join(options.cwd, "sun.png");
+            fs.writeFileSync(sunPath, VALID_PNG_BYTES);
+            options.onReplyText(
+              `太阳图片已生成！\n\n![太阳](${sunPath})\n\n外链图：[![太阳徽章](${sunPath})](https://example.com/sun)\n\n文件：[sun.png](file://${sunPath})`,
+            );
+            return { exitCode: 0 };
+          }
+          if (options.prompt.includes("生成月亮")) {
+            options.onGeneratedMedia?.({
+              base64Data: VALID_PNG_BASE64,
+              fileName: "moon.png",
+              caption: "写实风格的满月",
+              origin: "codex_image_gen",
+            });
+            fs.writeFileSync(path.join(options.cwd, "aaa.txt"), "first file alphabetically\n", "utf8");
+            fs.mkdirSync(path.join(options.cwd, "reports"), { recursive: true });
+            fs.writeFileSync(path.join(options.cwd, "reports", "chart.png"), VALID_PNG_BYTES);
+            fs.writeFileSync(
+              path.join(options.cwd, "reports", "readme.md"),
+              "# 月亮报告\n\n![月相图](chart.png)\n",
+              "utf8",
+            );
+            fs.writeFileSync(
+              path.join(options.cwd, "diagram.svg"),
+              '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="14" fill="#f59e0b"/></svg>',
+              "utf8",
+            );
+            options.onReplyText("生成好了，一轮满月 🌕。详见 [reports/readme.md](reports/readme.md)。");
+            return { exitCode: 0 };
+          }
+          options.onReplyText("收到。");
+          return { exitCode: 0 };
+        })();
+        return {
+          driverId: "headless_cli",
+          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([mediaDriver]),
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    const failedApiStatuses: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+      page.on("response", (res) => {
+        if (res.url().includes("/api/") && res.status() >= 400) {
+          failedApiStatuses.push(`${res.status()} ${res.url()}`);
+        }
+      });
+
+      await page.goto(`${server.url}?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`, {
+        waitUntil: "networkidle0",
+      });
+      await page.waitForSelector('[data-testid="composer-input"]');
+
+      // 1. Codex-style generated image (no markdown img) renders in assistant gallery + opens lightbox + reuse into Composer.
+      await page.type('[data-testid="composer-input"]', "给我生成月亮图片");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="assistant-attachment-gallery"] img', { timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector<HTMLImageElement>('[data-testid="assistant-attachment-gallery"] img');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      }, { timeout: 10_000 });
+
+      // Click image opens Lightbox.
+      await page.click('[data-testid="assistant-attachment-gallery"] [data-testid="attachment-image"]');
+      await page.waitForSelector('[data-testid="attachment-lightbox"]', { timeout: 10_000 });
+      await page.click('[data-testid="lightbox-close"]');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="attachment-lightbox"]'), { timeout: 10_000 });
+
+      // Click "继续编辑" stages the generated image back into Composer attachments.
+      await page.click('[data-testid="assistant-attachment-gallery"] [data-testid^="reuse-attachment-"]');
+      await page.waitForSelector('[data-testid="composer-dock"] [data-testid="attachment-image"]', { timeout: 10_000 });
+
+      // 2. Clicking [reports/readme.md](reports/readme.md) opens Files tab directly on reports/readme.md
+      //    (not overwritten by aaa.txt!) and resolves ![月相图](chart.png) relative to reports/!
+      await page.click('[data-file-link="reports/readme.md"]');
+      await page.waitForSelector('[data-testid="scratch-files-tab"]', { timeout: 10_000 });
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="scratch-file-preview"]')?.textContent ?? "").includes("月亮报告"),
+        { timeout: 10_000 },
+      );
+      await page.waitForFunction(() => {
+        const img = document.querySelector<HTMLImageElement>('[data-testid="scratch-file-preview"] img');
+        return Boolean(img && img.complete && img.naturalWidth > 0 && img.src.includes("reports%2Fchart.png"));
+      }, { timeout: 10_000 });
+
+      // 3. Select diagram.svg in ScratchFilesTab -> defaults to image preview, toggles to source.
+      await page.click('[data-testid="scratch-file-row-diagram.svg"] button');
+      await page.waitForFunction(() => {
+        const img = document.querySelector<HTMLImageElement>('[data-testid="scratch-file-preview"] img');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      }, { timeout: 10_000 });
+      const clickedSource = await page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="scratch-file-preview"] button'));
+        const srcBtn = btns.find((b) => (b.textContent ?? "").trim() === "源码");
+        if (!srcBtn) return false;
+        srcBtn.click();
+        return true;
+      });
+      expect(clickedSource).toBe(true);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="scratch-file-preview"] pre')?.textContent ?? "").includes("<svg"),
+        { timeout: 10_000 },
+      );
+
+      // 4. AGY-style Markdown inline local image + file:// link renders inline (not duplicated in gallery).
+      await page.click('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "给我生成太阳图片");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="markdown-inline-image"] img', { timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector<HTMLImageElement>('[data-testid="markdown-inline-image"] img');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      }, { timeout: 10_000 });
+      // Verify linked image [![太阳徽章](...)](https://example.com/sun) renders non-interactive img inside <a> (no nested <button>).
+      const linkedImageCheck = await page.evaluate(() => {
+        const linked = document.querySelector<HTMLImageElement>('a[href="https://example.com/sun"] [data-testid="markdown-linked-image"]');
+        const nestedButton = document.querySelector('a[href="https://example.com/sun"] button');
+        return {
+          loaded: Boolean(linked && linked.complete && linked.naturalWidth > 0),
+          hasNestedButton: Boolean(nestedButton),
+        };
+      });
+      expect(linkedImageCheck).toEqual({ loaded: true, hasNestedButton: false });
+      // Verify the second assistant message has no duplicate gallery below it.
+      const galleriesCount = await page.$$eval('[data-testid="assistant-attachment-gallery"]', (els) => els.length);
+      expect(galleriesCount).toBe(1);
+
+      // 5. Project task binary PNG image Diff renders TaskDiffView image preview cleanly.
+      await page.goto(`${server.url}?project=${encodeURIComponent(project.id)}`, {
+        waitUntil: "networkidle0",
+      });
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "新增项目素材");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForFunction(
+        () => (document.body.textContent ?? "").includes("已将 hero.png 写入项目仓库"),
+        { timeout: 10_000 },
+      );
+      await page.waitForSelector('[data-testid="header-diff-pill"]', { timeout: 10_000 });
+      await page.click('[data-testid="header-diff-pill"]');
+      await page.waitForSelector('[data-testid="task-diff-image-preview"] img', { timeout: 10_000 });
+      await page.waitForFunction(() => {
+        const img = document.querySelector<HTMLImageElement>('[data-testid="task-diff-image-preview"] img');
+        return Boolean(img && img.complete && img.naturalWidth > 0);
+      }, { timeout: 10_000 });
+
+      expect(pageErrors).toEqual([]);
+      expect(failedApiStatuses).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
 });

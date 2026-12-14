@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -9,17 +9,21 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import type {
-  ReviewFinding,
-  TaskMessage,
-  TaskPasteBlock,
+import {
+  GENERAL_WORKSPACE_ID,
+  type AttachmentMeta,
+  type ReviewFinding,
+  type TaskMessage,
+  type TaskPasteBlock,
 } from "../../../core/types.ts";
-import { taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
+import { api, taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { resolveLiveReplyText } from "../../lib/toolShape.ts";
 import { cn } from "../../lib/utils.ts";
+import { useDraftStore } from "../../stores/draftStore.ts";
 import { useStreamStore, type PipelinePhaseInfo } from "../../stores/streamStore.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -29,7 +33,8 @@ import { Spinner } from "../ui/spinner.tsx";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
 import { ChatTypingIndicator } from "./ChatTypingIndicator.tsx";
 import { ExecutionSteps } from "./ExecutionSteps.tsx";
-import { MarkdownContent } from "./MarkdownContent.tsx";
+import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
+import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
 import { ReviewFindingsList } from "./ReviewFindingsList.tsx";
 
 function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string }) {
@@ -226,6 +231,31 @@ export function MessageFeed({
   taskClosed?: boolean;
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
 }) {
+  const addAttachments = useDraftStore((s) => s.addAttachments);
+  const showToast = useUiStore((s) => s.showToast);
+  const isGeneral = projectId === GENERAL_WORKSPACE_ID;
+
+  const handleReuseAttachment = useCallback(
+    async (meta: AttachmentMeta) => {
+      if (!taskId || taskClosed) return;
+      try {
+        const res = await fetch(taskAttachmentUrl(taskId, meta.id, projectId), { credentials: "same-origin" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        const file = new File([blob], meta.name, { type: meta.mimeType || blob.type || "image/png" });
+        const uploaded = await api.uploadFiles([file]);
+        if (uploaded.attachments.length > 0) {
+          addAttachments(taskId, uploaded.attachments);
+          document.getElementById("mgs-composer-input")?.focus();
+          showToast(`已将 ${meta.name} 添加到输入框，可直接继续修改`, "info");
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? `引用图片失败：${err.message}` : "引用图片失败", "error");
+      }
+    },
+    [addAttachments, projectId, showToast, taskClosed, taskId],
+  );
+
   const lastStepsMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]!;
@@ -455,7 +485,9 @@ export function MessageFeed({
             );
           }
 
-          // Assistant reply: borderless document flow + compact folded steps summary line
+          // Assistant reply: borderless document flow + compact folded steps summary line + inline/gallery generated media
+          const embeddedIds = extractEmbeddedAttachmentIds(msg.text);
+          const unreferencedAttachments = (msg.attachments ?? []).filter((a) => !embeddedIds.has(a.id));
           return (
             <div key={msg.id} className="min-w-0" data-testid={`msg-assistant-${msg.id}`}>
               {msg.harness && (
@@ -479,7 +511,25 @@ export function MessageFeed({
                   defaultExpanded={!isLiveRunning && msg.id === lastStepsMsgId}
                 />
               )}
-              <MarkdownContent content={msg.text} />
+              <MarkdownMediaProvider
+                value={{
+                  projectId,
+                  taskId,
+                  isGeneral,
+                  attachments: msg.attachments,
+                  ...(taskClosed ? {} : { onReuseAttachment: (meta) => void handleReuseAttachment(meta) }),
+                }}
+              >
+                <MarkdownContent content={msg.text} />
+              </MarkdownMediaProvider>
+              {unreferencedAttachments.length > 0 && (
+                <AttachmentPreview
+                  attachments={unreferencedAttachments}
+                  urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
+                  variant="gallery"
+                  onReuseImage={taskClosed ? undefined : (meta) => void handleReuseAttachment(meta)}
+                />
+              )}
             </div>
           );
         })}

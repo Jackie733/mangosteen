@@ -6,16 +6,18 @@ import {
   FilePenLine,
   FileText,
   Globe,
+  Image as ImageIcon,
   Search,
   Sparkles,
   Terminal,
   Wrench,
   XCircle,
 } from "lucide-react";
-import type {
-  RunToolCategory,
-  RunTraceEvent,
-  TaskMessageStepSummary,
+import {
+  GENERAL_WORKSPACE_ID,
+  type RunToolCategory,
+  type RunTraceEvent,
+  type TaskMessageStepSummary,
 } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { inferToolShape } from "../../lib/toolShape.ts";
@@ -92,6 +94,8 @@ export function getStepCategoryLabel(step: ExecutionStepItem): string {
       return "MCP";
     case "subagent":
       return "子代理";
+    case "media":
+      return "图像";
     default:
       return "工具";
   }
@@ -256,6 +260,8 @@ function StepIcon({ step }: { step: ExecutionStepItem }) {
       return <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
     case "web":
       return <Globe aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+    case "media":
+      return <ImageIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand/85" />;
     default:
       return <Wrench aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
   }
@@ -271,6 +277,9 @@ function StepRow({
   onToggle: () => void;
 }) {
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
+  const isGeneralWorkspace = useUiStore((s) => s.activeProjectId === GENERAL_WORKSPACE_ID);
+  const filePanelTab = isGeneralWorkspace ? "files" : "diff";
+  const filePanelTitle = isGeneralWorkspace ? "在右侧文件面板查看" : "在右侧 Diff 面板查看";
   const [showFullOutput, setShowFullOutput] = useState(false);
   const shape = useMemo(() => inferToolShape(step), [step]);
   const hasDetail = Boolean(
@@ -417,9 +426,9 @@ function StepRow({
                 {shape.filePath ? (
                   <button
                     type="button"
-                    onClick={() => showRightPanelTab("diff")}
+                    onClick={() => showRightPanelTab(filePanelTab)}
                     className="console-link min-w-0 truncate font-mono"
-                    title="在右侧 Diff 面板查看"
+                    title={filePanelTitle}
                   >
                     {shape.filePath}
                   </button>
@@ -464,9 +473,9 @@ function StepRow({
                 {shape.filePath ? (
                   <button
                     type="button"
-                    onClick={() => showRightPanelTab("diff")}
+                    onClick={() => showRightPanelTab(filePanelTab)}
                     className="console-link min-w-0 truncate font-mono"
-                    title="在右侧 Diff 面板查看"
+                    title={filePanelTitle}
                   >
                     {shape.filePath}
                   </button>

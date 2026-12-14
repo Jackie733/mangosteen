@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { attachmentFileName, taskAttachmentsDir } from "../core/attachments.ts";
 import {
   ensureTaskWorktreeMounted,
   getTaskDiff,
@@ -21,6 +22,7 @@ import { resolveEffectiveOutputLanguage } from "../core/language.ts";
 import {
   MAX_HANDOFF_BYTES,
   type AgentAction,
+  type AttachmentMeta,
   type DeliverySuggestResponse,
   type DriverCapabilities,
   type ElicitationResponsePayload,
@@ -40,7 +42,9 @@ import {
   type WorkspaceSignalSummary,
 } from "./context_brief.ts";
 import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "./drivers/registry.ts";
+import type { DriverInputAttachment } from "./drivers/types.ts";
 import { ElicitationBroker } from "./elicitation_broker.ts";
+import { snapshotTrustedRunImages } from "./media_ingest.ts";
 import { DeliverySummarizer } from "./executor/delivery_summarizer.ts";
 import { PostRunPipeline } from "./executor/post_run_pipeline.ts";
 import { RunSupervisor } from "./executor/run_supervisor.ts";
@@ -676,6 +680,49 @@ export class HubExecutor {
     const modelSpec = resolveModelSpec(target.harness, target.model, harnesses);
     const startedAt = Date.now();
 
+    const attDir = taskAttachmentsDir(base, opts.taskId);
+    const resolveInputAttachments = (metas: AttachmentMeta[]): DriverInputAttachment[] => {
+      const resolved: DriverInputAttachment[] = [];
+      const seen = new Set<string>();
+      for (const att of metas) {
+        if (seen.has(att.id)) continue;
+        seen.add(att.id);
+        const absPath = path.join(attDir, attachmentFileName(att));
+        if (fs.existsSync(absPath)) {
+          resolved.push({
+            id: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            path: absPath,
+          });
+        }
+      }
+      return resolved;
+    };
+    const isConversationalAction = opts.action === "turn" || opts.action === "plan" || opts.action === "heal";
+    const freshInputMetas = isConversationalAction
+      ? [
+          ...(opts.attachments ?? []),
+          ...task.attachments.filter((a) => a.source !== "assistant").slice(-6),
+        ]
+      : [];
+    const inputAttachments = isConversationalAction
+      ? resolveInputAttachments(handoffMode === "native_resume" ? [...(opts.attachments ?? [])] : freshInputMetas)
+      : [];
+    const fallbackInputAttachments =
+      isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
+        ? resolveInputAttachments(freshInputMetas)
+        : undefined;
+    const extraDirs = fs.existsSync(attDir) ? [attDir] : [];
+    const preRunImageSnapshot = isConversationalAction
+      ? snapshotTrustedRunImages({
+          harness: target.harness,
+          codeRoot,
+          isGeneral,
+          existingSessionId: canResume ? existingCursor?.sessionId : undefined,
+        })
+      : undefined;
+
     const launched = await this.supervisor.launchRun({
       base,
       taskId: opts.taskId,
@@ -689,6 +736,9 @@ export class HubExecutor {
       harnesses,
       prompt,
       fallbackFreshPrompt,
+      inputAttachments,
+      fallbackInputAttachments,
+      extraDirs,
       canResume,
       existingCursor,
       handoffMode,
@@ -717,6 +767,7 @@ export class HubExecutor {
       codeTreeBefore,
       headBefore,
       workspaceBefore,
+      preRunImageSnapshot,
       quotaPool: quotaInfo.quotaPool,
       billingMode: quotaInfo.billingMode,
       modelSpec,

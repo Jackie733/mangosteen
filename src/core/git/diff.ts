@@ -541,3 +541,91 @@ export async function observeCommitChanges(
     },
   };
 }
+
+export type ReadGitCommitFileResult =
+  | { kind: "ok"; bytes: Buffer }
+  | { kind: "commit_missing" }
+  | { kind: "not_found" }
+  | { kind: "symlink" }
+  | { kind: "not_file" }
+  | { kind: "too_large"; size: number };
+
+/**
+ * Reads an exact blob from a specific Git commit (used by task Diff image preview when
+ * the task worktree has already been cleaned up and Diff displays the delivered commit).
+ * Rejects symlinks (`120000`), non-blobs, paths escaping a monorepo project subdir, and oversized objects.
+ */
+export async function readGitCommitFile(
+  root: string,
+  commitHash: string,
+  relPath: string,
+  maxBytes: number,
+): Promise<ReadGitCommitFileResult> {
+  const base = canonicalRoot(root);
+  const normalized = commitHash.trim();
+  if (!normalized || !/^[0-9a-f]{7,64}$/i.test(normalized)) {
+    return { kind: "commit_missing" };
+  }
+  const verifyRes = await execGit(base, ["rev-parse", "--verify", `${normalized}^{commit}`]);
+  if (verifyRes.code !== 0) {
+    return { kind: "commit_missing" };
+  }
+  const resolvedHash = verifyRes.stdout.toString("utf8").trim();
+  const gitRoot = await resolveGitToplevel(base);
+  const subRel = path.relative(gitRoot, base).split(path.sep).join("/");
+  const hasSubPrefix = Boolean(subRel && subRel !== "." && !subRel.startsWith(".."));
+  const lookupPath = hasSubPrefix
+    ? relPath.startsWith(`${subRel}/`)
+      ? relPath
+      : `${subRel}/${relPath}`
+    : relPath;
+
+  const treeRes = await execGit(gitRoot, ["ls-tree", "-z", "-l", resolvedHash, "--", lookupPath]);
+  if (treeRes.code !== 0 || treeRes.stdout.length === 0) {
+    return { kind: "not_found" };
+  }
+
+  const records = treeRes.stdout.toString("utf8").split("\0").filter(Boolean);
+  let matchedMeta: string | null = null;
+  for (const record of records) {
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx < 0) continue;
+    const entryPath = record.slice(tabIdx + 1);
+    if (entryPath === lookupPath) {
+      matchedMeta = record.slice(0, tabIdx);
+      break;
+    }
+  }
+  if (!matchedMeta) {
+    return { kind: "not_found" };
+  }
+
+  const parts = matchedMeta.trim().split(/\s+/);
+  const mode = parts[0] ?? "";
+  const type = parts[1] ?? "";
+  const objectHash = parts[2] ?? "";
+  const sizeStr = parts[3] ?? "";
+
+  if (mode === "120000") {
+    return { kind: "symlink" };
+  }
+  if (type !== "blob" || !/^[0-9a-f]{40,64}$/i.test(objectHash)) {
+    return { kind: "not_file" };
+  }
+  const size = Number(sizeStr);
+  if (!Number.isFinite(size) || size < 0) {
+    return { kind: "not_file" };
+  }
+  if (size > maxBytes) {
+    return { kind: "too_large", size };
+  }
+
+  const blobRes = await execGit(gitRoot, ["cat-file", "blob", objectHash]);
+  if (blobRes.code !== 0) {
+    return { kind: "not_found" };
+  }
+  if (blobRes.stdout.length > maxBytes) {
+    return { kind: "too_large", size: blobRes.stdout.length };
+  }
+  return { kind: "ok", bytes: blobRes.stdout };
+}

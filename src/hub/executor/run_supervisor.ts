@@ -32,9 +32,10 @@ import {
 } from "../../core/types.ts";
 import { createRunApprovalPolicy } from "../approval_policy.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
-import type { HarnessRunDriver, RunPermissionPolicy } from "../drivers/types.ts";
+import type { DriverInputAttachment, HarnessRunDriver, RunPermissionPolicy } from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { buildHarnessCommand, buildHarnessIsolationEnv, buildHarnessSessionEnv } from "../harness_cmd.ts";
+import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
 import { buildAgentGitGuardEnv, wrapSpawnWithOsSandbox } from "../sandbox_guard.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
@@ -65,6 +66,9 @@ export interface LaunchRunInput {
   harnesses: HarnessInfo[];
   prompt: string;
   fallbackFreshPrompt?: string;
+  inputAttachments?: DriverInputAttachment[];
+  fallbackInputAttachments?: DriverInputAttachment[];
+  extraDirs?: string[];
   canResume: boolean;
   existingCursor?: ProviderSessionCursor;
   handoffMode: RunHandoffMode;
@@ -89,6 +93,7 @@ export interface LaunchedRunContext {
   readRuntimeOutputs: () => {
     capturedSessionId: string | undefined;
     replyParts: string[];
+    capturedMedia: CapturedGeneratedMedia[];
     authoritativeUsage: RunTokenUsage | undefined;
     authoritativeTurnsCount: number | undefined;
     spawnErrorMsg: string | undefined;
@@ -494,6 +499,7 @@ export class RunSupervisor {
       nativeSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
       harnesses: input.harnesses,
       structuredJson: true,
+      ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
     });
 
     const resolveCtx = {
@@ -700,6 +706,7 @@ export class RunSupervisor {
       let lastActivityAt = Date.now();
       let capturedSessionId: string | undefined = input.canResume ? input.existingCursor?.sessionId : undefined;
       const replyParts: string[] = [];
+      const capturedMedia: CapturedGeneratedMedia[] = [];
       let authoritativeUsage: RunTokenUsage | undefined;
       let authoritativeTurnsCount: number | undefined;
       let spawnErrorMsg: string | undefined;
@@ -734,6 +741,12 @@ export class RunSupervisor {
         cwd: input.codeRoot,
         prompt: input.prompt,
         ...(input.fallbackFreshPrompt ? { fallbackFreshPrompt: input.fallbackFreshPrompt } : {}),
+        ...(input.inputAttachments && input.inputAttachments.length > 0
+          ? { inputAttachments: input.inputAttachments }
+          : {}),
+        ...(input.fallbackInputAttachments && input.fallbackInputAttachments.length > 0
+          ? { fallbackInputAttachments: input.fallbackInputAttachments }
+          : {}),
         harness: input.target.harness,
         model: input.target.model,
         reasoningEffort: input.target.reasoningEffort,
@@ -770,6 +783,15 @@ export class RunSupervisor {
         },
         onReplyText: (text) => {
           if (text.trim()) replyParts.push(text.trim());
+        },
+        onReplaceReplyText: (text) => {
+          const clean = text.trim();
+          if (!clean) return;
+          replyParts.length = 0;
+          replyParts.push(clean);
+        },
+        onGeneratedMedia: (media) => {
+          capturedMedia.push(media);
         },
         onDisplayText: (text) => {
           appendLog(text);
@@ -811,6 +833,7 @@ export class RunSupervisor {
         readRuntimeOutputs: () => ({
           capturedSessionId,
           replyParts,
+          capturedMedia,
           authoritativeUsage,
           authoritativeTurnsCount,
           spawnErrorMsg,

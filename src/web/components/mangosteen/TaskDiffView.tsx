@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Download,
   FileDiff,
   MessageSquarePlus,
   RefreshCw,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChangedFile, GitObservation, TaskDiffStats } from "../../../core/types.ts";
+import { taskDiffImageUrl } from "../../api.ts";
 import type { DiffLineComment } from "../../lib/diffComments.ts";
 import {
   DIFF_LINE_WINDOW,
@@ -32,7 +34,75 @@ import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 import { Toggle } from "../ui/toggle.tsx";
+import { ImageLightbox, type LightboxImageItem } from "./AttachmentPreview.tsx";
 import type { DiffFileTarget } from "./MangosteenWorkspace.tsx";
+
+const DIFF_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+
+function DiffBinaryImagePreview({
+  projectId,
+  taskId,
+  filePath,
+  version,
+  fallbackLabel = "二进制文件，无法预览文本差异",
+}: {
+  projectId: string | null | undefined;
+  taskId: string;
+  filePath: string;
+  version?: string | null;
+  fallbackLabel?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [filePath, version]);
+
+  if (failed) {
+    return <div className="task-diff-status">{fallbackLabel}</div>;
+  }
+
+  const name = filePath.split("/").pop() ?? filePath;
+  const src = taskDiffImageUrl(taskId, filePath, { v: version ?? undefined }, projectId);
+  const downloadHref = taskDiffImageUrl(taskId, filePath, { download: true }, projectId);
+  const lightboxItems: LightboxImageItem[] = [{ id: filePath, name, src, downloadHref }];
+
+  return (
+    <div className="flex flex-col items-center gap-3 p-4" data-testid="task-diff-image-preview">
+      <button
+        type="button"
+        aria-label={`放大预览 ${name}`}
+        title="点击放大预览"
+        onClick={() => setLightboxOpen(true)}
+        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-border/65 bg-muted/25 p-2 shadow-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      >
+        <img
+          src={src}
+          alt={name}
+          onError={() => setFailed(true)}
+          className="max-h-96 max-w-full rounded object-contain"
+        />
+      </button>
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <span className="font-mono">{filePath}</span>
+        <Button
+          size="xs"
+          variant="outline"
+          render={<a href={downloadHref} download={name} />}
+        >
+          <Download aria-hidden="true" className="size-3" />
+          <span>下载图片</span>
+        </Button>
+      </div>
+      <ImageLightbox
+        images={lightboxItems}
+        activeId={lightboxOpen ? filePath : null}
+        onActiveIdChange={(id) => setLightboxOpen(Boolean(id))}
+      />
+    </div>
+  );
+}
 
 const emptyFiles: ChangedFile[] = [];
 
@@ -314,6 +384,8 @@ function PatchLines({
 }
 
 export function TaskDiffView({
+  projectId,
+  taskId,
   observation,
   stats,
   request,
@@ -332,6 +404,8 @@ export function TaskDiffView({
   delivery,
   signals,
 }: {
+  projectId?: string | null;
+  taskId?: string | null;
   observation: GitObservation | undefined;
   stats: TaskDiffStats;
   request: { loading: boolean; fetching: boolean; failed: boolean; refresh: () => void };
@@ -440,12 +514,23 @@ export function TaskDiffView({
   } else if (observation?.diffStatus === "unavailable") {
     isStatusBlock = true;
     content = observation.diffReason ?? "当前无法生成 Diff";
-  } else if (patch?.kind === "binary") {
-    isStatusBlock = true;
-    content = "二进制文件，无法预览文本差异";
-  } else if (patch?.kind === "omitted") {
-    isStatusBlock = true;
-    content = "文件内容已省略，无法预览文本差异";
+  } else if (patch?.kind === "binary" || patch?.kind === "omitted") {
+    const fallbackLabel =
+      patch.kind === "omitted" ? "文件内容已省略，无法预览文本差异" : "二进制文件，无法预览文本差异";
+    if (file && taskId && file.status !== "D" && DIFF_IMAGE_EXT_RE.test(file.path)) {
+      content = (
+        <DiffBinaryImagePreview
+          projectId={projectId}
+          taskId={taskId}
+          filePath={file.path}
+          version={observation?.fingerprint}
+          fallbackLabel={fallbackLabel}
+        />
+      );
+    } else {
+      isStatusBlock = true;
+      content = fallbackLabel;
+    }
   } else if (patch?.kind === "text" && file) {
     const fileComments = diffComments.filter((c) => c.path === file.path);
     content = (

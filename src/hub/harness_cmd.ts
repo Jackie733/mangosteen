@@ -250,6 +250,8 @@ export function buildHarnessCommand(
     structuredJson?: boolean;
     /** Defaults to true: inject harness-specific global skill/hook isolation flags where supported. */
     isolateGlobalConfig?: boolean;
+    /** Additional readable workspace directories (e.g. task attachments dir for AGY `--add-dir`). */
+    extraDirs?: string[];
   },
 ): BuiltCommand {
   const info = ctx.harnesses.find((h) => h.id === target.harness);
@@ -373,6 +375,12 @@ export function buildHarnessCommand(
 
       const modeFlags = usePlanMode ? ["--mode", "plan"] : [];
       const permissionFlags = usePlanMode ? [] : ["--dangerously-skip-permissions"];
+      const addDirFlags: string[] = [];
+      for (const dir of Array.from(new Set(ctx.extraDirs ?? []))) {
+        if (dir && fs.existsSync(dir)) {
+          addDirFlags.push("--add-dir", dir);
+        }
+      }
       const args = [
         "-p",
         ctx.prompt,
@@ -380,6 +388,7 @@ export function buildHarnessCommand(
         ...modeFlags,
         ...permissionFlags,
         ...isolationFlags,
+        ...addDirFlags,
         ...(resolvedModel && resolvedModel !== "default" ? ["--model", resolvedModel] : []),
         ...(resolvedEffort ? ["--effort", resolvedEffort] : []),
         ...(effectiveSessionId ? ["--conversation", effectiveSessionId] : []),

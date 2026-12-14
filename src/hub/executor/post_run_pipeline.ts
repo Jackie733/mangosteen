@@ -15,6 +15,7 @@ import {
   DEFAULT_PROJECT_AUTOMATION,
   MAX_RUN_LOG_BYTES,
   type AgentRunRecord,
+  type AttachmentMeta,
   type ModelTarget,
   type ProjectMetadata,
   type RunBillingMode,
@@ -27,6 +28,7 @@ import { buildLivingHandoffMarkdown, type WorkspaceSignalSummary } from "../cont
 import { shouldFallbackToHeadless } from "../drivers/headless_driver.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { isSessionExpiredError } from "../harness_cmd.ts";
+import { collectAndIngestRunMedia, type PreRunImageSnapshot } from "../media_ingest.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
 import { parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
 import { classifyRateLimitOrQuotaError } from "../routing.ts";
@@ -54,6 +56,7 @@ export interface AttachCompletionInput {
   codeTreeBefore: string | null;
   headBefore: string | null;
   workspaceBefore?: WorkspaceSignalSummary;
+  preRunImageSnapshot?: PreRunImageSnapshot;
   quotaPool: string;
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
@@ -94,6 +97,7 @@ export class PostRunPipeline {
       codeTreeBefore,
       headBefore,
       workspaceBefore,
+      preRunImageSnapshot,
       quotaPool,
       billingMode,
       modelSpec,
@@ -111,7 +115,7 @@ export class PostRunPipeline {
         this.deps.elicitationBroker.clearRun(runId);
         handle.lockLease?.release();
 
-        const { capturedSessionId, replyParts, authoritativeUsage, authoritativeTurnsCount, spawnErrorMsg } =
+        const { capturedSessionId, replyParts, capturedMedia, authoritativeUsage, authoritativeTurnsCount, spawnErrorMsg } =
           readRuntimeOutputs();
         const endedAt = Date.now();
         const durationMs = Math.max(0, endedAt - startedAt);
@@ -177,6 +181,7 @@ export class PostRunPipeline {
               isTurnOrHeal &&
               !codeChanged &&
               rawReplyText === "" &&
+              capturedMedia.length === 0 &&
               (preMetrics.toolCallsCount ?? 0) === 0 &&
               ((preUsage && preUsage.outputTokens <= 8 && (preUsage.inputTokens > 0 || prePeakCtx > 0)) ||
                 (preCtxWin && prePeakCtx >= preCtxWin * 0.85)),
@@ -397,15 +402,38 @@ export class PostRunPipeline {
               });
             }
           } else {
+            let persistedReplyText = finalReply;
+            let persistedAttachments: AttachmentMeta[] | undefined;
+            try {
+              const ingested = await collectAndIngestRunMedia({
+                projectRoot: base,
+                taskId: opts.taskId,
+                codeRoot: handle.codeRoot,
+                isGeneral,
+                harness: target.harness,
+                sessionId: capturedSessionId,
+                startedAt,
+                replyText: finalReply,
+                capturedMedia,
+                preRunSnapshot: preRunImageSnapshot,
+              });
+              persistedReplyText = ingested.rewrittenReplyText;
+              if (ingested.attachments.length > 0) {
+                persistedAttachments = ingested.attachments;
+              }
+            } catch {
+              // Best-effort media ingestion must never block persisting the assistant reply.
+            }
             const { message } = await appendTaskMessage(base, opts.taskId, {
               role: "assistant",
-              text: finalReply,
+              text: persistedReplyText,
               mode: opts.mode,
               runId,
               harness: target.harness,
               model: target.model,
               effectiveModel: handle.effectiveModel,
               modelFallback: handle.modelFallback,
+              ...(persistedAttachments ? { attachments: persistedAttachments } : {}),
               stepsSummary,
             });
             latestMessageId = message.id;

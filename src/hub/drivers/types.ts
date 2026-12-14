@@ -10,6 +10,7 @@ import type {
 import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput } from "../elicitation_broker.ts";
 import type { BuiltCommand } from "../harness_cmd.ts";
+import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { PartialTraceEvent } from "../stream_adapters.ts";
 import type { DiscoveredModel, HarnessInfo, ModelTarget } from "../types.ts";
 
@@ -60,12 +61,23 @@ export interface DriverAuthoritativeTotals {
   turnsCount?: number;
 }
 
+export interface DriverInputAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  path: string;
+}
+
 export interface DriverAttachOptions {
   harness: HarnessId;
   cwd: string;
   prompt: string;
   /** Complete fresh-handoff prompt to send if protocol resume fails and transparently starts a new session. */
   fallbackFreshPrompt?: string;
+  /** Resolved local paths for attachments included in this turn (enables native multimodal input). */
+  inputAttachments?: DriverInputAttachment[];
+  /** Inherited attachment paths to send if protocol resume fails and falls back to `fallbackFreshPrompt`. */
+  fallbackInputAttachments?: DriverInputAttachment[];
   model: string;
   reasoningEffort?: ModelTarget["reasoningEffort"];
   resumedSessionId?: string;
@@ -84,6 +96,10 @@ export interface DriverAttachOptions {
   onContextUsage?(update: { contextTokens?: number; usage?: RunTokenUsage }): void;
   onAuthoritativeTotals(totals: DriverAuthoritativeTotals): void;
   onReplyText(text: string): void;
+  /** Optional authoritative reply replacement (e.g. after filtering pre-tool/subagent filler). */
+  onReplaceReplyText?(text: string): void;
+  /** Protocol-native generated media (e.g. Codex imageGeneration item). */
+  onGeneratedMedia?(media: CapturedGeneratedMedia): void;
   onDisplayText(text: string): void;
   onWarning(line: string): void;
   onEffectiveModel?(update: { model?: string; fallback?: boolean }): void;

@@ -1,3 +1,4 @@
+import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import {
   MAX_TOOL_INPUT_BYTES,
   MAX_TOOL_OUTPUT_BYTES,
@@ -40,6 +41,10 @@ export interface AdapterLineResult {
   events: PartialTraceEvent[];
   displayText: string;
   replyText: string | null;
+  /** Optional authoritative reply text that replaces accumulated intermediate commentary chunks. */
+  authoritativeReplyText?: string;
+  /** Optional generated media captured natively from structured protocol items. */
+  generatedMedia?: CapturedGeneratedMedia[];
   /** Optional incremental streaming text delta (ephemeral UI streaming, not persisted per-token). */
   textDelta?: string;
   /** Optional incremental streaming thinking delta (ephemeral UI streaming). */

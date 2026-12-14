@@ -558,4 +558,284 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
       totalTokens: 3850,
     });
   });
+
+  test("prevents AGY resumed conversation token double-counting, preserves media category on completion, and strips transitional filler", () => {
+    const adapter = createHarnessStreamAdapter("agy", "gemini-4-neon", true, { isResumed: true });
+
+    adapter.feedLine(
+      JSON.stringify({
+        event: "init",
+        conversation_id: "agy-conv-resume",
+        init: { model: "gemini-4-neon-medium" },
+      }),
+    );
+
+    // Step 1: planner invokes image-generator subagent (no user-facing text).
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-resume",
+          step_index: 4,
+          state: "DONE",
+          step_type: "agent_response",
+          duration_seconds: 5.8,
+          usage: { input_tokens: 2609, cache_read_tokens: 7608, output_tokens: 337, thinking_tokens: 202 },
+        },
+      }),
+    );
+
+    // Step 2: generic/subagent step captured as a subagent tool call.
+    const subStart = adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-resume",
+          step_index: 5,
+          state: "ACTIVE",
+          step_type: "generic",
+          tool_name: "invoke_subagent",
+          tool_info: { name: "invoke_subagent", parameters: { TypeName: "image-generator" } },
+        },
+      }),
+    );
+    expect(subStart.events[0]?.type).toBe("tool.start");
+    if (subStart.events[0]?.type === "tool.start") {
+      expect(subStart.events[0].category).toBe("media");
+    }
+    const subEnd = adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-resume",
+          step_index: 5,
+          state: "DONE",
+          step_type: "generic",
+          tool_name: "invoke_subagent",
+          duration_seconds: 1.2,
+          tool_info: { name: "invoke_subagent", output: "Created subagent" },
+        },
+      }),
+    );
+    expect(subEnd.events[0]?.type).toBe("tool.end");
+    if (subEnd.events[0]?.type === "tool.end") {
+      // Even though DONE omits tool_info.parameters, category stays "media" from ACTIVE!
+      expect(subEnd.events[0].category).toBe("media");
+    }
+
+    // Step 3: short transitional filler while waiting for async subagent.
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-resume",
+          step_index: 6,
+          state: "DONE",
+          step_type: "agent_response",
+          text: "好的，正在为你生成太阳图片，请稍等片刻～",
+          usage: { input_tokens: 2600, cache_read_tokens: 8168, output_tokens: 102, thinking_tokens: 87 },
+        },
+      }),
+    );
+
+    // Step 4: system_message carrying subagent completion triggers filler classification.
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-resume",
+          step_index: 7,
+          state: "DONE",
+          step_type: "system_message",
+        },
+      }),
+    );
+
+    // Step 5: final answer with generated image markdown.
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-conv-resume",
+          step_index: 8,
+          state: "DONE",
+          step_type: "agent_response",
+          text: "太阳图片已经生成好了！",
+          usage: { input_tokens: 2441, cache_read_tokens: 8719, output_tokens: 617, thinking_tokens: 384 },
+        },
+      }),
+    );
+
+    // Result envelope carries conversation-cumulative usage (includes prior run's 9,942 in / 66 out = 10,008).
+    const res = adapter.feedLine(
+      JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "agy-conv-resume",
+          status: "SUCCESS",
+          response: "太阳图片已经生成好了！",
+          duration_seconds: 62.5,
+          usage: { input_tokens: 17592, cache_read_tokens: 24495, output_tokens: 1122, thinking_tokens: 711 },
+        },
+      }),
+    );
+
+    // Must report ONLY this run's summed step usage (33,201), NOT conversation-cumulative 43,209!
+    expect(res.authoritativeUsage).toEqual({
+      inputTokens: 32145,
+      uncachedInputTokens: 7650,
+      cacheReadTokens: 24495,
+      cacheWriteTokens: 0,
+      outputTokens: 383,
+      reasoningTokens: 673,
+      totalTokens: 33201,
+    });
+    // Authoritative reply strips the transitional filler cleanly.
+    expect(res.authoritativeReplyText).toBe("太阳图片已经生成好了！");
+  });
+
+  test("preserves complete AGY result usage on fresh runs / partial step coverage and keeps segments across unrelated system_message", () => {
+    // 1. Fresh run where only step 1 reports usage and step 2 omits usage -> MUST keep complete result.usage.
+    const fresh = createHarnessStreamAdapter("agy", "gemini-4-neon", true, { isResumed: false });
+    fresh.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-fresh",
+          step_index: 1,
+          state: "DONE",
+          step_type: "agent_response",
+          text: "第一段正常说明。",
+          usage: { input_tokens: 100, cache_read_tokens: 0, output_tokens: 20, thinking_tokens: 0 },
+        },
+      }),
+    );
+    // Unrelated system_message (no prior tool/subagent, no tool/subagent markers) must NOT discard segment 1.
+    fresh.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-fresh",
+          step_index: 2,
+          state: "DONE",
+          step_type: "system_message",
+          content: "Workspace policy reminder: stay concise.",
+        },
+      }),
+    );
+    fresh.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-fresh",
+          step_index: 3,
+          state: "DONE",
+          step_type: "agent_response",
+          text: "第二段补充说明。",
+          // No usage reported on step 3!
+        },
+      }),
+    );
+    const freshRes = fresh.feedLine(
+      JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "agy-fresh",
+          status: "SUCCESS",
+          response: "第一段正常说明。\n\n第二段补充说明。",
+          usage: { input_tokens: 500, cache_read_tokens: 200, output_tokens: 90, thinking_tokens: 10 },
+        },
+      }),
+    );
+    expect(freshRes.authoritativeUsage).toEqual({
+      inputTokens: 700,
+      uncachedInputTokens: 500,
+      cacheReadTokens: 200,
+      cacheWriteTokens: 0,
+      outputTokens: 80,
+      reasoningTokens: 10,
+      totalTokens: 790,
+    });
+    expect(freshRes.authoritativeReplyText).toBe("第一段正常说明。\n\n第二段补充说明。");
+
+    // 2. Resumed run with partial step usage coverage (1 of 2 steps) does NOT replace result usage with partial sum.
+    const resumedPartial = createHarnessStreamAdapter("agy", "gemini-4-neon", true, { isResumed: true });
+    resumedPartial.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-resumed-partial",
+          step_index: 4,
+          state: "DONE",
+          step_type: "agent_response",
+          text: "步骤一",
+          usage: { input_tokens: 100, cache_read_tokens: 0, output_tokens: 10, thinking_tokens: 0 },
+        },
+      }),
+    );
+    resumedPartial.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          conversation_id: "agy-resumed-partial",
+          step_index: 5,
+          state: "DONE",
+          step_type: "agent_response",
+          text: "步骤二",
+        },
+      }),
+    );
+    const partialRes = resumedPartial.feedLine(
+      JSON.stringify({
+        event: "result",
+        result: {
+          conversation_id: "agy-resumed-partial",
+          status: "SUCCESS",
+          usage: { input_tokens: 400, cache_read_tokens: 0, output_tokens: 50, thinking_tokens: 0 },
+        },
+      }),
+    );
+    expect(partialRes.authoritativeUsage?.totalTokens).toBe(450);
+  });
+
+  test("parses Codex headless image_generation item as media tool and emits generatedMedia", () => {
+    const adapter = createHarnessStreamAdapter("codex", "gpt-6.1-sol", true);
+    adapter.feedLine(JSON.stringify({ type: "turn.started" }));
+    const start = adapter.feedLine(
+      JSON.stringify({
+        type: "item.started",
+        item: { id: "ig-1", type: "image_generation", revised_prompt: "a glowing full moon" },
+      }),
+    );
+    expect(start.events[0]?.type).toBe("tool.start");
+    if (start.events[0]?.type === "tool.start") {
+      expect(start.events[0].category).toBe("media");
+    }
+
+    const done = adapter.feedLine(
+      JSON.stringify({
+        type: "item.completed",
+        item: {
+          id: "ig-1",
+          type: "image_generation",
+          status: "completed",
+          revised_prompt: "a glowing full moon",
+          saved_path: "/tmp/codex/moon.png",
+          duration_ms: 4200,
+        },
+      }),
+    );
+    expect(done.events[0]?.type).toBe("tool.end");
+    if (done.events[0]?.type === "tool.end") {
+      expect(done.events[0].category).toBe("media");
+      expect(done.events[0].durationMs).toBe(4200);
+    }
+    expect(done.generatedMedia).toEqual([
+      {
+        savedPath: "/tmp/codex/moon.png",
+        caption: "a glowing full moon",
+        origin: "codex_image_gen",
+      },
+    ]);
+  });
 });

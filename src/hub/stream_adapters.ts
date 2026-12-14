@@ -28,6 +28,7 @@ export function createHarnessStreamAdapter(
   harness: HarnessId,
   requestedModel: string,
   structuredJson = true,
+  opts: { isResumed?: boolean } = {},
 ): HarnessStreamAdapter {
   if (!structuredJson) {
     return new PlainTextStreamAdapter();
@@ -40,7 +41,7 @@ export function createHarnessStreamAdapter(
     case "opencode":
       return new OpencodeStreamAdapter();
     case "agy":
-      return new AgyStreamAdapter(requestedModel);
+      return new AgyStreamAdapter(requestedModel, { isResumed: opts.isResumed });
     case "omp":
       return new OmpStreamAdapter();
     case "acp":

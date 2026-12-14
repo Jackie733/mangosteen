@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { RunTokenUsage } from "../core/types.ts";
@@ -5,6 +6,7 @@ import { createReplySegmentTracker } from "../core/reply_segments.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import type { RunApprovalHandler } from "./approval_policy.ts";
 import type { RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
+import type { CapturedGeneratedMedia } from "./media_ingest.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
@@ -21,6 +23,10 @@ export interface CodexAppServerOptions {
   cwd: string;
   prompt: string;
   fallbackFreshPrompt?: string;
+  /** Local image file paths to send as native `localImage` items in `turn/start`. */
+  inputImages?: string[];
+  /** Inherited image paths to send when `thread/resume` fails and falls back to `fallbackFreshPrompt`. */
+  fallbackInputImages?: string[];
   model?: string;
   reasoningEffort?: string;
   resumedSessionId?: string;
@@ -33,6 +39,7 @@ export interface CodexAppServerOptions {
   onContextUsage?: (update: { contextTokens?: number; usage?: RunTokenUsage }) => void;
   onUsage?: (usage: RunTokenUsage, turnsCount?: number) => void;
   onReplyText?: (text: string) => void;
+  onGeneratedMedia?: (media: CapturedGeneratedMedia) => void;
   onDisplayText?: (text: string) => void;
   onWarning?: (line: string) => void;
   onApprovalRequest: RunApprovalHandler;
@@ -125,6 +132,76 @@ function normalizeCodexTokenUsage(raw: Record<string, unknown>): RunTokenUsage |
   };
 }
 
+function subtractCodexTokenUsage(
+  current: RunTokenUsage,
+  baseline: RunTokenUsage,
+): RunTokenUsage {
+  const inputTokens = Math.max(0, current.inputTokens - baseline.inputTokens);
+  const cacheReadTokens = Math.min(inputTokens, Math.max(0, current.cacheReadTokens - baseline.cacheReadTokens));
+  const cacheWriteTokens = Math.max(0, current.cacheWriteTokens - baseline.cacheWriteTokens);
+  const uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens);
+  const outputTokens = Math.max(0, current.outputTokens - baseline.outputTokens);
+  const reasoningTokens = Math.max(0, current.reasoningTokens - baseline.reasoningTokens);
+  const rawTotalDelta = Math.max(0, current.totalTokens - baseline.totalTokens);
+  const totalTokens = Math.max(rawTotalDelta, inputTokens + outputTokens + reasoningTokens);
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+function addCodexTokenUsage(
+  acc: RunTokenUsage | undefined,
+  delta: RunTokenUsage,
+): RunTokenUsage {
+  if (!acc) return { ...delta };
+  const inputTokens = acc.inputTokens + delta.inputTokens;
+  const cacheReadTokens = acc.cacheReadTokens + delta.cacheReadTokens;
+  const cacheWriteTokens = acc.cacheWriteTokens + delta.cacheWriteTokens;
+  const uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens);
+  const outputTokens = acc.outputTokens + delta.outputTokens;
+  const reasoningTokens = acc.reasoningTokens + delta.reasoningTokens;
+  const totalTokens = Math.max(acc.totalTokens + delta.totalTokens, inputTokens + outputTokens + reasoningTokens);
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+function isImageGenerationItem(item: Record<string, unknown>, itemType: string): boolean {
+  return (
+    itemType === "imageGeneration" ||
+    itemType === "image_generation" ||
+    itemType === "image_generation_call" ||
+    (itemType === "Extension" && item.kind === "image_gen.generation")
+  );
+}
+
+function extractImageGenerationFailureText(failure: unknown): string | undefined {
+  if (!failure) return undefined;
+  if (typeof failure === "string" && failure.trim()) return failure.trim();
+  if (typeof failure === "object") {
+    const rec = failure as Record<string, unknown>;
+    const type = typeof rec.type === "string" ? rec.type : "";
+    const msg = typeof rec.message === "string" ? rec.message : "";
+    if (type && msg) return `${type}: ${msg}`;
+    if (msg) return msg;
+    if (type === "usageLimitExceeded") return "图片生成额度已达上限 (usageLimitExceeded)";
+    if (type) return type;
+  }
+  return undefined;
+}
+
 function joinTextSegments(v: unknown): string {
   if (typeof v === "string") return v;
   if (Array.isArray(v)) {
@@ -160,6 +237,8 @@ export function driveCodexAppServerProcess(
   let turnCompleted = false;
   let turnIndex = 0;
   let lineBuf = "";
+  let actuallyResumedSession = false;
+  let threadUsageBaseline: RunTokenUsage | null = null;
   let latestUsage: RunTokenUsage | undefined;
   let latestContextTokens: number | undefined;
   const pending = new Map<number, PendingRpc>();
@@ -299,6 +378,42 @@ export function driveCodexAppServerProcess(
         category: "web",
         summary: query.slice(0, 90),
       });
+      return;
+    }
+
+    if (isImageGenerationItem(item, itemType)) {
+      replyTracker.onToolCall("image_gen");
+      startedToolItems.set(callId, Date.now());
+      const prompt =
+        typeof item.revisedPrompt === "string"
+          ? item.revisedPrompt
+          : typeof item.revised_prompt === "string"
+            ? item.revised_prompt
+            : "";
+      options.onTraceEvent?.({
+        type: "tool.start",
+        turnIndex: turn,
+        callId,
+        toolName: "image_gen",
+        category: "media",
+        summary: prompt.replace(/\s+/g, " ").trim().slice(0, 90) || "生成图片",
+      });
+      return;
+    }
+
+    if (itemType === "imageView" || itemType === "image_view") {
+      replyTracker.onToolCall("view_image");
+      startedToolItems.set(callId, Date.now());
+      const imgPath = typeof item.path === "string" ? item.path.trim() : "";
+      options.onTraceEvent?.({
+        type: "tool.start",
+        turnIndex: turn,
+        callId,
+        toolName: "view_image",
+        category: "read",
+        summary: imgPath.slice(0, 90) || "查看图片",
+        ...(imgPath ? { filesTouched: [imgPath] } : {}),
+      });
     }
   };
 
@@ -309,10 +424,17 @@ export function driveCodexAppServerProcess(
     const turn = Math.max(1, turnIndex);
     const startedAt = startedToolItems.get(callId);
     if (startedAt !== undefined) startedToolItems.delete(callId);
+    const startedAtMs = typeof item.startedAtMs === "number" && Number.isFinite(item.startedAtMs) ? item.startedAtMs : undefined;
+    const completedAtMs =
+      typeof item.completedAtMs === "number" && Number.isFinite(item.completedAtMs) ? item.completedAtMs : undefined;
+    const itemSpanDuration =
+      startedAtMs !== undefined && completedAtMs !== undefined && completedAtMs >= startedAtMs
+        ? Math.round(completedAtMs - startedAtMs)
+        : undefined;
     const reportedDuration =
       typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs >= 0
         ? Math.round(item.durationMs)
-        : undefined;
+        : itemSpanDuration;
     const durationMs = reportedDuration ?? (startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined);
 
     if (itemType === "agentMessage") {
@@ -478,6 +600,102 @@ export function driveCodexAppServerProcess(
       return;
     }
 
+    if (isImageGenerationItem(item, itemType)) {
+      replyTracker.onToolCall("image_gen");
+      const revisedPrompt =
+        typeof item.revisedPrompt === "string"
+          ? item.revisedPrompt.trim()
+          : typeof item.revised_prompt === "string"
+            ? item.revised_prompt.trim()
+            : "";
+      const savedPath =
+        typeof item.savedPath === "string" && item.savedPath.trim()
+          ? item.savedPath.trim()
+          : typeof item.saved_path === "string" && item.saved_path.trim()
+            ? item.saved_path.trim()
+            : undefined;
+      const base64Data =
+        typeof item.result === "string" && item.result.trim().length > 64 ? item.result.trim() : undefined;
+      const fileId =
+        typeof item.fileId === "string" && item.fileId.trim()
+          ? item.fileId.trim()
+          : typeof item.file_id === "string" && item.file_id.trim()
+            ? item.file_id.trim()
+            : undefined;
+      const failureText = extractImageGenerationFailureText(item.failure);
+      const statusStr = typeof item.status === "string" ? item.status.toLowerCase() : "";
+      const isError = Boolean(failureText) || statusStr === "failed" || statusStr === "error";
+      const summary = revisedPrompt.replace(/\s+/g, " ").trim().slice(0, 90) || "生成图片";
+
+      if (startedAt === undefined) {
+        options.onTraceEvent?.({
+          type: "tool.start",
+          turnIndex: turn,
+          callId,
+          toolName: "image_gen",
+          category: "media",
+          summary,
+          ...(revisedPrompt ? { inputText: revisedPrompt } : {}),
+        });
+      }
+      const outputText = isError
+        ? failureText || "图片生成失败"
+        : savedPath || (base64Data ? "图片已生成" : fileId ? `远程图片 fileId: ${fileId}（未提供本地文件或内联图像数据）` : "图片已生成");
+      options.onTraceEvent?.({
+        type: "tool.end",
+        turnIndex: turn,
+        callId,
+        toolName: "image_gen",
+        category: "media",
+        summary,
+        output: outputText,
+        ...(isError ? { isError: true } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        ...(savedPath ? { filesTouched: [savedPath] } : {}),
+      });
+      if (!isError && (savedPath || base64Data)) {
+        options.onGeneratedMedia?.({
+          ...(savedPath ? { savedPath } : {}),
+          ...(base64Data ? { base64Data } : {}),
+          ...(revisedPrompt ? { caption: revisedPrompt } : {}),
+          origin: "codex_image_gen",
+        });
+      }
+      options.onDisplayText?.(
+        isError ? `❌ image_gen: ${outputText}\n` : `🖼️ 生成图片: ${savedPath ?? (fileId && !base64Data ? outputText : summary)}\n`,
+      );
+      return;
+    }
+
+    if (itemType === "imageView" || itemType === "image_view") {
+      replyTracker.onToolCall("view_image");
+      const imgPath = typeof item.path === "string" ? item.path.trim() : "";
+      const summary = imgPath.slice(0, 90) || "查看图片";
+      if (startedAt === undefined) {
+        options.onTraceEvent?.({
+          type: "tool.start",
+          turnIndex: turn,
+          callId,
+          toolName: "view_image",
+          category: "read",
+          summary,
+          ...(imgPath ? { filesTouched: [imgPath] } : {}),
+        });
+      }
+      options.onTraceEvent?.({
+        type: "tool.end",
+        turnIndex: turn,
+        callId,
+        toolName: "view_image",
+        category: "read",
+        summary,
+        ...(imgPath ? { output: imgPath, filesTouched: [imgPath] } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
+      options.onDisplayText?.(`🖼️ view_image (${summary})\n`);
+      return;
+    }
+
     if (itemType === "contextCompaction") {
       options.onTraceEvent?.({
         type: "context.compaction",
@@ -535,17 +753,49 @@ export function driveCodexAppServerProcess(
       const tu = params.tokenUsage as Record<string, unknown>;
       const total = tu.total && typeof tu.total === "object" ? (tu.total as Record<string, unknown>) : null;
       const last = tu.last && typeof tu.last === "object" ? (tu.last as Record<string, unknown>) : null;
-      const normalized = total ? normalizeCodexTokenUsage(total) : last ? normalizeCodexTokenUsage(last) : undefined;
-      if (normalized) {
-        latestUsage = normalized;
-        options.onUsage?.(normalized, Math.max(1, turnIndex));
+      const normalizedTotal = total ? normalizeCodexTokenUsage(total) : undefined;
+      const normalizedLast = last ? normalizeCodexTokenUsage(last) : undefined;
+
+      // thread/resume 可能在 turn/start 之前先推送历史累计 total；将其记作本轮基线而不计入本轮用量。
+      if (!turnDispatched) {
+        if (normalizedTotal) {
+          threadUsageBaseline = normalizedTotal;
+        }
+        return;
+      }
+
+      let runUsage: RunTokenUsage | undefined;
+      if (normalizedTotal) {
+        if (threadUsageBaseline === null) {
+          if (actuallyResumedSession && normalizedLast && normalizedTotal.totalTokens >= normalizedLast.totalTokens) {
+            threadUsageBaseline = subtractCodexTokenUsage(normalizedTotal, normalizedLast);
+          } else {
+            threadUsageBaseline = {
+              inputTokens: 0,
+              uncachedInputTokens: 0,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              totalTokens: 0,
+            };
+          }
+        }
+        runUsage = subtractCodexTokenUsage(normalizedTotal, threadUsageBaseline);
+      } else if (normalizedLast) {
+        runUsage = addCodexTokenUsage(latestUsage, normalizedLast);
+      }
+
+      if (runUsage && runUsage.totalTokens > 0) {
+        latestUsage = runUsage;
+        options.onUsage?.(runUsage, Math.max(1, turnIndex));
       }
       const lastInput = last ? toSafeCount(last.inputTokens ?? last.input_tokens) : 0;
       if (lastInput > 0) latestContextTokens = lastInput;
-      if (lastInput > 0 || normalized) {
+      if (lastInput > 0 || (runUsage && runUsage.totalTokens > 0)) {
         options.onContextUsage?.({
           ...(lastInput > 0 ? { contextTokens: lastInput } : {}),
-          ...(normalized ? { usage: normalized } : {}),
+          ...(runUsage && runUsage.totalTokens > 0 ? { usage: runUsage } : {}),
         });
       }
       return;
@@ -721,6 +971,7 @@ export function driveCodexAppServerProcess(
           if (resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string") {
             threadResult = resumed;
             actuallyResumed = true;
+            actuallyResumedSession = true;
           }
         } catch (err) {
           // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
@@ -756,8 +1007,15 @@ export function driveCodexAppServerProcess(
       );
 
       turnDispatched = true;
-      const effectivePrompt =
-        actuallyResumed === false && options.fallbackFreshPrompt ? options.fallbackFreshPrompt : options.prompt;
+      const usingFreshFallback = actuallyResumed === false && Boolean(options.fallbackFreshPrompt);
+      const effectivePrompt = usingFreshFallback ? options.fallbackFreshPrompt! : options.prompt;
+      const effectiveInputImages =
+        usingFreshFallback && options.fallbackInputImages ? options.fallbackInputImages : (options.inputImages ?? []);
+      const turnInput: Array<Record<string, unknown>> = [{ type: "text", text: effectivePrompt }];
+      for (const imgPath of effectiveInputImages) {
+        if (!imgPath || !fs.existsSync(imgPath)) continue;
+        turnInput.push({ type: "localImage", path: imgPath });
+      }
       const turnRes = await sendRequest<Record<string, unknown>>("turn/start", {
         threadId,
         cwd: options.cwd,
@@ -765,7 +1023,7 @@ export function driveCodexAppServerProcess(
         sandboxPolicy,
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
-        input: [{ type: "text", text: effectivePrompt }],
+        input: turnInput,
       });
       const startedTurnObj = (turnRes?.turn && typeof turnRes.turn === "object"
         ? turnRes.turn

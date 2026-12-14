@@ -45,10 +45,16 @@ export const codexAppServerDriver: HarnessRunDriver = {
 };
 
 function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOptions {
+  const toImagePaths = (atts?: DriverAttachOptions["inputAttachments"]) =>
+    (atts ?? []).filter((att) => att.mimeType.startsWith("image/") && att.path).map((att) => att.path);
+  const inputImages = toImagePaths(options.inputAttachments);
+  const fallbackInputImages = toImagePaths(options.fallbackInputAttachments);
   return {
     cwd: options.cwd,
     prompt: options.prompt,
     ...(options.fallbackFreshPrompt ? { fallbackFreshPrompt: options.fallbackFreshPrompt } : {}),
+    ...(inputImages.length > 0 ? { inputImages } : {}),
+    ...(fallbackInputImages.length > 0 ? { fallbackInputImages } : {}),
     model: options.model,
     reasoningEffort: options.reasoningEffort,
     resumedSessionId: options.resumedSessionId,
@@ -61,6 +67,7 @@ function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOpti
     ...(options.onContextUsage ? { onContextUsage: options.onContextUsage } : {}),
     onUsage: (usage, turnsCount) => options.onAuthoritativeTotals({ usage, turnsCount }),
     onReplyText: options.onReplyText,
+    ...(options.onGeneratedMedia ? { onGeneratedMedia: options.onGeneratedMedia } : {}),
     onDisplayText: options.onDisplayText,
     onWarning: options.onWarning,
     onApprovalRequest: options.onApprovalRequest,

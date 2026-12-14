@@ -146,6 +146,7 @@ function buildRolePrefix(input: {
       `You are an AI assistant in Mangosteen general conversation \`${input.taskId}\` (not attached to any code repository).`,
       `- Help the user discuss, research, analyze, write, or brainstorm naturally. Do not assume there is a codebase to inspect unless the user provides files, attachments, or explicit paths.`,
       `- A clean scratch directory is available at \`${input.codeRoot}\` if you need to run calculations, test snippets, or save temporary files.`,
+      `- When generating images, charts, reports, or downloadable deliverables, save them in \`${input.codeRoot}\` (or use built-in image generation tools); Mangosteen automatically surfaces generated images inline and lists scratch files in the Files panel.`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }

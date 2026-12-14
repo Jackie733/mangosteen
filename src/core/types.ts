@@ -18,11 +18,13 @@ export {
   LARGE_PASTE_THRESHOLD_BYTES,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS_PER_ITEM,
+  MAX_TASK_ATTACHMENTS,
   MAX_ATTACHMENT_TOTAL_BYTES,
   MAX_ATTACHMENT_NAME_CHARS,
+  MAX_ATTACHMENT_CAPTION_CHARS,
 } from "./types/shared.ts";
 
-export type { AttachmentMeta } from "./types/shared.ts";
+export type { AttachmentMeta, AttachmentSource } from "./types/shared.ts";
 
 export { AGENT_ACTIONS, RUN_FAILURE_CATEGORIES } from "./types/runs.ts";
 

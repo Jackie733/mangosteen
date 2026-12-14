@@ -32,7 +32,9 @@ export const headlessCliDriver: HarnessRunDriver = {
   capabilities: (ctx) => headlessCapabilities(ctx.resumedSessionId),
   attach: (child, options) => {
     const capabilities = headlessCapabilities(options.resumedSessionId);
-    const adapter = createHarnessStreamAdapter(options.harness, options.model, options.structuredJsonEnabled);
+    const adapter = createHarnessStreamAdapter(options.harness, options.model, options.structuredJsonEnabled, {
+      isResumed: Boolean(options.resumedSessionId),
+    });
 
     let lineBuf = "";
     let replyTail = "";
@@ -77,7 +79,18 @@ export const headlessCliDriver: HarnessRunDriver = {
       if (parsed.textDelta) {
         options.onDelta("text", parsed.textDelta);
       }
-      if (parsed.replyText) {
+      if (parsed.generatedMedia && parsed.generatedMedia.length > 0) {
+        for (const media of parsed.generatedMedia) {
+          options.onGeneratedMedia?.(media);
+        }
+      }
+      if (parsed.authoritativeReplyText) {
+        if (options.onReplaceReplyText) {
+          options.onReplaceReplyText(parsed.authoritativeReplyText);
+        } else if (parsed.replyText) {
+          options.onReplyText(parsed.replyText);
+        }
+      } else if (parsed.replyText) {
         options.onReplyText(parsed.replyText);
       }
       if (parsed.displayText) {

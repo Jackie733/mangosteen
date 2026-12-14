@@ -1,3 +1,5 @@
+import { createReplySegmentTracker } from "../../core/reply_segments.ts";
+import type { RunTokenUsage, RunToolCategory } from "../../core/types.ts";
 import { sanitizeOutput } from "../../core/validate.ts";
 import {
   CLI_NOISE_RE,
@@ -22,10 +24,77 @@ import {
   type PartialTraceEvent,
 } from "./shared.ts";
 
+function addRunUsage(acc: RunTokenUsage | undefined, next: RunTokenUsage): RunTokenUsage {
+  if (!acc) return { ...next };
+  const inputTokens = acc.inputTokens + next.inputTokens;
+  const uncachedInputTokens = acc.uncachedInputTokens + next.uncachedInputTokens;
+  const cacheReadTokens = acc.cacheReadTokens + next.cacheReadTokens;
+  const cacheWriteTokens = acc.cacheWriteTokens + next.cacheWriteTokens;
+  const outputTokens = acc.outputTokens + next.outputTokens;
+  const reasoningTokens = acc.reasoningTokens + next.reasoningTokens;
+  const totalTokens = Math.max(acc.totalTokens + next.totalTokens, inputTokens + outputTokens + reasoningTokens);
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+function classifyAgyStepCategory(stepType: string, toolName: string, rawIn: unknown): RunToolCategory {
+  const inputTypeName =
+    rawIn && typeof rawIn === "object" && !Array.isArray(rawIn)
+      ? String((rawIn as Record<string, unknown>).TypeName ?? (rawIn as Record<string, unknown>).typeName ?? "")
+      : "";
+  const combined = `${stepType} ${toolName} ${inputTypeName}`.toLowerCase();
+  if (/image[_-]?gen|generate_image|image-generator/.test(combined)) return "media";
+  if (stepType === "subagent" || stepType === "generic" || /invoke_subagent|subagent/.test(combined)) {
+    return "subagent";
+  }
+  return classifyToolName(toolName, rawIn);
+}
+
+function isRecognizedAgyToolBoundarySystemMessage(
+  su: Record<string, unknown>,
+  hasPendingSubagentOrTool: boolean,
+): boolean {
+  if (
+    typeof su.tool_name === "string" && su.tool_name.trim() ||
+    (su.tool_info && typeof su.tool_info === "object") ||
+    typeof su.subagent_id === "string" ||
+    typeof su.task_id === "string" ||
+    typeof su.sender === "string"
+  ) {
+    return true;
+  }
+  const textParts = [su.content, su.text, su.description, su.message]
+    .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+    .join("\n");
+  if (textParts && /\[Message\][\s\S]*sender=|subagent|background task|tool_result|image-generator/i.test(textParts)) {
+    return true;
+  }
+  // 只有当确有刚启动的子代理/工具在等待回执且系统消息本身未提供内容时，才作为工具完成边界。
+  if (!textParts && hasPendingSubagentOrTool) {
+    return true;
+  }
+  return false;
+}
+
 export class AgyStreamAdapter implements HarnessStreamAdapter {
   private turnIndex = 0;
   private hasReply = false;
+  private rawReplySegmentsCount = 0;
+  private replyTracker = createReplySegmentTracker();
+  private readonly isResumed: boolean;
+  private completedAgentStepCount = 0;
+  private agentStepsWithUsageCount = 0;
+  private stepUsageAcc: RunTokenUsage | undefined;
   private tools = new PendingToolTracker();
+  private toolCategories = new Map<string, RunToolCategory>();
+  private hasObservedSubagentOrTool = false;
   private pendingResponseByStep = new Map<number, string>();
   private pendingThinkingByStep = new Map<number, string>();
   private stepTurnMap = new Map<number, number>();
@@ -33,7 +102,9 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
   private completedToolSteps = new Set<string>();
   private lastErrorMessage = "";
 
-  constructor(private readonly requestedModel: string) {}
+  constructor(private readonly requestedModel: string, opts: { isResumed?: boolean } = {}) {
+    this.isResumed = opts.isResumed === true;
+  }
 
   private ensureStepTurn(stepIndex: number, events: PartialTraceEvent[]): number {
     const existing = this.stepTurnMap.get(stepIndex);
@@ -88,7 +159,14 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
       const displayParts: string[] = [];
       const replyParts: string[] = [];
 
-      if (stepType === "user_input" || stepType === "system_message" || stepType === "error_message") {
+      if (stepType === "user_input" || stepType === "error_message") {
+        return emptyResult(stepConvId);
+      }
+      if (stepType === "system_message") {
+        // 仅对明确属于工具/子代理回执的 system_message 触发分段边界，避免无关系统通知误删正常正文。
+        if (isRecognizedAgyToolBoundarySystemMessage(su, this.hasObservedSubagentOrTool)) {
+          this.replyTracker.onToolCall("subagent");
+        }
         return emptyResult(stepConvId);
       }
 
@@ -127,6 +205,8 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
           events.push(buildTextEvent("assistant.message", turn, fullText));
           displayParts.push(fullText);
           replyParts.push(fullText);
+          this.replyTracker.pushAssistantMessage(fullText);
+          this.rawReplySegmentsCount += 1;
           this.hasReply = true;
         }
 
@@ -137,6 +217,11 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
         const usage = su.usage && typeof su.usage === "object" ? normalizeUsageAgy(su.usage as Record<string, unknown>) : undefined;
         if (!this.completedAgentSteps.has(stepIndex)) {
           this.completedAgentSteps.add(stepIndex);
+          this.completedAgentStepCount += 1;
+          if (usage && usage.totalTokens > 0) {
+            this.agentStepsWithUsageCount += 1;
+            this.stepUsageAcc = addRunUsage(this.stepUsageAcc, usage);
+          }
           events.push({
             type: "turn.end",
             turnIndex: turn,
@@ -154,7 +239,14 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
         };
       }
 
-      if (stepType === "tool") {
+      const isActionStep =
+        stepType === "tool" ||
+        stepType === "subagent" ||
+        stepType === "generic" ||
+        stepType === "image_generation" ||
+        Boolean(typeof su.tool_name === "string" && su.tool_name.trim());
+
+      if (isActionStep) {
         const callId = `agy-step-${stepIndex}`;
         const toolInfo = (su.tool_info && typeof su.tool_info === "object" ? su.tool_info : {}) as Record<string, unknown>;
         const toolName =
@@ -162,14 +254,22 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
             ? su.tool_name.trim()
             : typeof toolInfo.name === "string" && toolInfo.name.trim()
               ? toolInfo.name.trim()
-              : "tool";
-        const rawIn = toolInfo.parameters ?? toolInfo.input ?? toolInfo.arguments;
+              : stepType === "image_generation"
+                ? "image_gen"
+                : stepType === "subagent" || stepType === "generic"
+                  ? "invoke_subagent"
+                  : "tool";
+        const rawIn = toolInfo.parameters ?? toolInfo.input ?? toolInfo.arguments ?? su.description ?? su.content;
         const turn = this.turnIndex > 0 ? this.turnIndex : this.ensureStepTurn(stepIndex, events);
 
         if (state === "ACTIVE") {
+          this.hasObservedSubagentOrTool = true;
+          this.replyTracker.onToolCall(toolName);
           if (!this.tools.has(callId)) {
             const { event, display } = this.tools.start(turn, callId, toolName, rawIn);
-            events.push(event);
+            const refinedCategory = classifyAgyStepCategory(stepType, toolName, rawIn);
+            this.toolCategories.set(callId, refinedCategory);
+            events.push(event.type === "tool.start" ? { ...event, category: refinedCategory } : event);
             displayParts.push(display);
           }
           return {
@@ -183,9 +283,18 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
         if (state === "DONE" || state === "ERROR") {
           if (this.completedToolSteps.has(callId)) return emptyResult(stepConvId);
           this.completedToolSteps.add(callId);
+          this.hasObservedSubagentOrTool = true;
+          this.replyTracker.onToolCall(toolName);
           const pending = this.tools.take(callId);
-          const summary = pending?.summary ?? summarizeToolInput(rawIn);
-          const category = pending?.category ?? classifyToolName(toolName, rawIn);
+          const startedCategory = this.toolCategories.get(callId);
+          this.toolCategories.delete(callId);
+          const summary = pending?.summary ?? (summarizeToolInput(rawIn) || toolName);
+          const computedCategory = classifyAgyStepCategory(stepType, toolName, rawIn);
+          const category =
+            startedCategory &&
+            (startedCategory === "media" || computedCategory === "subagent" || computedCategory === "other")
+              ? startedCategory
+              : computedCategory;
           const files = pending?.files ?? extractTouchedFiles(toolName, rawIn).all;
           const mgsCommand = pending?.mgsCommand ?? extractMgsCommand(toolName, rawIn);
           const effectiveTurn = pending?.turnIndex ?? turn;
@@ -196,7 +305,7 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
           }
 
           const isError = state === "ERROR" || Boolean(toolInfo.error);
-          const rawOutput = isError ? this.formatAgyToolError(toolInfo.error ?? toolInfo.output) : toolInfo.output;
+          const rawOutput = isError ? this.formatAgyToolError(toolInfo.error ?? toolInfo.output) : (toolInfo.output ?? su.content);
           const durationMs =
             typeof su.duration_seconds === "number" && Number.isFinite(su.duration_seconds) && su.duration_seconds >= 0
               ? Math.round(su.duration_seconds * 1000)
@@ -242,8 +351,23 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
           ? Math.floor(resObj.num_turns)
           : undefined;
       const authTurns = this.turnIndex > 0 ? Math.max(this.turnIndex, rawTurns ?? 0) : rawTurns;
+      // AGY `--conversation` 续聊时 result.usage 是整个会话的历史累计值；
+      // 新会话优先使用完整的 result.usage（含子代理开销）；
+      // 续聊会话仅在所有已完成的 agent_response step 均完整上报了 usage 时才以分步累加覆盖，避免用残缺的局部和替代完整账单。
+      const resultUsage =
+        resObj.usage && typeof resObj.usage === "object"
+          ? normalizeUsageAgy(resObj.usage as Record<string, unknown>)
+          : undefined;
+      const hasCompleteStepCoverage =
+        this.completedAgentStepCount > 0 &&
+        this.agentStepsWithUsageCount === this.completedAgentStepCount &&
+        Boolean(this.stepUsageAcc);
+      const authoritativeUsage =
+        this.isResumed && hasCompleteStepCoverage
+          ? this.stepUsageAcc
+          : (resultUsage ?? (hasCompleteStepCoverage ? this.stepUsageAcc : undefined));
       const authMeta = {
-        ...(resObj.usage && typeof resObj.usage === "object" ? { authoritativeUsage: normalizeUsageAgy(resObj.usage as Record<string, unknown>) } : {}),
+        ...(authoritativeUsage ? { authoritativeUsage } : {}),
         ...(typeof resObj.total_cost_usd === "number" && Number.isFinite(resObj.total_cost_usd) ? { authoritativeCostUsd: resObj.total_cost_usd } : {}),
         ...(authTurns !== undefined ? { authoritativeTurnsCount: authTurns } : {}),
       };
@@ -267,10 +391,21 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
       const reply = !this.hasReply ? responseText : null;
       if (reply) {
         this.hasReply = true;
+        this.replyTracker.pushAssistantMessage(reply);
+        this.rawReplySegmentsCount += 1;
         events.push(buildTextEvent("assistant.message", Math.max(1, this.turnIndex), reply));
       }
+      const cleanedMultiReply =
+        this.rawReplySegmentsCount > 1 ? this.replyTracker.buildReply() : undefined;
       const doneLine = sec ? `✓ 执行完成 (耗时 ${sec}s)\n` : "";
-      return { events, displayText: reply ? `${reply}\n${doneLine}` : doneLine, replyText: reply, sessionId: resConvId, ...authMeta };
+      return {
+        events,
+        displayText: reply ? `${reply}\n${doneLine}` : doneLine,
+        replyText: reply,
+        ...(cleanedMultiReply ? { authoritativeReplyText: cleanedMultiReply } : {}),
+        sessionId: resConvId,
+        ...authMeta,
+      };
     }
 
     return emptyResult(sessionId);

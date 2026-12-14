@@ -65,12 +65,16 @@ export {
   reopenTask,
   deleteTask,
   claimTaskAttachments,
+  ingestTaskGeneratedAttachments,
   serveTaskAttachment,
   deleteTaskAttachment,
   listCodeRootFiles,
   makeRunId,
+  type GeneratedAttachmentInput,
   type RuntimeTaskSignals,
 } from "./task_engine.ts";
+
+export { serveWorktreeImage } from "./attachments.ts";
 
 export {
   taskWorktreesRootDir,
@@ -97,6 +101,7 @@ export { listRecentCommitSubjects } from "./git/commits.ts";
 
 export {
   getTaskDiff,
+  serveTaskDiffImage,
   buildFallbackDeliveryText,
   composePrBody,
   matchesCheckPathPatterns,

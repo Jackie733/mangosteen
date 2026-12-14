@@ -334,6 +334,18 @@ export function scratchFileUrl(
   return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/scratch-files/content?${params.toString()}`, projectId);
 }
 
+export function taskDiffImageUrl(
+  taskId: string,
+  relPath: string,
+  opts: { download?: boolean; v?: string | number } = {},
+  projectId?: string | null,
+): string {
+  const params = new URLSearchParams({ path: relPath });
+  if (opts.download) params.set("download", "1");
+  if (opts.v !== undefined && opts.v !== "") params.set("v", String(opts.v));
+  return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/diff/file?${params.toString()}`, projectId);
+}
+
 export const api = {
   // Auth
   authStatus: () => reqJson<{ required: boolean; authenticated: boolean }>("/api/auth/status"),

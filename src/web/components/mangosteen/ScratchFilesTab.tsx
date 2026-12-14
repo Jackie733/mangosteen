@@ -18,8 +18,12 @@ import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
+import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
+import { ImageLightbox, type LightboxImageItem } from "./AttachmentPreview.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
+import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
+import type { ScratchFileTarget } from "./MangosteenWorkspace.tsx";
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -32,8 +36,12 @@ function isMarkdownPath(p: string): boolean {
   return lower.endsWith(".md") || lower.endsWith(".markdown");
 }
 
+function isSvgPath(p: string): boolean {
+  return p.toLowerCase().endsWith(".svg");
+}
+
 function FileKindIcon({ file }: { file: ScratchFileEntry }) {
-  if (file.isImage) return <FileImage aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+  if (file.isImage || isSvgPath(file.path)) return <FileImage aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
   if (isMarkdownPath(file.path) || file.path.toLowerCase().endsWith(".txt")) {
     return <FileText aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
   }
@@ -44,10 +52,14 @@ export function ScratchFilesTab({
   projectId,
   taskId,
   isClosed,
+  targetFile,
+  onTargetConsumed,
 }: {
   projectId: string | null;
   taskId: string;
   isClosed: boolean;
+  targetFile?: ScratchFileTarget | null;
+  onTargetConsumed?: (id: number) => void;
 }) {
   const addMention = useDraftStore((s) => s.addMention);
   const showToast = useUiStore((s) => s.showToast);
@@ -57,18 +69,27 @@ export function ScratchFilesTab({
 
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [refreshSeq, setRefreshSeq] = useState(0);
+  const [lightboxId, setLightboxId] = useState<string | null>(null);
+  const [svgViewMode, setSvgViewMode] = useState<"preview" | "source">("preview");
 
   useEffect(() => {
     if (files.length === 0) {
       setSelectedPath(null);
       return;
     }
+    if (targetFile && files.some((f) => f.path === targetFile.path)) {
+      setSelectedPath(targetFile.path);
+      onTargetConsumed?.(targetFile.id);
+      return;
+    }
     if (!selectedPath || !files.some((f) => f.path === selectedPath)) {
       setSelectedPath(files[0]!.path);
     }
-  }, [files, selectedPath]);
+  }, [files, onTargetConsumed, selectedPath, targetFile]);
 
   const selectedFile = files.find((f) => f.path === selectedPath) ?? null;
+  const selectedIsSvg = Boolean(selectedFile && isSvgPath(selectedFile.path));
+  const needsTextPreview = Boolean(selectedFile && selectedFile.isText && (!selectedIsSvg || svgViewMode === "source"));
   const {
     data: previewData,
     isLoading: previewLoading,
@@ -78,9 +99,19 @@ export function ScratchFilesTab({
   } = useScratchFilePreviewQuery(
     projectId,
     taskId,
-    selectedFile && selectedFile.isText ? selectedFile.path : null,
-    Boolean(selectedFile && selectedFile.isText),
+    needsTextPreview && selectedFile ? selectedFile.path : null,
+    needsTextPreview,
   );
+
+  const previewableImages: LightboxImageItem[] = files
+    .filter((f) => f.isImage || isSvgPath(f.path))
+    .map((f) => ({
+      id: f.path,
+      name: f.name,
+      src: scratchFileUrl(taskId, f.path, { raw: true, v: Math.round(f.mtimeMs) + refreshSeq }, projectId),
+      downloadHref: scratchFileUrl(taskId, f.path, { download: true }, projectId),
+      size: f.size,
+    }));
 
   const handleRefresh = () => {
     setRefreshSeq((n) => n + 1);
@@ -221,7 +252,25 @@ export function ScratchFilesTab({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1">
-              {selectedFile.isText && previewData?.content !== null && previewData?.content !== undefined && (
+              {selectedIsSvg && (
+                <SegmentedControl size="sm">
+                  <SegmentedControlItem
+                    data-checked={svgViewMode === "preview" ? "" : undefined}
+                    onClick={() => setSvgViewMode("preview")}
+                    className="text-[11px]"
+                  >
+                    预览
+                  </SegmentedControlItem>
+                  <SegmentedControlItem
+                    data-checked={svgViewMode === "source" ? "" : undefined}
+                    onClick={() => setSvgViewMode("source")}
+                    className="text-[11px]"
+                  >
+                    源码
+                  </SegmentedControlItem>
+                </SegmentedControl>
+              )}
+              {needsTextPreview && previewData?.content !== null && previewData?.content !== undefined && (
                 <Button
                   type="button"
                   size="xs"
@@ -252,18 +301,26 @@ export function ScratchFilesTab({
             </div>
           </div>
 
-          {selectedFile.isImage ? (
+          {selectedFile.isImage || (selectedIsSvg && svgViewMode === "preview") ? (
             <div className="flex justify-center overflow-hidden rounded-lg bg-muted/30 p-2">
-              <img
-                src={scratchFileUrl(
-                  taskId,
-                  selectedFile.path,
-                  { raw: true, v: Math.round(selectedFile.mtimeMs) + refreshSeq },
-                  projectId,
-                )}
-                alt={selectedFile.name}
-                className="max-h-96 max-w-full rounded object-contain"
-              />
+              <button
+                type="button"
+                aria-label={`放大预览 ${selectedFile.name}`}
+                title="点击放大预览"
+                onClick={() => setLightboxId(selectedFile.path)}
+                className="cursor-zoom-in rounded focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <img
+                  src={scratchFileUrl(
+                    taskId,
+                    selectedFile.path,
+                    { raw: true, v: Math.round(selectedFile.mtimeMs) + refreshSeq },
+                    projectId,
+                  )}
+                  alt={selectedFile.name}
+                  className="max-h-96 max-w-full rounded object-contain"
+                />
+              </button>
             </div>
           ) : selectedFile.isText ? (
             previewLoading ? (
@@ -275,7 +332,18 @@ export function ScratchFilesTab({
               <div className="py-6 text-center text-xs text-destructive-foreground">预览加载失败，请尝试下载查看。</div>
             ) : isMarkdownPath(selectedFile.path) ? (
               <div className="prose-sm max-w-none text-xs">
-                <MarkdownContent content={previewData?.content ?? ""} />
+                <MarkdownMediaProvider
+                  value={{
+                    projectId,
+                    taskId,
+                    isGeneral: true,
+                    baseDir: selectedFile.path.includes("/")
+                      ? selectedFile.path.slice(0, selectedFile.path.lastIndexOf("/"))
+                      : undefined,
+                  }}
+                >
+                  <MarkdownContent content={previewData?.content ?? ""} />
+                </MarkdownMediaProvider>
               </div>
             ) : (
               <pre className="max-h-[420px] overflow-auto rounded-lg bg-muted/40 p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
@@ -302,6 +370,12 @@ export function ScratchFilesTab({
           )}
         </div>
       )}
+
+      <ImageLightbox
+        images={previewableImages}
+        activeId={lightboxId}
+        onActiveIdChange={setLightboxId}
+      />
     </div>
   );
 }

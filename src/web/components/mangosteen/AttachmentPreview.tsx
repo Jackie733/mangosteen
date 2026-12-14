@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  ImagePlus,
   Paperclip,
   RotateCw,
   X,
@@ -42,6 +43,20 @@ export function nextLightboxRotation(current: number): number {
   return (current + 90) % 360;
 }
 
+export function isSameOriginDownloadUrl(href: string | undefined): boolean {
+  if (!href) return false;
+  const trimmed = href.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return true;
+  if (trimmed.startsWith("blob:") || trimmed.startsWith("data:")) return true;
+  if (typeof window === "undefined") return false;
+  try {
+    return new URL(trimmed, window.location.origin).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
   if (bytes < 1024) return `${bytes} B`;
@@ -49,22 +64,25 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function AttachmentPreview({
-  attachments,
-  urlFor,
-  onRemove,
-  compact = false,
-  align = "start",
+export interface LightboxImageItem {
+  id: string;
+  name: string;
+  src: string;
+  downloadHref?: string;
+  size?: number;
+  caption?: string;
+}
+
+export function ImageLightbox({
+  images,
+  activeId,
+  onActiveIdChange,
 }: {
-  attachments: AttachmentMeta[];
-  urlFor: (attachmentId: string) => string;
-  onRemove?: (attachmentId: string) => void;
-  /** Composer 草稿中使用小缩略图，聊天流中使用大缩略图。 */
-  compact?: boolean;
-  align?: "start" | "end";
+  images: LightboxImageItem[];
+  activeId: string | null;
+  onActiveIdChange: (id: string | null) => void;
 }) {
-  const [previewId, setPreviewId] = useState<string | null>(null);
-  const [renderedImage, setRenderedImage] = useState<AttachmentMeta | null>(null);
+  const [renderedImage, setRenderedImage] = useState<LightboxImageItem | null>(null);
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -79,9 +97,7 @@ export function AttachmentPreview({
   } | null>(null);
   const suppressBackdropClickRef = useRef(false);
 
-  const images = attachments.filter((meta) => meta.mimeType.startsWith("image/"));
-  const files = attachments.filter((meta) => !meta.mimeType.startsWith("image/"));
-  const activeIndex = previewId === null ? -1 : images.findIndex((meta) => meta.id === previewId);
+  const activeIndex = activeId === null ? -1 : images.findIndex((meta) => meta.id === activeId);
   const activeImage = activeIndex >= 0 ? images[activeIndex]! : null;
   const displayedImage = activeImage ?? renderedImage;
 
@@ -99,17 +115,17 @@ export function AttachmentPreview({
 
   useEffect(() => {
     resetTransform();
-  }, [previewId]);
+  }, [activeId]);
 
   useEffect(() => {
     if (!activeImage) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "ArrowLeft" && images.length > 1) {
         event.preventDefault();
-        setPreviewId(images[(activeIndex - 1 + images.length) % images.length]!.id);
+        onActiveIdChange(images[(activeIndex - 1 + images.length) % images.length]!.id);
       } else if (event.key === "ArrowRight" && images.length > 1) {
         event.preventDefault();
-        setPreviewId(images[(activeIndex + 1) % images.length]!.id);
+        onActiveIdChange(images[(activeIndex + 1) % images.length]!.id);
       } else if (event.key === "+" || event.key === "=") {
         event.preventDefault();
         setScale((prev) => stepLightboxScale(prev, "in"));
@@ -130,7 +146,7 @@ export function AttachmentPreview({
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [activeImage, activeIndex, images]);
+  }, [activeImage, activeIndex, images, onActiveIdChange]);
 
   const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -186,7 +202,7 @@ export function AttachmentPreview({
       return;
     }
     if (event.target === event.currentTarget) {
-      setPreviewId(null);
+      onActiveIdChange(null);
     }
   };
 
@@ -199,54 +215,355 @@ export function AttachmentPreview({
     }
   };
 
-  if (attachments.length === 0) return null;
-
   const isTransformed = scale !== 1 || rotation !== 0 || pan.x !== 0 || pan.y !== 0;
   const lightboxBtnClass =
     "text-white/85 hover:bg-white/15 hover:text-white focus-visible:ring-white/60 disabled:opacity-40";
 
   return (
-    <div className={`flex flex-wrap items-center gap-1.5 ${align === "end" ? "justify-end" : ""}`}>
-      {images.map((meta) => (
-        <div key={meta.id} className="relative">
-          <button
-            type="button"
-            data-testid="attachment-image"
-            data-attachment-id={meta.id}
-            title={`${meta.name} · ${formatSize(meta.size)}`}
-            aria-label={`预览图片 ${meta.name}`}
-            onClick={() => setPreviewId(meta.id)}
-            className={`block cursor-pointer overflow-hidden border border-border/70 bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
-              compact ? "rounded-lg" : "rounded-xl"
-            }`}
+    <Dialog
+      open={activeImage !== null}
+      onOpenChange={(open) => {
+        if (!open) onActiveIdChange(null);
+      }}
+      onOpenChangeComplete={(open) => {
+        if (!open) setRenderedImage(null);
+      }}
+    >
+      {displayedImage && (
+        <DialogPortal>
+          <DialogBackdrop className="bg-black/60 backdrop-blur-md" />
+          <DialogPrimitive.Popup
+            data-testid="attachment-lightbox"
+            className="fixed inset-0 z-50 flex flex-col text-white outline-none transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0"
           >
-            <img
-              src={urlFor(meta.id)}
-              alt={meta.name}
-              loading="lazy"
-              decoding="async"
-              className={
-                compact
-                  ? "size-12 object-cover"
-                  : "h-24 w-auto max-w-60 object-cover"
-              }
-            />
-          </button>
-          {onRemove && (
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="outline"
-              aria-label={`移除附件 ${meta.name}`}
-              title="移除附件"
-              onClick={() => onRemove(meta.id)}
-              className="absolute -top-1.5 -right-1.5 size-5 rounded-full bg-background p-0 text-muted-foreground shadow-sm hover:text-foreground before:rounded-full"
+            <header className="flex h-12 shrink-0 items-center justify-between gap-4 px-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <DialogTitle className="truncate font-sans text-sm font-medium text-white/95">
+                  {displayedImage.name}
+                </DialogTitle>
+                {images.length > 1 && activeIndex >= 0 && (
+                  <span className="shrink-0 text-xs text-white/70 tabular-nums">
+                    {activeIndex + 1} / {images.length}
+                  </span>
+                )}
+                <DialogDescription className="sr-only">
+                  {displayedImage.size !== undefined ? `${formatSize(displayedImage.size)} · ` : ""}
+                  {images.length > 1 ? "左右方向键切换 · " : ""}
+                  滚轮缩放 · 双击放大 · 点击空白处或按 Esc 关闭
+                </DialogDescription>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-0.5" data-testid="lightbox-controls">
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  aria-label="缩小"
+                  title="缩小 (-)"
+                  disabled={scale <= MIN_LIGHTBOX_SCALE}
+                  data-testid="lightbox-zoom-out"
+                  onClick={() =>
+                    setScale((prev) => {
+                      const next = stepLightboxScale(prev, "out");
+                      if (next <= 1) setPan({ x: 0, y: 0 });
+                      return next;
+                    })
+                  }
+                  className={lightboxBtnClass}
+                >
+                  <ZoomOut aria-hidden="true" className="size-4" />
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  aria-label="重置缩放"
+                  title="重置缩放与旋转 (0)"
+                  disabled={!isTransformed}
+                  data-testid="lightbox-zoom-reset"
+                  onClick={resetTransform}
+                  className={`min-w-11 px-1.5 font-mono text-xs tabular-nums ${lightboxBtnClass}`}
+                >
+                  {Math.round(scale * 100)}%
+                </Button>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  aria-label="放大"
+                  title="放大 (+)"
+                  disabled={scale >= MAX_LIGHTBOX_SCALE}
+                  data-testid="lightbox-zoom-in"
+                  onClick={() => setScale((prev) => stepLightboxScale(prev, "in"))}
+                  className={lightboxBtnClass}
+                >
+                  <ZoomIn aria-hidden="true" className="size-4" />
+                </Button>
+                <Separator orientation="vertical" className="mx-1 h-4 bg-white/15" />
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  aria-label="顺时针旋转 90 度"
+                  title="旋转 90° (R)"
+                  data-testid="lightbox-rotate"
+                  onClick={() => setRotation((prev) => nextLightboxRotation(prev))}
+                  className={lightboxBtnClass}
+                >
+                  <RotateCw aria-hidden="true" className="size-4" />
+                </Button>
+                {isSameOriginDownloadUrl(displayedImage.downloadHref ?? displayedImage.src) && (
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label="下载原图"
+                    title="下载原图"
+                    data-testid="lightbox-download"
+                    className={lightboxBtnClass}
+                    render={<a href={displayedImage.downloadHref ?? displayedImage.src} download={displayedImage.name} />}
+                  >
+                    <Download aria-hidden="true" className="size-4" />
+                  </Button>
+                )}
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  aria-label="在新标签页打开原图"
+                  title="在新标签页打开原图"
+                  className={lightboxBtnClass}
+                  render={<a href={displayedImage.src} target="_blank" rel="noreferrer" />}
+                >
+                  <ExternalLink aria-hidden="true" className="size-4" />
+                </Button>
+                <DialogClose
+                  render={
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="ghost"
+                      aria-label="关闭预览"
+                      title="关闭 (Esc)"
+                      data-testid="lightbox-close"
+                      className={lightboxBtnClass}
+                    />
+                  }
+                >
+                  <X aria-hidden="true" className="size-4" />
+                </DialogClose>
+              </div>
+            </header>
+
+            <div
+              onClick={handleStageClick}
+              onWheel={handleWheel}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              data-testid="lightbox-stage"
+              className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-6 pt-4 pb-12 select-none touch-none sm:px-12 ${
+                scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default"
+              }`}
             >
-              <X aria-hidden="true" className="size-3" />
-            </Button>
-          )}
-        </div>
-      ))}
+              <img
+                src={displayedImage.src}
+                alt={displayedImage.name}
+                draggable={false}
+                onDoubleClick={handleDoubleClick}
+                data-testid="lightbox-image"
+                style={{
+                  transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
+                  transition: dragging ? "none" : "transform 160ms cubic-bezier(0.215, 0.61, 0.355, 1)",
+                }}
+                className={`max-h-full w-auto max-w-full rounded-sm object-contain shadow-2xl will-change-transform motion-reduce:transition-none ${
+                  scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
+                }`}
+              />
+              {images.length > 1 && activeIndex >= 0 && (
+                <>
+                  <Button
+                    type="button"
+                    size="icon-lg"
+                    variant="ghost"
+                    aria-label="上一张图片"
+                    title="上一张图片 (←)"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onActiveIdChange(images[(activeIndex - 1 + images.length) % images.length]!.id);
+                    }}
+                    className="absolute top-1/2 left-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
+                  >
+                    <ChevronLeft aria-hidden="true" className="size-5" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="icon-lg"
+                    variant="ghost"
+                    aria-label="下一张图片"
+                    title="下一张图片 (→)"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onActiveIdChange(images[(activeIndex + 1) % images.length]!.id);
+                    }}
+                    className="absolute top-1/2 right-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
+                  >
+                    <ChevronRight aria-hidden="true" className="size-5" />
+                  </Button>
+                </>
+              )}
+              {displayedImage.caption && (
+                <div className="pointer-events-none absolute inset-x-6 bottom-3 flex justify-center">
+                  <div className="pointer-events-auto max-h-20 max-w-2xl overflow-y-auto rounded-lg bg-black/60 px-3 py-1.5 text-xs leading-relaxed text-white/85 backdrop-blur-sm">
+                    {displayedImage.caption}
+                  </div>
+                </div>
+              )}
+            </div>
+          </DialogPrimitive.Popup>
+        </DialogPortal>
+      )}
+    </Dialog>
+  );
+}
+
+export function AttachmentPreview({
+  attachments,
+  urlFor,
+  onRemove,
+  onReuseImage,
+  compact = false,
+  variant,
+  align = "start",
+}: {
+  attachments: AttachmentMeta[];
+  urlFor: (attachmentId: string) => string;
+  onRemove?: (attachmentId: string) => void;
+  onReuseImage?: (meta: AttachmentMeta) => void;
+  /** Composer 草稿中使用小缩略图，聊天流中使用大缩略图。 */
+  compact?: boolean;
+  /** 展示形态：gallery 用于助手生成的展示型大图卡片。 */
+  variant?: "compact" | "default" | "gallery";
+  align?: "start" | "end";
+}) {
+  const [previewId, setPreviewId] = useState<string | null>(null);
+
+  const images = attachments.filter((meta) => meta.mimeType.startsWith("image/"));
+  const files = attachments.filter((meta) => !meta.mimeType.startsWith("image/"));
+
+  if (attachments.length === 0) return null;
+
+  const effectiveVariant = variant ?? (compact ? "compact" : "default");
+  const isGallery = effectiveVariant === "gallery";
+  const lightboxItems: LightboxImageItem[] = images.map((meta) => ({
+    id: meta.id,
+    name: meta.name,
+    src: urlFor(meta.id),
+    size: meta.size,
+    caption: meta.caption,
+  }));
+
+  return (
+    <div
+      className={`flex flex-wrap items-center ${isGallery ? "mt-3 gap-3" : "gap-1.5"} ${align === "end" ? "justify-end" : ""}`}
+      data-testid={isGallery ? "assistant-attachment-gallery" : undefined}
+    >
+      {images.map((meta) =>
+        isGallery ? (
+          <figure
+            key={meta.id}
+            className="group relative flex max-w-full flex-col overflow-hidden rounded-xl border border-border/65 bg-muted/25 shadow-xs"
+          >
+            <button
+              type="button"
+              data-testid="attachment-image"
+              data-attachment-id={meta.id}
+              title={meta.caption ? `${meta.name} · ${formatSize(meta.size)}\n${meta.caption}` : `${meta.name} · ${formatSize(meta.size)}`}
+              aria-label={`预览图片 ${meta.name}`}
+              onClick={() => setPreviewId(meta.id)}
+              className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            >
+              <img
+                src={urlFor(meta.id)}
+                alt={meta.name}
+                loading="lazy"
+                decoding="async"
+                className="max-h-96 w-auto max-w-full object-contain transition-opacity group-hover:opacity-95"
+              />
+            </button>
+            <figcaption className="flex items-center justify-between gap-2 border-t border-border/50 bg-background/80 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+              <span className="min-w-0 truncate font-mono" title={meta.name}>
+                {meta.name}
+              </span>
+              <div className="flex shrink-0 items-center gap-1">
+                <span className="font-mono tabular-nums">{formatSize(meta.size)}</span>
+                {onReuseImage && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    data-testid={`reuse-attachment-${meta.id}`}
+                    title="引用此图到输入框继续编辑"
+                    onClick={() => onReuseImage(meta)}
+                    className="h-6 px-1.5 text-[11px]"
+                  >
+                    <ImagePlus aria-hidden="true" className="size-3" />
+                    <span>继续编辑</span>
+                  </Button>
+                )}
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  title="下载原图"
+                  aria-label={`下载 ${meta.name}`}
+                  className="size-6"
+                  render={<a href={urlFor(meta.id)} download={meta.name} />}
+                >
+                  <Download aria-hidden="true" className="size-3" />
+                </Button>
+              </div>
+            </figcaption>
+          </figure>
+        ) : (
+          <div key={meta.id} className="relative">
+            <button
+              type="button"
+              data-testid="attachment-image"
+              data-attachment-id={meta.id}
+              title={`${meta.name} · ${formatSize(meta.size)}`}
+              aria-label={`预览图片 ${meta.name}`}
+              onClick={() => setPreviewId(meta.id)}
+              className={`block cursor-pointer overflow-hidden border border-border/70 bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+                effectiveVariant === "compact" ? "rounded-lg" : "rounded-xl"
+              }`}
+            >
+              <img
+                src={urlFor(meta.id)}
+                alt={meta.name}
+                loading="lazy"
+                decoding="async"
+                className={
+                  effectiveVariant === "compact"
+                    ? "size-12 object-cover"
+                    : "h-24 w-auto max-w-60 object-cover"
+                }
+              />
+            </button>
+            {onRemove && (
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="outline"
+                aria-label={`移除附件 ${meta.name}`}
+                title="移除附件"
+                onClick={() => onRemove(meta.id)}
+                className="absolute -top-1.5 -right-1.5 size-5 rounded-full bg-background p-0 text-muted-foreground shadow-sm hover:text-foreground before:rounded-full"
+              >
+                <X aria-hidden="true" className="size-3" />
+              </Button>
+            )}
+          </div>
+        ),
+      )}
 
       {files.map((meta) =>
         onRemove ? (
@@ -283,199 +600,11 @@ export function AttachmentPreview({
         ),
       )}
 
-      <Dialog
-        open={activeImage !== null}
-        onOpenChange={(open) => {
-          if (!open) setPreviewId(null);
-        }}
-        onOpenChangeComplete={(open) => {
-          if (!open) setRenderedImage(null);
-        }}
-      >
-        {displayedImage && (
-          <DialogPortal>
-            <DialogBackdrop className="bg-black/60 backdrop-blur-md" />
-            <DialogPrimitive.Popup
-              data-testid="attachment-lightbox"
-              className="fixed inset-0 z-50 flex flex-col text-white outline-none transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0"
-            >
-              <header className="flex h-12 shrink-0 items-center justify-between gap-4 px-4">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <DialogTitle className="truncate font-sans text-sm font-medium text-white/95">
-                    {displayedImage.name}
-                  </DialogTitle>
-                  {images.length > 1 && activeIndex >= 0 && (
-                    <span className="shrink-0 text-xs text-white/70 tabular-nums">
-                      {activeIndex + 1} / {images.length}
-                    </span>
-                  )}
-                  <DialogDescription className="sr-only">
-                    {formatSize(displayedImage.size)}
-                    {images.length > 1 ? " · 左右方向键切换" : ""}
-                    {" · 滚轮缩放 · 双击放大 · 点击空白处或按 Esc 关闭"}
-                  </DialogDescription>
-                </div>
-
-                <div className="flex shrink-0 items-center gap-0.5" data-testid="lightbox-controls">
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    aria-label="缩小"
-                    title="缩小 (-)"
-                    disabled={scale <= MIN_LIGHTBOX_SCALE}
-                    data-testid="lightbox-zoom-out"
-                    onClick={() =>
-                      setScale((prev) => {
-                        const next = stepLightboxScale(prev, "out");
-                        if (next <= 1) setPan({ x: 0, y: 0 });
-                        return next;
-                      })
-                    }
-                    className={lightboxBtnClass}
-                  >
-                    <ZoomOut aria-hidden="true" className="size-4" />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    aria-label="重置缩放"
-                    title="重置缩放与旋转 (0)"
-                    disabled={!isTransformed}
-                    data-testid="lightbox-zoom-reset"
-                    onClick={resetTransform}
-                    className={`min-w-11 px-1.5 font-mono text-xs tabular-nums ${lightboxBtnClass}`}
-                  >
-                    {Math.round(scale * 100)}%
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    aria-label="放大"
-                    title="放大 (+)"
-                    disabled={scale >= MAX_LIGHTBOX_SCALE}
-                    data-testid="lightbox-zoom-in"
-                    onClick={() => setScale((prev) => stepLightboxScale(prev, "in"))}
-                    className={lightboxBtnClass}
-                  >
-                    <ZoomIn aria-hidden="true" className="size-4" />
-                  </Button>
-                  <Separator orientation="vertical" className="mx-1 h-4 bg-white/15" />
-                  <Button
-                    type="button"
-                    size="icon"
-                    variant="ghost"
-                    aria-label="顺时针旋转 90 度"
-                    title="旋转 90° (R)"
-                    data-testid="lightbox-rotate"
-                    onClick={() => setRotation((prev) => nextLightboxRotation(prev))}
-                    className={lightboxBtnClass}
-                  >
-                    <RotateCw aria-hidden="true" className="size-4" />
-                  </Button>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="下载原图"
-                    title="下载原图"
-                    className={lightboxBtnClass}
-                    render={<a href={urlFor(displayedImage.id)} download={displayedImage.name} />}
-                  >
-                    <Download aria-hidden="true" className="size-4" />
-                  </Button>
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="在新标签页打开原图"
-                    title="在新标签页打开原图"
-                    className={lightboxBtnClass}
-                    render={<a href={urlFor(displayedImage.id)} target="_blank" rel="noreferrer" />}
-                  >
-                    <ExternalLink aria-hidden="true" className="size-4" />
-                  </Button>
-                  <DialogClose
-                    render={
-                      <Button
-                        type="button"
-                        size="icon"
-                        variant="ghost"
-                        aria-label="关闭预览"
-                        title="关闭 (Esc)"
-                        data-testid="lightbox-close"
-                        className={lightboxBtnClass}
-                      />
-                    }
-                  >
-                    <X aria-hidden="true" className="size-4" />
-                  </DialogClose>
-                </div>
-              </header>
-
-              <div
-                onClick={handleStageClick}
-                onWheel={handleWheel}
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={endDrag}
-                onPointerCancel={endDrag}
-                data-testid="lightbox-stage"
-                className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden px-6 pt-4 pb-12 select-none touch-none sm:px-12 ${
-                  scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-default"
-                }`}
-              >
-                <img
-                  src={urlFor(displayedImage.id)}
-                  alt={displayedImage.name}
-                  draggable={false}
-                  onDoubleClick={handleDoubleClick}
-                  data-testid="lightbox-image"
-                  style={{
-                    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
-                    transition: dragging ? "none" : "transform 160ms cubic-bezier(0.215, 0.61, 0.355, 1)",
-                  }}
-                  className={`max-h-full w-auto max-w-full rounded-sm object-contain shadow-2xl will-change-transform motion-reduce:transition-none ${
-                    scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
-                  }`}
-                />
-                {images.length > 1 && activeIndex >= 0 && (
-                  <>
-                    <Button
-                      type="button"
-                      size="icon-lg"
-                      variant="ghost"
-                      aria-label="上一张图片"
-                      title="上一张图片 (←)"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setPreviewId(images[(activeIndex - 1 + images.length) % images.length]!.id);
-                      }}
-                      className="absolute top-1/2 left-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
-                    >
-                      <ChevronLeft aria-hidden="true" className="size-5" />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="icon-lg"
-                      variant="ghost"
-                      aria-label="下一张图片"
-                      title="下一张图片 (→)"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        setPreviewId(images[(activeIndex + 1) % images.length]!.id);
-                      }}
-                      className="absolute top-1/2 right-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
-                    >
-                      <ChevronRight aria-hidden="true" className="size-5" />
-                    </Button>
-                  </>
-                )}
-              </div>
-            </DialogPrimitive.Popup>
-          </DialogPortal>
-        )}
-      </Dialog>
+      <ImageLightbox
+        images={lightboxItems}
+        activeId={previewId}
+        onActiveIdChange={setPreviewId}
+      />
     </div>
   );
 }

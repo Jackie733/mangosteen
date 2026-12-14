@@ -37,9 +37,15 @@ export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 export const MAX_ATTACHMENTS_PER_ITEM = 12;
 
+export const MAX_TASK_ATTACHMENTS = 120;
+
 export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
 
 export const MAX_ATTACHMENT_NAME_CHARS = 120;
+
+export const MAX_ATTACHMENT_CAPTION_CHARS = 2000;
+
+export type AttachmentSource = "user" | "assistant";
 
 /** 附件元数据：二进制独立落盘，此处只保存引用与摘要。 */
 export interface AttachmentMeta {
@@ -52,4 +58,8 @@ export interface AttachmentMeta {
   size: number;
   sha256: string;
   addedAt: number;
+  /** 附件来源（旧数据缺省时按用户输入处理） */
+  source?: AttachmentSource;
+  /** 可选说明或生成提示词（如图片生成 revisedPrompt） */
+  caption?: string;
 }
