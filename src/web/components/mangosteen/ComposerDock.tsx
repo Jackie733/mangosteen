@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import {
   ChevronDown,
   ClipboardType,
@@ -17,11 +17,13 @@ import type {
   TaskFileMention,
 } from "../../../core/types.ts";
 import { api, stagedAttachmentUrl } from "../../api.ts";
+import { cn } from "../../lib/utils.ts";
 import { invalidateProjectTasks } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { ComposerHeader } from "../ui/composer.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
@@ -41,22 +43,26 @@ function PasteBlockCard({
 }) {
   const firstLine = block.text.split("\n").find((l) => l.trim().length > 0)?.trim() ?? "";
   return (
-    <div
+    <Collapsible
+      open={expanded}
+      onOpenChange={onToggle}
       data-testid="paste-block-card"
-      className="rounded-lg border border-border/60 bg-muted/50 px-2.5 py-1.5 text-xs"
+      className="rounded-lg bg-muted/55 px-2.5 py-1.5 text-xs"
     >
       <div className="flex items-center gap-1.5">
         {block.kind === "code" ? (
-          <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" />
+          <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         ) : (
-          <ClipboardType className="size-3.5 shrink-0 text-muted-foreground" />
+          <ClipboardType aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         )}
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-          title={expanded ? "收起粘贴内容" : "展开查看粘贴内容"}
+        <CollapsibleTrigger
+          render={
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-sm"
+              title={expanded ? "收起粘贴内容" : "展开查看粘贴内容"}
+            />
+          }
         >
           <span className="shrink-0 font-medium text-foreground/90">
             {block.kind === "code" ? "粘贴代码" : "粘贴文本"} · {block.lineCount} 行
@@ -67,10 +73,13 @@ function PasteBlockCard({
             </span>
           )}
           <ChevronDown
-            className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${expanded ? "rotate-180" : ""}`}
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+              expanded && "rotate-180",
+            )}
             aria-hidden="true"
           />
-        </button>
+        </CollapsibleTrigger>
         <Button
           type="button"
           size="icon-xs"
@@ -79,15 +88,15 @@ function PasteBlockCard({
           aria-label="移除粘贴块"
           onClick={onRemove}
         >
-          <X className="size-3.5" />
+          <X aria-hidden="true" className="size-3.5" />
         </Button>
       </div>
-      {expanded && (
-        <pre className="mt-1.5 max-h-44 overflow-auto rounded bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
+      <CollapsiblePanel>
+        <pre className="mt-1.5 max-h-44 overflow-auto rounded-md bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
           {block.text}
         </pre>
-      )}
-    </div>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 
@@ -105,27 +114,34 @@ function PlanQuoteCard({
   onRemove: () => void;
 }) {
   return (
-    <div
+    <Collapsible
+      open={expanded}
+      onOpenChange={onToggle}
       data-testid="plan-quote-card"
-      className="rounded-lg border border-border/60 bg-muted/50 px-2.5 py-2 text-xs"
+      className="rounded-lg border-s-2 border-s-brand/60 bg-muted/55 px-2.5 py-2 text-xs"
     >
       <div className="flex items-center gap-1.5">
-        <Quote className="size-3.5 shrink-0 text-muted-foreground" />
-        <button
-          type="button"
-          onClick={onToggle}
-          aria-expanded={expanded}
-          className="flex min-w-0 flex-1 items-center gap-1 text-left"
-          title={expanded ? "收起引用" : "展开引用"}
+        <Quote aria-hidden="true" className="size-3.5 shrink-0 text-brand/80" />
+        <CollapsibleTrigger
+          render={
+            <button
+              type="button"
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-sm"
+              title={expanded ? "收起引用" : "展开引用"}
+            />
+          }
         >
           <span className="shrink-0 font-medium text-foreground/90">
             plan.md · 引用 {index + 1}（选中时的文本）
           </span>
           <ChevronDown
-            className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${expanded ? "rotate-180" : ""}`}
+            className={cn(
+              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+              expanded && "rotate-180",
+            )}
             aria-hidden="true"
           />
-        </button>
+        </CollapsibleTrigger>
         <Button
           type="button"
           size="icon-xs"
@@ -134,15 +150,20 @@ function PlanQuoteCard({
           aria-label="移除引用"
           onClick={onRemove}
         >
-          <X className="size-3.5" />
+          <X aria-hidden="true" className="size-3.5" />
         </Button>
       </div>
-      {expanded ? (
-        <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words text-foreground/90">{quote.text}</pre>
-      ) : (
-        <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-foreground/80">{quote.text}</div>
+      {!expanded && (
+        <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-foreground/80">
+          {quote.text}
+        </div>
       )}
-    </div>
+      <CollapsiblePanel>
+        <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words text-foreground/90">
+          {quote.text}
+        </pre>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 
@@ -153,6 +174,7 @@ export function ElicitationCard({
   item: PendingElicitationItem;
   projectId: string | null;
 }) {
+  const idPrefix = useId();
   const showToast = useUiStore((s) => s.showToast);
   const [values, setValues] = useState<Record<string, string>>(() => {
     const init: Record<string, string> = {};
@@ -163,10 +185,10 @@ export function ElicitationCard({
     }
     return init;
   });
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<"accept" | "decline" | null>(null);
 
   const submit = async (action: "accept" | "decline") => {
-    setBusy(true);
+    setBusyAction(action);
     try {
       await api.resolveElicitation(
         item.runId,
@@ -177,46 +199,64 @@ export function ElicitationCard({
     } catch (err) {
       showToast(err instanceof Error ? err.message : "提交回复失败", "error");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   return (
     <Alert variant="info" data-testid={`elicitation-card-${item.elicitationId}`} className="min-w-0 overflow-hidden text-xs">
-      <HelpCircle />
+      <HelpCircle aria-hidden="true" />
       <AlertTitle className="break-words">{item.message || "Agent 需要你确认以下信息"}</AlertTitle>
       <AlertDescription className="min-w-0 gap-2.5 text-foreground">
-        {item.fields.map((field) => (
-          <div key={field.key} className="flex min-w-0 flex-col gap-1">
-            <Label className="break-words text-xs text-foreground/90">{field.title}</Label>
-            {field.options && field.options.length > 0 ? (
-              <div className="flex flex-wrap gap-1.5">
-                {field.options.map((opt) => (
-                  <Button
-                    key={opt.value}
-                    type="button"
-                    size="xs"
-                    variant={values[field.key] === opt.value ? "default" : "outline"}
-                    onClick={() => setValues((prev) => ({ ...prev, [field.key]: opt.value }))}
-                  >
-                    {opt.label}
-                  </Button>
-                ))}
-              </div>
-            ) : (
-              <Input
-                size="sm"
-                value={values[field.key] ?? ""}
-                onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
-              />
-            )}
-          </div>
-        ))}
+        {item.fields.map((field) => {
+          const inputId = `${idPrefix}-${field.key}`;
+          return (
+            <div key={field.key} className="flex min-w-0 flex-col gap-1">
+              <Label htmlFor={field.options?.length ? undefined : inputId} className="break-words text-xs text-foreground/90">
+                {field.title}
+              </Label>
+              {field.options && field.options.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {field.options.map((opt) => (
+                    <Button
+                      key={opt.value}
+                      type="button"
+                      size="xs"
+                      aria-pressed={values[field.key] === opt.value}
+                      variant={values[field.key] === opt.value ? "default" : "outline"}
+                      onClick={() => setValues((prev) => ({ ...prev, [field.key]: opt.value }))}
+                    >
+                      {opt.label}
+                    </Button>
+                  ))}
+                </div>
+              ) : (
+                <Input
+                  id={inputId}
+                  size="sm"
+                  value={values[field.key] ?? ""}
+                  onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                />
+              )}
+            </div>
+          );
+        })}
         <div className="flex gap-1.5">
-          <Button size="xs" disabled={busy} onClick={() => void submit("accept")}>
+          <Button
+            size="xs"
+            disabled={busyAction !== null}
+            loading={busyAction === "accept"}
+            onClick={() => void submit("accept")}
+          >
             确认并继续
           </Button>
-          <Button size="xs" variant="ghost" disabled={busy} onClick={() => void submit("decline")}>
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={busyAction !== null}
+            loading={busyAction === "decline"}
+            onClick={() => void submit("decline")}
+          >
             跳过
           </Button>
         </div>
@@ -244,9 +284,6 @@ export function ComposerDock({
 }: {
   projectId: string | null;
   taskId: string | null;
-  /** Action of the currently running run, if any. Queued items can only be
-   * steered into conversational (turn/plan) runs; one-shot runs such as
-   * delivery summarize would silently drop the steered text. */
   activeRunAction?: string | null;
   pendingElicitations: PendingElicitationItem[];
   queuedTurns: QueuedTurn[];
@@ -274,7 +311,6 @@ export function ComposerDock({
     planQuotes.length > 0 ||
     pasteBlocks.length > 0;
 
-  // Renders NOTHING when idle — zero visual clutter.
   if (!hasContent) return null;
 
   const handleSteerQueued = async (qId: string) => {
@@ -308,37 +344,40 @@ export function ComposerDock({
           <div className="text-[11px] font-medium text-muted-foreground">
             待发队列（{queuedTurns.length}）· 当前轮次结束后自动执行
           </div>
-          {queuedTurns.map((q) => (
-            <div
-              key={q.id}
-              className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-muted/50 px-2.5 py-1 text-xs"
-            >
-              <span className="min-w-0 flex-1 truncate text-foreground/90">{q.text}</span>
-              <div className="flex shrink-0 items-center gap-1">
-                {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
+          <div className="divide-y divide-border/50 overflow-hidden rounded-lg bg-muted/45">
+            {queuedTurns.map((q) => (
+              <div
+                key={q.id}
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+              >
+                <span className="min-w-0 flex-1 truncate text-foreground/90">{q.text}</span>
+                <div className="flex shrink-0 items-center gap-1">
+                  {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      title="立即插话（Steer）"
+                      onClick={() => void handleSteerQueued(q.id)}
+                    >
+                      <CornerDownRight aria-hidden="true" className="size-3" />
+                      <span>立即插话</span>
+                    </Button>
+                  )}
                   <Button
                     type="button"
-                    size="xs"
+                    size="icon-xs"
                     variant="ghost"
-                    title="立即插话（Steer）"
-                    onClick={() => void handleSteerQueued(q.id)}
+                    aria-label="移除排队消息"
+                    title="移除"
+                    onClick={() => void handleRemoveQueued(q.id)}
                   >
-                    <CornerDownRight className="size-3" />
-                    <span>立即插话</span>
+                    <Trash2 aria-hidden="true" className="size-3" />
                   </Button>
-                )}
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  title="移除"
-                  onClick={() => void handleRemoveQueued(q.id)}
-                >
-                  <Trash2 className="size-3" />
-                </Button>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       )}
 
@@ -389,26 +428,32 @@ export function ComposerDock({
         <div className="flex flex-wrap items-center gap-1.5">
           {skillName && (
             <Badge variant="info" size="sm" className="gap-1">
-              <Sparkles className="size-3" />
+              <Sparkles aria-hidden="true" className="size-3" />
               <span>skill:{skillName}</span>
-              <button type="button" onClick={onClearSkill} className="hover:opacity-70">
-                <X className="size-3" />
+              <button
+                type="button"
+                aria-label={`移除 skill:${skillName}`}
+                onClick={onClearSkill}
+                className="cursor-pointer rounded-xs hover:opacity-70 focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <X aria-hidden="true" className="size-3" />
               </button>
             </Badge>
           )}
           {mentions.map((m) => (
             <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="secondary" size="sm" className="gap-1 font-mono">
-              <FileCode2 className="size-3" />
+              <FileCode2 aria-hidden="true" className="size-3" />
               <span>
                 {m.path}
                 {m.startLine ? `:${m.startLine}` : ""}
               </span>
               <button
                 type="button"
+                aria-label={`移除文件引用 ${m.path}`}
                 onClick={() => onRemoveMention(m.path)}
-                className="text-muted-foreground hover:text-foreground"
+                className="cursor-pointer rounded-xs text-muted-foreground hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
               >
-                <X className="size-3" />
+                <X aria-hidden="true" className="size-3" />
               </button>
             </Badge>
           ))}

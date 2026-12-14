@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Quote } from "lucide-react";
 import { Button } from "../ui/button.tsx";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 
 interface FloatingQuote {
@@ -92,7 +93,6 @@ export function PlanDocumentPreview({
   const capture = useCallback(() => {
     const container = containerRef.current;
     if (!container || disabled) return;
-    // Keep a keyboard-focused quote button (and its snapshot) alive even if focus moves the selection.
     const active = document.activeElement;
     if (active && buttonWrapRef.current?.contains(active)) return;
 
@@ -116,16 +116,10 @@ export function PlanDocumentPreview({
       hide();
       return;
     }
-    // Prefer the visual end rect (last for forward selections, first for reversed ones).
     let visualRect = rect;
     try {
       const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0 || r.height > 0);
       if (rects.length > 0) {
-        // The anchor is where the drag started, while the focus is where it was
-        // released. In a reversed (bottom-up) selection the anchor is the range
-        // end, so the button belongs at the first rect (the release point) rather
-        // than the last one. Compare the boundary points directly: constructing a
-        // range from anchor to focus collapses to the focus when it is reversed.
         const reversed =
           sel.anchorNode === range.endContainer && sel.anchorOffset === range.endOffset;
         visualRect = reversed ? rects[0]! : rects[rects.length - 1]!;
@@ -137,9 +131,6 @@ export function PlanDocumentPreview({
     let left = visualRect.right + 6;
     if (left + buttonSize > window.innerWidth - 8) left = visualRect.left - buttonSize - 6;
     left = clamp(left, 8, window.innerWidth - buttonSize - 8);
-    // Anchor vertically to the whole selection bounds, not the last line:
-    // using visualRect here placed the button on top of earlier selected
-    // lines for multi-line selections.
     let top = rect.top - buttonSize - 6;
     if (top < 8) top = rect.bottom + 6;
     top = clamp(top, 8, window.innerHeight - buttonSize - 8);
@@ -158,7 +149,6 @@ export function PlanDocumentPreview({
     });
   }, [capture]);
 
-  // Invalidate any transient selection whenever task/project/content/disabled changes.
   useEffect(() => {
     hide();
     clearSelection();
@@ -174,9 +164,6 @@ export function PlanDocumentPreview({
     const onScroll = (event: Event) => {
       const container = containerRef.current;
       const target = event.target;
-      // Capturing also receives scrolls from independent panes (e.g. streamed
-      // chat replies). Only invalidate when the plan or its ancestors scroll;
-      // nested code/table viewports can move selected text as well.
       if (
         target === window ||
         (container && target instanceof Node && (target.contains(container) || container.contains(target)))
@@ -194,15 +181,11 @@ export function PlanDocumentPreview({
       if (event.key.startsWith("Arrow") && event.shiftKey) {
         sourceRef.current = "keyboard";
         const active = document.activeElement;
-        // Moving focus to the quote button must not end keyboard selection extension:
-        // hand focus back to the document so Shift+Arrow keeps growing the range.
         if (active && buttonWrapRef.current?.contains(active)) {
           (active as HTMLElement).blur();
         }
         return;
       }
-      // Tabbing away from the quote button releases the transient selection UI so
-      // focus can continue through the page instead of bouncing back to the portal.
       if (
         event.key === "Tab" &&
         !event.shiftKey &&
@@ -211,8 +194,6 @@ export function PlanDocumentPreview({
         hide();
         return;
       }
-      // Keyboard users reach the transient quote button with Tab, keeping the range
-      // (and its snapshot) alive instead of stealing focus as soon as it appears.
       if (
         event.key === "Tab" &&
         !event.shiftKey &&
@@ -224,8 +205,6 @@ export function PlanDocumentPreview({
         !buttonWrapRef.current?.contains(document.activeElement)
       ) {
         const active = document.activeElement;
-        // The Plan panel lives in a focusable ScrollArea viewport; after a text click
-        // that viewport holds focus, so treat it like the document for this handoff.
         const panelViewport = containerRef.current?.closest('[data-slot="scroll-area-viewport"]');
         const documentLevelFocus =
           !active ||
@@ -233,8 +212,6 @@ export function PlanDocumentPreview({
           active === document.documentElement ||
           Boolean(panelViewport && active === panelViewport);
         if (documentLevelFocus) {
-          // Capture the latest range synchronously: the user may press Tab before the
-          // scheduled animation-frame capture for the final Shift+Arrow step runs.
           capture();
           if (!snapshotRef.current) return;
           const button = buttonWrapRef.current?.querySelector<HTMLButtonElement>("button");
@@ -282,8 +259,6 @@ export function PlanDocumentPreview({
     };
   }, [capture, scheduleCapture, hide, clearSelection]);
 
-  // Keyboard selections: Tab moves focus to the quote button (see onKeyDown);
-  // onPointerUp/getBoundingClientRect re-anchor the floating button while the range grows.
   const handleAdd = () => {
     const snapshot = snapshotRef.current ?? floating;
     if (!snapshot) return;
@@ -293,7 +268,6 @@ export function PlanDocumentPreview({
       return;
     }
     if (!onAddQuote(snapshot.text)) {
-      // Duplicate/limit: keep the snapshot and selection so the user can adjust.
       return;
     }
     hide();
@@ -308,39 +282,42 @@ export function PlanDocumentPreview({
         data-testid="plan-document-preview"
         onPointerUp={() => scheduleCapture()}
       >
-        <MarkdownContent content={content} />
+        {content.trim() ? (
+          <MarkdownContent content={content} className="text-[13px] leading-[1.65]" />
+        ) : (
+          <p className="py-6 text-center text-xs text-muted-foreground">plan.md 当前为空，点击右上角「编辑」开始编写。</p>
+        )}
       </div>
       {floating &&
         createPortal(
           <div
             ref={buttonWrapRef}
-            className="group fixed z-[9999]"
+            className="fixed z-50"
             style={{ left: floating.left, top: floating.top }}
           >
-            {/* Solid primary surface instead of `secondary` (a ~4% alpha tint):
-                the floating button often overlaps paragraph text, and a
-                translucent background let glyphs and the selection highlight
-                show through, covering the icon's color. */}
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="default"
-              data-testid="plan-quote-add-btn"
-              aria-label="引用到 Composer"
-              title="引用到 Composer"
-              className="shadow-md"
-              onPointerDown={(event) => event.preventDefault()}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={handleAdd}
-            >
-              <Quote className="size-4 opacity-100" />
-            </Button>
-            <span
-              aria-hidden="true"
-              className="pointer-events-none absolute bottom-full left-1/2 mb-1 -translate-x-1/2 rounded-md bg-foreground px-1.5 py-0.5 text-[11px] whitespace-nowrap text-background opacity-0 shadow group-hover:opacity-100 group-focus-within:opacity-100"
-            >
-              引用到 Composer
-            </span>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Button
+                    type="button"
+                    size="icon-sm"
+                    variant="default"
+                    data-testid="plan-quote-add-btn"
+                    aria-label="引用到 Composer"
+                    title="引用到 Composer"
+                    className="border-brand bg-brand text-brand-foreground shadow-md hover:bg-brand/90"
+                    onPointerDown={(event) => event.preventDefault()}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={handleAdd}
+                  >
+                    <Quote aria-hidden="true" className="size-4 opacity-100" />
+                  </Button>
+                }
+              />
+              <TooltipPopup side="top" sideOffset={6}>
+                引用到 Composer
+              </TooltipPopup>
+            </Tooltip>
           </div>,
           document.body,
         )}

@@ -23,6 +23,7 @@ import { invalidateProjectTasks, useHubStateQuery, useTaskDetailQuery } from "..
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
+import { BrandMark } from "../BrandMark.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
@@ -39,6 +40,7 @@ import type { WorkspaceDeliveryController } from "./MangosteenWorkspace.tsx";
 class ComposerAnchor extends Component<{ centered: boolean; children: ReactNode }> {
   private anchorRef = createRef<HTMLDivElement>();
   private flipFrame: number | null = null;
+  private cleanupTimer: number | null = null;
 
   getSnapshotBeforeUpdate(prevProps: Readonly<{ centered: boolean; children: ReactNode }>): number | null {
     return prevProps.centered !== this.props.centered
@@ -53,26 +55,38 @@ class ComposerAnchor extends Component<{ centered: boolean; children: ReactNode 
       cancelAnimationFrame(this.flipFrame);
       this.flipFrame = null;
     }
+    if (this.cleanupTimer !== null) {
+      window.clearTimeout(this.cleanupTimer);
+      this.cleanupTimer = null;
+    }
     el.style.transition = "none";
     el.style.transform = "";
     const dy = visualTop - el.getBoundingClientRect().top;
     if (Math.abs(dy) < 4 || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    el.style.willChange = "transform";
     el.style.transform = `translateY(${dy}px)`;
     void el.offsetHeight;
     this.flipFrame = window.requestAnimationFrame(() => {
       this.flipFrame = null;
       el.style.transition = "transform 320ms cubic-bezier(0.645, 0.045, 0.355, 1)";
       el.style.transform = "";
+      this.cleanupTimer = window.setTimeout(() => {
+        this.cleanupTimer = null;
+        if (this.anchorRef.current) {
+          this.anchorRef.current.style.willChange = "";
+        }
+      }, 340);
     });
   }
 
   componentWillUnmount() {
     if (this.flipFrame !== null) cancelAnimationFrame(this.flipFrame);
+    if (this.cleanupTimer !== null) window.clearTimeout(this.cleanupTimer);
   }
 
   render() {
     return (
-      <div ref={this.anchorRef} data-testid="composer-anchor" className="shrink-0 will-change-transform">
+      <div ref={this.anchorRef} data-testid="composer-anchor" className="shrink-0">
         {this.props.children}
       </div>
     );
@@ -140,7 +154,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const liveRun = streamRun ?? detailRun;
   const backgroundBusy = !liveRun && Boolean(pipelinePhase || detail?.isRunning);
 
-  // Drop ended-run guards once a detail fetched after the run ended confirms it is gone.
   useEffect(() => {
     if (!phaseKey || !taskData || endedRuns.length === 0) return;
     const confirmed = endedRuns
@@ -152,10 +165,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
   const taskElicitations = selectedTaskId ? pendingElicitations.filter((e) => e.taskId === selectedTaskId) : [];
 
-  // Auto-open the right panel once a Plan run finishes generating plan.md.
-  // The pending run's baseline is the document last seen while the task was
-  // idle; the panel opens only after the run is confirmed succeeded in a
-  // detail fetch from after its end, so mid-run writes never pop it open early.
   const pendingPlanRunRef = useRef<PendingPlanRun | null>(null);
   const planBaselineRef = useRef<{ taskKey: string; markdown: string | null } | null>(null);
   const autoOpenedPlanRef = useRef<{ taskKey: string; markdown: string } | null>(null);
@@ -168,22 +177,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const takePlanRun = usePlanAutoOpenStore((s) => s.takePlanRun);
   const markPlanRunConsumed = usePlanAutoOpenStore((s) => s.markPlanRunConsumed);
   useEffect(() => {
-    // Navigating to another task (or the blank canvas) abandons the
-    // observation. Consume the run under its original task key so a dispatch
-    // response that only lands after navigating back cannot seed it again.
-    // The ref holds the already-adopted fallback runId, keeping the consumed
-    // entry aligned with the handshake fallback chain.
     const abandoned = pendingPlanRunRef.current;
     if (abandoned && abandoned.taskKey !== phaseKey) {
       markPlanRunConsumed(abandoned.taskKey, abandoned.runId);
       pendingPlanRunRef.current = null;
     }
     if (!phaseKey) return;
-    // Take the dispatch/create registration even before detail arrives: a run
-    // that finished ahead of the first detail response stays observable. A
-    // handshake fallback starts with a new runId, so resolve the pending and
-    // registered runs through the detail's `parentRunId` chain first, keeping
-    // the baseline from the original observation.
     const registration = takePlanRun(phaseKey);
     const taskRuns = detail?.state.runs ?? [];
     const pending = adoptPlanFallbackRun(pendingPlanRunRef.current, taskRuns);
@@ -216,8 +215,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       consumedRunIds: new Set(consumedPlanRunIds ?? []),
     });
     pendingPlanRunRef.current = result.pending;
-    // Once a run is dropped from the observation (decided or superseded), a
-    // late dispatch response must not register it again.
     if (pending && pending.taskKey === phaseKey && result.pending?.runId !== pending.runId) {
       markPlanRunConsumed(phaseKey, pending.runId);
     }
@@ -225,8 +222,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       autoOpenedPlanRef.current = { taskKey: phaseKey, markdown: detail.planMarkdown };
       showRightPanelTab("plan");
     }
-    // Idle sightings refresh the next run's baseline; frozen while a Plan run
-    // is pending (its own mid-run writes must not become the baseline).
     if (!result.pending && !runningPlanRunId && detail) {
       planBaselineRef.current = { taskKey: phaseKey, markdown: detail.planMarkdown };
     }
@@ -286,8 +281,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     }
   };
 
-  // 新建会话（尚未选中任务，或已有任务但还没有任何消息）时，标题 + composer 在舞台中央成组居中；
-  // 任务一旦有内容，composer 回到底部。任务详情加载中（detail 为空）不算新建，避免切任务时闪到中央。
   const taskMessages = detail?.state.messages ?? [];
   const isNewCanvas = !selectedTaskId
     ? true
@@ -316,7 +309,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 data-testid="sidebar-expand-btn"
                 onClick={() => setSidebarOpen(true)}
               >
-                <PanelLeft className="size-4" />
+                <PanelLeft aria-hidden="true" className="size-4" />
               </Button>
               <Button
                 size="icon-xs"
@@ -327,7 +320,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 data-testid="header-new-task-btn"
                 onClick={handleQuickNewTask}
               >
-                <SquarePen className="size-4" />
+                <SquarePen aria-hidden="true" className="size-4" />
               </Button>
             </div>
           )}
@@ -336,6 +329,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               <Input
                 size="sm"
                 autoFocus
+                aria-label="编辑任务标题"
                 value={titleDraft}
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onBlur={() => void commitTitle()}
@@ -352,7 +346,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                   setTitleDraft(detail.state.title);
                   setEditingTitle(true);
                 }}
-                className="truncate text-sm font-semibold text-foreground underline-offset-4 hover:underline"
+                className="truncate rounded-md px-1.5 py-0.5 -mx-1.5 text-sm font-semibold text-foreground transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 title="点击重命名"
               >
                 {detail.state.title}
@@ -368,7 +362,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
           {detail?.state.worktree.branch && (
             <Badge variant="secondary" size="sm" className="hidden font-mono sm:inline-flex">
-              <GitBranch className="size-3" />
+              <GitBranch aria-hidden="true" className="size-3" />
               <span>{detail.state.worktree.branch}</span>
             </Badge>
           )}
@@ -388,11 +382,11 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       data-testid="header-diff-pill"
                       onClick={() => openRightPanelTab("diff")}
                     >
-                      <FileDiff className="size-3.5" />
+                      <FileDiff aria-hidden="true" className="size-3.5" />
                       <span className="font-mono text-[11px] tabular-nums">
-                        <span className="text-emerald-600 dark:text-emerald-400">+{diffStats.additions}</span>
+                        <span className="text-success-foreground">+{diffStats.additions}</span>
                         {diffStats.deletions > 0 && (
-                          <span className="ml-1 text-red-500 dark:text-red-400">-{diffStats.deletions}</span>
+                          <span className="ms-1 text-destructive-foreground">-{diffStats.deletions}</span>
                         )}
                       </span>
                     </Button>
@@ -407,11 +401,11 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       onClick={() => openRightPanelTab("checks")}
                     >
                       {latestChecks.allPassed ? (
-                        <CheckCircle2 className="size-3.5 text-emerald-500" />
+                        <CheckCircle2 aria-hidden="true" className="size-3.5 text-success opacity-100" />
                       ) : (
-                        <XCircle className="size-3.5 text-red-500" />
+                        <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
                       )}
-                      <span className={detail.checksStale ? "text-amber-600 dark:text-amber-400" : ""}>
+                      <span className={detail.checksStale ? "text-warning-foreground" : ""}>
                         Checks{detail.checksStale ? " · 已过期" : ""}
                       </span>
                     </Button>
@@ -425,7 +419,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       data-testid="header-plan-pill"
                       onClick={() => openRightPanelTab("plan")}
                     >
-                      <FileText className="size-3.5" />
+                      <FileText aria-hidden="true" className="size-3.5" />
                       <span>Plan</span>
                     </Button>
                   )}
@@ -437,12 +431,13 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 variant={rightPanelOpen ? "secondary" : "ghost"}
                 id="mgs-right-panel-toggle"
                 data-testid="toggle-right-panel-btn"
+                aria-label={rightPanelOpen ? "收起右侧工程面板" : "展开右侧工程面板"}
                 title={rightPanelOpen ? "收起右侧工程面板" : "展开右侧工程面板"}
                 aria-controls="mgs-right-panel"
                 aria-expanded={rightPanelOpen}
                 onClick={() => setRightPanelOpen(!rightPanelOpen)}
               >
-                <PanelRight className="size-4" />
+                <PanelRight aria-hidden="true" className="size-4" />
               </Button>
             </>
           )}
@@ -474,8 +469,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         />
       )}
 
-      {/* 舞台：有内容时 feed 占满、composer 贴底；新建时 composer 垂直居中、标题紧贴其上方。
-          composer 始终在同一 DOM 位置（不卸载），位置变化由 ComposerAnchor 的 FLIP 过渡衔接。 */}
       <div className="flex min-h-0 flex-1 flex-col">
         {selectedTaskId && !detail && taskLoading ? (
           <TaskDetailLoadingState />
@@ -487,8 +480,11 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           />
         ) : isNewCanvas ? (
           <div className="flex flex-1 basis-0 flex-col justify-end">
-            <div data-testid="new-task-canvas" className="new-task-heading mb-5 px-4 text-center">
-              <h2 className="text-xl font-semibold text-foreground">开始一个新任务</h2>
+            <div data-testid="new-task-canvas" className="new-task-heading mb-6 flex flex-col items-center px-4 text-center">
+              <div className="mb-3 flex size-11 items-center justify-center rounded-2xl bg-brand-soft ring-1 ring-brand/15">
+                <BrandMark className="size-7" />
+              </div>
+              <h2 className="text-xl font-semibold tracking-tight text-foreground">开始一个新任务</h2>
               <p className="mt-1.5 text-sm text-muted-foreground">描述需求即可开始</p>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import type { ReactNode, RefObject } from "react";
 import {
   CheckCircle2,
   ExternalLink,
@@ -10,6 +10,7 @@ import {
   formatDeliveryReviewBadge,
   type TaskDeliveryViewModel,
 } from "../../lib/taskDelivery.ts";
+import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 
@@ -24,6 +25,30 @@ export interface TaskDeliveryBarProps {
   onRetryDiff: () => void;
   receiptRef: RefObject<HTMLDivElement | null>;
   prLinkRef: RefObject<HTMLAnchorElement | null>;
+}
+
+function DeliveryBarShell({
+  barKind,
+  tone = "neutral",
+  children,
+}: {
+  barKind: TaskDeliveryViewModel["barKind"];
+  tone?: "neutral" | "success";
+  children: ReactNode;
+}) {
+  return (
+    <section
+      aria-label="任务交付"
+      data-testid="task-delivery-bar"
+      data-delivery-kind={barKind}
+      className={cn(
+        "@container shrink-0 border-b border-border/70 px-3 py-2 sm:px-4",
+        tone === "success" ? "bg-success/6" : "bg-muted/30",
+      )}
+    >
+      {children}
+    </section>
+  );
 }
 
 export function TaskDeliveryBar({
@@ -61,19 +86,14 @@ export function TaskDeliveryBar({
   if (view.barKind === "delivered_local" && delivery) {
     const shortHash = delivery.shortHash || delivery.commitHash?.slice(0, 8) || null;
     return (
-      <section
-        aria-label="任务交付"
-        data-testid="task-delivery-bar"
-        data-delivery-kind={view.barKind}
-        className="@container shrink-0 border-b border-border/70 bg-muted/35 px-3 py-2 sm:px-4"
-      >
+      <DeliveryBarShell barKind={view.barKind} tone="success">
         <div
           ref={receiptRef}
           tabIndex={-1}
           data-testid="delivery-bar-receipt"
           className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+          <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
           <span className="font-medium text-foreground">已合入本地主干</span>
           {delivery.targetBranch && (
             <Badge size="sm" variant="secondary" className="font-mono" data-testid="delivery-receipt-branch">
@@ -86,18 +106,13 @@ export function TaskDeliveryBar({
             </Badge>
           )}
         </div>
-      </section>
+      </DeliveryBarShell>
     );
   }
 
   if (view.barKind === "delivered_pr" && pr) {
     return (
-      <section
-        aria-label="任务交付"
-        data-testid="task-delivery-bar"
-        data-delivery-kind={view.barKind}
-        className="@container shrink-0 border-b border-border/70 bg-muted/35 px-3 py-2 sm:px-4"
-      >
+      <DeliveryBarShell barKind={view.barKind} tone="success">
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div
             ref={receiptRef}
@@ -105,7 +120,7 @@ export function TaskDeliveryBar({
             data-testid="delivery-bar-receipt"
             className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
             <span className="font-medium text-foreground">PR #{pr.number} 已合并</span>
             {pr.baseBranch && (
               <Badge size="sm" variant="secondary" className="font-mono">
@@ -121,23 +136,18 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-pr-link"
               render={<a ref={prLinkRef} href={pr.url} target="_blank" rel="noreferrer" />}
             >
-              <ExternalLink className="size-3.5" />
+              <ExternalLink aria-hidden="true" className="size-3.5" />
               <span>查看 PR #{pr.number}</span>
             </Button>
           </div>
         </div>
-      </section>
+      </DeliveryBarShell>
     );
   }
 
   if (view.barKind === "paused" && pr) {
     return (
-      <section
-        aria-label="任务交付"
-        data-testid="task-delivery-bar"
-        data-delivery-kind={view.barKind}
-        className="@container shrink-0 border-b border-border/70 bg-muted/35 px-3 py-2 sm:px-4"
-      >
+      <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
             <GitPullRequest className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -156,26 +166,21 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-pr-link"
               render={<a ref={prLinkRef} href={pr.url} target="_blank" rel="noreferrer" />}
             >
-              <ExternalLink className="size-3.5" />
+              <ExternalLink aria-hidden="true" className="size-3.5" />
               <span>查看 PR #{pr.number}</span>
             </Button>
           </div>
         </div>
-      </section>
+      </DeliveryBarShell>
     );
   }
 
   if (view.barKind === "pr_open" && pr) {
     return (
-      <section
-        aria-label="任务交付"
-        data-testid="task-delivery-bar"
-        data-delivery-kind={view.barKind}
-        className="@container shrink-0 border-b border-border/70 bg-muted/35 px-3 py-2 sm:px-4"
-      >
+      <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
-            <GitPullRequest className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+            <GitPullRequest className="size-3.5 shrink-0 text-success" aria-hidden="true" />
             <span className="font-medium text-foreground">已关联 PR #{pr.number}</span>
             <Badge size="sm" variant="info" data-testid="delivery-bar-pr-state">
               开放中
@@ -207,7 +212,7 @@ export function TaskDeliveryBar({
                 data-testid="delivery-bar-retry-diff-btn"
                 onClick={onRetryDiff}
               >
-                <RefreshCw className="size-3.5" />
+                <RefreshCw aria-hidden="true" className="size-3.5" />
                 <span>重试远程检测</span>
               </Button>
             )}
@@ -221,7 +226,7 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-sync-pr-btn"
               onClick={(event) => onSyncPr(event.currentTarget)}
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>同步 PR 状态</span>
             </Button>
             {view.canCreateOrUpdatePr && (
@@ -235,7 +240,7 @@ export function TaskDeliveryBar({
                 data-testid="delivery-bar-pr-btn"
                 onClick={(event) => onOpenForm("pr", event.currentTarget)}
               >
-                <GitPullRequest className="size-3.5" />
+                <GitPullRequest aria-hidden="true" className="size-3.5" />
                 <span>更新 PR</span>
               </Button>
             )}
@@ -246,23 +251,18 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-pr-link"
               render={<a ref={prLinkRef} href={pr.url} target="_blank" rel="noreferrer" />}
             >
-              <ExternalLink className="size-3.5" />
+              <ExternalLink aria-hidden="true" className="size-3.5" />
               <span>查看 PR #{pr.number}</span>
             </Button>
           </div>
         </div>
-      </section>
+      </DeliveryBarShell>
     );
   }
 
   if (view.barKind === "pr_closed" && pr) {
     return (
-      <section
-        aria-label="任务交付"
-        data-testid="task-delivery-bar"
-        data-delivery-kind={view.barKind}
-        className="@container shrink-0 border-b border-border/70 bg-muted/35 px-3 py-2 sm:px-4"
-      >
+      <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
             <GitPullRequest className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
@@ -294,7 +294,7 @@ export function TaskDeliveryBar({
                 data-testid="delivery-bar-retry-diff-btn"
                 onClick={onRetryDiff}
               >
-                <RefreshCw className="size-3.5" />
+                <RefreshCw aria-hidden="true" className="size-3.5" />
                 <span>重试远程检测</span>
               </Button>
             )}
@@ -305,7 +305,7 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-pr-link"
               render={<a ref={prLinkRef} href={pr.url} target="_blank" rel="noreferrer" />}
             >
-              <ExternalLink className="size-3.5" />
+              <ExternalLink aria-hidden="true" className="size-3.5" />
               <span>查看 PR #{pr.number}</span>
             </Button>
             <Button
@@ -318,7 +318,7 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-sync-pr-btn"
               onClick={(event) => onSyncPr(event.currentTarget)}
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>同步 PR 状态</span>
             </Button>
             {view.canDeliverLocal && (
@@ -332,7 +332,7 @@ export function TaskDeliveryBar({
                 data-testid="delivery-bar-merge-btn"
                 onClick={(event) => onOpenForm("merge", event.currentTarget)}
               >
-                <GitMerge className="size-3.5" />
+                <GitMerge aria-hidden="true" className="size-3.5" />
                 <span>合入主干</span>
               </Button>
             )}
@@ -347,29 +347,24 @@ export function TaskDeliveryBar({
                 data-testid="delivery-bar-pr-btn"
                 onClick={(event) => onOpenForm("pr", event.currentTarget)}
               >
-                <GitPullRequest className="size-3.5" />
+                <GitPullRequest aria-hidden="true" className="size-3.5" />
                 <span>创建 PR</span>
               </Button>
             )}
           </div>
         </div>
-      </section>
+      </DeliveryBarShell>
     );
   }
 
   // barKind === "ready"
   return (
-    <section
-      aria-label="任务交付"
-      data-testid="task-delivery-bar"
-      data-delivery-kind={view.barKind}
-      className="@container shrink-0 border-b border-border/70 bg-muted/35 px-3 py-2 sm:px-4"
-    >
+    <DeliveryBarShell barKind={view.barKind}>
       <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
           {view.reviewStatus === "passed" ? (
             <>
-              <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
               <span className="font-medium text-foreground">审核通过 · 待交付</span>
             </>
           ) : (
@@ -400,7 +395,7 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-retry-diff-btn"
               onClick={onRetryDiff}
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>重试远程检测</span>
             </Button>
           )}
@@ -414,7 +409,7 @@ export function TaskDeliveryBar({
             data-testid="delivery-bar-merge-btn"
             onClick={(event) => onOpenForm("merge", event.currentTarget)}
           >
-            <GitMerge className="size-3.5" />
+            <GitMerge aria-hidden="true" className="size-3.5" />
             <span>合入主干</span>
           </Button>
           {view.canCreateOrUpdatePr && (
@@ -428,12 +423,12 @@ export function TaskDeliveryBar({
               data-testid="delivery-bar-pr-btn"
               onClick={(event) => onOpenForm("pr", event.currentTarget)}
             >
-              <GitPullRequest className="size-3.5" />
+              <GitPullRequest aria-hidden="true" className="size-3.5" />
               <span>创建 PR</span>
             </Button>
           )}
         </div>
       </div>
-    </section>
+    </DeliveryBarShell>
   );
 }

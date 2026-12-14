@@ -6,6 +6,7 @@ import type {
   ReasoningEffort,
 } from "../../../hub/types.ts";
 import { effortLabel, getModelEffortCapability, parseRunnerKey } from "../../lib/models.ts";
+import { cn } from "../../lib/utils.ts";
 import { RoutingModelPicker } from "../ui/RoutingModelPicker.tsx";
 import { SimpleSelect } from "../ui/select.tsx";
 
@@ -17,6 +18,7 @@ export function EffortControl({
   onChange,
   testId,
   title = "思考深度（reasoningEffort）",
+  disabled = false,
 }: {
   harnesses: HarnessInfo[];
   harness: HarnessId;
@@ -25,6 +27,7 @@ export function EffortControl({
   onChange: (next?: ReasoningEffort) => void;
   testId: string;
   title?: string;
+  disabled?: boolean;
 }) {
   const effortCap = getModelEffortCapability(harnesses, harness, model);
   const efforts = effortCap.efforts;
@@ -35,6 +38,7 @@ export function EffortControl({
     return (
       <SimpleSelect
         size="sm"
+        disabled={disabled}
         className="w-full min-w-0 font-mono text-xs sm:w-[152px]"
         data-testid={testId}
         title={title}
@@ -57,7 +61,7 @@ export function EffortControl({
   if (effortCap.mode === "locked") {
     return (
       <span
-        className="inline-flex h-7 w-full items-center justify-center overflow-hidden rounded-lg border border-border px-2 py-0.5 font-mono text-xs text-muted-foreground sm:w-[152px]"
+        className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/70 px-2.5 font-mono text-xs text-muted-foreground sm:h-7 sm:w-[152px]"
         data-testid={`${testId}-locked`}
         title={`${lockedLabel}（该模型思考深度由模型变体固定）`}
       >
@@ -68,7 +72,7 @@ export function EffortControl({
 
   return (
     <span
-      className="inline-flex h-7 w-full items-center justify-center overflow-hidden rounded-lg border border-border px-2 py-0.5 text-xs text-muted-foreground sm:w-[152px]"
+      className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/70 px-2.5 text-xs text-muted-foreground sm:h-7 sm:w-[152px]"
       data-testid={`${testId}-unsupported`}
       title="当前模型不支持配置思考深度"
     >
@@ -101,7 +105,10 @@ export function ModelTargetSettings({
 }) {
   return (
     <div
-      className={`grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_152px] ${disabled ? "pointer-events-none opacity-60" : ""}`}
+      className={cn(
+        "grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_152px]",
+        disabled && "opacity-64",
+      )}
       aria-disabled={disabled || undefined}
     >
       <RoutingModelPicker
@@ -110,6 +117,8 @@ export function ModelTargetSettings({
         modelVisibility={modelVisibility}
         value={`${value.harness}::${value.model}`}
         ariaLabel={ariaLabel}
+        disabled={disabled}
+        size="sm"
         onChange={(key) => {
           const parsed = parseRunnerKey(key);
           if (!parsed) return;
@@ -130,6 +139,7 @@ export function ModelTargetSettings({
         onChange={(reasoningEffort) => onChange({ ...value, reasoningEffort })}
         testId={effortTestId}
         title={disabled ? undefined : effortTitle}
+        disabled={disabled}
       />
     </div>
   );

@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { QueryKey } from "@tanstack/react-query";
+import { AlertTriangle } from "lucide-react";
 import { queryClient } from "../../queries.ts";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert.tsx";
 import { AsyncButton } from "../ui/async-button.tsx";
@@ -70,6 +71,7 @@ export function QueryRefreshNotice({
         const label = RESOURCE_LABELS[String(query.queryKey[0] ?? "")] ?? "相关数据";
         return (
           <Alert variant="error" key={query.queryHash} data-testid="query-refresh-error" className="py-2 text-xs">
+            <AlertTriangle aria-hidden="true" />
             <AlertDescription className="text-foreground">
               {label}刷新失败，当前保留上次内容。
             </AlertDescription>

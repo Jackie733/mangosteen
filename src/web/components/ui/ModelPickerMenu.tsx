@@ -10,6 +10,7 @@ import { resolveModelVendor } from "../../lib/modelVendor.ts";
 import { cn } from "../../lib/utils.ts";
 import { useModelFavoritesStore } from "../../stores/modelFavoritesStore.ts";
 import { Badge } from "./badge.tsx";
+import { Button } from "./button.tsx";
 import {
   Command,
   CommandGroup,
@@ -20,11 +21,11 @@ import {
 } from "./command.tsx";
 import { ModelVendorIcon } from "./ModelVendorIcon.tsx";
 
-function tierTone(tier: string): string {
-  if (tier === "sota") return "bg-blue-500/10 text-blue-600 dark:text-blue-400";
-  if (tier === "fast") return "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
-  if (tier === "review") return "bg-amber-500/10 text-amber-600 dark:text-amber-400";
-  return "bg-zinc-500/10 text-zinc-500 dark:text-zinc-400";
+function tierVariant(tier: string): "info" | "success" | "warning" | "secondary" {
+  if (tier === "sota") return "info";
+  if (tier === "fast") return "success";
+  if (tier === "review") return "warning";
+  return "secondary";
 }
 
 function formatCooldownRemaining(until: number, now: number): string {
@@ -67,8 +68,8 @@ function ModelPickerRow({
         onClick={onSelect}
         data-testid={`${testIdPrefix}-option-${option.key}`}
         className={cn(
-          "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs cursor-pointer data-highlighted:bg-[var(--accent-soft)] data-highlighted:text-foreground",
-          selected && "font-semibold text-[var(--accent)]",
+          "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs cursor-pointer data-highlighted:bg-brand-soft data-highlighted:text-foreground",
+          selected && "font-semibold text-brand",
         )}
       >
         <ModelVendorIcon vendor={resolveModelVendor(option)} />
@@ -110,22 +111,24 @@ function ModelPickerRow({
             option.preserved && <Badge size="sm" variant="warning">已保留</Badge>
           )}
           {option.unverified && <Badge size="sm" variant="secondary">未验证</Badge>}
-          <span className={cn("rounded px-1.5 py-0.5 text-[10px] uppercase", tierTone(option.tier))}>
+          <Badge size="sm" variant={tierVariant(option.tier)} className="h-4.5 px-1 text-[10px] uppercase">
             {option.tier}
-          </span>
-          {selected && <Check className="size-3.5" />}
+          </Badge>
+          {selected && <Check aria-hidden="true" className="size-3.5" />}
         </span>
       </CommandItem>
-      <button
+      <Button
         type="button"
+        size="icon-xs"
+        variant="ghost"
         data-testid={`${testIdPrefix}-fav-${option.key}`}
         data-model-favorite={option.key}
         aria-label={favoriteLabel}
         aria-pressed={favorite}
         title={favoriteLabel}
         className={cn(
-          "inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-          favorite && "text-amber-500 dark:text-amber-400",
+          "size-6 shrink-0 text-muted-foreground hover:bg-brand-soft hover:text-brand",
+          favorite && "text-warning-foreground",
         )}
         onClick={(event) => {
           event.preventDefault();
@@ -139,8 +142,8 @@ function ModelPickerRow({
           onToggleFavorite();
         }}
       >
-        <Star className={cn("size-3.5", favorite && "fill-current")} />
-      </button>
+        <Star aria-hidden="true" className={cn("size-3.5", favorite && "fill-current")} />
+      </Button>
     </div>
   );
 }
@@ -214,18 +217,19 @@ export function ModelPickerMenu({
         />
         <CommandList className="p-1.5" viewportProps={{ className: "max-h-[310px]" }}>
           {visibleOptions.length === 0 && (
-            <div data-testid={`${testIdPrefix}-empty`} className="space-y-2 py-6 text-center text-xs text-muted-foreground">
+            <div data-testid={`${testIdPrefix}-empty`} className="flex flex-col items-center gap-2 py-6 text-center text-xs text-muted-foreground">
               <div>{options.length === 0 && filtered ? "当前没有可见模型" : emptyText}</div>
               {options.length === 0 && onManageModels && (
-                <button
+                <Button
                   type="button"
+                  size="xs"
+                  variant="outline"
                   data-testid={`${testIdPrefix}-manage-models-empty`}
                   onClick={onManageModels}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
                 >
-                  <SlidersHorizontal className="size-3" />
+                  <SlidersHorizontal aria-hidden="true" className="size-3" />
                   <span>前往全局设置开启模型</span>
-                </button>
+                </Button>
               )}
             </div>
           )}
@@ -274,17 +278,19 @@ export function ModelPickerMenu({
         </CommandList>
       </Command>
       {onManageModels && (
-        <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/25 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+        <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground">
           <span className="truncate">{filtered ? "已按全局设置过滤" : "显示全部可用模型"}</span>
-          <button
+          <Button
             type="button"
+            size="xs"
+            variant="ghost"
             data-testid={`${testIdPrefix}-manage-models`}
             onClick={onManageModels}
-            className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-medium text-foreground/85 hover:bg-muted hover:text-foreground"
+            className="h-6 px-1.5 text-[11px]"
           >
-            <SlidersHorizontal className="size-3" />
+            <SlidersHorizontal aria-hidden="true" className="size-3" />
             <span>管理显示模型</span>
-          </button>
+          </Button>
         </div>
       )}
     </div>

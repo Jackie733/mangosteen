@@ -19,11 +19,11 @@ export function ChatTypingIndicator({
     >
       <div
         aria-hidden="true"
-        className="flex items-center gap-1 rounded-2xl rounded-es-md bg-muted/80 px-2.5 py-2"
+        className="flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-1.5"
       >
-        <span className="discuss-typing-dot block size-1.5 rounded-full bg-muted-foreground motion-reduce:animate-none" />
-        <span className="discuss-typing-dot block size-1.5 rounded-full bg-muted-foreground [animation-delay:160ms] motion-reduce:animate-none" />
-        <span className="discuss-typing-dot block size-1.5 rounded-full bg-muted-foreground [animation-delay:320ms] motion-reduce:animate-none" />
+        <span className="discuss-typing-dot block size-1.5 rounded-full bg-brand motion-reduce:animate-none" />
+        <span className="discuss-typing-dot block size-1.5 rounded-full bg-brand [animation-delay:160ms] motion-reduce:animate-none" />
+        <span className="discuss-typing-dot block size-1.5 rounded-full bg-brand [animation-delay:320ms] motion-reduce:animate-none" />
       </div>
       <span className="min-w-0 text-xs text-muted-foreground">{label}</span>
       {trailing}

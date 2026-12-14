@@ -291,73 +291,104 @@ export function RightPanel({
       showToast("已保存 plan.md", "success");
     });
 
+  const overlapFileCount = Array.from(new Set(taskOverlaps.flatMap((o) => o.files))).length;
+
   return (
     <RightPanelFrame open={rightPanelOpen}>
-      {/* coss Tabs Header */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3">
-        <Tabs value={effectiveTab} onValueChange={(v) => setRightTab(v as RightPanelTab)}>
-          <TabsList size="sm" variant="default">
-            <TabsTab value="diff" data-testid="right-tab-diff" title={diffTabTitle} className="text-xs">
-              <FileDiff className="size-3.5" />
-              <span>Diff</span>
-              {hasChanges && (
-                <span
-                  data-testid="right-tab-diff-count"
-                  className="font-mono text-[10px] tabular-nums text-muted-foreground"
-                >
-                  {diffStats.filesChanged}
-                </span>
-              )}
-            </TabsTab>
-            <TabsTab
-              value="checks"
-              data-testid="right-tab-checks"
-              data-checks-status={checksTabStatus}
-              title={checksTabTitle}
-              className="text-xs"
+      {/* Flat Underline coss Tabs Header aligned seamlessly to the panel seam */}
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2.5">
+        <div className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]">
+          <Tabs value={effectiveTab} onValueChange={(v) => setRightTab(v as RightPanelTab)}>
+            <TabsList
+              size="sm"
+              variant="underline"
+              className="h-12 gap-0.5 py-0 **:data-[slot=tab-indicator]:bg-brand"
             >
-              {checksTabStatus === "failed" ? (
-                <XCircle className="size-3.5 text-red-500 opacity-100" />
-              ) : checksTabStatus === "stale" ? (
-                <CheckCircle2 className="size-3.5 text-amber-500 opacity-100" />
-              ) : checksTabStatus === "passed" ? (
-                <CheckCircle2 className="size-3.5 text-emerald-500 opacity-100" />
-              ) : (
-                <CheckCircle2 className="size-3.5" />
-              )}
-              <span>Checks</span>
-            </TabsTab>
-            {(hasPlan || editingPlan) && (
-              <TabsTab value="plan" data-testid="right-tab-plan" className="text-xs">
-                <FileText className="size-3.5" />
-                <span>Plan</span>
+              <TabsTab
+                value="diff"
+                data-testid="right-tab-diff"
+                title={diffTabTitle}
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                <FileDiff aria-hidden="true" className="size-3.5" />
+                <span>Diff</span>
+                {hasChanges && (
+                  <span
+                    data-testid="right-tab-diff-count"
+                    className="rounded-sm bg-muted px-1 py-px font-mono text-[10px] tabular-nums text-muted-foreground"
+                  >
+                    {diffStats.filesChanged}
+                  </span>
+                )}
               </TabsTab>
-            )}
-            <TabsTab value="context" data-testid="right-tab-context" className="text-xs">
-              <Layers className="size-3.5" />
-              <span>Context</span>
-            </TabsTab>
-            <TabsTab value="terminal" data-testid="right-tab-terminal" className="text-xs">
-              <TerminalSquare className="size-3.5" />
-              <span>终端</span>
-            </TabsTab>
-            <TabsTab value="runs" data-testid="right-tab-runs" className="text-xs">
-              <Activity className="size-3.5" />
-              <span>Runs</span>
-            </TabsTab>
-          </TabsList>
-        </Tabs>
+              <TabsTab
+                value="checks"
+                data-testid="right-tab-checks"
+                data-checks-status={checksTabStatus}
+                title={checksTabTitle}
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                {checksTabStatus === "failed" ? (
+                  <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
+                ) : checksTabStatus === "stale" ? (
+                  <CheckCircle2 aria-hidden="true" className="size-3.5 text-warning opacity-100" />
+                ) : checksTabStatus === "passed" ? (
+                  <CheckCircle2 aria-hidden="true" className="size-3.5 text-success opacity-100" />
+                ) : (
+                  <CheckCircle2 aria-hidden="true" className="size-3.5" />
+                )}
+                <span>Checks</span>
+              </TabsTab>
+              {(hasPlan || editingPlan) && (
+                <TabsTab
+                  value="plan"
+                  data-testid="right-tab-plan"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <FileText aria-hidden="true" className="size-3.5" />
+                  <span>Plan</span>
+                </TabsTab>
+              )}
+              <TabsTab
+                value="context"
+                data-testid="right-tab-context"
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                <Layers aria-hidden="true" className="size-3.5" />
+                <span>Context</span>
+              </TabsTab>
+              <TabsTab
+                value="terminal"
+                data-testid="right-tab-terminal"
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                <TerminalSquare aria-hidden="true" className="size-3.5" />
+                <span>终端</span>
+              </TabsTab>
+              <TabsTab
+                value="runs"
+                data-testid="right-tab-runs"
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                <Activity aria-hidden="true" className="size-3.5" />
+                <span>Runs</span>
+              </TabsTab>
+            </TabsList>
+          </Tabs>
+        </div>
 
         <Button
           size="icon-xs"
           variant="ghost"
+          aria-label="收起面板"
           title="收起面板"
+          className="shrink-0 text-muted-foreground hover:text-foreground"
           onClick={() => {
             setRightPanelOpen(false);
             document.getElementById("mgs-right-panel-toggle")?.focus();
           }}
         >
-          <X className="size-4" />
+          <X aria-hidden="true" />
         </Button>
       </div>
 
@@ -423,61 +454,77 @@ export function RightPanel({
           }}
           signals={(failedChecks || detail.checksStale || reviewWarning || taskOverlaps.length > 0) && (
             <>
-              {failedChecks && <Badge size="sm" variant="error">Checks 有失败项（不阻断合并）</Badge>}
-              {detail.checksStale && <Badge size="sm" variant="warning">代码有新改动，Checks 已过期</Badge>}
-              {reviewWarning && <Badge size="sm" variant="warning">异构审查标记了阻塞建议</Badge>}
+              {failedChecks && (
+                <Badge size="sm" variant="error" title="Checks 有失败项（不阻断合并）">
+                  Checks 失败
+                </Badge>
+              )}
+              {detail.checksStale && (
+                <Badge size="sm" variant="warning" title="代码有新改动，Checks 已过期">
+                  Checks 已过期
+                </Badge>
+              )}
+              {reviewWarning && (
+                <Badge size="sm" variant="warning" title="异构审查标记了阻塞建议（由你决定是否修复）">
+                  审查有阻塞
+                </Badge>
+              )}
               {taskOverlaps.length > 0 && (
-                <button
-                  type="button"
+                <Badge
+                  size="sm"
+                  variant="warning"
                   data-testid="diff-overlap-warning"
-                  onClick={() => {
-                    if (taskOverlaps.length === 1) {
-                      selectTask(taskOverlaps[0]!.taskId, activeProjectId);
-                    } else {
-                      showToast(
-                        taskOverlaps
-                          .map((o) => `「${o.taskTitle}」(${o.files.slice(0, 2).join(", ")}${o.files.length > 2 ? "…" : ""})`)
-                          .join("；"),
-                        "warning",
-                      );
-                    }
-                  }}
                   title={taskOverlaps
                     .map((o) => `与「${o.taskTitle}」共享：${o.files.join(", ")}`)
                     .join("\n")}
-                  className="inline-flex items-center"
+                  className="cursor-pointer gap-1"
+                  render={
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (taskOverlaps.length === 1) {
+                          selectTask(taskOverlaps[0]!.taskId, activeProjectId);
+                        } else {
+                          showToast(
+                            taskOverlaps
+                              .map((o) => `「${o.taskTitle}」(${o.files.slice(0, 2).join(", ")}${o.files.length > 2 ? "…" : ""})`)
+                              .join("；"),
+                            "warning",
+                          );
+                        }
+                      }}
+                    />
+                  }
                 >
-                  <Badge size="sm" variant="warning" className="cursor-pointer gap-1">
-                    <GitCompareArrows className="size-3" />
-                    <span>
-                      与 {taskOverlaps.length === 1 ? `「${taskOverlaps[0]!.taskTitle.slice(0, 14)}${taskOverlaps[0]!.taskTitle.length > 14 ? "…" : ""}」` : `${taskOverlaps.length} 个并行任务`}共享修改文件（
-                      {Array.from(new Set(taskOverlaps.flatMap((o) => o.files))).length}）
-                    </span>
-                  </Badge>
-                </button>
+                  <GitCompareArrows aria-hidden="true" className="size-3" />
+                  <span>
+                    并行冲突 · {overlapFileCount} 文件
+                  </span>
+                </Badge>
               )}
             </>
           )}
           delivery={(canDeliver || pr || state.worktree.branch || Boolean(checkpoints?.length)) && (
             <Menu>
               <MenuTrigger render={<Button ref={deliveryTrigger} size="xs" variant="ghost" data-testid="task-diff-delivery" />}>
-                交付 <ChevronDown className="size-3" />
+                交付 <ChevronDown aria-hidden="true" className="size-3" />
               </MenuTrigger>
               <MenuPopup align="end" className="min-w-48 max-w-72">
                 <MenuGroup>
                   <MenuGroupLabel className="flex items-center gap-1.5 font-mono">
-                    <GitBranch className="size-3.5 shrink-0" /><span className="truncate" title={branchLabel}>{branchLabel}</span>
+                    <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
+                    <span className="truncate" title={branchLabel}>{branchLabel}</span>
                   </MenuGroupLabel>
                   {canDeliver && (
                     <>
                       <MenuItem data-testid="deliver-merge-open-btn" disabled={!hasChanges || deliveryBusy}
                         onClick={() => delivery.openForm("merge", deliveryTrigger.current)}>
-                        <GitMerge className="size-3.5" /> 合入主干
+                        <GitMerge aria-hidden="true" className="size-3.5" /> 合入主干
                       </MenuItem>
                       {diffData?.remoteProvider && (
                         <MenuItem data-testid="deliver-pr-open-btn" disabled={!hasChanges || deliveryBusy}
                           onClick={() => delivery.openForm("pr", deliveryTrigger.current)}>
-                          <GitPullRequest className="size-3.5" /> {delivery.view.isPrUpdate ? "更新 PR" : "创建 PR"}
+                          <GitPullRequest aria-hidden="true" className="size-3.5" /> {delivery.view.isPrUpdate ? "更新 PR" : "创建 PR"}
                         </MenuItem>
                       )}
                     </>
@@ -485,10 +532,10 @@ export function RightPanel({
                   {pr && (
                     <>
                       <MenuItem render={<a href={pr.url} target="_blank" rel="noreferrer" />}>
-                        <ExternalLink className="size-3.5" /> PR #{pr.number} · {pr.state}
+                        <ExternalLink aria-hidden="true" className="size-3.5" /> PR #{pr.number} · {pr.state}
                       </MenuItem>
                       <MenuItem disabled={deliveryBusy} onClick={() => delivery.syncPr(deliveryTrigger.current)}>
-                        <RefreshCw className="size-3.5" /> 同步 PR 状态
+                        <RefreshCw aria-hidden="true" className="size-3.5" /> 同步 PR 状态
                       </MenuItem>
                     </>
                   )}
@@ -503,7 +550,7 @@ export function RightPanel({
                         showToast(res.message, res.conflict ? "error" : "success");
                       })
                     }>
-                      <RefreshCw className="size-3.5" /> 同步最新主干
+                      <RefreshCw aria-hidden="true" className="size-3.5" /> 同步最新主干
                     </MenuItem>
                     {!hasPlan && (
                       <MenuItem onClick={() => {
@@ -511,19 +558,19 @@ export function RightPanel({
                         setEditingPlan(true);
                         setRightTab("plan");
                       }}>
-                        <FileText className="size-3.5" /> 新建 plan.md
+                        <FileText aria-hidden="true" className="size-3.5" /> 新建 plan.md
                       </MenuItem>
                     )}
                   </>
                 )}
                 {checkpoints && checkpoints.length > 0 && (
                   <MenuSub>
-                    <MenuSubTrigger><History className="size-3.5" /> WIP 检查点 ({checkpoints.length})</MenuSubTrigger>
+                    <MenuSubTrigger><History aria-hidden="true" className="size-3.5" /> WIP 检查点 ({checkpoints.length})</MenuSubTrigger>
                     <MenuSubPopup className="min-w-52 max-w-72">
                       {checkpoints.map((cp) => (
                         <MenuItem key={cp.hash} disabled={deliveryBusy} title={cp.subject}
                           onClick={() => setRollbackTarget({ hash: cp.hash, shortHash: cp.shortHash })}>
-                          <RotateCcw className="size-3.5 shrink-0" />
+                          <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
                           <span className="shrink-0 font-mono text-xs text-muted-foreground">{cp.shortHash}</span>
                           <span className="truncate">{cp.subject}</span>
                         </MenuItem>
@@ -545,7 +592,7 @@ export function RightPanel({
                         showToast("已清理 Worktree", "success");
                       })
                     }>
-                      <Trash2 className="size-3.5" /> 清理 Worktree
+                      <Trash2 aria-hidden="true" className="size-3.5" /> 清理 Worktree
                     </MenuItem>
                   </>
                 )}
@@ -606,9 +653,14 @@ export function RightPanel({
 
           {effectiveTab === "plan" && (
             <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-semibold text-foreground">任务方案（plan.md · 按需自由编辑）</div>
-                <div className="flex gap-1.5">
+              <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+                <div className="flex min-w-0 items-baseline gap-2">
+                  <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
+                  {!editingPlan && !isClosed && (
+                    <span className="truncate text-[11px] text-muted-foreground">划选正文可引用到输入框</span>
+                  )}
+                </div>
+                <div className="flex shrink-0 gap-1.5">
                   {editingPlan ? (
                     <>
                       <Button

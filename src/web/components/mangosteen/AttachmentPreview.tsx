@@ -11,6 +11,8 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { AttachmentMeta } from "../../../core/types.ts";
+import { Badge } from "../ui/badge.tsx";
+import { Button } from "../ui/button.tsx";
 import {
   Dialog,
   DialogBackdrop,
@@ -20,6 +22,7 @@ import {
   DialogPrimitive,
   DialogTitle,
 } from "../ui/dialog.tsx";
+import { Separator } from "../ui/separator.tsx";
 
 export const MIN_LIGHTBOX_SCALE = 0.5;
 export const MAX_LIGHTBOX_SCALE = 6;
@@ -61,6 +64,7 @@ export function AttachmentPreview({
   align?: "start" | "end";
 }) {
   const [previewId, setPreviewId] = useState<string | null>(null);
+  const [renderedImage, setRenderedImage] = useState<AttachmentMeta | null>(null);
   const [scale, setScale] = useState(1);
   const [rotation, setRotation] = useState(0);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -79,6 +83,11 @@ export function AttachmentPreview({
   const files = attachments.filter((meta) => !meta.mimeType.startsWith("image/"));
   const activeIndex = previewId === null ? -1 : images.findIndex((meta) => meta.id === previewId);
   const activeImage = activeIndex >= 0 ? images[activeIndex]! : null;
+  const displayedImage = activeImage ?? renderedImage;
+
+  useEffect(() => {
+    if (activeImage) setRenderedImage(activeImage);
+  }, [activeImage]);
 
   const resetTransform = () => {
     setScale(1);
@@ -193,8 +202,8 @@ export function AttachmentPreview({
   if (attachments.length === 0) return null;
 
   const isTransformed = scale !== 1 || rotation !== 0 || pan.x !== 0 || pan.y !== 0;
-  const toolButtonClass =
-    "inline-flex size-8 items-center justify-center rounded-md text-white/85 transition-colors hover:bg-white/15 hover:text-white focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-40";
+  const lightboxBtnClass =
+    "text-white/85 hover:bg-white/15 hover:text-white focus-visible:ring-white/60 disabled:opacity-40";
 
   return (
     <div className={`flex flex-wrap items-center gap-1.5 ${align === "end" ? "justify-end" : ""}`}>
@@ -207,7 +216,7 @@ export function AttachmentPreview({
             title={`${meta.name} · ${formatSize(meta.size)}`}
             aria-label={`预览图片 ${meta.name}`}
             onClick={() => setPreviewId(meta.id)}
-            className={`block overflow-hidden border border-border/70 bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+            className={`block cursor-pointer overflow-hidden border border-border/70 bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
               compact ? "rounded-lg" : "rounded-xl"
             }`}
           >
@@ -224,56 +233,68 @@ export function AttachmentPreview({
             />
           </button>
           {onRemove && (
-            <button
+            <Button
               type="button"
+              size="icon-xs"
+              variant="outline"
               aria-label={`移除附件 ${meta.name}`}
               title="移除附件"
               onClick={() => onRemove(meta.id)}
-              className="absolute -top-1.5 -right-1.5 rounded-full border border-border bg-background p-0.5 text-muted-foreground shadow-sm hover:text-foreground"
+              className="absolute -top-1.5 -right-1.5 size-5 rounded-full bg-background p-0 text-muted-foreground shadow-sm hover:text-foreground before:rounded-full"
             >
-              <X className="size-3" />
-            </button>
+              <X aria-hidden="true" className="size-3" />
+            </Button>
           )}
         </div>
       ))}
 
       {files.map((meta) =>
         onRemove ? (
-          <span
+          <Badge
             key={meta.id}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-1.5 py-0.5 text-[11px] text-muted-foreground"
+            variant="outline"
+            size="sm"
+            className="gap-1 font-normal text-muted-foreground"
             title={`${meta.name} · ${formatSize(meta.size)}`}
           >
-            <Paperclip className="size-3" />
+            <Paperclip aria-hidden="true" className="size-3" />
             <span className="max-w-[160px] truncate">{meta.name}</span>
             <button
               type="button"
               aria-label={`移除附件 ${meta.name}`}
               onClick={() => onRemove(meta.id)}
-              className="hover:text-foreground"
+              className="cursor-pointer rounded-xs hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring focus-visible:outline-none"
             >
-              <X className="size-3" />
+              <X aria-hidden="true" className="size-3" />
             </button>
-          </span>
+          </Badge>
         ) : (
-          <a
+          <Badge
             key={meta.id}
-            href={urlFor(meta.id)}
-            target="_blank"
-            rel="noreferrer"
+            variant="outline"
+            size="sm"
+            className="gap-1 font-normal text-muted-foreground hover:text-foreground"
             title={`${meta.name} · ${formatSize(meta.size)}`}
-            className="inline-flex items-center gap-1 rounded-md border border-border bg-background/80 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+            render={<a href={urlFor(meta.id)} target="_blank" rel="noreferrer" />}
           >
-            <Paperclip className="size-3" />
+            <Paperclip aria-hidden="true" className="size-3" />
             <span className="max-w-[160px] truncate">{meta.name}</span>
-          </a>
+          </Badge>
         ),
       )}
 
-      <Dialog open={activeImage !== null} onOpenChange={(open) => !open && setPreviewId(null)}>
-        {activeImage && (
+      <Dialog
+        open={activeImage !== null}
+        onOpenChange={(open) => {
+          if (!open) setPreviewId(null);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) setRenderedImage(null);
+        }}
+      >
+        {displayedImage && (
           <DialogPortal>
-            <DialogBackdrop className="bg-black/55 backdrop-blur-md" />
+            <DialogBackdrop className="bg-black/60 backdrop-blur-md" />
             <DialogPrimitive.Popup
               data-testid="attachment-lightbox"
               className="fixed inset-0 z-50 flex flex-col text-white outline-none transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0"
@@ -281,23 +302,25 @@ export function AttachmentPreview({
               <header className="flex h-12 shrink-0 items-center justify-between gap-4 px-4">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <DialogTitle className="truncate font-sans text-sm font-medium text-white/95">
-                    {activeImage.name}
+                    {displayedImage.name}
                   </DialogTitle>
-                  {images.length > 1 && (
+                  {images.length > 1 && activeIndex >= 0 && (
                     <span className="shrink-0 text-xs text-white/70 tabular-nums">
                       {activeIndex + 1} / {images.length}
                     </span>
                   )}
                   <DialogDescription className="sr-only">
-                    {formatSize(activeImage.size)}
+                    {formatSize(displayedImage.size)}
                     {images.length > 1 ? " · 左右方向键切换" : ""}
                     {" · 滚轮缩放 · 双击放大 · 点击空白处或按 Esc 关闭"}
                   </DialogDescription>
                 </div>
 
                 <div className="flex shrink-0 items-center gap-0.5" data-testid="lightbox-controls">
-                  <button
+                  <Button
                     type="button"
+                    size="icon"
+                    variant="ghost"
                     aria-label="缩小"
                     title="缩小 (-)"
                     disabled={scale <= MIN_LIGHTBOX_SCALE}
@@ -309,69 +332,83 @@ export function AttachmentPreview({
                         return next;
                       })
                     }
-                    className={toolButtonClass}
+                    className={lightboxBtnClass}
                   >
-                    <ZoomOut className="size-4" />
-                  </button>
-                  <button
+                    <ZoomOut aria-hidden="true" className="size-4" />
+                  </Button>
+                  <Button
                     type="button"
+                    size="sm"
+                    variant="ghost"
                     aria-label="重置缩放"
                     title="重置缩放与旋转 (0)"
                     disabled={!isTransformed}
                     data-testid="lightbox-zoom-reset"
                     onClick={resetTransform}
-                    className="inline-flex h-8 min-w-11 items-center justify-center rounded-md px-1.5 font-mono text-xs text-white/85 tabular-nums transition-colors hover:bg-white/15 hover:text-white focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50"
+                    className={`min-w-11 px-1.5 font-mono text-xs tabular-nums ${lightboxBtnClass}`}
                   >
                     {Math.round(scale * 100)}%
-                  </button>
-                  <button
+                  </Button>
+                  <Button
                     type="button"
+                    size="icon"
+                    variant="ghost"
                     aria-label="放大"
                     title="放大 (+)"
                     disabled={scale >= MAX_LIGHTBOX_SCALE}
                     data-testid="lightbox-zoom-in"
                     onClick={() => setScale((prev) => stepLightboxScale(prev, "in"))}
-                    className={toolButtonClass}
+                    className={lightboxBtnClass}
                   >
-                    <ZoomIn className="size-4" />
-                  </button>
-                  <span aria-hidden="true" className="mx-1 h-4 w-px bg-white/15" />
-                  <button
+                    <ZoomIn aria-hidden="true" className="size-4" />
+                  </Button>
+                  <Separator orientation="vertical" className="mx-1 h-4 bg-white/15" />
+                  <Button
                     type="button"
+                    size="icon"
+                    variant="ghost"
                     aria-label="顺时针旋转 90 度"
                     title="旋转 90° (R)"
                     data-testid="lightbox-rotate"
                     onClick={() => setRotation((prev) => nextLightboxRotation(prev))}
-                    className={toolButtonClass}
+                    className={lightboxBtnClass}
                   >
-                    <RotateCw className="size-4" />
-                  </button>
-                  <a
-                    href={urlFor(activeImage.id)}
-                    download={activeImage.name}
-                    title="下载原图"
+                    <RotateCw aria-hidden="true" className="size-4" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
                     aria-label="下载原图"
-                    className={toolButtonClass}
+                    title="下载原图"
+                    className={lightboxBtnClass}
+                    render={<a href={urlFor(displayedImage.id)} download={displayedImage.name} />}
                   >
-                    <Download className="size-4" />
-                  </a>
-                  <a
-                    href={urlFor(activeImage.id)}
-                    target="_blank"
-                    rel="noreferrer"
-                    title="在新标签页打开原图"
+                    <Download aria-hidden="true" className="size-4" />
+                  </Button>
+                  <Button
+                    size="icon"
+                    variant="ghost"
                     aria-label="在新标签页打开原图"
-                    className={toolButtonClass}
+                    title="在新标签页打开原图"
+                    className={lightboxBtnClass}
+                    render={<a href={urlFor(displayedImage.id)} target="_blank" rel="noreferrer" />}
                   >
-                    <ExternalLink className="size-4" />
-                  </a>
+                    <ExternalLink aria-hidden="true" className="size-4" />
+                  </Button>
                   <DialogClose
-                    aria-label="关闭预览"
-                    title="关闭 (Esc)"
-                    data-testid="lightbox-close"
-                    className={toolButtonClass}
+                    render={
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        aria-label="关闭预览"
+                        title="关闭 (Esc)"
+                        data-testid="lightbox-close"
+                        className={lightboxBtnClass}
+                      />
+                    }
                   >
-                    <X className="size-4" />
+                    <X aria-hidden="true" className="size-4" />
                   </DialogClose>
                 </div>
               </header>
@@ -389,8 +426,8 @@ export function AttachmentPreview({
                 }`}
               >
                 <img
-                  src={urlFor(activeImage.id)}
-                  alt={activeImage.name}
+                  src={urlFor(displayedImage.id)}
+                  alt={displayedImage.name}
                   draggable={false}
                   onDoubleClick={handleDoubleClick}
                   data-testid="lightbox-image"
@@ -402,32 +439,36 @@ export function AttachmentPreview({
                     scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
                   }`}
                 />
-                {images.length > 1 && (
+                {images.length > 1 && activeIndex >= 0 && (
                   <>
-                    <button
+                    <Button
                       type="button"
+                      size="icon-lg"
+                      variant="ghost"
                       aria-label="上一张图片"
                       title="上一张图片 (←)"
                       onClick={(event) => {
                         event.stopPropagation();
                         setPreviewId(images[(activeIndex - 1 + images.length) % images.length]!.id);
                       }}
-                      className="absolute top-1/2 left-4 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm transition-colors hover:bg-black/65 focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:outline-none"
+                      className="absolute top-1/2 left-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
                     >
-                      <ChevronLeft className="size-5" />
-                    </button>
-                    <button
+                      <ChevronLeft aria-hidden="true" className="size-5" />
+                    </Button>
+                    <Button
                       type="button"
+                      size="icon-lg"
+                      variant="ghost"
                       aria-label="下一张图片"
                       title="下一张图片 (→)"
                       onClick={(event) => {
                         event.stopPropagation();
                         setPreviewId(images[(activeIndex + 1) % images.length]!.id);
                       }}
-                      className="absolute top-1/2 right-4 inline-flex size-10 -translate-y-1/2 items-center justify-center rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm transition-colors hover:bg-black/65 focus-visible:ring-2 focus-visible:ring-white/60 focus-visible:outline-none"
+                      className="absolute top-1/2 right-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
                     >
-                      <ChevronRight className="size-5" />
-                    </button>
+                      <ChevronRight aria-hidden="true" className="size-5" />
+                    </Button>
                   </>
                 )}
               </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { PendingElicitationItem, TaskSummary } from "../../../core/types.ts";
+import { cn } from "../../lib/utils.ts";
 import { useTasksQuery } from "../../queries.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -22,6 +23,8 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog.tsx";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "../ui/empty.tsx";
+import { Kbd, KbdGroup } from "../ui/kbd.tsx";
 import { ElicitationCard } from "./ComposerDock.tsx";
 
 export interface AttentionQueueItem {
@@ -137,6 +140,7 @@ export function AttentionQueueDialog({
   );
 
   const [activeIdx, setActiveIdx] = useState(0);
+  const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
 
   useEffect(() => {
     if (open) setActiveIdx(0);
@@ -161,11 +165,6 @@ export function AttentionQueueDialog({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onOpenChange(false);
-        return;
-      }
       const target = e.target as HTMLElement | null;
       const insideInput =
         target &&
@@ -175,12 +174,20 @@ export function AttentionQueueDialog({
       if (insideInput) return;
 
       if (items.length === 0) return;
-      if (e.key === "ArrowDown" || (e.key === "Tab" && !e.shiftKey)) {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIdx((idx) => (idx + 1) % items.length);
-      } else if (e.key === "ArrowUp" || (e.key === "Tab" && e.shiftKey)) {
+        setActiveIdx((idx) => {
+          const next = (idx + 1) % items.length;
+          itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
+      } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setActiveIdx((idx) => (idx - 1 + items.length) % items.length);
+        setActiveIdx((idx) => {
+          const next = (idx - 1 + items.length) % items.length;
+          itemRefs.current[next]?.scrollIntoView({ block: "nearest" });
+          return next;
+        });
       } else if (e.key === "Enter") {
         const current = items[activeIdx];
         if (current && current.kind !== "elicitation") {
@@ -195,56 +202,63 @@ export function AttentionQueueDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogPopup className="max-w-xl" data-testid="attention-queue-dialog">
+      <DialogPopup className="max-h-[82vh] max-w-xl" data-testid="attention-queue-dialog">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
-            <Inbox className="size-4 text-muted-foreground" />
+            <Inbox className="size-4 text-brand" aria-hidden="true" />
             <span>待处理速审队列</span>
-            <Badge size="sm" variant="secondary" className="font-mono text-[10.5px]">
-              Mod+Shift+J
-            </Badge>
+            <KbdGroup className="ms-1">
+              <Kbd>Mod</Kbd>
+              <Kbd>Shift</Kbd>
+              <Kbd>J</Kbd>
+            </KbdGroup>
           </DialogTitle>
           <DialogDescription>
-            汇总当前需要确认提问、修复失败、复核审查或交付合入的任务。使用 ↑/↓ 或 Tab 切换，Enter 直达任务，Esc 关闭。
+            汇总当前需要确认提问、修复失败、复核审查或交付合入的任务。使用 ↑/↓ 切换，Enter 直达任务，Esc 关闭。
           </DialogDescription>
         </DialogHeader>
 
-        <DialogPanel className="max-h-[60vh] overflow-y-auto pt-2">
+        <DialogPanel className="pt-2">
           {items.length === 0 ? (
-            <div
-              data-testid="attention-queue-empty"
-              className="flex flex-col items-center justify-center gap-2 py-10 text-center text-xs text-muted-foreground"
-            >
-              <CheckCircle2 className="size-6 text-emerald-500/80" />
-              <div>当前没有待处理事项，所有任务井然有序。</div>
-            </div>
+            <Empty data-testid="attention-queue-empty" className="gap-2 py-10">
+              <EmptyHeader>
+                <EmptyMedia className="mb-1">
+                  <CheckCircle2 className="size-6 text-success" aria-hidden="true" />
+                </EmptyMedia>
+                <EmptyDescription className="text-xs">
+                  当前没有待处理事项，所有任务井然有序。
+                </EmptyDescription>
+              </EmptyHeader>
+            </Empty>
           ) : (
-            <div className="flex flex-col gap-2" data-testid="attention-queue-list">
+            <div className="flex flex-col divide-y divide-border/60" data-testid="attention-queue-list">
               {items.map((item, idx) => {
                 const selected = idx === activeIdx;
                 return (
                   <div
                     key={item.key}
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     data-testid={`attention-item-${item.taskId}`}
                     onMouseEnter={() => setActiveIdx(idx)}
-                    className={`rounded-xl border p-3 transition-colors ${
-                      selected
-                        ? "border-primary/60 bg-accent/50"
-                        : "border-border/70 bg-background hover:bg-muted/30"
-                    }`}
+                    className={cn(
+                      "px-3 py-2.5 transition-colors first:rounded-t-lg last:rounded-b-lg",
+                      selected ? "bg-accent/65" : "hover:bg-accent/35",
+                    )}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 flex-1 items-start gap-2">
+                    <div className="flex items-start justify-between gap-2.5">
+                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
                         {item.kind === "elicitation" ? (
-                          <HelpCircle className="mt-0.5 size-4 shrink-0 text-info" />
+                          <HelpCircle className="mt-0.5 size-4 shrink-0 text-info" aria-hidden="true" />
                         ) : item.kind === "needs_attention" ? (
-                          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
                         ) : item.kind === "checks_failed" ? (
-                          <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                          <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
                         ) : item.kind === "review_concern" ? (
-                          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" />
+                          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
                         ) : (
-                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
                         )}
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -282,12 +296,12 @@ export function AttentionQueueDialog({
                       <Button
                         type="button"
                         size="xs"
-                        variant={selected ? "default" : "outline"}
+                        variant={selected ? "default" : "ghost"}
                         data-testid={`attention-jump-${item.taskId}`}
                         onClick={() => jumpToItem(item)}
                       >
                         <span>前往</span>
-                        <ArrowRight className="size-3" />
+                        <ArrowRight className="size-3" aria-hidden="true" />
                       </Button>
                     </div>
 

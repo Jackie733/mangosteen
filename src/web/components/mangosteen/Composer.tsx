@@ -56,6 +56,7 @@ import { useLastModelStore } from "../../stores/lastModelStore.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
+import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
   Composer as UiComposer,
@@ -521,6 +522,8 @@ export function Composer({
         {/* Slash Command / Skill Popover Menu */}
         {slashQuery !== null && slashItems.length > 0 && (
           <div
+            role="listbox"
+            aria-label="命令与技能"
             data-testid="composer-slash-menu"
             className="absolute right-1 bottom-full left-1 z-30 mb-1.5 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg/5 before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-xl)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)]"
           >
@@ -533,6 +536,8 @@ export function Composer({
                 <button
                   key={`${item.kind}:${item.id}`}
                   type="button"
+                  role="option"
+                  aria-selected={idx === menuIdx}
                   data-menu-idx={idx}
                   onMouseDown={(e) => {
                     e.preventDefault();
@@ -543,7 +548,7 @@ export function Composer({
                   }`}
                 >
                   <div className="flex items-center gap-2 font-mono font-medium">
-                    {item.kind === "skill" && <Sparkles className="size-3 text-info" />}
+                    {item.kind === "skill" && <Sparkles aria-hidden="true" className="size-3 text-brand" />}
                     <span>{item.label}</span>
                   </div>
                   <span className="truncate text-muted-foreground">{item.description}</span>
@@ -556,6 +561,8 @@ export function Composer({
         {/* @File Fuzzy Mention Popover Menu */}
         {mentionQuery !== null && taskId && (
           <div
+            role="listbox"
+            aria-label="引用文件"
             data-testid="composer-mention-menu"
             className="absolute right-1 bottom-full left-1 z-30 mb-1.5 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg/5 before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-xl)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)]"
           >
@@ -571,6 +578,8 @@ export function Composer({
                   <button
                     key={fp}
                     type="button"
+                    role="option"
+                    aria-selected={idx === menuIdx}
                     data-menu-idx={idx}
                     onMouseDown={(e) => {
                       e.preventDefault();
@@ -580,7 +589,7 @@ export function Composer({
                       idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
                     }`}
                   >
-                    <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" />
+                    <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                     <span className="truncate">{fp}</span>
                   </button>
                 ))
@@ -777,14 +786,12 @@ export function Composer({
                         return (
                           <MenuItem
                             key={proj.id}
-                            nativeButton
                             data-testid={`composer-project-option-${proj.id}`}
                             onClick={() => {
                               if (proj.id === projectId) return;
                               selectTask(null, proj.id);
                               void api.activateHubProject(proj.id).catch(() => {});
                             }}
-                            render={<button type="button" />}
                           >
                             <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
                               <span className="max-w-full truncate font-medium text-foreground">
@@ -797,7 +804,7 @@ export function Composer({
                                 {proj.root}
                               </span>
                             </div>
-                            {isCurrent && <Check className="size-3.5 shrink-0 text-primary" />}
+                            {isCurrent && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
                           </MenuItem>
                         );
                       })}
@@ -826,11 +833,11 @@ export function Composer({
                   onClick={() => patchDraft(draftKey, { useWorktree: !draft.useWorktree })}
                   className={
                     draft.useWorktree
-                      ? "max-w-[150px] text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-400"
+                      ? "max-w-[150px] text-success-foreground hover:bg-success/10"
                       : "max-w-[150px] text-muted-foreground"
                   }
                 >
-                  <GitBranch className="size-3.5 shrink-0" />
+                  <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
                   <span className="truncate">{draft.useWorktree ? "Worktree" : nonWorktreeLabel}</span>
                 </Button>
               )}
@@ -839,26 +846,39 @@ export function Composer({
             {/* Right Action Group: Context Usage + Model + Effort + Send / Stop / Steer+Queue */}
             <ComposerActionGroup align="end" className="shrink flex-wrap justify-end gap-1.5">
               {contextUsage && (
-                <button
-                  type="button"
-                  data-testid="composer-context-usage"
-                  data-level={contextUsage.level}
-                  title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）${contextUsage.level === "high" ? " · 点击填入 /compact 压缩上下文" : ""}`}
-                  onClick={() => {
-                    if (contextUsage.level === "high" && !taskClosed && !isBusy) {
-                      patchDraft(draftKey, { text: "/compact " });
+                contextUsage.level === "high" && !taskClosed && !isBusy ? (
+                  <Badge
+                    size="sm"
+                    variant="error"
+                    data-testid="composer-context-usage"
+                    data-level={contextUsage.level}
+                    title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）· 点击填入 /compact 压缩上下文`}
+                    className="cursor-pointer font-mono text-[11px] tabular-nums"
+                    render={
+                      <button
+                        type="button"
+                        onClick={() => patchDraft(draftKey, { text: "/compact " })}
+                      />
                     }
-                  }}
-                  className={
-                    contextUsage.level === "high"
-                      ? "inline-flex h-6 items-center rounded-md bg-destructive/12 px-1.5 font-mono text-[11px] font-medium text-destructive transition-colors hover:bg-destructive/20 cursor-pointer"
-                      : contextUsage.level === "warn"
-                        ? "inline-flex h-6 items-center rounded-md bg-amber-500/12 px-1.5 font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300"
-                        : "inline-flex h-6 items-center rounded-md px-1.5 font-mono text-[11px] text-muted-foreground/80"
-                  }
-                >
-                  {contextUsage.percent}%
-                </button>
+                  >
+                    {contextUsage.percent}%
+                  </Badge>
+                ) : (
+                  <Badge
+                    size="sm"
+                    variant={contextUsage.level === "high" ? "error" : contextUsage.level === "warn" ? "warning" : "secondary"}
+                    data-testid="composer-context-usage"
+                    data-level={contextUsage.level}
+                    title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）`}
+                    className={
+                      contextUsage.level === "normal"
+                        ? "bg-transparent font-mono text-[11px] font-normal text-muted-foreground/85 tabular-nums"
+                        : "font-mono text-[11px] tabular-nums"
+                    }
+                  >
+                    {contextUsage.percent}%
+                  </Badge>
+                )
               )}
               {/* Searchable Model Picker (coss Popover + ModelPickerMenu) */}
               <Popover open={modelPopoverOpen} onOpenChange={setModelPopoverOpen}>
@@ -874,24 +894,28 @@ export function Composer({
                       <ModelVendorIcon vendor={activeModelVendor} className="size-3.5" />
                       <span className="truncate">{modelLabel}</span>
                       {activeTargetCooldownLabel && (
-                        <span
+                        <Badge
+                          size="sm"
+                          variant="error"
                           data-testid="composer-pool-cooldown-badge"
                           title={`${activeTargetPool.label} 近期触发限流冷却（约剩余 ${activeTargetCooldownLabel}），建议切换其他订阅池模型`}
-                          className="shrink-0 rounded bg-destructive/15 px-1 py-0.5 text-[10px] font-medium text-destructive"
+                          className="h-4 shrink-0 px-1 text-[10px]"
                         >
                           冷却 {activeTargetCooldownLabel}
-                        </span>
+                        </Badge>
                       )}
                       {activeTargetPoolCount >= 2 && (
-                        <span
+                        <Badge
+                          size="sm"
+                          variant="warning"
                           data-testid="composer-pool-concurrency-badge"
                           title={`${activeTargetPool.label} 订阅池已有 ${activeTargetPoolCount} 个任务并发运行，建议错开到其他引擎/订阅池以降低限速`}
-                          className="shrink-0 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                          className="h-4 shrink-0 px-1 text-[10px]"
                         >
                           {activeTargetPoolCount} 并发
-                        </span>
+                        </Badge>
                       )}
-                      <ChevronDown className="size-3 shrink-0 opacity-70" />
+                      <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-70" />
                     </Button>
                   }
                 />
@@ -899,7 +923,7 @@ export function Composer({
                   align="end"
                   side="top"
                   sideOffset={6}
-                  className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
+                  className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0 before:rounded-[calc(var(--radius-xl)-1px)]"
                   viewportClassName="p-0"
                 >
                   <ModelPickerMenu
@@ -945,27 +969,25 @@ export function Composer({
                         title="调整本次思考深度（reasoningEffort）"
                         className="text-muted-foreground"
                       >
-                        <Brain className="size-3.5 shrink-0" />
+                        <Brain aria-hidden="true" className="size-3.5 shrink-0" />
                         <span>{currentEffort ? currentEffort : "默认深度"}</span>
                       </Button>
                     }
                   />
                   <MenuPopup align="end" side="top" sideOffset={6} className="min-w-40">
                     <MenuItem
-                      nativeButton
                       onClick={() => {
                         const next: ModelTarget = { harness: activeTarget.harness, model: activeTarget.model };
                         patchDraft(draftKey, { runnerOverride: next });
                         rememberModel(projectKey, next);
                       }}
-                      render={<button type="button" />}
                     >
-                      <span>{effortCap.defaultEffort ? `默认 (${effortCap.defaultEffort})` : "默认"}</span>
+                      <span className="flex-1">{effortCap.defaultEffort ? `默认 (${effortCap.defaultEffort})` : "默认"}</span>
+                      {!currentEffort && <Check aria-hidden="true" className="size-3.5 text-brand" />}
                     </MenuItem>
                     {effortCap.efforts.map((eff: ReasoningEffort) => (
                       <MenuItem
                         key={eff}
-                        nativeButton
                         onClick={() => {
                           const next: ModelTarget = {
                             harness: activeTarget.harness,
@@ -975,9 +997,9 @@ export function Composer({
                           patchDraft(draftKey, { runnerOverride: next });
                           rememberModel(projectKey, next);
                         }}
-                        render={<button type="button" />}
                       >
-                        <span>{effortLabel(eff)}</span>
+                        <span className="flex-1">{effortLabel(eff)}</span>
+                        {currentEffort === eff && <Check aria-hidden="true" className="size-3.5 text-brand" />}
                       </MenuItem>
                     ))}
                   </MenuPopup>
@@ -995,7 +1017,7 @@ export function Composer({
                       title="立即插话引导 (Cmd/Ctrl+Enter)"
                       onClick={() => void submitMessage({ dispatch: "steer" })}
                     >
-                      <CornerDownRight className="size-3.5" />
+                      <CornerDownRight aria-hidden="true" className="size-3.5" />
                       <span>插话</span>
                     </Button>
                   )}
@@ -1007,7 +1029,7 @@ export function Composer({
                     title="加入待发队列 (Enter)"
                     onClick={() => void submitMessage({ dispatch: "queue" })}
                   >
-                    <ListPlus className="size-3.5" />
+                    <ListPlus aria-hidden="true" className="size-3.5" />
                     <span>排队</span>
                   </Button>
                 </>
@@ -1017,10 +1039,12 @@ export function Composer({
                   size="icon-sm"
                   variant="destructive"
                   data-testid="composer-stop-btn"
+                  aria-label={isRunning ? "停止运行" : "停止后台检查/自愈"}
                   title={isRunning ? "停止运行" : "停止后台检查/自愈"}
+                  className="rounded-full before:rounded-full"
                   onClick={() => void handleStop()}
                 >
-                  <Square className="size-3.5" />
+                  <Square aria-hidden="true" className="size-3.5" />
                 </Button>
               ) : (
                 <Button
@@ -1028,10 +1052,12 @@ export function Composer({
                   size="icon-sm"
                   disabled={submitting || (!draft.text.trim() && (draft.pasteBlocks?.length ?? 0) === 0) || taskClosed}
                   data-testid="composer-send-btn"
+                  aria-label="发送消息"
                   title="发送 (Enter)"
+                  className="rounded-full border-brand bg-brand text-brand-foreground shadow-brand/24 hover:bg-brand/90 before:rounded-full"
                   onClick={() => void submitMessage({ dispatch: "send" })}
                 >
-                  {submitting ? <Spinner className="size-3.5" /> : <ArrowUp className="size-4" />}
+                  {submitting ? <Spinner className="size-3.5" /> : <ArrowUp aria-hidden="true" className="size-4" />}
                 </Button>
               )}
             </ComposerActionGroup>

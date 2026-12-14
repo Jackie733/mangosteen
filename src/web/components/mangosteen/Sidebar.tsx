@@ -32,6 +32,7 @@ import {
   getQuickNewTaskShortcutHint,
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
+import { cn } from "../../lib/utils.ts";
 import { invalidateProjectTasks, queryClient, qk, useHubStateQuery, useProjectQuery, useTasksQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
 import { useUiStore, type TaskListFilter } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
@@ -46,6 +47,7 @@ import {
 } from "../ui/alert-dialog.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
@@ -58,16 +60,16 @@ import { MangosteenPanel } from "./MangosteenPanel.tsx";
 function statusDotClass(status: TaskDerivedStatus): string {
   switch (status) {
     case "running":
-      return "bg-blue-500 animate-pulse shadow-[0_0_0_3px_rgba(59,130,246,0.2)]";
+      return "bg-brand animate-pulse shadow-[0_0_0_3px_var(--brand-soft)]";
     case "needs_attention":
     case "checks_failed":
-      return "bg-red-500 shadow-[0_0_0_3px_rgba(239,68,68,0.18)]";
+      return "bg-destructive shadow-[0_0_0_3px_var(--danger-soft)]";
     case "review_concern":
-      return "bg-amber-500 shadow-[0_0_0_3px_rgba(245,158,11,0.18)]";
+      return "bg-warning shadow-[0_0_0_3px_var(--warning-soft)]";
     case "ready_to_deliver":
-      return "bg-emerald-500";
+      return "bg-success";
     default:
-      return "bg-neutral-400/70";
+      return "bg-muted-foreground/45";
   }
 }
 
@@ -124,6 +126,7 @@ function ProjectTaskRows({
   const overlapsByTask = overlapData?.overlaps ?? {};
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
+  const cancelRenameRef = useRef(false);
 
   if (isLoading && !data) {
     return <TaskListSkeleton rows={3} />;
@@ -158,6 +161,10 @@ function ProjectTaskRows({
   }
 
   const commitRename = async (taskId: string) => {
+    if (cancelRenameRef.current) {
+      cancelRenameRef.current = false;
+      return;
+    }
     const clean = renameText.trim();
     setRenamingId(null);
     if (!clean) return;
@@ -228,20 +235,39 @@ function ProjectTaskRows({
               <Input
                 size="sm"
                 autoFocus
+                aria-label="编辑任务标题"
                 value={renameText}
                 onChange={(e) => setRenameText(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") void commitRename(task.id);
-                  if (e.key === "Escape") setRenamingId(null);
+                  if (e.key === "Escape") {
+                    cancelRenameRef.current = true;
+                    setRenamingId(null);
+                  }
                 }}
                 onBlur={() => void commitRename(task.id)}
                 className="flex-1 text-xs"
               />
-              <Button size="icon-xs" variant="ghost" onClick={() => void commitRename(task.id)}>
-                <Check className="size-3.5" />
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="保存标题"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void commitRename(task.id)}
+              >
+                <Check aria-hidden="true" className="size-3.5" />
               </Button>
-              <Button size="icon-xs" variant="ghost" onClick={() => setRenamingId(null)}>
-                <X className="size-3.5" />
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                aria-label="取消重命名"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  cancelRenameRef.current = true;
+                }}
+                onClick={() => setRenamingId(null)}
+              >
+                <X aria-hidden="true" className="size-3.5" />
               </Button>
             </div>
           );
@@ -258,32 +284,33 @@ function ProjectTaskRows({
               }
               selectTask(task.id, projectId);
             }}
-            className={`group flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition-colors ${
+            className={cn(
+              "group relative flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition-colors",
               isSelected
-                ? "bg-accent font-medium text-foreground"
-                : "text-foreground/80 hover:bg-accent/60 hover:text-foreground"
-            }`}
+                ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1.5 before:start-0.5 before:w-0.5 before:rounded-full before:bg-brand"
+                : "text-foreground/80 hover:bg-accent/60 hover:text-foreground",
+            )}
           >
             <span
-              className={`size-2 shrink-0 rounded-full ${statusDotClass(task.derivedStatus)}`}
+              className={cn("size-2 shrink-0 rounded-full", statusDotClass(task.derivedStatus))}
               title={statusTooltip(task.derivedStatus)}
             />
             <span className="min-w-0 flex-1 truncate">{task.title}</span>
             {overlapCount > 0 && (
               <span
-                className="shrink-0 text-amber-500"
+                className="shrink-0 text-warning"
                 title={overlapTooltip}
                 data-testid={`sidebar-overlap-${task.id}`}
               >
-                <GitCompareArrows className="size-3.5" />
+                <GitCompareArrows aria-hidden="true" className="size-3.5" />
               </span>
             )}
             <div className="grid shrink-0 items-center">
               {hasDiff && (
                 <span className="col-start-1 row-start-1 justify-self-end font-mono text-[11px] tabular-nums opacity-85 group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
-                  <span className="text-emerald-600 dark:text-emerald-400">+{task.diffStats.additions}</span>
+                  <span className="text-success-foreground">+{task.diffStats.additions}</span>
                   {task.diffStats.deletions > 0 && (
-                    <span className="ml-1 text-red-500 dark:text-red-400">-{task.diffStats.deletions}</span>
+                    <span className="ms-1 text-destructive-foreground">-{task.diffStats.deletions}</span>
                   )}
                 </span>
               )}
@@ -297,41 +324,34 @@ function ProjectTaskRows({
                         aria-label="任务操作"
                         className="size-6 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 data-popup-open:opacity-100"
                       >
-                        <MoreHorizontal className="size-3.5" />
+                        <MoreHorizontal aria-hidden="true" className="size-3.5" />
                       </Button>
                     }
                   />
                   <MenuPopup align="end" sideOffset={4} className="min-w-36">
                     <MenuItem
-                      nativeButton
                       onClick={() => {
                         setRenamingId(task.id);
                         setRenameText(task.title);
                       }}
-                      render={<button type="button" />}
                     >
-                      <Pencil className="size-3.5" />
+                      <Pencil aria-hidden="true" className="size-3.5" />
                       <span>重命名</span>
                     </MenuItem>
                     {task.status === "open" ? (
-                      <MenuItem nativeButton onClick={() => void handleClose(task)} render={<button type="button" />}>
-                        <Archive className="size-3.5" />
+                      <MenuItem onClick={() => void handleClose(task)}>
+                        <Archive aria-hidden="true" className="size-3.5" />
                         <span>关闭任务</span>
                       </MenuItem>
                     ) : (
-                      <MenuItem nativeButton onClick={() => void handleReopen(task)} render={<button type="button" />}>
-                        <RotateCcw className="size-3.5" />
+                      <MenuItem onClick={() => void handleReopen(task)}>
+                        <RotateCcw aria-hidden="true" className="size-3.5" />
                         <span>重新打开</span>
                       </MenuItem>
                     )}
                     <MenuSeparator />
-                    <MenuItem
-                      nativeButton
-                      variant="destructive"
-                      onClick={() => void handleDelete(task)}
-                      render={<button type="button" />}
-                    >
-                      <Trash2 className="size-3.5" />
+                    <MenuItem variant="destructive" onClick={() => void handleDelete(task)}>
+                      <Trash2 aria-hidden="true" className="size-3.5" />
                       <span>删除</span>
                     </MenuItem>
                   </MenuPopup>
@@ -461,16 +481,18 @@ export function Sidebar() {
 
   return (
     <MangosteenPanel side="left" open={sidebarOpen} width={sidebarWidth}>
-      {/* Top Bar */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/60 px-3">
-        <button
+      {/* Top Bar aligned with CenterStage & RightPanel */}
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-2.5">
+        <Button
           type="button"
-          className="app-brand-btn text-foreground"
+          size="sm"
+          variant="ghost"
+          className="gap-2 px-1.5 font-semibold tracking-tight text-foreground"
           onClick={() => selectTask(null, activeProjectId)}
         >
-          <BrandMark className="size-5" />
-          <span className="app-brand-name">Mangosteen</span>
-        </button>
+          <BrandMark className="size-5 shrink-0" />
+          <span className="text-[13.5px] font-semibold tracking-[-0.015em]">Mangosteen</span>
+        </Button>
         <Button
           ref={collapseButtonRef}
           size="icon-xs"
@@ -480,9 +502,10 @@ export function Sidebar() {
           aria-controls="mgs-sidebar"
           aria-expanded={sidebarOpen}
           data-testid="sidebar-collapse-btn"
+          className="text-muted-foreground hover:text-foreground"
           onClick={() => setSidebarOpen(false)}
         >
-          <PanelLeftClose className="size-4" />
+          <PanelLeftClose aria-hidden="true" className="size-4" />
         </Button>
       </div>
 
@@ -496,10 +519,13 @@ export function Sidebar() {
           aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
           data-testid="sidebar-new-task-btn"
           onClick={handleQuickNewTask}
-          className="w-full justify-between px-2.5 text-xs font-medium"
+          className={cn(
+            "w-full justify-between px-2.5 text-xs font-medium",
+            isNewTaskCanvasActive && "bg-brand-soft text-brand hover:bg-brand-soft/80",
+          )}
         >
           <span className="flex min-w-0 items-center gap-1.5">
-            <SquarePen className="size-3.5 shrink-0" />
+            <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
             <span>新建任务</span>
           </span>
           {quickTarget.isMultiProject && quickTarget.projectName && (
@@ -514,20 +540,28 @@ export function Sidebar() {
 
         <div className="flex items-center gap-1.5">
           <InputGroup className="flex-1">
-            <InputGroupAddon align="inline-start">
-              <Search className="size-3.5 text-muted-foreground" />
-            </InputGroupAddon>
             <InputGroupInput
+              type="search"
               size="sm"
+              aria-label="搜索任务或分支"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="搜索任务或分支..."
               className="text-xs"
             />
+            <InputGroupAddon align="inline-start">
+              <Search aria-hidden="true" className="size-3.5 text-muted-foreground" />
+            </InputGroupAddon>
             {searchQuery && (
               <InputGroupAddon align="inline-end">
-                <Button size="icon-xs" variant="ghost" className="size-5" onClick={() => setSearchQuery("")}>
-                  <X className="size-3" />
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="清空搜索"
+                  className="size-5"
+                  onClick={() => setSearchQuery("")}
+                >
+                  <X aria-hidden="true" className="size-3" />
                 </Button>
               </InputGroupAddon>
             )}
@@ -539,15 +573,15 @@ export function Sidebar() {
               title="添加本地项目"
               aria-label="添加本地项目"
               data-testid="sidebar-add-project-btn"
-              className="shrink-0"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
               onClick={() => setAddProjectOpen(true)}
             >
-              <FolderPlus className="size-4" />
+              <FolderPlus aria-hidden="true" className="size-4" />
             </Button>
           )}
         </div>
 
-        <SegmentedControl size="sm" className="w-full">
+        <SegmentedControl size="sm" className="w-full" role="radiogroup" aria-label="任务筛选">
           {(
             [
               ["open", "活跃"],
@@ -557,10 +591,12 @@ export function Sidebar() {
           ).map(([val, label]) => (
             <SegmentedControlItem
               key={val}
+              role="radio"
+              aria-checked={taskFilter === val}
               data-testid={`sidebar-filter-${val}`}
               data-checked={taskFilter === val ? "" : undefined}
               onClick={() => setTaskFilter(val)}
-              className="flex-1 text-xs"
+              className="grow text-xs"
             >
               {label}
             </SegmentedControlItem>
@@ -575,7 +611,7 @@ export function Sidebar() {
             <Empty className="px-4 py-10">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
-                  <FolderGit2 />
+                  <FolderGit2 aria-hidden="true" />
                 </EmptyMedia>
                 <EmptyTitle className="text-base">尚未纳管项目</EmptyTitle>
                 <EmptyDescription className="text-xs">
@@ -584,7 +620,7 @@ export function Sidebar() {
               </EmptyHeader>
               <EmptyContent>
                 <Button size="sm" onClick={() => setAddProjectOpen(true)}>
-                  <FolderPlus className="size-3.5" />
+                  <FolderPlus aria-hidden="true" className="size-3.5" />
                   <span>添加本地项目</span>
                 </Button>
               </EmptyContent>
@@ -596,32 +632,41 @@ export function Sidebar() {
               const isActiveProject = (proj.id ?? null) === (activeProjectId ?? null);
 
               return (
-                <div key={key} className="mb-2">
+                <Collapsible
+                  key={key}
+                  open={!isCollapsed}
+                  onOpenChange={(open) => setCollapsed((prev) => ({ ...prev, [key]: !open }))}
+                  className="mb-2"
+                >
                   <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
-                    <button
-                      type="button"
-                      onClick={() => setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))}
-                      className={`flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-semibold uppercase tracking-wider transition-colors ${
-                        isActiveProject ? "text-foreground" : "text-muted-foreground hover:text-foreground"
-                      }`}
+                    <CollapsibleTrigger
+                      render={
+                        <button
+                          type="button"
+                          className={cn(
+                            "flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md py-0.5 text-left text-[11.5px] font-semibold tracking-tight transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                            isActiveProject ? "text-foreground" : "text-muted-foreground hover:text-foreground",
+                          )}
+                        />
+                      }
                     >
                       {isCollapsed ? (
-                        <ChevronRight className="size-3 shrink-0" />
+                        <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
                       ) : (
-                        <ChevronDown className="size-3 shrink-0" />
+                        <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
                       )}
                       <span className="truncate">{proj.name}</span>
                       {!proj.initialized && (
-                        <Badge size="sm" variant="outline" className="ml-1 font-normal normal-case">
+                        <Badge size="sm" variant="outline" className="ms-1 font-normal">
                           未初始化
                         </Badge>
                       )}
                       {proj.runningCount > 0 && (
-                        <Badge size="sm" variant="info" className="ml-1 tabular-nums">
+                        <Badge size="sm" variant="info" className="ms-1 tabular-nums">
                           {proj.runningCount}
                         </Badge>
                       )}
-                    </button>
+                    </CollapsibleTrigger>
 
                     <div className="flex shrink-0 items-center gap-0.5">
                       {hub?.hubMode && proj.id ? (
@@ -633,30 +678,26 @@ export function Sidebar() {
                                 variant="ghost"
                                 aria-label="项目操作"
                                 data-testid={`project-menu-btn-${key}`}
-                                className="size-6 opacity-0 transition-opacity group-hover:opacity-100 data-popup-open:opacity-100"
+                                className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-popup-open:opacity-100"
                               >
-                                <MoreHorizontal className="size-3.5" />
+                                <MoreHorizontal aria-hidden="true" className="size-3.5" />
                               </Button>
                             }
                           />
                           <MenuPopup align="end" sideOffset={4} className="min-w-36">
                             <MenuItem
-                              nativeButton
                               data-testid={`project-menu-settings-${key}`}
                               onClick={() => setSettingsOpen(true, proj.id)}
-                              render={<button type="button" />}
                             >
-                              <Settings className="size-3.5" />
+                              <Settings aria-hidden="true" className="size-3.5" />
                               <span>项目设置</span>
                             </MenuItem>
                             <MenuSeparator />
                             <MenuItem
-                              nativeButton
                               variant="destructive"
                               onClick={() => setRemoveProjectTarget({ id: proj.id!, name: proj.name })}
-                              render={<button type="button" />}
                             >
-                              <Trash2 className="size-3.5" />
+                              <Trash2 aria-hidden="true" className="size-3.5" />
                               <span>从 Hub 移除</span>
                             </MenuItem>
                           </MenuPopup>
@@ -668,16 +709,17 @@ export function Sidebar() {
                           title="项目设置"
                           aria-label="项目设置"
                           data-testid={`project-settings-btn-${key}`}
-                          className="size-6 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+                          className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
                           onClick={() => setSettingsOpen(true, proj.id)}
                         >
-                          <Settings className="size-3.5" />
+                          <Settings aria-hidden="true" className="size-3.5" />
                         </Button>
                       )}
                       <Button
                         size="icon-xs"
                         variant="ghost"
                         data-testid={`new-task-btn-${key}`}
+                        aria-label={`在 ${proj.name} 新建任务`}
                         title="新建任务"
                         className="size-6"
                         onClick={async () => {
@@ -688,11 +730,11 @@ export function Sidebar() {
                           focusComposerInput();
                         }}
                       >
-                        <Plus className="size-3.5" />
+                        <Plus aria-hidden="true" className="size-3.5" />
                       </Button>
                     </div>
                   </div>
-                  {!isCollapsed && (
+                  <CollapsiblePanel>
                     <ProjectTaskRows
                       projectId={proj.id}
                       filter={taskFilter}
@@ -700,8 +742,8 @@ export function Sidebar() {
                       onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
                       onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
                     />
-                  )}
-                </div>
+                  </CollapsiblePanel>
+                </Collapsible>
               );
             })
           )}
@@ -709,16 +751,17 @@ export function Sidebar() {
       </ScrollArea>
 
       {/* Bottom Bar: Global Settings, Notifications & Theme */}
-      <div className="flex shrink-0 items-center justify-between border-t border-border/60 px-2.5 py-2">
+      <div className="flex shrink-0 items-center justify-between border-t border-border/70 px-2.5 py-2">
         <Button
           size="icon-xs"
           variant="ghost"
           title="全局设置"
           aria-label="全局设置"
           data-testid="sidebar-settings-btn"
+          className="text-muted-foreground hover:text-foreground"
           onClick={() => setGlobalSettingsOpen(true)}
         >
-          <Settings className="size-4" />
+          <Settings aria-hidden="true" className="size-4" />
         </Button>
         <div className="flex items-center gap-1">
           <Button
@@ -728,6 +771,7 @@ export function Sidebar() {
             aria-label={desktopNotifications ? "关闭后台桌面提醒" : "开启后台桌面提醒"}
             aria-pressed={desktopNotifications}
             data-testid="sidebar-notifications-btn"
+            className="text-muted-foreground hover:text-foreground"
             onClick={async () => {
               if (desktopNotifications) {
                 setDesktopNotifications(false);
@@ -752,16 +796,25 @@ export function Sidebar() {
               }
             }}
           >
-            {desktopNotifications ? <Bell className="size-4 text-info" /> : <BellOff className="size-4" />}
+            {desktopNotifications ? (
+              <Bell aria-hidden="true" className="size-4 text-brand opacity-100" />
+            ) : (
+              <BellOff aria-hidden="true" className="size-4" />
+            )}
           </Button>
           <Button
             size="icon-xs"
             variant="ghost"
             title="切换明暗主题"
             aria-label="切换明暗主题"
+            className="text-muted-foreground hover:text-foreground"
             onClick={toggleTheme}
           >
-            {theme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
+            {theme === "dark" ? (
+              <Sun aria-hidden="true" className="size-4" />
+            ) : (
+              <Moon aria-hidden="true" className="size-4" />
+            )}
           </Button>
         </div>
       </div>
@@ -799,19 +852,19 @@ export function Sidebar() {
           <AlertDialogFooter>
             <AlertDialogClose render={<Button variant="ghost" />}>取消</AlertDialogClose>
             <Button variant="destructive" onClick={() => void confirmForceDelete()}>
-              强制删除
+              确认强制删除
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
       </AlertDialog>
 
-      {/* coss AlertDialog: Remove Project from Hub */}
+      {/* coss AlertDialog: Remove Project From Hub */}
       <AlertDialog open={Boolean(removeProjectTarget)} onOpenChange={(next) => !next && setRemoveProjectTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
             <AlertDialogTitle>从 Hub 移除项目？</AlertDialogTitle>
             <AlertDialogDescription>
-              确定将「{removeProjectTarget?.name}」从 Mangosteen Hub 移除吗？不会删除你本地磁盘上的代码文件。
+              将项目「{removeProjectTarget?.name}」从 Mangosteen Hub 列表移除。本地仓库目录和 .mangosteen 文件不会被删除。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

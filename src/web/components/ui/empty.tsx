@@ -52,12 +52,13 @@ export function EmptyHeader({
 export function EmptyMedia({
   className,
   variant = "default",
+  children,
   ...props
 }: React.ComponentProps<"div"> &
   VariantProps<typeof emptyMediaVariants>): React.ReactElement {
   return (
     <div
-      className={cn("relative mb-6", className)}
+      className={cn("relative mb-4", className)}
       data-slot="empty-media"
       data-variant={variant}
       {...props}
@@ -80,10 +81,9 @@ export function EmptyMedia({
           />
         </>
       )}
-      <div
-        className={cn(emptyMediaVariants({ className, variant }))}
-        {...props}
-      />
+      <div className={cn(emptyMediaVariants({ className, variant }))}>
+        {children}
+      </div>
     </div>
   );
 }
@@ -104,7 +104,7 @@ export function EmptyTitle({
 export function EmptyDescription({
   className,
   ...props
-}: React.ComponentProps<"p">): React.ReactElement {
+}: React.ComponentProps<"div">): React.ReactElement {
   return (
     <div
       className={cn(

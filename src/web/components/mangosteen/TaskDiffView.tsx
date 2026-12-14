@@ -1,4 +1,17 @@
-import { AtSign, ChevronDown, ChevronLeft, ChevronRight, MessageSquarePlus, RefreshCw, Send, Trash2, WrapText, X } from "lucide-react";
+import {
+  AtSign,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  FileDiff,
+  MessageSquarePlus,
+  RefreshCw,
+  Search,
+  Send,
+  Trash2,
+  WrapText,
+  X,
+} from "lucide-react";
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChangedFile, GitObservation, TaskDiffStats } from "../../../core/types.ts";
 import type { DiffLineComment } from "../../lib/diffComments.ts";
@@ -9,13 +22,16 @@ import {
   readPatchRows,
   type FilePatch,
 } from "../../lib/taskDiff.ts";
+import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Input } from "../ui/input.tsx";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { Textarea } from "../ui/textarea.tsx";
+import { Toggle } from "../ui/toggle.tsx";
 import type { DiffFileTarget } from "./MangosteenWorkspace.tsx";
 
 const emptyFiles: ChangedFile[] = [];
@@ -30,51 +46,88 @@ function FileName({ path }: { path: string }) {
   );
 }
 
-function FileList({ files, patches, selected, onSelect, searchRef }: {
+function FileList({ files, patches, selected, onSelect, searchRef, scrollable = false }: {
   files: ChangedFile[];
   patches: Map<string, FilePatch>;
   selected: string | undefined;
   onSelect: (path: string) => void;
   searchRef?: React.RefObject<HTMLInputElement | null>;
+  scrollable?: boolean;
 }) {
   const [search, setSearch] = useState("");
   const query = search.trim().toLowerCase();
   const shown = query ? files.filter((file) => file.path.toLowerCase().includes(query)) : files;
+
+  const listMarkup = (
+    <ul
+      className={cn(
+        "task-diff-file-list",
+        scrollable && "min-h-0 flex-1 overflow-y-auto overscroll-contain",
+      )}
+    >
+      {shown.map((file) => {
+        const filePatch = patches.get(file.path);
+        const hasLineStats = Boolean(
+          filePatch?.kind === "text" && (filePatch.additions > 0 || filePatch.deletions > 0),
+        );
+        return (
+          <li key={file.path}>
+            <button type="button" aria-current={file.path === selected ? "true" : undefined}
+              aria-label={file.path} className="task-diff-file" onClick={() => onSelect(file.path)}
+            >
+              <span className="task-diff-file-status" aria-hidden="true" data-status={file.status}>{file.status}</span>
+              <FileName path={file.path} />
+              {hasLineStats && filePatch && (
+                <span className="task-diff-file-stats" aria-hidden="true">
+                  {filePatch.additions > 0 && <span className="task-diff-stat-add">+{filePatch.additions}</span>}
+                  {filePatch.deletions > 0 && <span className="task-diff-stat-del">−{filePatch.deletions}</span>}
+                </span>
+              )}
+            </button>
+          </li>
+        );
+      })}
+      {shown.length === 0 && <li className="px-2 py-3 text-center text-xs text-muted-foreground">无匹配文件</li>}
+    </ul>
+  );
+
   return (
     <>
-      <div className="px-2 pt-1.5 pb-2">
-        <Input ref={searchRef} type="search" size="sm" aria-label="搜索变更文件" placeholder="搜索文件…" value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && shown.length === 1) onSelect(shown[0]!.path);
-          }}
-        />
-      </div>
-      <ul className="task-diff-file-list">
-        {shown.map((file) => {
-          const filePatch = patches.get(file.path);
-          const hasLineStats = Boolean(
-            filePatch?.kind === "text" && (filePatch.additions > 0 || filePatch.deletions > 0),
-          );
-          return (
-            <li key={file.path}>
-              <button type="button" aria-current={file.path === selected ? "true" : undefined}
-                aria-label={file.path} className="task-diff-file" onClick={() => onSelect(file.path)}
+      <div className="px-2 pt-2 pb-1.5">
+        <InputGroup>
+          <InputGroupInput
+            ref={searchRef}
+            type="search"
+            size="sm"
+            aria-label="搜索变更文件"
+            placeholder="搜索文件…"
+            value={search}
+            className="text-xs"
+            onChange={(event) => setSearch(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && shown.length === 1) onSelect(shown[0]!.path);
+            }}
+          />
+          <InputGroupAddon align="inline-start">
+            <Search aria-hidden="true" className="size-3.5 text-muted-foreground" />
+          </InputGroupAddon>
+          {search && (
+            <InputGroupAddon align="inline-end">
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label="清空文件搜索"
+                className="size-5"
+                onClick={() => setSearch("")}
               >
-                <span className="task-diff-file-status" aria-hidden="true" data-status={file.status}>{file.status}</span>
-                <FileName path={file.path} />
-                {hasLineStats && filePatch && (
-                  <span className="task-diff-file-stats" aria-hidden="true">
-                    {filePatch.additions > 0 && <span className="task-diff-stat-add">+{filePatch.additions}</span>}
-                    {filePatch.deletions > 0 && <span className="task-diff-stat-del">−{filePatch.deletions}</span>}
-                  </span>
-                )}
-              </button>
-            </li>
-          );
-        })}
-        {shown.length === 0 && <li className="px-2 py-2 text-xs text-muted-foreground">无匹配文件</li>}
-      </ul>
+                <X aria-hidden="true" className="size-3" />
+              </Button>
+            </InputGroupAddon>
+          )}
+        </InputGroup>
+      </div>
+      {listMarkup}
     </>
   );
 }
@@ -169,7 +222,7 @@ function PatchLines({
                       setCommentText("");
                     }}
                   >
-                    <MessageSquarePlus className="size-3" />
+                    <MessageSquarePlus aria-hidden="true" className="size-3" />
                   </button>
                 )}
                 {old}
@@ -187,17 +240,18 @@ function PatchLines({
                       type="button"
                       size="icon-xs"
                       variant="ghost"
+                      aria-label="删除批注"
                       title="删除批注"
                       onClick={() => onRemoveComment(item.id)}
                     >
-                      <X className="size-3" />
+                      <X aria-hidden="true" className="size-3" />
                     </Button>
                   )}
                 </div>
               </div>
             ))}
             {isEditing && (
-              <div className="task-diff-line-comment-box space-y-2" data-testid="task-diff-line-comment-editor">
+              <div className="task-diff-line-comment-box flex flex-col gap-2" data-testid="task-diff-line-comment-editor">
                 <Textarea
                   autoFocus
                   rows={2}
@@ -358,15 +412,39 @@ export function TaskDiffView({
   }, [pickerOpen]);
 
   let content: ReactNode;
+  let isStatusBlock = false;
   if (request.loading) {
-    content = <><Spinner className="size-4" /> 加载 Diff…</>;
+    isStatusBlock = true;
+    content = (
+      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <Spinner className="size-4" />
+        <span>加载 Diff…</span>
+      </div>
+    );
   } else if (request.failed && !observation) {
-    content = "无法加载 Diff，请刷新重试";
+    isStatusBlock = true;
+    content = (
+      <Empty className="gap-2 py-8 px-4">
+        <EmptyHeader className="gap-1">
+          <EmptyTitle className="text-xs font-medium">无法加载 Diff</EmptyTitle>
+          <EmptyDescription className="text-[11px]">无法加载 Diff，请刷新重试。</EmptyDescription>
+        </EmptyHeader>
+        <EmptyContent>
+          <Button size="xs" variant="outline" onClick={request.refresh}>
+            <RefreshCw aria-hidden="true" className="size-3" />
+            <span>重试</span>
+          </Button>
+        </EmptyContent>
+      </Empty>
+    );
   } else if (observation?.diffStatus === "unavailable") {
+    isStatusBlock = true;
     content = observation.diffReason ?? "当前无法生成 Diff";
   } else if (patch?.kind === "binary") {
+    isStatusBlock = true;
     content = "二进制文件，无法预览文本差异";
   } else if (patch?.kind === "omitted") {
+    isStatusBlock = true;
     content = "文件内容已省略，无法预览文本差异";
   } else if (patch?.kind === "text" && file) {
     const fileComments = diffComments.filter((c) => c.path === file.path);
@@ -384,9 +462,19 @@ export function TaskDiffView({
   } else if (patch?.kind === "metadata") {
     content = <pre className="task-diff-metadata">{patch.metadata.trimEnd()}</pre>;
   } else if (file || (observation && observation.diffStatus !== "empty")) {
+    isStatusBlock = true;
     content = observation?.diffTruncated ? "Diff 已截断，此文件的补丁未包含在预览中" : "没有可预览的文本补丁";
   } else if (observation) {
-    content = "当前 Worktree 相对基线无代码改动";
+    isStatusBlock = true;
+    content = (
+      <Empty className="gap-1.5 py-10 px-4">
+        <EmptyHeader className="gap-1">
+          <FileDiff aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
+          <EmptyTitle className="text-xs font-medium">暂无代码改动</EmptyTitle>
+          <EmptyDescription className="text-[11px]">当前 Worktree 相对基线无代码改动</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
   }
 
   return (
@@ -396,7 +484,7 @@ export function TaskDiffView({
         <div className="task-diff-picker">
           <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
             <PopoverTrigger render={<Button ref={triggerRef} variant="ghost" size="xs" disabled={!files.length} data-testid="task-diff-picker" />}>
-              变更文件 {files.length} <ChevronDown className="size-3" />
+              变更文件 {files.length} <ChevronDown aria-hidden="true" className="size-3" />
             </PopoverTrigger>
             <PopoverPopup align="start" initialFocus={searchRef} className="w-72" viewportClassName="p-0!">
               <PopoverTitle className="sr-only">变更文件</PopoverTitle>
@@ -412,10 +500,10 @@ export function TaskDiffView({
             <span>+{stats.additions}</span> <span>−{stats.deletions}</span>
           </span>
         )}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ms-auto flex shrink-0 items-center gap-1">
           <Button size="icon-xs" variant="ghost" aria-label="刷新 Diff" title="刷新 Diff" disabled={request.fetching}
             onClick={request.refresh}>
-            {request.fetching ? <Spinner className="size-3.5" /> : <RefreshCw className="size-3.5" />}
+            {request.fetching ? <Spinner className="size-3.5" /> : <RefreshCw aria-hidden="true" className="size-3.5" />}
           </Button>
           {delivery}
         </div>
@@ -423,14 +511,18 @@ export function TaskDiffView({
       {(signals || observation?.diffTruncated || (request.failed && observation)) && (
         <div className="task-diff-signals">
           {signals}
-          {observation?.diffTruncated && <span>Diff 已截断，预览不完整</span>}
-          {request.failed && observation && <span>刷新失败，正在显示上次结果</span>}
+          {observation?.diffTruncated && (
+            <Badge size="sm" variant="warning">Diff 已截断，预览不完整</Badge>
+          )}
+          {request.failed && observation && (
+            <Badge size="sm" variant="error">刷新失败，正在显示上次结果</Badge>
+          )}
         </div>
       )}
       <div className="task-diff-workspace" data-has-files={files.length > 0}>
         {files.length > 0 && (
           <nav ref={navRef} className="task-diff-nav" aria-label="变更文件" data-testid="task-diff-nav">
-            <FileList files={files} patches={patches} selected={file?.path} onSelect={selectFileManually} />
+            <FileList files={files} patches={patches} selected={file?.path} onSelect={selectFileManually} scrollable />
           </nav>
         )}
         <section className="task-diff-detail" aria-label="文件差异">
@@ -439,14 +531,29 @@ export function TaskDiffView({
               <div className="min-w-0 flex-1" data-testid="task-diff-selected"><FileName path={file.path} /></div>
               <div className="flex shrink-0 items-center gap-0.5">
                 <Button size="icon-xs" variant="ghost" aria-label="上一个文件" title="上一个文件" disabled={selectedIndex === 0}
-                  onClick={() => selectFileManually(files[selectedIndex - 1]!.path)}><ChevronLeft className="size-3.5" /></Button>
+                  onClick={() => selectFileManually(files[selectedIndex - 1]!.path)}>
+                  <ChevronLeft aria-hidden="true" className="size-3.5" />
+                </Button>
                 <span className="px-0.5 text-[11px] text-muted-foreground tabular-nums">{selectedIndex + 1}/{files.length}</span>
                 <Button size="icon-xs" variant="ghost" aria-label="下一个文件" title="下一个文件" disabled={selectedIndex === files.length - 1}
-                  onClick={() => selectFileManually(files[selectedIndex + 1]!.path)}><ChevronRight className="size-3.5" /></Button>
-                <Button size="icon-xs" variant="ghost" aria-label="自动换行" title="自动换行" aria-pressed={wrap} disabled={patch?.kind !== "text"}
-                  onClick={() => setWrap(!wrap)}><WrapText className="size-3.5" /></Button>
+                  onClick={() => selectFileManually(files[selectedIndex + 1]!.path)}>
+                  <ChevronRight aria-hidden="true" className="size-3.5" />
+                </Button>
+                <Toggle
+                  size="xs"
+                  pressed={wrap}
+                  onPressedChange={setWrap}
+                  aria-label="自动换行"
+                  title="自动换行"
+                  disabled={patch?.kind !== "text"}
+                  className="data-pressed:bg-brand-soft data-pressed:text-brand"
+                >
+                  <WrapText aria-hidden="true" className="size-3.5" />
+                </Toggle>
                 <Button size="icon-xs" variant="ghost" aria-label="引用该文件到输入框" title="引用该文件到输入框"
-                  onClick={() => onMention(file.path)}><AtSign className="size-3.5" /></Button>
+                  onClick={() => onMention(file.path)}>
+                  <AtSign aria-hidden="true" className="size-3.5" />
+                </Button>
               </div>
             </div>
           )}
@@ -457,7 +564,7 @@ export function TaskDiffView({
             overscrollContain
             viewportProps={{ "data-testid": "task-diff-patch" }}
           >
-            {typeof content === "string" || request.loading ? <div className="task-diff-message" role="status">{content}</div> : content}
+            {isStatusBlock ? <div className="task-diff-message" role="status">{content}</div> : content}
           </ScrollArea>
         </section>
       </div>
@@ -471,7 +578,7 @@ export function TaskDiffView({
               涉及 {new Set(diffComments.map((c) => c.path)).size} 个文件
             </span>
           </div>
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <div className="ms-auto flex shrink-0 items-center gap-1.5">
             {onClearDiffComments && (
               <Button
                 type="button"
@@ -480,7 +587,7 @@ export function TaskDiffView({
                 disabled={sendingFix}
                 onClick={onClearDiffComments}
               >
-                <Trash2 className="size-3" />
+                <Trash2 aria-hidden="true" className="size-3" />
                 <span>清空</span>
               </Button>
             )}
@@ -505,7 +612,7 @@ export function TaskDiffView({
                 disabled={sendingFix}
                 onClick={onSendDiffCommentsFix}
               >
-                <Send className="size-3" />
+                <Send aria-hidden="true" className="size-3" />
                 <span>一键让主程修复</span>
               </Button>
             )}

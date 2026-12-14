@@ -4,7 +4,7 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -194,7 +194,7 @@ export function ComposerInput({
     [ctx.inputRef],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = localRef.current;
     if (!el) return;
     el.style.height = "auto";

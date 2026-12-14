@@ -106,7 +106,7 @@ function Toasts({
               key={toast.id}
               className={cn(
                 "pointer-events-auto absolute z-[calc(9999-var(--toast-index))] h-(--toast-calc-height) w-full select-none rounded-lg border bg-popover not-dark:bg-clip-padding text-popover-foreground shadow-lg/5 [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s,background-color_.5s] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] data-expanded:bg-popover dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
-                "data-[type=error]:border-[color-mix(in_srgb,var(--danger)_45%,var(--border))] data-[type=error]:bg-[color-mix(in_srgb,var(--danger)_14%,var(--surface))] data-[type=error]:data-expanded:bg-[color-mix(in_srgb,var(--danger)_14%,var(--surface))] dark:data-[type=error]:bg-[color-mix(in_srgb,var(--danger)_18%,var(--surface))] dark:data-[type=error]:data-expanded:bg-[color-mix(in_srgb,var(--danger)_18%,var(--surface))]",
+                "data-[type=error]:border-destructive/36 data-[type=error]:bg-[color-mix(in_srgb,var(--destructive)_10%,var(--popover))] data-[type=error]:data-expanded:bg-[color-mix(in_srgb,var(--destructive)_10%,var(--popover))] dark:data-[type=error]:bg-[color-mix(in_srgb,var(--destructive)_15%,var(--popover))] dark:data-[type=error]:data-expanded:bg-[color-mix(in_srgb,var(--destructive)_15%,var(--popover))]",
                 // Base positioning using data-position
                 "data-[position*=right]:right-0 data-[position*=right]:left-auto",
                 "data-[position*=left]:right-auto data-[position*=left]:left-0",

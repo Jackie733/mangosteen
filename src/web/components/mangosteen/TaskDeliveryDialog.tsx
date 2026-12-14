@@ -6,7 +6,7 @@ import {
   formatRemoteProviderLabel,
   type TaskDeliveryViewModel,
 } from "../../lib/taskDelivery.ts";
-import { Alert, AlertDescription } from "../ui/alert.tsx";
+import { Alert, AlertAction, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Checkbox } from "../ui/checkbox.tsx";
@@ -22,6 +22,7 @@ import {
 } from "../ui/dialog.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
+import { Skeleton } from "../ui/skeleton.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 import { ModelTargetSettings } from "./ReviewerModelSettings.tsx";
 
@@ -130,6 +131,7 @@ export function TaskDeliveryDialog({
       }}
     >
       <DialogPopup
+        className={mode === "pr" ? "sm:max-w-xl" : undefined}
         data-testid="delivery-dialog"
         finalFocus={() => resolveFinalFocus()}
         showCloseButton={!submitting}
@@ -145,11 +147,11 @@ export function TaskDeliveryDialog({
             if (!submitting && !suggesting) onSubmit();
           }}
         >
-          <DialogPanel className="space-y-3">
+          <DialogPanel className="flex flex-col gap-3">
             {(view.sourceBranch || view.targetBranch || (mode === "pr" && view.remoteRepo)) && (
               <div
                 data-testid="delivery-context-summary"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground"
               >
                 <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
                 {view.sourceBranch && (
@@ -169,9 +171,11 @@ export function TaskDeliveryDialog({
 
             {diffFailed && !hasDiffData && (
               <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-diff-warning">
-                <AlertTriangle />
-                <AlertDescription className="flex items-center justify-between gap-2 text-foreground">
-                  <span>Diff 与远程详情加载失败，仍可直接编辑并确认交付。</span>
+                <AlertTriangle aria-hidden="true" />
+                <AlertDescription className="text-foreground">
+                  Diff 与远程详情加载失败，仍可直接编辑并确认交付。
+                </AlertDescription>
+                <AlertAction>
                   <Button
                     type="button"
                     size="xs"
@@ -181,10 +185,10 @@ export function TaskDeliveryDialog({
                     data-testid="delivery-dialog-retry-diff-btn"
                     onClick={onRetryDiff}
                   >
-                    <RefreshCw className="size-3" />
+                    <RefreshCw className="size-3" aria-hidden="true" />
                     <span>重试</span>
                   </Button>
-                </AlertDescription>
+                </AlertAction>
               </Alert>
             )}
 
@@ -198,7 +202,7 @@ export function TaskDeliveryDialog({
               </div>
             )}
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="mgs-delivery-message">标题</Label>
               <Input
                 id="mgs-delivery-message"
@@ -209,7 +213,7 @@ export function TaskDeliveryDialog({
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label htmlFor="mgs-delivery-body">提交信息正文</Label>
               <Textarea
                 id="mgs-delivery-body"
@@ -222,7 +226,7 @@ export function TaskDeliveryDialog({
             </div>
 
             {mode === "pr" && (
-              <div className="space-y-1.5">
+              <div className="flex flex-col gap-1.5">
                 <Label htmlFor="mgs-delivery-pr-body">PR 正文</Label>
                 <Textarea
                   id="mgs-delivery-pr-body"
@@ -235,7 +239,7 @@ export function TaskDeliveryDialog({
               </div>
             )}
 
-            <div className="space-y-1.5">
+            <div className="flex flex-col gap-1.5">
               <Label>交付总结模型</Label>
               {summarizerTarget ? (
                 <ModelTargetSettings
@@ -250,12 +254,15 @@ export function TaskDeliveryDialog({
                   disabled={suggesting || submitting}
                 />
               ) : (
-                <p className="text-xs text-muted-foreground">正在加载模型列表…</p>
+                <div>
+                  <Skeleton className="h-8 w-full rounded-lg" />
+                  <span className="sr-only">正在加载模型列表…</span>
+                </div>
               )}
             </div>
 
             {mode === "pr" && (
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Label className="cursor-pointer font-normal text-xs text-muted-foreground">
                 <Checkbox
                   data-testid="delivery-release-worktree-checkbox"
                   disabled={submitting}
@@ -267,12 +274,12 @@ export function TaskDeliveryDialog({
                     ? "推送更新 PR 后立即释放本地 Worktree 磁盘空间"
                     : "推送创建 PR 后立即释放本地 Worktree 磁盘空间"}
                 </span>
-              </label>
+              </Label>
             )}
 
             {submitError && (
               <Alert variant="error" className="text-xs" data-testid="delivery-submit-error">
-                <AlertTriangle />
+                <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">{submitError}</AlertDescription>
               </Alert>
             )}
@@ -282,12 +289,13 @@ export function TaskDeliveryDialog({
             <Button
               type="button"
               variant="outline"
+              className="sm:me-auto"
               disabled={!summarizerTarget || submitting}
               loading={suggesting}
               data-testid="delivery-generate-btn"
               onClick={() => onGenerateText(suggestDone)}
             >
-              <Sparkles className="size-3.5" />
+              <Sparkles className="size-3.5" aria-hidden="true" />
               <span>{suggestDone ? "重新生成" : "生成提交文本"}</span>
             </Button>
             <DialogClose render={<Button type="button" variant="ghost" disabled={submitting} />}>

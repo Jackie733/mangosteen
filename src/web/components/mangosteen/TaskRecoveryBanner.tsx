@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, ArrowRightLeft, FileDiff, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowRightLeft, FileDiff, Info, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import type { AgentRunRecord, ModelTarget, RunFailureCategory, TaskDetail } from "../../../core/types.ts";
 import { pickRecommendedFailoverTarget, resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
@@ -7,6 +7,7 @@ import { formatModelLabel } from "../../lib/models.ts";
 import { invalidateProjectTasks } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
+import { Alert, AlertAction, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 
@@ -88,6 +89,12 @@ export function TaskRecoveryBanner({
     detail.diffStats.filesChanged > 0 || detail.diffStats.additions > 0 || detail.diffStats.deletions > 0;
   const draftKey = `${projectId ?? "__local__"}::${state.id}`;
 
+  const alertVariant: "info" | "warning" | "error" = !hasAttentionFailure
+    ? "info"
+    : isRateOrQuota || isInterrupted
+      ? "warning"
+      : "error";
+
   const dispatchContinuation = async (target: ModelTarget, text: string, actionKey: string, updateComposerModel: boolean) => {
     setWorking(actionKey);
     try {
@@ -165,62 +172,66 @@ export function TaskRecoveryBanner({
   const failoverLabel = failoverTarget ? formatModelLabel(harnesses, failoverTarget.harness, failoverTarget.model) : null;
 
   return (
-    <div
-      data-testid="task-recovery-banner"
-      data-failure-category={hasAttentionFailure ? category : "queued_idle"}
-      className="mx-3 mt-2 rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2.5 text-xs sm:mx-4"
-    >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-start gap-2">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {hasAttentionFailure ? (
-                <>
-                  <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
-                    {FAILURE_CATEGORY_LABEL[category]}
-                  </Badge>
-                  <span className="font-medium text-foreground">
-                    {state.attentionReason}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <Badge size="sm" variant="info">
-                    队列待恢复
-                  </Badge>
-                  <span className="font-medium text-foreground">
-                    有 {idleQueuedCount} 条排队消息等待执行
-                  </span>
-                </>
-              )}
-            </div>
-            {hasAttentionFailure && isInterrupted && (
-              <p className="text-[11.5px] text-muted-foreground">
-                {hasDiff
-                  ? `检测到工作区已有改动（+${detail.diffStats.additions} -${detail.diffStats.deletions} · ${detail.diffStats.filesChanged} 文件），请确认后决定继续或先查看 Diff。`
-                  : "工作区暂无未提交改动，可直接基于最新检查点继续执行。"}
-              </p>
-            )}
-            {hasAttentionFailure && idleQueuedCount > 0 && (
-              <p className="text-[11.5px] text-muted-foreground">
-                同时还有 {idleQueuedCount} 条排队消息保留在队列中，可在确认状态后点击恢复执行。
-              </p>
+    <div className="shrink-0 px-3 pt-2 sm:px-4">
+      <Alert
+        variant={alertVariant}
+        data-testid="task-recovery-banner"
+        data-failure-category={hasAttentionFailure ? category : "queued_idle"}
+        className="text-xs"
+      >
+        {alertVariant === "info" ? (
+          <Info aria-hidden="true" />
+        ) : (
+          <AlertTriangle aria-hidden="true" />
+        )}
+        <AlertDescription className="flex flex-col gap-1 text-foreground">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {hasAttentionFailure ? (
+              <>
+                <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
+                  {FAILURE_CATEGORY_LABEL[category]}
+                </Badge>
+                <span className="font-medium text-foreground">
+                  {state.attentionReason}
+                </span>
+              </>
+            ) : (
+              <>
+                <Badge size="sm" variant="info">
+                  队列待恢复
+                </Badge>
+                <span className="font-medium text-foreground">
+                  有 {idleQueuedCount} 条排队消息等待执行
+                </span>
+              </>
             )}
           </div>
-        </div>
+          {hasAttentionFailure && isInterrupted && (
+            <p className="text-xs text-muted-foreground">
+              {hasDiff
+                ? `检测到工作区已有改动（+${detail.diffStats.additions} -${detail.diffStats.deletions} · ${detail.diffStats.filesChanged} 文件），请确认后决定继续或先查看 Diff。`
+                : "工作区暂无未提交改动，可直接基于最新检查点继续执行。"}
+            </p>
+          )}
+          {hasAttentionFailure && idleQueuedCount > 0 && (
+            <p className="text-xs text-muted-foreground">
+              同时还有 {idleQueuedCount} 条排队消息保留在队列中，可在确认状态后点击恢复执行。
+            </p>
+          )}
+        </AlertDescription>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+        <AlertAction className="flex-wrap items-center gap-1.5">
           {hasAttentionFailure && isContextOverflow && (
             <Button
               type="button"
               size="xs"
               variant="default"
               disabled={working !== null}
+              loading={working === "compact"}
               data-testid="recovery-compact-btn"
               onClick={() => void handleCompact()}
             >
-              <Sparkles className="size-3.5" />
+              <Sparkles aria-hidden="true" className="size-3.5" />
               <span>执行 /compact</span>
             </Button>
           )}
@@ -231,6 +242,7 @@ export function TaskRecoveryBanner({
               size="xs"
               variant={isRateOrQuota ? "default" : "outline"}
               disabled={working !== null}
+              loading={working === "failover"}
               data-testid="recovery-switch-model-btn"
               onClick={() =>
                 void dispatchContinuation(
@@ -241,7 +253,7 @@ export function TaskRecoveryBanner({
                 )
               }
             >
-              <ArrowRightLeft className="size-3.5" />
+              <ArrowRightLeft aria-hidden="true" className="size-3.5" />
               <span>换模型继续 ({failoverLabel})</span>
             </Button>
           )}
@@ -252,6 +264,7 @@ export function TaskRecoveryBanner({
               size="xs"
               variant={isInterrupted && !failoverTarget ? "default" : "outline"}
               disabled={working !== null}
+              loading={working === "continue"}
               data-testid="recovery-continue-btn"
               onClick={() =>
                 void dispatchContinuation(
@@ -264,7 +277,7 @@ export function TaskRecoveryBanner({
                 )
               }
             >
-              <RefreshCw className="size-3.5" />
+              <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>{isInterrupted ? "基于当前改动继续" : "重试当前模型"}</span>
             </Button>
           )}
@@ -278,7 +291,7 @@ export function TaskRecoveryBanner({
               data-testid="recovery-view-diff-btn"
               onClick={onViewDiff}
             >
-              <FileDiff className="size-3.5" />
+              <FileDiff aria-hidden="true" className="size-3.5" />
               <span>查看 Diff</span>
             </Button>
           )}
@@ -290,10 +303,11 @@ export function TaskRecoveryBanner({
                 size="xs"
                 variant={hasAttentionFailure ? "outline" : "default"}
                 disabled={working !== null}
+                loading={working === "drain"}
                 data-testid="recovery-drain-queue-btn"
                 onClick={() => void handleDrainQueue()}
               >
-                <Play className="size-3.5" />
+                <Play aria-hidden="true" className="size-3.5" />
                 <span>继续执行队列 ({idleQueuedCount})</span>
               </Button>
               <Button
@@ -301,10 +315,11 @@ export function TaskRecoveryBanner({
                 size="xs"
                 variant="ghost"
                 disabled={working !== null}
+                loading={working === "clear-queue"}
                 data-testid="recovery-clear-queue-btn"
                 onClick={() => void handleClearQueue()}
               >
-                <Trash2 className="size-3.5" />
+                <Trash2 aria-hidden="true" className="size-3.5" />
                 <span>清空队列</span>
               </Button>
             </>
@@ -316,15 +331,17 @@ export function TaskRecoveryBanner({
               size="icon-xs"
               variant="ghost"
               disabled={working !== null}
+              loading={working === "dismiss"}
               data-testid="recovery-dismiss-btn"
+              aria-label="忽略提示"
               title="忽略提示"
               onClick={() => void handleDismiss()}
             >
-              <X className="size-3.5" />
+              <X aria-hidden="true" className="size-3.5" />
             </Button>
           )}
-        </div>
-      </div>
+        </AlertAction>
+      </Alert>
     </div>
   );
 }

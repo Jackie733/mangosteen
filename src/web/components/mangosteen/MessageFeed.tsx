@@ -18,11 +18,12 @@ import { taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { resolveLiveReplyText } from "../../lib/toolShape.ts";
+import { cn } from "../../lib/utils.ts";
 import { useStreamStore, type PipelinePhaseInfo } from "../../stores/streamStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Card, CardHeader, CardPanel } from "../ui/card.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
@@ -35,20 +36,24 @@ function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string 
   const [expanded, setExpanded] = useState(false);
   const firstLine = text.split("\n").find((l) => l.trim().length > 0)?.trim() ?? "";
   return (
-    <div
+    <Collapsible
+      open={expanded}
+      onOpenChange={setExpanded}
       data-testid="msg-paste-block"
-      className="my-1.5 rounded-xl border border-border/60 bg-background/70 px-2.5 py-1.5 text-xs"
+      className="my-1.5 rounded-lg bg-background/70 px-2.5 py-1.5 text-xs"
     >
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        aria-expanded={expanded}
-        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left"
+      <CollapsibleTrigger
+        render={
+          <button
+            type="button"
+            className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-sm"
+          />
+        }
       >
         {block.kind === "code" ? (
-          <FileCode2 className="size-3.5 shrink-0 text-muted-foreground" />
+          <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         ) : (
-          <ClipboardType className="size-3.5 shrink-0 text-muted-foreground" />
+          <ClipboardType aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         )}
         <span className="shrink-0 font-medium text-foreground/90">
           {block.kind === "code" ? "粘贴代码" : "粘贴文本"} · {block.lineCount} 行
@@ -59,16 +64,21 @@ function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string 
           </span>
         )}
         <ChevronDown
-          className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${expanded ? "rotate-180" : ""}`}
+          className={cn(
+            "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+            expanded && "rotate-180",
+          )}
           aria-hidden="true"
         />
-      </button>
-      {expanded && (
-        <pre className="mt-1.5 max-h-60 overflow-auto rounded bg-muted/40 p-2 font-mono text-[11.5px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
-          {text}
-        </pre>
-      )}
-    </div>
+      </CollapsibleTrigger>
+      <CollapsiblePanel>
+        <ScrollArea className="mt-1.5 h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
+          <pre className="rounded-md bg-muted/50 p-2 font-mono text-[11.5px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
+            {text}
+          </pre>
+        </ScrollArea>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 
@@ -134,7 +144,7 @@ function LiveRunStream({
   return (
     <div data-testid="live-run-stream" className="min-w-0 py-3">
       <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <Spinner className="size-3.5 text-info" />
+        <Spinner className="size-3.5 text-brand" />
         <span className="font-medium text-foreground">{actionLabel}</span>
         <span className="font-mono text-[11px]">
           {run.harness}/{run.effectiveModel || run.model}
@@ -237,8 +247,6 @@ export function MessageFeed({
     scrollToBottom: handleScrollToBottomClick,
   } = useChatScroll({ resetKey: taskId, active: hasFeed });
 
-  // 无内容时只占住 feed 空间（新建的标题 + composer 居中由 CenterStage 负责）；
-  // 主要出现在任务详情加载的间隙，避免 composer 从中央跳到底部再跳回去。
   if (!taskId || (messages.length === 0 && !activeRun && !pipelinePhase && !backgroundBusy)) {
     return <div className="min-h-0 flex-1" aria-hidden="true" />;
   }
@@ -273,7 +281,7 @@ export function MessageFeed({
                     />
                   )}
                   {hasBubbleContent && (
-                    <div className="rounded-2xl border border-border/60 bg-muted/75 px-4 py-2.5 text-[14px] leading-relaxed text-foreground">
+                    <div className="rounded-2xl border border-border/50 bg-muted/75 px-4 py-2.5 text-[14px] leading-[1.68] text-foreground">
                       {hasBadges && (
                         <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
                           {msg.slashCommand && (
@@ -295,12 +303,12 @@ export function MessageFeed({
                       )}
                       {msg.text && <UserMessageContent text={msg.text} pasteBlocks={msg.pasteBlocks} />}
                       {(hasMentions || fileAttachments.length > 0) && (
-                        <div className={`${msg.text || hasBadges ? "mt-2" : ""} flex flex-col gap-1.5`}>
+                        <div className={cn("flex flex-col gap-1.5", (msg.text || hasBadges) && "mt-2")}>
                           {hasMentions && (
                             <div className="flex flex-wrap gap-1.5">
                               {msg.mentions!.map((m) => (
                                 <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="outline" size="sm" className="font-mono">
-                                  <FileCode2 className="size-3" />
+                                  <FileCode2 aria-hidden="true" className="size-3" />
                                   <span>
                                     {m.path}
                                     {m.startLine ? `:${m.startLine}` : ""}
@@ -328,35 +336,40 @@ export function MessageFeed({
             const rev = msg.reviewReport;
             const toneClass =
               rev.verdict === "block"
-                ? "border-destructive/35 bg-destructive/4"
+                ? "border-s-destructive bg-destructive/4"
                 : rev.verdict === "concern"
-                  ? "border-warning/35 bg-warning/4"
-                  : "border-success/35 bg-success/4";
+                  ? "border-s-warning bg-warning/4"
+                  : "border-s-success bg-success/4";
             return (
-              <Card key={msg.id} data-testid={`msg-reviewer-${msg.id}`} className={toneClass}>
-                <CardHeader className="p-4 pb-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs">
-                      <ShieldAlert className="size-4 text-foreground/80" />
-                      <span className="font-semibold text-foreground">异构代码审查</span>
-                      <span className="font-mono text-[11px] text-muted-foreground">
-                        {rev.reviewerHarness}/{rev.reviewerModel}
-                      </span>
-                    </div>
-                    <Badge
-                      size="sm"
-                      variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
-                    >
-                      {rev.verdict === "block"
-                        ? "阻塞建议（由你决定是否修复）"
-                        : rev.verdict === "concern"
-                          ? "关注建议"
-                          : "审查通过"}
-                    </Badge>
+              <section
+                key={msg.id}
+                data-testid={`msg-reviewer-${msg.id}`}
+                className={cn(
+                  "flex flex-col gap-3 rounded-xl border border-border/55 border-s-2 px-4 py-3.5",
+                  toneClass,
+                )}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs">
+                    <ShieldAlert aria-hidden="true" className="size-4 text-foreground/80" />
+                    <span className="font-semibold text-foreground">异构代码审查</span>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {rev.reviewerHarness}/{rev.reviewerModel}
+                    </span>
                   </div>
-                </CardHeader>
+                  <Badge
+                    size="sm"
+                    variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
+                  >
+                    {rev.verdict === "block"
+                      ? "阻塞建议（由你决定是否修复）"
+                      : rev.verdict === "concern"
+                        ? "关注建议"
+                        : "审查通过"}
+                  </Badge>
+                </div>
 
-                <CardPanel className="p-4 pt-1">
+                <div className="min-w-0">
                   {msg.stepsSummary && (
                     <ExecutionSteps
                       projectId={projectId}
@@ -377,8 +390,8 @@ export function MessageFeed({
                       onAskFixFindings={onAskFixFindings}
                     />
                   )}
-                </CardPanel>
-              </Card>
+                </div>
+              </section>
             );
           }
 
@@ -406,12 +419,12 @@ export function MessageFeed({
               >
                 {snap ? (
                   snap.allPassed ? (
-                    <CheckCircle2 />
+                    <CheckCircle2 aria-hidden="true" />
                   ) : (
-                    <XCircle />
+                    <XCircle aria-hidden="true" />
                   )
                 ) : (
-                  <AlertTriangle />
+                  <AlertTriangle aria-hidden="true" />
                 )}
                 <AlertTitle>{checksTitle}</AlertTitle>
                 <AlertDescription>
@@ -491,9 +504,9 @@ export function MessageFeed({
             aria-label="滚动到底部"
             data-testid="scroll-to-bottom-btn"
             onClick={handleScrollToBottomClick}
-            className="pointer-events-auto rounded-full shadow-md backdrop-blur"
+            className="pointer-events-auto rounded-full shadow-md backdrop-blur before:rounded-full"
           >
-            <ArrowDown className="size-4" />
+            <ArrowDown aria-hidden="true" className="size-4" />
           </Button>
         </div>
       )}

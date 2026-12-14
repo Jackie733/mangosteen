@@ -11,7 +11,7 @@ import { ModelVendorIcon } from "./ModelVendorIcon.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "./popover.tsx";
 
 /**
- * 路由配置弹窗的模型选择器：可搜索、可收藏、按 Harness 分组，保留未安装 Harness 与列表外已配置模型。
+ * 可搜索、可收藏、按 Harness 分组的模型选择器，保留未安装 Harness 与列表外已配置模型。
  */
 export function RoutingModelPicker({
   testId,
@@ -20,6 +20,9 @@ export function RoutingModelPicker({
   value,
   onChange,
   ariaLabel = "选择模型",
+  disabled = false,
+  size = "sm",
+  dataField = "route-model-select",
 }: {
   testId: string;
   harnesses: HarnessInfo[];
@@ -27,6 +30,9 @@ export function RoutingModelPicker({
   value: string;
   onChange: (key: string) => void;
   ariaLabel?: string;
+  disabled?: boolean;
+  size?: "xs" | "sm";
+  dataField?: string;
 }) {
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
   const [open, setOpen] = useState(false);
@@ -45,7 +51,8 @@ export function RoutingModelPicker({
         className="sr-only"
         aria-hidden="true"
         tabIndex={-1}
-        data-field="route-model-select"
+        disabled={disabled}
+        data-field={dataField}
         data-testid={testId}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -58,7 +65,7 @@ export function RoutingModelPicker({
           </option>
         ))}
       </select>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={disabled ? false : open} onOpenChange={(next) => !disabled && setOpen(next)}>
         <span ref={anchorRef} className="inline-flex w-full min-w-0 max-w-full" data-testid={`${testId}-anchor`}>
           <PopoverTrigger
             render={
@@ -66,8 +73,9 @@ export function RoutingModelPicker({
                 ref={triggerRef}
                 type="button"
                 variant="outline"
-                size="xs"
-                className="routing-picker-trigger w-full min-w-0 shrink justify-between"
+                size={size}
+                disabled={disabled}
+                className="w-full min-w-0 shrink justify-between"
                 data-testid={`${testId}-trigger`}
                 aria-label={`${ariaLabel}：${selected?.label ?? value}`}
                 title={selected?.label ?? value}
@@ -76,7 +84,7 @@ export function RoutingModelPicker({
                   {selected && <ModelVendorIcon vendor={resolveModelVendor(selected)} className="size-3.5" />}
                   <span className="min-w-0 truncate font-mono text-xs">{selected?.label ?? value}</span>
                 </span>
-                <ChevronsUpDown className="size-3.5 shrink-0 opacity-60" />
+                <ChevronsUpDown aria-hidden="true" className="size-3.5 shrink-0 opacity-64" />
               </Button>
             }
           />
@@ -84,7 +92,7 @@ export function RoutingModelPicker({
         <PopoverPopup
           align="start"
           anchor={anchorRef}
-          className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
+          className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0 before:rounded-[calc(var(--radius-xl)-1px)]"
           finalFocus={triggerRef}
           positionerClassName="z-[80]"
           sideOffset={6}

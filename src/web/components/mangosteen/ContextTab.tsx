@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Check, Copy, Layers, RefreshCw } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, Copy, Layers, RefreshCw } from "lucide-react";
 import type {
   AgentRunRecord,
   HandoffSectionMetric,
@@ -12,10 +12,20 @@ import type {
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
 import { api, type TaskContextPreview } from "../../api.ts";
-import { collectModelOptions } from "../../lib/models.ts";
+import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { computeLatestContextUsage, formatCompactTokens } from "../../lib/runUsage.ts";
+import { cn } from "../../lib/utils.ts";
+import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Meter, MeterIndicator, MeterLabel, MeterTrack } from "../ui/meter.tsx";
+import { RoutingModelPicker } from "../ui/RoutingModelPicker.tsx";
+import { ScrollArea } from "../ui/scroll-area.tsx";
+import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
+import { SimpleSelect } from "../ui/select.tsx";
+import { Separator } from "../ui/separator.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 
 function handoffModeBadge(mode: RunHandoffMode): { label: string; variant: "success" | "info" | "warning" } {
@@ -66,6 +76,8 @@ export function ContextTab({
   const [runContext, setRunContext] = useState<RunContextSnapshot | null>(null);
   const [runContextLoading, setRunContextLoading] = useState(false);
   const [copiedBlock, setCopiedBlock] = useState<"prompt" | "handoff" | null>(null);
+  const [promptOpen, setPromptOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
 
   useEffect(() => {
     setSelectedTargetKey(`${defaultTarget.harness}::${defaultTarget.model}`);
@@ -77,11 +89,6 @@ export function ContextTab({
       setSelectedRunId(historyRuns[0]?.id ?? "");
     }
   }, [historyRuns, selectedRunId]);
-
-  const modelOptions = useMemo(
-    () => collectModelOptions(harnesses, modelVisibility, selectedTargetKey),
-    [harnesses, modelVisibility, selectedTargetKey],
-  );
 
   const nativeUsage = useMemo(
     () => computeLatestContextUsage(state.runs, state.messages),
@@ -142,9 +149,9 @@ export function ContextTab({
   }, [viewMode, taskId, projectId, selectedRunId]);
 
   const copyText = (kind: "prompt" | "handoff", text: string) => {
-    void navigator.clipboard?.writeText(text).then(() => {
+    void copyTextToClipboard(text).then(() => {
       setCopiedBlock(kind);
-      setTimeout(() => setCopiedBlock((cur) => (cur === kind ? null : cur)), 1500);
+      window.setTimeout(() => setCopiedBlock((cur) => (cur === kind ? null : cur)), 1500);
     });
   };
 
@@ -199,193 +206,194 @@ export function ContextTab({
   const badge = activeData ? handoffModeBadge(activeData.handoffMode) : null;
 
   return (
-    <div data-testid="context-inspector-tab" className="space-y-3 p-3.5 text-xs">
-      {/* Mode Switcher */}
+    <div data-testid="context-inspector-tab" className="flex flex-col gap-4 text-xs">
+      {/* Top Mode Switcher + Refresh (coss SegmentedControl + Button) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex rounded-lg border border-border bg-muted/40 p-0.5">
-          <button
-            type="button"
+        <SegmentedControl size="sm">
+          <SegmentedControlItem
             data-testid="context-mode-preview"
+            data-checked={viewMode === "preview" ? "" : undefined}
             onClick={() => setViewMode("preview")}
-            className={`cursor-pointer rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-              viewMode === "preview" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-            }`}
+            className="text-xs"
           >
             下一轮预览
-          </button>
-          <button
-            type="button"
+          </SegmentedControlItem>
+          <SegmentedControlItem
             data-testid="context-mode-history"
+            data-checked={viewMode === "history" ? "" : undefined}
             onClick={() => setViewMode("history")}
-            className={`cursor-pointer rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-              viewMode === "history" ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
-            }`}
+            className="text-xs"
           >
             历史 Run ({historyRuns.length})
-          </button>
-        </div>
+          </SegmentedControlItem>
+        </SegmentedControl>
 
         {viewMode === "preview" && (
           <Button
             type="button"
             size="icon-xs"
             variant="ghost"
+            aria-label="刷新上下文预览"
             title="刷新上下文预览"
+            disabled={previewLoading}
             onClick={() => setRefreshNonce((n) => n + 1)}
           >
-            <RefreshCw className={`size-3.5 ${previewLoading ? "animate-spin" : ""}`} />
+            {previewLoading ? (
+              <Spinner className="size-3.5" />
+            ) : (
+              <RefreshCw aria-hidden="true" className="size-3.5" />
+            )}
           </Button>
         )}
       </div>
 
-      {/* Preview Target / Mode Controls or History Run Picker */}
+      {/* Target / Run Picker Row (flat, zero wrapper card) */}
       {viewMode === "preview" ? (
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-muted/20 p-2.5">
-          <label className="flex min-w-0 flex-1 items-center gap-1.5">
-            <span className="shrink-0 text-[11px] text-muted-foreground">目标模型</span>
-            <select
-              data-testid="context-preview-model-select"
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-[180px] flex-1">
+            <RoutingModelPicker
+              testId="context-preview-model-select"
+              dataField={undefined}
+              harnesses={harnesses}
+              modelVisibility={modelVisibility}
               value={selectedTargetKey}
-              onChange={(e) => setSelectedTargetKey(e.target.value)}
-              className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground"
-            >
-              {modelOptions.map((opt) => (
-                <option key={opt.key} value={opt.key}>
-                  {opt.harnessId} / {opt.modelId}
-                </option>
-              ))}
-              {!modelOptions.some((o) => o.key === selectedTargetKey) && (
-                <option value={selectedTargetKey}>{selectedTargetKey.replace("::", " / ")}</option>
-              )}
-            </select>
-          </label>
-          <div className="inline-flex rounded-md border border-border bg-background p-0.5">
-            {(["auto", "plan"] as const).map((m) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setPreviewMode(m)}
-                className={`cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium uppercase ${
-                  previewMode === m ? "bg-accent text-foreground" : "text-muted-foreground"
-                }`}
-              >
-                {m}
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-xl border border-border/70 bg-muted/20 p-2.5">
-          {historyRuns.length === 0 ? (
-            <div className="text-[11.5px] text-muted-foreground">暂无历史运行记录。</div>
-          ) : (
-            <label className="flex items-center gap-2">
-              <span className="shrink-0 text-[11px] text-muted-foreground">选择 Run</span>
-              <select
-                data-testid="context-history-run-select"
-                value={selectedRunId}
-                onChange={(e) => setSelectedRunId(e.target.value)}
-                className="h-7 min-w-0 flex-1 rounded-md border border-border bg-background px-2 font-mono text-[11px] text-foreground"
-              >
-                {historyRuns.map((run: AgentRunRecord) => (
-                  <option key={run.id} value={run.id}>
-                    {run.action} · {run.harness}/{run.effectiveModel || run.model} · {run.handoffMode ?? "-"} ({run.status})
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-        </div>
-      )}
-
-      {/* Honest Native CLI Context Layer */}
-      <div className="rounded-xl border border-border/70 bg-card/60 p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-medium text-foreground">CLI 原生会话上下文（外部引擎内部）</span>
-          {nativeUsage ? (
-            <span className="font-mono text-[11px] text-muted-foreground">
-              {formatCompactTokens(nativeUsage.peakContextTokens)} / {formatCompactTokens(nativeUsage.contextWindow)} ({nativeUsage.percent}%)
-            </span>
-          ) : (
-            <span className="text-[11px] text-muted-foreground">暂无模型上报</span>
-          )}
-        </div>
-        {nativeUsage && (
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-muted">
-            <div
-              className={`h-full rounded-full ${
-                nativeUsage.level === "high"
-                  ? "bg-destructive"
-                  : nativeUsage.level === "warn"
-                    ? "bg-amber-500"
-                    : "bg-emerald-500"
-              }`}
-              style={{ width: `${Math.min(100, Math.max(2, nativeUsage.percent))}%` }}
+              ariaLabel="上下文预览目标模型"
+              size="sm"
+              onChange={setSelectedTargetKey}
             />
           </div>
-        )}
-        <p className="mt-1.5 text-[11px] leading-relaxed text-muted-foreground">
-          走「原生续聊」时，绝大部分历史对话保存在外部 CLI 内部会话中，Mangosteen 仅控制下方的本轮增量注入。
-        </p>
-      </div>
+          <SegmentedControl size="sm" className="shrink-0">
+            {(["auto", "plan"] as const).map((m) => (
+              <SegmentedControlItem
+                key={m}
+                data-checked={previewMode === m ? "" : undefined}
+                onClick={() => setPreviewMode(m)}
+                className="px-2.5 text-[11px] uppercase"
+              >
+                {m}
+              </SegmentedControlItem>
+            ))}
+          </SegmentedControl>
+        </div>
+      ) : historyRuns.length === 0 ? (
+        <div className="text-xs text-muted-foreground">暂无历史运行记录。</div>
+      ) : (
+        <SimpleSelect
+          data-testid="context-history-run-select"
+          aria-label="选择历史 Run"
+          size="sm"
+          className="w-full font-mono text-xs"
+          value={selectedRunId}
+          onValueChange={setSelectedRunId}
+          options={historyRuns.map((run: AgentRunRecord) => ({
+            value: run.id,
+            label: `${run.action} · ${run.harness}/${run.effectiveModel || run.model} · ${run.handoffMode ?? "-"} (${run.status})`,
+          }))}
+        />
+      )}
 
-      {/* Loading / Error / Main Breakdown */}
+      {/* Honest Native CLI Context Layer (borderless soft surface + coss Meter) */}
+      <section className="flex flex-col gap-2 rounded-xl bg-muted/40 px-3 py-2.5">
+        {nativeUsage ? (
+          <Meter value={Math.min(100, Math.max(0, nativeUsage.percent))} min={0} max={100}>
+            <div className="flex items-center justify-between gap-2">
+              <MeterLabel>CLI 原生会话上下文</MeterLabel>
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                {formatCompactTokens(nativeUsage.peakContextTokens)} / {formatCompactTokens(nativeUsage.contextWindow)} ({nativeUsage.percent}%)
+              </span>
+            </div>
+            <MeterTrack>
+              <MeterIndicator
+                className={cn(
+                  nativeUsage.level === "high"
+                    ? "bg-destructive"
+                    : nativeUsage.level === "warn"
+                      ? "bg-warning"
+                      : "bg-success",
+                )}
+              />
+            </MeterTrack>
+          </Meter>
+        ) : (
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-foreground">CLI 原生会话上下文</span>
+            <span className="text-[11px] text-muted-foreground">暂无模型上报</span>
+          </div>
+        )}
+        <p className="text-[11px] leading-relaxed text-muted-foreground">
+          走「原生续聊」时，历史对话保存在外部 CLI 内部会话中，Mangosteen 仅控制下方的本轮增量注入。
+        </p>
+      </section>
+
+      {/* Loading / Error / Empty / Main Breakdown */}
       {(viewMode === "preview" && previewLoading) || (viewMode === "history" && runContextLoading) ? (
         <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
           <Spinner className="size-4" />
-          <span>加载上下文信息...</span>
+          <span>加载上下文信息…</span>
         </div>
       ) : previewError && viewMode === "preview" ? (
-        <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3 text-destructive">
-          {previewError}
-        </div>
+        <Alert variant="error" className="text-xs">
+          <AlertTriangle aria-hidden="true" />
+          <AlertDescription className="text-foreground">{previewError}</AlertDescription>
+        </Alert>
       ) : !activeData ? (
-        <div className="flex flex-col items-center justify-center gap-1.5 py-8 text-center text-muted-foreground">
-          <Layers className="size-5 opacity-60" />
-          <span>该 Run 未记录上下文快照。</span>
-        </div>
+        <Empty className="gap-1.5 py-8 px-2">
+          <EmptyHeader className="gap-1">
+            <Layers aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
+            <EmptyTitle className="text-xs font-medium">暂无上下文快照</EmptyTitle>
+            <EmptyDescription className="text-[11px]">该 Run 未记录上下文注入明细。</EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       ) : (
         <>
-          {/* Handoff Strategy Decision */}
-          <div data-testid="context-handoff-decision" className="rounded-xl border border-border/70 bg-card/60 p-3 space-y-1.5">
+          <Separator />
+
+          {/* Handoff Strategy Decision (flat section) */}
+          <section data-testid="context-handoff-decision" className="flex flex-col gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
                 {badge && (
                   <Badge size="sm" variant={badge.variant} data-testid="context-handoff-mode-badge">
                     {badge.label}
                   </Badge>
                 )}
-                <span className="font-mono text-[11px] text-muted-foreground">{activeData.targetLabel}</span>
+                <span className="truncate font-mono text-[11px] text-muted-foreground">
+                  {activeData.targetLabel}
+                </span>
               </div>
-              <span className="font-mono text-[11px] text-muted-foreground">
+              <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                 约 {formatCompactTokens(activeData.promptEstTokens)} tok · {formatBytes(activeData.promptBytes)}
               </span>
             </div>
-            <p data-testid="context-handoff-reason" className="text-[11.5px] text-foreground">
+            <p data-testid="context-handoff-reason" className="text-xs leading-relaxed text-foreground">
               {activeData.handoffReason}
             </p>
             {activeData.resumedSessionId && (
-              <div className="font-mono text-[10.5px] text-muted-foreground">
+              <div className="truncate font-mono text-[11px] text-muted-foreground">
                 续接会话 ID：{activeData.resumedSessionId}
               </div>
             )}
             {viewMode === "preview" && preview?.externalCodeChanges?.changed && (
-              <div className="flex items-center gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300">
-                <AlertTriangle className="size-3.5 shrink-0" />
-                <span>
+              <Alert variant="warning" className="mt-1 py-2 text-[11px]">
+                <AlertTriangle aria-hidden="true" />
+                <AlertDescription>
                   检测到外部代码改动（{preview.externalCodeChanges.files.length} 个文件），本轮将自动附带提醒。
-                </span>
-              </div>
+                </AlertDescription>
+              </Alert>
             )}
-          </div>
+          </section>
 
-          {/* Mangosteen Injected Sections */}
-          <div className="rounded-xl border border-border/70 bg-card/60 p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="font-medium text-foreground">Mangosteen 本轮注入分段 ({activeData.sections.length})</span>
+          <Separator />
+
+          {/* Mangosteen Injected Sections (flat divided list) */}
+          <section className="flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-foreground">
+                本轮注入分段 ({activeData.sections.length})
+              </h3>
               {activeData.truncatedSections.length > 0 && (
                 <Badge size="sm" variant="warning">
-                  {activeData.truncatedSections.length} 项已截断/摘要
+                  {activeData.truncatedSections.length} 项已截断
                 </Badge>
               )}
             </div>
@@ -398,69 +406,115 @@ export function ContextTab({
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span className="truncate text-foreground">{sec.label}</span>
                       {sec.truncated && (
-                        <Badge size="sm" variant="warning" title={`原始 ${formatBytes(sec.rawBytes)}，截断后 ${formatBytes(sec.finalBytes)}`}>
+                        <Badge
+                          size="sm"
+                          variant="warning"
+                          title={`原始 ${formatBytes(sec.rawBytes)}，截断后 ${formatBytes(sec.finalBytes)}`}
+                        >
                           已截断
                         </Badge>
                       )}
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                       ~{formatCompactTokens(sec.estTokens)} tok · {formatBytes(sec.finalBytes)}
                     </span>
                   </div>
                 ))}
               </div>
             )}
-          </div>
+          </section>
 
-          {/* Collapsible Raw Prompt */}
-          <details className="rounded-xl border border-border/70 bg-card/60 p-3">
-            <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-foreground select-none">
-              <span>查看实际注入 Prompt 原文</span>
+          <Separator />
+
+          {/* Collapsible Raw Prompt (coss Collapsible + ScrollArea) */}
+          <Collapsible open={promptOpen} onOpenChange={setPromptOpen} className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <CollapsibleTrigger
+                render={
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-1 text-left font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  />
+                }
+              >
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn(
+                    "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+                    promptOpen && "rotate-180",
+                  )}
+                />
+                <span className="truncate">本轮注入 Prompt 原文</span>
+              </CollapsibleTrigger>
               <Button
                 type="button"
                 size="xs"
                 variant="ghost"
-                onClick={(e) => {
-                  e.preventDefault();
-                  copyText("prompt", activeData.promptText);
-                }}
+                aria-label="复制 Prompt 原文"
+                onClick={() => copyText("prompt", activeData.promptText)}
               >
-                {copiedBlock === "prompt" ? <Check className="size-3" /> : <Copy className="size-3" />}
+                {copiedBlock === "prompt" ? (
+                  <Check aria-hidden="true" className="size-3 text-success-foreground" />
+                ) : (
+                  <Copy aria-hidden="true" className="size-3" />
+                )}
                 <span>{copiedBlock === "prompt" ? "已复制" : "复制"}</span>
               </Button>
-            </summary>
-            <pre
-              data-testid="context-prompt-raw"
-              className="mt-2 max-h-72 overflow-auto rounded-lg bg-muted/50 p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
-            >
-              {activeData.promptText || "(empty)"}
-            </pre>
-          </details>
+            </div>
+            <CollapsiblePanel>
+              <ScrollArea className="h-auto" viewportProps={{ className: "max-h-72" }} overscrollContain>
+                <pre data-testid="context-prompt-raw" className="run-tree-log text-foreground">
+                  {activeData.promptText || "(empty)"}
+                </pre>
+              </ScrollArea>
+            </CollapsiblePanel>
+          </Collapsible>
+
+          <Separator />
 
           {/* Collapsible Living handoff.md */}
-          <details className="rounded-xl border border-border/70 bg-card/60 p-3">
-            <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-foreground select-none">
-              <span>查看常活交接档案 (handoff.md)</span>
+          <Collapsible open={handoffOpen} onOpenChange={setHandoffOpen} className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <CollapsibleTrigger
+                render={
+                  <button
+                    type="button"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-1 text-left font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  />
+                }
+              >
+                <ChevronDown
+                  aria-hidden="true"
+                  className={cn(
+                    "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+                    handoffOpen && "rotate-180",
+                  )}
+                />
+                <span className="truncate">常活交接档案 (handoff.md)</span>
+              </CollapsibleTrigger>
               <Button
                 type="button"
                 size="xs"
                 variant="ghost"
-                onClick={(e) => {
-                  e.preventDefault();
-                  copyText("handoff", activeData.handoffMarkdown);
-                }}
+                aria-label="复制 handoff.md"
+                onClick={() => copyText("handoff", activeData.handoffMarkdown)}
               >
-                {copiedBlock === "handoff" ? <Check className="size-3" /> : <Copy className="size-3" />}
+                {copiedBlock === "handoff" ? (
+                  <Check aria-hidden="true" className="size-3 text-success-foreground" />
+                ) : (
+                  <Copy aria-hidden="true" className="size-3" />
+                )}
                 <span>{copiedBlock === "handoff" ? "已复制" : "复制"}</span>
               </Button>
-            </summary>
-            <pre
-              data-testid="context-handoff-raw"
-              className="mt-2 max-h-72 overflow-auto rounded-lg bg-muted/50 p-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground"
-            >
-              {activeData.handoffMarkdown || "（尚无 handoff.md，完成首轮运行后自动生成）"}
-            </pre>
-          </details>
+            </div>
+            <CollapsiblePanel>
+              <ScrollArea className="h-auto" viewportProps={{ className: "max-h-72" }} overscrollContain>
+                <pre data-testid="context-handoff-raw" className="run-tree-log text-foreground">
+                  {activeData.handoffMarkdown || "（尚无 handoff.md，完成首轮运行后自动生成）"}
+                </pre>
+              </ScrollArea>
+            </CollapsiblePanel>
+          </Collapsible>
         </>
       )}
     </div>

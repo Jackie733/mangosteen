@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
-  ChevronDown,
   ChevronRight,
   Plug,
   RotateCcw,
@@ -35,24 +34,28 @@ import { resolveModelVendor } from "../../lib/modelVendor.ts";
 import { cn } from "../../lib/utils.ts";
 import { useModelFavoritesStore } from "../../stores/modelFavoritesStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Checkbox } from "../ui/checkbox.tsx";
-import { Input } from "../ui/input.tsx";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
+import { Empty, EmptyDescription, EmptyHeader } from "../ui/empty.tsx";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
+import { Label } from "../ui/label.tsx";
 import { ModelVendorIcon } from "../ui/ModelVendorIcon.tsx";
+import { ScrollArea } from "../ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
+import { Separator } from "../ui/separator.tsx";
+import { Spinner } from "../ui/spinner.tsx";
 import { Switch } from "../ui/switch.tsx";
 
 type ModelStatusFilter = "all" | "visible" | "hidden";
 
-const SECTION_CARD = "min-w-0 space-y-3.5 rounded-xl border bg-background p-4";
-
-function tierTone(tier: DiscoveredModel["tier"]): string {
-  if (tier === "sota") return "bg-blue-500/10 text-blue-600 dark:text-blue-400";
-  if (tier === "fast") return "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400";
-  if (tier === "review") return "bg-amber-500/10 text-amber-600 dark:text-amber-400";
-  return "bg-zinc-500/10 text-zinc-500 dark:text-zinc-400";
+function tierVariant(tier: DiscoveredModel["tier"]): "info" | "success" | "warning" | "secondary" {
+  if (tier === "sota") return "info";
+  if (tier === "fast") return "success";
+  if (tier === "review") return "warning";
+  return "secondary";
 }
 
 function updateHarnessRule(
@@ -98,11 +101,11 @@ function ModelCheckRow({
   const vendor = resolveModelVendor({ harnessId: harness.id, modelId: model.id, provider: model.provider });
 
   return (
-    <label
+    <Label
       data-testid={`cli-model-row-${harness.id}::${model.id}`}
       className={cn(
-        "flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs transition-colors",
-        disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer hover:bg-muted/55",
+        "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-normal transition-colors",
+        disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer hover:bg-accent/55",
         !checked && !disabled && "text-muted-foreground",
       )}
     >
@@ -128,17 +131,17 @@ function ModelCheckRow({
             旧版
           </Badge>
         )}
-        <span className={cn("rounded px-1.5 py-0.5 text-[10px] uppercase", tierTone(model.tier))}>
+        <Badge size="sm" variant={tierVariant(model.tier)} className="font-normal uppercase">
           {model.tier}
-        </span>
+        </Badge>
         {favorite && (
           <Star
-            className="size-3 fill-amber-500 text-amber-500 dark:fill-amber-400 dark:text-amber-400"
+            className="size-3 fill-warning text-warning"
             aria-label="已收藏"
           />
         )}
       </div>
-    </label>
+    </Label>
   );
 }
 
@@ -178,14 +181,6 @@ export function CliModelSettingsSection({
     [harnesses, value],
   );
   const allHiddenWarning = installedHarnesses.length > 0 && modelCounts.visible === 0;
-
-  const toggleHarnessExpanded = (harnessId: HarnessId) => {
-    setExpandedHarnesses((prev) => ({ ...prev, [harnessId]: !prev[harnessId] }));
-  };
-
-  const toggleProviderCollapsed = (key: string) => {
-    setCollapsedProviders((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
 
   const handleToggleHarnessEnabled = (harness: HarnessInfo, enabled: boolean) => {
     onChange(
@@ -394,10 +389,10 @@ export function CliModelSettingsSection({
   }, [harnesses, value, trimmedQuery, statusFilter]);
 
   return (
-    <div className="space-y-3 text-xs" data-testid="global-pane-cli">
-      {/* KPI summary */}
-      <div className="grid grid-cols-3 gap-2">
-        <div className="rounded-xl border bg-background px-3 py-2.5">
+    <div className="flex flex-col gap-5 text-xs" data-testid="global-pane-cli">
+      {/* Unified KPI strip */}
+      <div className="grid grid-cols-3 divide-x divide-border/50 rounded-xl bg-muted/40">
+        <div className="px-3.5 py-2.5">
           <div className="text-[11px] text-muted-foreground">已启用 CLI</div>
           <div
             className="mt-0.5 flex items-baseline gap-1.5 text-sm font-semibold text-foreground tabular-nums"
@@ -409,7 +404,7 @@ export function CliModelSettingsSection({
             <span className="text-[11px] font-normal text-muted-foreground">共 {harnesses.length}</span>
           </div>
         </div>
-        <div className="rounded-xl border bg-background px-3 py-2.5">
+        <div className="px-3.5 py-2.5">
           <div className="text-[11px] text-muted-foreground">下拉框可见模型</div>
           <div
             className="mt-0.5 text-sm font-semibold text-foreground tabular-nums"
@@ -418,7 +413,7 @@ export function CliModelSettingsSection({
             {modelCounts.visible} / {modelCounts.total}
           </div>
         </div>
-        <div className="rounded-xl border bg-background px-3 py-2.5">
+        <div className="px-3.5 py-2.5">
           <div className="text-[11px] text-muted-foreground">限流冷却池</div>
           <div className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">{cooldownCount}</div>
         </div>
@@ -426,29 +421,28 @@ export function CliModelSettingsSection({
 
       {/* All-empty warning */}
       {allHiddenWarning && (
-        <div
-          data-testid="cli-visibility-empty-warning"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-amber-800 dark:text-amber-300"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <AlertTriangle className="size-4 shrink-0" />
-            <span>当前没有任何可见模型，新建任务及模型选择框将为空。</span>
-          </div>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            data-testid="cli-visibility-restore-all-btn"
-            onClick={() => onChange({})}
-          >
-            恢复全部显示
-          </Button>
-        </div>
+        <Alert variant="warning" className="text-xs" data-testid="cli-visibility-empty-warning">
+          <AlertTriangle aria-hidden="true" />
+          <AlertDescription className="text-foreground">
+            当前没有任何可见模型，新建任务及模型选择框将为空。
+          </AlertDescription>
+          <AlertAction>
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="cli-visibility-restore-all-btn"
+              onClick={() => onChange({})}
+            >
+              恢复全部显示
+            </Button>
+          </AlertAction>
+        </Alert>
       )}
 
-      {/* CLI & Model Management Card */}
-      <section className={SECTION_CARD}>
-        <div className="space-y-0.5">
+      {/* CLI & Model Management */}
+      <section className="flex min-w-0 flex-col gap-3">
+        <div className="flex flex-col gap-0.5">
           <h4 className="font-semibold text-foreground">CLI、Provider 与可见模型管理</h4>
           <p className="text-muted-foreground">
             关闭某个 CLI 或子 Provider 后，其模型会从所有模型选择框与默认路由中隐藏；展开任意 CLI 可精细配置仅显示哪些模型。
@@ -457,29 +451,33 @@ export function CliModelSettingsSection({
 
         {/* Search & Filter Toolbar */}
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative min-w-[180px] flex-1">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
+          <InputGroup className="min-w-[180px] flex-1">
+            <InputGroupInput
               data-testid="cli-model-search"
               size="sm"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="搜索 CLI、Provider 或模型名..."
-              className="ps-8 pe-7"
             />
+            <InputGroupAddon align="inline-start">
+              <Search className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            </InputGroupAddon>
             {query && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => setQuery("")}
-                className="absolute top-1/2 right-2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:text-foreground"
-              >
-                <X className="size-3" />
-              </button>
+              <InputGroupAddon align="inline-end">
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="清空搜索"
+                  onClick={() => setQuery("")}
+                >
+                  <X className="size-3" aria-hidden="true" />
+                </Button>
+              </InputGroupAddon>
             )}
-          </div>
+          </InputGroup>
 
-          <SegmentedControl size="sm">
+          <SegmentedControl size="sm" role="radiogroup" aria-label="模型可见性筛选">
             {(
               [
                 ["all", "全部"],
@@ -489,6 +487,8 @@ export function CliModelSettingsSection({
             ).map(([id, label]) => (
               <SegmentedControlItem
                 key={id}
+                role="radio"
+                aria-checked={statusFilter === id}
                 data-testid={`cli-filter-${id}`}
                 data-checked={statusFilter === id ? "" : undefined}
                 onClick={() => setStatusFilter(id)}
@@ -514,18 +514,18 @@ export function CliModelSettingsSection({
 
         {/* Harness Accordion List */}
         {harnesses.length === 0 ? (
-          <div className="rounded-lg border border-border/70 p-4 text-center text-muted-foreground">
-            正在加载本机 CLI 探测结果…
+          <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/30 py-6 text-muted-foreground">
+            <Spinner className="size-3.5" />
+            <span>正在加载本机 CLI 探测结果…</span>
           </div>
         ) : filteredHarnesses.length === 0 ? (
-          <div
-            data-testid="cli-model-filter-empty"
-            className="rounded-lg border border-dashed border-border p-5 text-center text-muted-foreground"
-          >
-            没有匹配当前筛选条件的 CLI 或模型
-          </div>
+          <Empty data-testid="cli-model-filter-empty" className="gap-2 py-8">
+            <EmptyHeader>
+              <EmptyDescription className="text-xs">没有匹配当前筛选条件的 CLI 或模型</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         ) : (
-          <div className="space-y-2">
+          <div className="flex flex-col divide-y divide-border/60 border-y border-border/60">
             {filteredHarnesses.map(({ harness, rule, disabled, subProviders, models, autoExpand }) => {
               const isExpanded = Boolean(expandedHarnesses[harness.id] ?? autoExpand);
               const visibleModelsCount = getVisibleModelsForHarness(harness, value).length;
@@ -572,29 +572,29 @@ export function CliModelSettingsSection({
               })();
 
               return (
-                <div
+                <Collapsible
                   key={harness.id}
+                  open={isExpanded}
+                  onOpenChange={(nextOpen) =>
+                    setExpandedHarnesses((prev) => ({ ...prev, [harness.id]: nextOpen }))
+                  }
                   data-testid={`cli-card-${harness.id}`}
                   data-disabled={disabled ? "true" : "false"}
-                  className={cn(
-                    "overflow-hidden rounded-xl border border-border/80 bg-background transition-colors",
-                    disabled && "bg-muted/20 opacity-75",
-                  )}
+                  className={cn("transition-opacity", disabled && "opacity-70")}
                 >
-                  {/* Card Header */}
-                  <div className="flex items-center justify-between gap-2 px-3 py-2.5">
-                    <button
-                      type="button"
+                  {/* Harness Row Header */}
+                  <div className="flex items-center justify-between gap-2 py-2.5">
+                    <CollapsibleTrigger
                       data-testid={`cli-expand-${harness.id}`}
-                      aria-expanded={isExpanded}
-                      onClick={() => toggleHarnessExpanded(harness.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
-                      {isExpanded ? (
-                        <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
-                      ) : (
-                        <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
-                      )}
+                      <ChevronRight
+                        aria-hidden="true"
+                        className={cn(
+                          "size-3.5 shrink-0 text-muted-foreground transition-transform duration-150",
+                          isExpanded && "rotate-90",
+                        )}
+                      />
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-foreground">{harness.label}</span>
@@ -610,7 +610,7 @@ export function CliModelSettingsSection({
                           </div>
                         )}
                       </div>
-                    </button>
+                    </CollapsibleTrigger>
 
                     <div className="flex shrink-0 items-center gap-2 ps-2">
                       <span className="text-[11px] text-muted-foreground">
@@ -627,13 +627,13 @@ export function CliModelSettingsSection({
                   </div>
 
                   {/* Expanded Body */}
-                  {isExpanded && (
+                  <CollapsiblePanel className="transition-none">
                     <div
                       data-testid={`cli-panel-${harness.id}`}
-                      className="space-y-2.5 border-t border-border/60 bg-muted/15 px-3 py-3"
+                      className="mb-3 ms-4 flex flex-col gap-2.5 border-s-2 border-border/70 ps-3.5 pt-1 pb-0.5"
                     >
                       {disabled ? (
-                        <div className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-background/60 px-3 py-2.5 text-muted-foreground">
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2 text-muted-foreground">
                           <span>该 CLI 已关闭，不会出现在模型选择框或默认路由中。</span>
                           <Button
                             type="button"
@@ -650,8 +650,10 @@ export function CliModelSettingsSection({
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                               <span className="text-[11px] text-muted-foreground">显示模式</span>
-                              <SegmentedControl size="sm">
+                              <SegmentedControl size="sm" role="radiogroup" aria-label={`${harness.label} 显示模式`}>
                                 <SegmentedControlItem
+                                  role="radio"
+                                  aria-checked={!isAllowlist}
                                   data-testid={`cli-mode-all-${harness.id}`}
                                   data-checked={!isAllowlist ? "" : undefined}
                                   onClick={() => handleSetHarnessMode(harness, "all")}
@@ -660,6 +662,8 @@ export function CliModelSettingsSection({
                                   全部显示
                                 </SegmentedControlItem>
                                 <SegmentedControlItem
+                                  role="radio"
+                                  aria-checked={isAllowlist}
                                   data-testid={`cli-mode-allowlist-${harness.id}`}
                                   data-checked={isAllowlist ? "" : undefined}
                                   onClick={() => handleSetHarnessMode(harness, "allowlist")}
@@ -716,11 +720,13 @@ export function CliModelSettingsSection({
 
                           {/* Models List (Multi-provider grouped OR flat) */}
                           {harness.models.length === 0 ? (
-                            <div className="rounded-lg border border-dashed border-border p-3 text-center text-muted-foreground">
-                              暂未探测到可用模型
-                            </div>
+                            <Empty className="gap-1.5 py-5">
+                              <EmptyHeader>
+                                <EmptyDescription className="text-xs">暂未探测到可用模型</EmptyDescription>
+                              </EmptyHeader>
+                            </Empty>
                           ) : useMultiProvider ? (
-                            <div className="space-y-2">
+                            <div className="flex flex-col divide-y divide-border/50 rounded-lg bg-muted/25 px-2">
                               {subProviders.map((subProvider) => {
                                 const allProviderModels = harness.models.filter(
                                   (m) => resolveModelSubProvider(m) === subProvider,
@@ -753,28 +759,30 @@ export function CliModelSettingsSection({
                                   trimmedQuery.length > 0
                                     ? false
                                     : collapsedProviders[providerKey] ?? subDisabled;
+                                const providerOpen = !isCollapsed && !subDisabled;
 
                                 return (
-                                  <div
+                                  <Collapsible
                                     key={subProvider}
+                                    open={providerOpen}
+                                    onOpenChange={(nextOpen) =>
+                                      setCollapsedProviders((prev) => ({ ...prev, [providerKey]: !nextOpen }))
+                                    }
                                     data-testid={`cli-provider-group-${harness.id}-${subProvider}`}
-                                    className={cn(
-                                      "overflow-hidden rounded-lg border border-border/70 bg-background",
-                                      subDisabled && "bg-muted/25 opacity-75",
-                                    )}
+                                    className={cn(subDisabled && "opacity-70")}
                                   >
-                                    <div className="flex items-center justify-between gap-2 px-2.5 py-2">
-                                      <button
-                                        type="button"
-                                        aria-expanded={!isCollapsed}
-                                        onClick={() => toggleProviderCollapsed(providerKey)}
-                                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                                    <div className="flex items-center justify-between gap-2 py-2">
+                                      <CollapsibleTrigger
+                                        disabled={subDisabled}
+                                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
                                       >
-                                        {isCollapsed ? (
-                                          <ChevronRight className="size-3 shrink-0 text-muted-foreground" />
-                                        ) : (
-                                          <ChevronDown className="size-3 shrink-0 text-muted-foreground" />
-                                        )}
+                                        <ChevronRight
+                                          aria-hidden="true"
+                                          className={cn(
+                                            "size-3 shrink-0 text-muted-foreground transition-transform duration-150",
+                                            providerOpen && "rotate-90",
+                                          )}
+                                        />
                                         <span className="truncate font-mono font-semibold text-foreground">
                                           {subProvider}
                                         </span>
@@ -785,25 +793,27 @@ export function CliModelSettingsSection({
                                               ? `已选 ${visibleInProvider} / ${allProviderModels.length}`
                                               : `${allProviderModels.length} 模型`}
                                         </span>
-                                      </button>
+                                      </CollapsibleTrigger>
 
-                                      <div className="flex shrink-0 items-center gap-1.5">
+                                      <div className="flex shrink-0 items-center gap-1">
                                         {!subDisabled && allProviderModels.length > 0 && (
                                           <>
-                                            <button
+                                            <Button
                                               type="button"
-                                              className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                                              size="xs"
+                                              variant="ghost"
                                               onClick={() => handleBatchSubProvider(harness, subProvider, true)}
                                             >
                                               全选
-                                            </button>
-                                            <button
+                                            </Button>
+                                            <Button
                                               type="button"
-                                              className="rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                                              size="xs"
+                                              variant="ghost"
                                               onClick={() => handleBatchSubProvider(harness, subProvider, false)}
                                             >
                                               清空
-                                            </button>
+                                            </Button>
                                           </>
                                         )}
                                         <Switch
@@ -818,56 +828,68 @@ export function CliModelSettingsSection({
                                       </div>
                                     </div>
 
-                                    {!isCollapsed && !subDisabled && (
-                                      <div className="max-h-56 overflow-y-auto border-t border-border/50 p-1">
-                                        {(subMatchesQuery && providerModels.length === 0
-                                          ? allProviderModels
-                                          : providerModels
-                                        ).map((model) => {
-                                          const checked = isAllowlist ? Boolean(allowedSet?.has(model.id)) : true;
-                                          return (
-                                            <ModelCheckRow
-                                              key={model.id}
-                                              harness={harness}
-                                              model={model}
-                                              checked={checked}
-                                              favorite={favoriteSet.has(`${harness.id}::${model.id}`)}
-                                              disabled={false}
-                                              onToggle={(nextChecked) =>
-                                                handleToggleModel(harness, model.id, nextChecked)
-                                              }
-                                            />
-                                          );
-                                        })}
-                                      </div>
-                                    )}
-                                  </div>
+                                    <CollapsiblePanel className="transition-none">
+                                      <ScrollArea
+                                        className="h-auto"
+                                        viewportProps={{ className: "max-h-56" }}
+                                        overscrollContain
+                                      >
+                                        <div className="flex flex-col gap-0.5 pb-1.5">
+                                          {(subMatchesQuery && providerModels.length === 0
+                                            ? allProviderModels
+                                            : providerModels
+                                          ).map((model) => {
+                                            const checked = isAllowlist ? Boolean(allowedSet?.has(model.id)) : true;
+                                            return (
+                                              <ModelCheckRow
+                                                key={model.id}
+                                                harness={harness}
+                                                model={model}
+                                                checked={checked}
+                                                favorite={favoriteSet.has(`${harness.id}::${model.id}`)}
+                                                disabled={false}
+                                                onToggle={(nextChecked) =>
+                                                  handleToggleModel(harness, model.id, nextChecked)
+                                                }
+                                              />
+                                            );
+                                          })}
+                                        </div>
+                                      </ScrollArea>
+                                    </CollapsiblePanel>
+                                  </Collapsible>
                                 );
                               })}
                             </div>
                           ) : (
-                            <div className="max-h-60 overflow-y-auto rounded-lg border border-border/70 bg-background p-1">
-                              {models.length === 0 ? (
-                                <div className="p-3 text-center text-muted-foreground">无匹配模型</div>
-                              ) : (
-                                models.map((model) => {
-                                  const checked = isAllowlist ? Boolean(allowedSet?.has(model.id)) : true;
-                                  return (
-                                    <ModelCheckRow
-                                      key={model.id}
-                                      harness={harness}
-                                      model={model}
-                                      checked={checked}
-                                      favorite={favoriteSet.has(`${harness.id}::${model.id}`)}
-                                      disabled={false}
-                                      onToggle={(nextChecked) =>
-                                        handleToggleModel(harness, model.id, nextChecked)
-                                      }
-                                    />
-                                  );
-                                })
-                              )}
-                            </div>
+                            <ScrollArea
+                              className="h-auto rounded-lg bg-muted/25"
+                              viewportProps={{ className: "max-h-60" }}
+                              overscrollContain
+                            >
+                              <div className="flex flex-col gap-0.5 p-1">
+                                {models.length === 0 ? (
+                                  <div className="py-4 text-center text-muted-foreground">无匹配模型</div>
+                                ) : (
+                                  models.map((model) => {
+                                    const checked = isAllowlist ? Boolean(allowedSet?.has(model.id)) : true;
+                                    return (
+                                      <ModelCheckRow
+                                        key={model.id}
+                                        harness={harness}
+                                        model={model}
+                                        checked={checked}
+                                        favorite={favoriteSet.has(`${harness.id}::${model.id}`)}
+                                        disabled={false}
+                                        onToggle={(nextChecked) =>
+                                          handleToggleModel(harness, model.id, nextChecked)
+                                        }
+                                      />
+                                    );
+                                  })
+                                )}
+                              </div>
+                            </ScrollArea>
                           )}
 
                           {harness.note && (
@@ -876,38 +898,40 @@ export function CliModelSettingsSection({
                         </>
                       )}
                     </div>
-                  )}
-                </div>
+                  </CollapsiblePanel>
+                </Collapsible>
               );
             })}
           </div>
         )}
       </section>
 
+      <Separator />
+
       {/* Custom ACP Agents (~/.mangosteen-hub/acp.json) */}
       <CustomAcpAgentsCard />
 
+      <Separator />
+
       {/* Rate-limit Cooldown Management */}
-      <section className={SECTION_CARD}>
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0 space-y-0.5">
-            <h4 className="font-semibold text-foreground">模型限流冷却管理</h4>
-            <p className="text-muted-foreground">
-              当某个模型触发上游速率限制时会进入短暂冷却；若已恢复额度，可手动立即解除。
-            </p>
-          </div>
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            disabled={cooldownCount === 0 || clearingCooldown}
-            loading={clearingCooldown}
-            onClick={onClearCooldown}
-          >
-            <RotateCcw className="size-3" />
-            <span>清除冷却</span>
-          </Button>
+      <section className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <h4 className="font-semibold text-foreground">模型限流冷却管理</h4>
+          <p className="text-muted-foreground">
+            当某个模型触发上游速率限制时会进入短暂冷却；若已恢复额度，可手动立即解除。
+          </p>
         </div>
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          disabled={cooldownCount === 0 || clearingCooldown}
+          loading={clearingCooldown}
+          onClick={onClearCooldown}
+        >
+          <RotateCcw className="size-3" aria-hidden="true" />
+          <span>清除冷却</span>
+        </Button>
       </section>
     </div>
   );
@@ -953,10 +977,10 @@ function CustomAcpAgentsCard() {
   };
 
   return (
-    <section className={SECTION_CARD} data-testid="custom-acp-agents-section">
-      <div className="space-y-0.5">
-        <div className="flex items-center gap-2">
-          <Plug className="size-3.5 text-muted-foreground" />
+    <section className="flex min-w-0 flex-col gap-3" data-testid="custom-acp-agents-section">
+      <div className="flex flex-col gap-0.5">
+        <div className="flex items-center gap-1.5">
+          <Plug className="size-3.5 text-muted-foreground" aria-hidden="true" />
           <h4 className="font-semibold text-foreground">自定义 ACP Agent</h4>
         </div>
         <p className="text-muted-foreground">
@@ -966,29 +990,33 @@ function CustomAcpAgentsCard() {
 
       {data && !data.ok && (
         <Alert variant="error" data-testid="custom-acp-corrupt-alert">
-          <AlertTriangle />
+          <AlertTriangle aria-hidden="true" />
           <AlertTitle>acp.json 配置损坏（Fail-Closed）</AlertTitle>
           <AlertDescription>{data.error}</AlertDescription>
         </Alert>
       )}
 
       {data && data.ok && data.agents.length === 0 && (
-        <div className="rounded-lg border border-dashed border-border/70 px-3 py-2.5 text-[11px] text-muted-foreground">
-          尚未配置自定义 ACP Agent。可在 <code className="font-mono">acp.json</code> 中添加兼容 ACP 协议的 CLI。
-        </div>
+        <Empty className="gap-1.5 rounded-xl bg-muted/30 py-5">
+          <EmptyHeader>
+            <EmptyDescription className="text-[11.5px]">
+              尚未配置自定义 ACP Agent。可在 <code className="font-mono">acp.json</code> 中添加兼容 ACP 协议的 CLI。
+            </EmptyDescription>
+          </EmptyHeader>
+        </Empty>
       )}
 
       {data && data.ok && data.agents.length > 0 && (
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col divide-y divide-border/60 border-y border-border/60">
           {data.agents.map((agent) => {
             const testRes = testResults[agent.id];
             return (
               <div
                 key={agent.id}
                 data-testid={`custom-acp-agent-${agent.id}`}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2"
+                className="flex items-center justify-between gap-2 py-2.5"
               >
-                <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="font-medium text-foreground">{agent.name}</span>
                     <Badge size="sm" variant="outline" className="font-mono text-[10px]">
@@ -1005,9 +1033,10 @@ function CustomAcpAgentsCard() {
                   </div>
                   {testRes && (
                     <div
-                      className={`text-[11px] ${
-                        testRes.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"
-                      }`}
+                      className={cn(
+                        "text-[11px]",
+                        testRes.ok ? "text-success-foreground" : "text-destructive-foreground",
+                      )}
                     >
                       {testRes.detail}
                     </div>

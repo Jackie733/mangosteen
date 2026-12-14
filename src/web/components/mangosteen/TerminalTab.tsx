@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { RotateCw, Terminal as TerminalIcon, Trash2, X } from "lucide-react";
+import { RotateCw, Square, Terminal as TerminalIcon, Trash2 } from "lucide-react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { api, type TerminalSessionInfo } from "../../api.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Spinner } from "../ui/spinner.tsx";
@@ -19,20 +19,55 @@ function ensureXtermStylesheet(): void {
   document.head.appendChild(link);
 }
 
+/** Harmonized Mangosteen neutral + plum terminal palette with legible 16-color ANSI tokens. */
 function buildXtermTheme(theme: "light" | "dark") {
   if (theme === "dark") {
     return {
-      background: "#0d1117",
-      foreground: "#e6edf3",
-      cursor: "#58a6ff",
-      selectionBackground: "#264f78",
+      background: "#121213",
+      foreground: "#e4e4e7",
+      cursor: "#dc84c8",
+      cursorAccent: "#121213",
+      selectionBackground: "rgba(220, 132, 200, 0.24)",
+      black: "#27272a",
+      red: "#f87171",
+      green: "#4ade80",
+      yellow: "#fbbf24",
+      blue: "#60a5fa",
+      magenta: "#dc84c8",
+      cyan: "#38bdf8",
+      white: "#e4e4e7",
+      brightBlack: "#71717a",
+      brightRed: "#fca5a5",
+      brightGreen: "#86efac",
+      brightYellow: "#fde047",
+      brightBlue: "#93c5fd",
+      brightMagenta: "#f0abfc",
+      brightCyan: "#7dd3fc",
+      brightWhite: "#fafafa",
     };
   }
   return {
-    background: "#f8fafc",
-    foreground: "#0f172a",
-    cursor: "#2563eb",
-    selectionBackground: "#bfdbfe",
+    background: "#f7f7f8",
+    foreground: "#171717",
+    cursor: "#7a2264",
+    cursorAccent: "#f7f7f8",
+    selectionBackground: "rgba(122, 34, 100, 0.16)",
+    black: "#171717",
+    red: "#dc2626",
+    green: "#15803d",
+    yellow: "#b45309",
+    blue: "#2563eb",
+    magenta: "#7a2264",
+    cyan: "#0e7490",
+    white: "#52525b",
+    brightBlack: "#71717a",
+    brightRed: "#ef4444",
+    brightGreen: "#16a34a",
+    brightYellow: "#d97706",
+    brightBlue: "#3b82f6",
+    brightMagenta: "#a21caf",
+    brightCyan: "#0891b2",
+    brightWhite: "#171717",
   };
 }
 
@@ -92,7 +127,7 @@ export default function TerminalTab({
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 12.5,
-      lineHeight: 1.35,
+      lineHeight: 1.38,
       fontFamily:
         'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
       theme: buildXtermTheme(useUiStore.getState().theme),
@@ -258,17 +293,25 @@ export default function TerminalTab({
     ? session.cwd.split(/[\\/]/).filter(Boolean).slice(-2).join("/")
     : "";
 
+  const statusBadgeVariant = connecting
+    ? "info"
+    : status === "running" && connected
+      ? "success"
+      : status === "exited"
+        ? "secondary"
+        : "warning";
+
   return (
     <div
       data-testid="terminal-tab-pane"
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/60 bg-muted/20 px-3 py-1.5 text-xs">
+      <div className="flex min-h-9 shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-background px-3 py-1 text-xs">
         <div className="flex min-w-0 items-center gap-2">
-          <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <TerminalIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
           <Badge
             size="sm"
-            variant={status === "running" && connected ? "success" : status === "exited" ? "secondary" : "warning"}
+            variant={statusBadgeVariant}
             data-testid="terminal-status-badge"
           >
             {connecting
@@ -285,36 +328,39 @@ export default function TerminalTab({
             </span>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           <Button
             type="button"
             size="icon-xs"
             variant="ghost"
+            aria-label="清屏"
             title="清屏"
             onClick={() => termRef.current?.clear()}
           >
-            <Trash2 className="size-3.5" />
+            <Trash2 aria-hidden="true" />
           </Button>
           <Button
             type="button"
             size="icon-xs"
             variant="ghost"
+            aria-label="重启新终端"
             title="重启新终端"
             data-testid="terminal-restart-btn"
             onClick={() => void handleRestart()}
           >
-            <RotateCw className="size-3.5" />
+            <RotateCw aria-hidden="true" />
           </Button>
           {status === "running" && session && (
             <Button
               type="button"
               size="icon-xs"
               variant="ghost"
-              title="关闭终端进程"
+              aria-label="停止终端进程"
+              title="停止终端进程"
               data-testid="terminal-close-btn"
               onClick={() => void handleClose()}
             >
-              <X className="size-3.5" />
+              <Square aria-hidden="true" />
             </Button>
           )}
         </div>
@@ -325,10 +371,18 @@ export default function TerminalTab({
           <Alert variant="error" data-testid="terminal-error-alert">
             <AlertTitle>无法打开终端</AlertTitle>
             <AlertDescription>{errorMsg}</AlertDescription>
+            <AlertAction>
+              <Button size="xs" variant="outline" onClick={() => void handleRestart()}>
+                重试连接
+              </Button>
+            </AlertAction>
           </Alert>
         </div>
       ) : (
-        <div className="relative min-h-0 flex-1 overflow-hidden p-1.5" style={{ background: buildXtermTheme(theme).background }}>
+        <div
+          className="relative min-h-0 flex-1 overflow-hidden px-2.5 py-2"
+          style={{ background: buildXtermTheme(theme).background }}
+        >
           {connecting && (
             <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-background/50 text-xs text-muted-foreground backdrop-blur-[1px]">
               <Spinner className="size-3.5" />

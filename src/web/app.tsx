@@ -45,17 +45,20 @@ class RootErrorBoundary extends Component<
     if (!this.state.hasError) return this.props.children;
     return (
       <div
-        className="flex min-h-dvh w-screen items-center justify-center bg-background p-6"
+        className="isolate flex min-h-dvh w-full items-center justify-center bg-background p-6"
         data-testid="root-error-fallback"
       >
         <Card className="w-full max-w-lg">
           <CardHeader>
-            <CardTitle>工作台界面发生渲染异常</CardTitle>
+            <div className="flex items-center gap-2.5">
+              <BrandMark className="size-6" />
+              <CardTitle>工作台界面发生渲染异常</CardTitle>
+            </div>
             <CardDescription>你可以尝试重新加载页面恢复当前工作区。</CardDescription>
           </CardHeader>
           <CardPanel>
             <Alert variant="error">
-              <AlertTriangle />
+              <AlertTriangle aria-hidden="true" />
               <AlertDescription className="font-mono text-xs text-foreground">
                 {this.state.message}
               </AlertDescription>
@@ -63,7 +66,7 @@ class RootErrorBoundary extends Component<
           </CardPanel>
           <CardFooter className="justify-end gap-2">
             <Button
-              variant="outline"
+              variant="ghost"
               onClick={() => this.setState({ hasError: false, message: "" })}
             >
               尝试继续
@@ -104,12 +107,15 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
   };
 
   return (
-    <div className="flex min-h-dvh w-screen items-center justify-center bg-background p-5" data-testid="login-view">
+    <div
+      className="isolate flex min-h-dvh w-full items-center justify-center bg-background bg-[radial-gradient(ellipse_at_top,var(--brand-soft),transparent_60%)] p-5"
+      data-testid="login-view"
+    >
       <Card className="w-full max-w-md">
-        <form onSubmit={(e) => void submit(e)}>
-          <CardHeader className="gap-2.5">
+        <form className="contents" onSubmit={(e) => void submit(e)}>
+          <CardHeader className="gap-2">
             <div className="flex items-center gap-2.5">
-              <BrandMark className="size-6" />
+              <BrandMark className="size-7" />
               <CardTitle>Mangosteen 登录</CardTitle>
             </div>
             <CardDescription className="text-xs">
@@ -128,6 +134,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
                 name="password"
                 autoComplete="current-password"
                 autoFocus
+                aria-invalid={Boolean(error) || undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="请输入局域网访问密码"
@@ -135,7 +142,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
             </div>
             {error && (
               <Alert variant="error" className="text-xs" data-testid="login-error">
-                <AlertTriangle />
+                <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">{error}</AlertDescription>
               </Alert>
             )}
@@ -216,7 +223,6 @@ function MangosteenShell() {
       hub.projects[0]?.id ??
       null;
     if (activeProjectId !== null) {
-      // Stale/removed project from URL: clear task selection since it belonged to a missing project.
       selectTask(null, fallbackProjectId, { history: "replace" });
     } else if (fallbackProjectId) {
       setActiveProjectId(fallbackProjectId);
@@ -230,7 +236,7 @@ function MangosteenShell() {
   }
 
   return (
-    <div className="relative flex h-dvh w-screen overflow-hidden bg-background text-foreground">
+    <div className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground">
       <Sidebar />
       <MangosteenWorkspace />
       <AddProjectModal />

@@ -96,10 +96,11 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
           size="icon-xs"
           variant="ghost"
           className="console-msg-code-copy"
+          aria-label={copied ? "已复制" : "复制代码"}
           title={copied ? "已复制" : "复制代码"}
           onClick={() => void handleCopy()}
         >
-          {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+          {copied ? <Check aria-hidden="true" className="size-3.5 text-success-foreground" /> : <Copy aria-hidden="true" className="size-3.5" />}
         </Button>
       </div>
       <ScrollArea className="console-msg-code-scroll h-auto" overscrollContain>
