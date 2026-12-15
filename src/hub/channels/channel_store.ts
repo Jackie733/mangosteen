@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { atomicWriteJson } from "../../core/fs.ts";
+import type { ModelTarget } from "../../core/types.ts";
 
 export interface TaskRef {
   root: string;
@@ -21,6 +22,8 @@ export interface ChannelState {
   focusAt: number | null;
   /** Workspace selected via `/projects` card or `/new 项目` for the next plain message. */
   pendingProjectId: string | null;
+  /** Optional CLI/model override for turns sent from this channel; null = follow automatic routing. */
+  runnerOverride: ModelTarget | null;
   /** `/tasks` numbering snapshot, so `/use 2` stays stable between listings. */
   taskList: TaskRef[];
   /** `/projects` numbering snapshot, so `/new 2 需求` resolves the listed project. */
@@ -48,12 +51,26 @@ function emptyState(): ChannelState {
     focus: null,
     focusAt: null,
     pendingProjectId: null,
+    runnerOverride: null,
     taskList: [],
     projectList: [],
     messages: {},
     seen: {},
     tracked: {},
   };
+}
+
+function isModelTarget(value: unknown): value is ModelTarget {
+  const obj = value as ModelTarget | null;
+  return Boolean(
+    obj
+    && typeof obj === "object"
+    && typeof obj.harness === "string"
+    && obj.harness.trim()
+    && typeof obj.model === "string"
+    && obj.model.trim()
+    && (obj.reasoningEffort === undefined || typeof obj.reasoningEffort === "string"),
+  );
 }
 
 function isTaskRef(value: unknown): value is TaskRef {
@@ -79,6 +96,13 @@ export function parseChannelState(raw: unknown): ChannelState {
     focus: isTaskRef(obj.focus) ? { root: obj.focus.root, taskId: obj.focus.taskId } : null,
     focusAt: isNumber(obj.focusAt) ? obj.focusAt : null,
     pendingProjectId: typeof obj.pendingProjectId === "string" && obj.pendingProjectId.trim() ? obj.pendingProjectId.trim() : null,
+    runnerOverride: isModelTarget(obj.runnerOverride)
+      ? {
+          harness: obj.runnerOverride.harness,
+          model: obj.runnerOverride.model,
+          ...(obj.runnerOverride.reasoningEffort ? { reasoningEffort: obj.runnerOverride.reasoningEffort } : {}),
+        }
+      : null,
     taskList: Array.isArray(obj.taskList) ? obj.taskList.filter(isTaskRef).slice(0, 50) : [],
     projectList: Array.isArray(obj.projectList) ? obj.projectList.filter((id): id is string => typeof id === "string").slice(0, 100) : [],
     messages: record(obj.messages, (item): item is MessageRef => isTaskRef(item) && typeof (item as MessageRef).kind === "string"),
@@ -99,6 +123,7 @@ export interface ChannelStore {
   markSeen(eventId: string, now?: number): boolean;
   setFocus(ref: TaskRef | null, now?: number): void;
   setPendingProject(projectId: string | null): void;
+  setRunnerOverride(target: ModelTarget | null): void;
   track(ref: TaskRef, now?: number): void;
   isTracked(ref: TaskRef): boolean;
   recordMessage(messageId: string, ref: MessageRef): void;
@@ -147,6 +172,15 @@ export function createChannelStore(filePath: string | null): ChannelStore {
         state.focus = null;
         state.focusAt = null;
       }
+    },
+    setRunnerOverride(target) {
+      state.runnerOverride = target
+        ? {
+            harness: target.harness,
+            model: target.model,
+            ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
+          }
+        : null;
     },
     track(ref, now = Date.now()) {
       const key = taskKey(ref);

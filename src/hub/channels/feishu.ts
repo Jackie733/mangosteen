@@ -347,10 +347,17 @@ export async function startFeishuChannel(
       return await readStreamWithLimit(stream as unknown as AsyncIterable<Buffer | Uint8Array>, MAX_ATTACHMENT_BYTES);
     } catch (error) {
       if (error instanceof MangosteenError) throw error;
-      console.warn("[mangosteen] 飞书附件下载失败");
+      const status = (error as { response?: { status?: number }; status?: number } | null)?.response?.status
+        ?? (error as { status?: number } | null)?.status;
+      const code = (error as { response?: { data?: { code?: number } }; code?: number } | null)?.response?.data?.code;
+      const detail = [
+        typeof status === "number" ? `HTTP ${status}` : null,
+        typeof code === "number" ? `错误码 ${code}` : null,
+      ].filter(Boolean).join(" / ");
+      console.warn(`[mangosteen] 飞书附件下载失败${detail ? `（${detail}）` : ""}`);
       throw new MangosteenError(
         "execution_failed",
-        "飞书附件下载失败，请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本",
+        `飞书附件下载失败${detail ? `（${detail}）` : ""}，请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本`,
       );
     }
   }

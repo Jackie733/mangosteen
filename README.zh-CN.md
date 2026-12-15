@@ -90,7 +90,7 @@ bun run dev
 
 - 直接发消息（文本、图片、文件或图文混排）会继续当前任务。没有当前任务时，会在默认工作空间（或通过 `/projects` 卡片选定的项目）新建任务并设为当前任务。
 - 引用机器人的**任务关联消息或卡片**（如确认、回复、状态、AI 提问、提醒卡片）回复，会发给该消息所属的任务并切换为当前任务；`/tasks`、`/projects` 列表卡片不绑定单个任务，无法通过引用回复路由，请直接点击卡片按钮或发送 `/use 编号`。
-- `/new [项目] [需求]`、`/tasks`、`/use 编号`、`/where`、`/end`、`/status`、`/stop`、`/projects`、`/help` 均支持指令输入；飞书自定义菜单（`application.bot.menu_v6`）仅支持无参数命令（如 `new`、`tasks`、`where`、`stop`、`projects`、`help`），带参数的操作请手动输入或点击卡片按钮。`/tasks`、`/projects`、`/where` 和 AI 提问会以交互式卡片展示，可直接点按钮切换任务、选定新建项目、停止运行或提交确认选项。
+- `/new [项目] [需求]`、`/tasks`、`/use 编号`、`/where`、`/end`、`/status`、`/stop`、`/model [编号|名称|auto]`、`/projects`、`/help` 均支持指令输入；飞书自定义菜单（`application.bot.menu_v6`）仅支持无参数命令（如 `new`、`tasks`、`where`、`stop`、`model`、`projects`、`help`），带参数的操作请手动输入或点击卡片按钮。`/tasks`、`/projects`、`/where`、`/model` 和 AI 提问会以交互式卡片展示，可直接点按钮切换任务、切换模型与思考深度、选定新建项目、停止运行或提交确认选项。
 - 从飞书发起或在飞书切换过的任务，每轮运行结果都会发回飞书。所有任务的 AI 提问、需人工介入、审查阻塞、待交付及 PR 提醒也会推送。
 
 当前任务、编号、消息与任务的对应关系保存在 Hub 目录的 `channels/feishu.json`，Hub 重启后仍可直接续聊或引用旧消息。

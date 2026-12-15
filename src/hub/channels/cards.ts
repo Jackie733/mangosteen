@@ -1,4 +1,4 @@
-import type { PendingElicitationItem, TaskDerivedStatus } from "../../core/types.ts";
+import type { HarnessId, ModelTarget, PendingElicitationItem, ReasoningEffort, TaskDerivedStatus } from "../../core/types.ts";
 
 export interface TasksCardItem {
   index: number;
@@ -30,6 +30,23 @@ export interface ProjectsCardPayload {
   items: ProjectsCardItem[];
 }
 
+export interface ModelsCardItem {
+  index: number;
+  harness: HarnessId;
+  harnessLabel: string;
+  model: string;
+  label: string;
+  supportedEfforts?: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  effortLocked?: boolean;
+}
+
+export interface ModelsCardPayload {
+  type: "models";
+  current: ModelTarget | null;
+  items: ModelsCardItem[];
+}
+
 export interface StatusCardPayload {
   type: "status";
   projectId: string;
@@ -42,6 +59,7 @@ export interface StatusCardPayload {
   queuedCount: number;
   pendingElicitations: number;
   isFocus: boolean;
+  modelLabel?: string;
   preview?: string;
   heading?: string;
 }
@@ -79,12 +97,14 @@ export interface ResultCardPayload {
   title: string;
   index?: number;
   status: "succeeded" | "failed" | "cancelled";
+  modelLabel?: string;
   body: string;
 }
 
 export type ChannelCardPayload =
   | TasksCardPayload
   | ProjectsCardPayload
+  | ModelsCardPayload
   | StatusCardPayload
   | ElicitationCardPayload
   | AttentionCardPayload

@@ -3,6 +3,7 @@ import type {
   AttentionCardPayload,
   ChannelCardPayload,
   ElicitationCardPayload,
+  ModelsCardPayload,
   ProjectsCardPayload,
   ResultCardPayload,
   StatusCardPayload,
@@ -159,9 +160,77 @@ function buildProjectsCard(card: ProjectsCardPayload): FeishuCardJson {
   };
 }
 
+function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
+  const elements: Record<string, unknown>[] = [];
+  const current = card.current;
+  const currentLabel = current
+    ? `${current.harness} / ${current.model}${current.reasoningEffort ? ` (${current.reasoningEffort})` : ""}`
+    : "自动路由（跟随项目与全局默认）";
+
+  if (card.items.length === 0) {
+    elements.push(markdown("当前没有可用的模型，请在 MGS「全局设置 → CLI 与模型」中检查配置。"));
+  } else {
+    let lastHarness = "";
+    for (const item of card.items) {
+      if (item.harness !== lastHarness) {
+        if (lastHarness) elements.push(hr());
+        elements.push(markdown(`**${shorten(item.harnessLabel, 20)}** <font color='grey'>(${item.harness})</font>`));
+        lastHarness = item.harness;
+      }
+      const selected = Boolean(current && current.harness === item.harness && current.model === item.model);
+      const display = item.label && item.label !== item.model
+        ? `**#${item.index}** ${shorten(item.label, 24)} <font color='grey'>${shorten(item.model, 24)}</font>`
+        : `**#${item.index}** ${shorten(item.model, 32)}`;
+      elements.push(splitRow(selected ? `★ ${display}` : display, [
+        button(
+          selected ? "当前" : "选择",
+          { action: "select_model", harness: item.harness, model: item.model },
+          { type: selected ? "default" : "primary", disabled: selected },
+        ),
+      ]));
+    }
+  }
+
+  const selectedItem = current
+    ? card.items.find((item) => item.harness === current.harness && item.model === current.model)
+    : undefined;
+  const efforts = selectedItem && !selectedItem.effortLocked ? selectedItem.supportedEfforts : undefined;
+  if (current && efforts && efforts.length > 1) {
+    const activeEffort = current.reasoningEffort ?? selectedItem?.defaultEffort;
+    elements.push(hr());
+    elements.push(markdown("**思考深度**"));
+    elements.push(buttonRow(
+      efforts.slice(0, 5).map((effort) =>
+        button(
+          effort,
+          { action: "select_effort", effort },
+          { type: activeEffort === effort ? "primary" : "default", disabled: activeEffort === effort },
+        ),
+      ),
+    ));
+  }
+
+  elements.push(hr());
+  elements.push(buttonRow([
+    button("恢复自动路由", { action: "reset_model" }, { type: "default", disabled: !current }),
+  ]));
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: "切换模型" },
+      subtitle: { tag: "plain_text", content: `当前：${shorten(currentLabel, 48)}` },
+      template: "blue",
+    },
+    body: { elements },
+  };
+}
+
 function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
   const lines = [
     `**状态**：${statusLabel(card.status)}`,
+    card.modelLabel ? `**模型**：${card.modelLabel}` : null,
     card.queuedCount > 0 ? `**排队**：${card.queuedCount} 条` : null,
     card.pendingElicitations > 0 ? `**等待回答**：${card.pendingElicitations} 个问题` : null,
     card.preview ? `\n**最近回复**\n${card.preview}` : null,
@@ -176,6 +245,7 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
   } else if (card.status !== "closed") {
     actions.push(button("设为当前任务", { action: "use_task", taskId: card.taskId, projectId: card.projectId, origin: "status" }, { type: "primary" }));
   }
+  actions.push(button("切换模型", { action: "open_models" }, { type: "default" }));
   actions.push(button("刷新", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
   elements.push(hr());
   elements.push(buttonRow(actions));
@@ -359,7 +429,10 @@ function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
 
 function buildResultCard(card: ResultCardPayload): FeishuCardJson {
   const template = card.status === "succeeded" ? "green" : card.status === "failed" ? "red" : "grey";
-  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  const subtitle = [
+    `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 24)}${card.index ? ` #${card.index}` : ""}`,
+    card.modelLabel ? shorten(card.modelLabel, 24) : null,
+  ].filter(Boolean).join(" · ");
   const title = card.status === "succeeded" ? "回复完成" : card.status === "failed" ? "运行失败" : "运行已停止";
   return {
     schema: "2.0",
@@ -375,6 +448,7 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
         hr(),
         buttonRow([
           button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+          button("切换模型", { action: "open_models" }, { type: "default" }),
           button("新会话", { action: "new_chat" }, { type: "default" }),
         ]),
       ],
@@ -388,6 +462,8 @@ export function renderFeishuCard(card: ChannelCardPayload): FeishuCardJson {
       return buildTasksCard(card);
     case "projects":
       return buildProjectsCard(card);
+    case "models":
+      return buildModelsCard(card);
     case "status":
       return buildStatusCard(card);
     case "elicitation":

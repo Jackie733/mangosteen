@@ -1,10 +1,12 @@
 import { readTaskStateOrNull } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { GENERAL_WORKSPACE_ID } from "../../core/types.ts";
+import type { HubExecutor } from "../executor.ts";
+import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibility.ts";
 import { isValidFeishuAppId, isValidFeishuOpenId, readHubConfig, updateHubFeishuConfig } from "../registry.ts";
 import type { HubFeishuConfig } from "../types.ts";
 import { createChannelStore, type ChannelStore } from "./channel_store.ts";
-import type { ChannelAttentionEvent, ChannelControllerDeps } from "./controller.ts";
+import type { ChannelAttentionEvent, ChannelControllerDeps, ChannelModelOption } from "./controller.ts";
 import {
   clearFeishuSecret,
   feishuChannelStatePath,
@@ -85,6 +87,29 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
     return GENERAL_WORKSPACE_ID;
   }
 
+  function listVisibleModels(): ChannelModelOption[] {
+    if (options.channel.listModels) return options.channel.listModels();
+    const exec = options.channel.executor as Partial<Pick<HubExecutor, "getHarnessesSnapshot">>;
+    if (typeof exec.getHarnessesSnapshot !== "function") return [];
+    const visibility = readHubConfig().modelVisibility;
+    const out: ChannelModelOption[] = [];
+    for (const harness of exec.getHarnessesSnapshot()) {
+      if (!harness.installed || isHarnessDisabled(visibility, harness.id)) continue;
+      for (const model of getVisibleModelsForHarness(harness, visibility)) {
+        out.push({
+          harness: harness.id,
+          harnessLabel: harness.label,
+          model: model.id,
+          label: model.label || model.id,
+          ...(model.supportedEfforts?.length ? { supportedEfforts: model.supportedEfforts } : {}),
+          ...(model.defaultEffort ? { defaultEffort: model.defaultEffort } : {}),
+          ...(model.effortLocked ? { effortLocked: true } : {}),
+        });
+      }
+    }
+    return out;
+  }
+
   function resolveDefaultWorkspace() {
     const id = resolveDefaultProjectId();
     if (id !== GENERAL_WORKSPACE_ID) {
@@ -135,6 +160,7 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
         {
           ...options.channel,
           defaultWorkspace: resolveDefaultWorkspace,
+          listModels: listVisibleModels,
           store: getStore(),
           onFocusChange: options.onStatusChange,
         },

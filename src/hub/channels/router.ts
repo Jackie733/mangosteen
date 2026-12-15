@@ -14,6 +14,7 @@ export type ChannelIntent =
   | { type: "use"; target: string }
   | { type: "status"; target: string | null }
   | { type: "stop"; target: string | null }
+  | { type: "model"; target: string | null }
   | { type: "unknown_command"; command: string }
   | { type: "text"; text: string };
 
@@ -28,6 +29,7 @@ export const CHANNEL_HELP = [
   "/end · 结束当前任务（不关闭，只解除绑定）",
   "/status [编号] · 任务状态",
   "/stop [编号] · 停止运行",
+  "/model [编号|名称|auto] · 查看或切换模型",
   "/projects · 项目列表（可点按钮选定新建任务的项目）",
 ].join("\n");
 
@@ -70,6 +72,10 @@ export function parseChannelText(input: string): ChannelIntent {
       return { type: "status", target: optionalTarget };
     case "stop":
       return { type: "stop", target: optionalTarget };
+    case "model":
+    case "models":
+    case "m":
+      return { type: "model", target: args || null };
     default:
       return { type: "unknown_command", command };
   }

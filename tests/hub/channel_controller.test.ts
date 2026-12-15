@@ -3,10 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendTaskMessage, ensureGeneralWorkspaceInitializedSync, initProject, listTasks, readTaskState } from "../../src/core/engine.ts";
-import type { AttachmentMeta, ElicitationResponsePayload, PendingElicitationItem } from "../../src/core/types.ts";
+import type { AttachmentMeta, ElicitationResponsePayload, ModelTarget, PendingElicitationItem } from "../../src/core/types.ts";
 import type { ChannelCardPayload } from "../../src/hub/channels/cards.ts";
 import { createChannelStore } from "../../src/hub/channels/channel_store.ts";
-import { createChannelController, type InboundResource } from "../../src/hub/channels/controller.ts";
+import { createChannelController, type ChannelModelOption, type InboundResource } from "../../src/hub/channels/controller.ts";
 import {
   enableCardFrameDispatch,
   extractCardActionValue,
@@ -40,6 +40,7 @@ function fixture(options: {
   directory?: string;
   defaultToProject?: boolean;
   downloadMap?: Record<string, Buffer>;
+  models?: ChannelModelOption[];
   createTask?: typeof import("../../src/core/engine.ts").createTask;
 } = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), "mgs-channel-"));
@@ -50,7 +51,7 @@ function fixture(options: {
   const statePath = join(directory, "channels", "feishu.json");
   const listeners = new Set<(event: Record<string, unknown>) => void>();
   const replies: Array<{ id: string; text: string; card?: ChannelCardPayload }> = [];
-  const dispatches: Array<{ taskId: string; text: string; attachments?: AttachmentMeta[] }> = [];
+  const dispatches: Array<{ taskId: string; text: string; attachments?: AttachmentMeta[]; runnerOverride?: ModelTarget }> = [];
   const cancellations: string[] = [];
   const pending: PendingElicitationItem[] = [];
   const resolved: Array<{ elicitationId: string; response: ElicitationResponsePayload }> = [];
@@ -63,14 +64,20 @@ function fixture(options: {
     general,
     projects: () => [project],
     defaultWorkspace: () => (options.defaultToProject ? project : general),
+    ...(options.models ? { listModels: () => options.models! } : {}),
     store: createChannelStore(statePath),
     executor: {
       subscribe(listener) {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
-      async dispatchTaskTurn(base, taskId, { text, attachments }) {
-        dispatches.push({ taskId, text, ...(attachments ? { attachments } : {}) });
+      async dispatchTaskTurn(base, taskId, { text, attachments, runnerOverride }) {
+        dispatches.push({
+          taskId,
+          text,
+          ...(attachments ? { attachments } : {}),
+          ...(runnerOverride ? { runnerOverride } : {}),
+        });
         if (queueNext) {
           queueNext = false;
           return { kind: "queued", queuedId: "queued-1" };
@@ -641,6 +648,68 @@ test("WSClient card frame patch dispatches card.action.trigger and ACKs with typ
     toast: { type: "success", content: "ok:use_task" },
     card: { type: "raw", data: { schema: "2.0", body: { elements: [] } } },
   });
+});
+
+test("/model command and card actions switch model and reasoning effort and persist across restarts", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "mgs-channel-model-"));
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+  const models: ChannelModelOption[] = [
+    {
+      harness: "codex",
+      harnessLabel: "Codex",
+      model: "gpt-6.3-astra",
+      label: "GPT-6.3 Astra",
+      supportedEfforts: ["low", "medium", "high"],
+      defaultEffort: "medium",
+    },
+    {
+      harness: "agy",
+      harnessLabel: "Antigravity",
+      model: "claude-opus-5-5",
+      label: "Claude Opus 5.5",
+      supportedEfforts: ["medium", "high"],
+      defaultEffort: "high",
+    },
+  ];
+  const a = fixture({ directory, models });
+  await a.send("/model");
+  await a.settle(1);
+  expect(a.replies[0]!.card?.type).toBe("models");
+  const rendered = renderFeishuCard(a.replies[0]!.card!);
+  expect(rendered.schema).toBe("2.0");
+  expect(JSON.stringify(rendered)).toContain("select_model");
+
+  const picked = await a.controller.handleCardAction({ action: "select_model", harness: "codex", model: "gpt-6.3-astra" });
+  expect(picked.toast.type).toBe("success");
+  expect(picked.card?.type).toBe("models");
+  const withEffort = renderFeishuCard(picked.card!);
+  expect(JSON.stringify(withEffort)).toContain("select_effort");
+
+  const effortRes = await a.controller.handleCardAction({ action: "select_effort", effort: "high" });
+  expect(effortRes.toast.content).toContain("high");
+
+  await a.send("用高思考深度回答");
+  await a.settle(3);
+  expect(a.dispatches[0]!.runnerOverride).toEqual({ harness: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" });
+  a.stop();
+
+  // Persisted across restart, and can switch via /model <query> or reset via /model auto.
+  const b = fixture({ directory, models });
+  await b.send("重启后仍用同一模型", { messageId: "b-1" });
+  await b.settle(2);
+  expect(b.dispatches[0]!.runnerOverride).toEqual({ harness: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" });
+
+  await b.send("/model opus", { messageId: "b-2" });
+  await b.settle(3);
+  await b.send("切到 opus", { messageId: "b-3" });
+  await b.settle(5);
+  expect(b.dispatches[1]!.runnerOverride).toEqual({ harness: "agy", model: "claude-opus-5-5", reasoningEffort: "high" });
+
+  const reset = await b.controller.handleCardAction({ action: "reset_model" });
+  expect(reset.toast.type).toBe("success");
+  await b.send("回到自动路由", { messageId: "b-4" });
+  await b.settle(7);
+  expect(b.dispatches[2]!.runnerOverride).toBeUndefined();
 });
 
 test("reports focus changes and pushes externally sourced attention alerts", async () => {

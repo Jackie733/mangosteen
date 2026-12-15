@@ -11,7 +11,10 @@ import type {
   AgentRunRecord,
   AttachmentMeta,
   ElicitationResponsePayload,
+  HarnessId,
+  ModelTarget,
   PendingElicitationItem,
+  ReasoningEffort,
   TaskDerivedStatus,
   TaskMessage,
   TaskState,
@@ -21,6 +24,7 @@ import type {
   ChannelCardActionResult,
   ChannelCardPayload,
   ChannelOutboundMessage,
+  ModelsCardPayload,
   ProjectsCardPayload,
   StatusCardPayload,
   TasksCardPayload,
@@ -33,6 +37,16 @@ export interface ChannelWorkspace {
   id: string;
   name: string;
   root: string;
+}
+
+export interface ChannelModelOption {
+  harness: HarnessId;
+  harnessLabel: string;
+  model: string;
+  label: string;
+  supportedEfforts?: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  effortLocked?: boolean;
 }
 
 export interface InboundResource {
@@ -66,6 +80,8 @@ export interface ChannelControllerDeps {
   projects(): ChannelWorkspace[];
   /** Default workspace when starting a fresh conversation without an explicit project. Defaults to `general`. */
   defaultWorkspace?(): ChannelWorkspace;
+  /** Visible, installed CLI/models the owner may select from the channel. */
+  listModels?(): ChannelModelOption[];
   executor: Pick<
     HubExecutor,
     "subscribe" | "dispatchTaskTurn" | "getRuntimeSignalsForRoot" | "cancelTaskRun" | "listPendingElicitations" | "resolveElicitation"
@@ -83,6 +99,7 @@ export interface ChannelControllerDeps {
 }
 
 const LIST_LIMIT = 10;
+const MODEL_LIST_LIMIT = 25;
 const PREVIEW_CHARS = 500;
 
 function lastMessage(state: TaskState | null, match: (msg: TaskMessage) => boolean): TaskMessage | undefined {
@@ -248,6 +265,48 @@ export function createChannelController(deps: ChannelControllerDeps) {
     return { text, card: { type: "projects", pendingProjectId: store.state.pendingProjectId, items } };
   }
 
+  function formatModelTarget(target: ModelTarget | null): string {
+    if (!target) return "自动路由";
+    return `${target.harness} / ${target.model}${target.reasoningEffort ? ` (${target.reasoningEffort})` : ""}`;
+  }
+
+  function availableModels(): ChannelModelOption[] {
+    return (deps.listModels?.() ?? []).slice(0, MODEL_LIST_LIMIT);
+  }
+
+  function setModel(target: ModelTarget | null) {
+    store.setRunnerOverride(target);
+    store.save();
+  }
+
+  function buildModelsView(): { text: string; card: ModelsCardPayload } {
+    const models = availableModels();
+    const current = store.state.runnerOverride;
+    const items = models.map((item, i) => ({ index: i + 1, ...item }));
+    const lines = [
+      `当前模型：${formatModelTarget(current)}`,
+      ...(items.length === 0
+        ? ["当前没有可用模型，请在 MGS 设置页检查 CLI 与模型配置。"]
+        : items.map((item) => {
+            const mark = current && current.harness === item.harness && current.model === item.model ? "★ " : "";
+            return `${mark}${item.index}. [${item.harnessLabel}] ${item.model}`;
+          })),
+      "",
+      "用法：/model 编号 或 /model auto 恢复自动路由",
+    ];
+    return { text: lines.join("\n"), card: { type: "models", current, items } };
+  }
+
+  function resolveModelQuery(query: string): ChannelModelOption | undefined {
+    const models = availableModels();
+    const trimmed = query.trim();
+    if (/^\d+$/.test(trimmed)) return models[Number(trimmed) - 1];
+    const lower = trimmed.toLowerCase();
+    return models.find((m) => `${m.harness}/${m.model}`.toLowerCase() === lower || m.model.toLowerCase() === lower)
+      ?? models.find((m) => m.label.toLowerCase() === lower)
+      ?? models.find((m) => m.model.toLowerCase().includes(lower) || m.label.toLowerCase().includes(lower));
+  }
+
   function buildStatusView(ref: TaskRef, opts: { heading?: string; includePreview?: boolean } = {}): { text: string; card: StatusCardPayload } {
     const state = readTask(ref);
     const summary = summaryOf(ref);
@@ -257,10 +316,12 @@ export function createChannelController(deps: ChannelControllerDeps) {
     const isRunning = Boolean(summary?.isRunning);
     const isFocus = Boolean(store.state.focus && store.state.focus.root === ref.root && store.state.focus.taskId === ref.taskId);
     const preview = opts.includePreview ? lastAssistantPreview(state) : undefined;
+    const modelLabel = formatModelTarget(store.state.runnerOverride);
     const text = [
       opts.heading,
       header(ref, state),
       `状态：${statusLabel(status)}`,
+      `模型：${modelLabel}`,
       state?.queuedTurns.length ? `排队：${state.queuedTurns.length} 条` : undefined,
       pending ? `等待你回答：${pending} 个问题` : undefined,
       preview ? `最近回复：${preview}` : undefined,
@@ -279,6 +340,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         queuedCount: state?.queuedTurns.length ?? 0,
         pendingElicitations: pending,
         isFocus,
+        modelLabel,
         ...(preview ? { preview } : {}),
         ...(opts.heading ? { heading: opts.heading } : {}),
       },
@@ -339,9 +401,18 @@ export function createChannelController(deps: ChannelControllerDeps) {
           stagedIds = [];
         }
         const prompt = text.trim() || (opts.resources?.every((r) => r.type === "image") ? "请查看图片附件并回复" : "请查看附件并回复");
+        let runnerOverride = store.state.runnerOverride ?? undefined;
+        if (runnerOverride && deps.listModels) {
+          const models = availableModels();
+          if (models.length > 0 && !models.some((m) => m.harness === runnerOverride!.harness && m.model === runnerOverride!.model)) {
+            setModel(null);
+            runnerOverride = undefined;
+          }
+        }
         const result = await executor.dispatchTaskTurn(ref.root, ref.taskId, {
           text: prompt,
           ...(attachments?.length ? { attachments } : {}),
+          ...(runnerOverride ? { runnerOverride } : {}),
           dispatch: "send",
         });
         const queued = readTask(ref)?.queuedTurns.length ?? 0;
@@ -413,6 +484,21 @@ export function createChannelController(deps: ChannelControllerDeps) {
         return reply(buildProjectsView());
       case "tasks":
         return reply(buildTasksView());
+      case "model": {
+        if (!intent.target) return reply(buildModelsView());
+        if (/^(auto|default|默认|自动|reset)$/i.test(intent.target)) {
+          setModel(null);
+          return reply(buildModelsView());
+        }
+        const matched = resolveModelQuery(intent.target);
+        if (!matched) return reply(`找不到匹配的可用模型「${intent.target}」。发送 /model 查看可用列表。`);
+        setModel({
+          harness: matched.harness,
+          model: matched.model,
+          ...(matched.defaultEffort && !matched.effortLocked ? { reasoningEffort: matched.defaultEffort } : {}),
+        });
+        return reply(buildModelsView());
+      }
       case "where":
         return current && readTask(current)
           ? reply(buildStatusView(current, { heading: "当前任务" }), current)
@@ -532,6 +618,36 @@ export function createChannelController(deps: ChannelControllerDeps) {
       }
       case "refresh_tasks":
         return { toast: { type: "info", content: "任务列表已刷新" }, card: buildTasksView().card };
+      case "open_models":
+        return { toast: { type: "info", content: "请选择要使用的模型" }, card: buildModelsView().card };
+      case "reset_model":
+        setModel(null);
+        return { toast: { type: "success", content: "已恢复自动路由" }, card: buildModelsView().card };
+      case "select_model": {
+        const harness = str("harness");
+        const model = str("model");
+        const matched = availableModels().find((m) => m.harness === harness && m.model === model);
+        if (!matched) {
+          return { toast: { type: "error", content: "该模型当前不可用，请刷新列表" }, card: buildModelsView().card };
+        }
+        setModel({
+          harness: matched.harness,
+          model: matched.model,
+          ...(matched.defaultEffort && !matched.effortLocked ? { reasoningEffort: matched.defaultEffort } : {}),
+        });
+        return { toast: { type: "success", content: `已切换模型：${matched.model}` }, card: buildModelsView().card };
+      }
+      case "select_effort": {
+        const effort = str("effort") as ReasoningEffort;
+        const current = store.state.runnerOverride;
+        if (!current) return { toast: { type: "warning", content: "请先选择一个模型" }, card: buildModelsView().card };
+        const matched = availableModels().find((m) => m.harness === current.harness && m.model === current.model);
+        if (!matched || matched.effortLocked || !matched.supportedEfforts?.includes(effort)) {
+          return { toast: { type: "warning", content: "当前模型不支持该思考深度" }, card: buildModelsView().card };
+        }
+        setModel({ ...current, reasoningEffort: effort });
+        return { toast: { type: "success", content: `思考深度已设为：${effort}` }, card: buildModelsView().card };
+      }
       case "pick_project": {
         const ws = workspaceById(str("projectId"));
         if (!ws) return { toast: { type: "error", content: "项目不存在或已移除" }, card: buildProjectsView().card };
@@ -681,6 +797,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
     const body = status === "cancelled" ? "⏹ 运行已停止"
       : status === "failed" ? `❌ 运行失败${run.errorSummary ? `：${run.errorSummary.slice(0, 300)}` : ""}\n请在 MGS 查看详情`
       : message?.text.trim() || "本轮运行已完成";
+    const modelLabel = run.model ? `${run.harness ? `${run.harness} / ` : ""}${run.model}` : undefined;
     await send(
       {
         text: `${header(ref, state)}\n${truncateBody(body)}`,
@@ -692,6 +809,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
           title: state.title,
           index: taskIndexOf(ref),
           status,
+          ...(modelLabel ? { modelLabel } : {}),
           body,
         },
       },
