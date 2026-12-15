@@ -30,7 +30,7 @@ import { formatCompactTokens } from "../../lib/runUsage.ts";
 import { resolveLiveReplyText } from "../../lib/toolShape.ts";
 import { cn } from "../../lib/utils.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
-import { useStreamStore, type PipelinePhaseInfo } from "../../stores/streamStore.ts";
+import { useStreamStore, type LiveDeltaState, type PipelinePhaseInfo, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -172,62 +172,287 @@ function UserMessageContent({ text, pasteBlocks }: { text: string; pasteBlocks?:
 }
 
 const EMPTY_TRACE_EVENTS: never[] = [];
+const EMPTY_SETTLED_RUNS: SettledRunSnapshot[] = [];
 
-function LiveRunStream({
+function ElapsedSeconds({ startedAt }: { startedAt: number }) {
+  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+
+  useEffect(() => {
+    setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    const timer = setInterval(() => {
+      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+
+  return <span className="font-mono tabular-nums">· {elapsedSec}s</span>;
+}
+
+function runActionLabel(action: string): string {
+  return action === "review"
+    ? "审查中"
+    : action === "heal"
+      ? "自动修复中"
+      : action === "plan"
+        ? "规划中"
+        : "执行中";
+}
+
+function AssistantMessageItem({
   projectId,
   taskId,
-  run,
+  isGeneral,
+  taskClosed,
+  isBusy,
+  msg,
+  runRecord,
+  liveRun,
+  settledDelta,
+  streaming,
+  defaultExpandedSteps,
+  isLastAssistant,
+  hasLaterMessages,
+  prevUserMsg,
+  onReuseAttachment,
+  onRetryAssistant,
 }: {
   projectId: string | null;
   taskId: string;
-  run: LiveRunInfo;
+  isGeneral: boolean;
+  taskClosed: boolean;
+  isBusy: boolean;
+  msg?: TaskMessage;
+  runRecord?: AgentRunRecord;
+  liveRun?: LiveRunInfo;
+  settledDelta?: LiveDeltaState;
+  streaming: boolean;
+  defaultExpandedSteps: boolean;
+  isLastAssistant: boolean;
+  hasLaterMessages: boolean;
+  prevUserMsg?: TaskMessage;
+  onReuseAttachment: (meta: AttachmentMeta) => void;
+  onRetryAssistant?: (
+    assistantMsg: TaskMessage,
+    prevUserMsg: TaskMessage,
+    run?: AgentRunRecord,
+  ) => Promise<void> | void;
 }) {
-  const delta = useStreamStore((s) => s.deltasByRun[run.id]);
-  const traceEvents = useStreamStore((s) => s.tracesByRun[run.id] ?? EMPTY_TRACE_EVENTS);
-  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - run.startedAt) / 1000)));
+  const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
+  const runId = msg?.runId ?? liveRun?.id;
+  const liveDelta = useStreamStore((s) => (streaming && runId ? s.deltasByRun[runId] : undefined));
+  const traceEvents = useStreamStore((s) => (!msg && runId ? (s.tracesByRun[runId] ?? EMPTY_TRACE_EVENTS) : EMPTY_TRACE_EVENTS));
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - run.startedAt) / 1000)));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [run.startedAt]);
-
-  const actionLabel =
-    run.action === "review"
-      ? "审查中"
-      : run.action === "heal"
-        ? "自动修复中"
-        : run.action === "plan"
-          ? "规划中"
-          : "执行中";
-
+  const effectiveDelta = streaming ? liveDelta : settledDelta;
   const liveReplyText = useMemo(
-    () => resolveLiveReplyText(traceEvents, delta),
-    [traceEvents, delta],
+    () => (msg ? "" : resolveLiveReplyText(traceEvents, effectiveDelta)),
+    [msg, traceEvents, effectiveDelta],
+  );
+  const contentText = msg ? msg.text : liveReplyText;
+
+  const isFailed = runRecord?.status === "failed";
+  const isCancelled = runRecord?.status === "cancelled";
+  const showStatusFrame = Boolean(msg && (isFailed || isCancelled));
+  const showPersistentActions = Boolean(msg && (isLastAssistant || isFailed || isCancelled));
+
+  const embeddedIds = useMemo(() => (msg ? extractEmbeddedAttachmentIds(msg.text) : null), [msg]);
+  const unreferencedAttachments = useMemo(
+    () => (msg && embeddedIds ? (msg.attachments ?? []).filter((a) => !embeddedIds.has(a.id)) : []),
+    [msg, embeddedIds],
   );
 
+  const mediaContextValue = useMemo(
+    () => ({
+      projectId,
+      taskId,
+      isGeneral,
+      attachments: msg?.attachments,
+      ...(taskClosed ? {} : { onReuseAttachment }),
+    }),
+    [projectId, taskId, isGeneral, msg?.attachments, taskClosed, onReuseAttachment],
+  );
+
+  const rootTestId = streaming
+    ? "live-run-stream"
+    : msg
+      ? `msg-assistant-${msg.id}`
+      : `msg-assistant-settled-${liveRun?.id ?? "pending"}`;
+
+  const displayHarness = msg?.harness ?? liveRun?.harness;
+  const displayModel = msg ? msg.effectiveModel || msg.model : liveRun ? liveRun.effectiveModel || liveRun.model : undefined;
+
   return (
-    <div data-testid="live-run-stream" className="min-w-0 py-3">
-      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <Spinner className="size-3.5 text-brand" />
-        <span className="font-medium text-foreground">{actionLabel}</span>
-        <span className="font-mono text-xs">
-          {run.harness}/{run.effectiveModel || run.model}
-        </span>
-        <span className="tabular-nums">{elapsedSec}s</span>
+    <div className="group/msg min-w-0" data-testid={rootTestId}>
+      {(runId || msg?.stepsSummary) && (
+        <ExecutionSteps
+          projectId={projectId}
+          taskId={taskId}
+          runId={runId}
+          summary={msg?.stepsSummary}
+          live={streaming}
+          liveThinking={streaming ? liveDelta?.thinking : undefined}
+          defaultExpanded={defaultExpandedSteps}
+        />
+      )}
+
+      <div
+        data-testid={showStatusFrame ? `msg-status-${runRecord!.status}` : undefined}
+        className={cn(
+          "min-w-0",
+          showStatusFrame && "rounded-xl border p-3",
+          isFailed && "border-destructive/30 bg-destructive/10",
+          isCancelled && "border-border bg-surface",
+        )}
+      >
+        {showStatusFrame && msg && (
+          <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-2 font-medium">
+              {isFailed ? (
+                <>
+                  <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
+                  <span className="text-destructive">运行失败</span>
+                </>
+              ) : (
+                <>
+                  <Square aria-hidden="true" className="size-3 text-muted-foreground" />
+                  <span className="text-muted-foreground">已停止</span>
+                </>
+              )}
+            </span>
+            {prevUserMsg && !taskClosed && onRetryAssistant && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isBusy}
+                data-testid={`msg-status-retry-${msg.id}`}
+                title={
+                  isBusy
+                    ? "运行中请先停止"
+                    : hasLaterMessages
+                      ? "回退并重试此轮（将预览后续消息截断）"
+                      : "重试"
+                }
+                onClick={() => void onRetryAssistant(msg, prevUserMsg, runRecord)}
+              >
+                <RotateCcw aria-hidden="true" className="size-3" />
+                <span>重试</span>
+              </Button>
+            )}
+          </div>
+        )}
+
+        <MarkdownMediaProvider value={mediaContextValue}>
+          {contentText ? <MarkdownContent content={contentText} streaming={streaming} /> : null}
+        </MarkdownMediaProvider>
       </div>
 
-      <ExecutionSteps
-        projectId={projectId}
-        taskId={taskId}
-        runId={run.id}
-        live
-        liveThinking={delta?.thinking}
-        defaultExpanded
-      />
+      {unreferencedAttachments.length > 0 && (
+        <AttachmentPreview
+          attachments={unreferencedAttachments}
+          urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
+          variant="gallery"
+          onReuseImage={taskClosed ? undefined : onReuseAttachment}
+        />
+      )}
 
-      {liveReplyText && <MarkdownContent content={liveReplyText} streaming />}
+      {/* Unified bottom status / action & metadata footer (fixed min-h-6 slot prevents layout jump on completion) */}
+      <div
+        data-testid={msg ? `msg-actions-${msg.id}` : undefined}
+        className={cn(
+          "mt-2 flex min-h-6 flex-wrap items-center justify-between gap-2 transition-opacity duration-150",
+          streaming || !msg
+            ? "opacity-90"
+            : showPersistentActions
+              ? "opacity-80 hover:opacity-100 focus-within:opacity-100"
+              : "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-75",
+        )}
+      >
+        {streaming && liveRun ? (
+          <>
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Spinner className="size-3.5 text-brand" />
+              <span className="font-medium text-foreground">{runActionLabel(liveRun.action)}</span>
+              {!contentText && <span className="text-muted-foreground">等待响应…</span>}
+            </div>
+            <div className="inline-flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
+              <span className="font-mono">
+                {liveRun.harness}/{liveRun.effectiveModel || liveRun.model}
+              </span>
+              <ElapsedSeconds startedAt={liveRun.startedAt} />
+            </div>
+          </>
+        ) : msg ? (
+          <>
+            <div className="flex items-center gap-0.5">
+              <CopyMessageButton
+                text={msg.text}
+                testId={`msg-copy-${msg.id}`}
+                label="复制回复 (Markdown)"
+              />
+              {showPersistentActions && prevUserMsg && !taskClosed && onRetryAssistant && (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  disabled={isBusy}
+                  data-testid={`msg-retry-${msg.id}`}
+                  title={
+                    isBusy
+                      ? "运行中请先停止"
+                      : hasLaterMessages
+                        ? "回退并重试此轮（将预览后续消息截断）"
+                        : "重新生成本轮回复"
+                  }
+                  aria-label={hasLaterMessages ? "回退并重试此轮" : "重新生成本轮回复"}
+                  onClick={() => void onRetryAssistant(msg, prevUserMsg, runRecord)}
+                  className="size-6 text-muted-foreground hover:text-foreground"
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5" />
+                </Button>
+              )}
+            </div>
+
+            {displayHarness && (
+              <button
+                type="button"
+                onClick={() => showRightPanelTab("runs")}
+                title="在右侧 Runs 面板查看执行详情"
+                className="inline-flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              >
+                <span className="font-mono">
+                  {displayHarness}/{displayModel}
+                </span>
+                {msg.modelFallback && (
+                  <Badge size="sm" variant="warning">
+                    降级
+                  </Badge>
+                )}
+                {runRecord && runRecord.durationMs > 0 && (
+                  <span className="font-mono tabular-nums">
+                    · {(runRecord.durationMs / 1000).toFixed(1)}s
+                  </span>
+                )}
+                {runRecord?.usage?.totalTokens ? (
+                  <span className="font-mono tabular-nums">
+                    · {formatCompactTokens(runRecord.usage.totalTokens)} tok
+                  </span>
+                ) : null}
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="flex items-center gap-0.5" />
+            {displayHarness && (
+              <span className="inline-flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
+                <span className="font-mono">
+                  {displayHarness}/{displayModel}
+                </span>
+              </span>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -279,6 +504,7 @@ export function MessageFeed({
   messages,
   runs = [],
   activeRun,
+  settledRuns = EMPTY_SETTLED_RUNS,
   pipelinePhase = null,
   backgroundBusy = false,
   taskClosed = false,
@@ -291,6 +517,7 @@ export function MessageFeed({
   messages: TaskMessage[];
   runs?: AgentRunRecord[];
   activeRun: LiveRunInfo | null;
+  settledRuns?: SettledRunSnapshot[];
   pipelinePhase?: PipelinePhaseInfo | null;
   backgroundBusy?: boolean;
   taskClosed?: boolean;
@@ -304,7 +531,6 @@ export function MessageFeed({
 }) {
   const addAttachments = useDraftStore((s) => s.addAttachments);
   const showToast = useUiStore((s) => s.showToast);
-  const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
 
   const runsById = useMemo(() => {
@@ -334,14 +560,45 @@ export function MessageFeed({
     [addAttachments, projectId, showToast, taskClosed, taskId],
   );
 
-  const lastStepsMsgId = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i]!;
-      if ((m.role === "assistant" || m.role === "reviewer") && m.stepsSummary) {
-        return m.id;
-      }
+  const onReuseAttachmentSync = useCallback(
+    (meta: AttachmentMeta) => {
+      void handleReuseAttachment(meta);
+    },
+    [handleReuseAttachment],
+  );
+
+  const persistedRunIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of messages) {
+      if (m.runId) set.add(m.runId);
     }
-    return null;
+    return set;
+  }, [messages]);
+
+  const visibleActiveRun =
+    activeRun && activeRun.status === "running" && activeRun.action !== "summarize" && !persistedRunIds.has(activeRun.id)
+      ? activeRun
+      : null;
+
+  const visibleSettledRuns = useMemo(
+    () =>
+      settledRuns.filter(
+        (snap) =>
+          snap.run.action !== "summarize" &&
+          !persistedRunIds.has(snap.run.id) &&
+          snap.run.id !== visibleActiveRun?.id,
+      ),
+    [settledRuns, persistedRunIds, visibleActiveRun?.id],
+  );
+
+  const hasVisibleLiveOrSettled = Boolean(visibleActiveRun) || visibleSettledRuns.length > 0;
+
+  const lastTurnMsgIndex = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const role = messages[i]!.role;
+      if (role === "assistant" || role === "reviewer") return i;
+    }
+    return -1;
   }, [messages]);
 
   const lastAssistantMsgId = useMemo(() => {
@@ -354,7 +611,8 @@ export function MessageFeed({
   const isLiveRunning = Boolean(activeRun && activeRun.status === "running");
   const isBusy = isLiveRunning || Boolean(pipelinePhase) || backgroundBusy;
   const hasFeed =
-    Boolean(taskId) && (messages.length > 0 || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy);
+    Boolean(taskId) &&
+    (messages.length > 0 || hasVisibleLiveOrSettled || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy);
 
   const {
     viewportRef,
@@ -364,7 +622,22 @@ export function MessageFeed({
     scrollToBottom: handleScrollToBottomClick,
   } = useChatScroll({ resetKey: taskId, active: hasFeed });
 
-  if (!taskId || (messages.length === 0 && !activeRun && !pipelinePhase && !backgroundBusy)) {
+  const feedItems = useMemo(() => {
+    const items: Array<
+      | { kind: "persisted"; msg: TaskMessage; msgIndex: number }
+      | { kind: "settled"; snap: SettledRunSnapshot; idx: number }
+      | { kind: "active"; run: LiveRunInfo }
+    > = messages.map((msg, msgIndex) => ({ kind: "persisted" as const, msg, msgIndex }));
+    visibleSettledRuns.forEach((snap, idx) => {
+      items.push({ kind: "settled" as const, snap, idx });
+    });
+    if (visibleActiveRun) {
+      items.push({ kind: "active" as const, run: visibleActiveRun });
+    }
+    return items;
+  }, [messages, visibleSettledRuns, visibleActiveRun]);
+
+  if (!taskId || (messages.length === 0 && !hasVisibleLiveOrSettled && !activeRun && !pipelinePhase && !backgroundBusy)) {
     return <div className="min-h-0 flex-1" aria-hidden="true" />;
   }
 
@@ -380,7 +653,49 @@ export function MessageFeed({
           ref={contentRef}
           className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-8"
         >
-        {messages.map((msg, msgIndex) => {
+        {feedItems.map((item) => {
+          if (item.kind === "active") {
+            return (
+              <AssistantMessageItem
+                key={`run-${item.run.id}`}
+                projectId={projectId}
+                taskId={taskId}
+                isGeneral={isGeneral}
+                taskClosed={taskClosed}
+                isBusy={isBusy}
+                liveRun={item.run}
+                streaming={true}
+                defaultExpandedSteps={true}
+                isLastAssistant={false}
+                hasLaterMessages={false}
+                onReuseAttachment={onReuseAttachmentSync}
+                onRetryAssistant={onRetryAssistant}
+              />
+            );
+          }
+
+          if (item.kind === "settled") {
+            return (
+              <AssistantMessageItem
+                key={`run-${item.snap.run.id}`}
+                projectId={projectId}
+                taskId={taskId}
+                isGeneral={isGeneral}
+                taskClosed={taskClosed}
+                isBusy={isBusy}
+                liveRun={item.snap.run}
+                settledDelta={item.snap.delta}
+                streaming={false}
+                defaultExpandedSteps={!visibleActiveRun && item.idx === visibleSettledRuns.length - 1}
+                isLastAssistant={false}
+                hasLaterMessages={Boolean(visibleActiveRun) || item.idx < visibleSettledRuns.length - 1}
+                onReuseAttachment={onReuseAttachmentSync}
+                onRetryAssistant={onRetryAssistant}
+              />
+            );
+          }
+
+          const { msg, msgIndex } = item;
           if (msg.role === "user") {
             const imageAttachments = (msg.attachments ?? []).filter((a) => a.mimeType.startsWith("image/"));
             const fileAttachments = (msg.attachments ?? []).filter((a) => !a.mimeType.startsWith("image/"));
@@ -527,7 +842,7 @@ export function MessageFeed({
                       taskId={taskId}
                       runId={msg.runId}
                       summary={msg.stepsSummary}
-                      defaultExpanded={!isLiveRunning && msg.id === lastStepsMsgId}
+                      defaultExpanded={!hasVisibleLiveOrSettled && msgIndex === lastTurnMsgIndex}
                     />
                   )}
 
@@ -606,11 +921,8 @@ export function MessageFeed({
             );
           }
 
-          // Assistant reply: process timeline + borderless Markdown flow + clean bottom action & metadata bar
+          // Assistant reply: unified component keyed by runId so live -> settled -> persisted never remounts DOM
           const runRecord = msg.runId ? runsById.get(msg.runId) : undefined;
-          const isFailed = runRecord?.status === "failed";
-          const isCancelled = runRecord?.status === "cancelled";
-          const isLastAssistant = msg.id === lastAssistantMsgId;
           let prevUserMsg: TaskMessage | undefined;
           for (let j = msgIndex - 1; j >= 0; j--) {
             if (messages[j]!.role === "user") {
@@ -618,181 +930,35 @@ export function MessageFeed({
               break;
             }
           }
-          const embeddedIds = extractEmbeddedAttachmentIds(msg.text);
-          const unreferencedAttachments = (msg.attachments ?? []).filter((a) => !embeddedIds.has(a.id));
-          const hasLaterMessages = msgIndex < messages.length - 1;
-          const showPersistentActions = isLastAssistant || isFailed || isCancelled;
 
           return (
-            <div key={msg.id} className="group/msg min-w-0" data-testid={`msg-assistant-${msg.id}`}>
-              {msg.stepsSummary && (
-                <ExecutionSteps
-                  projectId={projectId}
-                  taskId={taskId}
-                  runId={msg.runId}
-                  summary={msg.stepsSummary}
-                  defaultExpanded={!isLiveRunning && msg.id === lastStepsMsgId}
-                />
-              )}
-
-              {isFailed || isCancelled ? (
-                <div
-                  data-testid={`msg-status-${runRecord!.status}`}
-                  className={cn(
-                    "rounded-xl border p-3",
-                    isFailed
-                      ? "border-destructive/30 bg-destructive/10"
-                      : "border-border bg-surface",
-                  )}
-                >
-                  <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-2 font-medium">
-                      {isFailed ? (
-                        <>
-                          <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
-                          <span className="text-destructive">运行失败</span>
-                        </>
-                      ) : (
-                        <>
-                          <Square aria-hidden="true" className="size-3 text-muted-foreground" />
-                          <span className="text-muted-foreground">已停止</span>
-                        </>
-                      )}
-                    </span>
-                    {prevUserMsg && !taskClosed && onRetryAssistant && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        disabled={isBusy}
-                        data-testid={`msg-status-retry-${msg.id}`}
-                        title={
-                          isBusy
-                            ? "运行中请先停止"
-                            : hasLaterMessages
-                              ? "回退并重试此轮（将预览后续消息截断）"
-                              : "重试"
-                        }
-                        onClick={() => void onRetryAssistant(msg, prevUserMsg!, runRecord)}
-                      >
-                        <RotateCcw aria-hidden="true" className="size-3" />
-                        <span>重试</span>
-                      </Button>
-                    )}
-                  </div>
-                  <MarkdownMediaProvider
-                    value={{
-                      projectId,
-                      taskId,
-                      isGeneral,
-                      attachments: msg.attachments,
-                      ...(taskClosed ? {} : { onReuseAttachment: (meta) => void handleReuseAttachment(meta) }),
-                    }}
-                  >
-                    <MarkdownContent content={msg.text} />
-                  </MarkdownMediaProvider>
-                </div>
-              ) : (
-                <MarkdownMediaProvider
-                  value={{
-                    projectId,
-                    taskId,
-                    isGeneral,
-                    attachments: msg.attachments,
-                    ...(taskClosed ? {} : { onReuseAttachment: (meta) => void handleReuseAttachment(meta) }),
-                  }}
-                >
-                  <MarkdownContent content={msg.text} />
-                </MarkdownMediaProvider>
-              )}
-
-              {unreferencedAttachments.length > 0 && (
-                <AttachmentPreview
-                  attachments={unreferencedAttachments}
-                  urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
-                  variant="gallery"
-                  onReuseImage={taskClosed ? undefined : (meta) => void handleReuseAttachment(meta)}
-                />
-              )}
-
-              {/* Bottom action toolbar + quiet run metadata */}
-              <div
-                data-testid={`msg-actions-${msg.id}`}
-                className={cn(
-                  "mt-2 flex flex-wrap items-center justify-between gap-2 transition-opacity duration-150",
-                  showPersistentActions
-                    ? "opacity-80 hover:opacity-100 focus-within:opacity-100"
-                    : "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-75",
-                )}
-              >
-                <div className="flex items-center gap-0.5">
-                  <CopyMessageButton
-                    text={msg.text}
-                    testId={`msg-copy-${msg.id}`}
-                    label="复制回复 (Markdown)"
-                  />
-                  {showPersistentActions && prevUserMsg && !taskClosed && onRetryAssistant && (
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      disabled={isBusy}
-                      data-testid={`msg-retry-${msg.id}`}
-                      title={
-                        isBusy
-                          ? "运行中请先停止"
-                          : hasLaterMessages
-                            ? "回退并重试此轮（将预览后续消息截断）"
-                            : "重新生成本轮回复"
-                      }
-                      aria-label={hasLaterMessages ? "回退并重试此轮" : "重新生成本轮回复"}
-                      onClick={() => void onRetryAssistant(msg, prevUserMsg!, runRecord)}
-                      className="size-6 text-muted-foreground hover:text-foreground"
-                    >
-                      <RotateCcw aria-hidden="true" className="size-3.5" />
-                    </Button>
-                  )}
-                </div>
-
-                {msg.harness && (
-                  <button
-                    type="button"
-                    onClick={() => showRightPanelTab("runs")}
-                    title="在右侧 Runs 面板查看执行详情"
-                    className="inline-flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                  >
-                    <span className="font-mono">
-                      {msg.harness}/{msg.effectiveModel || msg.model}
-                    </span>
-                    {msg.modelFallback && (
-                      <Badge size="sm" variant="warning">
-                        降级
-                      </Badge>
-                    )}
-                    {runRecord && runRecord.durationMs > 0 && (
-                      <span className="font-mono tabular-nums">
-                        · {(runRecord.durationMs / 1000).toFixed(1)}s
-                      </span>
-                    )}
-                    {runRecord?.usage?.totalTokens ? (
-                      <span className="font-mono tabular-nums">
-                        · {formatCompactTokens(runRecord.usage.totalTokens)} tok
-                      </span>
-                    ) : null}
-                  </button>
-                )}
-              </div>
-            </div>
+            <AssistantMessageItem
+              key={msg.runId ? `run-${msg.runId}` : msg.id}
+              projectId={projectId}
+              taskId={taskId}
+              isGeneral={isGeneral}
+              taskClosed={taskClosed}
+              isBusy={isBusy}
+              msg={msg}
+              runRecord={runRecord}
+              streaming={false}
+              defaultExpandedSteps={!hasVisibleLiveOrSettled && msgIndex === lastTurnMsgIndex}
+              isLastAssistant={msg.id === lastAssistantMsgId}
+              hasLaterMessages={msgIndex < messages.length - 1}
+              prevUserMsg={prevUserMsg}
+              onReuseAttachment={onReuseAttachmentSync}
+              onRetryAssistant={onRetryAssistant}
+            />
           );
         })}
 
-        {isLiveRunning && activeRun ? (
-          <LiveRunStream projectId={projectId} taskId={taskId} run={activeRun} />
-        ) : pipelinePhase ? (
-          <BackgroundStatus label={pipelinePhaseLabel(pipelinePhase)} startedAt={pipelinePhase.startedAt} />
-        ) : backgroundBusy ? (
-          <BackgroundStatus label="后台处理中…" />
-        ) : null}
+        {!visibleActiveRun && (
+          pipelinePhase ? (
+            <BackgroundStatus label={pipelinePhaseLabel(pipelinePhase)} startedAt={pipelinePhase.startedAt} />
+          ) : backgroundBusy ? (
+            <BackgroundStatus label="后台处理中…" />
+          ) : null
+        )}
         </div>
       </ScrollArea>
 

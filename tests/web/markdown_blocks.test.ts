@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
 import { highlightCode, normalizeHighlightLang } from "../../src/web/lib/codeHighlight.ts";
 import {
   hasMarkdownReferenceContext,
@@ -88,6 +91,56 @@ describe("markdownBlocks & mindmap helpers", () => {
       "    const a = 1;\n    const b = 2;\n\n    console.log(a + b);",
       "Afterwards.",
     ]);
+  });
+
+  test("keeps indented fenced code blocks nested inside list items intact", () => {
+    const md = [
+      "- Step 1: run snippet",
+      "",
+      "  ```ts",
+      "  const x = 1;",
+      "  ```",
+      "",
+      "- Step 2: verify output",
+      "",
+      "Closing paragraph.",
+    ].join("\n");
+
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks).toEqual([
+      "- Step 1: run snippet\n\n  ```ts\n  const x = 1;\n  ```\n\n- Step 2: verify output",
+      "Closing paragraph.",
+    ]);
+  });
+
+  test("keeps parenthesis-delimited ordered lists and indented lists structurally identical to full-document parsing", () => {
+    const stripPositions = (node: unknown): unknown => {
+      if (Array.isArray(node)) return node.map(stripPositions);
+      if (node && typeof node === "object") {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+          if (k === "position") continue;
+          out[k] = stripPositions(v);
+        }
+        return out;
+      }
+      return node;
+    };
+    const parseNodes = (src: string) =>
+      fromMarkdown(src, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] }).children;
+
+    const samples = [
+      "3) 第一项\n\n4) 第二项",
+      "  - 缩进第一项\n\n  - 缩进第二项\n\n结束段。",
+      "> 引用第一段\n>\n> 引用第二段\n\n正文段落。",
+    ];
+    for (const sample of samples) {
+      const blocks = splitMarkdownBlocks(sample);
+      const fullAst = stripPositions(parseNodes(sample));
+      const chunkedAst = stripPositions(blocks.flatMap((b) => parseNodes(b)));
+      expect(chunkedAst).toEqual(fullAst);
+    }
+    expect(splitMarkdownBlocks("3) 第一项\n\n4) 第二项")).toEqual(["3) 第一项\n\n4) 第二项"]);
   });
 
   test("detects cross-block markdown reference definitions, reference links, and footnotes", () => {

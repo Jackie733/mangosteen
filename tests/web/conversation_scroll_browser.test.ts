@@ -603,6 +603,223 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     }
   }, 30_000);
 
+  runTest("preserves reading position and DOM identity when a long streamed reply completes", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await seedLongConversation(repoRoot, "Stable completion task", "STABLE-SEED");
+
+    const longReplyParts = [
+      "## Detailed Architecture Walkthrough",
+      ...Array.from(
+        { length: 6 },
+        (_, i) => `Introductory paragraph ${i + 1}: explaining the streaming pipeline and rendering stability in detail.`,
+      ),
+      "```ts\nexport function verifyStability(input: string): string {\n  const longIdentifier = 'abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijklmnopqrstuvwxyz0123456789_abcdefghijklmnopqrstuvwxyz0123456789';\n  return `${input}:${longIdentifier}`;\n}\n```",
+      "ANCHOR-PARAGRAPH-MARKER: The reader is actively studying this exact paragraph while the model keeps generating below.",
+      ...Array.from(
+        { length: 22 },
+        (_, i) => `Trailing paragraph ${i + 1}: additional analysis and verification notes that extend the reply well below the viewport.`,
+      ),
+      "STREAM-COMPLETION-TAIL-MARKER",
+    ];
+    const fullReply = longReplyParts.join("\n\n");
+
+    const stream = Promise.withResolvers<(text: string) => void>();
+    const finish = Promise.withResolvers<void>();
+    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => capabilities,
+      attach: (_child, options) => {
+        stream.resolve((text) => options.onDelta("text", text));
+        return {
+          driverId: "headless_cli",
+          capabilities,
+          done: finish.promise.then(() => {
+            options.onReplyText(fullReply);
+            return { exitCode: 0 };
+          }),
+          cancel: finish.resolve,
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) }),
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    let delayTaskDetailMs = 0;
+    try {
+      const page = await browser.newPage();
+      page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      await page.setViewport({ width: 1360, height: 860 });
+      await page.setRequestInterception(true);
+      page.on("request", (request: HTTPRequest) => {
+        const url = new URL(request.url());
+        if (delayTaskDetailMs > 0 && request.method() === "GET" && url.pathname === `/api/tasks/${task.id}`) {
+          const waitMs = delayTaskDetailMs;
+          setTimeout(() => {
+            void request.continue().catch(() => {});
+          }, waitMs);
+          return;
+        }
+        void request.continue();
+      });
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.click(`[data-testid="sidebar-task-${task.id}"]`);
+      await page.waitForSelector(FEED_VIEWPORT);
+
+      await page.type('[data-testid="composer-input"]', "Write a long technical walkthrough");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="live-run-stream"]');
+
+      const emit = await stream.promise;
+      emit(fullReply);
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("STREAM-COMPLETION-TAIL-MARKER"),
+      );
+      await waitForFeedBottom(page);
+
+      // Scroll up via wheel so the user is actively reading ANCHOR-PARAGRAPH-MARKER well above the bottom.
+      const { x, y } = await page.$eval(FEED_VIEWPORT, (el: Element) => {
+        const rect = el.getBoundingClientRect();
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      });
+      await page.mouse.move(x, y);
+      await page.mouse.wheel({ deltaY: -650 });
+      await page.waitForFunction(
+        (selector: string) => {
+          const vp = document.querySelector<HTMLElement>(selector)!;
+          return vp.scrollHeight - vp.scrollTop - vp.clientHeight > 250;
+        },
+        { timeout: 3000 },
+        FEED_VIEWPORT,
+      );
+
+      // Capture DOM identity, bounding rect, text selection, code block scrollLeft, and watch for blank gaps.
+      const before = await page.evaluate((selector: string) => {
+        const vp = document.querySelector<HTMLElement>(selector)!;
+        const paragraphs = Array.from(vp.querySelectorAll("p"));
+        const anchor = paragraphs.find((p) => p.textContent?.includes("ANCHOR-PARAGRAPH-MARKER")) ?? null;
+        const codeBlock = vp.querySelector<HTMLElement>('[data-testid="live-run-stream"] [data-testid="markdown-codeblock"]');
+        const codeScrollViewport = codeBlock?.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]') ?? null;
+        if (codeScrollViewport) {
+          codeScrollViewport.scrollLeft = 48;
+        }
+        if (anchor && anchor.firstChild) {
+          const range = document.createRange();
+          range.setStart(anchor.firstChild, 0);
+          range.setEnd(anchor.firstChild, Math.min(23, anchor.firstChild.textContent?.length ?? 0));
+          const sel = window.getSelection();
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        }
+        const w = window as unknown as {
+          __anchorEl?: Element | null;
+          __codeBlockEl?: Element | null;
+          __codeViewportEl?: HTMLElement | null;
+          __sawAnchorMissing?: boolean;
+          __gapObserver?: MutationObserver;
+        };
+        w.__anchorEl = anchor;
+        w.__codeBlockEl = codeBlock;
+        w.__codeViewportEl = codeScrollViewport;
+        w.__sawAnchorMissing = false;
+        w.__gapObserver?.disconnect();
+        const obs = new MutationObserver(() => {
+          if (!vp.textContent?.includes("ANCHOR-PARAGRAPH-MARKER")) {
+            w.__sawAnchorMissing = true;
+          }
+        });
+        obs.observe(vp, { childList: true, subtree: true });
+        w.__gapObserver = obs;
+        return {
+          hasAnchor: Boolean(anchor),
+          hasCodeBlock: Boolean(codeBlock),
+          top: anchor ? anchor.getBoundingClientRect().top : -1,
+          scrollTop: vp.scrollTop,
+          distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight,
+          codeScrollLeft: codeScrollViewport?.scrollLeft ?? 0,
+          selectedText: window.getSelection()?.toString() ?? "",
+        };
+      }, FEED_VIEWPORT);
+
+      expect(before.hasAnchor).toBe(true);
+      expect(before.hasCodeBlock).toBe(true);
+      expect(before.distance).toBeGreaterThan(250);
+      expect(before.selectedText).toContain("ANCHOR-PARAGRAPH-MARKER");
+
+      // Delay task detail refetch by 400ms to exercise the settled stream snapshot bridge.
+      delayTaskDetailMs = 400;
+      finish.resolve();
+      await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true, timeout: 10_000 });
+      await page.waitForFunction(
+        () =>
+          Array.from(document.querySelectorAll('[data-testid^="msg-assistant-"]')).some((el) =>
+            !el.getAttribute("data-testid")?.startsWith("msg-assistant-settled-") &&
+            el.textContent?.includes("STREAM-COMPLETION-TAIL-MARKER"),
+          ),
+        { timeout: 10_000 },
+      );
+      await new Promise((r) => setTimeout(r, 200));
+
+      const after = await page.evaluate((selector: string) => {
+        const vp = document.querySelector<HTMLElement>(selector)!;
+        const w = window as unknown as {
+          __anchorEl?: Element | null;
+          __codeBlockEl?: Element | null;
+          __codeViewportEl?: HTMLElement | null;
+          __sawAnchorMissing?: boolean;
+          __gapObserver?: MutationObserver;
+        };
+        w.__gapObserver?.disconnect();
+        const currentAnchor =
+          Array.from(vp.querySelectorAll("p")).find((p) => p.textContent?.includes("ANCHOR-PARAGRAPH-MARKER")) ?? null;
+        return {
+          anchorConnected: Boolean(w.__anchorEl && document.contains(w.__anchorEl)),
+          codeBlockConnected: Boolean(w.__codeBlockEl && document.contains(w.__codeBlockEl)),
+          sawAnchorMissing: Boolean(w.__sawAnchorMissing),
+          top: currentAnchor ? currentAnchor.getBoundingClientRect().top : -1,
+          scrollTop: vp.scrollTop,
+          distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight,
+          codeScrollLeft: w.__codeViewportEl?.scrollLeft ?? 0,
+          selectedText: window.getSelection()?.toString() ?? "",
+        };
+      }, FEED_VIEWPORT);
+
+      const drift = Math.abs(after.top - before.top);
+
+      expect(pageErrors).toEqual([]);
+      expect(after.sawAnchorMissing).toBe(false);
+      expect(after.anchorConnected).toBe(true);
+      expect(after.codeBlockConnected).toBe(true);
+      expect(after.selectedText).toBe(before.selectedText);
+      expect(after.codeScrollLeft).toBe(before.codeScrollLeft);
+      expect(after.distance).toBeGreaterThan(200);
+      expect(drift).toBeLessThanOrEqual(1);
+    } finally {
+      delayTaskDetailMs = 0;
+      finish.resolve();
+      await browser.close();
+    }
+  }, 30_000);
+
   runTest("keeps background status visible from main run exit through slow checks and settles without auto-review", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);

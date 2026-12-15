@@ -27,6 +27,7 @@ export function useChatScroll({
   const followBottomRef = useRef(true);
   const jumpTargetRef = useRef<number | null>(null);
   const lastScrollTopRef = useRef(0);
+  const lastScrollHeightRef = useRef(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
 
   const pinToBottom = useCallback((el: HTMLElement, bottom: number) => {
@@ -37,6 +38,7 @@ export function useChatScroll({
     }
     // A queued scroll event might include both this jump and a subsequent manual scroll.
     lastScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = el.scrollHeight;
     setShowScrollToBottom(false);
   }, []);
 
@@ -44,12 +46,19 @@ export function useChatScroll({
     const el = viewportRef.current;
     if (!el) return;
     const top = el.scrollTop;
-    const movedUp = top < lastScrollTopRef.current;
+    const prevTop = lastScrollTopRef.current;
+    const movedUp = top < prevTop;
+    const shrank = el.scrollHeight < lastScrollHeightRef.current;
     lastScrollTopRef.current = top;
+    lastScrollHeightRef.current = el.scrollHeight;
     const distance = getViewportBottom(el) - top;
     if (distance <= BOTTOM_TOLERANCE) {
-      jumpTargetRef.current = null;
-      followBottomRef.current = true;
+      // Never treat a browser scrollTop clamp caused by shrinking content height
+      // as the user intentionally scrolling back to the bottom.
+      if (!movedUp && (!shrank || top > prevTop)) {
+        jumpTargetRef.current = null;
+        followBottomRef.current = true;
+      }
     } else if (movedUp) {
       jumpTargetRef.current = null;
       followBottomRef.current = false;
@@ -62,6 +71,10 @@ export function useChatScroll({
   const handleViewportResize = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
+    // Keep the high-water mark so a subsequent scroll event caused by height shrink still detects `shrank`.
+    if (el.scrollHeight > lastScrollHeightRef.current) {
+      lastScrollHeightRef.current = el.scrollHeight;
+    }
     const bottom = getViewportBottom(el);
     if (followBottomRef.current) {
       // Let an explicit jump finish unless layout invalidated its destination.

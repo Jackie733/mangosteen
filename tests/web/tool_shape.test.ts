@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RunTraceEvent } from "../../src/core/types.ts";
 import { inferToolShape, resolveLiveReplyText } from "../../src/web/lib/toolShape.ts";
+import { pipelinePhaseKey, SETTLED_RUN_TTL_MS, useStreamStore } from "../../src/web/stores/streamStore.ts";
 
 describe("inferToolShape", () => {
   test("parses command tool with exitCode and last 5 lines truncation", () => {
@@ -194,5 +195,293 @@ describe("resolveLiveReplyText", () => {
         segmentText: "已修复完毕。",
       }),
     ).toBe(`${substantial}\n\n已修复完毕。`);
+  });
+
+  test("prefers untruncated tracked delta segments over bounded trace events and survives 400-event eviction", () => {
+    const store = useStreamStore.getState();
+    const runId = "run-untruncated-1";
+    const taskId = "task-untruncated-1";
+    const key = pipelinePhaseKey("proj-1", taskId);
+
+    store.handleRunStarted(
+      {
+        id: runId,
+        taskId,
+        projectId: "proj-1",
+        root: "/tmp/repo",
+        action: "turn",
+        harness: "codex",
+        model: "gpt-6.2-sol",
+        status: "running",
+        startedAt: 1000,
+        endedAt: null,
+        exitCode: null,
+        durationMs: 0,
+        waitingElicitationCount: 0,
+      },
+      1000,
+    );
+
+    const longUntruncated = `## Section A\n\n${"A".repeat(400)}\n\nTAIL-UNTRUNCATED`;
+    store.handleRunDelta(runId, "text", longUntruncated, 1010);
+    // Simulate a truncated assistant.message trace event
+    store.handleRunTrace(
+      runId,
+      { seq: 1, ts: 1020, type: "assistant.message", turnIndex: 1, text: "## Section A\n\nAAA...[truncated]", truncated: true },
+      1020,
+    );
+    store.handleRunTrace(
+      runId,
+      { seq: 2, ts: 1030, type: "tool.start", turnIndex: 1, callId: "c1", toolName: "read_file", category: "read", summary: "read" },
+      1030,
+    );
+    // Push 410 subsequent trace events to force eviction of seq=1 past the 400-event ring buffer.
+    for (let seq = 3; seq <= 412; seq++) {
+      store.handleRunTrace(
+        runId,
+        { seq, ts: 1030 + seq, type: "raw.line", stream: "stdout", text: `log-${seq}` },
+        1030 + seq,
+      );
+    }
+    store.handleRunDelta(runId, "text", "Final summary after tool.", 2000);
+
+    const delta = useStreamStore.getState().deltasByRun[runId];
+    const traces = useStreamStore.getState().tracesByRun[runId] ?? [];
+    // Confirm the original assistant.message (seq=1) was actually evicted from tracesByRun.
+    expect(traces.length).toBe(400);
+    expect(traces.some((ev) => ev.seq === 1)).toBe(false);
+    expect(resolveLiveReplyText(traces, delta)).toBe(`${longUntruncated}\n\nFinal summary after tool.`);
+
+    // Settled snapshot preserves full untruncated reply even after eviction and run.ended.
+    store.handleRunEnded(runId, 2100, { projectId: "proj-1", taskId, status: "succeeded" });
+    const settled = useStreamStore.getState().settledRunsByTask[key];
+    expect(settled).toHaveLength(1);
+    expect(settled![0]!.run.id).toBe(runId);
+    expect(resolveLiveReplyText(useStreamStore.getState().tracesByRun[runId] ?? [], settled![0]!.delta)).toBe(
+      `${longUntruncated}\n\nFinal summary after tool.`,
+    );
+
+    store.clearSettledRuns(key, [runId]);
+    expect(useStreamStore.getState().settledRunsByTask[key]).toBeUndefined();
+  });
+
+  test("preserves hydrated paragraphs after mid-run reload when subsequent live boundary events arrive (deduped by seq)", () => {
+    const store = useStreamStore.getState();
+    const runId = "run-reload-1";
+
+    // Simulate page reload mid-run: no prior deltasByRun entry; mergeRunTraces hydrates seq 1..3.
+    const firstBlock = "## 调研结论\n\n- 已定位根因 A\n- 已定位根因 B";
+    const secondBlock = "第二段补充说明，内容足够完整。";
+    store.mergeRunTraces(runId, [
+      { seq: 1, ts: 100, type: "assistant.message", turnIndex: 1, text: firstBlock },
+      { seq: 2, ts: 110, type: "tool.start", turnIndex: 1, callId: "t1", toolName: "read_file", category: "read", summary: "read" },
+      { seq: 3, ts: 120, type: "assistant.message", turnIndex: 1, text: secondBlock },
+    ]);
+
+    expect(
+      resolveLiveReplyText(
+        useStreamStore.getState().tracesByRun[runId] ?? [],
+        useStreamStore.getState().deltasByRun[runId],
+      ),
+    ).toBe(`${firstBlock}\n\n${secondBlock}`);
+
+    // Now a live delta + next assistant.message (seq=4) arrives after reload.
+    const thirdBlock = "第三段最终总结。";
+    store.handleRunDelta(runId, "text", thirdBlock, 130);
+    store.handleRunTrace(runId, { seq: 4, ts: 140, type: "assistant.message", turnIndex: 1, text: thirdBlock }, 140);
+
+    expect(
+      resolveLiveReplyText(
+        useStreamStore.getState().tracesByRun[runId] ?? [],
+        useStreamStore.getState().deltasByRun[runId],
+      ),
+    ).toBe(`${firstBlock}\n\n${secondBlock}\n\n${thirdBlock}`);
+
+    // Re-hydrating overlapping seq 1..4 must deduplicate cleanly without duplicating paragraphs.
+    store.mergeRunTraces(runId, [
+      { seq: 1, ts: 100, type: "assistant.message", turnIndex: 1, text: firstBlock },
+      { seq: 2, ts: 110, type: "tool.start", turnIndex: 1, callId: "t1", toolName: "read_file", category: "read", summary: "read" },
+      { seq: 3, ts: 120, type: "assistant.message", turnIndex: 1, text: secondBlock },
+      { seq: 4, ts: 140, type: "assistant.message", turnIndex: 1, text: "第三段...[truncated]", truncated: true },
+    ]);
+
+    expect(
+      resolveLiveReplyText(
+        useStreamStore.getState().tracesByRun[runId] ?? [],
+        useStreamStore.getState().deltasByRun[runId],
+      ),
+    ).toBe(`${firstBlock}\n\n${secondBlock}\n\n${thirdBlock}`);
+  });
+
+  test("keeps parent main-run settled snapshot when auto-heal starts, while skipping ephemeral retry snapshots", () => {
+    const store = useStreamStore.getState();
+    const taskId = "task-heal-parent";
+    const key = pipelinePhaseKey("proj-heal", taskId);
+
+    // 1. Ephemeral handshake retry run ends with ephemeral=true -> must NOT create a settled snapshot.
+    store.handleRunStarted(
+      {
+        id: "run-handshake-fail",
+        taskId,
+        projectId: "proj-heal",
+        root: "/tmp/repo",
+        action: "turn",
+        harness: "codex",
+        model: "gpt-6.2-sol",
+        status: "running",
+        startedAt: 100,
+        endedAt: null,
+        exitCode: null,
+        durationMs: 0,
+        waitingElicitationCount: 0,
+      },
+      100,
+    );
+    store.handleRunEnded("run-handshake-fail", 120, {
+      projectId: "proj-heal",
+      taskId,
+      status: "failed",
+      ephemeral: true,
+    });
+    expect(useStreamStore.getState().settledRunsByTask[key]).toBeUndefined();
+
+    // 2. Main turn succeeds and persists a reply -> creates a settled snapshot.
+    store.handleRunStarted(
+      {
+        id: "run-main-1",
+        taskId,
+        projectId: "proj-heal",
+        root: "/tmp/repo",
+        action: "turn",
+        harness: "codex",
+        model: "gpt-6.2-sol",
+        status: "running",
+        startedAt: 200,
+        endedAt: null,
+        exitCode: null,
+        durationMs: 0,
+        waitingElicitationCount: 0,
+      },
+      200,
+    );
+    store.handleRunDelta("run-main-1", "text", "主程已完成代码改动，等待检查。", 210);
+    store.handleRunEnded("run-main-1", 250, { projectId: "proj-heal", taskId, status: "succeeded" });
+    expect(useStreamStore.getState().settledRunsByTask[key]?.map((s) => s.run.id)).toEqual(["run-main-1"]);
+
+    // 3. Auto-heal child run starts with parentRunId="run-main-1" before task detail returns -> parent snapshot MUST stay!
+    store.handleRunStarted(
+      {
+        id: "run-heal-1",
+        taskId,
+        projectId: "proj-heal",
+        root: "/tmp/repo",
+        action: "heal",
+        harness: "codex",
+        model: "gpt-6.2-sol",
+        status: "running",
+        startedAt: 300,
+        endedAt: null,
+        exitCode: null,
+        durationMs: 0,
+        waitingElicitationCount: 0,
+        parentRunId: "run-main-1",
+      } as Parameters<typeof store.handleRunStarted>[0],
+      300,
+    );
+
+    const remaining = useStreamStore.getState().settledRunsByTask[key];
+    expect(remaining).toHaveLength(1);
+    expect(remaining![0]!.run.id).toBe("run-main-1");
+    expect(resolveLiveReplyText([], remaining![0]!.delta)).toBe("主程已完成代码改动，等待检查。");
+
+    store.handleRunEnded("run-heal-1", 350, { projectId: "proj-heal", taskId, status: "succeeded" });
+    store.clearSettledRuns(key);
+  });
+
+  test("expires settled snapshots and releases traces globally across unselected background tasks", () => {
+    const store = useStreamStore.getState();
+    const bgKeys: string[] = [];
+
+    for (let i = 1; i <= 10; i++) {
+      const taskId = `bg-task-${i}`;
+      const runId = `bg-run-${i}`;
+      bgKeys.push(pipelinePhaseKey("proj-bg", taskId));
+      store.handleRunStarted(
+        {
+          id: runId,
+          taskId,
+          projectId: "proj-bg",
+          root: "/tmp/repo",
+          action: "turn",
+          harness: "codex",
+          model: "gpt-6.2-sol",
+          status: "running",
+          startedAt: i * 100,
+          endedAt: null,
+          exitCode: null,
+          durationMs: 0,
+          waitingElicitationCount: 0,
+        },
+        i * 100,
+      );
+      store.handleRunDelta(runId, "text", `Background reply ${i}`, i * 100 + 5);
+      store.handleRunTrace(runId, { seq: 1, ts: i * 100 + 10, type: "thinking", turnIndex: 1, text: `bg-${i}` }, i * 100 + 10);
+      store.handleRunEnded(runId, i * 100 + 20, { projectId: "proj-bg", taskId, status: "succeeded" });
+    }
+
+    // All 10 background snapshots exist initially (none selected in UI).
+    for (const k of bgKeys) {
+      expect(useStreamStore.getState().settledRunsByTask[k]).toHaveLength(1);
+    }
+
+    // Advance past global SETTLED_RUN_TTL_MS -> all background snapshots expire and traces prune to 8.
+    store.pruneExpiredSettledRuns(Date.now() + SETTLED_RUN_TTL_MS + 100);
+    for (const k of bgKeys) {
+      expect(useStreamStore.getState().settledRunsByTask[k]).toBeUndefined();
+    }
+    const traces = useStreamStore.getState().tracesByRun;
+    expect(traces["bg-run-1"]).toBeUndefined();
+    expect(traces["bg-run-2"]).toBeUndefined();
+    expect(traces["bg-run-3"]).toBeDefined();
+    expect(traces["bg-run-10"]).toBeDefined();
+  });
+
+  test("prunes completed tracesByRun to the latest 8 runs while preserving active and settled runs", () => {
+    const store = useStreamStore.getState();
+    const taskId = "task-prune-1";
+    const key = pipelinePhaseKey("proj-prune", taskId);
+
+    for (let i = 1; i <= 10; i++) {
+      const id = `run-prune-${i}`;
+      store.handleRunStarted(
+        {
+          id,
+          taskId,
+          projectId: "proj-prune",
+          root: "/tmp/repo",
+          action: "summarize",
+          harness: "codex",
+          model: "gpt-6.2-sol",
+          status: "running",
+          startedAt: i * 100,
+          endedAt: null,
+          exitCode: null,
+          durationMs: 0,
+          waitingElicitationCount: 0,
+        },
+        i * 100,
+      );
+      store.handleRunTrace(id, { seq: 1, ts: i * 100 + 10, type: "thinking", turnIndex: 1, text: `t-${i}` }, i * 100 + 10);
+      store.handleRunEnded(id, i * 100 + 20, { projectId: "proj-prune", taskId });
+    }
+
+    const traces = useStreamStore.getState().tracesByRun;
+    // Summarize runs never create settled snapshots
+    expect(useStreamStore.getState().settledRunsByTask[key]).toBeUndefined();
+    // Oldest two completed runs were pruned; newest 8 remain
+    expect(traces["run-prune-1"]).toBeUndefined();
+    expect(traces["run-prune-2"]).toBeUndefined();
+    expect(traces["run-prune-3"]).toBeDefined();
+    expect(traces["run-prune-10"]).toBeDefined();
   });
 });

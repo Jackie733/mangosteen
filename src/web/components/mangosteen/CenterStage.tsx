@@ -40,7 +40,7 @@ import {
   type PasteBlockDraft,
 } from "../../stores/draftStore.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
-import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
+import { pipelinePhaseKey, useStreamStore, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -114,6 +114,8 @@ class ComposerAnchor extends Component<{ centered: boolean; children: ReactNode 
   }
 }
 
+const EMPTY_SETTLED_RUNS: SettledRunSnapshot[] = [];
+
 export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryController }) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
@@ -155,11 +157,14 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
   const phasesByTask = useStreamStore((s) => s.phasesByTask);
   const endedRunsByTask = useStreamStore((s) => s.endedRunsByTask);
+  const settledRunsByTask = useStreamStore((s) => s.settledRunsByTask);
   const clearEndedRuns = useStreamStore((s) => s.clearEndedRuns);
+  const clearSettledRuns = useStreamStore((s) => s.clearSettledRuns);
 
   const phaseKey = selectedTaskId ? pipelinePhaseKey(activeProjectId, selectedTaskId) : null;
   const pipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;
   const endedRuns = phaseKey ? (endedRunsByTask[phaseKey] ?? []) : [];
+  const settledRuns = phaseKey ? (settledRunsByTask[phaseKey] ?? EMPTY_SETTLED_RUNS) : EMPTY_SETTLED_RUNS;
 
   const streamRun = Object.values(activeRuns).find(
     (r) =>
@@ -183,6 +188,38 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     if (confirmed.length > 0) clearEndedRuns(phaseKey, confirmed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phaseKey, dataUpdatedAt, taskData?.activeRun?.id]);
+
+  // Drop settled stream snapshots once the persisted message arrives (or a fresh fetch confirms
+  // the run completed without emitting a message, e.g. handshake/session retries).
+  useEffect(() => {
+    if (!phaseKey || !taskData || settledRuns.length === 0) return;
+    const persistedMsgRunIds = new Set(
+      taskData.detail.state.messages.map((m) => m.runId).filter((id): id is string => Boolean(id)),
+    );
+    const finishedRunIds = new Set(
+      taskData.detail.state.runs.filter((r) => r.status !== "running").map((r) => r.id),
+    );
+    const confirmed = settledRuns
+      .filter(
+        (snap) =>
+          persistedMsgRunIds.has(snap.run.id) ||
+          (dataUpdatedAt >= snap.settledLocalAt &&
+            taskData.activeRun?.id !== snap.run.id &&
+            finishedRunIds.has(snap.run.id)),
+      )
+      .map((snap) => snap.run.id);
+    if (confirmed.length > 0) clearSettledRuns(phaseKey, confirmed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phaseKey, dataUpdatedAt, taskData?.activeRun?.id, taskData?.detail.state.messages, taskData?.detail.state.runs, settledRuns]);
+
+  // Clear settled snapshots when leaving a task so stale snapshots never linger across switches.
+  // Global 30s TTL expiry across all tasks (including unselected background tasks) runs in streamStore.
+  useEffect(() => {
+    if (!phaseKey) return;
+    return () => {
+      useStreamStore.getState().clearSettledRuns(phaseKey);
+    };
+  }, [phaseKey]);
 
   const taskElicitations = selectedTaskId ? pendingElicitations.filter((e) => e.taskId === selectedTaskId) : [];
 
@@ -426,6 +463,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     if (!selectedTaskId) return;
     const targetTaskId = selectedTaskId;
     const targetProjectId = activeProjectId;
+    clearSettledRuns(pipelinePhaseKey(targetProjectId, targetTaskId));
     invalidateProjectTasks(targetProjectId, targetTaskId);
     if (opts.refillComposer && (mode === "conversation_and_code" || mode === "conversation_only")) {
       refillComposerFromMessage(targetTaskId, result.restoredMessage, targetProjectId);
@@ -514,6 +552,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         { messageId: prevUserMsg.id, mode: "conversation_only" },
         targetProjectId,
       );
+      clearSettledRuns(pipelinePhaseKey(targetProjectId, targetTaskId));
       dismissRewindToast(targetTaskId);
       try {
         await api.dispatchTurn(
@@ -568,7 +607,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const scratchFileCount = scratchFilesData?.files?.length ?? 0;
   const isNewCanvas = !selectedTaskId
     ? true
-    : Boolean(detail && taskMessages.length === 0 && !liveRun && !pipelinePhase && !backgroundBusy);
+    : Boolean(detail && taskMessages.length === 0 && !liveRun && settledRuns.length === 0 && !pipelinePhase && !backgroundBusy);
   const { data: localProjectData } = useProjectQuery(
     activeProjectId,
     isNewCanvas && !isGeneral && !hub?.hubMode,
@@ -849,6 +888,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             messages={taskMessages}
             runs={detail?.state.runs ?? []}
             activeRun={liveRun}
+            settledRuns={settledRuns}
             pipelinePhase={liveRun ? null : pipelinePhase}
             backgroundBusy={backgroundBusy}
             taskClosed={detail?.state.status === "closed"}

@@ -144,6 +144,7 @@ export function MermaidDiagram({
   const theme = useUiStore((s) => s.theme);
   const uniqueId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const renderCounterRef = useRef(0);
+  const lastRenderedKeyRef = useRef<string | null>(null);
   const [svgHtml, setSvgHtml] = useState<string>("");
   const [rendering, setRendering] = useState(true);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -158,8 +159,14 @@ export function MermaidDiagram({
   useEffect(() => {
     const trimmed = code.trim();
     if (!trimmed) {
+      lastRenderedKeyRef.current = null;
       setSvgHtml("");
       setRendering(false);
+      return;
+    }
+
+    const renderKey = `${theme}::${trimmed}`;
+    if (lastRenderedKeyRef.current === renderKey) {
       return;
     }
 
@@ -222,6 +229,7 @@ export function MermaidDiagram({
         const id = `mgs-mmd-${uniqueId}-${renderCounterRef.current}`;
         const result = await mermaid.render(id, trimmed);
         if (!cancelled) {
+          lastRenderedKeyRef.current = renderKey;
           setSvgHtml(result.svg);
           setRenderError(null);
           setRendering(false);

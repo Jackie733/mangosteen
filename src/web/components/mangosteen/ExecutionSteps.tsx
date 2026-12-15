@@ -1239,7 +1239,7 @@ export function ExecutionSteps({
   );
 
   const summaryLabel = summary ? buildStepSummaryLine(summary) : "";
-  if (!live && timelineNodes.length === 0 && !summaryLabel) {
+  if (timelineNodes.length === 0 && !summaryLabel) {
     return null;
   }
 

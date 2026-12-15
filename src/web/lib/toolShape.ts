@@ -408,12 +408,15 @@ export interface LiveReplyDeltaInput {
   text: string;
   segmentText?: string;
   retainedSegments?: string[];
+  pendingSegments?: string[];
+  hasTrackedSegments?: boolean;
 }
 
 /**
  * Resolve the live reply markdown shown during a running turn using the exact same
  * pre-tool commentary partitioning rules as backend persistence (`partitionTraceAssistantMessages`).
- * Prevents layout jumps when a run ends and brief commentary is stripped from the saved reply.
+ * Prefers untruncated delta segments tracked in `streamStore` so long replies are never clipped
+ * by bounded trace text or the 400-event trace ring buffer, falling back to trace events on reload.
  */
 export function resolveLiveReplyText(
   events: readonly RunTraceEvent[],
@@ -422,30 +425,42 @@ export function resolveLiveReplyText(
   const { answerSegments, allAssistantMessages } = partitionTraceAssistantMessages(events);
   const hasTraceMessages = allAssistantMessages.length > 0;
   const hasToolStart = events.some((ev) => ev.type === "tool.start");
+  const useTrackedDelta = Boolean(delta?.hasTrackedSegments);
 
   // Unflushed streaming tokens after the most recent tool.start or assistant.message
-  const trailing = (delta?.segmentText ?? (hasTraceMessages || hasToolStart ? "" : (delta?.text ?? ""))).trim();
-  const lastAllMsg = allAssistantMessages[allAssistantMessages.length - 1] ?? "";
+  const trailing = (
+    delta?.segmentText ?? (useTrackedDelta || hasTraceMessages || hasToolStart ? "" : (delta?.text ?? ""))
+  ).trim();
 
   const parts: string[] = [];
-  if (hasTraceMessages) {
+  let lastFlushedSegment = "";
+  if (useTrackedDelta) {
+    if (delta?.retainedSegments && delta.retainedSegments.length > 0) {
+      parts.push(...delta.retainedSegments);
+    }
+    if (delta?.pendingSegments && delta.pendingSegments.length > 0) {
+      parts.push(...delta.pendingSegments);
+    }
+    lastFlushedSegment = parts[parts.length - 1] ?? "";
+  } else if (hasTraceMessages) {
     parts.push(...answerSegments);
+    lastFlushedSegment = allAssistantMessages[allAssistantMessages.length - 1] ?? "";
   } else if (delta?.retainedSegments && delta.retainedSegments.length > 0) {
     parts.push(...delta.retainedSegments);
+    lastFlushedSegment = parts[parts.length - 1] ?? "";
   }
 
   if (trailing) {
     const alreadyFlushed =
-      Boolean(lastAllMsg) && (lastAllMsg === trailing || lastAllMsg.endsWith(trailing));
-    // If no tool has started yet, avoid flashing a tiny 1-line pre-tool commentary?
-    // Actually streaming tokens before any tool start MUST be visible immediately when a turn has no tools.
+      Boolean(lastFlushedSegment) &&
+      (lastFlushedSegment === trailing || lastFlushedSegment.endsWith(trailing));
     if (!alreadyFlushed) {
       parts.push(trailing);
     }
   }
 
   // Fallback for drivers that emit delta.text without assistant.message or tool.start
-  if (parts.length === 0 && !hasTraceMessages && !hasToolStart && delta?.text.trim()) {
+  if (parts.length === 0 && !useTrackedDelta && !hasTraceMessages && !hasToolStart && delta?.text.trim()) {
     return delta.text.trim();
   }
 

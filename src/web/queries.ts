@@ -421,6 +421,11 @@ export function connectMangosteenWs(): () => void {
             store.handleRunEnded(String(runObj.id), at, {
               projectId: endedProjectId,
               taskId: endedTaskId,
+              status:
+                runObj.status === "succeeded" || runObj.status === "failed" || runObj.status === "cancelled"
+                  ? runObj.status
+                  : undefined,
+              ephemeral: msg.ephemeral === true,
             });
             if (endedTaskId) {
               const cachedDetail = queryClient.getQueryData<TaskDetailResponse>(qk.task(endedProjectId, endedTaskId));
@@ -441,6 +446,9 @@ export function connectMangosteenWs(): () => void {
                 });
               }
             }
+          }
+          if (endedTaskId) {
+            void queryClient.cancelQueries({ queryKey: qk.task(endedProjectId, endedTaskId) });
           }
           taskInvalidation.schedule(endedProjectId, endedTaskId);
           break;

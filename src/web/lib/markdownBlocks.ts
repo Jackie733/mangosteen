@@ -1,3 +1,7 @@
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { gfmFromMarkdown } from "mdast-util-gfm";
+import { gfm } from "micromark-extension-gfm";
+
 /**
  * Detects whether a Markdown document uses cross-block link/image reference definitions or footnotes
  * that require full-document context during parsing.
@@ -37,80 +41,42 @@ export function hasMarkdownReferenceContext(markdown: string): boolean {
 }
 
 /**
- * Splits a Markdown document into top-level renderable blocks while preserving
- * fenced code blocks (` ``` ` / `~~~`), indented code blocks, and horizontal indentation intact.
- * Used for streaming block-level memoization so completed blocks never re-parse.
+ * Splits a Markdown document into top-level renderable blocks using CommonMark + GFM AST node
+ * boundaries (`mdast-util-from-markdown`). Because each slice aligns with an exact top-level AST
+ * node (preserving leading line indentation for indented lists/blocks), per-block rendering stays
+ * structurally identical to full-document parsing both during streaming and after completion.
  */
 export function splitMarkdownBlocks(markdown: string): string[] {
   if (!markdown) return [];
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const tree = fromMarkdown(normalized, {
+    extensions: [gfm()],
+    mdastExtensions: [gfmFromMarkdown()],
+  });
   const blocks: string[] = [];
-  let current: string[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
+  let prevEnd = 0;
 
-  const flush = () => {
-    let start = 0;
-    let end = current.length;
-    while (start < end && current[start]!.trim() === "") start += 1;
-    while (end > start && current[end - 1]!.trim() === "") end -= 1;
-    if (end > start) {
-      blocks.push(current.slice(start, end).join("\n"));
-    }
-    current = [];
-  };
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const trimmed = line.trim();
-
-    if (fenceChar) {
-      current.push(line);
-      const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
-      if (closeRe.test(trimmed)) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
+  for (const child of tree.children) {
+    const startOffset = child.position?.start?.offset;
+    const endOffset = child.position?.end?.offset;
+    if (typeof startOffset !== "number" || typeof endOffset !== "number" || endOffset <= startOffset) {
       continue;
     }
-
-    const openMatch = /^(`{3,}|~{3,})/.exec(trimmed);
-    if (openMatch) {
-      if (current.length > 0 && current[current.length - 1]!.trim() === "") {
-        flush();
+    let sliceStart = startOffset;
+    const col = child.position?.start?.column;
+    if (typeof col === "number" && col > 1) {
+      const candidateLineStart = startOffset - (col - 1);
+      if (candidateLineStart >= prevEnd && /^[ \t]+$/.test(normalized.slice(candidateLineStart, startOffset))) {
+        sliceStart = candidateLineStart;
       }
-      fenceChar = openMatch[1]![0] as "`" | "~";
-      fenceLen = openMatch[1]!.length;
-      current.push(line);
-      continue;
     }
-
-    if (trimmed === "") {
-      if (current.length > 0) {
-        const nextNonEmpty = lines.slice(i + 1).find((l) => l.trim().length > 0);
-        const curStartsList = current.some((l) => /^\s*(?:[-*+]|\d+\.)\s+/.test(l));
-        const curIsIndentedCode = current.every((l) => l.trim() === "" || /^(?: {4}|\t)/.test(l));
-        const nextIsIndentedCode = nextNonEmpty !== undefined && /^(?: {4}|\t)/.test(nextNonEmpty);
-        const nextIsListOrIndented =
-          nextNonEmpty !== undefined &&
-          (/^\s*(?:[-*+]|\d+\.)\s+/.test(nextNonEmpty) || /^\s{2,}/.test(nextNonEmpty));
-        const curHasLinkDef = current.some((l) => /^\s*\[[^\]]+\]:\s+\S+/.test(l));
-        if (
-          (curStartsList && nextIsListOrIndented) ||
-          (curIsIndentedCode && nextIsIndentedCode) ||
-          curHasLinkDef
-        ) {
-          current.push(line);
-        } else {
-          flush();
-        }
-      }
-      continue;
+    const block = normalized.slice(sliceStart, endOffset);
+    if (block.trim().length > 0) {
+      blocks.push(block);
     }
-
-    current.push(line);
+    prevEnd = endOffset;
   }
-  flush();
+
   return blocks;
 }
 

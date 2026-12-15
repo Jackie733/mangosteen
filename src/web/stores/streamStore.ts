@@ -3,13 +3,23 @@ import { isBriefPreToolCommentary } from "../../core/reply_segments.ts";
 import type { PendingElicitationItem, RunTraceEvent } from "../../core/types.ts";
 import type { LiveRunInfo } from "../api.ts";
 
+export type TrackedReplyBoundary =
+  | { seq: number; kind: "assistant.message"; text: string }
+  | { seq: number; kind: "tool.start"; toolName?: string; preToolText?: string };
+
 export interface LiveDeltaState {
   thinking: string;
   text: string;
   /** Unflushed streaming text since the latest tool.start or assistant.message trace event. */
   segmentText?: string;
-  /** Substantial pre-tool delta segments retained when a driver omits assistant.message events. */
+  /** Substantial pre-tool delta segments retained across tool boundaries without trace truncation/eviction. */
   retainedSegments?: string[];
+  /** Untruncated assistant.message segments awaiting the next tool.start or run completion. */
+  pendingSegments?: string[];
+  /** Boundary events merged across live WS trace and reload hydration, deduplicated by trace seq. */
+  trackedBoundaries?: TrackedReplyBoundary[];
+  /** True once handleRunTrace or mergeRunTraces has tracked message/tool boundaries on this delta. */
+  hasTrackedSegments?: boolean;
   needsTextBreak?: boolean;
   updatedAt: number;
 }
@@ -28,6 +38,122 @@ export interface EndedRunInfo {
   at: number;
 }
 
+export interface SettledRunSnapshot {
+  run: LiveRunInfo;
+  delta?: LiveDeltaState;
+  endedAt: number;
+  /** Local browser clock timestamp when run.ended arrived (same clock as TanStack Query dataUpdatedAt). */
+  settledLocalAt: number;
+}
+
+export const SETTLED_RUN_TTL_MS = 30_000;
+const MAX_RETAINED_COMPLETED_TRACES = 8;
+
+let settledExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleSettledExpirySweep(settledRunsByTask: Record<string, SettledRunSnapshot[]>): void {
+  if (settledExpiryTimer) {
+    clearTimeout(settledExpiryTimer);
+    settledExpiryTimer = null;
+  }
+  let earliestDeadline = Number.POSITIVE_INFINITY;
+  for (const list of Object.values(settledRunsByTask)) {
+    for (const snap of list) {
+      const deadline = snap.settledLocalAt + SETTLED_RUN_TTL_MS;
+      if (deadline < earliestDeadline) earliestDeadline = deadline;
+    }
+  }
+  if (!Number.isFinite(earliestDeadline)) return;
+  const delay = Math.max(50, earliestDeadline - Date.now());
+  settledExpiryTimer = setTimeout(() => {
+    settledExpiryTimer = null;
+    useStreamStore.getState().pruneExpiredSettledRuns();
+  }, delay);
+  if (typeof (settledExpiryTimer as { unref?: () => void }).unref === "function") {
+    (settledExpiryTimer as { unref: () => void }).unref();
+  }
+}
+
+function foldTrackedBoundaries(boundaries: readonly TrackedReplyBoundary[]): {
+  retainedSegments: string[];
+  pendingSegments: string[];
+} {
+  const retainedSegments: string[] = [];
+  let pendingSegments: string[] = [];
+  for (const b of boundaries) {
+    if (b.kind === "assistant.message") {
+      const clean = b.text.trim();
+      if (clean) pendingSegments.push(clean);
+    } else {
+      const preTool = b.preToolText?.trim();
+      const candidates = preTool ? [...pendingSegments, preTool] : pendingSegments;
+      for (const seg of candidates) {
+        if (!isBriefPreToolCommentary(seg, b.toolName)) {
+          retainedSegments.push(seg);
+        }
+      }
+      pendingSegments = [];
+    }
+  }
+  return { retainedSegments, pendingSegments };
+}
+
+function boundariesFromTraceEvents(events: readonly RunTraceEvent[]): TrackedReplyBoundary[] {
+  const out: TrackedReplyBoundary[] = [];
+  for (const ev of events) {
+    if (ev.type === "assistant.message") {
+      const clean = ev.text.trim();
+      if (clean) out.push({ seq: ev.seq, kind: "assistant.message", text: clean });
+    } else if (ev.type === "tool.start") {
+      out.push({ seq: ev.seq, kind: "tool.start", toolName: ev.toolName });
+    }
+  }
+  return out;
+}
+
+function mergeTrackedBoundaries(
+  existing: readonly TrackedReplyBoundary[],
+  incoming: readonly TrackedReplyBoundary[],
+): TrackedReplyBoundary[] {
+  const bySeq = new Map<number, TrackedReplyBoundary>();
+  for (const item of existing) bySeq.set(item.seq, item);
+  for (const item of incoming) {
+    const prev = bySeq.get(item.seq);
+    if (!prev) {
+      bySeq.set(item.seq, item);
+    } else if (prev.kind === "assistant.message" && item.kind === "assistant.message") {
+      // Keep the longer (untruncated live delta) version when the same trace seq arrives from both WS and HTTP hydration.
+      bySeq.set(item.seq, item.text.length > prev.text.length ? item : prev);
+    } else if (prev.kind === "tool.start" && item.kind === "tool.start") {
+      const preToolText =
+        (item.preToolText?.length ?? 0) > (prev.preToolText?.length ?? 0) ? item.preToolText : prev.preToolText;
+      bySeq.set(item.seq, {
+        seq: item.seq,
+        kind: "tool.start",
+        toolName: item.toolName ?? prev.toolName,
+        ...(preToolText ? { preToolText } : {}),
+      });
+    } else {
+      bySeq.set(item.seq, item);
+    }
+  }
+  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+function removeExpiredSettled(
+  settledRunsByTask: Record<string, SettledRunSnapshot[]>,
+  now: number,
+): { next: Record<string, SettledRunSnapshot[]>; changed: boolean } {
+  let changed = false;
+  const next: Record<string, SettledRunSnapshot[]> = {};
+  for (const [key, list] of Object.entries(settledRunsByTask)) {
+    const kept = list.filter((snap) => now - snap.settledLocalAt < SETTLED_RUN_TTL_MS);
+    if (kept.length !== list.length) changed = true;
+    if (kept.length > 0) next[key] = kept;
+  }
+  return { next: changed ? next : settledRunsByTask, changed };
+}
+
 export function pipelinePhaseKey(projectId: string | null | undefined, taskId: string): string {
   return `${projectId ?? "__local__"}::${taskId}`;
 }
@@ -38,10 +164,12 @@ interface StreamStoreState {
   activeRuns: Record<string, LiveRunInfo>;
   deltasByRun: Record<string, LiveDeltaState>;
   tracesByRun: Record<string, RunTraceEvent[]>;
+  recentCompletedTraceRunIds: string[];
   pendingElicitations: PendingElicitationItem[];
   resolvedElicitationIds: Record<string, number>;
   phasesByTask: Record<string, PipelinePhaseInfo>;
   endedRunsByTask: Record<string, EndedRunInfo[]>;
+  settledRunsByTask: Record<string, SettledRunSnapshot[]>;
 
   setWsConnected: (connected: boolean) => void;
   syncSnapshot: (input: {
@@ -50,7 +178,16 @@ interface StreamStoreState {
     snapshotAt?: number;
   }) => void;
   handleRunStarted: (run: LiveRunInfo, at: number) => void;
-  handleRunEnded: (runId: string, at: number, meta?: { projectId?: string | null; taskId?: string }) => void;
+  handleRunEnded: (
+    runId: string,
+    at: number,
+    meta?: {
+      projectId?: string | null;
+      taskId?: string;
+      status?: "succeeded" | "failed" | "cancelled";
+      ephemeral?: boolean;
+    },
+  ) => void;
   handlePipelinePhase: (input: {
     projectId: string | null;
     taskId: string;
@@ -62,11 +199,36 @@ interface StreamStoreState {
   }) => void;
   clearPipelinePhases: () => void;
   clearEndedRuns: (key: string, runIds: string[]) => void;
+  clearSettledRuns: (key: string, runIds?: string[]) => void;
+  pruneExpiredSettledRuns: (now?: number) => void;
   handleRunDelta: (runId: string, kind: "thinking" | "text", text: string, at: number) => void;
   handleRunTrace: (runId: string, event: RunTraceEvent, at: number) => void;
   mergeRunTraces: (runId: string, events: RunTraceEvent[]) => void;
   handleElicitationPending: (item: PendingElicitationItem, at: number) => void;
   handleElicitationResolved: (elicitationId: string, at?: number) => void;
+}
+
+function pruneTracesByRun(
+  tracesByRun: Record<string, RunTraceEvent[]>,
+  activeRuns: Record<string, LiveRunInfo>,
+  settledRunsByTask: Record<string, SettledRunSnapshot[]>,
+  recentCompletedTraceRunIds: string[],
+): Record<string, RunTraceEvent[]> {
+  const keep = new Set<string>(Object.keys(activeRuns));
+  for (const list of Object.values(settledRunsByTask)) {
+    for (const snap of list) keep.add(snap.run.id);
+  }
+  for (const id of recentCompletedTraceRunIds) keep.add(id);
+  let changed = false;
+  const next: Record<string, RunTraceEvent[]> = {};
+  for (const [id, events] of Object.entries(tracesByRun)) {
+    if (keep.has(id)) {
+      next[id] = events;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : tracesByRun;
 }
 
 export const useStreamStore = create<StreamStoreState>((set) => ({
@@ -75,10 +237,12 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   activeRuns: {},
   deltasByRun: {},
   tracesByRun: {},
+  recentCompletedTraceRunIds: [],
   pendingElicitations: [],
   resolvedElicitationIds: {},
   phasesByTask: {},
   endedRunsByTask: {},
+  settledRunsByTask: {},
 
   setWsConnected: (wsConnected) => set({ wsConnected }),
 
@@ -108,38 +272,91 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         if (remaining.length > 0) nextEnded[key] = remaining;
         else delete nextEnded[key];
       }
+      // Only evict a settled snapshot with the exact same run.id; keep parent run snapshots
+      // (such as a succeeded main turn followed by an auto_heal child run) until the persisted
+      // parent message arrives via task detail. Ephemeral handshake/session retries skip creating
+      // a settled snapshot in handleRunEnded directly.
+      let nextSettled = state.settledRunsByTask;
+      if (key && state.settledRunsByTask[key]) {
+        const remaining = state.settledRunsByTask[key].filter((snap) => snap.run.id !== run.id);
+        if (remaining.length !== state.settledRunsByTask[key].length) {
+          nextSettled = { ...state.settledRunsByTask };
+          if (remaining.length > 0) nextSettled[key] = remaining;
+          else delete nextSettled[key];
+          scheduleSettledExpirySweep(nextSettled);
+        }
+      }
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: { ...state.activeRuns, [run.id]: run },
         deltasByRun: {
           ...state.deltasByRun,
-          [run.id]: { thinking: "", text: "", segmentText: "", retainedSegments: [], updatedAt: at },
+          [run.id]: {
+            thinking: "",
+            text: "",
+            segmentText: "",
+            retainedSegments: [],
+            pendingSegments: [],
+            trackedBoundaries: [],
+            updatedAt: at,
+          },
         },
         tracesByRun: { ...state.tracesByRun, [run.id]: [] },
         endedRunsByTask: nextEnded,
+        settledRunsByTask: nextSettled,
       };
     }),
 
   handleRunEnded: (runId, at, meta) =>
     set((state) => {
+      const now = Date.now();
+      const prevRun = state.activeRuns[runId];
+      const prevDelta = state.deltasByRun[runId];
       const nextRuns = { ...state.activeRuns };
       delete nextRuns[runId];
       const nextDeltas = { ...state.deltasByRun };
       delete nextDeltas[runId];
+      const taskId = meta?.taskId ?? prevRun?.taskId;
+      const projectId = meta?.projectId ?? prevRun?.projectId ?? null;
       let nextEnded = state.endedRunsByTask;
-      if (meta?.taskId) {
-        const key = pipelinePhaseKey(meta.projectId ?? null, meta.taskId);
+      let nextSettled = removeExpiredSettled(state.settledRunsByTask, now).next;
+      if (taskId) {
+        const key = pipelinePhaseKey(projectId, taskId);
         const prev = state.endedRunsByTask[key] ?? [];
         if (!prev.some((e) => e.runId === runId)) {
           nextEnded = { ...state.endedRunsByTask, [key]: [...prev.slice(-7), { runId, at }] };
         }
+        // Skip settled snapshots for one-shot summarize runs and ephemeral handshake/session retries
+        // that never persist a conversation message.
+        if (prevRun && prevRun.action !== "summarize" && !meta?.ephemeral) {
+          const prevSnaps = nextSettled[key] ?? [];
+          const snapshot: SettledRunSnapshot = {
+            run: { ...prevRun, status: meta?.status ?? "succeeded", endedAt: at },
+            ...(prevDelta ? { delta: prevDelta } : {}),
+            endedAt: at,
+            settledLocalAt: now,
+          };
+          nextSettled = {
+            ...nextSettled,
+            [key]: [...prevSnaps.filter((s) => s.run.id !== runId).slice(-3), snapshot],
+          };
+        }
       }
+      scheduleSettledExpirySweep(nextSettled);
+      const nextRecentTraceIds = [
+        ...state.recentCompletedTraceRunIds.filter((id) => id !== runId),
+        runId,
+      ].slice(-MAX_RETAINED_COMPLETED_TRACES);
+      const nextTraces = pruneTracesByRun(state.tracesByRun, nextRuns, nextSettled, nextRecentTraceIds);
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: nextRuns,
         deltasByRun: nextDeltas,
+        tracesByRun: nextTraces,
+        recentCompletedTraceRunIds: nextRecentTraceIds,
         pendingElicitations: state.pendingElicitations.filter((e) => e.runId !== runId),
         endedRunsByTask: nextEnded,
+        settledRunsByTask: nextSettled,
       };
     }),
 
@@ -187,6 +404,39 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       return { endedRunsByTask: next };
     }),
 
+  clearSettledRuns: (key, runIds) =>
+    set((state) => {
+      const prev = state.settledRunsByTask[key];
+      if (!prev || prev.length === 0) return state;
+      const remaining = runIds ? prev.filter((s) => !runIds.includes(s.run.id)) : [];
+      if (remaining.length === prev.length) return state;
+      const nextSettled = { ...state.settledRunsByTask };
+      if (remaining.length > 0) nextSettled[key] = remaining;
+      else delete nextSettled[key];
+      scheduleSettledExpirySweep(nextSettled);
+      const nextTraces = pruneTracesByRun(
+        state.tracesByRun,
+        state.activeRuns,
+        nextSettled,
+        state.recentCompletedTraceRunIds,
+      );
+      return { settledRunsByTask: nextSettled, tracesByRun: nextTraces };
+    }),
+
+  pruneExpiredSettledRuns: (now = Date.now()) =>
+    set((state) => {
+      const { next: nextSettled, changed } = removeExpiredSettled(state.settledRunsByTask, now);
+      scheduleSettledExpirySweep(nextSettled);
+      if (!changed) return state;
+      const nextTraces = pruneTracesByRun(
+        state.tracesByRun,
+        state.activeRuns,
+        nextSettled,
+        state.recentCompletedTraceRunIds,
+      );
+      return { settledRunsByTask: nextSettled, tracesByRun: nextTraces };
+    }),
+
   handleRunDelta: (runId, kind, text, at) =>
     set((state) => {
       const prev = state.deltasByRun[runId] ?? {
@@ -194,6 +444,8 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         text: "",
         segmentText: "",
         retainedSegments: [],
+        pendingSegments: [],
+        trackedBoundaries: [],
         updatedAt: 0,
       };
       let nextText = prev.text;
@@ -216,6 +468,13 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         ...(prev.retainedSegments && prev.retainedSegments.length > 0
           ? { retainedSegments: prev.retainedSegments }
           : {}),
+        ...(prev.pendingSegments && prev.pendingSegments.length > 0
+          ? { pendingSegments: prev.pendingSegments }
+          : {}),
+        ...(prev.trackedBoundaries && prev.trackedBoundaries.length > 0
+          ? { trackedBoundaries: prev.trackedBoundaries }
+          : {}),
+        ...(prev.hasTrackedSegments ? { hasTrackedSegments: true } : {}),
         ...(needsTextBreak ? { needsTextBreak: true } : {}),
         updatedAt: at,
       };
@@ -234,27 +493,54 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const prevDelta = state.deltasByRun[runId];
       const isBoundary = event.type === "tool.start" || event.type === "assistant.message";
       let nextDelta: LiveDeltaState | undefined;
-      if (isBoundary && prevDelta) {
-        const shouldMarkBreak = prevDelta.text.trim().length > 0 && !prevDelta.needsTextBreak;
-        const segTrimmed = (prevDelta.segmentText ?? "").trim();
-        let nextRetained = prevDelta.retainedSegments ?? [];
-        if (
-          event.type === "tool.start" &&
-          segTrimmed &&
-          !isBriefPreToolCommentary(segTrimmed, event.toolName)
-        ) {
-          nextRetained = [...nextRetained, segTrimmed];
-        }
-        nextDelta = {
-          ...prevDelta,
+      if (isBoundary) {
+        const baseDelta: LiveDeltaState = prevDelta ?? {
+          thinking: "",
+          text: "",
           segmentText: "",
-          ...(nextRetained.length > 0 ? { retainedSegments: nextRetained } : {}),
+          retainedSegments: [],
+          pendingSegments: [],
+          trackedBoundaries: [],
+          updatedAt: at,
+        };
+        const shouldMarkBreak = baseDelta.text.trim().length > 0 && !baseDelta.needsTextBreak;
+        const segTrimmed = (baseDelta.segmentText ?? "").trim();
+        // Seed from any already-hydrated trace boundaries if this is the first boundary seen on this delta.
+        const seedBoundaries = baseDelta.hasTrackedSegments
+          ? (baseDelta.trackedBoundaries ?? [])
+          : mergeTrackedBoundaries(boundariesFromTraceEvents(prev), baseDelta.trackedBoundaries ?? []);
+        const incoming: TrackedReplyBoundary[] = [];
+        if (event.type === "assistant.message") {
+          const evTrimmed = event.text.trim();
+          // Prefer untruncated delta text over bounded trace text so long replies never clip mid-stream.
+          const chosen = segTrimmed.length >= evTrimmed.length ? segTrimmed : evTrimmed;
+          if (chosen) {
+            incoming.push({ seq: event.seq, kind: "assistant.message", text: chosen });
+          }
+        } else if (event.type === "tool.start") {
+          incoming.push({
+            seq: event.seq,
+            kind: "tool.start",
+            toolName: event.toolName,
+            ...(segTrimmed ? { preToolText: segTrimmed } : {}),
+          });
+        }
+        const mergedBoundaries = mergeTrackedBoundaries(seedBoundaries, incoming);
+        const { retainedSegments, pendingSegments } = foldTrackedBoundaries(mergedBoundaries);
+        nextDelta = {
+          ...baseDelta,
+          segmentText: "",
+          hasTrackedSegments: true,
+          trackedBoundaries: mergedBoundaries,
+          retainedSegments,
+          pendingSegments,
           ...(shouldMarkBreak ? { needsTextBreak: true } : {}),
+          updatedAt: at,
         };
       }
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
-        tracesByRun: { ...state.tracesByRun, [runId]: [...prev.slice(-400), event] },
+        tracesByRun: { ...state.tracesByRun, [runId]: [...prev.slice(-399), event] },
         ...(nextDelta
           ? {
               deltasByRun: {
@@ -273,11 +559,42 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const bySeq = new Map<number, RunTraceEvent>();
       for (const ev of events) bySeq.set(ev.seq, ev);
       for (const ev of existing) bySeq.set(ev.seq, ev);
-      const merged = Array.from(bySeq.values())
-        .sort((a, b) => a.seq - b.seq)
-        .slice(-400);
+      const sortedAll = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+      const merged = sortedAll.slice(-400);
+
+      // Merge hydrated boundary events into deltasByRun deduplicated by trace seq so mid-run page
+      // reloads keep earlier paragraphs intact even after subsequent live assistant.message events.
+      const hydratedBoundaries = boundariesFromTraceEvents(sortedAll);
+      let nextDeltas = state.deltasByRun;
+      if (hydratedBoundaries.length > 0) {
+        const prevDelta = state.deltasByRun[runId] ?? {
+          thinking: "",
+          text: "",
+          segmentText: "",
+          retainedSegments: [],
+          pendingSegments: [],
+          trackedBoundaries: [],
+          updatedAt: Date.now(),
+        };
+        const mergedBoundaries = mergeTrackedBoundaries(
+          prevDelta.trackedBoundaries ?? [],
+          hydratedBoundaries,
+        );
+        const { retainedSegments, pendingSegments } = foldTrackedBoundaries(mergedBoundaries);
+        nextDeltas = {
+          ...state.deltasByRun,
+          [runId]: {
+            ...prevDelta,
+            hasTrackedSegments: true,
+            trackedBoundaries: mergedBoundaries,
+            retainedSegments,
+            pendingSegments,
+          },
+        };
+      }
       return {
         tracesByRun: { ...state.tracesByRun, [runId]: merged },
+        ...(nextDeltas !== state.deltasByRun ? { deltasByRun: nextDeltas } : {}),
       };
     }),
 

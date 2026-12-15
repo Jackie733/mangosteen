@@ -56,6 +56,14 @@ import { MindMapView } from "./MindMapView.tsx";
 const InsideMarkdownLinkContext = createContext(false);
 const StreamingMarkdownContext = createContext(false);
 
+interface MarkdownRenderContextValue {
+  onOpenFileLink: FileLinkHandler | null;
+  mediaContext: MarkdownMediaContextValue | null;
+  onOpenLightbox: (item: LightboxImageItem) => void;
+}
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue | null>(null);
+
 const REMARK_PLUGINS = [remarkGfm];
 const ALLOWED_MEDIA_URL_RE = /^https?:\/\//i;
 const MGS_ATTACHMENT_RE = /^mgs-attachment:\/\/(ATT-[A-Za-z0-9][A-Za-z0-9._-]{0,59})$/;
@@ -584,232 +592,242 @@ function resolveMarkdownImageSource(
   return null;
 }
 
-function createAnchorComponent(
-  onOpenFileLink: FileLinkHandler | null,
-  mediaContext: MarkdownMediaContextValue | null,
-  onOpenLightbox: (item: LightboxImageItem) => void,
-): Components["a"] {
-  return function MarkdownAnchor({ node: _node, className, href, children, onClick, onKeyDown, ...props }) {
-    const attId = parseMgsAttachmentUri(href);
-    if (attId && mediaContext?.taskId) {
-      const meta = mediaContext.attachments?.find((a) => a.id === attId);
-      const url = taskAttachmentUrl(mediaContext.taskId, attId, mediaContext.projectId);
-      const isImage = meta ? meta.mimeType.startsWith("image/") : true;
-      if (isImage) {
-        return (
-          <a
-            {...props}
-            href={url}
-            data-attachment-link={attId}
-            className={cn("console-link", className)}
-            onClick={(event) => {
-              if (hasTextSelectionInside(event.currentTarget)) return;
-              event.preventDefault();
-              onOpenLightbox({
-                id: attId,
-                name: meta?.name ?? (nodeText(children) || attId),
-                src: url,
-                downloadHref: url,
-                size: meta?.size,
-                caption: meta?.caption,
-              });
-              onClick?.(event);
-            }}
-            onKeyDown={onKeyDown}
-          >
-            <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
-          </a>
-        );
-      }
+const MarkdownAnchor: Components["a"] = function MarkdownAnchor({
+  node: _node,
+  className,
+  href,
+  children,
+  onClick,
+  onKeyDown,
+  ...props
+}) {
+  const renderCtx = useContext(MarkdownRenderContext);
+  const onOpenFileLink = renderCtx?.onOpenFileLink ?? null;
+  const mediaContext = renderCtx?.mediaContext ?? null;
+  const onOpenLightbox = renderCtx?.onOpenLightbox;
+
+  const attId = parseMgsAttachmentUri(href);
+  if (attId && mediaContext?.taskId) {
+    const meta = mediaContext.attachments?.find((a) => a.id === attId);
+    const url = taskAttachmentUrl(mediaContext.taskId, attId, mediaContext.projectId);
+    const isImage = meta ? meta.mimeType.startsWith("image/") : true;
+    if (isImage) {
       return (
         <a
           {...props}
           href={url}
-          target="_blank"
-          rel="noreferrer"
+          data-attachment-link={attId}
           className={cn("console-link", className)}
-          onClick={onClick}
+          onClick={(event) => {
+            if (hasTextSelectionInside(event.currentTarget)) return;
+            event.preventDefault();
+            onOpenLightbox?.({
+              id: attId,
+              name: meta?.name ?? (nodeText(children) || attId),
+              src: url,
+              downloadHref: url,
+              size: meta?.size,
+              caption: meta?.caption,
+            });
+            onClick?.(event);
+          }}
           onKeyDown={onKeyDown}
         >
           <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
         </a>
       );
     }
+    return (
+      <a
+        {...props}
+        href={url}
+        target="_blank"
+        rel="noreferrer"
+        className={cn("console-link", className)}
+        onClick={onClick}
+        onKeyDown={onKeyDown}
+      >
+        <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
+      </a>
+    );
+  }
 
-    const classified = classifyMarkdownHref(href);
+  const classified = classifyMarkdownHref(href);
 
-    if (classified.kind === "external") {
-      return (
-        <a
-          {...props}
-          href={classified.href}
-          target="_blank"
-          rel="noreferrer"
-          className={cn("console-link", className)}
-          onClick={onClick}
-          onKeyDown={onKeyDown}
-        >
-          <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
-        </a>
-      );
-    }
+  if (classified.kind === "external") {
+    return (
+      <a
+        {...props}
+        href={classified.href}
+        target="_blank"
+        rel="noreferrer"
+        className={cn("console-link", className)}
+        onClick={onClick}
+        onKeyDown={onKeyDown}
+      >
+        <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
+      </a>
+    );
+  }
 
-    if (classified.kind === "anchor") {
-      return (
-        <a
-          {...props}
-          href={classified.href}
-          className={cn("console-link", className)}
-          onClick={onClick}
-          onKeyDown={onKeyDown}
-        >
-          <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
-        </a>
-      );
-    }
+  if (classified.kind === "anchor") {
+    return (
+      <a
+        {...props}
+        href={classified.href}
+        className={cn("console-link", className)}
+        onClick={onClick}
+        onKeyDown={onKeyDown}
+      >
+        <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
+      </a>
+    );
+  }
 
-    if (classified.kind === "file" && onOpenFileLink) {
-      const handleFileActivate = (event: MouseEvent<HTMLAnchorElement>) => {
-        if (hasTextSelectionInside(event.currentTarget)) return;
+  if (classified.kind === "file" && onOpenFileLink) {
+    const handleFileActivate = (event: MouseEvent<HTMLAnchorElement>) => {
+      if (hasTextSelectionInside(event.currentTarget)) return;
+      event.preventDefault();
+      onOpenFileLink(classified);
+      onClick?.(event);
+    };
+    const handleFileKeyDown = (event: KeyboardEvent<HTMLAnchorElement>) => {
+      if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
         onOpenFileLink(classified);
-        onClick?.(event);
-      };
-      const handleFileKeyDown = (event: KeyboardEvent<HTMLAnchorElement>) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onOpenFileLink(classified);
+      }
+      onKeyDown?.(event);
+    };
+    return (
+      <a
+        {...props}
+        role="button"
+        tabIndex={0}
+        title={props.title ?? formatFileLinkTitle(classified)}
+        data-file-link={classified.path}
+        className={cn("console-link console-file-link-pill", className)}
+        onClick={handleFileActivate}
+        onKeyDown={handleFileKeyDown}
+      >
+        <FileCode2 aria-hidden="true" className="me-0.5 inline size-3 align-[-1.5px] opacity-80" />
+        <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
+      </a>
+    );
+  }
+
+  // Blocked, empty, or unhandled local link: render plain inline text instead of an empty `<a href="">`.
+  return <span className={className}>{children}</span>;
+};
+
+const MarkdownImage: Components["img"] = function MarkdownImage({ node: _node, src, alt, title, className }) {
+  const insideLink = useContext(InsideMarkdownLinkContext);
+  const renderCtx = useContext(MarkdownRenderContext);
+  const mediaContext = renderCtx?.mediaContext ?? null;
+  const onOpenLightbox = renderCtx?.onOpenLightbox;
+
+  const resolved = resolveMarkdownImageSource(typeof src === "string" ? src : undefined, mediaContext);
+  if (!resolved) {
+    return alt ? <span className="text-xs text-muted-foreground">[{alt}]</span> : null;
+  }
+  const label = alt?.trim() || resolved.fileName || "图片";
+  if (insideLink) {
+    return (
+      <img
+        src={resolved.src}
+        alt={label}
+        title={title}
+        loading="lazy"
+        decoding="async"
+        data-testid="markdown-linked-image"
+        className={cn("my-1 inline-block max-h-[420px] w-auto max-w-full rounded-lg object-contain align-middle", className)}
+      />
+    );
+  }
+  const matchedMeta = resolved.attachmentId
+    ? mediaContext?.attachments?.find((a) => a.id === resolved.attachmentId)
+    : undefined;
+  const canDownload = Boolean(resolved.downloadHref && isSameOriginDownloadUrl(resolved.downloadHref));
+
+  return (
+    <span
+      data-testid="markdown-inline-image"
+      data-attachment-id={resolved.attachmentId}
+      className="group relative my-2 inline-flex max-w-full flex-col overflow-hidden rounded-lg border border-border bg-surface align-middle"
+    >
+      <button
+        type="button"
+        title={title ?? `点击放大预览 ${label}`}
+        aria-label={`预览图片 ${label}`}
+        onClick={() =>
+          onOpenLightbox?.({
+            id: resolved.attachmentId ?? resolved.src,
+            name: resolved.fileName ?? label,
+            src: resolved.src,
+            downloadHref: canDownload ? resolved.downloadHref : undefined,
+            size: resolved.size,
+            caption: resolved.caption,
+          })
         }
-        onKeyDown?.(event);
-      };
-      return (
-        <a
-          {...props}
-          role="button"
-          tabIndex={0}
-          title={props.title ?? formatFileLinkTitle(classified)}
-          data-file-link={classified.path}
-          className={cn("console-link console-file-link-pill", className)}
-          onClick={handleFileActivate}
-          onKeyDown={handleFileKeyDown}
-        >
-          <FileCode2 aria-hidden="true" className="me-0.5 inline size-3 align-[-1.5px] opacity-80" />
-          <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
-        </a>
-      );
-    }
-
-    // Blocked, empty, or unhandled local link: render plain inline text instead of an empty `<a href="">`.
-    return <span className={className}>{children}</span>;
-  };
-}
-
-function createImageComponent(
-  mediaContext: MarkdownMediaContextValue | null,
-  onOpenLightbox: (item: LightboxImageItem) => void,
-): Components["img"] {
-  return function MarkdownImage({ node: _node, src, alt, title, className }) {
-    const insideLink = useContext(InsideMarkdownLinkContext);
-    const resolved = resolveMarkdownImageSource(typeof src === "string" ? src : undefined, mediaContext);
-    if (!resolved) {
-      return alt ? <span className="text-xs text-muted-foreground">[{alt}]</span> : null;
-    }
-    const label = alt?.trim() || resolved.fileName || "图片";
-    if (insideLink) {
-      return (
+        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      >
         <img
           src={resolved.src}
           alt={label}
-          title={title}
           loading="lazy"
           decoding="async"
-          data-testid="markdown-linked-image"
-          className={cn("my-1 inline-block max-h-[420px] w-auto max-w-full rounded-lg object-contain align-middle", className)}
+          className={cn("max-h-[420px] w-auto max-w-full object-contain transition-opacity group-hover:opacity-95", className)}
         />
-      );
-    }
-    const matchedMeta = resolved.attachmentId
-      ? mediaContext?.attachments?.find((a) => a.id === resolved.attachmentId)
-      : undefined;
-    const canDownload = Boolean(resolved.downloadHref && isSameOriginDownloadUrl(resolved.downloadHref));
-
-    return (
-      <span
-        data-testid="markdown-inline-image"
-        data-attachment-id={resolved.attachmentId}
-        className="group relative my-2 inline-flex max-w-full flex-col overflow-hidden rounded-lg border border-border bg-surface align-middle"
-      >
-        <button
-          type="button"
-          title={title ?? `点击放大预览 ${label}`}
-          aria-label={`预览图片 ${label}`}
-          onClick={() =>
-            onOpenLightbox({
-              id: resolved.attachmentId ?? resolved.src,
-              name: resolved.fileName ?? label,
-              src: resolved.src,
-              downloadHref: canDownload ? resolved.downloadHref : undefined,
-              size: resolved.size,
-              caption: resolved.caption,
-            })
-          }
-          className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          <img
-            src={resolved.src}
-            alt={label}
-            loading="lazy"
-            decoding="async"
-            className={cn("max-h-[420px] w-auto max-w-full object-contain transition-opacity group-hover:opacity-95", className)}
-          />
-        </button>
-        {(canDownload || (matchedMeta && mediaContext?.onReuseAttachment)) && (
-          <span className="flex items-center justify-between gap-2 border-t border-border bg-background px-3 py-1 text-xs text-muted-foreground">
-            <span className="min-w-0 truncate font-mono" title={resolved.fileName ?? label}>
-              {resolved.fileName ?? label}
-            </span>
-            <span className="flex shrink-0 items-center gap-1">
-              {matchedMeta && mediaContext?.onReuseAttachment && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  data-testid={`reuse-attachment-${matchedMeta.id}`}
-                  title="引用此图到输入框继续编辑"
-                  onClick={() => mediaContext.onReuseAttachment?.(matchedMeta)}
-                  className="h-6 px-2 text-xs"
-                >
-                  <ImagePlus aria-hidden="true" className="size-3" />
-                  <span>继续编辑</span>
-                </Button>
-              )}
-              {canDownload && resolved.downloadHref && (
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  title="下载原图"
-                  aria-label={`下载 ${resolved.fileName ?? label}`}
-                  className="size-6"
-                  render={<a href={resolved.downloadHref} download={resolved.fileName ?? label} />}
-                >
-                  <Download aria-hidden="true" className="size-3" />
-                </Button>
-              )}
-            </span>
+      </button>
+      {(canDownload || (matchedMeta && mediaContext?.onReuseAttachment)) && (
+        <span className="flex items-center justify-between gap-2 border-t border-border bg-background px-3 py-1 text-xs text-muted-foreground">
+          <span className="min-w-0 truncate font-mono" title={resolved.fileName ?? label}>
+            {resolved.fileName ?? label}
           </span>
-        )}
-      </span>
-    );
-  };
-}
+          <span className="flex shrink-0 items-center gap-1">
+            {matchedMeta && mediaContext?.onReuseAttachment && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                data-testid={`reuse-attachment-${matchedMeta.id}`}
+                title="引用此图到输入框继续编辑"
+                onClick={() => mediaContext.onReuseAttachment?.(matchedMeta)}
+                className="h-6 px-2 text-xs"
+              >
+                <ImagePlus aria-hidden="true" className="size-3" />
+                <span>继续编辑</span>
+              </Button>
+            )}
+            {canDownload && resolved.downloadHref && (
+              <Button
+                size="icon-xs"
+                variant="ghost"
+                title="下载原图"
+                aria-label={`下载 ${resolved.fileName ?? label}`}
+                className="size-6"
+                render={<a href={resolved.downloadHref} download={resolved.fileName ?? label} />}
+              >
+                <Download aria-hidden="true" className="size-3" />
+              </Button>
+            )}
+          </span>
+        </span>
+      )}
+    </span>
+  );
+};
+
+const STATIC_MARKDOWN_COMPONENTS: Components = {
+  ...BASE_MARKDOWN_COMPONENTS,
+  a: MarkdownAnchor,
+  img: MarkdownImage,
+};
 
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   content,
-  components,
   streaming,
 }: {
   content: string;
-  components: Components;
   streaming: boolean;
 }) {
   return (
@@ -817,7 +835,7 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         urlTransform={urlTransform}
-        components={components}
+        components={STATIC_MARKDOWN_COMPONENTS}
       >
         {content}
       </ReactMarkdown>
@@ -840,53 +858,57 @@ export const MarkdownContent = memo(function MarkdownContent({
   const mediaContext = useMarkdownMediaContext();
   const effectiveHandler = onOpenFileLink ?? contextHandler;
   const [lightboxImage, setLightboxImage] = useState<LightboxImageItem | null>(null);
+  // Lock block vs full-document mode on mount so streaming -> completed never switches tree shape
+  // and remounts completed blocks, while keeping historical static messages on single-pass rendering.
+  const [useBlockRendering] = useState(() => streaming);
 
-  const components = useMemo<Components>(
+  const renderContextValue = useMemo<MarkdownRenderContextValue>(
     () => ({
-      ...BASE_MARKDOWN_COMPONENTS,
-      a: createAnchorComponent(effectiveHandler, mediaContext, setLightboxImage),
-      img: createImageComponent(mediaContext, setLightboxImage),
+      onOpenFileLink: effectiveHandler,
+      mediaContext,
+      onOpenLightbox: setLightboxImage,
     }),
     [effectiveHandler, mediaContext],
   );
 
   const blocks = useMemo(
-    () => (streaming && !hasMarkdownReferenceContext(content) ? splitMarkdownBlocks(content) : null),
-    [content, streaming],
+    () => (useBlockRendering && !hasMarkdownReferenceContext(content) ? splitMarkdownBlocks(content) : null),
+    [content, useBlockRendering],
   );
 
   return (
-    <div className={cn("console-msg-rich text-base leading-6", streaming && "is-streaming", className)}>
-      {blocks ? (
-        blocks.map((block, idx) => (
-          <MemoMarkdownBlock
-            key={idx}
-            content={block}
-            components={components}
-            streaming={idx === blocks.length - 1}
-          />
-        ))
-      ) : (
-        <StreamingMarkdownContext.Provider value={false}>
-          <ReactMarkdown
-            remarkPlugins={REMARK_PLUGINS}
-            urlTransform={urlTransform}
-            components={components}
-          >
-            {content}
-          </ReactMarkdown>
-        </StreamingMarkdownContext.Provider>
-      )}
-      {streaming && content.trim().length > 0 && (
-        <span className="mgs-stream-cursor" aria-hidden="true" />
-      )}
-      <ImageLightbox
-        images={lightboxImage ? [lightboxImage] : []}
-        activeId={lightboxImage?.id ?? null}
-        onActiveIdChange={(id) => {
-          if (!id) setLightboxImage(null);
-        }}
-      />
-    </div>
+    <MarkdownRenderContext.Provider value={renderContextValue}>
+      <div className={cn("console-msg-rich text-base leading-6", streaming && "is-streaming", className)}>
+        {blocks ? (
+          blocks.map((block, idx) => (
+            <MemoMarkdownBlock
+              key={idx}
+              content={block}
+              streaming={streaming && idx === blocks.length - 1}
+            />
+          ))
+        ) : (
+          <StreamingMarkdownContext.Provider value={false}>
+            <ReactMarkdown
+              remarkPlugins={REMARK_PLUGINS}
+              urlTransform={urlTransform}
+              components={STATIC_MARKDOWN_COMPONENTS}
+            >
+              {content}
+            </ReactMarkdown>
+          </StreamingMarkdownContext.Provider>
+        )}
+        {streaming && content.trim().length > 0 && (
+          <span className="mgs-stream-cursor" aria-hidden="true" />
+        )}
+        <ImageLightbox
+          images={lightboxImage ? [lightboxImage] : []}
+          activeId={lightboxImage?.id ?? null}
+          onActiveIdChange={(id) => {
+            if (!id) setLightboxImage(null);
+          }}
+        />
+      </div>
+    </MarkdownRenderContext.Provider>
   );
 });

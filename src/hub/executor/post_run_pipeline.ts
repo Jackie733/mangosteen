@@ -309,7 +309,7 @@ export class PostRunPipeline {
             })
           ) {
             this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
             try {
               await this.deps.startRun({
                 ...opts,
@@ -338,7 +338,7 @@ export class PostRunPipeline {
           ) {
             await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey);
             this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
             await this.deps.startRun({
               ...opts,
               runnerOverride: target,
