@@ -44,6 +44,26 @@ function addRunUsage(acc: RunTokenUsage | undefined, next: RunTokenUsage): RunTo
   };
 }
 
+function parseAgyCommandExitCode(rawOutput: unknown): number | undefined {
+  let text = "";
+  if (typeof rawOutput === "string") {
+    text = rawOutput;
+  } else if (rawOutput && typeof rawOutput === "object") {
+    const rec = rawOutput as Record<string, unknown>;
+    if (typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode)) return Math.floor(rec.exitCode);
+    if (typeof rec.exit_code === "number" && Number.isFinite(rec.exit_code)) return Math.floor(rec.exit_code);
+    if (typeof rec.output === "string") text = rec.output;
+    else if (typeof rec.content === "string") text = rec.content;
+  }
+  if (!text) return undefined;
+  // Inspect only the leading header lines where AGY prints `Duration: ...` / `Command exited with code N.`
+  const head = text.slice(0, 320);
+  const match = /(?:^|\r?\n)Command exited with code (\d+)\.(?:\r?\n|$)/.exec(head);
+  if (!match?.[1]) return undefined;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 function classifyAgyStepCategory(stepType: string, toolName: string, rawIn: unknown): RunToolCategory {
   const inputTypeName =
     rawIn && typeof rawIn === "object" && !Array.isArray(rawIn)
@@ -304,8 +324,10 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
             displayParts.push(formatToolDisplay(toolName, summary));
           }
 
-          const isError = state === "ERROR" || Boolean(toolInfo.error);
-          const rawOutput = isError ? this.formatAgyToolError(toolInfo.error ?? toolInfo.output) : (toolInfo.output ?? su.content);
+          const rawErr = state === "ERROR" || Boolean(toolInfo.error);
+          const rawOutput = rawErr ? this.formatAgyToolError(toolInfo.error ?? toolInfo.output) : (toolInfo.output ?? su.content);
+          const parsedExitCode = category === "bash" ? parseAgyCommandExitCode(rawOutput) : undefined;
+          const isError = rawErr || (parsedExitCode !== undefined && parsedExitCode !== 0);
           const durationMs =
             typeof su.duration_seconds === "number" && Number.isFinite(su.duration_seconds) && su.duration_seconds >= 0
               ? Math.round(su.duration_seconds * 1000)
@@ -322,6 +344,7 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
               summary,
               rawOutput,
               isError,
+              ...(parsedExitCode !== undefined ? { exitCode: parsedExitCode } : {}),
               durationMs,
               files,
               mgsCommand,
@@ -397,7 +420,9 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
       }
       const cleanedMultiReply =
         this.rawReplySegmentsCount > 1 ? this.replyTracker.buildReply() : undefined;
-      const doneLine = sec ? `✓ 执行完成 (耗时 ${sec}s)\n` : "";
+      // AGY `--conversation` resume reports cumulative conversation wall-clock seconds rather than
+      // per-run duration; omit the misleading cumulative number on resumed runs.
+      const doneLine = !this.isResumed && sec ? `✓ 执行完成 (耗时 ${sec}s)\n` : "✓ 执行完成\n";
       return {
         events,
         displayText: reply ? `${reply}\n${doneLine}` : doneLine,

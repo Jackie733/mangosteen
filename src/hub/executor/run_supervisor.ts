@@ -14,6 +14,7 @@ import {
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot, isProcessAlive, readBoundedText, readJsonlTraceIncremental } from "../../core/fs.ts";
+import type { ReusableCheckResult } from "../../core/task_delivery.ts";
 import {
   MAX_RUN_LOG_BYTES,
   MAX_RUN_TRACE_BYTES,
@@ -22,6 +23,7 @@ import {
   type DriverCapabilities,
   type HarnessId,
   type ModelTarget,
+  type ProjectCheckCommand,
   type ProviderSessionCursor,
   type RunBillingMode,
   type RunDispatchReason,
@@ -40,6 +42,7 @@ import type { ResolvedModelPriceSpec } from "../pricing.ts";
 import { buildAgentGitGuardEnv, wrapSpawnWithOsSandbox } from "../sandbox_guard.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
 import type { HarnessInfo } from "../types.ts";
+import { AgentVerifiedCheckTracker } from "./check_reuse.ts";
 import {
   canonicalOrSelf,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -81,6 +84,8 @@ export interface LaunchRunInput {
   quotaPool: string;
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
+  /** Project `runOnAutoCheck` commands tracked for codeTreeHash-verified result reuse on coding runs. */
+  autoCheckCommands?: ProjectCheckCommand[];
 }
 
 export interface LaunchedRunContext {
@@ -98,6 +103,7 @@ export interface LaunchedRunContext {
     authoritativeTurnsCount: number | undefined;
     spawnErrorMsg: string | undefined;
   };
+  resolveReusableChecks: (finalCodeTreeHash: string | null) => Promise<Map<string, ReusableCheckResult>>;
   commitStartMetadata: () => Promise<void>;
 }
 
@@ -555,7 +561,9 @@ export class RunSupervisor {
     const sandboxed = wantsHubSandbox
       ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
           readOnly: true,
-          allowedWriteRoots: [taskDir(input.base, input.taskId)],
+          // Only Plan mode may write into taskDir (to update plan.md); read-only review/summarize
+          // runs must not be able to mutate task.json, handoff.md, or run artifacts.
+          allowedWriteRoots: isPlan ? [taskDir(input.base, input.taskId)] : [],
           readOnlyRoots: [
             ...new Set([
               ...(isPlan ? [input.base] : []),
@@ -693,6 +701,14 @@ export class RunSupervisor {
         initialRunRecord.childPid = child.pid;
       }
 
+      const checkReuseTracker =
+        !isGeneral &&
+        (input.action === "turn" || input.action === "heal") &&
+        input.autoCheckCommands &&
+        input.autoCheckCommands.length > 0
+          ? new AgentVerifiedCheckTracker(input.codeRoot, input.autoCheckCommands)
+          : null;
+
       const traceCollector = new RunTraceCollector({
         runId: input.runId,
         action: input.action,
@@ -704,6 +720,7 @@ export class RunSupervisor {
         modelSpec: input.modelSpec,
         onEvent: (ev) => {
           handle.traceEvents.push(ev);
+          checkReuseTracker?.observeEvent(ev as Pick<RunTraceEvent, "type"> & Record<string, unknown>);
           this.deps.emit({ type: "run.trace", root: input.base, taskId: input.taskId, runId: input.runId, event: ev });
         },
       });
@@ -874,6 +891,8 @@ export class RunSupervisor {
           authoritativeTurnsCount,
           spawnErrorMsg,
         }),
+        resolveReusableChecks: async (finalCodeTreeHash: string | null) =>
+          checkReuseTracker ? checkReuseTracker.resolveReusableForHash(finalCodeTreeHash) : new Map(),
         commitStartMetadata: async () => {
           if (initialRunRecord.childPid || input.consumeQueuedTurnId) {
             await finalizeRunStartCommit(input.base, input.taskId, input.runId, {

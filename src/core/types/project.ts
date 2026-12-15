@@ -56,6 +56,8 @@ export interface ProjectCheckCommand {
 
 export interface ProjectChecksConfig {
   commands: ProjectCheckCommand[];
+  /** Stop executing subsequent checks in a run after the first failed/timed-out check. */
+  failFast?: boolean;
 }
 
 export interface ProjectGitHubConfig {

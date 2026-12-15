@@ -7,6 +7,8 @@ import {
   type AttachmentMeta,
   type HandoffSectionMetric,
   type OutputLanguage,
+  type ProjectAutomationConfig,
+  type ProjectChecksConfig,
   type ProviderSessionCursor,
   type ReviewFinding,
   type ReviewReport,
@@ -26,7 +28,7 @@ import { clipHeadTailUtf8, sanitizeOutput } from "../core/validate.ts";
 import {
   buildHotBriefEntries,
   computePlanHash,
-  digestMessagesFairly,
+  digestMessagesFairlyWithMetrics,
   shouldInlinePlan,
   sliceMessagesAfterCompaction,
   type BuiltPromptSectionEntry,
@@ -104,17 +106,37 @@ function formatAttachments(projectRoot: string, taskId: string, attachments?: At
   return `### Attached Files\n${lines.join("\n")}`;
 }
 
-function formatRecentHistory(messages: TaskMessage[], afterMessageId?: string, maxChars = 12_000): string {
+function formatRecentHistoryWithMetrics(
+  messages: TaskMessage[],
+  afterMessageId?: string,
+  maxChars = 12_000,
+  opts: { maxMessages?: number; recencyPriority?: boolean } = {},
+): { text: string; truncated: boolean; rawBytes: number } {
   let slice: TaskMessage[];
+  let rotatedFallback = false;
   if (afterMessageId) {
     const idx = messages.findIndex((m) => m.id === afterMessageId);
     // Safe fallback if afterMessageId rotated out of MAX_TASK_MESSAGES: only take the last 6 messages.
-    slice = idx !== -1 ? messages.slice(idx + 1) : messages.slice(-6);
+    if (idx !== -1) {
+      slice = messages.slice(idx + 1);
+    } else {
+      slice = messages.slice(-6);
+      rotatedFallback = true;
+    }
   } else {
-    slice = messages.slice(-14);
+    slice = messages.slice(-(opts.maxMessages ?? 14));
   }
-  if (slice.length === 0) return "";
-  return digestMessagesFairly(slice, afterMessageId && messages.findIndex((m) => m.id === afterMessageId) === -1 ? Math.min(maxChars, 4_000) : maxChars);
+  if (slice.length === 0) return { text: "", truncated: false, rawBytes: 0 };
+  const budget = rotatedFallback ? Math.min(maxChars, 4_000) : maxChars;
+  const rawBytes = Buffer.byteLength(slice.map((m) => m.text).join("\n"), "utf8");
+  const digested = digestMessagesFairlyWithMetrics(slice, budget, {
+    recencyPriority: opts.recencyPriority ?? true,
+  });
+  return {
+    text: digested.text,
+    truncated: digested.truncated || rotatedFallback,
+    rawBytes,
+  };
 }
 
 function isUserRequest(message: TaskMessage): boolean {
@@ -132,6 +154,8 @@ function buildRolePrefix(input: {
   mode: "auto" | "plan";
   workspaceKind?: WorkspaceKind;
   outputLanguage?: OutputLanguage;
+  automation?: ProjectAutomationConfig;
+  checks?: ProjectChecksConfig;
 }): string {
   if (input.workspaceKind === "general") {
     if (input.mode === "plan") {
@@ -159,10 +183,27 @@ function buildRolePrefix(input: {
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
+  const autoCheckEnabled = input.automation?.autoCheck === true;
+  const autoCheckCmds = autoCheckEnabled
+    ? (input.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false)
+    : [];
+  const verificationLine =
+    autoCheckCmds.length > 0
+      ? [
+          `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly.`,
+          `- Platform Auto-Check is enabled: right after a code-changing turn ends, Mangosteen automatically runs ${autoCheckCmds
+            .map((c) => `\`${c.command}\`${c.matchPaths?.length ? ` (when matching ${c.matchPaths.join(", ")})` : ""}`)
+            .join(", ")}${
+            input.automation?.autoHeal !== false
+              ? " and feeds failures back automatically for repair"
+              : " (auto-heal is disabled, so failing checks stop for manual review)"
+          }. During iteration, run only targeted tests/checks directly affected by your edits (or checks not covered above); avoid redundantly re-running the full auto-check commands right before finishing.`,
+        ].join("\n")
+      : `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests.`;
   return [
     `You are working inside Mangosteen task \`${input.taskId}\` in an isolated workspace.`,
     `- Working directory: \`${input.codeRoot}\``,
-    `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests.`,
+    verificationLine,
     `- Never run \`git push\`, never modify branches outside this worktree, and never touch \`.git/\` metadata directly.`,
     `- ${languageDirective(input.outputLanguage)}`,
   ].join("\n");
@@ -187,6 +228,8 @@ export function buildTurnPromptWithMetrics(input: {
   attachments?: AttachmentMeta[];
   skillName?: string;
   outputLanguage?: OutputLanguage;
+  automation?: ProjectAutomationConfig;
+  checks?: ProjectChecksConfig;
   /** Exclude the just-appended user message from history delta when building prompt. */
   excludeMessageId?: string;
 }): BuiltPromptWithMetrics {
@@ -268,16 +311,17 @@ export function buildTurnPromptWithMetrics(input: {
     // 4. External conversation delta strictly after lastSyncedMessageId & compactedUpToMessageId.
     const postCompact = sliceMessagesAfterCompaction(priorMessages, input.task.compactedUpToMessageId);
     const afterId = input.lastSyncedMessageId ?? cursor?.lastSyncedMessageId;
-    const delta = formatRecentHistory(postCompact, afterId, 6_000);
-    if (delta) {
+    const delta = formatRecentHistoryWithMetrics(postCompact, afterId, 12_000, { recencyPriority: true });
+    if (delta.text) {
       entries.push(
-        makeSectionEntry("conversation_delta", "新增对话增量", 4, `### New Conversation Context Since Your Last Turn\n${delta}`, {
-          truncated: delta.length >= 5_900,
+        makeSectionEntry("conversation_delta", "新增对话增量", 4, `### New Conversation Context Since Your Last Turn\n${delta.text}`, {
+          rawBytes: delta.rawBytes,
+          truncated: delta.truncated,
         }),
       );
     }
   } else {
-    // first_run / fresh_handoff: static role prefix + thin Hot Brief (~1.5KB-3KB).
+    // first_run / fresh_handoff: static role prefix + Hot Brief.
     entries.push(
       makeSectionEntry(
         "role_prefix",
@@ -290,6 +334,8 @@ export function buildTurnPromptWithMetrics(input: {
           mode: input.mode,
           workspaceKind: input.workspaceKind,
           outputLanguage: input.outputLanguage,
+          automation: input.automation,
+          checks: input.checks,
         }),
       ),
     );
@@ -441,7 +487,7 @@ export function buildReviewPromptWithMetrics(input: {
   outputLanguage?: OutputLanguage;
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const diffClipped = clipHeadTailUtf8(input.diffText || "(no diff)", 24_000, 12_000);
+  const diffClipped = clipHeadTailUtf8(input.diffText || "(no diff)", 36_000, 16_000);
   const userRequests = input.task.messages.filter(isUserRequest);
   const originalRequest = userRequests[0];
   const recentRequests = userRequests
@@ -666,7 +712,7 @@ export function parseReviewReportFromReply(input: {
   };
 }
 
-export function buildDeliverySummaryPrompt(input: {
+export function buildDeliverySummaryPromptWithMetrics(input: {
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -677,72 +723,148 @@ export function buildDeliverySummaryPrompt(input: {
   codeTreeHash: string | null;
   recentCommitSubjects?: string[];
   outputLanguage?: OutputLanguage;
-}): string {
+}): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const clippedDiff = clipHeadTailUtf8(input.diffText || "(no diff)", 24_000, 12_000).text;
-  const sections: string[] = [
-    [
-      `You are drafting the final **delivery commit text** for Mangosteen task \`${input.task.id}\`.`,
-      `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files).`,
-      `- The Diff below is the sole source of truth: describe only changes actually present in it. Never claim changes that are not in the Diff.`,
-      `- The task title and conversation are weak background hints only. NEVER copy the first user message (it is the original request, often phrased as an instruction) as the subject.`,
-      `- ${languageDirective(input.outputLanguage)}`,
-    ].join("\n"),
+  const diffClipped = clipHeadTailUtf8(input.diffText || "(no diff)", 36_000, 16_000);
+  const entries: BuiltPromptSectionEntry[] = [
+    makeSectionEntry(
+      "delivery_role",
+      "交付摘要指令",
+      0,
+      [
+        `You are drafting the final **delivery commit text** for Mangosteen task \`${input.task.id}\`.`,
+        `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files).`,
+        `- The Diff below is the sole source of truth: describe only changes actually present in it. Never claim changes that are not in the Diff.`,
+        `- The task title and conversation are weak background hints only. NEVER copy the first user message (it is the original request, often phrased as an instruction) as the subject.`,
+        `- ${languageDirective(input.outputLanguage)}`,
+      ].join("\n"),
+    ),
+    makeSectionEntry(
+      "task_title",
+      "任务标题（弱参考）",
+      1,
+      `### Task Title (weak hint only, do not copy verbatim)\n${input.task.title}`,
+    ),
   ];
 
-  sections.push(`### Task Title (weak hint only, do not copy verbatim)\n${input.task.title}`);
-
-  const history = formatRecentHistory(input.task.messages, undefined, 6000);
-  if (history) sections.push(`### Background Conversation (weak hint)\n${history}`);
+  const history = formatRecentHistoryWithMetrics(input.task.messages, undefined, 2_400, {
+    maxMessages: 4,
+    recencyPriority: true,
+  });
+  if (history.text) {
+    entries.push(
+      makeSectionEntry(
+        "background_conversation",
+        "近期对话背景（弱参考）",
+        2,
+        `### Background Conversation (weak hint)\n${history.text}`,
+        { rawBytes: history.rawBytes, truncated: history.truncated },
+      ),
+    );
+  }
   if (planContent?.trim()) {
-    sections.push(`### Task Plan\n${clipHeadTailUtf8(planContent.trim(), 4000, 1500).text}`);
+    const planClipped = clipHeadTailUtf8(planContent.trim(), 4000, 1500);
+    entries.push(
+      makeSectionEntry("plan", "技术方案 (plan.md)", 3, `### Task Plan\n${planClipped.text}`, {
+        rawBytes: Buffer.byteLength(planContent.trim(), "utf8"),
+        truncated: planClipped.truncated,
+      }),
+    );
   }
 
   const checks = input.task.latestChecks;
   if (input.codeTreeHash && checks?.codeTreeHash === input.codeTreeHash) {
-    sections.push(
-      `### Checks on This Code Snapshot (name/pass-fail only; do not invent commands)\n${checks.results.map((r) => `- ${r.name}: ${r.passed ? "passed" : "failed"}`).join("\n")}`,
+    entries.push(
+      makeSectionEntry(
+        "checks_snapshot",
+        "当前快照 Checks 结果",
+        4,
+        `### Checks on This Code Snapshot (name/pass-fail only; do not invent commands)\n${checks.results
+          .map((r) => `- ${r.name}: ${r.skipped ? "skipped" : r.cancelled ? "cancelled" : r.timedOut ? "timed_out" : r.passed ? "passed" : "failed"}`)
+          .join("\n")}`,
+      ),
     );
   }
   const review = input.task.latestReview;
   if (input.codeTreeHash && review?.reviewedCodeTreeHash === input.codeTreeHash) {
-    sections.push(`### Review on This Code Snapshot\n- verdict: ${review.verdict}${review.summary ? ` — ${review.summary}` : ""}`);
+    entries.push(
+      makeSectionEntry(
+        "review_snapshot",
+        "当前快照审查结论",
+        5,
+        `### Review on This Code Snapshot\n- verdict: ${review.verdict}${review.summary ? ` — ${review.summary}` : ""}`,
+      ),
+    );
   }
 
   const statsLine = input.diffStats
     ? `\n\nDiff stats: ${input.diffStats.filesChanged} file(s), +${input.diffStats.additions}/-${input.diffStats.deletions}`
     : "";
-  sections.push(
-    `### Changed Files (${input.changedFiles.length})${statsLine}\n${input.changedFiles.slice(0, 60).map((f) => `- \`${f}\``).join("\n") || "(none)"}`,
+  entries.push(
+    makeSectionEntry(
+      "changed_files",
+      `变更文件清单 (${input.changedFiles.length})`,
+      6,
+      `### Changed Files (${input.changedFiles.length})${statsLine}\n${input.changedFiles.slice(0, 60).map((f) => `- \`${f}\``).join("\n") || "(none)"}`,
+      { truncated: input.changedFiles.length > 60 },
+    ),
   );
 
   const samples = (input.recentCommitSubjects ?? []).filter((s) => s.trim()).slice(0, 20);
   if (samples.length > 0) {
-    sections.push(
-      `### Recent Commit Subjects on the Target Branch (style samples)\n${samples.map((s) => `- ${s}`).join("\n")}\n\nIdentify the dominant style (e.g. Conventional Commits vs plain sentences). If the samples are mixed or too few, default to a concise Conventional Commits subject.`,
+    entries.push(
+      makeSectionEntry(
+        "commit_style_samples",
+        "目标分支提交风格参考",
+        7,
+        `### Recent Commit Subjects on the Target Branch (style samples)\n${samples.map((s) => `- ${s}`).join("\n")}\n\nIdentify the dominant style (e.g. Conventional Commits vs plain sentences). If the samples are mixed or too few, default to a concise Conventional Commits subject.`,
+      ),
     );
   }
 
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
-  sections.push(`### Worktree Diff${baseline}\n\`\`\`diff\n${clippedDiff}\n\`\`\``);
-  sections.push(
-    [
-      "### Output Format",
-      "Reply with ONLY a fenced `mangosteen-delivery` JSON block (no prose outside the fence):",
-      "```mangosteen-delivery",
-      JSON.stringify(
-        {
-          subject: "One-line commit subject describing the delivered result (not the original request)",
-          body: "- One bullet per notable change (max 8)\n- …",
-        },
-        null,
-        2,
-      ),
-      "```",
-    ].join("\n"),
+  const truncationNote = diffClipped.truncated
+    ? "\n> Note: middle diff hunks were omitted due to prompt size budget; use Changed Files and visible hunks accurately without inventing unseen details.\n"
+    : "";
+  entries.push(
+    makeSectionEntry(
+      "worktree_diff",
+      "Worktree Diff",
+      8,
+      `### Worktree Diff${baseline}${truncationNote}\n\`\`\`diff\n${diffClipped.text}\n\`\`\``,
+      {
+        rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
+        truncated: diffClipped.truncated,
+      },
+    ),
+  );
+  entries.push(
+    makeSectionEntry(
+      "output_format",
+      "输出格式约束",
+      9,
+      [
+        "### Output Format",
+        "Reply with ONLY a fenced `mangosteen-delivery` JSON block (no prose outside the fence):",
+        "```mangosteen-delivery",
+        JSON.stringify(
+          {
+            subject: "One-line commit subject describing the delivered result (not the original request)",
+            body: "- One bullet per notable change (max 8)\n- …",
+          },
+          null,
+          2,
+        ),
+        "```",
+      ].join("\n"),
+    ),
   );
 
-  return sections.join("\n\n");
+  return finalizePromptSections(entries);
+}
+
+export function buildDeliverySummaryPrompt(input: Parameters<typeof buildDeliverySummaryPromptWithMetrics>[0]): string {
+  return buildDeliverySummaryPromptWithMetrics(input).prompt;
 }
 
 function normalizeDeliverySubject(raw: string): string {

@@ -373,7 +373,10 @@ export function buildHarnessCommand(
       const resolvedModel = selection.model;
       const resolvedEffort = selection.reasoningEffort;
 
-      const modeFlags = usePlanMode ? ["--mode", "plan"] : [];
+      // AGY ignores `--mode plan` with a warning whenever `--disable-slash-commands` is active;
+      // read-only review/summarize runs are already enforced by the Hub's mandatory OS sandbox.
+      const allowPlanModeFlag = usePlanMode && !isolationFlags.includes("--disable-slash-commands");
+      const modeFlags = allowPlanModeFlag ? ["--mode", "plan"] : [];
       const permissionFlags = usePlanMode ? [] : ["--dangerously-skip-permissions"];
       const addDirFlags: string[] = [];
       for (const dir of Array.from(new Set(ctx.extraDirs ?? []))) {
@@ -396,7 +399,7 @@ export function buildHarnessCommand(
       return {
         command: bin,
         args,
-        displayCommand: `${bin} -p${structuredJson ? " --output-format stream-json" : ""}${usePlanMode ? " --mode plan" : ""} (model=${resolvedModel})`,
+        displayCommand: `${bin} -p${structuredJson ? " --output-format stream-json" : ""}${allowPlanModeFlag ? " --mode plan" : ""}${effectiveSessionId ? ` --conversation ${effectiveSessionId}` : ""} (model=${resolvedModel}${resolvedEffort ? `, effort=${resolvedEffort}` : ""})`,
       };
     }
 

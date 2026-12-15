@@ -20,6 +20,7 @@ import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
 import { resolveEffectiveOutputLanguage } from "../core/language.ts";
 import {
+  DEFAULT_PROJECT_AUTOMATION,
   MAX_HANDOFF_BYTES,
   type AgentAction,
   type AttachmentMeta,
@@ -64,7 +65,7 @@ import { HarnessCatalog } from "./harness_catalog.ts";
 import { isHarnessDisabled } from "./model_visibility.ts";
 import { resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
-  buildDeliverySummaryPrompt,
+  buildDeliverySummaryPromptWithMetrics,
   buildHealPrompt,
   buildHealPromptWithMetrics,
   buildReviewPromptWithMetrics,
@@ -389,6 +390,8 @@ export class HubExecutor {
       workspace,
       externalCodeChanges,
       outputLanguage,
+      automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
+      checks: projectMeta.checks,
     });
 
     const handoffFile = taskHandoffPath(base, taskId);
@@ -518,7 +521,7 @@ export class HubExecutor {
         diffRes.baseBranch ?? "HEAD",
         20,
       ).catch(() => []);
-      prompt = buildDeliverySummaryPrompt({
+      const builtDelivery = buildDeliverySummaryPromptWithMetrics({
         projectRoot: base,
         codeRoot,
         task,
@@ -530,18 +533,9 @@ export class HubExecutor {
         recentCommitSubjects,
         outputLanguage,
       });
-      const bytes = Buffer.byteLength(prompt, "utf8");
-      promptSections = [
-        {
-          key: "delivery_summary",
-          label: "交付摘要上下文",
-          priority: 1,
-          rawBytes: bytes,
-          finalBytes: bytes,
-          estTokens: Math.ceil(bytes / 4),
-          truncated: false,
-        },
-      ];
+      prompt = builtDelivery.prompt;
+      promptSections = builtDelivery.sections;
+      truncatedSections = builtDelivery.truncatedSections;
     } else if (opts.action === "review") {
       const diffRes = await getTaskDiff(base, opts.taskId);
       codeTreeBefore = diffRes.observation.fingerprint;
@@ -630,6 +624,8 @@ export class HubExecutor {
         attachments: opts.attachments,
         skillName: opts.skillName,
         outputLanguage,
+        automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
+        checks: projectMeta.checks,
         excludeMessageId: opts.userMessageId,
       });
       prompt = builtTurn.prompt;
@@ -649,6 +645,8 @@ export class HubExecutor {
           attachments: opts.attachments,
           skillName: opts.skillName,
           outputLanguage,
+          automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
+          checks: projectMeta.checks,
           excludeMessageId: opts.userMessageId,
         });
       }
@@ -732,6 +730,12 @@ export class HubExecutor {
         })
       : undefined;
 
+    const effectiveAutomation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
+    const autoCheckCommands =
+      !isGeneral && effectiveAutomation.autoCheck
+        ? (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false)
+        : [];
+
     const launched = await this.supervisor.launchRun({
       base,
       taskId: opts.taskId,
@@ -760,6 +764,7 @@ export class HubExecutor {
       quotaPool: quotaInfo.quotaPool,
       billingMode: quotaInfo.billingMode,
       modelSpec,
+      autoCheckCommands,
     });
 
     this.pipeline.attach({

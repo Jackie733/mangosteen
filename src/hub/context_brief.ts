@@ -19,9 +19,10 @@ export const PLAN_INLINE_MAX_LINES = 120;
 export const PLAN_INLINE_MAX_CHARS = 4_000;
 export const PLAN_OUTLINE_MAX_CHARS = 600;
 
-export const LIVING_HANDOFF_MAX_BYTES = 16 * 1024;
+export const LIVING_HANDOFF_MAX_BYTES = 48 * 1024;
+export const LIVING_HANDOFF_DIGEST_BUDGET_CHARS = 24_000;
 export const HOT_BRIEF_RECENT_MESSAGES = 4;
-export const HOT_BRIEF_RECENT_BUDGET_CHARS = 2_400;
+export const HOT_BRIEF_RECENT_BUDGET_CHARS = 16_000;
 export const COMPACT_SUMMARY_BUDGET_CHARS = 4_000;
 export const MAX_MODIFIED_FILES_LISTED = 25;
 const MAX_COMPACTED_MODIFIED_FILES = 80;
@@ -139,10 +140,74 @@ export function sliceMessagesAfterCompaction(
 }
 
 /**
- * Formats a sequence of messages under a strict total character budget using max-min-fair allocation.
+ * Recency-weighted budget allocator: protects the newest 1-2 turns from being
+ * gutted by older long replies while still reserving a minimum slice for earlier turns.
  */
-export function digestMessagesFairly(messages: readonly TaskMessage[], budgetChars: number): string {
-  if (messages.length === 0 || budgetChars <= 0) return "";
+export function recencyWeightedAllocations(sizes: readonly number[], budget: number): number[] {
+  const n = sizes.length;
+  if (n === 0 || budget <= 0) return Array.from<number>({ length: n }).fill(0);
+  const totalRaw = sizes.reduce((a, b) => a + b, 0);
+  if (totalRaw <= budget) return [...sizes];
+  if (n === 1) return [Math.min(sizes[0]!, budget)];
+
+  const allocations = Array.from<number>({ length: n }).fill(0);
+  const priorityCount = Math.min(2, n);
+  const earlierCount = n - priorityCount;
+  const earlierFloor = earlierCount * MIN_FAIR_MSG_CHARS;
+  const priorityCap = Math.max(
+    priorityCount * MIN_FAIR_MSG_CHARS,
+    Math.min(budget - Math.min(earlierFloor, Math.floor(budget * 0.25)), Math.floor(budget * 0.78)),
+  );
+
+  // Reserve a guaranteed slice for the second-to-last message (typically the user request
+  // corresponding to the final assistant reply) BEFORE letting the newest reply consume the
+  // remainder of priorityCap, so a huge final reply can never starve its preceding turn.
+  const secondLastIdx = n - 2;
+  const lastIdx = n - 1;
+  const secondLastShare = Math.min(
+    sizes[secondLastIdx]!,
+    Math.max(MIN_FAIR_MSG_CHARS, Math.floor(priorityCap * 0.3)),
+  );
+  const lastShare = Math.min(sizes[lastIdx]!, Math.max(0, priorityCap - secondLastShare));
+  const unusedPriority = Math.max(0, priorityCap - secondLastShare - lastShare);
+  const secondLastFinal = Math.min(sizes[secondLastIdx]!, secondLastShare + unusedPriority);
+
+  allocations[secondLastIdx] = secondLastFinal;
+  allocations[lastIdx] = lastShare;
+
+  const usedByPriority = secondLastFinal + lastShare;
+  const remainingForEarlier = Math.max(0, budget - usedByPriority);
+  if (earlierCount > 0) {
+    const earlierAlloc = maxMinFairAllocations(sizes.slice(0, earlierCount), remainingForEarlier);
+    for (let i = 0; i < earlierCount; i++) {
+      allocations[i] = earlierAlloc[i]!;
+    }
+  }
+
+  // Redistribute any unused earlier budget back to still-truncated newest turns.
+  let leftover = budget - allocations.reduce((a, b) => a + b, 0);
+  for (let i = n - 1; i >= 0 && leftover > 0; i--) {
+    const deficit = sizes[i]! - allocations[i]!;
+    if (deficit > 0) {
+      const add = Math.min(deficit, leftover);
+      allocations[i] = allocations[i]! + add;
+      leftover -= add;
+    }
+  }
+  return allocations;
+}
+
+/**
+ * Formats a sequence of messages under a strict total character budget, reporting
+ * exact truncation status. Supports optional recency priority so the latest turns
+ * are preserved intact during cross-model handoffs.
+ */
+export function digestMessagesFairlyWithMetrics(
+  messages: readonly TaskMessage[],
+  budgetChars: number,
+  opts: { recencyPriority?: boolean } = {},
+): { text: string; truncated: boolean } {
+  if (messages.length === 0 || budgetChars <= 0) return { text: "", truncated: false };
   const formatted = messages.map((m) => {
     const body = m.text.trim();
     const stepHint =
@@ -153,14 +218,17 @@ export function digestMessagesFairly(messages: readonly TaskMessage[], budgetCha
   });
   const sizes = formatted.map((s) => s.length);
   const totalRaw = sizes.reduce((a, b) => a + b, 0);
-  if (totalRaw <= budgetChars) {
-    return formatted.join("\n\n---\n\n");
+  const separatorReserve = Math.max(0, (messages.length - 1) * 7);
+  if (totalRaw + separatorReserve <= budgetChars) {
+    return { text: formatted.join("\n\n---\n\n"), truncated: false };
   }
 
-  const separatorReserve = Math.max(0, (messages.length - 1) * 7);
   const bodyBudget = Math.max(MIN_FAIR_MSG_CHARS, budgetChars - separatorReserve);
-  const allocations = maxMinFairAllocations(sizes, bodyBudget);
+  const allocations = opts.recencyPriority
+    ? recencyWeightedAllocations(sizes, bodyBudget)
+    : maxMinFairAllocations(sizes, bodyBudget);
   const parts: string[] = [];
+  let truncated = false;
 
   for (let i = 0; i < formatted.length; i++) {
     const raw = formatted[i]!;
@@ -168,14 +236,23 @@ export function digestMessagesFairly(messages: readonly TaskMessage[], budgetCha
     if (alloc >= raw.length) {
       parts.push(raw);
     } else if (alloc < MIN_FAIR_MSG_CHARS) {
+      truncated = true;
       parts.push(`**${speakerLabelForMessage(messages[i]!)}**: [omitted, ${raw.length} chars]`);
     } else {
+      truncated = true;
       const head = Math.floor(alloc * 0.65);
       const tail = Math.max(24, alloc - head - 20);
       parts.push(`${raw.slice(0, head)}\n…[truncated]…\n${raw.slice(-tail)}`);
     }
   }
-  return parts.join("\n\n---\n\n");
+  return { text: parts.join("\n\n---\n\n"), truncated };
+}
+
+/**
+ * Formats a sequence of messages under a strict total character budget using max-min-fair allocation.
+ */
+export function digestMessagesFairly(messages: readonly TaskMessage[], budgetChars: number): string {
+  return digestMessagesFairlyWithMetrics(messages, budgetChars).text;
 }
 
 function normalizeTrackedPath(rawPath: string): string | null {
@@ -536,21 +613,31 @@ export function buildLivingHandoffMarkdown(input: {
     );
   }
 
-  if (task.latestReview && (task.latestReview.findings?.length ?? 0) > 0) {
-    const details = task.latestReview.findings!
+  const review = task.latestReview;
+  const reviewStale = Boolean(
+    review &&
+      input.workspace?.codeTreeHash &&
+      review.reviewedCodeTreeHash &&
+      input.workspace.codeTreeHash !== review.reviewedCodeTreeHash,
+  );
+  if (review && !reviewStale && (review.findings?.length ?? 0) > 0) {
+    const details = review.findings!
       .slice(0, 10)
       .map(
         (f) =>
           `- **[${f.severity}] ${f.title}**${f.files?.length ? ` (${f.files.join(", ")})` : ""}${f.detail ? `: ${f.detail.slice(0, 300)}` : ""}`,
       )
       .join("\n");
-    sections.push(`## Latest Review Findings (${task.latestReview.verdict})\n${details}`);
+    sections.push(`## Latest Review Findings (${review.verdict})\n${details}`);
   }
 
   const postCompaction = sliceMessagesAfterCompaction(nonCompactMessages, task.compactedUpToMessageId);
   const digestList = original ? postCompaction.filter((m) => m.id !== original.id) : postCompaction;
   if (digestList.length > 0) {
-    sections.push(`## Conversation Digest (Post-Compaction)\n${digestMessagesFairly(digestList, 6_000)}`);
+    const digest = digestMessagesFairlyWithMetrics(digestList, LIVING_HANDOFF_DIGEST_BUDGET_CHARS, {
+      recencyPriority: true,
+    });
+    sections.push(`## Conversation Digest (Post-Compaction)\n${digest.text}`);
   }
 
   return clipHeadTailUtf8(sections.join("\n\n"), LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
@@ -662,9 +749,11 @@ export function buildHotBriefEntries(input: {
     if (recentSlice.length > 0) {
       const rawRecent = recentSlice.map((m) => m.text).join("\n");
       rawPriorBytes += Buffer.byteLength(rawRecent, "utf8");
-      const digested = digestMessagesFairly(recentSlice, HOT_BRIEF_RECENT_BUDGET_CHARS);
-      if (rawRecent.length > HOT_BRIEF_RECENT_BUDGET_CHARS) truncated = true;
-      priorLines.push(`#### Recent Turns\n${digested}`);
+      const digested = digestMessagesFairlyWithMetrics(recentSlice, HOT_BRIEF_RECENT_BUDGET_CHARS, {
+        recencyPriority: true,
+      });
+      if (digested.truncated) truncated = true;
+      priorLines.push(`#### Recent Turns\n${digested.text}`);
     }
     if (priorLines.length > 0) {
       const text = `### Prior Context\n${priorLines.join("\n\n")}`;

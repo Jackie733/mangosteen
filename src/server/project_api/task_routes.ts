@@ -508,6 +508,9 @@ export async function handleTaskRoutes(
     if (method === "POST") {
       const body = await readBody<{ cols?: number; rows?: number; reuseExisting?: boolean }>(req);
       const state = readTaskState(base, taskId);
+      if (state.status === "closed") {
+        throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再打开工作区终端");
+      }
       const cwd = state.worktree.enabled
         ? (await ensureTaskWorktreeMounted(base, taskId)).codeRoot
         : resolveTaskCodeRoot(base, state.worktree, taskId, { createScratch: true });

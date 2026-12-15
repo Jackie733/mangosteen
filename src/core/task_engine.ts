@@ -147,7 +147,10 @@ export async function initProject(
       privacyMode,
       ...(input.outputLanguage ? { outputLanguage: input.outputLanguage } : {}),
       automation: input.automation ?? DEFAULT_PROJECT_AUTOMATION,
-      checks: { commands: detectedChecks },
+      checks: {
+        commands: detectedChecks,
+        ...(input.checks?.failFast !== undefined ? { failFast: input.checks.failFast } : {}),
+      },
       worktree: {
         enabled: true,
         autoCleanupIdleHours: 24,

@@ -73,6 +73,28 @@ export class TurnDispatcher {
         postSystemMessage: true,
         signal: controller.signal,
       });
+      try {
+        const latestState = readTaskState(base, taskId);
+        const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+        atomicWriteFile(
+          taskHandoffPath(base, taskId),
+          buildLivingHandoffMarkdown({
+            projectRoot: base,
+            task: latestState,
+            workspace: insp
+              ? {
+                  branch: insp.branch,
+                  baseBranch: latestState.worktree.baseBranch,
+                  diffStats: insp.diffStats,
+                  changedFiles: insp.changedFiles,
+                  codeTreeHash: insp.codeTreeHash,
+                }
+              : undefined,
+          }),
+        );
+      } catch {
+        // Best-effort handoff refresh after /check.
+      }
       return { snapshot, cancelled: controller.signal.aborted || snapshot.results.some((r) => r.cancelled) };
     } finally {
       this.deps.supervisor.endPipelineCancellationScope(key, controller);

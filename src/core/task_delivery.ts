@@ -16,6 +16,7 @@ import { isGeneralWorkspace, isGeneralWorkspaceMeta } from "./general_workspace.
 import {
   createEmptyGitObservation,
   getGitRemoteUrl,
+  inspectMergeTreeConflict,
   isBranchContentLanded,
   observeCommitChanges,
   observeGitChanges,
@@ -230,7 +231,12 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
   }
   const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: true });
   const hasActiveWorktree = inspection.exists;
-  const usesLiveWorkingTree = hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed");
+  // Prefer historical delivered commit only when a closed+delivered task has NO unsaved work
+  // in an active worktree (e.g. cleaned-up worktree or clean/resurrected worktree); if the user
+  // created a PR, edited further, and closed with "keep worktree", preserve the live worktree diff.
+  const usesLiveWorkingTree =
+    !(state.status === "closed" && Boolean(state.delivery) && !inspection.hasUnsavedWork) &&
+    (hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed"));
 
   let observation: GitObservation;
   let diffStats: TaskDiffStats;
@@ -323,7 +329,9 @@ export async function serveTaskDiffImage(
   const state = readTaskState(base, taskId);
   const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
   const hasActiveWorktree = inspection.exists;
-  const usesLiveWorkingTree = hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed");
+  const usesLiveWorkingTree =
+    !(state.status === "closed" && Boolean(state.delivery) && !inspection.hasUnsavedWork) &&
+    (hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed"));
 
   if (usesLiveWorkingTree) {
     let liveRel = validated.relPath;
@@ -519,6 +527,13 @@ export interface TaskCheckStartInfo {
   command: string;
 }
 
+export interface ReusableCheckResult {
+  codeTreeHash: string;
+  durationMs: number;
+  output: string;
+  ranAt: number;
+}
+
 export async function runTaskChecks(
   projectRoot: string,
   taskId: string,
@@ -528,6 +543,8 @@ export async function runTaskChecks(
     postSystemMessage?: boolean;
     onCheckStart?: (info: TaskCheckStartInfo) => void;
     signal?: AbortSignal;
+    /** Optional check results verified during the coding run, reused ONLY when codeTreeHash matches identically. */
+    reusableResults?: ReadonlyMap<string, ReusableCheckResult>;
   } = {},
 ): Promise<TaskChecksSnapshot> {
   const base = canonicalRoot(projectRoot);
@@ -563,7 +580,18 @@ export async function runTaskChecks(
   };
 
   let commandsToExecute = await evaluateCommands();
-  const hasRunnableCommand = commandsToExecute.some((item) => !item.skip);
+  const failFast = projectMeta.checks?.failFast === true;
+  const allowReuse = opts.onlyAutoCheck === true && !forceAllSelected && Boolean(opts.reusableResults && opts.reusableResults.size > 0);
+  const preSnap = allowReuse ? await observeGitSnapshot(codeRoot).catch(() => null) : null;
+  const preHash = preSnap?.fingerprint ?? null;
+  const hasCommandNeedingExec = commandsToExecute.some((item) => {
+    if (item.skip) return false;
+    if (allowReuse && preHash) {
+      const reused = opts.reusableResults?.get(item.cmd.id);
+      if (reused && reused.codeTreeHash === preHash) return false;
+    }
+    return true;
+  });
   let codeTreeHash: string | null = null;
 
   const runSelectedCommands = async (refreshSnapshot: boolean) => {
@@ -572,6 +600,7 @@ export async function runTaskChecks(
     }
     const gitSnap = await observeGitSnapshot(codeRoot);
     codeTreeHash = gitSnap?.fingerprint ?? null;
+    let priorFailed = false;
 
     for (const { cmd, skip } of commandsToExecute) {
       const resultId = `${snapId}-${cmd.id}`;
@@ -619,12 +648,61 @@ export async function runTaskChecks(
         });
         continue;
       }
+      if (failFast && priorFailed) {
+        const skipReason = "前置检查未通过";
+        const skipText = "已跳过：前置检查未通过（failFast 已短路后续检查）";
+        atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${skipText}\n`);
+        results.push({
+          id: resultId,
+          checkId: cmd.id,
+          name: cmd.name,
+          command: cmd.command,
+          passed: true,
+          outcome: "skipped",
+          skipped: true,
+          skipReason,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 0,
+          outputPreview: skipText,
+          logPath: logRelPath,
+          ranAt: Date.now(),
+        });
+        continue;
+      }
+      const reused = allowReuse && codeTreeHash ? opts.reusableResults?.get(cmd.id) : undefined;
+      if (reused && reused.codeTreeHash === codeTreeHash) {
+        const header = `[mangosteen] 复用本轮执行中在同一代码快照（${codeTreeHash.slice(0, 10)}）上通过的检查结果\n`;
+        const fullLog = reused.output ? `${header}\n${reused.output}` : header;
+        const sanitized = sanitizeOutput(fullLog, MAX_CHECK_LOG_BYTES).text;
+        atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
+        const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
+        results.push({
+          id: resultId,
+          checkId: cmd.id,
+          name: cmd.name,
+          command: cmd.command,
+          passed: true,
+          outcome: "passed",
+          reusedFromRun: true,
+          exitCode: 0,
+          timedOut: false,
+          durationMs: reused.durationMs,
+          outputPreview: preview,
+          logPath: logRelPath,
+          ranAt: reused.ranAt,
+        });
+        continue;
+      }
       opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
       const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
       const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
       atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
       const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
       const passed = !res.cancelled && !res.timedOut && res.exitCode === 0;
+      if (!passed && !res.cancelled) {
+        priorFailed = true;
+      }
       results.push({
         id: resultId,
         checkId: cmd.id,
@@ -643,7 +721,7 @@ export async function runTaskChecks(
     }
   };
 
-  if (hasRunnableCommand) {
+  if (hasCommandNeedingExec) {
     const slotRan = await withGlobalCheckSlot(
       () => opts.onCheckStart?.({ id: "__queue__", name: "等待检查槽位", command: "" }),
       () => runSelectedCommands(true),
@@ -697,7 +775,13 @@ export async function runTaskChecks(
               : r.cancelled
                 ? `- ⊘ **${r.name}** (\`${r.command}\`) · 已手动停止`
                 : `- ${r.passed ? "✓" : "✗"} **${r.name}** (\`${r.command}\`) · ${(r.durationMs / 1000).toFixed(1)}s${
-                    r.passed ? "" : r.timedOut ? "（超时）" : `（退出码 ${r.exitCode ?? "?"}）`
+                    r.passed
+                      ? r.reusedFromRun
+                        ? "（复用本轮验证）"
+                        : ""
+                      : r.timedOut
+                        ? "（超时）"
+                        : `（退出码 ${r.exitCode ?? "?"}）`
                   }`,
           );
     await appendTaskMessage(base, taskId, {
@@ -752,28 +836,61 @@ export async function mergeTaskToMain(
   // Commit any unstaged edits in the worktree first.
   await commitTaskWipCheckpoint(base, taskId, "final");
 
-  const wtInspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+  let wtInspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
   if (wtInspection.aheadCommits === 0 && !wtInspection.dirty) {
     throw new MangosteenError("invalid_input", "当前沙箱相对主干没有代码改动可合入");
   }
 
-  // Keep incorporated upstream commits out of the squashed task commit.
-  const squashBase = wtInspection.baseHead;
-  if (squashBase) {
-    await withCodeRootLock(wt, "write", { kind: "delivery:squash", taskId }, async () => {
-      await squashBranchCommitsToSingleCommit(wt, squashBase, commitMessage);
-    });
-  }
-
-  const targetBranch =
-    state.worktree.baseBranch ||
-    (await resolveDefaultBaseBranch(base)) ||
-    execFileSync("git", ["-C", base, "rev-parse", "--abbrev-ref", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] })
-      .toString("utf8")
-      .trim();
-
+  let targetBranch = "";
   let landedHash = "";
-  await withCodeRootLock(base, "write", { kind: "delivery:merge", taskId }, () => {
+  // Serialize conflict pre-check, branch squash, and main merge under the SAME main repo write lock
+  // so concurrent merges can never pass pre-check against an old main commit and squash before failing.
+  await withCodeRootLock(base, "write", { kind: "delivery:merge", taskId }, async () => {
+    const lockedMainSnap = await observeGitSnapshot(base);
+    if (!lockedMainSnap) {
+      throw new MangosteenError("invalid_input", "项目根目录不是有效的 Git 仓库");
+    }
+    if (lockedMainSnap.dirty) {
+      throw new MangosteenError("conflict", "主仓库工作区存在未提交改动，请先清理或暂存主仓库后再合入");
+    }
+
+    targetBranch =
+      state.worktree.baseBranch ||
+      (await resolveDefaultBaseBranch(base)) ||
+      execFileSync("git", ["-C", base, "rev-parse", "--abbrev-ref", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] })
+        .toString("utf8")
+        .trim();
+
+    wtInspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+    if (wtInspection.aheadCommits === 0 && !wtInspection.dirty) {
+      throw new MangosteenError("invalid_input", "当前沙箱相对主干没有代码改动可合入");
+    }
+
+    const preConflict = await inspectMergeTreeConflict(base, {
+      leftRef: targetBranch,
+      rightRef: branch,
+    });
+    if (!preConflict.unavailable && !preConflict.clean) {
+      const fileHint =
+        preConflict.conflictFiles.length > 0
+          ? `（冲突文件：${preConflict.conflictFiles.slice(0, 6).join(", ")}${
+              preConflict.conflictFiles.length > 6 ? ` 等共 ${preConflict.conflictFiles.length} 个` : ""
+            }）`
+          : "";
+      throw new MangosteenError(
+        "conflict",
+        `合入主干存在冲突${fileHint}，未改写当前任务分支。建议先同步主干并在对话中让 Agent 解决冲突。`,
+      );
+    }
+
+    // Keep incorporated upstream commits out of the squashed task commit.
+    const squashBase = wtInspection.baseHead;
+    if (squashBase) {
+      await withCodeRootLock(wt, "write", { kind: "delivery:squash", taskId }, async () => {
+        await squashBranchCommitsToSingleCommit(wt, squashBase, commitMessage);
+      });
+    }
+
     try {
       const currentMainBranch = execFileSync("git", ["-C", base, "rev-parse", "--abbrev-ref", "HEAD"], {
         stdio: ["ignore", "pipe", "pipe"],

@@ -662,20 +662,26 @@ export function RightPanel({
       )}
 
       {effectiveTab === "terminal" && (
-        <Suspense
-          fallback={
-            <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
-              <Spinner className="size-3.5" />
-              <span>加载中…</span>
-            </div>
-          }
-        >
-          <LazyTerminalTab
-            key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
-            projectId={activeProjectId}
-            taskId={selectedTaskId}
-          />
-        </Suspense>
+        isClosed ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
+            <span>任务已关闭，重新打开后可使用工作区终端。</span>
+          </div>
+        ) : (
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+                <Spinner className="size-3.5" />
+                <span>加载中…</span>
+              </div>
+            }
+          >
+            <LazyTerminalTab
+              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
+              projectId={activeProjectId}
+              taskId={selectedTaskId}
+            />
+          </Suspense>
+        )
       )}
 
       {effectiveTab !== "diff" && effectiveTab !== "terminal" && (

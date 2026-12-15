@@ -441,22 +441,26 @@ export class PostRunPipeline {
 
           // Persist provider session cursor with persisted monotonic dispatchSeq.
           if (opts.action === "summarize") {
-            // Intentionally skipped: one-shot runs have no conversation to sync.
+            // Intentionally skipped: one-shot summarize runs have no conversation cursor or task attention state.
           } else if (succeeded && capturedSessionId) {
-            await this.deps.sessions.commitCursorOnSuccess({
-              root: base,
-              taskId: opts.taskId,
-              bucketKey,
-              target,
-              sessionId: capturedSessionId,
-              latestMessageId,
-              runId,
-              endedAt,
-              dispatchSeq,
-              afterCodeTreeHash,
-              afterHead,
-              action: opts.action,
-            });
+            // Independent review runs never resume, so skip storing a dead cursor while still
+            // preserving failure attention notifications below when a review fails.
+            if (opts.action !== "review") {
+              await this.deps.sessions.commitCursorOnSuccess({
+                root: base,
+                taskId: opts.taskId,
+                bucketKey,
+                target,
+                sessionId: capturedSessionId,
+                latestMessageId,
+                runId,
+                endedAt,
+                dispatchSeq,
+                afterCodeTreeHash,
+                afterHead,
+                action: opts.action,
+              });
+            }
           } else if (!succeeded && !handle.cancelled) {
             const failReason = errorSummary || "运行失败";
             await updateTaskMeta(base, opts.taskId, {
@@ -505,13 +509,30 @@ export class PostRunPipeline {
               const pipelineController = this.deps.supervisor.beginPipelineCancellationScope(taskKey);
               try {
                 this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
+                const reusableResults = await launched.resolveReusableChecks(afterCodeTreeHash).catch(() => undefined);
                 const snap = await runTaskChecks(base, opts.taskId, {
                   onlyAutoCheck: true,
                   postSystemMessage: true,
                   signal: pipelineController.signal,
+                  ...(reusableResults && reusableResults.size > 0 ? { reusableResults } : {}),
                   onCheckStart: (info) =>
                     this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks", info.name),
                 });
+                // Refresh living handoff archive after autoCheck completes so checks status
+                // and system check messages are up to date (never left stale).
+                try {
+                  const postCheckTask = readTaskState(base, opts.taskId);
+                  atomicWriteFile(
+                    taskHandoffPath(base, opts.taskId),
+                    buildLivingHandoffMarkdown({
+                      projectRoot: base,
+                      task: postCheckTask,
+                      workspace: afterWorkspace,
+                    }),
+                  );
+                } catch {
+                  // Living handoff archive write is best-effort.
+                }
                 this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
 
                 if (pipelineController.signal.aborted || snap.results.some((r) => r.cancelled)) {

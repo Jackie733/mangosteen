@@ -125,6 +125,8 @@ export interface TaskCheckResult {
   skipped?: boolean;
   skipReason?: string;
   cancelled?: boolean;
+  /** True when the passing result was transparently reused from an identical command executed during the coding run on the exact same codeTreeHash. */
+  reusedFromRun?: boolean;
   exitCode: number | null;
   timedOut: boolean;
   durationMs: number;

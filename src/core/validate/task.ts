@@ -127,7 +127,8 @@ export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
   for (const item of raw.results) {
     if (
       !isRecord(item) ||
-      (item.outcome !== undefined && !(CHECK_OUTCOMES as readonly string[]).includes(String(item.outcome)))
+      (item.outcome !== undefined && !(CHECK_OUTCOMES as readonly string[]).includes(String(item.outcome))) ||
+      (item.reusedFromRun !== undefined && typeof item.reusedFromRun !== "boolean")
     ) {
       throw new MangosteenError("corrupt_record", "checksSnapshot.results 项损坏");
     }

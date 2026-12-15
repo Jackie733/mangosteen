@@ -411,6 +411,9 @@ export async function ensureTaskWorktreeMounted(projectRoot: string, taskId: str
   if (state.worktree.path && fs.existsSync(state.worktree.path)) {
     return { codeRoot: canonicalRoot(state.worktree.path), worktree: state.worktree, remounted: false };
   }
+  if (state.status === "closed") {
+    throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再挂载 Worktree");
+  }
   const remountedState = await createTaskWorktree(base, taskId, {
     baseBranch: state.worktree.baseBranch ?? undefined,
   });

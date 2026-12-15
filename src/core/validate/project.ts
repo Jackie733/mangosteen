@@ -80,6 +80,9 @@ function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefi
   if (!Array.isArray(raw.commands) || raw.commands.length > 16) {
     throw new MangosteenError("corrupt_record", "project.checks.commands 必须是最多 16 条的数组");
   }
+  if (raw.failFast !== undefined && typeof raw.failFast !== "boolean") {
+    throw new MangosteenError("corrupt_record", "project.checks.failFast 必须是布尔值");
+  }
   const commands: ProjectCheckCommand[] = [];
   const used = new Set<string>();
   for (const entry of raw.commands) {
@@ -91,7 +94,9 @@ function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefi
       used.has(entry.id) ||
       !isSafeText(entry.name, 120) ||
       !isSafeText(entry.command, 512) ||
-      (entry.runOnAutoCheck !== undefined && typeof entry.runOnAutoCheck !== "boolean")
+      (entry.runOnAutoCheck !== undefined && typeof entry.runOnAutoCheck !== "boolean") ||
+      (entry.matchPaths !== undefined &&
+        (!Array.isArray(entry.matchPaths) || entry.matchPaths.length > 32 || entry.matchPaths.some((p) => !isSafeText(p, 256))))
     ) {
       throw new MangosteenError("corrupt_record", "project.checks.command 字段不合法");
     }
@@ -101,9 +106,13 @@ function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefi
       name: entry.name.trim(),
       command: entry.command.trim(),
       ...(entry.runOnAutoCheck !== undefined ? { runOnAutoCheck: entry.runOnAutoCheck } : {}),
+      ...(Array.isArray(entry.matchPaths) ? { matchPaths: entry.matchPaths.map((p) => String(p).trim()) } : {}),
     });
   }
-  return { commands };
+  return {
+    commands,
+    ...(raw.failFast !== undefined ? { failFast: raw.failFast } : {}),
+  };
 }
 
 function validateProjectWorktreeConfig(raw: unknown): ProjectWorktreeConfig | undefined {
