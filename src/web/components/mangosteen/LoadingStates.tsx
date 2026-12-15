@@ -87,10 +87,12 @@ export function TaskDetailErrorState({
       <div className="w-full max-w-md">
         <Alert variant="error">
           <AlertTriangle aria-hidden="true" />
-          <AlertTitle>任务详情加载失败</AlertTitle>
-          <AlertDescription className="text-foreground">
-            {message || "无法读取该任务内容，请稍后重试。"}
-          </AlertDescription>
+          <AlertTitle>任务加载失败</AlertTitle>
+          {message && (
+            <AlertDescription className="text-foreground">
+              {message}
+            </AlertDescription>
+          )}
           <AlertAction>
             {onReset && (
               <Button
@@ -100,7 +102,7 @@ export function TaskDetailErrorState({
                 data-testid="task-detail-reset-btn"
                 onClick={onReset}
               >
-                返回新任务
+                返回
               </Button>
             )}
             <AsyncButton size="xs" variant="outline" type="button" onAction={onRetry}>

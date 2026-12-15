@@ -73,7 +73,7 @@ export function QueryRefreshNotice({
           <Alert variant="error" key={query.queryHash} data-testid="query-refresh-error" className="py-2 text-xs">
             <AlertTriangle aria-hidden="true" />
             <AlertDescription className="text-foreground">
-              {label}刷新失败，当前保留上次内容。
+              {label}刷新失败
             </AlertDescription>
             <AlertAction>
               <AsyncButton

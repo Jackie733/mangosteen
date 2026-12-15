@@ -90,7 +90,7 @@ export function RunsTab({
           data-testid="runs-usage-summary"
         >
           <div className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">累计耗时</div>
+            <div className="text-[11px] text-muted-foreground">耗时</div>
             <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
               {formatDurationBrief(summary.totalDurationMs)}
             </div>
@@ -100,7 +100,7 @@ export function RunsTab({
             <TooltipTrigger
               render={
                 <div className="px-3 py-2">
-                  <div className="text-[11px] text-muted-foreground">总 Token</div>
+                  <div className="text-[11px] text-muted-foreground">Token</div>
                   <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
                     {summary.totalTokens > 0 ? formatCompactTokens(summary.totalTokens) : "—"}
                   </div>
@@ -113,14 +113,14 @@ export function RunsTab({
           </Tooltip>
 
           <div className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">缓存命中</div>
+            <div className="text-[11px] text-muted-foreground">缓存</div>
             <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
               {summary.cacheHitRate !== null ? `${Math.round(summary.cacheHitRate * 100)}%` : "—"}
             </div>
           </div>
 
           <div className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">估算费用</div>
+            <div className="text-[11px] text-muted-foreground">费用</div>
             <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
               {summary.hasCostData ? formatCostUsd(summary.totalCostUsd, summary.hasEstimatedCost) : "—"}
             </div>
@@ -208,7 +208,7 @@ export function RunsTab({
                           className="text-[11px]"
                         >
                           <FileText aria-hidden="true" className="size-3" />
-                          <span>原始日志</span>
+                          <span>日志</span>
                         </SegmentedControlItem>
                       </SegmentedControl>
 
@@ -245,12 +245,12 @@ export function RunsTab({
                     ) : loadingLogId === run.id ? (
                       <div className="flex items-center gap-2 py-2 text-[11px] text-muted-foreground">
                         <Spinner className="size-3" />
-                        <span>加载日志…</span>
+                        <span>加载中…</span>
                       </div>
                     ) : (
                       <ScrollArea className="h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
                         <pre className="run-tree-log">
-                          {runLogs[run.id] ?? "加载日志…"}
+                          {runLogs[run.id] ?? "加载中…"}
                         </pre>
                       </ScrollArea>
                     )}

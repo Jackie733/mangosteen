@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUp,
   Folder,
   GitBranch,
   Plus,
@@ -116,37 +117,46 @@ export function AddProjectModal() {
             void handleAdd(pathInput);
           }}
         >
-          <DialogPanel className="flex flex-col gap-4">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="add-project-path" className="text-xs text-muted-foreground">
-                目录路径
-              </Label>
-              <div className="flex items-center gap-2">
-                <Input
-                  id="add-project-path"
-                  data-testid="add-project-path"
-                  autoFocus
-                  value={pathInput}
-                  placeholder="/home/user/code/my-project"
-                  className="font-mono text-xs"
-                  onChange={(e) => setPathInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void browse(pathInput);
-                    }
-                  }}
-                />
+          <DialogPanel className="flex flex-col gap-3.5">
+            <div className="flex items-center gap-1.5">
+              {dirData?.parentPath && (
                 <Button
                   type="button"
+                  size="icon-sm"
                   variant="outline"
-                  data-testid="browse-go-btn"
-                  disabled={loadingDir}
-                  onClick={() => void browse(pathInput)}
+                  aria-label="上级目录"
+                  title="上级目录"
+                  disabled={loadingDir || busy}
+                  onClick={() => void browse(dirData.parentPath!)}
                 >
-                  前往
+                  <ArrowUp aria-hidden="true" className="size-3.5" />
                 </Button>
-              </div>
+              )}
+              <Input
+                id="add-project-path"
+                aria-label="目录路径"
+                data-testid="add-project-path"
+                autoFocus
+                value={pathInput}
+                placeholder="/path/to/project"
+                className="font-mono text-xs"
+                onChange={(e) => setPathInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void browse(pathInput);
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="browse-go-btn"
+                disabled={loadingDir}
+                onClick={() => void browse(pathInput)}
+              >
+                前往
+              </Button>
             </div>
 
             {browseError && (
@@ -167,12 +177,12 @@ export function AddProjectModal() {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="add-project-name" className="text-xs text-muted-foreground">
-                  显示名称
+                  名称
                 </Label>
                 <Input
                   id="add-project-name"
                   value={nameInput}
-                  placeholder="默认使用目录名"
+                  placeholder="可选"
                   onChange={(e) => setNameInput(e.target.value)}
                 />
               </div>
@@ -337,25 +347,25 @@ export function ProjectSettingsModal() {
       items: [
         {
           id: "automation",
-          label: "自动化闭环",
+          label: "自动化",
           icon: Zap,
           dirty: automationDirty,
         },
         {
           id: "checks",
-          label: "Checks 命令",
+          label: "Checks",
           icon: ShieldCheck,
           dirty: checksDirty,
         },
         {
           id: "worktree",
-          label: "Worktree 沙箱",
+          label: "Worktree",
           icon: GitBranch,
           dirty: worktreeDirty,
         },
         {
           id: "general",
-          label: "通用与隐私",
+          label: "通用",
           icon: SlidersHorizontal,
           dirty: generalDirty,
         },
@@ -369,40 +379,10 @@ export function ProjectSettingsModal() {
       { id: `chk-${Date.now().toString(36)}`, name: "Check", command: "", runOnAutoCheck: true },
     ]);
 
-  const sectionAction =
-    section === "checks" && checks.length > 0 ? (
-      <Button
-        type="button"
-        size="xs"
-        variant="outline"
-        data-testid="project-add-check-btn"
-        onClick={appendCheck}
-      >
-        <Plus aria-hidden="true" className="size-3.5" />
-        <span>添加命令</span>
-      </Button>
-    ) : section === "worktree" ? (
-      <Button
-        type="button"
-        size="xs"
-        variant="outline"
-        onClick={async () => {
-          try {
-            const res = await api.recycleWorktrees(0, targetProjectId);
-            showToast(`已回收 ${res.recycled.length} 个零改动空闲 Worktree`, "info");
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : "清理失败", "error");
-          }
-        }}
-      >
-        立即清理空闲 Worktree
-      </Button>
-    ) : undefined;
-
   const bodyOverride = projectLoading ? (
     <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
       <Spinner className="size-4" />
-      <span>加载项目配置…</span>
+      <span>加载中…</span>
     </div>
   ) : !project ? (
     <div className="flex flex-col items-start gap-4 py-2">
@@ -435,7 +415,6 @@ export function ProjectSettingsModal() {
       groups={groups}
       activeSection={section}
       onSelectSection={setSection}
-      sectionAction={sectionAction}
       bodyOverride={bodyOverride}
       footer={
         <>
@@ -450,7 +429,7 @@ export function ProjectSettingsModal() {
               loading={saving}
               onClick={() => void handleSave()}
             >
-              保存配置
+              保存
             </Button>
           )}
         </>
@@ -489,7 +468,7 @@ export function ProjectSettingsModal() {
           {checks.length === 0 ? (
             <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-8">
               <EmptyHeader className="gap-1">
-                <EmptyTitle className="text-xs font-medium">尚未配置检查命令</EmptyTitle>
+                <EmptyTitle className="text-xs font-medium">未配置</EmptyTitle>
               </EmptyHeader>
               <EmptyContent>
                 <Button
@@ -505,11 +484,7 @@ export function ProjectSettingsModal() {
               </EmptyContent>
             </Empty>
           ) : (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2 px-0.5 text-[11px] font-medium text-muted-foreground">
-                <span className="w-36 shrink-0">名称</span>
-                <span className="flex-1">命令</span>
-              </div>
+            <div className="flex flex-col gap-3">
               <div className="divide-y divide-border/60">
                 {checks.map((c, idx) => (
                   <div key={c.id} className="flex flex-col gap-2.5 py-3.5 first:pt-0 last:pb-0">
@@ -524,7 +499,7 @@ export function ProjectSettingsModal() {
                             prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
                           )
                         }
-                        placeholder="Typecheck"
+                        placeholder="名称"
                         className="w-36 shrink-0"
                       />
                       <Input
@@ -563,7 +538,7 @@ export function ProjectSettingsModal() {
                             )
                           }
                         />
-                        <span>产码后自动运行</span>
+                        <span>自动运行</span>
                       </Label>
                       <Input
                         size="sm"
@@ -582,12 +557,24 @@ export function ProjectSettingsModal() {
                             ),
                           );
                         }}
-                        placeholder="触发路径，如 src/web/**"
+                        placeholder="路径过滤，如 src/web/**"
                         className="min-w-[220px] flex-1 font-mono text-[11px]"
                       />
                     </div>
                   </div>
                 ))}
+              </div>
+              <div>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="project-add-check-btn"
+                  onClick={appendCheck}
+                >
+                  <Plus aria-hidden="true" className="size-3.5" />
+                  <span>添加命令</span>
+                </Button>
               </div>
             </div>
           )}
@@ -622,18 +609,36 @@ export function ProjectSettingsModal() {
               className="font-mono text-xs"
             />
           </div>
-          <div className="flex max-w-xs flex-col gap-1.5">
+          <div className="flex flex-col gap-1.5">
             <Label htmlFor="wt-idle" className="text-xs font-medium text-foreground">
               空闲回收阈值（小时）
             </Label>
-            <Input
-              id="wt-idle"
-              size="sm"
-              type="number"
-              min={0}
-              value={String(idleHours)}
-              onChange={(e) => setIdleHours(Number(e.target.value))}
-            />
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="wt-idle"
+                size="sm"
+                type="number"
+                min={0}
+                value={String(idleHours)}
+                onChange={(e) => setIdleHours(Number(e.target.value))}
+                className="w-32"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={async () => {
+                  try {
+                    const res = await api.recycleWorktrees(0, targetProjectId);
+                    showToast(`已回收 ${res.recycled.length} 个零改动空闲 Worktree`, "info");
+                  } catch (err) {
+                    showToast(err instanceof Error ? err.message : "清理失败", "error");
+                  }
+                }}
+              >
+                清理空闲 Worktree
+              </Button>
+            </div>
           </div>
         </div>
       )}

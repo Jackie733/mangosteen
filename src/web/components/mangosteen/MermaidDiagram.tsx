@@ -245,7 +245,7 @@ export function MermaidDiagram({
           ) : (
             <GitBranch aria-hidden="true" className="size-3.5 text-brand" />
           )}
-          <span>{isMindmap ? "思维导图" : "Mermaid 图表"}</span>
+          <span>{isMindmap ? "思维导图" : "Mermaid"}</span>
           {rendering && <Spinner className="size-3 text-muted-foreground" />}
         </span>
         <div className="flex items-center gap-0.5">
@@ -349,7 +349,7 @@ export function MermaidDiagram({
         <div>
           {renderError && (
             <div className="border-b border-border/60 bg-warning/8 px-3 py-1.5 text-[11px] text-warning-foreground">
-              图表预览暂不可用，已自动展示源码
+              渲染失败
             </div>
           )}
           <ScrollArea className="console-msg-code-scroll h-auto" overscrollContain>
@@ -369,7 +369,7 @@ export function MermaidDiagram({
               ) : (
                 <GitBranch aria-hidden="true" className="size-4 text-brand" />
               )}
-              <span>{isMindmap ? "思维导图" : "Mermaid 图表"}</span>
+              <span>{isMindmap ? "思维导图" : "Mermaid"}</span>
             </DialogTitle>
           </DialogHeader>
           {svgHtml && (

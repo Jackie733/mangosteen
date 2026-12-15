@@ -122,7 +122,8 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       expect(newTaskBtnDisabled).toBe(false);
 
       const canvasText = await page.$eval('[data-testid="new-task-canvas"]', (el) => el.textContent ?? "");
-      expect(canvasText).toContain("开始自由对话");
+      expect(canvasText).toContain(GENERAL_WORKSPACE_NAME);
+      expect(canvasText).not.toContain("开始自由对话");
 
       // Worktree toggle is hidden; workspace switcher shows 通用会话.
       expect(await page.$('[data-testid="composer-worktree-toggle"]')).toBeNull();
@@ -252,8 +253,9 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await page.click(`[data-testid="composer-project-option-${GENERAL_WORKSPACE_ID}"]`);
 
       await page.waitForFunction(
-        () => (document.querySelector('[data-testid="new-task-canvas"]')?.textContent ?? "").includes("开始自由对话"),
+        (expected: string) => (document.querySelector('[data-testid="new-task-canvas"]')?.textContent ?? "").includes(expected),
         { timeout: 5_000 },
+        GENERAL_WORKSPACE_NAME,
       );
       expect(await page.$('[data-testid="composer-worktree-toggle"]')).toBeNull();
 
@@ -264,7 +266,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
 
       await page.waitForSelector('[data-testid="composer-worktree-toggle"]', { timeout: 5_000 });
       const canvasText = await page.$eval('[data-testid="new-task-canvas"]', (el) => el.textContent ?? "");
-      expect(canvasText).toContain("开始一个新任务");
+      expect(canvasText).toContain("DemoRepo");
       expect(pageErrors).toEqual([]);
     } finally {
       await browser.close();

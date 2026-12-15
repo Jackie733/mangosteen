@@ -373,7 +373,7 @@ export default function TerminalTab({
             <AlertDescription>{errorMsg}</AlertDescription>
             <AlertAction>
               <Button size="xs" variant="outline" onClick={() => void handleRestart()}>
-                重试连接
+                重试
               </Button>
             </AlertAction>
           </Alert>
@@ -386,7 +386,7 @@ export default function TerminalTab({
           {connecting && (
             <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 bg-background/50 text-xs text-muted-foreground backdrop-blur-[1px]">
               <Spinner className="size-3.5" />
-              <span>正在连接 Worktree 终端…</span>
+              <span>连接中…</span>
             </div>
           )}
           <div

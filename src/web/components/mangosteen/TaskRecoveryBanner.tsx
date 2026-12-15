@@ -12,12 +12,12 @@ import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 
 const FAILURE_CATEGORY_LABEL: Record<RunFailureCategory, string> = {
-  rate_limit: "触发限流（429）",
+  rate_limit: "限流 429",
   quota_exhausted: "额度已耗尽",
-  hub_interrupted: "Hub 重启中断",
+  hub_interrupted: "Hub 中断",
   timeout: "运行超时",
-  context_overflow: "疑似上下文上限",
-  infra_error: "环境/启动异常",
+  context_overflow: "上下文超限",
+  infra_error: "启动异常",
   execution_error: "执行失败",
 };
 
@@ -191,9 +191,11 @@ export function TaskRecoveryBanner({
               <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
                 {FAILURE_CATEGORY_LABEL[category]}
               </Badge>
-              <span className="font-medium text-foreground">
-                {state.attentionReason}
-              </span>
+              {state.attentionReason && state.attentionReason !== FAILURE_CATEGORY_LABEL[category] && (
+                <span className="font-medium text-foreground">
+                  {state.attentionReason}
+                </span>
+              )}
               {isInterrupted && hasDiff && (
                 <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
                   +{detail.diffStats.additions} -{detail.diffStats.deletions} · {detail.diffStats.filesChanged} 文件
@@ -201,14 +203,9 @@ export function TaskRecoveryBanner({
               )}
             </>
           ) : (
-            <>
-              <Badge size="sm" variant="info">
-                队列待恢复
-              </Badge>
-              <span className="font-medium text-foreground">
-                {idleQueuedCount} 条排队消息
-              </span>
-            </>
+            <span className="font-medium text-foreground">
+              {idleQueuedCount} 条排队消息
+            </span>
           )}
         </AlertDescription>
 

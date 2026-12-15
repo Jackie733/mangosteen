@@ -111,10 +111,10 @@ export function ChecksTab({
       <section className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <h3 className="text-xs font-semibold text-foreground">项目检查</h3>
+            <h3 className="text-xs font-semibold text-foreground">Checks</h3>
             {results.length > 0 && (
               <span className="text-[11px] text-muted-foreground tabular-nums">
-                {failedCount > 0 ? `${failedCount} 项失败` : `${passedCount}/${results.length} 通过`}
+                {failedCount > 0 ? `${failedCount} 失败` : `${passedCount}/${results.length} 通过`}
               </span>
             )}
           </div>
@@ -127,7 +127,7 @@ export function ChecksTab({
               onClick={() => void onRunChecks()}
             >
               <Play aria-hidden="true" className="size-3" />
-              <span>运行 Checks</span>
+              <span>运行</span>
             </Button>
           )}
         </div>
@@ -230,7 +230,7 @@ export function ChecksTab({
                         {loadingLogId === r.id ? (
                           <div className="flex items-center gap-2 px-2.5 pb-2.5 text-[11px] text-muted-foreground">
                             <Spinner className="size-3" />
-                            <span>加载完整日志…</span>
+                            <span>加载中…</span>
                           </div>
                         ) : (
                           <ScrollArea className="h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
@@ -250,14 +250,14 @@ export function ChecksTab({
           <Empty className="gap-2.5 rounded-xl bg-muted/30 px-4 py-6">
             <EmptyHeader className="gap-1">
               <EmptyTitle className="text-xs font-medium text-foreground">
-                {checksConfigured ? "暂无检查记录" : "尚未配置 Checks"}
+                {checksConfigured ? "暂无记录" : "未配置"}
               </EmptyTitle>
             </EmptyHeader>
             {!checksConfigured && onConfigureChecks && (
               <EmptyContent>
                 <Button type="button" size="xs" variant="outline" onClick={onConfigureChecks}>
                   <Settings aria-hidden="true" className="size-3" />
-                  <span>配置 Checks</span>
+                  <span>配置</span>
                 </Button>
               </EmptyContent>
             )}
@@ -304,7 +304,7 @@ export function ChecksTab({
             onClick={() => void onRunReview()}
           >
             <ShieldCheck aria-hidden="true" className="size-3" />
-            <span>执行审查</span>
+            <span>审查</span>
           </Button>
         </div>
 
@@ -367,7 +367,7 @@ export function ChecksTab({
         ) : !previewCommand && onConfigurePreview ? (
           <Button type="button" size="xs" variant="outline" onClick={onConfigurePreview}>
             <Settings aria-hidden="true" className="size-3" />
-            <span>配置预览</span>
+            <span>配置</span>
           </Button>
         ) : (
           <Button
@@ -378,7 +378,7 @@ export function ChecksTab({
             onClick={() => void onStartPreview()}
           >
             <Play aria-hidden="true" className="size-3" />
-            <span>启动预览</span>
+            <span>启动</span>
           </Button>
         )}
       </section>

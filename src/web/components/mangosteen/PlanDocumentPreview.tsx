@@ -291,7 +291,7 @@ export function PlanDocumentPreview({
             <p className="text-xs text-muted-foreground">plan.md 为空</p>
             {onEdit && !disabled && (
               <Button type="button" size="xs" variant="outline" onClick={onEdit}>
-                开始编写
+                编辑
               </Button>
             )}
           </div>

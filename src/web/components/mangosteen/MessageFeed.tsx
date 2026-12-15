@@ -195,11 +195,11 @@ function LiveRunStream({
 
   const actionLabel =
     run.action === "review"
-      ? "异构审查中"
+      ? "审查中"
       : run.action === "heal"
         ? "自动修复中"
         : run.action === "plan"
-          ? "规划分析中"
+          ? "规划中"
           : "执行中";
 
   const liveReplyText = useMemo(
@@ -265,11 +265,11 @@ function BackgroundStatus({ label, startedAt }: { label: string; startedAt?: num
 function pipelinePhaseLabel(phase: PipelinePhaseInfo): string {
   switch (phase.phase) {
     case "wip":
-      return "正在收尾…";
+      return "收尾中…";
     case "checks":
-      return phase.checkName ? `正在运行 Checks · ${phase.checkName}` : "正在运行 Checks…";
+      return phase.checkName ? `Checks · ${phase.checkName}` : "Checks…";
     case "heal_prepare":
-      return "正在准备自动修复…";
+      return "准备修复…";
   }
 }
 
@@ -496,7 +496,7 @@ export function MessageFeed({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
                     <ShieldAlert aria-hidden="true" className="size-4 text-foreground/80" />
-                    <span className="font-semibold text-foreground">异构代码审查</span>
+                    <span className="font-semibold text-foreground">代码审查</span>
                     <span className="font-mono text-[11px] text-muted-foreground">
                       {rev.reviewerHarness}/{rev.reviewerModel}
                     </span>
@@ -507,10 +507,10 @@ export function MessageFeed({
                       variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
                     >
                       {rev.verdict === "block"
-                        ? "阻塞建议"
+                        ? "建议修复"
                         : rev.verdict === "concern"
-                          ? "关注建议"
-                          : "审查通过"}
+                          ? "关注点"
+                          : "通过"}
                     </Badge>
                     <CopyMessageButton
                       text={msg.text}
@@ -553,13 +553,13 @@ export function MessageFeed({
             const failedCount = snap ? snap.results.filter((r) => !r.passed).length : 0;
             const checksTitle = snap
               ? failedCount > 0
-                ? `项目 Checks：${failedCount} 项失败${passedCount > 0 ? ` · ${passedCount} 项通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 项跳过` : ""}`
+                ? `Checks：${failedCount} 失败${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}`
                 : skippedCount > 0
                   ? passedCount > 0
-                    ? `项目 Checks：${passedCount} 项通过 · ${skippedCount} 项跳过`
-                    : `项目 Checks：${skippedCount} 项跳过`
-                  : "项目 Checks：全部通过"
-              : "系统提示";
+                    ? `Checks：${passedCount} 通过 · ${skippedCount} 跳过`
+                    : `Checks：${skippedCount} 跳过`
+                  : "Checks：全部通过"
+              : null;
             return (
               <Alert
                 key={msg.id}
@@ -577,8 +577,8 @@ export function MessageFeed({
                 ) : (
                   <AlertTriangle aria-hidden="true" />
                 )}
-                <AlertTitle>{checksTitle}</AlertTitle>
-                <AlertDescription>
+                {checksTitle && <AlertTitle>{checksTitle}</AlertTitle>}
+                <AlertDescription className={!snap ? "text-foreground" : undefined}>
                   {snap ? (
                     <div className="flex flex-wrap gap-1.5 pt-0.5">
                       {snap.results.map((r) => (
@@ -650,12 +650,12 @@ export function MessageFeed({
                       {isFailed ? (
                         <>
                           <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
-                          <span className="text-destructive-foreground">本轮运行失败</span>
+                          <span className="text-destructive-foreground">运行失败</span>
                         </>
                       ) : (
                         <>
                           <Square aria-hidden="true" className="size-3 text-muted-foreground" />
-                          <span className="text-muted-foreground">已停止输出</span>
+                          <span className="text-muted-foreground">已停止</span>
                         </>
                       )}
                     </span>
@@ -671,13 +671,13 @@ export function MessageFeed({
                             ? "运行中请先停止"
                             : hasLaterMessages
                               ? "回退并重试此轮（将预览后续消息截断）"
-                              : "重试本轮"
+                              : "重试"
                         }
                         onClick={() => void onRetryAssistant(msg, prevUserMsg!, runRecord)}
                         className="h-6 px-2 text-[11px]"
                       >
                         <RotateCcw aria-hidden="true" className="size-3" />
-                        <span>重试本轮</span>
+                        <span>重试</span>
                       </Button>
                     )}
                   </div>

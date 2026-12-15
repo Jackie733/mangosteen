@@ -175,7 +175,7 @@ export function TaskDeliveryDialog({
               <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-diff-warning">
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">
-                  Diff 与远程详情加载失败，仍可直接编辑并确认交付。
+                  Diff 加载失败
                 </AlertDescription>
                 <AlertAction>
                   <Button
@@ -241,26 +241,40 @@ export function TaskDeliveryDialog({
               </div>
             )}
 
-            <div className="flex flex-col gap-1.5">
-              <Label>交付总结模型</Label>
-              {summarizerTarget ? (
-                <ModelTargetSettings
-                  value={summarizerTarget}
-                  harnesses={harnesses}
-                  modelVisibility={modelVisibility}
-                  onChange={onSummarizerChange}
-                  selectTestId="delivery-summarizer-select"
-                  effortTestId="delivery-summarizer-effort"
-                  ariaLabel="交付总结模型"
-                  effortTitle="交付总结模型思考深度"
-                  disabled={suggesting || submitting}
-                />
-              ) : (
-                <div>
-                  <Skeleton className="h-8 w-full rounded-lg" />
-                  <span className="sr-only">正在加载模型列表…</span>
-                </div>
-              )}
+            <div className="flex flex-col gap-2 rounded-lg bg-muted/40 p-2 sm:flex-row sm:items-center">
+              <div className="min-w-0 flex-1">
+                {summarizerTarget ? (
+                  <ModelTargetSettings
+                    value={summarizerTarget}
+                    harnesses={harnesses}
+                    modelVisibility={modelVisibility}
+                    onChange={onSummarizerChange}
+                    selectTestId="delivery-summarizer-select"
+                    effortTestId="delivery-summarizer-effort"
+                    ariaLabel="总结模型"
+                    effortTitle="思考深度"
+                    disabled={suggesting || submitting}
+                  />
+                ) : (
+                  <div>
+                    <Skeleton className="h-7 w-full rounded-lg" />
+                    <span className="sr-only">加载中…</span>
+                  </div>
+                )}
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="shrink-0"
+                disabled={!summarizerTarget || submitting}
+                loading={suggesting}
+                data-testid="delivery-generate-btn"
+                onClick={() => onGenerateText(suggestDone)}
+              >
+                <Sparkles className="size-3.5" aria-hidden="true" />
+                <span>{suggestDone ? "重新生成" : "生成提交文本"}</span>
+              </Button>
             </div>
 
             {mode === "pr" && (
@@ -284,18 +298,6 @@ export function TaskDeliveryDialog({
           </DialogPanel>
 
           <DialogFooter>
-            <Button
-              type="button"
-              variant="outline"
-              className="sm:me-auto"
-              disabled={!summarizerTarget || submitting}
-              loading={suggesting}
-              data-testid="delivery-generate-btn"
-              onClick={() => onGenerateText(suggestDone)}
-            >
-              <Sparkles className="size-3.5" aria-hidden="true" />
-              <span>{suggestDone ? "重新生成" : "生成提交文本"}</span>
-            </Button>
             <DialogClose render={<Button type="button" variant="ghost" disabled={submitting} />}>
               取消
             </DialogClose>

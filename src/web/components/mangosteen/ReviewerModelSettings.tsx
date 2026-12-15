@@ -76,7 +76,7 @@ export function EffortControl({
       data-testid={`${testId}-unsupported`}
       title="当前模型不支持配置思考深度"
     >
-      <span className="min-w-0 truncate">不支持调节</span>
+      <span className="min-w-0 truncate">不支持</span>
     </span>
   );
 }

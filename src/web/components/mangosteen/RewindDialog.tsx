@@ -7,7 +7,7 @@ import type {
   TaskRewindResult,
 } from "../../../core/types.ts";
 import { api } from "../../api.ts";
-import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
+import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { AsyncButton } from "../ui/async-button.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -161,7 +161,7 @@ export function RewindDialog({
           {loading ? (
             <div className="flex items-center gap-2 py-4 text-xs text-muted-foreground">
               <Spinner className="size-3.5" />
-              <span>正在分析影响范围…</span>
+              <span>加载中…</span>
             </div>
           ) : (
             <>
@@ -248,30 +248,24 @@ export function RewindDialog({
               )}
 
               {willRevertConversation && hasUnsentDraft && (
-                <div
+                <label
                   data-testid="rewind-preserve-draft-notice"
-                  className="flex flex-col gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-xs"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-xs text-foreground/90 select-none"
                 >
-                  <div className="text-foreground/90">
-                    输入框中有未发送的草稿，默认将保留当前草稿不被覆盖。
-                  </div>
-                  <label className="inline-flex cursor-pointer items-center gap-2 text-foreground/90 select-none">
-                    <Checkbox
-                      checked={replaceDraft}
-                      onCheckedChange={(checked) => setReplaceDraft(Boolean(checked))}
-                      data-testid="rewind-replace-draft-checkbox"
-                    />
-                    <span>改为用撤回的消息覆盖当前草稿</span>
-                  </label>
-                </div>
+                  <Checkbox
+                    checked={replaceDraft}
+                    onCheckedChange={(checked) => setReplaceDraft(Boolean(checked))}
+                    data-testid="rewind-replace-draft-checkbox"
+                  />
+                  <span>用撤回的消息覆盖未发送草稿</span>
+                </label>
               )}
 
               {(preview?.hasDelivery || preview?.hasOpenPr) && (
                 <Alert variant="warning" className="text-xs">
                   <AlertTriangle aria-hidden="true" />
-                  <AlertTitle>不影响已合入或远端 PR</AlertTitle>
                   <AlertDescription>
-                    仅回退本地 Worktree 与会话状态。
+                    仅回退本地状态，不影响已合入提交或远端 PR
                   </AlertDescription>
                 </Alert>
               )}
@@ -279,8 +273,7 @@ export function RewindDialog({
               {isBusy && (
                 <Alert variant="error" className="text-xs">
                   <AlertTriangle aria-hidden="true" />
-                  <AlertTitle>任务正在运行</AlertTitle>
-                  <AlertDescription>请先停止当前运行后再执行回退。</AlertDescription>
+                  <AlertDescription>请先停止当前运行</AlertDescription>
                 </Alert>
               )}
 

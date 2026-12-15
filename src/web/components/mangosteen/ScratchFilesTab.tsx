@@ -86,7 +86,7 @@ export function ScratchFilesTab({
     }
   }, [files, onTargetConsumed, selectedPath, targetFile]);
 
-  const selectedFile = files.find((f) => f.path === selectedPath) ?? null;
+  const selectedFile = files.find((f) => f.path === selectedPath) ?? files[0] ?? null;
   const selectedIsSvg = Boolean(selectedFile && isSvgPath(selectedFile.path));
   const needsTextPreview = Boolean(selectedFile && selectedFile.isText && (!selectedIsSvg || svgViewMode === "source"));
   const {
@@ -124,7 +124,7 @@ export function ScratchFilesTab({
     return (
       <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted-foreground">
         <Spinner className="size-3.5" />
-        <span>正在读取临时文件…</span>
+        <span>加载中…</span>
       </div>
     );
   }
@@ -136,7 +136,7 @@ export function ScratchFilesTab({
           <EmptyMedia variant="icon">
             <FolderOpen aria-hidden="true" />
           </EmptyMedia>
-          <EmptyTitle className="text-sm">暂无临时文件</EmptyTitle>
+          <EmptyTitle className="text-sm">暂无文件</EmptyTitle>
         </EmptyHeader>
         <Button type="button" size="xs" variant="outline" loading={isFetching} onClick={handleRefresh}>
           <RefreshCw aria-hidden="true" className="size-3" />
@@ -148,22 +148,6 @@ export function ScratchFilesTab({
 
   return (
     <div className="flex flex-col gap-3" data-testid="scratch-files-tab">
-      <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2">
-        <span className="text-xs font-semibold text-foreground">沙箱文件</span>
-        <Button
-          type="button"
-          size="icon-xs"
-          variant="ghost"
-          aria-label="刷新文件列表"
-          title="刷新文件列表"
-          data-testid="scratch-files-refresh-btn"
-          disabled={isFetching || previewFetching}
-          onClick={handleRefresh}
-        >
-          <RefreshCw aria-hidden="true" className={cn("size-3.5", (isFetching || previewFetching) && "animate-spin")} />
-        </Button>
-      </div>
-
       {/* File List */}
       <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto rounded-lg border border-border/60 bg-muted/20 p-1">
         {files.map((file) => {
@@ -239,10 +223,22 @@ export function ScratchFilesTab({
               </div>
               <div className="text-[11px] text-muted-foreground">
                 {formatFileSize(selectedFile.size)}
-                {previewData?.truncated ? " · 仅预览前 256 KB" : ""}
+                {previewData?.truncated ? " · 前 256 KB" : ""}
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-1">
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label="刷新文件列表"
+                title="刷新"
+                data-testid="scratch-files-refresh-btn"
+                disabled={isFetching || previewFetching}
+                onClick={handleRefresh}
+              >
+                <RefreshCw aria-hidden="true" className={cn("size-3.5", (isFetching || previewFetching) && "animate-spin")} />
+              </Button>
               {selectedIsSvg && (
                 <SegmentedControl size="sm">
                   <SegmentedControlItem
@@ -317,10 +313,10 @@ export function ScratchFilesTab({
             previewLoading ? (
               <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
                 <Spinner className="size-3.5" />
-                <span>正在加载预览…</span>
+                <span>加载中…</span>
               </div>
             ) : previewError ? (
-              <div className="py-6 text-center text-xs text-destructive-foreground">预览加载失败，请尝试下载查看。</div>
+              <div className="py-6 text-center text-xs text-destructive-foreground">无法预览</div>
             ) : isMarkdownPath(selectedFile.path) ? (
               <div className="prose-sm max-w-none text-xs">
                 <MarkdownMediaProvider
@@ -343,7 +339,7 @@ export function ScratchFilesTab({
             )
           ) : (
             <div className="flex flex-col items-center gap-2 py-8 text-center text-xs text-muted-foreground">
-              <span>不支持在线预览</span>
+              <span>无法预览</span>
               <Button
                 size="xs"
                 variant="outline"

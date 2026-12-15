@@ -658,7 +658,7 @@ function ThinkingBlock({
           <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-brand/75" />
         )}
         <span className="shrink-0 font-medium text-foreground/80">
-          {isLive ? "正在思考" : "思考过程"}
+          {isLive ? "思考中" : "思考"}
         </span>
         {durationText && (
           <span className="shrink-0 font-mono text-[11px] text-muted-foreground/80 tabular-nums">
@@ -893,8 +893,8 @@ function StepRow({
                       <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
                         <span>
                           {shape.truncated && !showFullOutput
-                            ? `尾部 5 行（共 ${shape.totalOutputLines} 行）`
-                            : `输出（${shape.totalOutputLines} 行）`}
+                            ? `最近 5 / ${shape.totalOutputLines} 行`
+                            : `${shape.totalOutputLines} 行`}
                         </span>
                         <div className="flex items-center gap-1.5">
                           {shape.truncated && !showFullOutput && (
@@ -905,7 +905,7 @@ function StepRow({
                               onClick={() => setShowFullOutput(true)}
                               className="h-auto p-0 text-[11px] text-brand"
                             >
-                              展开全部输出
+                              展开全部
                             </Button>
                           )}
                           <CopyIconButton text={step.output.trim()} label="复制输出" />
@@ -1248,13 +1248,11 @@ export function ExecutionSteps({
 
   const headerText = live
     ? flatSteps.length === 0
-      ? "执行过程 · 等待模型响应…"
+      ? "等待响应…"
       : runningCount > 0
-        ? `执行过程 · ${flatSteps.length} 步（${runningCount} 进行中）`
-        : `执行过程 · 已完成 ${flatSteps.length} 步`
-    : summaryLabel
-      ? `执行过程 · ${summaryLabel}`
-      : `执行过程 · 共 ${flatSteps.length} 步`;
+        ? `${flatSteps.length} 步 · ${runningCount} 进行中`
+        : `${flatSteps.length} 步`
+    : summaryLabel || `${flatSteps.length} 步`;
 
   const hiddenCount =
     !showAll && timelineNodes.length > COMPACT_NODE_THRESHOLD
@@ -1303,9 +1301,6 @@ export function ExecutionSteps({
             </Badge>
           )}
         </span>
-        <span className="shrink-0 text-[11px] text-muted-foreground/80">
-          {expanded ? "收起" : "展开"}
-        </span>
       </CollapsibleTrigger>
 
       <CollapsiblePanel>
@@ -1313,16 +1308,16 @@ export function ExecutionSteps({
           {loading ? (
             <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-muted-foreground">
               <Spinner className="size-3" />
-              <span>加载执行过程…</span>
+              <span>加载中…</span>
             </div>
           ) : timelineNodes.length === 0 ? (
             live ? (
               <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-muted-foreground">
                 <Spinner className="size-3 text-brand" />
-                <span>等待模型输出…</span>
+                <span>等待响应…</span>
               </div>
             ) : (
-              <div className="px-2 py-1 text-xs text-muted-foreground">无更多步骤明细</div>
+              <div className="px-2 py-1 text-xs text-muted-foreground">无明细</div>
             )
           ) : (
             <div className="flex min-w-0 flex-col gap-0.5">
@@ -1336,7 +1331,7 @@ export function ExecutionSteps({
                   className="w-full justify-start text-[11px] font-normal text-muted-foreground"
                 >
                   <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
-                  <span>展开更早的 {hiddenCount} 项过程记录（共 {timelineNodes.length} 项）</span>
+                  <span>展开更早 {hiddenCount} 项</span>
                 </Button>
               )}
               {showAll && timelineNodes.length > COMPACT_NODE_THRESHOLD && (

@@ -672,7 +672,7 @@ export function Composer({
                   : "任务已关闭"
                 : isRunning
                   ? canSteer
-                    ? "输入下一条指令，排队或插话…"
+                    ? "排队或插话…"
                     : "加入待发队列…"
                   : isBusy
                     ? "加入待发队列…"
@@ -1041,7 +1041,7 @@ export function Composer({
                         className="text-muted-foreground"
                       >
                         <Brain aria-hidden="true" className="size-3.5 shrink-0" />
-                        <span>{currentEffort ? currentEffort : "默认深度"}</span>
+                        <span>{currentEffort ? currentEffort : "默认"}</span>
                       </Button>
                     }
                   />
@@ -1082,7 +1082,7 @@ export function Composer({
                   className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
                 >
                   <Spinner className="size-3" />
-                  <span>正在恢复附件…</span>
+                  <span>恢复附件…</span>
                 </span>
               )}
               {isBusy && (draft.text.trim() || (draft.pasteBlocks?.length ?? 0) > 0) ? (

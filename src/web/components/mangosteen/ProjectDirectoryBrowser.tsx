@@ -1,4 +1,4 @@
-import { ArrowUp, Folder, FolderGit2, GitBranch } from "lucide-react";
+import { Folder, FolderGit2, GitBranch } from "lucide-react";
 import type { BrowseDirResponse } from "../../api.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -19,6 +19,8 @@ export function ProjectDirectoryBrowser({
   onBrowse: (targetPath: string) => void;
   onSelectRepo: (repoPath: string) => void;
 }) {
+  const showStatusBar = Boolean(dirData && (dirData.isGitRepo || dirData.mangosteenInitialized));
+
   return (
     <div
       className="overflow-hidden rounded-xl border border-border/80 bg-background"
@@ -26,36 +28,19 @@ export function ProjectDirectoryBrowser({
     >
       {dirData ? (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-muted/30 px-3 py-2">
-            <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground" title={dirData.currentPath}>
-              {dirData.currentPath}
-            </span>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {dirData.isGitRepo ? (
+          {showStatusBar && (
+            <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 bg-muted/30 px-3 py-1.5">
+              {dirData.isGitRepo && (
                 <Badge variant="success" size="sm">
                   <GitBranch aria-hidden="true" className="size-3" />
                   <span>Git 仓库</span>
                 </Badge>
-              ) : (
-                <Badge variant="secondary" size="sm">普通目录</Badge>
               )}
               {dirData.mangosteenInitialized && (
                 <Badge variant="info" size="sm">已初始化</Badge>
               )}
-              {dirData.parentPath && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  disabled={loading || busy}
-                  onClick={() => onBrowse(dirData.parentPath!)}
-                >
-                  <ArrowUp aria-hidden="true" className="size-3.5" />
-                  <span>上级</span>
-                </Button>
-              )}
             </div>
-          </div>
+          )}
 
           <ScrollArea
             className="h-auto"
@@ -65,13 +50,13 @@ export function ProjectDirectoryBrowser({
             {loading ? (
               <div className="flex items-center justify-center gap-2 p-5 text-xs text-muted-foreground">
                 <Spinner className="size-3.5" />
-                <span>正在读取目录…</span>
+                <span>加载中…</span>
               </div>
             ) : dirData.entries.length === 0 ? (
               <Empty className="gap-1 py-6 px-3">
                 <EmptyHeader>
                   <EmptyTitle className="text-xs font-normal text-muted-foreground">
-                    当前目录下没有子文件夹
+                    无子目录
                   </EmptyTitle>
                 </EmptyHeader>
               </Empty>
@@ -96,7 +81,6 @@ export function ProjectDirectoryBrowser({
                       <span className="truncate text-foreground">{entry.name}</span>
                     </button>
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {entry.isGitRepo && <Badge variant="success" size="sm">git</Badge>}
                       {entry.mangosteenInitialized && <Badge variant="info" size="sm">mgs</Badge>}
                       {entry.isGitRepo && (
                         <Button
@@ -120,7 +104,7 @@ export function ProjectDirectoryBrowser({
       ) : (
         <div className="flex items-center justify-center gap-2 p-6 text-xs text-muted-foreground">
           <Spinner className="size-3.5" />
-          <span>正在加载本地目录…</span>
+          <span>加载中…</span>
         </div>
       )}
     </div>

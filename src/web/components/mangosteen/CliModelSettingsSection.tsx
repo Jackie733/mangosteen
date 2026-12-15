@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronRight,
   Plug,
+  RefreshCw,
   RotateCcw,
   Search,
   Star,
@@ -50,13 +51,6 @@ import { Spinner } from "../ui/spinner.tsx";
 import { Switch } from "../ui/switch.tsx";
 
 type ModelStatusFilter = "all" | "visible" | "hidden";
-
-function tierVariant(tier: DiscoveredModel["tier"]): "info" | "success" | "warning" | "secondary" {
-  if (tier === "sota") return "info";
-  if (tier === "fast") return "success";
-  if (tier === "review") return "warning";
-  return "secondary";
-}
 
 function updateHarnessRule(
   current: HubModelVisibilityConfig,
@@ -127,9 +121,6 @@ function ModelCheckRow({
             旧版
           </Badge>
         )}
-        <Badge size="sm" variant={tierVariant(model.tier)} className="font-normal uppercase">
-          {model.tier}
-        </Badge>
         {favorite && (
           <Star
             className="size-3 fill-warning text-warning"
@@ -148,6 +139,8 @@ export function CliModelSettingsSection({
   cooldownCount,
   clearingCooldown,
   onClearCooldown,
+  refreshingCli = false,
+  onRefreshCli,
 }: {
   harnesses: HarnessInfo[];
   value: HubModelVisibilityConfig;
@@ -155,6 +148,8 @@ export function CliModelSettingsSection({
   cooldownCount: number;
   clearingCooldown: boolean;
   onClearCooldown: () => void;
+  refreshingCli?: boolean;
+  onRefreshCli?: () => void;
 }) {
   const favorites = useModelFavoritesStore((s) => s.favorites);
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
@@ -432,7 +427,7 @@ export function CliModelSettingsSection({
         <Alert variant="warning" className="text-xs" data-testid="cli-visibility-empty-warning">
           <AlertTriangle aria-hidden="true" />
           <AlertDescription className="text-foreground">
-            当前没有任何可见模型，新建任务及模型选择框将为空。
+            无可见模型
           </AlertDescription>
           <AlertAction>
             <Button
@@ -442,7 +437,7 @@ export function CliModelSettingsSection({
               data-testid="cli-visibility-restore-all-btn"
               onClick={() => onChange({})}
             >
-              恢复全部显示
+              恢复全部
             </Button>
           </AlertAction>
         </Alert>
@@ -458,7 +453,7 @@ export function CliModelSettingsSection({
               size="sm"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索 CLI、Provider 或模型名..."
+              placeholder="搜索 CLI 或模型..."
             />
             <InputGroupAddon align="inline-start">
               <Search className="size-3.5 text-muted-foreground" aria-hidden="true" />
@@ -508,7 +503,22 @@ export function CliModelSettingsSection({
               data-testid="cli-visibility-reset-all"
               onClick={() => onChange({})}
             >
-              全部重置
+              重置
+            </Button>
+          )}
+
+          {onRefreshCli && (
+            <Button
+              type="button"
+              size="icon-xs"
+              variant="outline"
+              aria-label="重新探测 CLI"
+              title="重新探测 CLI"
+              data-testid="global-refresh-cli-btn"
+              disabled={refreshingCli}
+              onClick={onRefreshCli}
+            >
+              <RefreshCw aria-hidden="true" className={cn("size-3.5", refreshingCli && "animate-spin")} />
             </Button>
           )}
         </div>
@@ -517,12 +527,12 @@ export function CliModelSettingsSection({
         {harnesses.length === 0 ? (
           <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/30 py-6 text-muted-foreground">
             <Spinner className="size-3.5" />
-            <span>正在加载本机 CLI 探测结果…</span>
+            <span>加载中…</span>
           </div>
         ) : filteredHarnesses.length === 0 ? (
           <Empty data-testid="cli-model-filter-empty" className="gap-2 py-8">
             <EmptyHeader>
-              <EmptyDescription className="text-xs">没有匹配当前筛选条件的 CLI 或模型</EmptyDescription>
+              <EmptyDescription className="text-xs">无匹配结果</EmptyDescription>
             </EmptyHeader>
           </Empty>
         ) : (
@@ -587,6 +597,7 @@ export function CliModelSettingsSection({
                   <div className="flex items-center justify-between gap-2 py-2.5">
                     <CollapsibleTrigger
                       data-testid={`cli-expand-${harness.id}`}
+                      title={harness.executable ?? harness.defaultModel ?? undefined}
                       className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <ChevronRight
@@ -596,19 +607,14 @@ export function CliModelSettingsSection({
                           isExpanded && "rotate-90",
                         )}
                       />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-foreground">{harness.label}</span>
-                          <Badge size="sm" variant={harness.installed ? "success" : "secondary"}>
-                            {harness.installed ? "已安装" : "未安装"}
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-foreground">{harness.label}</span>
+                        {!harness.installed && (
+                          <Badge size="sm" variant="secondary">
+                            未安装
                           </Badge>
-                          {summaryBadge}
-                        </div>
-                        {harness.installed && (harness.executable || harness.defaultModel) && (
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                            {harness.executable ?? harness.defaultModel}
-                          </div>
                         )}
+                        {summaryBadge}
                       </div>
                     </CollapsibleTrigger>
 
@@ -716,7 +722,7 @@ export function CliModelSettingsSection({
                           {harness.models.length === 0 ? (
                             <Empty className="gap-1.5 py-5">
                               <EmptyHeader>
-                                <EmptyDescription className="text-xs">暂未探测到可用模型</EmptyDescription>
+                                <EmptyDescription className="text-xs">无可用模型</EmptyDescription>
                               </EmptyHeader>
                             </Empty>
                           ) : useMultiProvider ? (
@@ -885,10 +891,6 @@ export function CliModelSettingsSection({
                               </div>
                             </ScrollArea>
                           )}
-
-                          {harness.note && (
-                            <p className="text-[11px] text-muted-foreground">{harness.note}</p>
-                          )}
                         </>
                       )}
                     </div>
@@ -968,11 +970,7 @@ function CustomAcpAgentsCard() {
       )}
 
       {data && data.ok && data.agents.length === 0 && (
-        <Empty className="gap-1.5 rounded-xl bg-muted/30 py-5">
-          <EmptyHeader>
-            <EmptyDescription className="text-[11.5px]">暂无自定义 ACP Agent</EmptyDescription>
-          </EmptyHeader>
-        </Empty>
+        <div className="text-xs text-muted-foreground">未配置</div>
       )}
 
       {data && data.ok && data.agents.length > 0 && (

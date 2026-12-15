@@ -98,9 +98,14 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.waitForSelector('[data-testid="mgs-sidebar"]');
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await page.waitForSelector('[data-testid="composer-input"]');
-      // 新建会话：简化文案 + composer 在舞台中央（不是贴底）。
+      // 新建会话：直接以当前项目名锚定，无欢迎语，composer 在舞台中央（不是贴底）。
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="new-task-canvas"]')?.textContent ?? "").includes("V7Demo"),
+        { timeout: 5_000 },
+      );
       const canvasText = await page.$eval('[data-testid="new-task-canvas"]', (el: Element) => el.textContent ?? "");
-      expect(canvasText).toContain("开始一个新任务");
+      expect(canvasText).toContain("V7Demo");
+      expect(canvasText).not.toContain("开始一个新任务");
       expect(canvasText).not.toContain("沙箱");
       const composerCentered = await page.evaluate(() => {
         const stage = document.querySelector('[data-testid="mgs-center-stage"]');
@@ -360,12 +365,12 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       fs.writeFileSync(path.join(editedWorktree, overLimit), `${"x".repeat(180)}\n`.repeat(3000));
       execFileSync("git", ["add", "--", overLimit], worktreePath);
       await page.click(refresh);
-      await page.waitForFunction(() => document.querySelector('[data-testid="task-diff"]')?.textContent?.includes("Diff 已截断，预览不完整"));
+      await page.waitForFunction(() => document.querySelector('[data-testid="task-diff"]')?.textContent?.includes("Diff 已截断"));
       await page.click(picker);
       await page.waitForSelector(search, { visible: true });
       await page.type(search, "change-00");
       await page.keyboard.press("Enter");
-      await patchContains("此文件的补丁未包含在预览中");
+      await patchContains("补丁因截断未包含");
       execFileSync("git", ["restore", "--staged", "--", overLimit], worktreePath);
       fs.unlinkSync(path.join(editedWorktree, overLimit));
       await page.click(refresh);

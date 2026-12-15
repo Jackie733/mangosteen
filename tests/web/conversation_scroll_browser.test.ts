@@ -307,12 +307,12 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForFunction(() => {
         const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
-        return trigger?.textContent?.includes("展开");
+        return trigger?.getAttribute("aria-expanded") === "false";
       });
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForFunction(() => {
         const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
-        return trigger?.textContent?.includes("收起");
+        return trigger?.getAttribute("aria-expanded") === "true";
       });
 
       const choose = await page.waitForFunction((selector: string) =>
@@ -344,7 +344,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click('[data-testid="message-execution-steps-trigger"]');
       await page.waitForFunction(() => {
         const trigger = document.querySelector('[data-testid="message-execution-steps-trigger"]');
-        return trigger?.textContent?.includes("展开");
+        return trigger?.getAttribute("aria-expanded") === "false";
       });
 
       expect(pageErrors).toEqual([]);
@@ -681,7 +681,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       // Once checks complete, the phase banner clears and no automatic review starts.
       await page.waitForFunction(
         () =>
-          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("项目 Checks"),
+          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("Checks："),
         { timeout: 15_000 },
       );
       await page.waitForFunction(() => !document.querySelector('[data-testid="pipeline-phase-stream"]'), {
@@ -814,7 +814,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       // phase must stay visible and the Composer must stay in queue mode.
       await page.waitForFunction(
         () =>
-          document.querySelector('[data-testid="pipeline-phase-stream"]')?.textContent?.includes("正在准备自动修复"),
+          document.querySelector('[data-testid="pipeline-phase-stream"]')?.textContent?.includes("准备修复"),
         { timeout: 10_000 },
       );
       expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
@@ -1332,7 +1332,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click(`[data-testid="new-task-btn-${projectBId}"]`);
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await modelButtonShows("codex/gpt-6.2-sol");
-      await effortButtonShows("默认深度");
+      await effortButtonShows("默认");
 
       // Switching back to Alpha restores its own memory.
       await page.click(`[data-testid="new-task-btn-${projectAId}"]`);
@@ -1368,12 +1368,12 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click('[data-testid="composer-effort-btn"]');
       await page.waitForFunction(() =>
         [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((item) =>
-          item.textContent?.includes("中 (medium)"),
+          item.textContent?.trim() === "中",
         ),
       );
       await page.evaluate(() => {
         [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-          .find((item) => item.textContent?.includes("中 (medium)"))
+          .find((item) => item.textContent?.trim() === "中")
           ?.click();
       });
       await effortButtonShows("medium");

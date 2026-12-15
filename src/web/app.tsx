@@ -8,7 +8,6 @@ import { Alert, AlertDescription } from "./components/ui/alert.tsx";
 import { Button } from "./components/ui/button.tsx";
 import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "./components/ui/card.tsx";
 import { Input } from "./components/ui/input.tsx";
-import { Label } from "./components/ui/label.tsx";
 import { AnchoredToastProvider, ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
@@ -110,32 +109,28 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
       className="isolate flex min-h-dvh w-full items-center justify-center bg-background bg-[radial-gradient(ellipse_at_top,var(--brand-soft),transparent_60%)] p-5"
       data-testid="login-view"
     >
-      <Card className="w-full max-w-md">
+      <Card className="w-full max-w-sm">
         <form className="contents" onSubmit={(e) => void submit(e)}>
-          <CardHeader>
-            <div className="flex items-center gap-2.5">
+          <CardHeader className="items-center text-center">
+            <div className="flex items-center justify-center gap-2.5">
               <BrandMark className="size-7" />
               <CardTitle>Mangosteen</CardTitle>
             </div>
           </CardHeader>
           <CardPanel className="flex flex-col gap-3">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="login-password" className="text-xs text-muted-foreground">
-                访问密码
-              </Label>
-              <Input
-                id="login-password"
-                data-testid="login-password-input"
-                type="password"
-                name="password"
-                autoComplete="current-password"
-                autoFocus
-                aria-invalid={Boolean(error) || undefined}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="输入访问密码"
-              />
-            </div>
+            <Input
+              id="login-password"
+              data-testid="login-password-input"
+              aria-label="访问密码"
+              type="password"
+              name="password"
+              autoComplete="current-password"
+              autoFocus
+              aria-invalid={Boolean(error) || undefined}
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="访问密码"
+            />
             {error && (
               <Alert variant="error" className="text-xs" data-testid="login-error">
                 <AlertTriangle aria-hidden="true" />

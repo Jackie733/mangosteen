@@ -5,6 +5,7 @@ import {
   CornerDownRight,
   FileCode2,
   HelpCircle,
+  ListPlus,
   Quote,
   Sparkles,
   Trash2,
@@ -211,7 +212,7 @@ export function ElicitationCard({
   return (
     <Alert variant="info" data-testid={`elicitation-card-${item.elicitationId}`} className="min-w-0 overflow-hidden text-xs">
       <HelpCircle aria-hidden="true" />
-      <AlertTitle className="break-words">{item.message || "Agent 需要你确认以下信息"}</AlertTitle>
+      <AlertTitle className="break-words">{item.message || "需要确认"}</AlertTitle>
       <AlertDescription className="min-w-0 gap-2.5 text-foreground">
         {item.fields.map((field) => {
           const inputId = `${idPrefix}-${field.key}`;
@@ -345,44 +346,44 @@ export function ComposerDock({
       ))}
 
       {queuedTurns.length > 0 && (
-        <div className="flex flex-col gap-1" data-testid="queued-turns-bar">
-          <div className="text-[11px] font-medium text-muted-foreground">
-            待发队列 ({queuedTurns.length})
-          </div>
-          <div className="divide-y divide-border/50 overflow-hidden rounded-lg bg-muted/45">
-            {queuedTurns.map((q) => (
-              <div
-                key={q.id}
-                className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
-              >
-                <span className="min-w-0 flex-1 truncate text-foreground/90">{q.text}</span>
-                <div className="flex shrink-0 items-center gap-1">
-                  {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      title="立即插话（Steer）"
-                      onClick={() => void handleSteerQueued(q.id)}
-                    >
-                      <CornerDownRight aria-hidden="true" className="size-3" />
-                      <span>立即插话</span>
-                    </Button>
-                  )}
+        <div
+          className="divide-y divide-border/50 overflow-hidden rounded-lg bg-muted/45"
+          data-testid="queued-turns-bar"
+          aria-label="待发队列"
+        >
+          {queuedTurns.map((q) => (
+            <div
+              key={q.id}
+              className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+            >
+              <ListPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="min-w-0 flex-1 truncate text-foreground/90">{q.text}</span>
+              <div className="flex shrink-0 items-center gap-1">
+                {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
                   <Button
                     type="button"
-                    size="icon-xs"
+                    size="xs"
                     variant="ghost"
-                    aria-label="移除排队消息"
-                    title="移除"
-                    onClick={() => void handleRemoveQueued(q.id)}
+                    title="立即插话（Steer）"
+                    onClick={() => void handleSteerQueued(q.id)}
                   >
-                    <Trash2 aria-hidden="true" className="size-3" />
+                    <CornerDownRight aria-hidden="true" className="size-3" />
+                    <span>插话</span>
                   </Button>
-                </div>
+                )}
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="移除排队消息"
+                  title="移除"
+                  onClick={() => void handleRemoveQueued(q.id)}
+                >
+                  <Trash2 aria-hidden="true" className="size-3" />
+                </Button>
               </div>
-            ))}
-          </div>
+            </div>
+          ))}
         </div>
       )}
 

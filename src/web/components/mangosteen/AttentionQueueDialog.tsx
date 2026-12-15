@@ -25,7 +25,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "../ui/empty.tsx";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { ElicitationCard } from "./ComposerDock.tsx";
 
 export type AttentionQueueTaskInput = TaskSummary & {
@@ -273,9 +273,9 @@ export function AttentionQueueDialog({
                 <EmptyMedia className="mb-1">
                   <CheckCircle2 className="size-6 text-success" aria-hidden="true" />
                 </EmptyMedia>
-                <EmptyDescription className="text-xs">
-                  暂无待处理事项
-                </EmptyDescription>
+                <EmptyTitle className="text-xs font-medium text-muted-foreground">
+                  暂无待处理
+                </EmptyTitle>
               </EmptyHeader>
             </Empty>
           ) : (

@@ -276,7 +276,7 @@ export function ContextTab({
           </SegmentedControl>
         </div>
       ) : historyRuns.length === 0 ? (
-        <div className="text-xs text-muted-foreground">暂无历史运行记录。</div>
+        <div className="text-xs text-muted-foreground">暂无运行记录</div>
       ) : (
         <SimpleSelect
           data-testid="context-history-run-select"
@@ -293,11 +293,11 @@ export function ContextTab({
       )}
 
       {/* Honest Native CLI Context Layer (borderless soft surface + coss Meter) */}
-      <section className="flex flex-col gap-2 rounded-xl bg-muted/40 px-3 py-2.5">
-        {nativeUsage ? (
+      {nativeUsage && (
+        <section className="flex flex-col gap-2 rounded-xl bg-muted/40 px-3 py-2.5">
           <Meter value={Math.min(100, Math.max(0, nativeUsage.percent))} min={0} max={100}>
             <div className="flex items-center justify-between gap-2">
-              <MeterLabel>CLI 原生会话上下文</MeterLabel>
+              <MeterLabel>会话上下文</MeterLabel>
               <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
                 {formatCompactTokens(nativeUsage.peakContextTokens)} / {formatCompactTokens(nativeUsage.contextWindow)} ({nativeUsage.percent}%)
               </span>
@@ -314,19 +314,14 @@ export function ContextTab({
               />
             </MeterTrack>
           </Meter>
-        ) : (
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-medium text-foreground">CLI 原生会话上下文</span>
-            <span className="text-[11px] text-muted-foreground">暂无模型上报</span>
-          </div>
-        )}
-      </section>
+        </section>
+      )}
 
       {/* Loading / Error / Empty / Main Breakdown */}
       {(viewMode === "preview" && previewLoading) || (viewMode === "history" && runContextLoading) ? (
         <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
           <Spinner className="size-4" />
-          <span>加载上下文信息…</span>
+          <span>加载中…</span>
         </div>
       ) : previewError && viewMode === "preview" ? (
         <Alert variant="error" className="text-xs">
@@ -366,59 +361,59 @@ export function ContextTab({
             </p>
             {activeData.resumedSessionId && (
               <div className="truncate font-mono text-[11px] text-muted-foreground">
-                续接会话 ID：{activeData.resumedSessionId}
+                Session · {activeData.resumedSessionId}
               </div>
             )}
             {viewMode === "preview" && preview?.externalCodeChanges?.changed && (
               <Alert variant="warning" className="mt-1 py-2 text-[11px]">
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription>
-                  检测到外部代码改动（{preview.externalCodeChanges.files.length} 个文件），本轮将自动附带提醒。
+                  外部代码改动 · {preview.externalCodeChanges.files.length} 文件
                 </AlertDescription>
               </Alert>
             )}
           </section>
 
-          <Separator />
+          {activeData.sections.length > 0 && (
+            <>
+              <Separator />
 
-          {/* Mangosteen Injected Sections (flat divided list) */}
-          <section className="flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2">
-              <h3 className="text-xs font-semibold text-foreground">
-                本轮注入分段 ({activeData.sections.length})
-              </h3>
-              {activeData.truncatedSections.length > 0 && (
-                <Badge size="sm" variant="warning">
-                  {activeData.truncatedSections.length} 项已截断
-                </Badge>
-              )}
-            </div>
-            {activeData.sections.length === 0 ? (
-              <div className="text-[11px] text-muted-foreground">无分段明细</div>
-            ) : (
-              <div data-testid="context-sections-list" className="divide-y divide-border/50">
-                {activeData.sections.map((sec) => (
-                  <div key={`${sec.key}-${sec.priority}`} className="flex items-center justify-between gap-2 py-1.5">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-foreground">{sec.label}</span>
-                      {sec.truncated && (
-                        <Badge
-                          size="sm"
-                          variant="warning"
-                          title={`原始 ${formatBytes(sec.rawBytes)}，截断后 ${formatBytes(sec.finalBytes)}`}
-                        >
-                          已截断
-                        </Badge>
-                      )}
+              {/* Mangosteen Injected Sections (flat divided list) */}
+              <section className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-foreground">
+                    注入分段 ({activeData.sections.length})
+                  </h3>
+                  {activeData.truncatedSections.length > 0 && (
+                    <Badge size="sm" variant="warning">
+                      {activeData.truncatedSections.length} 截断
+                    </Badge>
+                  )}
+                </div>
+                <div data-testid="context-sections-list" className="divide-y divide-border/50">
+                  {activeData.sections.map((sec) => (
+                    <div key={`${sec.key}-${sec.priority}`} className="flex items-center justify-between gap-2 py-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-foreground">{sec.label}</span>
+                        {sec.truncated && (
+                          <Badge
+                            size="sm"
+                            variant="warning"
+                            title={`原始 ${formatBytes(sec.rawBytes)}，截断后 ${formatBytes(sec.finalBytes)}`}
+                          >
+                            已截断
+                          </Badge>
+                        )}
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                        ~{formatCompactTokens(sec.estTokens)} tok · {formatBytes(sec.finalBytes)}
+                      </span>
                     </div>
-                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                      ~{formatCompactTokens(sec.estTokens)} tok · {formatBytes(sec.finalBytes)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+                  ))}
+                </div>
+              </section>
+            </>
+          )}
 
           <Separator />
 

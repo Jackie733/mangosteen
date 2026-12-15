@@ -160,18 +160,8 @@ function ProjectTaskRows({
 
   if (items.length === 0) {
     return (
-      <div className="px-3 py-1.5 text-xs text-muted-foreground/70">
-        {isGeneral
-          ? filter === "attention"
-            ? "暂无待处理会话"
-            : filter === "closed"
-              ? "暂无已关闭会话"
-              : "暂无活跃会话"
-          : filter === "attention"
-            ? "暂无待处理任务"
-            : filter === "closed"
-              ? "暂无已关闭任务"
-              : "暂无活跃任务"}
+      <div className="px-3 py-1.5 text-xs text-muted-foreground/65">
+        {searchQuery.trim() ? "无匹配" : "暂无"}
       </div>
     );
   }
@@ -571,10 +561,10 @@ export function Sidebar() {
             <InputGroupInput
               type="search"
               size="sm"
-              aria-label="搜索会话、任务或分支"
+              aria-label="搜索任务或分支"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索会话、任务或分支..."
+              placeholder="搜索..."
               className="text-xs"
             />
             <InputGroupAddon align="inline-start">
@@ -917,18 +907,15 @@ export function Sidebar() {
       <AlertDialog open={Boolean(dirtyCloseTarget)} onOpenChange={(next) => !next && setDirtyCloseTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Worktree 存在未合并改动</AlertDialogTitle>
-            <AlertDialogDescription>
-              「{dirtyCloseTarget?.task.title}」的 Worktree 仍有未合入主干的代码。
-            </AlertDialogDescription>
+            <AlertDialogTitle>「{dirtyCloseTarget?.task.title}」有未合入改动</AlertDialogTitle>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogClose render={<Button variant="ghost" />}>取消</AlertDialogClose>
             <Button variant="outline" onClick={() => void finishDirtyClose(false)}>
-              保留 Worktree 仅关闭
+              保留 Worktree
             </Button>
             <Button variant="destructive" onClick={() => void finishDirtyClose(true)}>
-              丢弃改动并清理
+              丢弃并清理
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
@@ -938,15 +925,15 @@ export function Sidebar() {
       <AlertDialog open={Boolean(forceDeleteTarget)} onOpenChange={(next) => !next && setForceDeleteTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>强制删除任务及沙箱？</AlertDialogTitle>
+            <AlertDialogTitle>强制删除「{forceDeleteTarget?.task.title}」？</AlertDialogTitle>
             <AlertDialogDescription>
-              「{forceDeleteTarget?.task.title}」的未合并改动和会话记录将被永久删除。
+              未合并改动和会话记录将被永久清除。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogClose render={<Button variant="ghost" />}>取消</AlertDialogClose>
             <Button variant="destructive" onClick={() => void confirmForceDelete()}>
-              确认强制删除
+              强制删除
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>
@@ -956,15 +943,15 @@ export function Sidebar() {
       <AlertDialog open={Boolean(removeProjectTarget)} onOpenChange={(next) => !next && setRemoveProjectTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>从 Hub 移除「{removeProjectTarget?.name}」？</AlertDialogTitle>
+            <AlertDialogTitle>移除「{removeProjectTarget?.name}」？</AlertDialogTitle>
             <AlertDialogDescription>
-              仅从列表移除，不删除本地仓库文件。
+              不删除本地仓库文件。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogClose render={<Button variant="ghost" />}>取消</AlertDialogClose>
             <Button variant="destructive" onClick={() => void confirmRemoveProject()}>
-              确认移除
+              移除
             </Button>
           </AlertDialogFooter>
         </AlertDialogPopup>

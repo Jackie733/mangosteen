@@ -6,7 +6,6 @@ import {
   FolderPlus,
   Globe,
   Moon,
-  RefreshCw,
   Send,
   Settings,
   SlidersHorizontal,
@@ -208,7 +207,7 @@ export function GlobalSettingsModal() {
       items: [
         {
           id: "general",
-          label: "常规与外观",
+          label: "常规",
           icon: SlidersHorizontal,
           dirty: langDirty || notifDirty || terminalDirty,
         },
@@ -220,40 +219,12 @@ export function GlobalSettingsModal() {
         },
         {
           id: "workspace",
-          label: "Hub 与项目",
+          label: "项目",
           icon: FolderGit2,
         },
       ],
     },
   ];
-
-  const sectionAction =
-    section === "cli" ? (
-      <Button
-        type="button"
-        size="xs"
-        variant="outline"
-        data-testid="global-refresh-cli-btn"
-        loading={refreshingCli}
-        onClick={() => void handleRefreshCli()}
-      >
-        <RefreshCw aria-hidden="true" className="size-3" />
-        <span>重新探测 CLI</span>
-      </Button>
-    ) : section === "workspace" && hub?.hubMode && hub.projects.length > 0 ? (
-      <Button
-        type="button"
-        size="xs"
-        variant="outline"
-        onClick={() => {
-          setGlobalSettingsOpen(false);
-          setAddProjectOpen(true);
-        }}
-      >
-        <FolderPlus aria-hidden="true" className="size-3" />
-        <span>添加项目</span>
-      </Button>
-    ) : undefined;
 
   const permissionBadge = () => {
     switch (notifPermission) {
@@ -277,7 +248,6 @@ export function GlobalSettingsModal() {
       groups={groups}
       activeSection={section}
       onSelectSection={setSection}
-      sectionAction={sectionAction}
       footer={
         <>
           {anyDirty && (
@@ -288,7 +258,7 @@ export function GlobalSettingsModal() {
               disabled={saving}
               onClick={handleDiscardChanges}
             >
-              放弃更改
+              放弃
             </Button>
           )}
           <DialogClose render={<Button type="button" variant="ghost" />}>
@@ -301,7 +271,7 @@ export function GlobalSettingsModal() {
               loading={saving}
               onClick={() => void handleSavePreferences()}
             >
-              保存全局偏好
+              保存
             </Button>
           )}
         </>
@@ -484,102 +454,106 @@ export function GlobalSettingsModal() {
           cooldownCount={hub?.cooldownCount ?? 0}
           clearingCooldown={clearingCooldown}
           onClearCooldown={() => void handleClearCooldown()}
+          refreshingCli={refreshingCli}
+          onRefreshCli={() => void handleRefreshCli()}
         />
       )}
 
       {section === "workspace" && (
-        <div className="flex flex-col gap-5 text-xs" data-testid="global-pane-workspace">
-          {/* Single borderless KPI stat strip */}
-          <div className="grid grid-cols-3 divide-x divide-border/50 overflow-hidden rounded-xl bg-muted/40">
-            <div className="px-3.5 py-2.5">
-              <div className="text-[11px] text-muted-foreground">运行模式</div>
-              <div className="mt-0.5 text-sm font-semibold text-foreground">
-                {hub?.hubMode ? "多项目 Hub" : "单项目模式"}
-              </div>
-            </div>
-            <div className="px-3.5 py-2.5">
-              <div className="text-[11px] text-muted-foreground">已纳管项目</div>
-              <div className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
-                {hub?.hubMode ? hub.projects.length : 1}
-              </div>
-            </div>
-            <div className="px-3.5 py-2.5">
-              <div className="text-[11px] text-muted-foreground">运行中任务</div>
-              <div className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
-                {hub?.activeRuns.length ?? 0}
-              </div>
-            </div>
-          </div>
-
-          <section className="flex flex-col gap-3">
-            {hub?.hubMode ? (
-              hub.projects.length === 0 ? (
-                <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-8">
-                  <EmptyHeader className="gap-1">
-                    <EmptyTitle className="text-xs font-medium">尚未纳管项目</EmptyTitle>
-                  </EmptyHeader>
-                  <EmptyContent>
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        setGlobalSettingsOpen(false);
-                        setAddProjectOpen(true);
-                      }}
-                    >
-                      <FolderPlus aria-hidden="true" className="size-3" />
-                      <span>添加项目</span>
-                    </Button>
-                  </EmptyContent>
-                </Empty>
-              ) : (
-                <>
-                  <h4 className="font-semibold text-foreground">已纳管项目</h4>
-                  <div className="divide-y divide-border/60 border-y border-border/60">
-                    {hub.projects.map((proj) => (
-                      <div key={proj.id} className="flex items-center justify-between gap-3 py-2.5">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 font-medium text-foreground">
-                            <span className="truncate">{proj.name}</span>
-                            {!proj.initialized && <Badge size="sm" variant="outline">未初始化</Badge>}
-                          </div>
-                          <div className="truncate font-mono text-[11px] text-muted-foreground">{proj.root}</div>
-                        </div>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          data-testid={`global-open-project-settings-${proj.id}`}
-                          onClick={() => {
-                            setGlobalSettingsOpen(false);
-                            setSettingsOpen(true, proj.id);
-                          }}
-                        >
-                          项目设置
-                        </Button>
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )
+        <div className="flex flex-col gap-4 text-xs" data-testid="global-pane-workspace">
+          {hub?.hubMode ? (
+            hub.projects.length === 0 ? (
+              <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-10">
+                <EmptyHeader className="gap-1">
+                  <EmptyTitle className="text-xs font-medium">尚未纳管项目</EmptyTitle>
+                </EmptyHeader>
+                <EmptyContent>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      setGlobalSettingsOpen(false);
+                      setAddProjectOpen(true);
+                    }}
+                  >
+                    <FolderPlus aria-hidden="true" className="size-3" />
+                    <span>添加项目</span>
+                  </Button>
+                </EmptyContent>
+              </Empty>
             ) : (
-              <div className="flex items-center justify-between border-y border-border/60 py-3">
-                <span className="text-muted-foreground">单项目模式</span>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  onClick={() => {
-                    setGlobalSettingsOpen(false);
-                    setSettingsOpen(true, null);
-                  }}
-                >
-                  打开当前项目设置
-                </Button>
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 tabular-nums">
+                    <span className="font-semibold text-foreground">{hub.projects.length} 个项目</span>
+                    {hub.activeRuns.length > 0 && (
+                      <Badge size="sm" variant="info">{hub.activeRuns.length} 运行中</Badge>
+                    )}
+                  </div>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      setGlobalSettingsOpen(false);
+                      setAddProjectOpen(true);
+                    }}
+                  >
+                    <FolderPlus aria-hidden="true" className="size-3" />
+                    <span>添加项目</span>
+                  </Button>
+                </div>
+                <div className="divide-y divide-border/60 border-y border-border/60">
+                  {hub.projects.map((proj) => (
+                    <div key={proj.id} className="flex items-center justify-between gap-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-medium text-foreground">
+                          <span className="truncate">{proj.name}</span>
+                          {!proj.initialized && <Badge size="sm" variant="outline">未初始化</Badge>}
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-muted-foreground">{proj.root}</div>
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        data-testid={`global-open-project-settings-${proj.id}`}
+                        onClick={() => {
+                          setGlobalSettingsOpen(false);
+                          setSettingsOpen(true, proj.id);
+                        }}
+                      >
+                        项目设置
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )
+          ) : (
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-muted/40 px-3.5 py-3">
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="font-semibold text-foreground">当前项目</span>
+                {(hub?.activeRuns.length ?? 0) > 0 && (
+                  <Badge size="sm" variant="info" className="tabular-nums">
+                    {hub?.activeRuns.length} 运行中
+                  </Badge>
+                )}
               </div>
-            )}
-          </section>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => {
+                  setGlobalSettingsOpen(false);
+                  setSettingsOpen(true, null);
+                }}
+              >
+                项目设置
+              </Button>
+            </div>
+          )}
         </div>
       )}
     </SettingsDialogLayout>

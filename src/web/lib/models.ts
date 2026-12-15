@@ -32,14 +32,14 @@ export function formatModelLabel(
 }
 
 const EFFORT_LABELS: Record<ReasoningEffort, string> = {
-  minimal: "极简 (minimal)",
-  low: "低 (low)",
-  medium: "中 (medium)",
-  high: "高 (high)",
-  xhigh: "极高 (xhigh)",
-  max: "最大 (max)",
-  ultra: "超深度 (ultra)",
-  auto: "自动 (auto)",
+  minimal: "极简",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最大",
+  ultra: "超深度",
+  auto: "自动",
 };
 
 export function effortLabel(effort: ReasoningEffort): string {
@@ -268,7 +268,7 @@ export function collectRoutingModelOptions(
   const opts: RunnerModelOption[] = [];
   for (const h of harnesses) {
     if (isHarnessDisabled(visibility, h.id)) continue;
-    const harnessLabel = `${h.label} (${h.installed ? h.subscription : "未安装"})`;
+    const harnessLabel = h.installed ? h.label : `${h.label} · 未安装`;
     for (const m of h.models) {
       if (!isModelVisible(visibility, h.id, m)) continue;
       opts.push({

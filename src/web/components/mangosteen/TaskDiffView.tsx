@@ -92,7 +92,7 @@ function DiffBinaryImagePreview({
           render={<a href={downloadHref} download={name} />}
         >
           <Download aria-hidden="true" className="size-3" />
-          <span>下载图片</span>
+          <span>下载</span>
         </Button>
       </div>
       <ImageLightbox
@@ -547,7 +547,7 @@ export function TaskDiffView({
     content = <pre className="task-diff-metadata">{patch.metadata.trimEnd()}</pre>;
   } else if (file || (observation && observation.diffStatus !== "empty")) {
     isStatusBlock = true;
-    content = observation?.diffTruncated ? "Diff 已截断，此文件的补丁未包含在预览中" : "没有可预览的文本补丁";
+    content = observation?.diffTruncated ? "补丁因截断未包含" : "无可预览补丁";
   } else if (observation) {
     isStatusBlock = true;
     content = (
@@ -563,11 +563,11 @@ export function TaskDiffView({
   return (
     <div ref={layoutRef} className="task-diff" data-testid="task-diff">
       <div className="task-diff-toolbar">
-        <span className="task-diff-wide-count">变更文件 {files.length}</span>
+        <span className="task-diff-wide-count">{files.length} 文件</span>
         <div className="task-diff-picker">
           <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
             <PopoverTrigger render={<Button ref={triggerRef} variant="ghost" size="xs" disabled={!files.length} data-testid="task-diff-picker" />}>
-              变更文件 {files.length} <ChevronDown aria-hidden="true" className="size-3" />
+              {files.length} 文件 <ChevronDown aria-hidden="true" className="size-3" />
             </PopoverTrigger>
             <PopoverPopup align="start" initialFocus={searchRef} className="w-72" viewportClassName="p-0!">
               <PopoverTitle className="sr-only">变更文件</PopoverTitle>
@@ -595,10 +595,10 @@ export function TaskDiffView({
         <div className="task-diff-signals">
           {signals}
           {observation?.diffTruncated && (
-            <Badge size="sm" variant="warning">Diff 已截断，预览不完整</Badge>
+            <Badge size="sm" variant="warning">Diff 已截断</Badge>
           )}
           {request.failed && observation && (
-            <Badge size="sm" variant="error">刷新失败，正在显示上次结果</Badge>
+            <Badge size="sm" variant="error">刷新失败</Badge>
           )}
         </div>
       )}
@@ -691,7 +691,7 @@ export function TaskDiffView({
                 onClick={onSendDiffCommentsFix}
               >
                 <Send aria-hidden="true" className="size-3" />
-                <span>一键让主程修复</span>
+                <span>发送修复</span>
               </Button>
             )}
           </div>

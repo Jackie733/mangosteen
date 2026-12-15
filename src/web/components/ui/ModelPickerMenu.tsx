@@ -21,13 +21,6 @@ import {
 } from "./command.tsx";
 import { ModelVendorIcon } from "./ModelVendorIcon.tsx";
 
-function tierVariant(tier: string): "info" | "success" | "warning" | "secondary" {
-  if (tier === "sota") return "info";
-  if (tier === "fast") return "success";
-  if (tier === "review") return "warning";
-  return "secondary";
-}
-
 function formatCooldownRemaining(until: number, now: number): string {
   const sec = Math.max(1, Math.ceil((until - now) / 1000));
   if (sec < 60) return `${sec}s`;
@@ -99,10 +92,6 @@ function ModelPickerRow({
           ) : (
             option.preserved && <Badge size="sm" variant="warning">已保留</Badge>
           )}
-          {option.unverified && <Badge size="sm" variant="secondary">未验证</Badge>}
-          <Badge size="sm" variant={tierVariant(option.tier)} className="h-4.5 px-1 text-[10px] uppercase">
-            {option.tier}
-          </Badge>
           {selected && <Check aria-hidden="true" className="size-3.5" />}
         </span>
       </CommandItem>
@@ -217,7 +206,7 @@ export function ModelPickerMenu({
                   onClick={onManageModels}
                 >
                   <SlidersHorizontal aria-hidden="true" className="size-3" />
-                  <span>前往全局设置开启模型</span>
+                  <span>管理模型</span>
                 </Button>
               )}
             </div>

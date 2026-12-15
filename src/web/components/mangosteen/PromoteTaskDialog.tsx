@@ -171,7 +171,7 @@ export function PromoteTaskDialog({
           ) : (
             <>
               <div className="flex flex-col gap-1.5">
-                <Label className="text-xs text-muted-foreground">目标项目</Label>
+                <Label className="text-xs text-muted-foreground">项目</Label>
                 <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto pr-0.5">
                   {projects.map((proj) => {
                     const active = selectedProject?.id === proj.id;
@@ -205,7 +205,7 @@ export function PromoteTaskDialog({
 
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="promote-task-title" className="text-xs text-muted-foreground">
-                  任务标题
+                  标题
                 </Label>
                 <Input
                   id="promote-task-title"
@@ -213,7 +213,7 @@ export function PromoteTaskDialog({
                   size="sm"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="输入项目任务标题"
+                  placeholder="任务标题"
                 />
               </div>
 
@@ -246,7 +246,7 @@ export function PromoteTaskDialog({
                   rows={2}
                   value={initialPrompt}
                   onChange={(e) => setInitialPrompt(e.target.value)}
-                  placeholder="留空则稍后发送"
+                  placeholder="可选"
                   className="text-xs"
                 />
               </div>
@@ -269,7 +269,7 @@ export function PromoteTaskDialog({
                   {hasDiscussion && (
                     <Badge size="sm" variant="secondary" className="gap-1">
                       <Sparkles aria-hidden="true" className="size-3" />
-                      <span>讨论交接摘要</span>
+                      <span>讨论摘要</span>
                     </Badge>
                   )}
                 </div>
@@ -290,7 +290,7 @@ export function PromoteTaskDialog({
               onClick={() => void handleSubmit()}
             >
               <FolderInput aria-hidden="true" className="size-3.5" />
-              <span>{initialPrompt.trim() ? "转入并开始执行" : "转入项目"}</span>
+              <span>{initialPrompt.trim() ? "转入并发送" : "转入项目"}</span>
             </Button>
           </DialogFooter>
         )}

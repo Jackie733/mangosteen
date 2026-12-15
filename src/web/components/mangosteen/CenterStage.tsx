@@ -32,7 +32,7 @@ import {
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
 import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
-import { invalidateProjectTasks, useHubStateQuery, useScratchFilesQuery, useTaskDetailQuery } from "../../queries.ts";
+import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery } from "../../queries.ts";
 import {
   EMPTY_DRAFT,
   hasUnsentDraftContent,
@@ -569,6 +569,21 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const isNewCanvas = !selectedTaskId
     ? true
     : Boolean(detail && taskMessages.length === 0 && !liveRun && !pipelinePhase && !backgroundBusy);
+  const { data: localProjectData } = useProjectQuery(
+    activeProjectId,
+    isNewCanvas && !isGeneral && !hub?.hubMode,
+  );
+  const activeHubProject = hub?.hubMode && !isGeneral
+    ? (hub.projects.find((p) => p.id === activeProjectId) ??
+      hub.projects.find((p) => p.id === hub.activeProjectId) ??
+      null)
+    : null;
+  const canvasTitle = isGeneral
+    ? (hub?.generalWorkspace?.name ?? GENERAL_WORKSPACE_NAME)
+    : (activeHubProject?.name ||
+      localProjectData?.project?.name ||
+      localProjectData?.root?.split(/[\\/]/).filter(Boolean).pop() ||
+      "Mangosteen");
 
   const diffStats = detail?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 };
   const hasDiff = !isGeneral && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0);
@@ -818,7 +833,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 <BrandMark className="size-7" />
               </div>
               <h2 className="text-xl font-semibold tracking-tight text-foreground">
-                {isGeneral ? "开始自由对话" : "开始一个新任务"}
+                {canvasTitle}
               </h2>
             </div>
           </div>

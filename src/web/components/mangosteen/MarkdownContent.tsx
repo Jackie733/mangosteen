@@ -342,6 +342,7 @@ function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
       </div>
       <ScrollArea
         className={cn("console-msg-code-scroll h-auto", expanded && "is-expanded")}
+        scrollFade={isLong && !expanded}
         overscrollContain
       >
         {isDiff ? (
@@ -361,16 +362,6 @@ function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
           </pre>
         )}
       </ScrollArea>
-      {isLong && !expanded && (
-        <button
-          type="button"
-          onClick={() => setExpanded(true)}
-          className="flex w-full cursor-pointer items-center justify-center gap-1 border-t border-border/60 bg-muted/35 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-        >
-          <ChevronDown aria-hidden="true" className="size-3" />
-          <span>展开完整代码（共 {lineCount} 行）</span>
-        </button>
-      )}
     </div>
   );
 }

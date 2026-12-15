@@ -660,7 +660,7 @@ export function RightPanel({
           fallback={
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
               <Spinner className="size-3.5" />
-              <span>正在加载终端组件…</span>
+              <span>加载中…</span>
             </div>
           }
         >
@@ -805,9 +805,9 @@ export function RightPanel({
       <AlertDialog open={Boolean(rollbackTarget)} onOpenChange={(next) => !next && setRollbackTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>回滚沙箱到检查点 {rollbackTarget?.shortHash}？</AlertDialogTitle>
+            <AlertDialogTitle>回滚到 {rollbackTarget?.shortHash}？</AlertDialogTitle>
             <AlertDialogDescription>
-              回滚后，该检查点之后的 Worktree 代码改动将被丢弃，但对话历史会保留。
+              该检查点之后的代码改动将被丢弃，对话历史保留。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -835,9 +835,9 @@ export function RightPanel({
       <AlertDialog open={forceCleanupConfirm} onOpenChange={setForceCleanupConfirm}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>强制丢弃并清理 Worktree？</AlertDialogTitle>
+            <AlertDialogTitle>强制清理 Worktree？</AlertDialogTitle>
             <AlertDialogDescription>
-              沙箱中存在未合入主干的代码改动，强制清理将永久删除这些改动并释放磁盘空间。
+              未合入主干的代码改动将被永久删除。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
