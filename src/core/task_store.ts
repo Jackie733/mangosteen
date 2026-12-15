@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "./errors.ts";
@@ -81,6 +81,49 @@ export function taskChecksDir(root: string, taskId: string): string {
 export function taskAttachmentsDirPath(root: string, taskId: string): string {
   assertTaskId(taskId);
   return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "attachments");
+}
+
+export function taskSnapshotsDir(root: string, taskId: string): string {
+  assertTaskId(taskId);
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "snapshots");
+}
+
+export function taskRewindBackupsDir(root: string, taskId: string): string {
+  assertTaskId(taskId);
+  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "rewind-backups");
+}
+
+export function computeTaskPlanSha256(markdown: string): string {
+  return createHash("sha256").update(markdown, "utf8").digest("hex");
+}
+
+export function saveTaskPlanSnapshot(root: string, taskId: string, markdown: string): string {
+  assertTaskId(taskId);
+  const hash = computeTaskPlanSha256(markdown);
+  const filePath = resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "snapshots", `plan-${hash}.md`);
+  if (!fs.existsSync(filePath)) {
+    atomicWriteFile(filePath, markdown);
+  }
+  return hash;
+}
+
+export function readTaskPlanSnapshot(root: string, taskId: string, hash: string): string | null {
+  assertTaskId(taskId);
+  if (!/^[a-f0-9]{64}$/i.test(hash)) return null;
+  const filePath = resolveSafePath(
+    canonicalRoot(root),
+    MANGOSTEEN_DIR,
+    "tasks",
+    taskId,
+    "snapshots",
+    `plan-${hash.toLowerCase()}.md`,
+  );
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return readBoundedText(filePath, MAX_PLAN_BYTES);
+  } catch {
+    return null;
+  }
 }
 
 export function generateTaskId(): string {

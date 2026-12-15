@@ -261,6 +261,15 @@ export class HubExecutor {
     return this.supervisor.isTaskBusy(root, taskId);
   }
 
+  withExclusiveTaskLock<T>(
+    root: string,
+    taskId: string,
+    busyMessage: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return this.supervisor.withExclusiveTaskLock(root, taskId, busyMessage, fn);
+  }
+
   getLiveRunCount(): number {
     return this.supervisor.getLiveRunCount();
   }

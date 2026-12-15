@@ -35,6 +35,7 @@ import {
   type TaskStatus,
   type TaskTier,
 } from "../types/task.ts";
+import { GIT_REF_RE } from "./git.ts";
 import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, SHA256_RE, TASK_ID_RE, TOKEN_ID_RE } from "./primitives.ts";
 import { validateModelTarget } from "./project.ts";
 import { validateAgentRunRecord, validateProviderSessions } from "./runs.ts";
@@ -177,6 +178,24 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
   }
   if (raw.pasteBlocks !== undefined) {
     validatePasteBlocks(raw.pasteBlocks, String(raw.text).length, "taskMessage");
+  }
+  if (raw.checkpoint !== undefined) {
+    if (!isRecord(raw.checkpoint)) {
+      throw new MangosteenError("corrupt_record", "taskMessage.checkpoint 必须是对象");
+    }
+    assertSafeExtensionKeys(raw.checkpoint, "taskMessage.checkpoint");
+    const cp = raw.checkpoint;
+    if (
+      !isSafeInt(cp.capturedAt, 0) ||
+      (cp.gitCommit !== undefined && cp.gitCommit !== null && (typeof cp.gitCommit !== "string" || !GIT_REF_RE.test(cp.gitCommit))) ||
+      (cp.baseHead !== undefined && cp.baseHead !== null && (typeof cp.baseHead !== "string" || !GIT_REF_RE.test(cp.baseHead))) ||
+      (cp.indexTree !== undefined && cp.indexTree !== null && (typeof cp.indexTree !== "string" || !GIT_REF_RE.test(cp.indexTree))) ||
+      (cp.refName !== undefined && cp.refName !== null && !isSafeText(cp.refName, 200)) ||
+      (cp.codeTreeHash !== undefined && cp.codeTreeHash !== null && !isSafeText(cp.codeTreeHash, 128)) ||
+      (cp.planHash !== undefined && cp.planHash !== null && (typeof cp.planHash !== "string" || !SHA256_RE.test(cp.planHash)))
+    ) {
+      throw new MangosteenError("corrupt_record", "taskMessage.checkpoint 字段损坏");
+    }
   }
   if (raw.reviewReport !== undefined) validateReviewReport(raw.reviewReport);
   if (raw.checksSnapshot !== undefined) validateTaskChecksSnapshot(raw.checksSnapshot);

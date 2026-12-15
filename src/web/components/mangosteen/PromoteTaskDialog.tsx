@@ -21,16 +21,16 @@ import { Button } from "../ui/button.tsx";
 import {
   Dialog,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog.tsx";
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
+import { Switch } from "../ui/switch.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 
 export function PromoteTaskDialog({
@@ -141,24 +141,18 @@ export function PromoteTaskDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <FolderInput aria-hidden="true" className="size-4 text-brand" />
-            <span>转入项目任务</span>
+            <span>转入项目</span>
           </DialogTitle>
-          <DialogDescription>
-            在目标本地项目中创建新任务，并继承本次通用会话的方案文档、附件与讨论交接摘要。
-          </DialogDescription>
         </DialogHeader>
 
         <DialogPanel className="flex flex-col gap-4 pt-2">
           {projects.length === 0 ? (
-            <Empty className="py-8" data-testid="promote-no-projects">
+            <Empty className="gap-3 py-8" data-testid="promote-no-projects">
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <FolderGit2 aria-hidden="true" />
                 </EmptyMedia>
                 <EmptyTitle className="text-sm">尚未添加本地项目</EmptyTitle>
-                <EmptyDescription className="text-xs">
-                  先添加一个本地 Git 仓库，即可将当前讨论一键转入项目开始开发。
-                </EmptyDescription>
               </EmptyHeader>
               <EmptyContent>
                 <Button
@@ -224,31 +218,27 @@ export function PromoteTaskDialog({
               </div>
 
               {selectedProject?.isGitRepo && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-muted/30 px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                      <GitBranch aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                      <span>分配独立 Git Worktree 沙箱</span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] text-muted-foreground">
-                      推荐开启，隔离分支开发并支持 Diff 与一键交付
-                    </p>
-                  </div>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant={useWorktree ? "secondary" : "outline"}
-                    data-testid="promote-worktree-toggle"
-                    onClick={() => setUseWorktree((v) => !v)}
+                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 px-3 py-2">
+                  <Label
+                    htmlFor="promote-worktree-switch"
+                    className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground sm:text-xs"
                   >
-                    {useWorktree ? "已开启" : "主目录运行"}
-                  </Button>
+                    <GitBranch aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    <span>独立 Git Worktree</span>
+                  </Label>
+                  <Switch
+                    id="promote-worktree-switch"
+                    size="sm"
+                    data-testid="promote-worktree-toggle"
+                    checked={useWorktree}
+                    onCheckedChange={(v) => setUseWorktree(Boolean(v))}
+                  />
                 </div>
               )}
 
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="promote-initial-prompt" className="text-xs text-muted-foreground">
-                  首条执行指令（可选）
+                  首条指令
                 </Label>
                 <Textarea
                   id="promote-initial-prompt"
@@ -256,14 +246,14 @@ export function PromoteTaskDialog({
                   rows={2}
                   value={initialPrompt}
                   onChange={(e) => setInitialPrompt(e.target.value)}
-                  placeholder="留空则仅导入上下文，稍后再发消息；填写则立即在项目中开始执行"
+                  placeholder="留空则稍后发送"
                   className="text-xs"
                 />
               </div>
 
               {(hasPlan || uniqueAttachmentCount > 0 || hasDiscussion) && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <span>将自动继承：</span>
+                  <span>继承</span>
                   {hasPlan && (
                     <Badge size="sm" variant="secondary" className="gap-1">
                       <FileText aria-hidden="true" className="size-3" />

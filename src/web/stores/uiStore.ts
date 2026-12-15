@@ -8,10 +8,20 @@ import {
 
 export type RightPanelTab = "diff" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
 export type GlobalSettingsSection = "general" | "cli" | "workspace";
+export type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
 export type TaskListFilter = "open" | "attention" | "closed";
 export type ThemeMode = "light" | "dark";
 
 export type ToastTone = "info" | "success" | "error" | "warning";
+
+export interface ToastOptions {
+  description?: string;
+  timeout?: number;
+  action?: {
+    label: string;
+    onClick: () => void;
+  };
+}
 
 export const RIGHT_PANEL_MIN_WIDTH = 360;
 
@@ -37,7 +47,9 @@ interface UiState {
   globalSettingsSection: GlobalSettingsSection;
   settingsOpen: boolean;
   settingsProjectId: string | null;
+  settingsSection: ProjectSettingsSection;
   addProjectOpen: boolean;
+  activeRewindToast: { id: string; taskId: string } | null;
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
@@ -61,9 +73,13 @@ interface UiState {
   setSearchQuery: (q: string) => void;
   setGlobalSettingsOpen: (open: boolean, section?: GlobalSettingsSection) => void;
   setGlobalSettingsSection: (section: GlobalSettingsSection) => void;
-  setSettingsOpen: (open: boolean, projectId?: string | null) => void;
+  setSettingsOpen: (open: boolean, projectId?: string | null, section?: ProjectSettingsSection) => void;
+  setSettingsSection: (section: ProjectSettingsSection) => void;
   setAddProjectOpen: (open: boolean) => void;
-  showToast: (text: string, tone?: ToastTone) => void;
+  showToast: (text: string, tone?: ToastTone, opts?: ToastOptions) => string;
+  dismissToast: (id: string) => void;
+  setActiveRewindToast: (taskId: string, toastId: string) => void;
+  dismissRewindToast: (taskId?: string) => void;
 }
 
 function readStoredTheme(): ThemeMode {
@@ -107,7 +123,9 @@ export const useUiStore = create<UiState>((set, get) => ({
   globalSettingsSection: "general",
   settingsOpen: false,
   settingsProjectId: null,
+  settingsSection: "automation",
   addProjectOpen: false,
+  activeRewindToast: null,
 
   setTheme: (theme) => {
     applyThemeToDom(theme);
@@ -181,7 +199,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       ...(globalSettingsOpen ? { globalSettingsSection: section ?? "general" } : {}),
     }),
   setGlobalSettingsSection: (globalSettingsSection) => set({ globalSettingsSection }),
-  setSettingsOpen: (settingsOpen, projectId) =>
+  setSettingsOpen: (settingsOpen, projectId, section) =>
     set((prev) => ({
       settingsOpen,
       settingsProjectId: settingsOpen
@@ -189,13 +207,40 @@ export const useUiStore = create<UiState>((set, get) => ({
           ? projectId
           : prev.activeProjectId
         : prev.settingsProjectId,
+      ...(settingsOpen ? { settingsSection: section ?? "automation" } : {}),
     })),
+  setSettingsSection: (settingsSection) => set({ settingsSection }),
   setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
-  showToast: (text, tone = "info") => {
+  showToast: (text, tone = "info", opts) =>
     toastManager.add({
       title: text,
+      ...(opts?.description ? { description: opts.description } : {}),
       type: tone,
-      timeout: tone === "error" ? 5000 : 3400,
-    });
+      timeout: opts?.timeout ?? (tone === "error" ? 5000 : 3400),
+      ...(opts?.action
+        ? {
+            actionProps: {
+              children: opts.action.label,
+              onClick: opts.action.onClick,
+            },
+          }
+        : {}),
+    }),
+  dismissToast: (id) => {
+    toastManager.close(id);
+  },
+  setActiveRewindToast: (taskId, toastId) => {
+    const prev = get().activeRewindToast;
+    if (prev && prev.id !== toastId) {
+      toastManager.close(prev.id);
+    }
+    set({ activeRewindToast: { id: toastId, taskId } });
+  },
+  dismissRewindToast: (taskId) => {
+    const prev = get().activeRewindToast;
+    if (!prev) return;
+    if (taskId && prev.taskId !== taskId) return;
+    toastManager.close(prev.id);
+    set({ activeRewindToast: null });
   },
 }));

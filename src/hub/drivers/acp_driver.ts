@@ -263,7 +263,7 @@ export function driveAcpProcess(
     options.onTraceEvent?.({ type: "turn.start", turnIndex });
   };
 
-  const flushBuffers = () => {
+  const flushThinkingBuffer = () => {
     if (thinkingBuf.trim()) {
       ensureTurnStarted();
       const bounded = formatTraceTextBounded(thinkingBuf.trim());
@@ -276,6 +276,10 @@ export function driveAcpProcess(
       options.onDisplayText?.(`💭 ${thinkingBuf.trim()}\n`);
     }
     thinkingBuf = "";
+  };
+
+  const flushBuffers = () => {
+    flushThinkingBuffer();
 
     if (textBuf.trim()) {
       ensureTurnStarted();
@@ -413,6 +417,9 @@ export function driveAcpProcess(
       const chunk = extractAcpContentText(update.content);
       if (!chunk) return;
       ensureTurnStarted();
+      if (thinkingBuf.trim()) {
+        flushThinkingBuffer();
+      }
       textBuf += chunk;
       options.onDelta?.("text", chunk);
       return;

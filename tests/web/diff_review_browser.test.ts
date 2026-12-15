@@ -148,9 +148,9 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.click('[data-testid="project-settings-modal"] [data-testid="settings-nav-checks"]');
       await page.waitForSelector('[data-testid="project-add-check-btn"]', { visible: true });
       await page.click('[data-testid="project-add-check-btn"]');
-      await page.waitForSelector('input[placeholder="名称（如 Typecheck）"]', { visible: true });
-      await page.type('input[placeholder="名称（如 Typecheck）"]', "Smoke");
-      await page.type('input[placeholder="命令（如 bun run typecheck）"]', "echo ok");
+      await page.waitForSelector('[data-testid="project-check-name-0"]', { visible: true });
+      await page.type('[data-testid="project-check-name-0"]', "Smoke");
+      await page.type('[data-testid="project-check-command-0"]', "echo ok");
 
       const [saved] = await Promise.all([
         page.waitForResponse(

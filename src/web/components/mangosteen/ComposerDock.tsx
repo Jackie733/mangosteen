@@ -133,7 +133,7 @@ function PlanQuoteCard({
           }
         >
           <span className="shrink-0 font-medium text-foreground/90">
-            plan.md · 引用 {index + 1}（选中时的文本）
+            plan.md · 引用 {index + 1}
           </span>
           <ChevronDown
             className={cn(
@@ -347,7 +347,7 @@ export function ComposerDock({
       {queuedTurns.length > 0 && (
         <div className="flex flex-col gap-1" data-testid="queued-turns-bar">
           <div className="text-[11px] font-medium text-muted-foreground">
-            待发队列（{queuedTurns.length}）· 当前轮次结束后自动执行
+            待发队列 ({queuedTurns.length})
           </div>
           <div className="divide-y divide-border/50 overflow-hidden rounded-lg bg-muted/45">
             {queuedTurns.map((q) => (

@@ -1,6 +1,9 @@
+import { randomBytes } from "node:crypto";
 import {
   appendTaskMessage,
+  captureTaskMessageCheckpoint,
   clearTaskProviderSessions,
+  deleteWorktreeSnapshotRef,
   enqueueTurn,
   inspectTaskWorktree,
   isGeneralWorkspace,
@@ -40,11 +43,28 @@ export class TurnDispatcher {
     },
   ) {}
 
+  private async captureCheckpointSafe(
+    base: string,
+    taskId: string,
+    msgId: string,
+    opts?: { skipLock?: boolean },
+  ) {
+    try {
+      return await captureTaskMessageCheckpoint(base, taskId, msgId, opts);
+    } catch {
+      return undefined;
+    }
+  }
+
   private async executeCheckCommand(base: string, taskId: string, rawText: string) {
+    const msgId = `msg-${randomBytes(5).toString("hex")}`;
+    const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
     await appendTaskMessage(base, taskId, {
+      id: msgId,
       role: "user",
       text: rawText.trim(),
       slashCommand: "check",
+      checkpoint,
     });
     const key = makeTaskKey(base, taskId);
     const controller = this.deps.supervisor.beginPipelineCancellationScope(key);
@@ -60,10 +80,14 @@ export class TurnDispatcher {
   }
 
   private async executeCompactCommand(base: string, taskId: string, rawText: string, rest: string) {
+    const msgId = `msg-${randomBytes(5).toString("hex")}`;
+    const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
     await appendTaskMessage(base, taskId, {
+      id: msgId,
       role: "user",
       text: rawText.trim(),
       slashCommand: "compact",
+      checkpoint,
     });
     const latestState = readTaskState(base, taskId);
     const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
@@ -125,6 +149,9 @@ export class TurnDispatcher {
     }
     const effectiveMode: TaskInteractionMode = command === "plan" ? "plan" : input.mode ?? state.mode;
     const key = makeTaskKey(base, taskId);
+    if (this.deps.supervisor.isExclusiveOpActive(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在执行回退或恢复操作，请稍后再发送");
+    }
     const activeHandle = this.deps.supervisor.getActiveHandle(base, taskId);
     const isTaskRunning = this.deps.supervisor.isTaskBusy(base, taskId);
 
@@ -136,12 +163,16 @@ export class TurnDispatcher {
         (activeHandle.action === "turn" || activeHandle.action === "plan") &&
         (activeHandle.action === "plan") === (effectiveMode === "plan");
       if (wantsSteer && steerableAction && activeHandle?.session?.steer && activeHandle.capabilities?.steerMode !== "none") {
+        const msgId = `msg-${randomBytes(5).toString("hex")}`;
+        // Capture a lock-free read-only snapshot right before steering (active run holds the write lock).
+        const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId, { skipLock: true });
         const steerRes = await activeHandle.session.steer({
           text: input.text.trim(),
           steerId: `steer-${Date.now().toString(36)}`,
         });
         if (steerRes.accepted) {
           await appendTaskMessage(base, taskId, {
+            id: msgId,
             role: "user",
             text: input.text.trim(),
             mode: effectiveMode,
@@ -149,9 +180,15 @@ export class TurnDispatcher {
             mentions: input.mentions,
             pasteBlocks: input.pasteBlocks,
             pasteBlockHints: input.pasteBlockHints,
+            checkpoint,
           });
           this.deps.emit({ type: "task.updated", root: base, taskId });
           return { kind: "steered", runId: activeHandle.runId, steerMode: steerRes.mode };
+        }
+        // Release pinned snapshot refs if steering was declined.
+        if (checkpoint?.refName) {
+          deleteWorktreeSnapshotRef(base, checkpoint.refName);
+          if (checkpoint.indexTree) deleteWorktreeSnapshotRef(base, `${checkpoint.refName}-idx`);
         }
       }
       const { queued } = await enqueueTurn(base, taskId, {
@@ -197,10 +234,14 @@ export class TurnDispatcher {
 
       // 4. Explicit /review slash command (uses the caller's selected model when provided)
       if (command === "review") {
+        const msgId = `msg-${randomBytes(5).toString("hex")}`;
+        const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         await appendTaskMessage(base, taskId, {
+          id: msgId,
           role: "user",
           text: input.text.trim(),
           slashCommand: "review",
+          checkpoint,
         });
         runId = await this.deps.startRun({
           root: base,
@@ -212,7 +253,10 @@ export class TurnDispatcher {
         });
       } else {
         // 5. Normal conversational turn or /plan turn.
+        const msgId = `msg-${randomBytes(5).toString("hex")}`;
+        const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         const { message: userMsg } = await appendTaskMessage(base, taskId, {
+          id: msgId,
           role: "user",
           text: input.text.trim(),
           mode: effectiveMode,
@@ -222,6 +266,7 @@ export class TurnDispatcher {
           pasteBlockHints: input.pasteBlockHints,
           slashCommand: command ?? undefined,
           skillName: input.skillName,
+          checkpoint,
         });
         this.deps.emit({ type: "task.updated", root: base, taskId });
 
@@ -305,10 +350,14 @@ export class TurnDispatcher {
         }
 
         if (command === "review") {
+          const msgId = `msg-${randomBytes(5).toString("hex")}`;
+          const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
           const { message } = await appendTaskMessage(base, taskId, {
+            id: msgId,
             role: "user",
             text: nextTurn.text.trim(),
             slashCommand: "review",
+            checkpoint,
           });
           appendedUserMsgId = message.id;
           await this.deps.startRun({
@@ -324,7 +373,10 @@ export class TurnDispatcher {
           return;
         }
 
+        const msgId = `msg-${randomBytes(5).toString("hex")}`;
+        const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         const { message: userMsg } = await appendTaskMessage(base, taskId, {
+          id: msgId,
           role: "user",
           text: nextTurn.text.trim(),
           mode: effectiveMode,
@@ -333,6 +385,7 @@ export class TurnDispatcher {
           pasteBlocks: nextTurn.pasteBlocks,
           slashCommand: command ?? undefined,
           skillName: nextTurn.skillName,
+          checkpoint,
         });
         appendedUserMsgId = userMsg.id;
         await this.deps.startRun({

@@ -20,14 +20,12 @@ import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
   Dialog,
-  DialogDescription,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog.tsx";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia } from "../ui/empty.tsx";
-import { Kbd, KbdGroup } from "../ui/kbd.tsx";
 import { ElicitationCard } from "./ComposerDock.tsx";
 
 export type AttentionQueueTaskInput = TaskSummary & {
@@ -85,7 +83,7 @@ export function buildAttentionQueueItems(
       projectName: el.projectName ?? task?.projectName,
       workspaceKind: el.workspaceKind ?? task?.workspaceKind,
       title: task?.title || el.taskId,
-      subtitle: el.message || "Agent 等待你确认信息",
+      subtitle: "",
       elicitation: el,
       task,
     });
@@ -106,7 +104,7 @@ export function buildAttentionQueueItems(
         projectName: task.projectName,
         workspaceKind: task.workspaceKind,
         title: task.title,
-        subtitle: task.attentionReason || "需要人工介入处理",
+        subtitle: task.attentionReason ?? "",
         task,
       });
     } else if (task.derivedStatus === "checks_failed") {
@@ -119,7 +117,7 @@ export function buildAttentionQueueItems(
         projectName: task.projectName,
         workspaceKind: task.workspaceKind,
         title: task.title,
-        subtitle: "项目 Checks 存在失败项",
+        subtitle: "",
         task,
       });
     } else if (task.derivedStatus === "review_concern") {
@@ -132,7 +130,7 @@ export function buildAttentionQueueItems(
         projectName: task.projectName,
         workspaceKind: task.workspaceKind,
         title: task.title,
-        subtitle: "异构代码审查存在阻塞或关注建议",
+        subtitle: "",
         task,
       });
     } else if (task.derivedStatus === "ready_to_deliver") {
@@ -147,8 +145,8 @@ export function buildAttentionQueueItems(
         title: task.title,
         subtitle:
           task.diffStats.filesChanged > 0
-            ? `已就绪待交付 · +${task.diffStats.additions} -${task.diffStats.deletions} (${task.diffStats.filesChanged} 文件)`
-            : "已就绪待交付",
+            ? `+${task.diffStats.additions} -${task.diffStats.deletions} · ${task.diffStats.filesChanged} 文件`
+            : "",
         task,
       });
     }
@@ -264,16 +262,8 @@ export function AttentionQueueDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <Inbox className="size-4 text-brand" aria-hidden="true" />
-            <span>待处理速审队列</span>
-            <KbdGroup className="ms-1">
-              <Kbd>Mod</Kbd>
-              <Kbd>Shift</Kbd>
-              <Kbd>J</Kbd>
-            </KbdGroup>
+            <span>待处理队列</span>
           </DialogTitle>
-          <DialogDescription>
-            跨通用会话与全部项目汇总需要确认提问、修复失败、复核审查或交付合入的事项。使用 ↑/↓ 切换，Enter 直达，Esc 关闭。
-          </DialogDescription>
         </DialogHeader>
 
         <DialogPanel className="pt-2">
@@ -284,7 +274,7 @@ export function AttentionQueueDialog({
                   <CheckCircle2 className="size-6 text-success" aria-hidden="true" />
                 </EmptyMedia>
                 <EmptyDescription className="text-xs">
-                  当前没有待处理事项，所有任务井然有序。
+                  暂无待处理事项
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -356,9 +346,11 @@ export function AttentionQueueDialog({
                                       : "待交付"}
                             </Badge>
                           </div>
-                          <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
-                            {item.subtitle}
-                          </p>
+                          {item.subtitle && (
+                            <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                              {item.subtitle}
+                            </p>
+                          )}
                         </div>
                       </div>
                       <Button

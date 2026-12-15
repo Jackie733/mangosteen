@@ -1,5 +1,6 @@
 import {
   Children,
+  cloneElement,
   createContext,
   isValidElement,
   memo,
@@ -13,28 +14,54 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { Check, Copy, Download, ImagePlus } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  Download,
+  FileCode2,
+  ImagePlus,
+  Info,
+  Lightbulb,
+  OctagonAlert,
+  Sparkles,
+  WrapText,
+} from "lucide-react";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmFromMarkdown } from "mdast-util-gfm";
 import { gfm } from "micromark-extension-gfm";
 import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { scratchFileUrl, taskAttachmentUrl, taskDiffImageUrl } from "../../api.ts";
+import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import { getCachedHighlighter, loadCodeHighlighter } from "../../lib/codeHighlightLoader.ts";
+import {
+  hasMarkdownReferenceContext,
+  isMermaidMindmapSyntax,
+  splitMarkdownBlocks,
+} from "../../lib/markdownBlocks.ts";
 import { classifyMarkdownHref, type ParsedFileLink } from "../../lib/markdownLinks.ts";
 import { cn } from "../../lib/utils.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
 import { Button } from "../ui/button.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { ImageLightbox, isSameOriginDownloadUrl, type LightboxImageItem } from "./AttachmentPreview.tsx";
 import { useFileLinkHandler, type FileLinkHandler } from "./FileLinkContext.tsx";
 import { useMarkdownMediaContext, type MarkdownMediaContextValue } from "./MarkdownMediaContext.tsx";
+import { MermaidDiagram } from "./MermaidDiagram.tsx";
+import { MindMapView } from "./MindMapView.tsx";
 
 const InsideMarkdownLinkContext = createContext(false);
+const StreamingMarkdownContext = createContext(false);
 
 const REMARK_PLUGINS = [remarkGfm];
 const ALLOWED_MEDIA_URL_RE = /^https?:\/\//i;
 const MGS_ATTACHMENT_RE = /^mgs-attachment:\/\/(ATT-[A-Za-z0-9][A-Za-z0-9._-]{0,59})$/;
 const RELATIVE_IMAGE_CANDIDATE_RE = /^(?!\/)(?!.*:)(?!.*\\)[^\0]+\.(?:png|jpe?g|gif|webp|svg)$/i;
 const SAFE_RELATIVE_IMAGE_RE = /^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))(?!.*:)[A-Za-z0-9._\-\u4e00-\u9fff/ ]+\.(?:png|jpe?g|gif|webp|svg)$/i;
+const LONG_CODE_LINE_THRESHOLD = 20;
 
 export function parseMgsAttachmentUri(raw: string | undefined): string | null {
   if (!raw) return null;
@@ -160,9 +187,74 @@ function extractCode(children: ReactNode): { code: string; lang: string } {
   return { code: nodeText(element.props.children).replace(/\n$/, ""), lang };
 }
 
+function renderDiffCode(code: string) {
+  const lines = code.split("\n");
+  return (
+    <div className="console-msg-diff-code">
+      {lines.map((line, i) => {
+        const kind =
+          line.startsWith("+") && !line.startsWith("+++")
+            ? "add"
+            : line.startsWith("-") && !line.startsWith("---")
+              ? "del"
+              : line.startsWith("@@")
+                ? "hunk"
+                : "ctx";
+        return (
+          <div key={i} className="console-msg-diff-line" data-kind={kind}>
+            {line || " "}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function CodeBlock({ code, lang }: { code: string; lang: string }) {
+  const streaming = useContext(StreamingMarkdownContext);
+  const theme = useUiStore((s) => s.theme);
+  const lowerLang = lang.trim().toLowerCase();
+
+  // Route diagram & mindmap fences to interactive visualizers
+  if (lowerLang === "mermaid") {
+    return <MermaidDiagram code={code} streaming={streaming} />;
+  }
+  if (lowerLang === "mindmap" || lowerLang === "markmap") {
+    if (isMermaidMindmapSyntax(code)) {
+      return <MermaidDiagram code={code} streaming={streaming} />;
+    }
+    return <MindMapView code={code} dark={theme === "dark"} />;
+  }
+
+  return <StandardCodeBlock code={code} lang={lang} />;
+}
+
+function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
   const [copied, setCopied] = useState(false);
+  const [wrap, setWrap] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [highlighterReady, setHighlighterReady] = useState(() => getCachedHighlighter() !== null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const lowerLang = lang.trim().toLowerCase();
+  const isDiff = lowerLang === "diff" || lowerLang === "patch";
+  const lineCount = useMemo(() => (code ? code.split("\n").length : 0), [code]);
+  const isLong = lineCount > LONG_CODE_LINE_THRESHOLD;
+
+  useEffect(() => {
+    if (isDiff || !lowerLang || highlighterReady) return;
+    let cancelled = false;
+    void loadCodeHighlighter()
+      .then(() => {
+        if (!cancelled) setHighlighterReady(true);
+      })
+      .catch(() => {
+        // Fallback silently to plain monospace rendering.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [highlighterReady, isDiff, lowerLang]);
 
   useEffect(() => {
     return () => {
@@ -170,38 +262,227 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
     };
   }, []);
 
+  const highlighted = useMemo(() => {
+    if (isDiff || !lowerLang || !highlighterReady) return null;
+    const fn = getCachedHighlighter();
+    return fn ? fn(code, lowerLang) : null;
+  }, [code, highlighterReady, isDiff, lowerLang]);
+
   const handleCopy = async () => {
-    try {
-      await navigator.clipboard?.writeText(code);
+    const ok = await copyTextToClipboard(code);
+    if (ok) {
       setCopied(true);
       if (timerRef.current) clearTimeout(timerRef.current);
       timerRef.current = setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore clipboard failures in restricted contexts.
     }
   };
 
   return (
-    <div className="console-msg-codeblock">
+    <div className="console-msg-codeblock" data-testid="markdown-codeblock" data-lang={lowerLang || "text"}>
       <div className="console-msg-code-head">
-        <span className="console-msg-code-lang">{lang || "text"}</span>
-        <Button
-          type="button"
-          size="icon-xs"
-          variant="ghost"
-          className="console-msg-code-copy"
-          aria-label={copied ? "已复制" : "复制代码"}
-          title={copied ? "已复制" : "复制代码"}
-          onClick={() => void handleCopy()}
-        >
-          {copied ? <Check aria-hidden="true" className="size-3.5 text-success-foreground" /> : <Copy aria-hidden="true" className="size-3.5" />}
-        </Button>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="console-msg-code-lang">{lang || "text"}</span>
+          {lineCount > 1 && (
+            <span className="font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+              {lineCount} 行
+            </span>
+          )}
+        </span>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <Button
+            type="button"
+            size="icon-xs"
+            variant={wrap ? "secondary" : "ghost"}
+            className="console-msg-code-copy"
+            aria-label={wrap ? "取消自动换行" : "自动换行"}
+            aria-pressed={wrap}
+            title={wrap ? "取消自动换行" : "自动换行"}
+            onClick={() => setWrap((w) => !w)}
+          >
+            <WrapText aria-hidden="true" className="size-3.5" />
+          </Button>
+          {isLong && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="console-msg-code-copy h-6 px-1.5 text-[11px]"
+              data-testid="codeblock-expand-toggle"
+              onClick={() => setExpanded((e) => !e)}
+            >
+              {expanded ? (
+                <>
+                  <ChevronUp aria-hidden="true" className="size-3" />
+                  <span>收起</span>
+                </>
+              ) : (
+                <>
+                  <ChevronDown aria-hidden="true" className="size-3" />
+                  <span>展开</span>
+                </>
+              )}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            className="console-msg-code-copy"
+            aria-label={copied ? "已复制" : "复制代码"}
+            title={copied ? "已复制" : "复制代码"}
+            onClick={() => void handleCopy()}
+          >
+            {copied ? (
+              <Check aria-hidden="true" className="size-3.5 text-success-foreground" />
+            ) : (
+              <Copy aria-hidden="true" className="size-3.5" />
+            )}
+          </Button>
+        </div>
       </div>
-      <ScrollArea className="console-msg-code-scroll h-auto" overscrollContain>
-        <pre className="console-msg-code">
-          <code>{code}</code>
-        </pre>
+      <ScrollArea
+        className={cn("console-msg-code-scroll h-auto", expanded && "is-expanded")}
+        overscrollContain
+      >
+        {isDiff ? (
+          <div className={cn("console-msg-code is-diff", wrap && "is-wrapped")}>
+            {renderDiffCode(code)}
+          </div>
+        ) : (
+          <pre className={cn("console-msg-code", wrap && "is-wrapped")}>
+            {highlighted ? (
+              <code
+                className={cn("hljs", `language-${highlighted.language}`)}
+                dangerouslySetInnerHTML={{ __html: highlighted.html }}
+              />
+            ) : (
+              <code>{code}</code>
+            )}
+          </pre>
+        )}
       </ScrollArea>
+      {isLong && !expanded && (
+        <button
+          type="button"
+          onClick={() => setExpanded(true)}
+          className="flex w-full cursor-pointer items-center justify-center gap-1 border-t border-border/60 bg-muted/35 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        >
+          <ChevronDown aria-hidden="true" className="size-3" />
+          <span>展开完整代码（共 {lineCount} 行）</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+const ALERT_META = {
+  NOTE: { label: "说明", icon: Info, tone: "info" },
+  TIP: { label: "提示", icon: Lightbulb, tone: "success" },
+  IMPORTANT: { label: "重要", icon: Sparkles, tone: "brand" },
+  WARNING: { label: "注意", icon: AlertTriangle, tone: "warning" },
+  CAUTION: { label: "警告", icon: OctagonAlert, tone: "destructive" },
+} as const;
+
+type AlertKind = keyof typeof ALERT_META;
+
+const ALERT_PREFIX_RE = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]*\r?\n|[ \t]+|$)/;
+
+function stripAlertPrefixFromInlineChildren(
+  children: ReactNode,
+): { kind: AlertKind; nextChildren: ReactNode[] } | null {
+  const nodes = Children.toArray(children);
+  for (let i = 0; i < nodes.length; i++) {
+    const item = nodes[i];
+    if (typeof item === "string") {
+      if (!item.trim()) continue;
+      const match = ALERT_PREFIX_RE.exec(item);
+      if (!match) return null;
+      const kind = match[1] as AlertKind;
+      const remainder = item.slice(match[0].length);
+      const next = [...nodes];
+      if (remainder.length > 0) {
+        next[i] = remainder;
+      } else {
+        next.splice(i, 1);
+        // Drop a trailing <br /> immediately after `[!NOTE]\n` if present.
+        const following = next[i];
+        if (isValidElement(following) && following.type === "br") {
+          next.splice(i, 1);
+        }
+      }
+      return { kind, nextChildren: next };
+    }
+    // Non-string leading element (e.g. link/image/bold) cannot start with `[!NOTE]`.
+    return null;
+  }
+  return null;
+}
+
+function detectGitHubAlert(children: ReactNode): { kind: AlertKind; rest: ReactNode } | null {
+  const arr = Children.toArray(children);
+  for (let i = 0; i < arr.length; i++) {
+    const child = arr[i];
+    if (typeof child === "string" && !child.trim()) continue;
+    if (!isValidElement<{ children?: ReactNode }>(child)) return null;
+    const stripped = stripAlertPrefixFromInlineChildren(child.props.children);
+    if (!stripped) return null;
+    const nextArr = [...arr];
+    const hasRemaining = stripped.nextChildren.some((n) => (typeof n === "string" ? n.trim().length > 0 : true));
+    if (hasRemaining) {
+      nextArr[i] = cloneElement(child, { key: child.key ?? "alert-first" }, ...stripped.nextChildren);
+    } else {
+      nextArr.splice(i, 1);
+    }
+    return { kind: stripped.kind, rest: nextArr };
+  }
+  return null;
+}
+
+function MarkdownTable({
+  className,
+  children,
+  ...props
+}: React.ComponentPropsWithoutRef<"table">) {
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyTable = async () => {
+    const table = tableRef.current;
+    if (!table) return;
+    const rows = Array.from(table.querySelectorAll("tr")).map((tr) =>
+      Array.from(tr.querySelectorAll("th, td"))
+        .map((cell) => (cell.textContent ?? "").replace(/\s+/g, " ").trim())
+        .join("\t"),
+    );
+    const ok = await copyTextToClipboard(rows.join("\n"));
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <div className="group/table relative min-w-0">
+      <ScrollArea className="console-msg-table-wrap h-auto" overscrollContain>
+        <table ref={tableRef} {...props} className={cn("console-msg-table", className)}>
+          {children}
+        </table>
+      </ScrollArea>
+      <Button
+        type="button"
+        size="icon-xs"
+        variant="outline"
+        title={copied ? "已复制表格" : "复制表格 (TSV)"}
+        aria-label={copied ? "已复制表格" : "复制表格"}
+        onClick={() => void handleCopyTable()}
+        className="absolute end-1.5 top-1.5 opacity-0 shadow-xs transition-opacity duration-150 group-hover/table:opacity-100 focus-visible:opacity-100"
+      >
+        {copied ? (
+          <Check aria-hidden="true" className="size-3 text-success-foreground" />
+        ) : (
+          <Copy aria-hidden="true" className="size-3" />
+        )}
+      </Button>
     </div>
   );
 }
@@ -225,8 +506,26 @@ const BASE_MARKDOWN_COMPONENTS: Components = {
   ol({ node: _node, className, ...props }) {
     return <ol {...props} className={cn("console-msg-list is-ordered", className)} />;
   },
-  blockquote({ node: _node, className, ...props }) {
-    return <blockquote {...props} className={cn("console-msg-quote", className)} />;
+  blockquote({ node: _node, className, children, ...props }) {
+    const alert = detectGitHubAlert(children);
+    if (alert) {
+      const meta = ALERT_META[alert.kind];
+      const Icon = meta.icon;
+      return (
+        <div className="console-msg-callout" data-tone={meta.tone}>
+          <div className="console-msg-callout-title">
+            <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+            <span>{meta.label}</span>
+          </div>
+          <div className="console-msg-callout-body">{alert.rest}</div>
+        </div>
+      );
+    }
+    return (
+      <blockquote {...props} className={cn("console-msg-quote", className)}>
+        {children}
+      </blockquote>
+    );
   },
   pre({ children }) {
     const { code, lang } = extractCode(children);
@@ -239,11 +538,11 @@ const BASE_MARKDOWN_COMPONENTS: Components = {
       </code>
     );
   },
-  table({ node: _node, className, ...props }) {
+  table({ node: _node, className, children, ...props }) {
     return (
-      <ScrollArea className="console-msg-table-wrap h-auto" overscrollContain>
-        <table {...props} className={cn("console-msg-table", className)} />
-      </ScrollArea>
+      <MarkdownTable {...props} className={className}>
+        {children}
+      </MarkdownTable>
     );
   },
 };
@@ -399,10 +698,11 @@ function createAnchorComponent(
           tabIndex={0}
           title={props.title ?? formatFileLinkTitle(classified)}
           data-file-link={classified.path}
-          className={cn("console-link", className)}
+          className={cn("console-link console-file-link-pill", className)}
           onClick={handleFileActivate}
           onKeyDown={handleFileKeyDown}
         >
+          <FileCode2 aria-hidden="true" className="me-0.5 inline size-3 align-[-1.5px] opacity-80" />
           <InsideMarkdownLinkContext.Provider value={true}>{children}</InsideMarkdownLinkContext.Provider>
         </a>
       );
@@ -512,14 +812,38 @@ function createImageComponent(
   };
 }
 
+const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
+  content,
+  components,
+  streaming,
+}: {
+  content: string;
+  components: Components;
+  streaming: boolean;
+}) {
+  return (
+    <StreamingMarkdownContext.Provider value={streaming}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        urlTransform={urlTransform}
+        components={components}
+      >
+        {content}
+      </ReactMarkdown>
+    </StreamingMarkdownContext.Provider>
+  );
+});
+
 export const MarkdownContent = memo(function MarkdownContent({
   content,
   className,
   onOpenFileLink,
+  streaming = false,
 }: {
   content: string;
   className?: string;
   onOpenFileLink?: FileLinkHandler;
+  streaming?: boolean;
 }) {
   const contextHandler = useFileLinkHandler();
   const mediaContext = useMarkdownMediaContext();
@@ -535,15 +859,36 @@ export const MarkdownContent = memo(function MarkdownContent({
     [effectiveHandler, mediaContext],
   );
 
+  const blocks = useMemo(
+    () => (streaming && !hasMarkdownReferenceContext(content) ? splitMarkdownBlocks(content) : null),
+    [content, streaming],
+  );
+
   return (
-    <div className={cn("console-msg-rich text-[14px] leading-[1.68]", className)}>
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        urlTransform={urlTransform}
-        components={components}
-      >
-        {content}
-      </ReactMarkdown>
+    <div className={cn("console-msg-rich text-[14px] leading-[1.68]", streaming && "is-streaming", className)}>
+      {blocks ? (
+        blocks.map((block, idx) => (
+          <MemoMarkdownBlock
+            key={idx}
+            content={block}
+            components={components}
+            streaming={idx === blocks.length - 1}
+          />
+        ))
+      ) : (
+        <StreamingMarkdownContext.Provider value={false}>
+          <ReactMarkdown
+            remarkPlugins={REMARK_PLUGINS}
+            urlTransform={urlTransform}
+            components={components}
+          >
+            {content}
+          </ReactMarkdown>
+        </StreamingMarkdownContext.Provider>
+      )}
+      {streaming && content.trim().length > 0 && (
+        <span className="mgs-stream-cursor" aria-hidden="true" />
+      )}
       <ImageLightbox
         images={lightboxImage ? [lightboxImage] : []}
         activeId={lightboxImage?.id ?? null}

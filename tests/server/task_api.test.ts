@@ -3,7 +3,15 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createTask, createTaskWorktree, initProject } from "../../src/core/engine.ts";
+import {
+  appendTaskMessage,
+  captureTaskMessageCheckpoint,
+  commitTaskWipCheckpoint,
+  createTask,
+  createTaskWorktree,
+  initProject,
+  taskHandoffPath,
+} from "../../src/core/engine.ts";
 import type { HarnessId } from "../../src/core/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
@@ -378,5 +386,144 @@ describe("Mangosteen v7 Server Task API", () => {
     const log = execFileSync("git", ["log", "-1", "--format=%B"], { cwd: repoRoot }).toString("utf8");
     expect(log).toContain("feat(index): bump v");
     expect(log).toContain("修改 index.ts");
+  });
+
+  test("rewind API previews, rewinds code+conversation, rebuilds handoff.md, and supports undo", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { name: "RewindApi", automation: { autoCheck: false, autoHeal: false } });
+    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const task = await createTask(repoRoot, { title: "Rewind API task" });
+    const worktree = await createTaskWorktree(repoRoot, task.id);
+    const wtPath = worktree.path!;
+
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, task.id, "msg-api1");
+    await appendTaskMessage(repoRoot, task.id, {
+      id: "msg-api1",
+      role: "user",
+      text: "Modify index.ts",
+      checkpoint: cp1,
+    });
+    fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 99;\n", "utf8");
+    await commitTaskWipCheckpoint(repoRoot, task.id, "turn1");
+    await appendTaskMessage(repoRoot, task.id, {
+      id: "msg-api2",
+      role: "assistant",
+      text: "Done modifying index.ts",
+    });
+
+    const previewRes = await fetch(
+      `${server.url}/api/tasks/${task.id}/rewind/preview?messageId=msg-api1`,
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      preview: { messagesToRemove: number; canRestoreCode: boolean; codeChangesDetected: boolean };
+    };
+    expect(previewJson.preview.messagesToRemove).toBe(2);
+    expect(previewJson.preview.canRestoreCode).toBe(true);
+    expect(previewJson.preview.codeChangesDetected).toBe(true);
+
+    const rewindRes = await fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId: "msg-api1", mode: "conversation_and_code" }),
+    });
+    expect(rewindRes.status).toBe(200);
+    const rewindJson = (await rewindRes.json()) as {
+      result: { backupId: string; removedMessages: number; restoredCode: boolean };
+      detail: { state: { messages: unknown[] } };
+    };
+    expect(rewindJson.result.removedMessages).toBe(2);
+    expect(rewindJson.result.restoredCode).toBe(true);
+    expect(rewindJson.detail.state.messages).toHaveLength(0);
+    expect(fs.readFileSync(path.join(wtPath, "index.ts"), "utf8")).toBe("export const v = 1;\n");
+    expect(fs.existsSync(taskHandoffPath(repoRoot, task.id))).toBe(true);
+
+    const undoRes = await fetch(`${server.url}/api/tasks/${task.id}/rewind/undo`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backupId: rewindJson.result.backupId }),
+    });
+    expect(undoRes.status).toBe(200);
+    const undoJson = (await undoRes.json()) as {
+      restoredCode: boolean;
+      detail: { state: { messages: unknown[] } };
+    };
+    expect(undoJson.restoredCode).toBe(true);
+    expect(undoJson.detail.state.messages).toHaveLength(2);
+    expect(fs.readFileSync(path.join(wtPath, "index.ts"), "utf8")).toBe("export const v = 99;\n");
+  });
+
+  test("exclusive task reservation blocks concurrent rewind, undo, and turn dispatch", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { name: "RewindLockApi", automation: { autoCheck: false, autoHeal: false } });
+    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const task = await createTask(repoRoot, { title: "Rewind lock task" });
+    await createTaskWorktree(repoRoot, task.id);
+    const cp = await captureTaskMessageCheckpoint(repoRoot, task.id, "msg-lock1");
+    await appendTaskMessage(repoRoot, task.id, {
+      id: "msg-lock1",
+      role: "user",
+      text: "Hello",
+      checkpoint: cp,
+    });
+
+    const lockHeld = Promise.withResolvers<void>();
+    const releaseLock = Promise.withResolvers<void>();
+    const lockTask = executor.withExclusiveTaskLock(repoRoot, task.id, "任务正在执行回退", async () => {
+      lockHeld.resolve();
+      await releaseLock.promise;
+    });
+
+    await lockHeld.promise;
+
+    const [rewindWhileLocked, undoWhileLocked, turnWhileLocked] = await Promise.all([
+      fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: "msg-lock1", mode: "conversation_only" }),
+      }),
+      fetch(`${server.url}/api/tasks/${task.id}/rewind/undo`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backupId: "bkp-none" }),
+      }),
+      fetch(`${server.url}/api/tasks/${task.id}/turns`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "Should be rejected during rewind" }),
+      }),
+    ]);
+
+    expect(rewindWhileLocked.status).toBe(409);
+    expect(undoWhileLocked.status).toBe(409);
+    expect(turnWhileLocked.status).toBe(409);
+
+    releaseLock.resolve();
+    await lockTask;
+
+    const rewindAfterUnlock = await fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId: "msg-lock1", mode: "conversation_only" }),
+    });
+    expect(rewindAfterUnlock.status).toBe(200);
   });
 });

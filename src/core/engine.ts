@@ -10,6 +10,11 @@ export {
   taskRunsDir,
   taskChecksDir,
   taskAttachmentsDirPath,
+  taskSnapshotsDir,
+  taskRewindBackupsDir,
+  computeTaskPlanSha256,
+  saveTaskPlanSnapshot,
+  readTaskPlanSnapshot,
   generateTaskId,
   isProjectInitialized,
   readProjectMeta,
@@ -89,6 +94,14 @@ export {
   commitTaskWipCheckpoint,
   listTaskWipCheckpoints,
   rollbackTaskToWipCheckpoint,
+  captureTaskWorktreeCheckpoint,
+  captureWorktreeDurableBackup,
+  inspectWorktreeStateFingerprint,
+  previewTaskWorktreeDiffAgainstCommit,
+  restoreTaskWorktreeToCheckpoint,
+  deleteWorktreeSnapshotRef,
+  pruneTaskCheckpointRefs,
+  deleteAllTaskSnapshotRefs,
   cleanupTaskWorktree,
   recycleIdleCleanWorktrees,
   cascadeFastForwardCleanWorktrees,
@@ -132,3 +145,10 @@ export {
 } from "./general_workspace.ts";
 
 export { discoverProjectSkills, discoverUserSkills, loadSkillPromptContent } from "./skills.ts";
+
+export {
+  captureTaskMessageCheckpoint,
+  previewTaskRewind,
+  rewindTaskToMessage,
+  undoTaskRewind,
+} from "./task_rewind.ts";

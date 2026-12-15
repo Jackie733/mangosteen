@@ -61,6 +61,57 @@ export interface TaskMessageStepSummary {
   totalTools: number;
 }
 
+export const TASK_REWIND_MODES = ["conversation_and_code", "conversation_only", "code_only"] as const;
+export type TaskRewindMode = (typeof TASK_REWIND_MODES)[number];
+
+export interface TaskMessageCheckpoint {
+  /** Git commit OID of exact working tree state before this turn (may be a pinned snapshot commit). */
+  gitCommit?: string | null;
+  /** Actual branch HEAD OID before this turn (used to restore dirty edits unstaged when gitCommit !== baseHead). */
+  baseHead?: string | null;
+  /** Git commit/tree OID of the staged index when staged contents differed from HEAD (preserves staged vs unstaged split). */
+  indexTree?: string | null;
+  /** Pinned git ref name keeping snapshot objects reachable until garbage-collected. */
+  refName?: string | null;
+  /** Deterministic content-tree hash at checkpoint time. */
+  codeTreeHash?: string | null;
+  /** SHA-256 of plan.md snapshot (null means plan.md did not exist). */
+  planHash?: string | null;
+  capturedAt: number;
+}
+
+export interface TaskRewindAffectedFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface TaskRewindPreview {
+  messageId: string;
+  messageText: string;
+  messagesToRemove: number;
+  canRestoreCode: boolean;
+  codeChangesDetected: boolean;
+  planChangesDetected: boolean;
+  affectedFiles: TaskRewindAffectedFile[];
+  diffStats: TaskDiffStats;
+  hasDelivery: boolean;
+  hasOpenPr: boolean;
+  isGeneral: boolean;
+  checkpointKind: "exact" | "inferred" | "none";
+}
+
+export interface TaskRewindResult {
+  backupId: string;
+  mode: TaskRewindMode;
+  removedMessages: number;
+  restoredCode: boolean;
+  restoredPlan: boolean;
+  restoredMessage: TaskMessage;
+  diffStats: TaskDiffStats;
+}
+
 export const CHECK_OUTCOMES = ["passed", "failed", "skipped", "timed_out", "cancelled"] as const;
 export type CheckOutcome = (typeof CHECK_OUTCOMES)[number];
 
@@ -107,6 +158,7 @@ export interface TaskMessage {
   slashCommand?: SlashCommandKind;
   skillName?: string;
   stepsSummary?: TaskMessageStepSummary;
+  checkpoint?: TaskMessageCheckpoint;
   reviewReport?: ReviewReport;
   checksSnapshot?: TaskChecksSnapshot;
 }

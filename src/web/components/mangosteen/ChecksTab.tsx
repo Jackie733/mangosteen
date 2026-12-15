@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   Play,
+  Settings,
   ShieldCheck,
   SkipForward,
   Square,
@@ -21,7 +22,7 @@ import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Separator } from "../ui/separator.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
@@ -33,6 +34,7 @@ export function ChecksTab({
   taskId,
   detail,
   preview,
+  checksConfigured = true,
   previewCommand,
   harnesses,
   modelVisibility,
@@ -42,6 +44,8 @@ export function ChecksTab({
   onRunChecks,
   onRunReview,
   onChangeReviewer,
+  onConfigureChecks,
+  onConfigurePreview,
   onStartPreview,
   onStopPreview,
 }: {
@@ -49,6 +53,7 @@ export function ChecksTab({
   taskId: string;
   detail: TaskDetail;
   preview: SandboxPreviewInfo;
+  checksConfigured?: boolean;
   previewCommand: string | undefined;
   harnesses: HarnessInfo[];
   modelVisibility?: HubModelVisibilityConfig | null;
@@ -58,6 +63,8 @@ export function ChecksTab({
   onRunChecks: () => Promise<void> | void;
   onRunReview: () => Promise<void> | void;
   onChangeReviewer: (target: ModelTarget) => void;
+  onConfigureChecks?: () => void;
+  onConfigurePreview?: () => void;
   onStartPreview: () => Promise<void> | void;
   onStopPreview: () => Promise<void> | void;
 }) {
@@ -111,16 +118,18 @@ export function ChecksTab({
               </span>
             )}
           </div>
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={busyAction !== null}
-            loading={busyAction === "checks"}
-            onClick={() => void onRunChecks()}
-          >
-            <Play aria-hidden="true" className="size-3" />
-            <span>运行 Checks</span>
-          </Button>
+          {(checksConfigured || results.length > 0) && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busyAction !== null}
+              loading={busyAction === "checks"}
+              onClick={() => void onRunChecks()}
+            >
+              <Play aria-hidden="true" className="size-3" />
+              <span>运行 Checks</span>
+            </Button>
+          )}
         </div>
 
         {results.length > 0 ? (
@@ -128,7 +137,7 @@ export function ChecksTab({
             {!isClosed && detail.checksStale && (
               <Alert variant="warning" className="py-2 text-xs">
                 <AlertTriangle aria-hidden="true" />
-                <AlertDescription>上次检查后代码已有新变更，可点击右上角重跑。</AlertDescription>
+                <AlertDescription>检查结果已过期</AlertDescription>
               </Alert>
             )}
             <div className="divide-y divide-border/50">
@@ -196,8 +205,7 @@ export function ChecksTab({
 
                     <CollapsiblePanel>
                       <div className="mt-1.5 mb-1.5 overflow-hidden rounded-e-lg border-s-2 border-border bg-muted/40">
-                        <div className="flex items-center justify-between gap-2 px-2.5 pt-1.5 pb-1">
-                          <span className="font-mono text-[11px] text-muted-foreground">检查输出</span>
+                        <div className="flex items-center justify-end px-2.5 pt-1.5 pb-1">
                           <Button
                             type="button"
                             size="xs"
@@ -239,13 +247,20 @@ export function ChecksTab({
             </div>
           </div>
         ) : (
-          <Empty className="gap-1.5 rounded-xl bg-muted/30 px-4 py-6">
+          <Empty className="gap-2.5 rounded-xl bg-muted/30 px-4 py-6">
             <EmptyHeader className="gap-1">
-              <EmptyTitle className="text-xs font-medium text-foreground">暂无检查记录</EmptyTitle>
-              <EmptyDescription className="text-[11px]">
-                可在「项目设置 → Checks 命令」配置 <code className="rounded bg-muted px-1 py-0.5 font-mono">typecheck</code> / <code className="rounded bg-muted px-1 py-0.5 font-mono">test</code> 命令。
-              </EmptyDescription>
+              <EmptyTitle className="text-xs font-medium text-foreground">
+                {checksConfigured ? "暂无检查记录" : "尚未配置 Checks"}
+              </EmptyTitle>
             </EmptyHeader>
+            {!checksConfigured && onConfigureChecks && (
+              <EmptyContent>
+                <Button type="button" size="xs" variant="outline" onClick={onConfigureChecks}>
+                  <Settings aria-hidden="true" className="size-3" />
+                  <span>配置 Checks</span>
+                </Button>
+              </EmptyContent>
+            )}
           </Empty>
         )}
       </section>
@@ -322,9 +337,11 @@ export function ChecksTab({
       <section className="flex items-center justify-between gap-3">
         <div className="min-w-0 flex flex-col gap-0.5">
           <h3 className="text-xs font-semibold text-foreground">沙箱预览</h3>
-          <div className="truncate font-mono text-[11px] text-muted-foreground" title={previewCommand || undefined}>
-            {previewCommand || "尚未配置 worktree.previewCommand"}
-          </div>
+          {previewCommand && (
+            <div className="truncate font-mono text-[11px] text-muted-foreground" title={previewCommand}>
+              {previewCommand}
+            </div>
+          )}
         </div>
         {preview.state === "running" ? (
           <div className="flex shrink-0 items-center gap-1.5">
@@ -347,6 +364,11 @@ export function ChecksTab({
               <Square aria-hidden="true" className="size-3" />
             </Button>
           </div>
+        ) : !previewCommand && onConfigurePreview ? (
+          <Button type="button" size="xs" variant="outline" onClick={onConfigurePreview}>
+            <Settings aria-hidden="true" className="size-3" />
+            <span>配置预览</span>
+          </Button>
         ) : (
           <Button
             size="xs"

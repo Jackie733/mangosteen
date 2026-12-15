@@ -13,6 +13,7 @@ import {
   ListPlus,
   MessageSquare,
   Paperclip,
+  RotateCcw,
   Sparkles,
   Square,
 } from "lucide-react";
@@ -96,15 +97,15 @@ interface SlashEntry {
 }
 
 const CORE_SLASH_COMMANDS: SlashEntry[] = [
-  { kind: "command", id: "plan", label: "/plan", description: "源码只读，可以产出或更新 plan.md", insertText: "/plan " },
-  { kind: "command", id: "review", label: "/review", description: "使用当前所选模型审查当前 Worktree Diff", insertText: "/review" },
-  { kind: "command", id: "check", label: "/check", description: "立即运行项目 Checks（零 LLM 消耗）", insertText: "/check" },
-  { kind: "command", id: "compact", label: "/compact", description: "收敛压缩上下文并在新会话继续", insertText: "/compact" },
+  { kind: "command", id: "plan", label: "/plan", description: "生成或更新 plan.md", insertText: "/plan " },
+  { kind: "command", id: "review", label: "/review", description: "审查当前 Diff", insertText: "/review" },
+  { kind: "command", id: "check", label: "/check", description: "运行项目 Checks", insertText: "/check" },
+  { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
 ];
 
 const GENERAL_SLASH_COMMANDS: SlashEntry[] = [
-  { kind: "command", id: "plan", label: "/plan", description: "聚焦方案与文档整理，可产出或更新右侧文档", insertText: "/plan " },
-  { kind: "command", id: "compact", label: "/compact", description: "收敛压缩上下文并在新会话继续", insertText: "/compact" },
+  { kind: "command", id: "plan", label: "/plan", description: "生成或更新 plan.md", insertText: "/plan " },
+  { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
 ];
 
 export function Composer({
@@ -166,6 +167,7 @@ export function Composer({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [reopening, setReopening] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -197,6 +199,7 @@ export function Composer({
 
   const isRunning = Boolean(activeRun && activeRun.status === "running");
   const isBusy = isRunning || taskBusy;
+  const isRestagingAttachments = Boolean(draft.restagingAttachmentsToken);
   const canSteer = Boolean(
     activeRun && isRunning
     && activeRun.capabilities?.steerMode && activeRun.capabilities.steerMode !== "none"
@@ -322,7 +325,7 @@ export function Composer({
   const submitMessage = async (opts: { dispatch?: "send" | "steer" | "queue"; stayNewAfterCreate?: boolean } = {}) => {
     const userText = draft.text.trim();
     const pasteBlocks = [...(draft.pasteBlocks ?? [])];
-    if ((!userText && pasteBlocks.length === 0) || submitting || taskClosed) return;
+    if ((!userText && pasteBlocks.length === 0) || submitting || taskClosed || isRestagingAttachments) return;
     const planQuotes = [...(draft.planQuotes ?? [])];
     const incompatible = planQuotes.length > 0 ? getIncompatibleSlashCommand(userText) : null;
     if (incompatible) {
@@ -405,6 +408,7 @@ export function Composer({
           projectId,
         );
         clearAfterSend(draftKey, clearSnapshot);
+        useUiStore.getState().dismissRewindToast(taskId);
         invalidateProjectTasks(projectId, taskId);
         const selection = useUiStore.getState();
         if (
@@ -443,6 +447,19 @@ export function Composer({
       invalidateProjectTasks(projectId, taskId);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "停止失败", "error");
+    }
+  };
+
+  const handleReopenTask = async () => {
+    if (!taskId || reopening) return;
+    setReopening(true);
+    try {
+      await api.reopenTask(taskId, projectId);
+      invalidateProjectTasks(projectId, taskId);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重新打开失败", "error");
+    } finally {
+      setReopening(false);
     }
   };
 
@@ -492,7 +509,6 @@ export function Composer({
       (option) => option.harnessId === activeTarget.harness && option.modelId === activeTarget.model,
     )?.provider,
   });
-  const fileMentionHint = !isGeneral && taskId ? " · 输入 @ 引用文件" : "";
 
   const hubProjects = hub?.hubMode ? (hub.projects ?? []) : [];
   const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
@@ -652,23 +668,17 @@ export function Composer({
             placeholder={
               taskClosed
                 ? isGeneral
-                  ? "会话已关闭（如需继续请先在左栏重新打开）"
-                  : "任务已关闭（如需继续请先在左栏重新打开）"
+                  ? "会话已关闭"
+                  : "任务已关闭"
                 : isRunning
                   ? canSteer
-                    ? isGeneral
-                      ? "输入下一条消息（Enter 排队 · Cmd/Ctrl+Enter 立即插话）..."
-                      : `输入下一条指令（Enter 排队 · Cmd/Ctrl+Enter 立即插话）${fileMentionHint}...`
-                    : isGeneral
-                      ? "输入下一条消息（Enter 加入待发队列）..."
-                      : `输入下一条指令（Enter 加入待发队列）${fileMentionHint}...`
+                    ? "输入下一条指令，排队或插话…"
+                    : "加入待发队列…"
                   : isBusy
-                    ? isGeneral
-                      ? "后台处理中，输入下一条消息将加入待发队列..."
-                      : `后台处理中，输入下一条指令将加入待发队列${fileMentionHint}...`
+                    ? "加入待发队列…"
                     : isGeneral
-                      ? "输入问题或想法，支持 /plan（Shift+Tab）、/compact 或粘贴附件..."
-                      : `描述需求、问题，或输入 /plan（Shift+Tab）、/review、/check${fileMentionHint}...`
+                      ? "输入消息…"
+                      : "描述需求…"
             }
             className="text-[14px] leading-relaxed"
             onPaste={(e) => {
@@ -820,14 +830,9 @@ export function Composer({
                             }}
                           >
                             <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                            <div className="flex min-w-0 flex-1 flex-col items-start gap-0.5">
-                              <span className="max-w-full truncate font-medium text-foreground">
-                                {generalWorkspace.name}
-                              </span>
-                              <span className="max-w-full truncate text-[11px] text-muted-foreground">
-                                不绑定代码仓库，独立沙箱自由对话
-                              </span>
-                            </div>
+                            <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                              {generalWorkspace.name}
+                            </span>
                             {projectId === GENERAL_WORKSPACE_ID && (
                               <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
                             )}
@@ -1071,6 +1076,15 @@ export function Composer({
                   </MenuPopup>
                 </Menu>
               )}
+              {isRestagingAttachments && (
+                <span
+                  data-testid="composer-restaging-attachments"
+                  className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+                >
+                  <Spinner className="size-3" />
+                  <span>正在恢复附件…</span>
+                </span>
+              )}
               {isBusy && (draft.text.trim() || (draft.pasteBlocks?.length ?? 0) > 0) ? (
                 <>
                   {canSteer && (
@@ -1078,9 +1092,9 @@ export function Composer({
                       type="button"
                       size="xs"
                       variant="outline"
-                      disabled={submitting}
+                      disabled={submitting || isRestagingAttachments}
                       data-testid="composer-steer-btn"
-                      title="立即插话引导 (Cmd/Ctrl+Enter)"
+                      title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "立即插话引导 (Cmd/Ctrl+Enter)"}
                       onClick={() => void submitMessage({ dispatch: "steer" })}
                     >
                       <CornerDownRight aria-hidden="true" className="size-3.5" />
@@ -1090,9 +1104,9 @@ export function Composer({
                   <Button
                     type="button"
                     size="xs"
-                    disabled={submitting}
+                    disabled={submitting || isRestagingAttachments}
                     data-testid="composer-queue-btn"
-                    title="加入待发队列 (Enter)"
+                    title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "加入待发队列 (Enter)"}
                     onClick={() => void submitMessage({ dispatch: "queue" })}
                   >
                     <ListPlus aria-hidden="true" className="size-3.5" />
@@ -1112,18 +1126,39 @@ export function Composer({
                 >
                   <Square aria-hidden="true" className="size-3.5" />
                 </Button>
+              ) : taskClosed && taskId ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="composer-reopen-btn"
+                  loading={reopening}
+                  onClick={() => void handleReopenTask()}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3.5" />
+                  <span>重新打开</span>
+                </Button>
               ) : (
                 <Button
                   type="button"
                   size="icon-sm"
-                  disabled={submitting || (!draft.text.trim() && (draft.pasteBlocks?.length ?? 0) === 0) || taskClosed}
+                  disabled={
+                    submitting ||
+                    isRestagingAttachments ||
+                    (!draft.text.trim() && (draft.pasteBlocks?.length ?? 0) === 0) ||
+                    taskClosed
+                  }
                   data-testid="composer-send-btn"
-                  aria-label="发送消息"
-                  title="发送 (Enter)"
+                  aria-label={isRestagingAttachments ? "正在恢复附件，请稍候" : "发送消息"}
+                  title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "发送 (Enter)"}
                   className="rounded-full border-brand bg-brand text-brand-foreground shadow-brand/24 hover:bg-brand/90 before:rounded-full"
                   onClick={() => void submitMessage({ dispatch: "send" })}
                 >
-                  {submitting ? <Spinner className="size-3.5" /> : <ArrowUp aria-hidden="true" className="size-4" />}
+                  {submitting || isRestagingAttachments ? (
+                    <Spinner className="size-3.5" />
+                  ) : (
+                    <ArrowUp aria-hidden="true" className="size-4" />
+                  )}
                 </Button>
               )}
             </ComposerActionGroup>

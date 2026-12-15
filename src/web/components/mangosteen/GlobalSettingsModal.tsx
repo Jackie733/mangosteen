@@ -19,13 +19,12 @@ import { areModelVisibilityConfigsEqual, normalizeModelVisibilityConfig } from "
 import type { HubModelVisibilityConfig, HubNotificationsConfig } from "../../../hub/types.ts";
 import { api } from "../../api.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
-import { cn } from "../../lib/utils.ts";
 import { queryClient, qk, useHubStateQuery } from "../../queries.ts";
 import { useUiStore, type GlobalSettingsSection, type ThemeMode } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { DialogClose } from "../ui/dialog.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
@@ -206,26 +205,22 @@ export function GlobalSettingsModal() {
 
   const groups: SettingsNavGroup<GlobalSettingsSection>[] = [
     {
-      title: "全局偏好",
       items: [
         {
           id: "general",
           label: "常规与外观",
-          description: "管理工作台明暗主题、后台桌面与 Webhook 提醒、以及全局默认输出语言。",
           icon: SlidersHorizontal,
           dirty: langDirty || notifDirty || terminalDirty,
         },
         {
           id: "cli",
           label: "CLI 与模型",
-          description: "管理启用的 Coding Agent CLI / Provider、模型选择框可见范围与限流冷却状态。",
           icon: Cpu,
           dirty: cliDirty,
         },
         {
           id: "workspace",
           label: "Hub 与项目",
-          description: "查看当前 Mangosteen Hub 运行状态与已纳管项目快捷入口。",
           icon: FolderGit2,
         },
       ],
@@ -245,7 +240,7 @@ export function GlobalSettingsModal() {
         <RefreshCw aria-hidden="true" className="size-3" />
         <span>重新探测 CLI</span>
       </Button>
-    ) : section === "workspace" && hub?.hubMode ? (
+    ) : section === "workspace" && hub?.hubMode && hub.projects.length > 0 ? (
       <Button
         type="button"
         size="xs"
@@ -262,14 +257,12 @@ export function GlobalSettingsModal() {
 
   const permissionBadge = () => {
     switch (notifPermission) {
-      case "granted":
-        return <Badge size="sm" variant="success">已允许</Badge>;
       case "denied":
         return <Badge size="sm" variant="error">已拒绝</Badge>;
       case "unsupported":
         return <Badge size="sm" variant="secondary">不支持</Badge>;
       default:
-        return <Badge size="sm" variant="outline">待授权</Badge>;
+        return null;
     }
   };
 
@@ -281,11 +274,6 @@ export function GlobalSettingsModal() {
       title="全局设置"
       icon={Settings}
       dialogClassName="sm:max-w-4xl"
-      headerBadge={
-        <Badge variant="secondary" size="sm" className="font-normal">
-          Mangosteen Hub
-        </Badge>
-      }
       groups={groups}
       activeSection={section}
       onSelectSection={setSection}
@@ -322,17 +310,14 @@ export function GlobalSettingsModal() {
       {section === "general" && (
         <div className="divide-y divide-border/60 text-xs" data-testid="global-pane-general">
           {/* Theme */}
-          <section className="flex flex-wrap items-center justify-between gap-4 pb-4">
-            <div className="min-w-0 flex flex-col gap-0.5">
-              <div className="flex items-center gap-1.5">
-                {theme === "dark" ? (
-                  <Moon aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                ) : (
-                  <Sun aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                )}
-                <h4 className="font-semibold text-foreground">界面主题</h4>
-              </div>
-              <p className="text-muted-foreground">选择工作台明暗外观，立即生效并保存在当前浏览器。</p>
+          <section className="flex flex-wrap items-center justify-between gap-4 pb-3.5">
+            <div className="flex min-w-0 items-center gap-2">
+              {theme === "dark" ? (
+                <Moon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+              ) : (
+                <Sun aria-hidden="true" className="size-3.5 text-muted-foreground" />
+              )}
+              <h4 className="font-semibold text-foreground">界面主题</h4>
             </div>
             <SegmentedControl size="sm" role="radiogroup" aria-label="界面主题">
               {(
@@ -363,54 +348,46 @@ export function GlobalSettingsModal() {
           </section>
 
           {/* Desktop Notifications */}
-          <section className="flex items-start justify-between gap-4 py-4">
-            <div className="min-w-0 flex flex-col gap-1">
-              <div className="flex items-center gap-2">
-                <Bell aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                <Label htmlFor="global-desktop-notif" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
-                  后台桌面提醒
-                </Label>
-                {permissionBadge()}
-              </div>
-              <p className="leading-relaxed text-muted-foreground">
-                切走浏览器标签页后，在任务执行完成、失败、审查阻塞或需要确认信息时弹出系统桌面通知（点击通知自动跳回对应任务）。
-              </p>
+          <section className="flex items-center justify-between gap-4 py-3.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <Bell aria-hidden="true" className="size-3.5 text-muted-foreground" />
+              <Label htmlFor="global-desktop-notif" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+                后台桌面提醒
+              </Label>
+              {permissionBadge()}
             </div>
             <Switch
               id="global-desktop-notif"
               checked={desktopNotifications}
               onCheckedChange={(v) => void handleToggleDesktopNotifications(Boolean(v))}
-              className="mt-0.5 shrink-0"
+              className="shrink-0"
             />
           </section>
 
           {/* Remote Webhook */}
-          <section className="flex flex-col gap-3 py-4" data-testid="global-webhook-section">
-            <div className="flex items-start justify-between gap-4">
-              <div className="min-w-0 flex flex-col gap-1">
-                <div className="flex items-center gap-2">
-                  <Webhook aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                  <Label htmlFor="global-webhook-toggle" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
-                    远端 Webhook 推送（Anywhere ADE）
-                  </Label>
-                </div>
-                <p className="leading-relaxed text-muted-foreground">
-                  自动兼容飞书 / 钉钉 / 企业微信 / Slack / Discord / 通用 JSON Webhook，仅在需要人工介入或待交付时推送。
-                </p>
+          <section className="flex flex-col gap-3 py-3.5" data-testid="global-webhook-section">
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex min-w-0 items-center gap-2">
+                <Webhook aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                <Label htmlFor="global-webhook-toggle" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+                  Webhook 推送
+                </Label>
               </div>
               <div className="flex shrink-0 items-center gap-2.5">
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  data-testid="global-webhook-test-btn"
-                  disabled={!webhookUrl.trim() || testingWebhook}
-                  loading={testingWebhook}
-                  onClick={() => void handleTestWebhook()}
-                >
-                  <Send aria-hidden="true" className="size-3" />
-                  <span>测试推送</span>
-                </Button>
+                {webhookEnabled && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    data-testid="global-webhook-test-btn"
+                    disabled={!webhookUrl.trim() || testingWebhook}
+                    loading={testingWebhook}
+                    onClick={() => void handleTestWebhook()}
+                  >
+                    <Send aria-hidden="true" className="size-3" />
+                    <span>测试推送</span>
+                  </Button>
+                )}
                 <Switch
                   id="global-webhook-toggle"
                   data-testid="global-webhook-enabled"
@@ -419,50 +396,47 @@ export function GlobalSettingsModal() {
                 />
               </div>
             </div>
-            <div className={cn("grid grid-cols-1 gap-3 sm:grid-cols-2 transition-opacity", !webhookEnabled && "opacity-60")}>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="global-webhook-url" className="text-xs text-muted-foreground">
-                  Webhook URL
-                </Label>
-                <Input
-                  id="global-webhook-url"
-                  data-testid="global-webhook-url"
-                  size="sm"
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                  placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
-                  className="font-mono text-xs"
-                />
+            {webhookEnabled && (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="global-webhook-url" className="text-xs text-muted-foreground">
+                    Webhook URL
+                  </Label>
+                  <Input
+                    id="global-webhook-url"
+                    data-testid="global-webhook-url"
+                    size="sm"
+                    value={webhookUrl}
+                    onChange={(e) => setWebhookUrl(e.target.value)}
+                    placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                    className="font-mono text-xs"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="global-public-base-url" className="text-xs text-muted-foreground">
+                    外部访问地址
+                  </Label>
+                  <Input
+                    id="global-public-base-url"
+                    data-testid="global-public-base-url"
+                    size="sm"
+                    value={publicBaseUrl}
+                    onChange={(e) => setPublicBaseUrl(e.target.value)}
+                    placeholder="http://192.168.1.10:4318"
+                    className="font-mono text-xs"
+                  />
+                </div>
               </div>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor="global-public-base-url" className="text-xs text-muted-foreground">
-                  工作台访问地址（可选，生成直达任务链接）
-                </Label>
-                <Input
-                  id="global-public-base-url"
-                  data-testid="global-public-base-url"
-                  size="sm"
-                  value={publicBaseUrl}
-                  onChange={(e) => setPublicBaseUrl(e.target.value)}
-                  placeholder="http://192.168.1.10:4318"
-                  className="font-mono text-xs"
-                />
-              </div>
-            </div>
+            )}
           </section>
 
           {/* Default Output Language */}
-          <section className="flex flex-wrap items-center justify-between gap-4 py-4">
-            <div className="min-w-0 flex flex-1 flex-col gap-0.5">
-              <div className="flex items-center gap-2">
-                <Globe aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                <Label htmlFor="global-output-lang" className="font-semibold text-foreground text-xs sm:text-xs">
-                  全局默认 Agent 输出语言
-                </Label>
-              </div>
-              <p className="text-muted-foreground">
-                未在单个项目内覆写语言时，所有项目的 Agent 对话、规划与审查默认继承该设置。
-              </p>
+          <section className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <Globe aria-hidden="true" className="size-3.5 text-muted-foreground" />
+              <Label htmlFor="global-output-lang" className="font-semibold text-foreground text-xs sm:text-xs">
+                默认输出语言
+              </Label>
             </div>
             <div className="w-full sm:w-52 shrink-0">
               <SimpleSelect
@@ -472,33 +446,31 @@ export function GlobalSettingsModal() {
                 value={outputLanguage}
                 onValueChange={(v) => setOutputLanguage(v as OutputLanguage)}
                 options={[
-                  { value: "zh-CN", label: "简体中文（默认）" },
+                  { value: "zh-CN", label: "简体中文" },
                   { value: "en", label: "English" },
-                  { value: "auto", label: "跟随用户输入语言" },
+                  { value: "auto", label: "跟随用户输入" },
                 ]}
               />
             </div>
           </section>
 
           {/* Worktree Terminal Security */}
-          <section className="flex items-start justify-between gap-4 pt-4" data-testid="global-terminal-section">
-            <div className="min-w-0 flex flex-col gap-1">
-              <div className="flex items-center gap-2">
-                <TerminalSquare aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                <Label htmlFor="global-terminal-toggle" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
-                  允许局域网远程打开 Worktree 交互终端
-                </Label>
-              </div>
-              <p className="leading-relaxed text-muted-foreground">
-                默认关闭（仅允许本机 127.0.0.1 访问）。开启后局域网已登录设备可获得本机 Shell 权限，请仅在可信内网开启。
-              </p>
+          <section className="flex items-center justify-between gap-4 pt-3.5" data-testid="global-terminal-section">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <TerminalSquare aria-hidden="true" className="size-3.5 text-muted-foreground" />
+              <Label htmlFor="global-terminal-toggle" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+                允许局域网访问交互终端
+              </Label>
+              {allowRemoteTerminal && (
+                <Badge size="sm" variant="warning">授予本机 Shell 权限</Badge>
+              )}
             </div>
             <Switch
               id="global-terminal-toggle"
               checked={allowRemoteTerminal}
               onCheckedChange={(v) => setAllowRemoteTerminal(Boolean(v))}
               data-testid="global-terminal-allow-remote"
-              className="mt-0.5 shrink-0"
+              className="shrink-0"
             />
           </section>
         </div>
@@ -540,52 +512,60 @@ export function GlobalSettingsModal() {
           </div>
 
           <section className="flex flex-col gap-3">
-            <div className="flex flex-col gap-0.5">
-              <h4 className="font-semibold text-foreground">项目快捷配置入口</h4>
-              <p className="text-muted-foreground">
-                各项目的自动化、Checks 与 Worktree 属于项目级配置，可在左侧项目菜单或下方快捷打开。
-              </p>
-            </div>
             {hub?.hubMode ? (
               hub.projects.length === 0 ? (
-                <Empty className="gap-1.5 rounded-xl bg-muted/30 px-4 py-8">
+                <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-8">
                   <EmptyHeader className="gap-1">
-                    <EmptyTitle className="text-xs font-medium">尚未纳管任何项目</EmptyTitle>
-                    <EmptyDescription className="text-[11px]">
-                      点击右上角「添加项目」纳管本地 Git 仓库。
-                    </EmptyDescription>
+                    <EmptyTitle className="text-xs font-medium">尚未纳管项目</EmptyTitle>
                   </EmptyHeader>
+                  <EmptyContent>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => {
+                        setGlobalSettingsOpen(false);
+                        setAddProjectOpen(true);
+                      }}
+                    >
+                      <FolderPlus aria-hidden="true" className="size-3" />
+                      <span>添加项目</span>
+                    </Button>
+                  </EmptyContent>
                 </Empty>
               ) : (
-                <div className="divide-y divide-border/60 border-y border-border/60">
-                  {hub.projects.map((proj) => (
-                    <div key={proj.id} className="flex items-center justify-between gap-3 py-2.5">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-medium text-foreground">
-                          <span className="truncate">{proj.name}</span>
-                          {!proj.initialized && <Badge size="sm" variant="outline">未初始化</Badge>}
+                <>
+                  <h4 className="font-semibold text-foreground">已纳管项目</h4>
+                  <div className="divide-y divide-border/60 border-y border-border/60">
+                    {hub.projects.map((proj) => (
+                      <div key={proj.id} className="flex items-center justify-between gap-3 py-2.5">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-medium text-foreground">
+                            <span className="truncate">{proj.name}</span>
+                            {!proj.initialized && <Badge size="sm" variant="outline">未初始化</Badge>}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-muted-foreground">{proj.root}</div>
                         </div>
-                        <div className="truncate font-mono text-[11px] text-muted-foreground">{proj.root}</div>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          data-testid={`global-open-project-settings-${proj.id}`}
+                          onClick={() => {
+                            setGlobalSettingsOpen(false);
+                            setSettingsOpen(true, proj.id);
+                          }}
+                        >
+                          项目设置
+                        </Button>
                       </div>
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="outline"
-                        data-testid={`global-open-project-settings-${proj.id}`}
-                        onClick={() => {
-                          setGlobalSettingsOpen(false);
-                          setSettingsOpen(true, proj.id);
-                        }}
-                      >
-                        项目设置
-                      </Button>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                </>
               )
             ) : (
               <div className="flex items-center justify-between border-y border-border/60 py-3">
-                <span className="text-muted-foreground">当前以单项目模式启动</span>
+                <span className="text-muted-foreground">单项目模式</span>
                 <Button
                   type="button"
                   size="xs"

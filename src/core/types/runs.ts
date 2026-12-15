@@ -207,6 +207,7 @@ export type RunTraceEvent =
       type: "thinking";
       turnIndex: number;
       text: string;
+      durationMs?: number;
       truncated?: boolean;
     }
   | {
@@ -392,6 +393,7 @@ export interface AgentRunRecord {
   tracePath?: string;
   contextPath?: string;
   traceTruncated?: boolean;
+  rewound?: boolean;
   healthWarnings?: string[];
 }
 

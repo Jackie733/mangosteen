@@ -1,0 +1,389 @@
+import { useCallback, useEffect, useId, useRef, useState, type PointerEvent, type WheelEvent } from "react";
+import {
+  Check,
+  Code2,
+  Copy,
+  Download,
+  GitBranch,
+  Maximize2,
+  Network,
+  RotateCcw,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import { isMermaidMindmapSyntax } from "../../lib/markdownBlocks.ts";
+import { cn } from "../../lib/utils.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
+import { Button } from "../ui/button.tsx";
+import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog.tsx";
+import { ScrollArea } from "../ui/scroll-area.tsx";
+import { Spinner } from "../ui/spinner.tsx";
+
+interface MermaidGlobal {
+  initialize: (config: Record<string, unknown>) => void;
+  render: (id: string, definition: string) => Promise<{ svg: string }>;
+}
+
+let mermaidPromise: Promise<MermaidGlobal> | null = null;
+let lastInitializedTheme: "dark" | "default" | null = null;
+
+function readWindowMermaid(): MermaidGlobal | null {
+  if (typeof window === "undefined") return null;
+  const candidate = (window as unknown as { mermaid?: MermaidGlobal }).mermaid;
+  return candidate && typeof candidate.render === "function" ? candidate : null;
+}
+
+function loadMermaid(): Promise<MermaidGlobal> {
+  const existing = readWindowMermaid();
+  if (existing) return Promise.resolve(existing);
+  if (!mermaidPromise) {
+    mermaidPromise = new Promise<MermaidGlobal>((resolve, reject) => {
+      if (typeof document === "undefined") {
+        reject(new Error("Mermaid requires a browser environment"));
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = "/vendor/mermaid.min.js";
+      script.async = true;
+      script.onload = () => {
+        const loaded = readWindowMermaid();
+        if (loaded) {
+          resolve(loaded);
+        } else {
+          mermaidPromise = null;
+          reject(new Error("Mermaid 加载完成后未注册全局实例"));
+        }
+      };
+      script.onerror = () => {
+        mermaidPromise = null;
+        reject(new Error("加载 Mermaid 渲染脚本失败"));
+      };
+      document.head.append(script);
+    });
+  }
+  return mermaidPromise;
+}
+
+function DiagramCanvas({
+  svgHtml,
+  scale,
+  pan,
+  onPanChange,
+  onZoomDelta,
+  fullscreen,
+}: {
+  svgHtml: string;
+  scale: number;
+  pan: { x: number; y: number };
+  onPanChange: (next: { x: number; y: number }) => void;
+  onZoomDelta: (delta: number) => void;
+  fullscreen?: boolean;
+}) {
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    dragRef.current = { startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y };
+    setDragging(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
+    onPanChange({
+      x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
+      y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+    });
+  };
+
+  const handlePointerUp = () => {
+    dragRef.current = null;
+    setDragging(false);
+  };
+
+  const handleWheel = (e: WheelEvent<HTMLDivElement>) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    onZoomDelta(e.deltaY < 0 ? 0.15 : -0.15);
+  };
+
+  return (
+    <div
+      className={cn(
+        "relative overflow-hidden bg-background/60 select-none",
+        fullscreen ? "h-[72vh] w-full" : "min-h-[180px] max-h-[460px] w-full",
+        dragging ? "cursor-grabbing" : "cursor-grab",
+      )}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onWheel={handleWheel}
+    >
+      <div
+        className="mgs-mermaid-svg flex min-h-full min-w-full items-center justify-center p-4"
+        style={{
+          transform: `translate(${pan.x}px, ${pan.y}px) scale(${scale})`,
+          transformOrigin: "center center",
+          transition: dragging ? "none" : "transform 140ms cubic-bezier(0.23, 1, 0.32, 1)",
+        }}
+        dangerouslySetInnerHTML={{ __html: svgHtml }}
+      />
+    </div>
+  );
+}
+
+export function MermaidDiagram({
+  code,
+  streaming = false,
+}: {
+  code: string;
+  streaming?: boolean;
+}) {
+  const theme = useUiStore((s) => s.theme);
+  const uniqueId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const renderCounterRef = useRef(0);
+  const [svgHtml, setSvgHtml] = useState<string>("");
+  const [rendering, setRendering] = useState(true);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"diagram" | "source">("diagram");
+  const [scale, setScale] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [fullscreen, setFullscreen] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  const isMindmap = isMermaidMindmapSyntax(code);
+
+  useEffect(() => {
+    const trimmed = code.trim();
+    if (!trimmed) {
+      setSvgHtml("");
+      setRendering(false);
+      return;
+    }
+
+    let cancelled = false;
+    const delay = streaming ? 260 : 0;
+    const timer = window.setTimeout(async () => {
+      if (cancelled) return;
+      setRendering(true);
+      try {
+        const mermaid = await loadMermaid();
+        if (cancelled) return;
+        const targetTheme = theme === "dark" ? "dark" : "default";
+        if (lastInitializedTheme !== targetTheme) {
+          mermaid.initialize({
+            startOnLoad: false,
+            theme: targetTheme,
+            securityLevel: "strict",
+            suppressErrorRendering: true,
+            fontFamily: "var(--sans)",
+          });
+          lastInitializedTheme = targetTheme;
+        }
+        renderCounterRef.current += 1;
+        const id = `mgs-mmd-${uniqueId}-${renderCounterRef.current}`;
+        const result = await mermaid.render(id, trimmed);
+        if (!cancelled) {
+          setSvgHtml(result.svg);
+          setRenderError(null);
+          setRendering(false);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setRendering(false);
+          if (!streaming) {
+            setRenderError(err instanceof Error ? err.message : "图表语法解析失败");
+          }
+        }
+      }
+    }, delay);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [code, streaming, theme, uniqueId]);
+
+  const adjustZoom = useCallback((delta: number) => {
+    setScale((prev) => Math.max(0.45, Math.min(2.4, Number((prev + delta).toFixed(2)))));
+  }, []);
+
+  const resetView = () => {
+    setScale(1);
+    setPan({ x: 0, y: 0 });
+  };
+
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(code);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  const handleDownloadSvg = () => {
+    if (!svgHtml) return;
+    const blob = new Blob([svgHtml], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = isMindmap ? "mindmap.svg" : "diagram.svg";
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const showDiagram = viewMode === "diagram" && Boolean(svgHtml) && !renderError;
+
+  return (
+    <div data-testid="markdown-mermaid" className="console-msg-codeblock">
+      <div className="console-msg-code-head flex-wrap">
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+          {isMindmap ? (
+            <Network aria-hidden="true" className="size-3.5 text-brand" />
+          ) : (
+            <GitBranch aria-hidden="true" className="size-3.5 text-brand" />
+          )}
+          <span>{isMindmap ? "思维导图" : "Mermaid 图表"}</span>
+          {rendering && <Spinner className="size-3 text-muted-foreground" />}
+        </span>
+        <div className="flex items-center gap-0.5">
+          {showDiagram && (
+            <>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                title="缩小"
+                aria-label="缩小图表"
+                onClick={() => adjustZoom(-0.15)}
+              >
+                <ZoomOut aria-hidden="true" className="size-3.5" />
+              </Button>
+              <span className="min-w-[3.2ch] text-center font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                {Math.round(scale * 100)}%
+              </span>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                title="放大"
+                aria-label="放大图表"
+                onClick={() => adjustZoom(0.15)}
+              >
+                <ZoomIn aria-hidden="true" className="size-3.5" />
+              </Button>
+              {(scale !== 1 || pan.x !== 0 || pan.y !== 0) && (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  title="重置视图"
+                  aria-label="重置视图"
+                  onClick={resetView}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3" />
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                title="下载 SVG"
+                aria-label="下载 SVG"
+                onClick={handleDownloadSvg}
+              >
+                <Download aria-hidden="true" className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                title="全屏查看"
+                aria-label="全屏查看图表"
+                onClick={() => setFullscreen(true)}
+              >
+                <Maximize2 aria-hidden="true" className="size-3" />
+              </Button>
+            </>
+          )}
+          {svgHtml && !renderError && (
+            <Button
+              type="button"
+              size="xs"
+              variant={viewMode === "source" ? "secondary" : "ghost"}
+              className="h-6 px-1.5 text-[11px]"
+              onClick={() => setViewMode((v) => (v === "diagram" ? "source" : "diagram"))}
+            >
+              <Code2 aria-hidden="true" className="size-3" />
+              <span>{viewMode === "diagram" ? "源码" : "图表"}</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            aria-label={copied ? "已复制" : "复制源码"}
+            title={copied ? "已复制" : "复制源码"}
+            onClick={() => void handleCopy()}
+          >
+            {copied ? (
+              <Check aria-hidden="true" className="size-3.5 text-success-foreground" />
+            ) : (
+              <Copy aria-hidden="true" className="size-3.5" />
+            )}
+          </Button>
+        </div>
+      </div>
+
+      {showDiagram ? (
+        <DiagramCanvas
+          svgHtml={svgHtml}
+          scale={scale}
+          pan={pan}
+          onPanChange={setPan}
+          onZoomDelta={adjustZoom}
+        />
+      ) : (
+        <div>
+          {renderError && (
+            <div className="border-b border-border/60 bg-warning/8 px-3 py-1.5 text-[11px] text-warning-foreground">
+              图表预览暂不可用，已自动展示源码
+            </div>
+          )}
+          <ScrollArea className="console-msg-code-scroll h-auto" overscrollContain>
+            <pre className="console-msg-code">
+              <code>{code}</code>
+            </pre>
+          </ScrollArea>
+        </div>
+      )}
+
+      <Dialog open={fullscreen} onOpenChange={setFullscreen}>
+        <DialogPopup className="max-w-5xl p-0 overflow-hidden">
+          <DialogHeader className="border-b border-border/70 px-4 py-3">
+            <DialogTitle className="flex items-center gap-2 text-sm font-semibold">
+              {isMindmap ? (
+                <Network aria-hidden="true" className="size-4 text-brand" />
+              ) : (
+                <GitBranch aria-hidden="true" className="size-4 text-brand" />
+              )}
+              <span>{isMindmap ? "思维导图" : "Mermaid 图表"}</span>
+            </DialogTitle>
+          </DialogHeader>
+          {svgHtml && (
+            <DiagramCanvas
+              svgHtml={svgHtml}
+              scale={scale}
+              pan={pan}
+              onPanChange={setPan}
+              onZoomDelta={adjustZoom}
+              fullscreen
+            />
+          )}
+        </DialogPopup>
+      </Dialog>
+    </div>
+  );
+}

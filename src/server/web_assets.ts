@@ -17,8 +17,9 @@ type AssetRepresentation = {
 };
 
 type WebAsset = {
-  identity: AssetRepresentation;
-  gzip: AssetRepresentation;
+  raw: Uint8Array<ArrayBuffer>;
+  identity?: AssetRepresentation;
+  gzip?: AssetRepresentation;
 };
 
 type WebBundle = {
@@ -33,14 +34,29 @@ export interface WebAssets {
   fetch(req: Request, url: URL): Promise<Response>;
 }
 
-function prepareWebAsset(text: string): WebAsset {
-  const identity = new TextEncoder().encode(text);
-  const gzip = Bun.gzipSync(identity);
-  const representation = (body: Uint8Array<ArrayBuffer>): AssetRepresentation => ({
+function makeRepresentation(body: Uint8Array<ArrayBuffer>): AssetRepresentation {
+  return {
     body,
     etag: `"${createHash("sha256").update(body).digest("hex")}"`,
-  });
-  return { identity: representation(identity), gzip: representation(gzip) };
+  };
+}
+
+function prepareWebAsset(text: string): WebAsset {
+  const raw = new TextEncoder().encode(text);
+  return { raw, identity: makeRepresentation(raw), gzip: makeRepresentation(Bun.gzipSync(raw)) };
+}
+
+function prepareLazyWebAsset(raw: Uint8Array<ArrayBuffer>): WebAsset {
+  return { raw };
+}
+
+function resolveRepresentation(asset: WebAsset, encoding: "identity" | "gzip"): AssetRepresentation {
+  if (encoding === "identity") {
+    if (!asset.identity) asset.identity = makeRepresentation(asset.raw);
+    return asset.identity;
+  }
+  if (!asset.gzip) asset.gzip = makeRepresentation(Bun.gzipSync(asset.raw));
+  return asset.gzip;
 }
 
 function selectEncoding(header: string | null): "identity" | "gzip" | null {
@@ -78,7 +94,7 @@ function serveWebAsset(
     Vary: "Accept-Encoding",
   });
   if (!encoding) return new Response(null, { status: 406, headers });
-  const representation = asset[encoding];
+  const representation = resolveRepresentation(asset, encoding);
   headers.set("ETag", representation.etag);
   if (encoding === "gzip") headers.set("Content-Encoding", "gzip");
   const method = req.method.toUpperCase();
@@ -186,11 +202,11 @@ async function buildWebBundle(webDir: string, isDevWeb: boolean): Promise<WebBun
   const chunks = new Map<string, WebAsset>();
   for (const output of build.outputs) {
     const normalized = output.path.replace(/^\.\//, "").replace(/^\/+/, "");
-    const text = await output.text();
     if (output.kind === "entry-point" || normalized === "app.js") {
-      entryJs = text;
+      entryJs = await output.text();
     } else {
-      chunks.set(`/${normalized}`, prepareWebAsset(text));
+      const bytes = new Uint8Array(await output.arrayBuffer());
+      chunks.set(`/${normalized}`, prepareLazyWebAsset(bytes));
     }
   }
   if (!entryJs) {
@@ -276,6 +292,26 @@ export async function createWebAssets(
     return null;
   };
 
+  let cachedMermaidJs: WebAsset | null | undefined;
+  const loadMermaidJs = (): WebAsset | null => {
+    if (cachedMermaidJs !== undefined) return cachedMermaidJs;
+    const candidates = [
+      path.resolve(webDir, "../../node_modules/mermaid/dist/mermaid.min.js"),
+      path.resolve(process.cwd(), "node_modules/mermaid/dist/mermaid.min.js"),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        const buf = fs.readFileSync(candidate);
+        const bytes = new Uint8Array(buf.byteLength);
+        bytes.set(buf);
+        cachedMermaidJs = prepareLazyWebAsset(bytes);
+        return cachedMermaidJs;
+      }
+    }
+    cachedMermaidJs = null;
+    return null;
+  };
+
   return {
     reloadWebBundle,
     async fetch(req: Request, url: URL): Promise<Response> {
@@ -333,6 +369,11 @@ export async function createWebAssets(
         const xtermAsset = loadXtermCss();
         if (!xtermAsset) return new Response("Not Found", { status: 404 });
         return serveWebAsset(req, xtermAsset, "text/css; charset=utf-8", "public, max-age=86400");
+      }
+      if (url.pathname === "/vendor/mermaid.min.js") {
+        const mermaidAsset = loadMermaidJs();
+        if (!mermaidAsset) return new Response("Not Found", { status: 404 });
+        return serveWebAsset(req, mermaidAsset, "application/javascript; charset=utf-8", "public, max-age=86400");
       }
       if (url.pathname === "/app.js") {
         return serveWebAsset(req, cachedWeb.js, "application/javascript; charset=utf-8");

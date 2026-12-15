@@ -14,7 +14,7 @@ import { ScrollArea } from "../ui/scroll-area.tsx";
 export interface SettingsNavItem<T extends string = string> {
   id: T;
   label: string;
-  description: string;
+  description?: string;
   icon: LucideIcon;
   dirty?: boolean;
 }
@@ -74,7 +74,7 @@ export function SettingsDialogLayout<T extends string>({
             {headerBadge}
           </div>
           <DialogDescription className="sr-only">
-            {currentMeta?.description || title}
+            {currentMeta?.description || currentMeta?.label || title}
           </DialogDescription>
         </DialogHeader>
 
@@ -142,11 +142,8 @@ export function SettingsDialogLayout<T extends string>({
               <ScrollArea className="min-h-0 flex-1" scrollFade>
                 <div className="flex flex-col gap-5 p-5">
                   {currentMeta && (
-                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 pb-3.5">
-                      <div className="min-w-0 flex flex-col gap-0.5">
-                        <h3 className="text-sm font-semibold text-foreground">{currentMeta.label}</h3>
-                        <p className="text-xs text-muted-foreground">{currentMeta.description}</p>
-                      </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/60 pb-3">
+                      <h3 className="text-sm font-semibold text-foreground">{currentMeta.label}</h3>
                       {sectionAction}
                     </div>
                   )}

@@ -11,6 +11,7 @@ import {
 } from "./attachments.ts";
 import { MangosteenError } from "./errors.ts";
 import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
+import { deleteGitRefsWithPrefixSync } from "./git/commands.ts";
 import { isGeneralWorkspace, removeGeneralTaskScratchDir } from "./general_workspace.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
@@ -582,6 +583,7 @@ export async function appendTaskMessage(
       ...(input.slashCommand ? { slashCommand: input.slashCommand } : {}),
       ...(input.skillName ? { skillName: input.skillName } : {}),
       ...(input.stepsSummary ? { stepsSummary: input.stepsSummary } : {}),
+      ...(input.checkpoint ? { checkpoint: input.checkpoint } : {}),
       ...(input.reviewReport ? { reviewReport: input.reviewReport } : {}),
       ...(input.checksSnapshot ? { checksSnapshot: input.checksSnapshot } : {}),
     };
@@ -967,10 +969,14 @@ export async function reopenTask(root: string, taskId: string): Promise<TaskStat
 }
 
 export async function deleteTask(root: string, taskId: string): Promise<void> {
-  const isGeneral = isGeneralWorkspace(root);
-  await deleteTaskRecord(root, taskId);
+  const base = canonicalRoot(root);
+  const isGeneral = isGeneralWorkspace(base);
+  await deleteTaskRecord(base, taskId);
   if (isGeneral) {
     removeGeneralTaskScratchDir(taskId);
+  } else {
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/checkpoints/${taskId}/`);
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/rewind-backups/${taskId}/`);
   }
 }
 

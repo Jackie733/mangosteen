@@ -97,7 +97,6 @@ function ModelCheckRow({
   onToggle: (nextChecked: boolean) => void;
 }) {
   const isDefault = harness.defaultModel === model.id;
-  const subLabel = model.label && model.label !== model.id ? model.label : null;
   const vendor = resolveModelVendor({ harnessId: harness.id, modelId: model.id, provider: model.provider });
 
   return (
@@ -116,10 +115,7 @@ function ModelCheckRow({
         onCheckedChange={(v) => onToggle(Boolean(v))}
       />
       <ModelVendorIcon vendor={vendor} className="size-3.5 shrink-0" />
-      <div className="min-w-0 flex-1">
-        <div className="truncate font-mono text-xs text-foreground">{model.id}</div>
-        {subLabel && <div className="truncate text-[11px] text-muted-foreground">{subLabel}</div>}
-      </div>
+      <div className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{model.id}</div>
       <div className="flex shrink-0 items-center gap-1.5">
         {isDefault && (
           <Badge size="sm" variant="outline" className="font-normal">
@@ -395,17 +391,14 @@ export function CliModelSettingsSection({
         <div className="px-3.5 py-2.5">
           <div className="text-[11px] text-muted-foreground">已启用 CLI</div>
           <div
-            className="mt-0.5 flex items-baseline gap-1.5 text-sm font-semibold text-foreground tabular-nums"
+            className="mt-0.5 text-sm font-semibold text-foreground tabular-nums"
             data-testid="cli-kpi-enabled"
           >
-            <span>
-              {enabledInstalledCount} / {installedHarnesses.length}
-            </span>
-            <span className="text-[11px] font-normal text-muted-foreground">共 {harnesses.length}</span>
+            {enabledInstalledCount} / {installedHarnesses.length}
           </div>
         </div>
         <div className="px-3.5 py-2.5">
-          <div className="text-[11px] text-muted-foreground">下拉框可见模型</div>
+          <div className="text-[11px] text-muted-foreground">可见模型</div>
           <div
             className="mt-0.5 text-sm font-semibold text-foreground tabular-nums"
             data-testid="cli-kpi-visible-models"
@@ -413,9 +406,24 @@ export function CliModelSettingsSection({
             {modelCounts.visible} / {modelCounts.total}
           </div>
         </div>
-        <div className="px-3.5 py-2.5">
-          <div className="text-[11px] text-muted-foreground">限流冷却池</div>
-          <div className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">{cooldownCount}</div>
+        <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="text-[11px] text-muted-foreground">冷却中</div>
+            <div className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">{cooldownCount}</div>
+          </div>
+          {cooldownCount > 0 && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              disabled={clearingCooldown}
+              loading={clearingCooldown}
+              onClick={onClearCooldown}
+            >
+              <RotateCcw className="size-3" aria-hidden="true" />
+              <span>清除</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -442,13 +450,6 @@ export function CliModelSettingsSection({
 
       {/* CLI & Model Management */}
       <section className="flex min-w-0 flex-col gap-3">
-        <div className="flex flex-col gap-0.5">
-          <h4 className="font-semibold text-foreground">CLI、Provider 与可见模型管理</h4>
-          <p className="text-muted-foreground">
-            关闭某个 CLI 或子 Provider 后，其模型会从所有模型选择框与默认路由中隐藏；展开任意 CLI 可精细配置仅显示哪些模型。
-          </p>
-        </div>
-
         {/* Search & Filter Toolbar */}
         <div className="flex flex-wrap items-center gap-2">
           <InputGroup className="min-w-[180px] flex-1">
@@ -598,7 +599,6 @@ export function CliModelSettingsSection({
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-semibold text-foreground">{harness.label}</span>
-                          <span className="font-mono text-[11px] text-muted-foreground">{harness.id}</span>
                           <Badge size="sm" variant={harness.installed ? "success" : "secondary"}>
                             {harness.installed ? "已安装" : "未安装"}
                           </Badge>
@@ -612,10 +612,7 @@ export function CliModelSettingsSection({
                       </div>
                     </CollapsibleTrigger>
 
-                    <div className="flex shrink-0 items-center gap-2 ps-2">
-                      <span className="text-[11px] text-muted-foreground">
-                        {disabled ? "已关闭" : "启用"}
-                      </span>
+                    <div className="flex shrink-0 items-center ps-2">
                       <Switch
                         size="sm"
                         data-testid={`cli-toggle-${harness.id}`}
@@ -634,7 +631,7 @@ export function CliModelSettingsSection({
                     >
                       {disabled ? (
                         <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2 text-muted-foreground">
-                          <span>该 CLI 已关闭，不会出现在模型选择框或默认路由中。</span>
+                          <span>已关闭</span>
                           <Button
                             type="button"
                             size="xs"
@@ -648,31 +645,28 @@ export function CliModelSettingsSection({
                         <>
                           {/* Mode & Batch Toolbar */}
                           <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span className="text-[11px] text-muted-foreground">显示模式</span>
-                              <SegmentedControl size="sm" role="radiogroup" aria-label={`${harness.label} 显示模式`}>
-                                <SegmentedControlItem
-                                  role="radio"
-                                  aria-checked={!isAllowlist}
-                                  data-testid={`cli-mode-all-${harness.id}`}
-                                  data-checked={!isAllowlist ? "" : undefined}
-                                  onClick={() => handleSetHarnessMode(harness, "all")}
-                                  className="px-2 text-[11px]"
-                                >
-                                  全部显示
-                                </SegmentedControlItem>
-                                <SegmentedControlItem
-                                  role="radio"
-                                  aria-checked={isAllowlist}
-                                  data-testid={`cli-mode-allowlist-${harness.id}`}
-                                  data-checked={isAllowlist ? "" : undefined}
-                                  onClick={() => handleSetHarnessMode(harness, "allowlist")}
-                                  className="px-2 text-[11px]"
-                                >
-                                  仅显示已选
-                                </SegmentedControlItem>
-                              </SegmentedControl>
-                            </div>
+                            <SegmentedControl size="sm" role="radiogroup" aria-label={`${harness.label} 显示模式`}>
+                              <SegmentedControlItem
+                                role="radio"
+                                aria-checked={!isAllowlist}
+                                data-testid={`cli-mode-all-${harness.id}`}
+                                data-checked={!isAllowlist ? "" : undefined}
+                                onClick={() => handleSetHarnessMode(harness, "all")}
+                                className="px-2 text-[11px]"
+                              >
+                                全部显示
+                              </SegmentedControlItem>
+                              <SegmentedControlItem
+                                role="radio"
+                                aria-checked={isAllowlist}
+                                data-testid={`cli-mode-allowlist-${harness.id}`}
+                                data-checked={isAllowlist ? "" : undefined}
+                                onClick={() => handleSetHarnessMode(harness, "allowlist")}
+                                className="px-2 text-[11px]"
+                              >
+                                仅显示已选
+                              </SegmentedControlItem>
+                            </SegmentedControl>
 
                             <div className="flex flex-wrap items-center gap-1">
                               <Button
@@ -910,29 +904,6 @@ export function CliModelSettingsSection({
 
       {/* Custom ACP Agents (~/.mangosteen-hub/acp.json) */}
       <CustomAcpAgentsCard />
-
-      <Separator />
-
-      {/* Rate-limit Cooldown Management */}
-      <section className="flex items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-col gap-0.5">
-          <h4 className="font-semibold text-foreground">模型限流冷却管理</h4>
-          <p className="text-muted-foreground">
-            当某个模型触发上游速率限制时会进入短暂冷却；若已恢复额度，可手动立即解除。
-          </p>
-        </div>
-        <Button
-          type="button"
-          size="xs"
-          variant="outline"
-          disabled={cooldownCount === 0 || clearingCooldown}
-          loading={clearingCooldown}
-          onClick={onClearCooldown}
-        >
-          <RotateCcw className="size-3" aria-hidden="true" />
-          <span>清除冷却</span>
-        </Button>
-      </section>
     </div>
   );
 }
@@ -978,20 +949,20 @@ function CustomAcpAgentsCard() {
 
   return (
     <section className="flex min-w-0 flex-col gap-3" data-testid="custom-acp-agents-section">
-      <div className="flex flex-col gap-0.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <Plug className="size-3.5 text-muted-foreground" aria-hidden="true" />
           <h4 className="font-semibold text-foreground">自定义 ACP Agent</h4>
         </div>
-        <p className="text-muted-foreground">
-          通过 <code className="font-mono text-[11px]">{data?.configPath ?? "~/.mangosteen-hub/acp.json"}</code> 接入外部 ACP stdio Agent，Plan / Review 仍自动受系统只读沙箱保护。
-        </p>
+        <code className="truncate font-mono text-[11px] text-muted-foreground">
+          {data?.configPath ?? "~/.mangosteen-hub/acp.json"}
+        </code>
       </div>
 
       {data && !data.ok && (
         <Alert variant="error" data-testid="custom-acp-corrupt-alert">
           <AlertTriangle aria-hidden="true" />
-          <AlertTitle>acp.json 配置损坏（Fail-Closed）</AlertTitle>
+          <AlertTitle>acp.json 配置损坏</AlertTitle>
           <AlertDescription>{data.error}</AlertDescription>
         </Alert>
       )}
@@ -999,9 +970,7 @@ function CustomAcpAgentsCard() {
       {data && data.ok && data.agents.length === 0 && (
         <Empty className="gap-1.5 rounded-xl bg-muted/30 py-5">
           <EmptyHeader>
-            <EmptyDescription className="text-[11.5px]">
-              尚未配置自定义 ACP Agent。可在 <code className="font-mono">acp.json</code> 中添加兼容 ACP 协议的 CLI。
-            </EmptyDescription>
+            <EmptyDescription className="text-[11.5px]">暂无自定义 ACP Agent</EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}

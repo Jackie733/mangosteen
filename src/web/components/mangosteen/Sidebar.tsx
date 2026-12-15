@@ -49,7 +49,7 @@ import {
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
@@ -705,15 +705,12 @@ export function Sidebar() {
           )}
 
           {projects.length === 0 ? (
-            <Empty className={generalWorkspace ? "px-4 py-6" : "px-4 py-10"}>
+            <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-10"}>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <FolderGit2 aria-hidden="true" />
                 </EmptyMedia>
                 <EmptyTitle className={generalWorkspace ? "text-sm" : "text-base"}>尚未纳管项目</EmptyTitle>
-                <EmptyDescription className="text-xs">
-                  添加一个本地 Git 仓库以解锁并行开发与 Worktree 交付。
-                </EmptyDescription>
               </EmptyHeader>
               <EmptyContent>
                 <Button size="sm" variant={generalWorkspace ? "outline" : "default"} onClick={() => setAddProjectOpen(true)}>
@@ -920,9 +917,9 @@ export function Sidebar() {
       <AlertDialog open={Boolean(dirtyCloseTarget)} onOpenChange={(next) => !next && setDirtyCloseTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>Worktree 存在未合并代码改动</AlertDialogTitle>
+            <AlertDialogTitle>Worktree 存在未合并改动</AlertDialogTitle>
             <AlertDialogDescription>
-              任务「{dirtyCloseTarget?.task.title}」的沙箱仍有未合入主干的代码。你可以保留 Worktree 仅关闭任务，或丢弃改动并清理磁盘。
+              「{dirtyCloseTarget?.task.title}」的 Worktree 仍有未合入主干的代码。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -941,9 +938,9 @@ export function Sidebar() {
       <AlertDialog open={Boolean(forceDeleteTarget)} onOpenChange={(next) => !next && setForceDeleteTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>确认强制删除任务及沙箱？</AlertDialogTitle>
+            <AlertDialogTitle>强制删除任务及沙箱？</AlertDialogTitle>
             <AlertDialogDescription>
-              任务「{forceDeleteTarget?.task.title}」的 Worktree 还有未合并代码改动，强制删除将永久丢弃这些改动及会话记录。
+              「{forceDeleteTarget?.task.title}」的未合并改动和会话记录将被永久删除。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -959,9 +956,9 @@ export function Sidebar() {
       <AlertDialog open={Boolean(removeProjectTarget)} onOpenChange={(next) => !next && setRemoveProjectTarget(null)}>
         <AlertDialogPopup>
           <AlertDialogHeader>
-            <AlertDialogTitle>从 Hub 移除项目？</AlertDialogTitle>
+            <AlertDialogTitle>从 Hub 移除「{removeProjectTarget?.name}」？</AlertDialogTitle>
             <AlertDialogDescription>
-              将项目「{removeProjectTarget?.name}」从 Mangosteen Hub 列表移除。本地仓库目录和 .mangosteen 文件不会被删除。
+              仅从列表移除，不删除本地仓库文件。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

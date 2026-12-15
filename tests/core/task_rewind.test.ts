@@ -1,0 +1,534 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  appendTaskMessage,
+  captureTaskMessageCheckpoint,
+  clearTaskProviderSessions,
+  commitTaskWipCheckpoint,
+  createTask,
+  createTaskWorktree,
+  deleteTask,
+  enqueueTurn,
+  initProject,
+  previewTaskRewind,
+  readTaskPlanMarkdown,
+  readTaskState,
+  rewindTaskToMessage,
+  saveTaskPlan,
+  taskPlanPath,
+  undoTaskRewind,
+  updateTaskProviderSession,
+  upsertTaskRun,
+} from "../../src/core/engine.ts";
+import { summarizeTraceSteps } from "../../src/hub/prompt.ts";
+import { RunTraceCollector } from "../../src/hub/trace_collector.ts";
+import type { ResolvedModelPriceSpec } from "../../src/hub/pricing.ts";
+
+const tempDirs: string[] = [];
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
+
+function makeTempGitRepo(): { repoRoot: string; hubDir: string } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-rewind-core-"));
+  const repoRoot = path.join(root, "repo");
+  const hubDir = path.join(root, "hub");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(hubDir, { recursive: true });
+  tempDirs.push(root);
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "tester@example.com"], { cwd: repoRoot, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoRoot, "app.ts"), "export const version = 1;\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoRoot, stdio: "ignore" });
+
+  return { repoRoot, hubDir };
+}
+
+afterEach(() => {
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
+  while (tempDirs.length > 0) {
+    try {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+});
+
+describe("Task Checkpoints & Rewind Engine", () => {
+  test("rewinds conversation + dirty worktree edits + plan.md and supports one-click undo", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Rewind test" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    // Turn 1: initial clean checkpoint
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-turn1");
+    const { message: u1 } = await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-turn1",
+      role: "user",
+      text: "First request",
+      checkpoint: cp1,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 2;\n", "utf8");
+    await saveTaskPlan(repoRoot, created.id, "# Plan v1\n- Step 1\n");
+    const wip1 = await commitTaskWipCheckpoint(repoRoot, created.id, "turn1");
+    expect(wip1.committed).toBe(true);
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-1",
+      taskId: created.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-5",
+      status: "succeeded",
+      startedAt: u1.at + 1,
+      endedAt: u1.at + 50,
+      exitCode: 0,
+      durationMs: 49,
+      logPath: "runs/run-1.log",
+      codeChanged: true,
+      wipCommitHash: wip1.commitHash,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-asst1",
+      role: "assistant",
+      text: "Updated to v2",
+      runId: "run-1",
+    });
+
+    // User manually modifies app.ts (uncommitted dirty edit) BEFORE Turn 2!
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 2.5; // manual edit\n", "utf8");
+
+    // Turn 2: captures dirty edit + plan v1
+    const cp2 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-turn2");
+    expect(cp2.gitCommit).toBeTruthy();
+    expect(cp2.baseHead).toBeTruthy();
+    expect(cp2.gitCommit).not.toBe(cp2.baseHead);
+    expect(cp2.planHash).toBeTruthy();
+
+    const { message: u2 } = await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-turn2",
+      role: "user",
+      text: "Second request that goes wrong",
+      checkpoint: cp2,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 999;\n", "utf8");
+    fs.writeFileSync(path.join(wtPath, "extra.ts"), "export const extra = true;\n", "utf8");
+    await saveTaskPlan(repoRoot, created.id, "# Plan v2 (broken)\n");
+    const wip2 = await commitTaskWipCheckpoint(repoRoot, created.id, "turn2");
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-2",
+      taskId: created.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-5",
+      status: "succeeded",
+      startedAt: u2.at + 1,
+      endedAt: u2.at + 50,
+      exitCode: 0,
+      durationMs: 49,
+      logPath: "runs/run-2.log",
+      codeChanged: true,
+      wipCommitHash: wip2.commitHash,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-asst2",
+      role: "assistant",
+      text: "Broke everything to v999",
+      runId: "run-2",
+    });
+    await updateTaskProviderSession(repoRoot, created.id, "lead::codex::gpt-5", {
+      harness: "codex",
+      model: "gpt-5",
+      sessionId: "sess-xyz",
+      lastSyncedAt: Date.now(),
+      lastDispatchId: "run-2",
+      healthy: true,
+    });
+    await enqueueTurn(repoRoot, created.id, { text: "Pending queued turn", mode: "auto" });
+
+    // Preview rewind to Turn 2
+    const preview = await previewTaskRewind(repoRoot, created.id, u2.id);
+    expect(preview.messagesToRemove).toBe(2);
+    expect(preview.canRestoreCode).toBe(true);
+    expect(preview.codeChangesDetected).toBe(true);
+    expect(preview.planChangesDetected).toBe(true);
+    expect(preview.checkpointKind).toBe("exact");
+    expect(preview.affectedFiles.map((f) => f.path).sort()).toEqual(["app.ts", "extra.ts"]);
+
+    // Execute rewind: conversation_and_code
+    const result = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: u2.id,
+      mode: "conversation_and_code",
+    });
+    expect(result.removedMessages).toBe(2);
+    expect(result.restoredCode).toBe(true);
+    expect(result.restoredPlan).toBe(true);
+    expect(result.restoredMessage.text).toBe("Second request that goes wrong");
+
+    // Verify worktree restored byte-for-byte including the manual unstaged edit, extra.ts removed, HEAD back at wip1
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe("export const version = 2.5; // manual edit\n");
+    expect(fs.existsSync(path.join(wtPath, "extra.ts"))).toBe(false);
+    expect(execFileSync("git", ["-C", wtPath, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()).toBe(wip1.commitHash!);
+    expect(readTaskPlanMarkdown(repoRoot, created.id)).toBe("# Plan v1\n- Step 1\n");
+
+    // Verify multi-CLI provider sessions invalidated, queuedTurns cleared, run-2 marked rewound (telemetry preserved)
+    const afterRewind = readTaskState(repoRoot, created.id);
+    expect(afterRewind.messages.map((m) => m.id)).toEqual(["msg-turn1", "msg-asst1"]);
+    expect(afterRewind.providerSessions).toEqual({});
+    expect(afterRewind.queuedTurns).toEqual([]);
+    expect(afterRewind.runs.find((r) => r.id === "run-1")?.rewound).toBeUndefined();
+    expect(afterRewind.runs.find((r) => r.id === "run-2")?.rewound).toBe(true);
+
+    // Undo rewind -> restores conversation, code, extra.ts, and Plan v2
+    const undone = await undoTaskRewind(repoRoot, created.id, result.backupId);
+    expect(undone.restoredCode).toBe(true);
+    expect(undone.restoredPlan).toBe(true);
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe("export const version = 999;\n");
+    expect(fs.existsSync(path.join(wtPath, "extra.ts"))).toBe(true);
+    expect(readTaskPlanMarkdown(repoRoot, created.id)).toBe("# Plan v2 (broken)\n");
+    expect(readTaskState(repoRoot, created.id).messages.map((m) => m.id)).toEqual([
+      "msg-turn1",
+      "msg-asst1",
+      "msg-turn2",
+      "msg-asst2",
+    ]);
+  });
+
+  test("supports conversation_only and code_only modes and clears stale compaction anchors", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Rewind modes" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-m1");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-m1",
+      role: "user",
+      text: "Change version",
+      checkpoint: cp1,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 10;\n", "utf8");
+    await commitTaskWipCheckpoint(repoRoot, created.id, "turn1");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-a1",
+      role: "assistant",
+      text: "Changed to 10",
+    });
+    await clearTaskProviderSessions(repoRoot, created.id, "Compact summary", {
+      compactedUpToMessageId: "msg-a1",
+    });
+
+    // code_only keeps conversation, restores code, appends system note
+    const codeOnly = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: "msg-m1",
+      mode: "code_only",
+    });
+    expect(codeOnly.restoredCode).toBe(true);
+    expect(codeOnly.removedMessages).toBe(0);
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe("export const version = 1;\n");
+    const afterCodeOnly = readTaskState(repoRoot, created.id);
+    expect(afterCodeOnly.messages).toHaveLength(3);
+    expect(afterCodeOnly.messages[2]!.role).toBe("system");
+
+    // Modify file again, then test conversation_only keeps code while clearing compaction anchor
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 42;\n", "utf8");
+    const convOnly = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: "msg-m1",
+      mode: "conversation_only",
+    });
+    expect(convOnly.restoredCode).toBe(false);
+    expect(convOnly.removedMessages).toBe(3);
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe("export const version = 42;\n");
+    const afterConvOnly = readTaskState(repoRoot, created.id);
+    expect(afterConvOnly.messages).toEqual([]);
+    expect(afterConvOnly.compactedSummary).toBeNull();
+    expect(afterConvOnly.compactedUpToMessageId).toBeNull();
+  });
+
+  test("records accurate thinking durationMs in RunTraceCollector and summarizes real thinkingMs", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-trace-dur-"));
+    tempDirs.push(root);
+    const traceFile = path.join(root, "run.events.jsonl");
+    const modelSpec: ResolvedModelPriceSpec = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      contextWindow: 128_000,
+      source: "builtin",
+    };
+    const collector = new RunTraceCollector({
+      runId: "run-dur",
+      traceFilePath: traceFile,
+      startedAt: Date.now() - 5000,
+      billingMode: "api",
+      quotaPool: "test",
+      modelSpec,
+    });
+
+    collector.observeThinkingDelta(Date.now() - 3200);
+    collector.append({ type: "thinking", turnIndex: 1, text: "Deep reasoning" });
+
+    const { events } = collector.getEvents(0, 50);
+    const thinkEvent = events.find((ev) => ev.type === "thinking");
+    expect(thinkEvent && thinkEvent.type === "thinking").toBe(true);
+    if (thinkEvent && thinkEvent.type === "thinking") {
+      expect(thinkEvent.durationMs).toBeGreaterThanOrEqual(3000);
+      expect(thinkEvent.durationMs).toBeLessThan(6000);
+    }
+
+    const summary = summarizeTraceSteps(events);
+    expect(summary?.thinkingMs).toBeGreaterThanOrEqual(3000);
+  });
+
+  test("freezes thinking durationMs when assistant text starts streaming (ACP timing)", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-trace-text-"));
+    tempDirs.push(root);
+    const traceFile = path.join(root, "run.events.jsonl");
+    const modelSpec: ResolvedModelPriceSpec = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      contextWindow: 128_000,
+      source: "builtin",
+    };
+    const now = Date.now();
+    const collector = new RunTraceCollector({
+      runId: "run-text-freeze",
+      traceFilePath: traceFile,
+      startedAt: now - 10_000,
+      billingMode: "api",
+      quotaPool: "test",
+      modelSpec,
+    });
+
+    collector.observeThinkingDelta(now - 6000);
+    collector.observeThinkingDelta(now - 4800);
+    // Text starts streaming 1.2s after thinking began; flush happens much later.
+    collector.observeTextDelta(now - 4800);
+    collector.append({ type: "thinking", turnIndex: 1, text: "Brief thought" });
+
+    const { events } = collector.getEvents(0, 50);
+    const thinkEvent = events.find((ev) => ev.type === "thinking");
+    expect(thinkEvent && thinkEvent.type === "thinking").toBe(true);
+    if (thinkEvent && thinkEvent.type === "thinking") {
+      expect(thinkEvent.durationMs).toBeGreaterThanOrEqual(1100);
+      expect(thinkEvent.durationMs).toBeLessThan(2000);
+    }
+  });
+
+  test("preserves untracked node_modules and distinct staged index vs unstaged working tree across rewind and undo", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Index & node_modules test" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    // Untracked, non-ignored node_modules content inside worktree
+    const nmFile = path.join(wtPath, "node_modules", "demo-pkg", "index.js");
+    fs.mkdirSync(path.dirname(nmFile), { recursive: true });
+    fs.writeFileSync(nmFile, "module.exports = 42;\n", "utf8");
+
+    // Stage version A, keep unstaged version B in working tree before checkpoint
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 'staged-A';\n", "utf8");
+    execFileSync("git", ["-C", wtPath, "add", "app.ts"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 'working-B';\n", "utf8");
+
+    const cp = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-staged");
+    expect(cp.gitCommit).toBeTruthy();
+    expect(cp.indexTree).toBeTruthy();
+    expect(cp.indexTree).not.toBe(cp.gitCommit);
+
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-staged",
+      role: "user",
+      text: "Modify app.ts further",
+      checkpoint: cp,
+    });
+
+    // After message: stage version C, write unstaged version D, add untracked junk.ts
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 'staged-C';\n", "utf8");
+    execFileSync("git", ["-C", wtPath, "add", "app.ts"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 'working-D';\n", "utf8");
+    fs.writeFileSync(path.join(wtPath, "junk.ts"), "export const junk = true;\n", "utf8");
+
+    const rewound = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: "msg-staged",
+      mode: "conversation_and_code",
+    });
+    expect(rewound.restoredCode).toBe(true);
+
+    // Untracked node_modules preserved, untracked junk.ts removed, staged A & working B both restored!
+    expect(fs.existsSync(nmFile)).toBe(true);
+    expect(fs.readFileSync(nmFile, "utf8")).toBe("module.exports = 42;\n");
+    expect(fs.existsSync(path.join(wtPath, "junk.ts"))).toBe(false);
+    expect(execFileSync("git", ["-C", wtPath, "show", ":app.ts"], { encoding: "utf8" })).toBe(
+      "export const version = 'staged-A';\n",
+    );
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe(
+      "export const version = 'working-B';\n",
+    );
+
+    // Undo restores staged C, working D, junk.ts, and still keeps node_modules!
+    await undoTaskRewind(repoRoot, created.id, rewound.backupId);
+    expect(fs.existsSync(nmFile)).toBe(true);
+    expect(fs.existsSync(path.join(wtPath, "junk.ts"))).toBe(true);
+    expect(execFileSync("git", ["-C", wtPath, "show", ":app.ts"], { encoding: "utf8" })).toBe(
+      "export const version = 'staged-C';\n",
+    );
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe(
+      "export const version = 'working-D';\n",
+    );
+  });
+
+  test("aborts rewind before resetting worktree when durable backup ref cannot be pinned", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Backup failure safety" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    const cp = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-b1");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-b1",
+      role: "user",
+      text: "Change app.ts",
+      checkpoint: cp,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 777;\n", "utf8");
+
+    // Block refs/mangosteen/rewind-backups/<taskId> with a plain file so git update-ref fails deterministically.
+    const commonGitDir = execFileSync("git", ["-C", wtPath, "rev-parse", "--git-common-dir"], {
+      encoding: "utf8",
+    }).trim();
+    const resolvedGitDir = path.isAbsolute(commonGitDir) ? commonGitDir : path.resolve(wtPath, commonGitDir);
+    const blockerPath = path.join(resolvedGitDir, "refs", "mangosteen", "rewind-backups", created.id);
+    fs.mkdirSync(path.dirname(blockerPath), { recursive: true });
+    fs.writeFileSync(blockerPath, "not-a-directory", "utf8");
+
+    await expect(
+      rewindTaskToMessage(repoRoot, created.id, {
+        messageId: "msg-b1",
+        mode: "conversation_and_code",
+      }),
+    ).rejects.toThrow();
+
+    // Neither worktree nor task conversation state was mutated.
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe("export const version = 777;\n");
+    expect(readTaskState(repoRoot, created.id).messages).toHaveLength(1);
+  });
+
+  test("rejects stale undo before touching git worktree, plan.md, or task state", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Stale undo safety" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    await saveTaskPlan(repoRoot, created.id, "# Plan v1\n");
+    const cp = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-s1");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-s1",
+      role: "user",
+      text: "Turn 1",
+      checkpoint: cp,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 20;\n", "utf8");
+    await saveTaskPlan(repoRoot, created.id, "# Plan v2\n");
+    await commitTaskWipCheckpoint(repoRoot, created.id, "turn1");
+
+    // Case 1: manual worktree edit after rewind blocks undo without overwriting manual edit
+    const rewound1 = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: "msg-s1",
+      mode: "conversation_and_code",
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 99; // manual edit\n", "utf8");
+    await expect(undoTaskRewind(repoRoot, created.id, rewound1.backupId)).rejects.toThrow("工作区代码已被手动修改");
+    expect(fs.readFileSync(path.join(wtPath, "app.ts"), "utf8")).toBe(
+      "export const version = 99; // manual edit\n",
+    );
+    expect(readTaskState(repoRoot, created.id).messages).toHaveLength(0);
+
+    // Case 2: direct manual plan.md edit on disk (without bumping revision) blocks undo without clobbering plan.md
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 1;\n", "utf8");
+    fs.writeFileSync(taskPlanPath(repoRoot, created.id), "# Plan edited manually\n", "utf8");
+    await expect(undoTaskRewind(repoRoot, created.id, rewound1.backupId)).rejects.toThrow("plan.md 已被修改");
+    expect(readTaskPlanMarkdown(repoRoot, created.id)).toBe("# Plan edited manually\n");
+
+    // Case 3: new message appended after rewind blocks undo with revision conflict without erasing new message
+    fs.writeFileSync(taskPlanPath(repoRoot, created.id), "# Plan v1\n", "utf8");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-new",
+      role: "user",
+      text: "Brand new turn after rewind",
+    });
+    await expect(undoTaskRewind(repoRoot, created.id, rewound1.backupId)).rejects.toThrow("任务已产生新的对话或变更");
+    expect(readTaskState(repoRoot, created.id).messages.map((m) => m.id)).toEqual(["msg-new"]);
+  });
+
+  test("releases checkpoint and backup refs on undo, pruning, and task deletion", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Ref GC test" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    const listTaskRefs = () => {
+      const out = execFileSync(
+        "git",
+        [
+          "-C",
+          repoRoot,
+          "for-each-ref",
+          "--format=%(refname)",
+          `refs/mangosteen/checkpoints/${created.id}`,
+          `refs/mangosteen/rewind-backups/${created.id}`,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      return out ? out.split("\n") : [];
+    };
+
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 2;\n", "utf8");
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-gc1");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-gc1",
+      role: "user",
+      text: "First",
+      checkpoint: cp1,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 3;\n", "utf8");
+    const cp2 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-gc2");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-gc2",
+      role: "user",
+      text: "Second",
+      checkpoint: cp2,
+    });
+    expect(listTaskRefs().some((r) => r.includes("msg-gc1"))).toBe(true);
+    expect(listTaskRefs().some((r) => r.includes("msg-gc2"))).toBe(true);
+
+    // Rewind + undo cleans up backup ref immediately
+    const rewound = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: "msg-gc2",
+      mode: "conversation_and_code",
+    });
+    expect(listTaskRefs().some((r) => r.includes(rewound.backupId))).toBe(true);
+    await undoTaskRewind(repoRoot, created.id, rewound.backupId);
+    expect(listTaskRefs().some((r) => r.includes(rewound.backupId))).toBe(false);
+
+    // Deleting task cleans up all checkpoint & backup refs
+    await deleteTask(repoRoot, created.id);
+    expect(listTaskRefs()).toEqual([]);
+  });
+});

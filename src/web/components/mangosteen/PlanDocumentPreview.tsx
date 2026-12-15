@@ -59,12 +59,14 @@ export function PlanDocumentPreview({
   content,
   identity,
   disabled = false,
+  onEdit,
   onAddQuote,
 }: {
   content: string;
   /** Binds a transient selection to the current project/task/plan content. */
   identity: string;
   disabled?: boolean;
+  onEdit?: () => void;
   onAddQuote: (text: string) => boolean;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -285,7 +287,14 @@ export function PlanDocumentPreview({
         {content.trim() ? (
           <MarkdownContent content={content} className="text-[13px] leading-[1.65]" />
         ) : (
-          <p className="py-6 text-center text-xs text-muted-foreground">plan.md 当前为空，点击右上角「编辑」开始编写。</p>
+          <div className="flex flex-col items-center gap-2.5 py-8 text-center">
+            <p className="text-xs text-muted-foreground">plan.md 为空</p>
+            {onEdit && !disabled && (
+              <Button type="button" size="xs" variant="outline" onClick={onEdit}>
+                开始编写
+              </Button>
+            )}
+          </div>
         )}
       </div>
       {floating &&

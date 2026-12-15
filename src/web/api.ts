@@ -30,6 +30,9 @@ import type {
   TaskInteractionMode,
   TaskPasteBlockHint,
   TaskPrLink,
+  TaskRewindMode,
+  TaskRewindPreview,
+  TaskRewindResult,
   TaskSummary,
   TaskTier,
   WorkspaceKind,
@@ -639,6 +642,23 @@ export const api = {
     reqJson<{ head: string; diffStats: TaskDiffStats }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/worktree/rollback`, projectId),
       { method: "POST", body: JSON.stringify({ commitHash }) },
+    ),
+  previewTaskRewind: (taskId: string, messageId: string, projectId?: string | null) =>
+    reqJson<{ preview: TaskRewindPreview }>(
+      projectUrl(
+        `/api/tasks/${encodeURIComponent(taskId)}/rewind/preview?messageId=${encodeURIComponent(messageId)}`,
+        projectId,
+      ),
+    ),
+  rewindTask: (taskId: string, input: { messageId: string; mode: TaskRewindMode }, projectId?: string | null) =>
+    reqJson<{ result: TaskRewindResult; detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/rewind`, projectId),
+      { method: "POST", body: JSON.stringify(input) },
+    ),
+  undoTaskRewind: (taskId: string, backupId: string, projectId?: string | null) =>
+    reqJson<{ restoredCode: boolean; restoredPlan: boolean; diffStats: TaskDiffStats; detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/rewind/undo`, projectId),
+      { method: "POST", body: JSON.stringify({ backupId }) },
     ),
   cleanupWorktree: (taskId: string, force = false, projectId?: string | null) =>
     reqJson<{ cleaned: boolean; hadUnsavedWork: boolean }>(

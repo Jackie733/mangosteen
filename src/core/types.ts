@@ -125,6 +125,7 @@ export {
   TASK_TIERS,
   TASK_DERIVED_STATUSES,
   SLASH_COMMANDS,
+  TASK_REWIND_MODES,
 } from "./types/task.ts";
 
 export type {
@@ -139,6 +140,11 @@ export type {
   TaskPasteBlock,
   TaskPasteBlockHint,
   TaskMessageStepSummary,
+  TaskRewindMode,
+  TaskMessageCheckpoint,
+  TaskRewindAffectedFile,
+  TaskRewindPreview,
+  TaskRewindResult,
   TaskCheckResult,
   TaskChecksSnapshot,
   TaskCompactedFileSet,

@@ -128,3 +128,24 @@ export async function revParseCommit(repoDir: string, ref: string): Promise<stri
     return null;
   }
 }
+
+export function deleteGitRefsWithPrefixSync(repoDir: string, prefix: string): void {
+  try {
+    const out = execFileSync("git", ["-C", repoDir, "for-each-ref", "--format=%(refname)", prefix], {
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+    }).trim();
+    if (!out) return;
+    for (const refName of out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
+      try {
+        execFileSync("git", ["-C", repoDir, "update-ref", "-d", refName], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch {
+        // Ignore already-deleted ref.
+      }
+    }
+  } catch {
+    // Best-effort cleanup when directory is not a git repo.
+  }
+}

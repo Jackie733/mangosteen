@@ -286,31 +286,31 @@ export function formatDeliveryReviewBadge(status: DeliveryReviewStatus): {
     case "none":
       return {
         label: "未审核",
-        dialogNotice: "当前代码尚未进行异构审查（不阻断交付）",
+        dialogNotice: "尚未进行代码审查",
         variant: "secondary",
       };
     case "stale":
       return {
         label: "审核已过期",
-        dialogNotice: "上次审核后代码已有新变更，审核结果已过期（不阻断交付）",
+        dialogNotice: "代码审查已过期",
         variant: "warning",
       };
     case "unverified":
       return {
         label: "无法确认当前审核",
-        dialogNotice: "缺少代码指纹，无法确认已有审核对应当前代码（不阻断交付）",
+        dialogNotice: "无法确认当前代码审查状态",
         variant: "warning",
       };
     case "concern":
       return {
         label: "审核有待处理发现",
-        dialogNotice: "异构审查存在待处理建议（不阻断交付）",
+        dialogNotice: "代码审查存在待处理发现",
         variant: "warning",
       };
     case "block":
       return {
         label: "审核有阻塞发现",
-        dialogNotice: "异构审查标记了阻塞建议（不阻断交付）",
+        dialogNotice: "代码审查存在阻塞发现",
         variant: "error",
       };
   }

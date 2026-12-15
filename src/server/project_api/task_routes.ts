@@ -18,23 +18,30 @@ import {
   listCodeRootFiles,
   listGeneralTaskScratchFiles,
   listTasks,
+  previewTaskRewind,
   readGeneralTaskScratchFile,
   readTaskPlanMarkdown,
   readTaskState,
   removeQueuedTurn,
   reopenTask,
   resolveTaskCodeRoot,
+  rewindTaskToMessage,
   saveTaskPlan,
   serveTaskAttachment,
+  taskHandoffPath,
+  undoTaskRewind,
   updateQueuedTurn,
   updateTaskMeta,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
+import { atomicWriteFile } from "../../core/fs.ts";
+import { buildLivingHandoffMarkdown } from "../../hub/context_brief.ts";
 import type {
   ModelTarget,
   TaskFileMention,
   TaskInteractionMode,
   TaskPasteBlockHint,
+  TaskRewindMode,
   TaskTier,
 } from "../../core/types.ts";
 import { jsonResponse, readBody, readStringArray, type ProjectApiContext } from "./shared.ts";
@@ -196,6 +203,106 @@ export async function handleTaskRoutes(
     const cancelled = await ctx.executor.cancelTaskRun(base, taskId, body.runId);
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse({ cancelled });
+  }
+
+  // Rewind preview / execute / undo
+  if (method === "GET" && sub === "rewind/preview") {
+    const messageId = url.searchParams.get("messageId")?.trim() ?? "";
+    if (!messageId) throw new MangosteenError("invalid_input", "缺少目标消息 ID");
+    const preview = await previewTaskRewind(base, taskId, messageId);
+    return jsonResponse({ preview });
+  }
+
+  if (method === "POST" && sub === "rewind") {
+    const body = await readBody<{ messageId?: string; mode?: TaskRewindMode }>(req);
+    const messageId = body.messageId?.trim() ?? "";
+    const mode: TaskRewindMode = body.mode ?? "conversation_and_code";
+    if (!messageId) throw new MangosteenError("invalid_input", "缺少目标消息 ID");
+    return ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行或执行回退中，请先停止或等待完成后再操作",
+      async () => {
+        const result = await rewindTaskToMessage(base, taskId, { messageId, mode });
+        // Refresh living handoff archive immediately so next fresh_handoff matches the rewound state.
+        const latestState = readTaskState(base, taskId);
+        const insp = await inspectTaskWorktree(base, taskId, { syncIndex: true }).catch(() => null);
+        try {
+          atomicWriteFile(
+            taskHandoffPath(base, taskId),
+            buildLivingHandoffMarkdown({
+              projectRoot: base,
+              task: latestState,
+              workspace: insp
+                ? {
+                    branch: insp.branch,
+                    baseBranch: latestState.worktree.baseBranch,
+                    diffStats: insp.diffStats,
+                    changedFiles: insp.changedFiles,
+                    codeTreeHash: insp.codeTreeHash,
+                  }
+                : undefined,
+            }),
+          );
+        } catch {
+          // Best-effort handoff rebuild.
+        }
+        ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+        const detail = getTask(base, taskId, {
+          diffStats: insp?.diffStats ?? result.diffStats,
+          currentCodeTreeHash: insp?.codeTreeHash ?? null,
+          runtime: ctx.executor.getRuntimeSignalsForRoot(base).get(taskId),
+        });
+        return jsonResponse({ result, detail });
+      },
+    );
+  }
+
+  if (method === "POST" && sub === "rewind/undo") {
+    const body = await readBody<{ backupId?: string }>(req);
+    const backupId = body.backupId?.trim() ?? "";
+    if (!backupId) throw new MangosteenError("invalid_input", "缺少回退备份 ID");
+    return ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行或执行回退中，请先停止或等待完成后再撤销回退",
+      async () => {
+        const undone = await undoTaskRewind(base, taskId, backupId);
+        const insp = await inspectTaskWorktree(base, taskId, { syncIndex: true }).catch(() => null);
+        try {
+          atomicWriteFile(
+            taskHandoffPath(base, taskId),
+            buildLivingHandoffMarkdown({
+              projectRoot: base,
+              task: undone.state,
+              workspace: insp
+                ? {
+                    branch: insp.branch,
+                    baseBranch: undone.state.worktree.baseBranch,
+                    diffStats: insp.diffStats,
+                    changedFiles: insp.changedFiles,
+                    codeTreeHash: insp.codeTreeHash,
+                  }
+                : undefined,
+            }),
+          );
+        } catch {
+          // Best-effort handoff rebuild.
+        }
+        ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+        const detail = getTask(base, taskId, {
+          diffStats: insp?.diffStats ?? undone.diffStats,
+          currentCodeTreeHash: insp?.codeTreeHash ?? null,
+          runtime: ctx.executor.getRuntimeSignalsForRoot(base).get(taskId),
+        });
+        return jsonResponse({
+          restoredCode: undone.restoredCode,
+          restoredPlan: undone.restoredPlan,
+          diffStats: undone.diffStats,
+          detail,
+        });
+      },
+    );
   }
 
   if (method === "POST" && sub === "attention/dismiss") {

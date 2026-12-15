@@ -6,7 +6,7 @@ import { api } from "./api.ts";
 import { BrandMark } from "./components/BrandMark.tsx";
 import { Alert, AlertDescription } from "./components/ui/alert.tsx";
 import { Button } from "./components/ui/button.tsx";
-import { Card, CardDescription, CardFooter, CardHeader, CardPanel, CardTitle } from "./components/ui/card.tsx";
+import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "./components/ui/card.tsx";
 import { Input } from "./components/ui/input.tsx";
 import { Label } from "./components/ui/label.tsx";
 import { AnchoredToastProvider, ToastProvider } from "./components/ui/toast.tsx";
@@ -52,9 +52,8 @@ class RootErrorBoundary extends Component<
           <CardHeader>
             <div className="flex items-center gap-2.5">
               <BrandMark className="size-6" />
-              <CardTitle>工作台界面发生渲染异常</CardTitle>
+              <CardTitle>界面渲染异常</CardTitle>
             </div>
-            <CardDescription>你可以尝试重新加载页面恢复当前工作区。</CardDescription>
           </CardHeader>
           <CardPanel>
             <Alert variant="error">
@@ -77,7 +76,7 @@ class RootErrorBoundary extends Component<
                 if (typeof window !== "undefined") window.location.reload();
               }}
             >
-              重新加载工作台
+              重新加载
             </Button>
           </CardFooter>
         </Card>
@@ -113,14 +112,11 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
     >
       <Card className="w-full max-w-md">
         <form className="contents" onSubmit={(e) => void submit(e)}>
-          <CardHeader className="gap-2">
+          <CardHeader>
             <div className="flex items-center gap-2.5">
               <BrandMark className="size-7" />
-              <CardTitle>Mangosteen 登录</CardTitle>
+              <CardTitle>Mangosteen</CardTitle>
             </div>
-            <CardDescription className="text-xs">
-              当前 Hub 已开放局域网访问，请输入访问密码继续。
-            </CardDescription>
           </CardHeader>
           <CardPanel className="flex flex-col gap-3">
             <div className="flex flex-col gap-1.5">
@@ -137,7 +133,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
                 aria-invalid={Boolean(error) || undefined}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="请输入局域网访问密码"
+                placeholder="输入访问密码"
               />
             </div>
             {error && (

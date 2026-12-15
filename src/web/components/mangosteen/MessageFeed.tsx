@@ -1,16 +1,22 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
+  Check,
   CheckCircle2,
   ChevronDown,
   ClipboardType,
+  Copy,
   FileCode2,
+  RotateCcw,
   ShieldAlert,
+  Square,
+  Undo2,
   XCircle,
 } from "lucide-react";
 import {
   GENERAL_WORKSPACE_ID,
+  type AgentRunRecord,
   type AttachmentMeta,
   type ReviewFinding,
   type TaskMessage,
@@ -18,7 +24,9 @@ import {
 } from "../../../core/types.ts";
 import { api, taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
+import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
+import { formatCompactTokens } from "../../lib/runUsage.ts";
 import { resolveLiveReplyText } from "../../lib/toolShape.ts";
 import { cn } from "../../lib/utils.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
@@ -36,6 +44,59 @@ import { ExecutionSteps } from "./ExecutionSteps.tsx";
 import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
 import { ReviewFindingsList } from "./ReviewFindingsList.tsx";
+
+function CopyMessageButton({
+  text,
+  testId,
+  label = "复制",
+  showLabel = false,
+}: {
+  text: string;
+  testId: string;
+  label?: string;
+  showLabel?: boolean;
+}) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <Button
+      type="button"
+      size={showLabel ? "xs" : "icon-xs"}
+      variant="ghost"
+      data-testid={testId}
+      title={copied ? "已复制" : label}
+      aria-label={copied ? "已复制" : label}
+      onClick={() => void handleCopy()}
+      className={cn(
+        "text-muted-foreground hover:text-foreground",
+        showLabel ? "h-6 gap-1 px-1.5 text-[11px]" : "size-6",
+      )}
+    >
+      {copied ? (
+        <Check aria-hidden="true" className="size-3.5 text-success-foreground" />
+      ) : (
+        <Copy aria-hidden="true" className="size-3.5" />
+      )}
+      {showLabel && <span>{copied ? "已复制" : label}</span>}
+    </Button>
+  );
+}
 
 function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string }) {
   const [expanded, setExpanded] = useState(false);
@@ -166,7 +227,7 @@ function LiveRunStream({
         defaultExpanded
       />
 
-      {liveReplyText && <MarkdownContent content={liveReplyText} />}
+      {liveReplyText && <MarkdownContent content={liveReplyText} streaming />}
     </div>
   );
 }
@@ -216,24 +277,41 @@ export function MessageFeed({
   projectId,
   taskId,
   messages,
+  runs = [],
   activeRun,
   pipelinePhase = null,
   backgroundBusy = false,
   taskClosed = false,
   onAskFixFindings,
+  onRequestRewind,
+  onRetryAssistant,
 }: {
   projectId: string | null;
   taskId: string | null;
   messages: TaskMessage[];
+  runs?: AgentRunRecord[];
   activeRun: LiveRunInfo | null;
   pipelinePhase?: PipelinePhaseInfo | null;
   backgroundBusy?: boolean;
   taskClosed?: boolean;
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
+  onRequestRewind?: (message: TaskMessage) => void;
+  onRetryAssistant?: (
+    assistantMsg: TaskMessage,
+    prevUserMsg: TaskMessage,
+    run?: AgentRunRecord,
+  ) => Promise<void> | void;
 }) {
   const addAttachments = useDraftStore((s) => s.addAttachments);
   const showToast = useUiStore((s) => s.showToast);
+  const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
+
+  const runsById = useMemo(() => {
+    const map = new Map<string, AgentRunRecord>();
+    for (const r of runs) map.set(r.id, r);
+    return map;
+  }, [runs]);
 
   const handleReuseAttachment = useCallback(
     async (meta: AttachmentMeta) => {
@@ -265,7 +343,16 @@ export function MessageFeed({
     }
     return null;
   }, [messages]);
+
+  const lastAssistantMsgId = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]!.role === "assistant") return messages[i]!.id;
+    }
+    return null;
+  }, [messages]);
+
   const isLiveRunning = Boolean(activeRun && activeRun.status === "running");
+  const isBusy = isLiveRunning || Boolean(pipelinePhase) || backgroundBusy;
   const hasFeed =
     Boolean(taskId) && (messages.length > 0 || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy);
 
@@ -293,7 +380,7 @@ export function MessageFeed({
           ref={contentRef}
           className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-8"
         >
-        {messages.map((msg) => {
+        {messages.map((msg, msgIndex) => {
           if (msg.role === "user") {
             const imageAttachments = (msg.attachments ?? []).filter((a) => a.mimeType.startsWith("image/"));
             const fileAttachments = (msg.attachments ?? []).filter((a) => !a.mimeType.startsWith("image/"));
@@ -301,7 +388,7 @@ export function MessageFeed({
             const hasMentions = Boolean(msg.mentions && msg.mentions.length > 0);
             const hasBubbleContent = Boolean(hasBadges || msg.text || hasMentions || fileAttachments.length > 0);
             return (
-              <div key={msg.id} className="flex justify-end" data-testid={`msg-user-${msg.id}`}>
+              <div key={msg.id} className="group/msg flex justify-end" data-testid={`msg-user-${msg.id}`}>
                 <div className="flex max-w-[85%] flex-col items-end gap-1.5">
                   {imageAttachments.length > 0 && (
                     <AttachmentPreview
@@ -357,6 +444,33 @@ export function MessageFeed({
                       )}
                     </div>
                   )}
+                  <div
+                    data-testid={`msg-actions-${msg.id}`}
+                    className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-80"
+                  >
+                    {msg.text && (
+                      <CopyMessageButton
+                        text={msg.text}
+                        testId={`msg-copy-${msg.id}`}
+                        label="复制消息"
+                      />
+                    )}
+                    {!taskClosed && onRequestRewind && (
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        disabled={isBusy}
+                        data-testid={`msg-rewind-${msg.id}`}
+                        title={isBusy ? "运行中请先停止后再回退" : "回退到此消息节点"}
+                        aria-label="回退到此消息节点"
+                        onClick={() => onRequestRewind(msg)}
+                        className="size-6 text-muted-foreground hover:text-foreground"
+                      >
+                        <Undo2 aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    )}
+                  </div>
                 </div>
               </div>
             );
@@ -375,7 +489,7 @@ export function MessageFeed({
                 key={msg.id}
                 data-testid={`msg-reviewer-${msg.id}`}
                 className={cn(
-                  "flex flex-col gap-3 rounded-xl border border-border/55 border-s-2 px-4 py-3.5",
+                  "group/msg flex flex-col gap-3 rounded-xl border border-border/55 border-s-2 px-4 py-3.5",
                   toneClass,
                 )}
               >
@@ -387,16 +501,23 @@ export function MessageFeed({
                       {rev.reviewerHarness}/{rev.reviewerModel}
                     </span>
                   </div>
-                  <Badge
-                    size="sm"
-                    variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
-                  >
-                    {rev.verdict === "block"
-                      ? "阻塞建议（由你决定是否修复）"
-                      : rev.verdict === "concern"
-                        ? "关注建议"
-                        : "审查通过"}
-                  </Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Badge
+                      size="sm"
+                      variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
+                    >
+                      {rev.verdict === "block"
+                        ? "阻塞建议"
+                        : rev.verdict === "concern"
+                          ? "关注建议"
+                          : "审查通过"}
+                    </Badge>
+                    <CopyMessageButton
+                      text={msg.text}
+                      testId={`msg-copy-${msg.id}`}
+                      label="复制审查报告"
+                    />
+                  </div>
                 </div>
 
                 <div className="min-w-0">
@@ -485,23 +606,25 @@ export function MessageFeed({
             );
           }
 
-          // Assistant reply: borderless document flow + compact folded steps summary line + inline/gallery generated media
+          // Assistant reply: process timeline + borderless Markdown flow + clean bottom action & metadata bar
+          const runRecord = msg.runId ? runsById.get(msg.runId) : undefined;
+          const isFailed = runRecord?.status === "failed";
+          const isCancelled = runRecord?.status === "cancelled";
+          const isLastAssistant = msg.id === lastAssistantMsgId;
+          let prevUserMsg: TaskMessage | undefined;
+          for (let j = msgIndex - 1; j >= 0; j--) {
+            if (messages[j]!.role === "user") {
+              prevUserMsg = messages[j]!;
+              break;
+            }
+          }
           const embeddedIds = extractEmbeddedAttachmentIds(msg.text);
           const unreferencedAttachments = (msg.attachments ?? []).filter((a) => !embeddedIds.has(a.id));
+          const hasLaterMessages = msgIndex < messages.length - 1;
+          const showPersistentActions = isLastAssistant || isFailed || isCancelled;
+
           return (
-            <div key={msg.id} className="min-w-0" data-testid={`msg-assistant-${msg.id}`}>
-              {msg.harness && (
-                <div className="mb-1 flex items-center gap-2 text-[11px] text-muted-foreground">
-                  <span className="font-mono">
-                    {msg.harness}/{msg.effectiveModel || msg.model}
-                  </span>
-                  {msg.modelFallback && (
-                    <Badge size="sm" variant="warning">
-                      降级
-                    </Badge>
-                  )}
-                </div>
-              )}
+            <div key={msg.id} className="group/msg min-w-0" data-testid={`msg-assistant-${msg.id}`}>
               {msg.stepsSummary && (
                 <ExecutionSteps
                   projectId={projectId}
@@ -511,17 +634,79 @@ export function MessageFeed({
                   defaultExpanded={!isLiveRunning && msg.id === lastStepsMsgId}
                 />
               )}
-              <MarkdownMediaProvider
-                value={{
-                  projectId,
-                  taskId,
-                  isGeneral,
-                  attachments: msg.attachments,
-                  ...(taskClosed ? {} : { onReuseAttachment: (meta) => void handleReuseAttachment(meta) }),
-                }}
-              >
-                <MarkdownContent content={msg.text} />
-              </MarkdownMediaProvider>
+
+              {isFailed || isCancelled ? (
+                <div
+                  data-testid={`msg-status-${runRecord!.status}`}
+                  className={cn(
+                    "rounded-xl border px-3.5 py-2.5",
+                    isFailed
+                      ? "border-destructive/30 bg-destructive/4"
+                      : "border-border/70 bg-muted/35",
+                  )}
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      {isFailed ? (
+                        <>
+                          <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
+                          <span className="text-destructive-foreground">本轮运行失败</span>
+                        </>
+                      ) : (
+                        <>
+                          <Square aria-hidden="true" className="size-3 text-muted-foreground" />
+                          <span className="text-muted-foreground">已停止输出</span>
+                        </>
+                      )}
+                    </span>
+                    {prevUserMsg && !taskClosed && onRetryAssistant && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={isBusy}
+                        data-testid={`msg-status-retry-${msg.id}`}
+                        title={
+                          isBusy
+                            ? "运行中请先停止"
+                            : hasLaterMessages
+                              ? "回退并重试此轮（将预览后续消息截断）"
+                              : "重试本轮"
+                        }
+                        onClick={() => void onRetryAssistant(msg, prevUserMsg!, runRecord)}
+                        className="h-6 px-2 text-[11px]"
+                      >
+                        <RotateCcw aria-hidden="true" className="size-3" />
+                        <span>重试本轮</span>
+                      </Button>
+                    )}
+                  </div>
+                  <MarkdownMediaProvider
+                    value={{
+                      projectId,
+                      taskId,
+                      isGeneral,
+                      attachments: msg.attachments,
+                      ...(taskClosed ? {} : { onReuseAttachment: (meta) => void handleReuseAttachment(meta) }),
+                    }}
+                  >
+                    <MarkdownContent content={msg.text} />
+                  </MarkdownMediaProvider>
+                </div>
+              ) : (
+                <MarkdownMediaProvider
+                  value={{
+                    projectId,
+                    taskId,
+                    isGeneral,
+                    attachments: msg.attachments,
+                    ...(taskClosed ? {} : { onReuseAttachment: (meta) => void handleReuseAttachment(meta) }),
+                  }}
+                >
+                  <MarkdownContent content={msg.text} />
+                </MarkdownMediaProvider>
+              )}
+
               {unreferencedAttachments.length > 0 && (
                 <AttachmentPreview
                   attachments={unreferencedAttachments}
@@ -530,6 +715,74 @@ export function MessageFeed({
                   onReuseImage={taskClosed ? undefined : (meta) => void handleReuseAttachment(meta)}
                 />
               )}
+
+              {/* Bottom action toolbar + quiet run metadata */}
+              <div
+                data-testid={`msg-actions-${msg.id}`}
+                className={cn(
+                  "mt-2 flex flex-wrap items-center justify-between gap-2 transition-opacity duration-150",
+                  showPersistentActions
+                    ? "opacity-80 hover:opacity-100 focus-within:opacity-100"
+                    : "opacity-0 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-75",
+                )}
+              >
+                <div className="flex items-center gap-0.5">
+                  <CopyMessageButton
+                    text={msg.text}
+                    testId={`msg-copy-${msg.id}`}
+                    label="复制回复 (Markdown)"
+                  />
+                  {showPersistentActions && prevUserMsg && !taskClosed && onRetryAssistant && (
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      disabled={isBusy}
+                      data-testid={`msg-retry-${msg.id}`}
+                      title={
+                        isBusy
+                          ? "运行中请先停止"
+                          : hasLaterMessages
+                            ? "回退并重试此轮（将预览后续消息截断）"
+                            : "重新生成本轮回复"
+                      }
+                      aria-label={hasLaterMessages ? "回退并重试此轮" : "重新生成本轮回复"}
+                      onClick={() => void onRetryAssistant(msg, prevUserMsg!, runRecord)}
+                      className="size-6 text-muted-foreground hover:text-foreground"
+                    >
+                      <RotateCcw aria-hidden="true" className="size-3.5" />
+                    </Button>
+                  )}
+                </div>
+
+                {msg.harness && (
+                  <button
+                    type="button"
+                    onClick={() => showRightPanelTab("runs")}
+                    title="在右侧 Runs 面板查看执行详情"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  >
+                    <span className="font-mono">
+                      {msg.harness}/{msg.effectiveModel || msg.model}
+                    </span>
+                    {msg.modelFallback && (
+                      <Badge size="sm" variant="warning" className="h-4 px-1 text-[10px]">
+                        降级
+                      </Badge>
+                    )}
+                    {runRecord && runRecord.durationMs > 0 && (
+                      <span className="font-mono tabular-nums opacity-80">
+                        · {(runRecord.durationMs / 1000).toFixed(1)}s
+                      </span>
+                    )}
+                    {runRecord?.usage?.totalTokens ? (
+                      <span className="font-mono tabular-nums opacity-80">
+                        · {formatCompactTokens(runRecord.usage.totalTokens)} tok
+                      </span>
+                    ) : null}
+                  </button>
+                )}
+              </div>
             </div>
           );
         })}

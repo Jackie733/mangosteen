@@ -27,7 +27,7 @@ import {
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
@@ -44,7 +44,7 @@ function DiffBinaryImagePreview({
   taskId,
   filePath,
   version,
-  fallbackLabel = "二进制文件，无法预览文本差异",
+  fallbackLabel = "二进制文件",
 }: {
   projectId: string | null | undefined;
   taskId: string;
@@ -336,7 +336,7 @@ function PatchLines({
                       submitRowComment({ kind, text, old, next });
                     }
                   }}
-                  placeholder={`针对 ${filePath}:${next ?? old ?? "?"} 写下修改建议（Cmd/Ctrl+Enter 提交）…`}
+                  placeholder="输入批注…"
                   className="text-xs"
                 />
                 <div className="flex items-center justify-end gap-1.5">
@@ -498,10 +498,9 @@ export function TaskDiffView({
   } else if (request.failed && !observation) {
     isStatusBlock = true;
     content = (
-      <Empty className="gap-2 py-8 px-4">
+      <Empty className="gap-2.5 py-8 px-4">
         <EmptyHeader className="gap-1">
           <EmptyTitle className="text-xs font-medium">无法加载 Diff</EmptyTitle>
-          <EmptyDescription className="text-[11px]">无法加载 Diff，请刷新重试。</EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
           <Button size="xs" variant="outline" onClick={request.refresh}>
@@ -516,7 +515,7 @@ export function TaskDiffView({
     content = observation.diffReason ?? "当前无法生成 Diff";
   } else if (patch?.kind === "binary" || patch?.kind === "omitted") {
     const fallbackLabel =
-      patch.kind === "omitted" ? "文件内容已省略，无法预览文本差异" : "二进制文件，无法预览文本差异";
+      patch.kind === "omitted" ? "文件内容已省略" : "二进制文件";
     if (file && taskId && file.status !== "D" && DIFF_IMAGE_EXT_RE.test(file.path)) {
       content = (
         <DiffBinaryImagePreview
@@ -556,7 +555,6 @@ export function TaskDiffView({
         <EmptyHeader className="gap-1">
           <FileDiff aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
           <EmptyTitle className="text-xs font-medium">暂无代码改动</EmptyTitle>
-          <EmptyDescription className="text-[11px]">当前 Worktree 相对基线无代码改动</EmptyDescription>
         </EmptyHeader>
       </Empty>
     );
@@ -655,14 +653,9 @@ export function TaskDiffView({
       </div>
       {diffComments.length > 0 && (
         <div className="task-diff-comments-bar" data-testid="task-diff-comments-bar">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Badge size="sm" variant="info">
-              {diffComments.length} 条行内批注
-            </Badge>
-            <span className="truncate text-[11px] text-muted-foreground">
-              涉及 {new Set(diffComments.map((c) => c.path)).size} 个文件
-            </span>
-          </div>
+          <Badge size="sm" variant="info">
+            {diffComments.length} 条批注
+          </Badge>
           <div className="ms-auto flex shrink-0 items-center gap-1.5">
             {onClearDiffComments && (
               <Button

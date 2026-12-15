@@ -47,7 +47,7 @@ export function EffortControl({
         options={[
           {
             value: "",
-            label: effortCap.defaultEffort ? `默认 (${effortCap.defaultEffort})` : "默认思考深度",
+            label: effortCap.defaultEffort ? `默认 (${effortCap.defaultEffort})` : "默认",
           },
           ...efforts.map((eff) => ({
             value: eff,
@@ -103,10 +103,14 @@ export function ModelTargetSettings({
   effortTitle: string;
   disabled?: boolean;
 }) {
+  const effortCap = getModelEffortCapability(harnesses, value.harness, value.model);
+  const showEffort = effortCap.mode !== "unsupported";
+
   return (
     <div
       className={cn(
-        "grid items-center gap-2 sm:grid-cols-[minmax(0,1fr)_152px]",
+        "grid items-center gap-2",
+        showEffort && "sm:grid-cols-[minmax(0,1fr)_152px]",
         disabled && "opacity-64",
       )}
       aria-disabled={disabled || undefined}
@@ -131,16 +135,18 @@ export function ModelTargetSettings({
           });
         }}
       />
-      <EffortControl
-        harnesses={harnesses}
-        harness={value.harness}
-        model={value.model}
-        value={value.reasoningEffort}
-        onChange={(reasoningEffort) => onChange({ ...value, reasoningEffort })}
-        testId={effortTestId}
-        title={disabled ? undefined : effortTitle}
-        disabled={disabled}
-      />
+      {showEffort && (
+        <EffortControl
+          harnesses={harnesses}
+          harness={value.harness}
+          model={value.model}
+          value={value.reasoningEffort}
+          onChange={(reasoningEffort) => onChange({ ...value, reasoningEffort })}
+          testId={effortTestId}
+          title={disabled ? undefined : effortTitle}
+          disabled={disabled}
+        />
+      )}
     </div>
   );
 }

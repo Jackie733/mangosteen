@@ -185,39 +185,30 @@ export function TaskRecoveryBanner({
         ) : (
           <AlertTriangle aria-hidden="true" />
         )}
-        <AlertDescription className="flex flex-col gap-1 text-foreground">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {hasAttentionFailure ? (
-              <>
-                <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
-                  {FAILURE_CATEGORY_LABEL[category]}
+        <AlertDescription className="flex flex-wrap items-center gap-1.5 text-foreground">
+          {hasAttentionFailure ? (
+            <>
+              <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
+                {FAILURE_CATEGORY_LABEL[category]}
+              </Badge>
+              <span className="font-medium text-foreground">
+                {state.attentionReason}
+              </span>
+              {isInterrupted && hasDiff && (
+                <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
+                  +{detail.diffStats.additions} -{detail.diffStats.deletions} · {detail.diffStats.filesChanged} 文件
                 </Badge>
-                <span className="font-medium text-foreground">
-                  {state.attentionReason}
-                </span>
-              </>
-            ) : (
-              <>
-                <Badge size="sm" variant="info">
-                  队列待恢复
-                </Badge>
-                <span className="font-medium text-foreground">
-                  有 {idleQueuedCount} 条排队消息等待执行
-                </span>
-              </>
-            )}
-          </div>
-          {hasAttentionFailure && isInterrupted && (
-            <p className="text-xs text-muted-foreground">
-              {hasDiff
-                ? `检测到工作区已有改动（+${detail.diffStats.additions} -${detail.diffStats.deletions} · ${detail.diffStats.filesChanged} 文件），请确认后决定继续或先查看 Diff。`
-                : "工作区暂无未提交改动，可直接基于最新检查点继续执行。"}
-            </p>
-          )}
-          {hasAttentionFailure && idleQueuedCount > 0 && (
-            <p className="text-xs text-muted-foreground">
-              同时还有 {idleQueuedCount} 条排队消息保留在队列中，可在确认状态后点击恢复执行。
-            </p>
+              )}
+            </>
+          ) : (
+            <>
+              <Badge size="sm" variant="info">
+                队列待恢复
+              </Badge>
+              <span className="font-medium text-foreground">
+                {idleQueuedCount} 条排队消息
+              </span>
+            </>
           )}
         </AlertDescription>
 

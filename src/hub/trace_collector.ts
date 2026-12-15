@@ -107,6 +107,10 @@ export class RunTraceCollector {
   private authoritativeTurnsCount: number | undefined;
 
   private ttftMs: number | undefined;
+  private thinkingStartedAt: number | null = null;
+  private thinkingLastDeltaAt: number | null = null;
+  private thinkingEndedAt: number | null = null;
+  private lastBoundaryAt: number;
   private activeTools = new Set<string>();
   private toolBusyStartedAt: number | null = null;
   private accumulatedToolMs = 0;
@@ -119,6 +123,7 @@ export class RunTraceCollector {
   constructor(private readonly opts: TraceCollectorOptions) {
     this.traceDir = path.dirname(opts.traceFilePath);
     this.traceDirExists = fs.existsSync(this.traceDir);
+    this.lastBoundaryAt = opts.startedAt;
   }
 
   private drainPersistAsync(): void {
@@ -252,14 +257,35 @@ export class RunTraceCollector {
     this.maybeEmitMetrics(false);
   }
 
+  /** Records streamed thinking delta timestamps so flushed thinking events capture accurate durationMs. */
+  observeThinkingDelta(now = Date.now()): void {
+    if (this.thinkingStartedAt === null) {
+      this.thinkingStartedAt = now;
+    }
+    this.thinkingLastDeltaAt = now;
+    this.thinkingEndedAt = null;
+  }
+
+  /** Freezes the thinking clock once normal text streaming begins (e.g. ACP buffers thinking until tool/turn end). */
+  observeTextDelta(now = Date.now()): void {
+    if (this.thinkingStartedAt !== null && this.thinkingEndedAt === null) {
+      this.thinkingEndedAt = now;
+    }
+  }
+
   append(input: CollectorAppendInput): void {
     const now = Date.now();
+    let eventToEmit: CollectorAppendInput = input;
 
     // Update running statistical counters BEFORE truncation check so summary metrics stay 100% accurate.
     switch (input.type) {
       case "turn.start":
         this.maxTurnIndexSeen = Math.max(this.maxTurnIndexSeen, input.turnIndex);
         this.sawExplicitCompactionInTurn = false;
+        this.thinkingStartedAt = null;
+        this.thinkingLastDeltaAt = null;
+        this.thinkingEndedAt = null;
+        this.lastBoundaryAt = now;
         break;
       case "turn.end":
         this.sawStructuredTurn = true;
@@ -321,13 +347,36 @@ export class RunTraceCollector {
         }
         this.sawExplicitCompactionInTurn = false;
         break;
-      case "thinking":
+      case "thinking": {
+        if (this.ttftMs === undefined) {
+          this.ttftMs = Math.max(0, now - this.opts.startedAt);
+        }
+        const effectiveEnd = this.thinkingEndedAt ?? now;
+        const computedDuration =
+          input.durationMs ??
+          (this.thinkingStartedAt !== null
+            ? Math.max(100, effectiveEnd - this.thinkingStartedAt)
+            : Math.max(100, Math.min(120_000, now - this.lastBoundaryAt)));
+        eventToEmit = { ...input, durationMs: computedDuration };
+        this.thinkingStartedAt = null;
+        this.thinkingLastDeltaAt = null;
+        this.thinkingEndedAt = null;
+        this.lastBoundaryAt = now;
+        break;
+      }
       case "assistant.message":
         if (this.ttftMs === undefined) {
           this.ttftMs = Math.max(0, now - this.opts.startedAt);
         }
+        this.thinkingStartedAt = null;
+        this.thinkingLastDeltaAt = null;
+        this.thinkingEndedAt = null;
+        this.lastBoundaryAt = now;
         break;
       case "tool.start":
+        this.thinkingStartedAt = null;
+        this.thinkingLastDeltaAt = null;
+        this.thinkingEndedAt = null;
         this.sawToolEvent = true;
         if (this.ttftMs === undefined) {
           this.ttftMs = Math.max(0, now - this.opts.startedAt);
@@ -377,6 +426,7 @@ export class RunTraceCollector {
         if (input.isError) {
           this.toolErrorCount += 1;
         }
+        this.lastBoundaryAt = now;
         break;
       case "context.compaction":
         this.compactionCount += 1;
@@ -404,7 +454,7 @@ export class RunTraceCollector {
       return;
     }
 
-    this.emitRawEvent(input, now);
+    this.emitRawEvent(eventToEmit, now);
     this.maybeEmitMetrics(input.type === "turn.end" || input.type === "run.end", now);
   }
 

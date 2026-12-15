@@ -176,6 +176,7 @@ export function RightPanel({
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const setRightTab = useUiStore((s) => s.setRightTab);
+  const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -507,7 +508,7 @@ export function RightPanel({
           signals={(failedChecks || detail.checksStale || reviewWarning || taskOverlaps.length > 0) && (
             <>
               {failedChecks && (
-                <Badge size="sm" variant="error" title="Checks 有失败项（不阻断合并）">
+                <Badge size="sm" variant="error" title="Checks 有失败项">
                   Checks 失败
                 </Badge>
               )}
@@ -517,7 +518,7 @@ export function RightPanel({
                 </Badge>
               )}
               {reviewWarning && (
-                <Badge size="sm" variant="warning" title="异构审查标记了阻塞建议（由你决定是否修复）">
+                <Badge size="sm" variant="warning" title="代码审查存在阻塞建议">
                   审查有阻塞
                 </Badge>
               )}
@@ -679,6 +680,7 @@ export function RightPanel({
               taskId={selectedTaskId}
               detail={detail}
               preview={preview}
+              checksConfigured={Boolean(projectData?.project?.checks?.commands?.length)}
               previewCommand={projectData?.project?.worktree?.previewCommand}
               harnesses={harnesses}
               modelVisibility={modelVisibility}
@@ -688,6 +690,8 @@ export function RightPanel({
               onRunChecks={handleRunChecks}
               onRunReview={handleRunReview}
               onChangeReviewer={(next) => rememberReviewerModel(projectKey, next)}
+              onConfigureChecks={() => setSettingsOpen(true, activeProjectId, "checks")}
+              onConfigurePreview={() => setSettingsOpen(true, activeProjectId, "worktree")}
               onStartPreview={() =>
                 runAction("start-preview", async () => {
                   await api.startPreview(selectedTaskId, activeProjectId);
@@ -706,12 +710,7 @@ export function RightPanel({
           {effectiveTab === "plan" && (
             <div className="flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2.5">
-                <div className="flex min-w-0 items-baseline gap-2">
-                  <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
-                  {!editingPlan && !isClosed && (
-                    <span className="truncate text-[11px] text-muted-foreground">划选正文可引用到输入框</span>
-                  )}
-                </div>
+                <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
                 <div className="flex shrink-0 gap-1.5">
                   {editingPlan ? (
                     <>
@@ -754,6 +753,10 @@ export function RightPanel({
                   content={detail.planMarkdown ?? ""}
                   identity={`${activeProjectId}/${selectedTaskId}/${detail.planMarkdown ?? ""}`}
                   disabled={isClosed}
+                  onEdit={() => {
+                    setPlanDraft(detail.planMarkdown ?? "");
+                    setEditingPlan(true);
+                  }}
                   onAddQuote={(text) => {
                     const res = addPlanQuote(selectedTaskId, text);
                     if (!res.ok) {

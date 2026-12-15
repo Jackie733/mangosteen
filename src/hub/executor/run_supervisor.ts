@@ -109,6 +109,7 @@ export class RunSupervisor {
   private readonly runs = new Map<string, LiveRunHandle>();
   private readonly activeRunByTask = new Map<string, string>();
   private readonly pendingRunStarts = new Set<string>();
+  private readonly exclusiveOps = new Set<string>();
   private readonly pipelineBusyTasks = new Map<string, Set<string>>();
   private readonly pipelinePhases = new Map<string, PipelinePhaseState>();
   private readonly pipelineAbortControllers = new Map<string, AbortController>();
@@ -127,6 +128,34 @@ export class RunSupervisor {
 
   removePendingStart(taskKey: string): void {
     this.pendingRunStarts.delete(taskKey);
+  }
+
+  isExclusiveOpActive(root: string, taskId: string): boolean {
+    return this.exclusiveOps.has(makeTaskKey(root, taskId));
+  }
+
+  /**
+   * Atomically checks task idleness and holds a shared task reservation (blocking concurrent turns,
+   * queued drains, and overlapping rewind/undo calls) for the entire duration of `fn`.
+   */
+  async withExclusiveTaskLock<T>(
+    root: string,
+    taskId: string,
+    busyMessage: string,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const key = makeTaskKey(root, taskId);
+    if (this.isTaskBusy(root, taskId)) {
+      throw new MangosteenError("already_running", busyMessage);
+    }
+    this.exclusiveOps.add(key);
+    this.pendingRunStarts.add(key);
+    try {
+      return await fn();
+    } finally {
+      this.exclusiveOps.delete(key);
+      this.pendingRunStarts.delete(key);
+    }
   }
 
   addPipelineBusy(taskKey: string, runId: string): void {
@@ -231,7 +260,8 @@ export class RunSupervisor {
     return Boolean(
       (active && active.status === "running") ||
         this.pipelineBusyTasks.has(key) ||
-        this.pendingRunStarts.has(key),
+        this.pendingRunStarts.has(key) ||
+        this.exclusiveOps.has(key),
     );
   }
 
@@ -767,6 +797,11 @@ export class RunSupervisor {
         },
         onDelta: (kind, text) => {
           lastActivityAt = Date.now();
+          if (kind === "thinking" && text) {
+            traceCollector.observeThinkingDelta(lastActivityAt);
+          } else if (kind === "text" && text) {
+            traceCollector.observeTextDelta(lastActivityAt);
+          }
           this.deps.emit({ type: "run.delta", root: input.base, taskId: input.taskId, runId: input.runId, kind, text });
         },
         onTraceEvent: (ev) => {

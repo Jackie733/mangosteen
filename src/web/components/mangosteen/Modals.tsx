@@ -18,25 +18,23 @@ import {
 } from "../../../core/types.ts";
 import { api, type BrowseDirResponse } from "../../api.ts";
 import { queryClient, qk, useHubStateQuery, useProjectQuery } from "../../queries.ts";
-import { useUiStore } from "../../stores/uiStore.ts";
+import { useUiStore, type ProjectSettingsSection } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import {
   Dialog,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
 import { SimpleSelect } from "../ui/select.tsx";
-import { Separator } from "../ui/separator.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { ProjectDirectoryBrowser } from "./ProjectDirectoryBrowser.tsx";
@@ -109,9 +107,6 @@ export function AddProjectModal() {
       <DialogPopup className="max-w-xl" data-testid="add-project-modal">
         <DialogHeader>
           <DialogTitle>添加本地项目</DialogTitle>
-          <DialogDescription>
-            选择本机 Git 仓库目录并纳管到 Mangosteen Hub，添加后会自动初始化 v7 工作区配置。
-          </DialogDescription>
         </DialogHeader>
 
         <form
@@ -124,7 +119,7 @@ export function AddProjectModal() {
           <DialogPanel className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="add-project-path" className="text-xs text-muted-foreground">
-                项目目录路径
+                目录路径
               </Label>
               <div className="flex items-center gap-2">
                 <Input
@@ -172,7 +167,7 @@ export function AddProjectModal() {
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="add-project-name" className="text-xs text-muted-foreground">
-                  显示名称（可选）
+                  显示名称
                 </Label>
                 <Input
                   id="add-project-name"
@@ -183,15 +178,15 @@ export function AddProjectModal() {
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="add-project-privacy" className="text-xs text-muted-foreground">
-                  .mangosteen 隐私模式
+                  隐私模式
                 </Label>
                 <SimpleSelect
                   id="add-project-privacy"
                   value={privacyMode}
                   onValueChange={(v) => setPrivacyMode(v as PrivacyMode)}
                   options={[
-                    { value: "local", label: "本地私有（写入 .git/info/exclude）" },
-                    { value: "tracked", label: "团队共享（随仓库 Git 跟踪）" },
+                    { value: "local", label: "仅本地" },
+                    { value: "tracked", label: "随仓库提交" },
                   ]}
                 />
               </div>
@@ -217,13 +212,13 @@ export function AddProjectModal() {
   );
 }
 
-type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
-
 export function ProjectSettingsModal() {
   const open = useUiStore((s) => s.settingsOpen);
   const settingsProjectId = useUiStore((s) => s.settingsProjectId);
+  const section = useUiStore((s) => s.settingsSection);
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
+  const setSection = useUiStore((s) => s.setSettingsSection);
   const showToast = useUiStore((s) => s.showToast);
 
   const targetProjectId = settingsProjectId ?? activeProjectId;
@@ -231,7 +226,6 @@ export function ProjectSettingsModal() {
   const { data: projectData, isLoading: projectLoading, refetch: refetchProject } = useProjectQuery(targetProjectId, open);
   const project = projectData?.project ?? null;
 
-  const [section, setSection] = useState<ProjectSettingsSection>("automation");
   const [autoCheck, setAutoCheck] = useState(true);
   const [autoHeal, setAutoHeal] = useState(true);
   const [checks, setChecks] = useState<ProjectCheckCommand[]>([]);
@@ -243,10 +237,6 @@ export function ProjectSettingsModal() {
   const [outputLanguage, setOutputLanguage] = useState<string>("inherit");
   const [saving, setSaving] = useState(false);
   const [initializing, setInitializing] = useState(false);
-
-  useEffect(() => {
-    if (open) setSection("automation");
-  }, [open, targetProjectId]);
 
   useEffect(() => {
     if (!project) return;
@@ -348,28 +338,24 @@ export function ProjectSettingsModal() {
         {
           id: "automation",
           label: "自动化闭环",
-          description: "配置主程产码后的自动检查与失败自愈策略。",
           icon: Zap,
           dirty: automationDirty,
         },
         {
           id: "checks",
           label: "Checks 命令",
-          description: "作为透明工程信号展示，永不硬性阻断你的合并与交付。",
           icon: ShieldCheck,
           dirty: checksDirty,
         },
         {
           id: "worktree",
           label: "Worktree 沙箱",
-          description: "配置任务隔离工作树的初始化脚本、预览命令与空闲回收。",
           icon: GitBranch,
           dirty: worktreeDirty,
         },
         {
           id: "general",
           label: "通用与隐私",
-          description: "配置项目级 .mangosteen 存储策略与 Agent 输出语言覆写。",
           icon: SlidersHorizontal,
           dirty: generalDirty,
         },
@@ -377,19 +363,20 @@ export function ProjectSettingsModal() {
     },
   ];
 
+  const appendCheck = () =>
+    setChecks((prev) => [
+      ...prev,
+      { id: `chk-${Date.now().toString(36)}`, name: "Check", command: "", runOnAutoCheck: true },
+    ]);
+
   const sectionAction =
-    section === "checks" ? (
+    section === "checks" && checks.length > 0 ? (
       <Button
         type="button"
         size="xs"
         variant="outline"
         data-testid="project-add-check-btn"
-        onClick={() =>
-          setChecks((prev) => [
-            ...prev,
-            { id: `chk-${Date.now().toString(36)}`, name: "Check", command: "", runOnAutoCheck: true },
-          ])
-        }
+        onClick={appendCheck}
       >
         <Plus aria-hidden="true" className="size-3.5" />
         <span>添加命令</span>
@@ -421,14 +408,13 @@ export function ProjectSettingsModal() {
     <div className="flex flex-col items-start gap-4 py-2">
       <Alert variant="warning">
         <AlertTriangle aria-hidden="true" />
-        <AlertTitle>该项目尚未初始化为 Mangosteen v7</AlertTitle>
+        <AlertTitle>项目尚未初始化</AlertTitle>
         <AlertDescription>
-          目录 <code className="font-mono text-xs">{projectData?.root || hubProjectMeta?.root || "-"}</code>{" "}
-          尚未创建 v7 项目配置（或仍是旧版数据）。初始化后会写入新的 <code>.mangosteen/project.json</code>。
+          <code className="font-mono text-xs">{projectData?.root || hubProjectMeta?.root || "-"}</code>
         </AlertDescription>
       </Alert>
       <Button loading={initializing} onClick={() => void handleInitProject()}>
-        立即初始化项目（v7）
+        初始化项目
       </Button>
     </div>
   ) : undefined;
@@ -471,139 +457,138 @@ export function ProjectSettingsModal() {
       }
     >
       {section === "automation" && (
-        <div className="flex flex-col gap-4 text-xs" data-testid="project-pane-automation">
-          <div className="divide-y divide-border/60">
-            <div className="flex items-start justify-between gap-4 pb-4">
-              <div className="flex flex-col gap-0.5">
-                <Label htmlFor="proj-auto-check" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
-                  主程产码后自动运行项目 Checks
-                </Label>
-                <p className="text-muted-foreground">
-                  每轮有代码改动的执行结束后，在后台自动运行已启用的 Checks 命令并回填透明信号。
-                </p>
-              </div>
-              <Switch
-                id="proj-auto-check"
-                checked={autoCheck}
-                onCheckedChange={(v) => setAutoCheck(Boolean(v))}
-                className="mt-0.5 shrink-0"
-              />
-            </div>
-
-            <div className="flex items-start justify-between gap-4 pt-4">
-              <div className="flex flex-col gap-0.5">
-                <Label htmlFor="proj-auto-heal" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
-                  Checks 失败时自动修复
-                </Label>
-                <p className="text-muted-foreground">
-                  最多尝试 2 轮自动修复，第 2 轮自动切换新会话破局；不会阻断你随时中断或手动接管。
-                </p>
-              </div>
-              <Switch
-                id="proj-auto-heal"
-                checked={autoHeal}
-                onCheckedChange={(v) => setAutoHeal(Boolean(v))}
-                className="mt-0.5 shrink-0"
-              />
-            </div>
+        <div className="divide-y divide-border/60 text-xs" data-testid="project-pane-automation">
+          <div className="flex items-center justify-between gap-4 pb-3.5">
+            <Label htmlFor="proj-auto-check" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+              产码后自动运行 Checks
+            </Label>
+            <Switch
+              id="proj-auto-check"
+              checked={autoCheck}
+              onCheckedChange={(v) => setAutoCheck(Boolean(v))}
+              className="shrink-0"
+            />
           </div>
 
-          <Separator />
-
-          <p className="text-[11px] leading-relaxed text-muted-foreground">
-            本机 CLI 探测与全局默认语言已归入左下角「全局设置」；对话、手动代码审查与交付总结均按执行时所选模型运行。
-          </p>
+          <div className="flex items-center justify-between gap-4 pt-3.5">
+            <Label htmlFor="proj-auto-heal" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+              Checks 失败时自动修复
+            </Label>
+            <Switch
+              id="proj-auto-heal"
+              checked={autoHeal}
+              onCheckedChange={(v) => setAutoHeal(Boolean(v))}
+              className="shrink-0"
+            />
+          </div>
         </div>
       )}
 
       {section === "checks" && (
         <div className="flex flex-col gap-3 text-xs" data-testid="project-pane-checks">
           {checks.length === 0 ? (
-            <Empty className="gap-1.5 rounded-xl bg-muted/30 px-4 py-8">
+            <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-8">
               <EmptyHeader className="gap-1">
                 <EmptyTitle className="text-xs font-medium">尚未配置检查命令</EmptyTitle>
-                <EmptyDescription className="text-[11px]">
-                  点击右上角「添加命令」配置如 <code className="rounded bg-muted px-1 py-0.5 font-mono">bun run typecheck</code> 或 <code className="rounded bg-muted px-1 py-0.5 font-mono">bun test</code>。
-                </EmptyDescription>
               </EmptyHeader>
+              <EmptyContent>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="project-add-check-btn"
+                  onClick={appendCheck}
+                >
+                  <Plus aria-hidden="true" className="size-3.5" />
+                  <span>添加命令</span>
+                </Button>
+              </EmptyContent>
             </Empty>
           ) : (
-            <div className="divide-y divide-border/60">
-              {checks.map((c, idx) => (
-                <div key={c.id} className="flex flex-col gap-2.5 py-3.5 first:pt-0 last:pb-0">
-                  <div className="flex items-center gap-2">
-                    <Input
-                      size="sm"
-                      aria-label={`检查名称 #${idx + 1}`}
-                      value={c.name}
-                      onChange={(e) =>
-                        setChecks((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
-                        )
-                      }
-                      placeholder="名称（如 Typecheck）"
-                      className="w-36 shrink-0"
-                    />
-                    <Input
-                      size="sm"
-                      aria-label={`检查命令 #${idx + 1}`}
-                      value={c.command}
-                      onChange={(e) =>
-                        setChecks((prev) =>
-                          prev.map((item, i) => (i === idx ? { ...item, command: e.target.value } : item)),
-                        )
-                      }
-                      placeholder="命令（如 bun run typecheck）"
-                      className="flex-1 font-mono text-xs"
-                    />
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      aria-label={`删除检查 ${c.name || idx + 1}`}
-                      title="删除"
-                      className="text-muted-foreground hover:text-destructive-foreground"
-                      onClick={() => setChecks((prev) => prev.filter((_, i) => i !== idx))}
-                    >
-                      <Trash2 aria-hidden="true" className="size-3.5" />
-                    </Button>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Label className="cursor-pointer gap-2 text-[11px] font-normal text-muted-foreground sm:text-[11px]">
-                      <Switch
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-2 px-0.5 text-[11px] font-medium text-muted-foreground">
+                <span className="w-36 shrink-0">名称</span>
+                <span className="flex-1">命令</span>
+              </div>
+              <div className="divide-y divide-border/60">
+                {checks.map((c, idx) => (
+                  <div key={c.id} className="flex flex-col gap-2.5 py-3.5 first:pt-0 last:pb-0">
+                    <div className="flex items-center gap-2">
+                      <Input
                         size="sm"
-                        checked={c.runOnAutoCheck !== false}
-                        onCheckedChange={(v) =>
+                        aria-label={`检查名称 #${idx + 1}`}
+                        data-testid={`project-check-name-${idx}`}
+                        value={c.name}
+                        onChange={(e) =>
                           setChecks((prev) =>
-                            prev.map((item, i) => (i === idx ? { ...item, runOnAutoCheck: Boolean(v) } : item)),
+                            prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
                           )
                         }
+                        placeholder="Typecheck"
+                        className="w-36 shrink-0"
                       />
-                      <span>产码后自动运行</span>
-                    </Label>
-                    <Input
-                      size="sm"
-                      aria-label={`触发路径 #${idx + 1}`}
-                      value={matchPathsRaw[c.id] ?? (c.matchPaths ?? []).join(", ")}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setMatchPathsRaw((prev) => ({ ...prev, [c.id]: raw }));
-                        const parsed = raw
-                          .split(/[,\n]/)
-                          .map((s) => s.trim())
-                          .filter(Boolean);
-                        setChecks((prev) =>
-                          prev.map((item, i) =>
-                            i === idx ? { ...item, matchPaths: parsed.length > 0 ? parsed : undefined } : item,
-                          ),
-                        );
-                      }}
-                      placeholder="触发路径（可选，逗号分隔，如 src/web/**, tests/web/**）"
-                      className="min-w-[220px] flex-1 font-mono text-[11px]"
-                    />
+                      <Input
+                        size="sm"
+                        aria-label={`检查命令 #${idx + 1}`}
+                        data-testid={`project-check-command-${idx}`}
+                        value={c.command}
+                        onChange={(e) =>
+                          setChecks((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, command: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="bun run typecheck"
+                        className="flex-1 font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="icon-xs"
+                        variant="ghost"
+                        aria-label={`删除检查 ${c.name || idx + 1}`}
+                        title="删除"
+                        className="text-muted-foreground hover:text-destructive-foreground"
+                        onClick={() => setChecks((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        <Trash2 aria-hidden="true" className="size-3.5" />
+                      </Button>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <Label className="cursor-pointer gap-2 text-[11px] font-normal text-muted-foreground sm:text-[11px]">
+                        <Switch
+                          size="sm"
+                          checked={c.runOnAutoCheck !== false}
+                          onCheckedChange={(v) =>
+                            setChecks((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, runOnAutoCheck: Boolean(v) } : item)),
+                            )
+                          }
+                        />
+                        <span>产码后自动运行</span>
+                      </Label>
+                      <Input
+                        size="sm"
+                        aria-label={`触发路径 #${idx + 1}`}
+                        value={matchPathsRaw[c.id] ?? (c.matchPaths ?? []).join(", ")}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setMatchPathsRaw((prev) => ({ ...prev, [c.id]: raw }));
+                          const parsed = raw
+                            .split(/[,\n]/)
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          setChecks((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, matchPaths: parsed.length > 0 ? parsed : undefined } : item,
+                            ),
+                          );
+                        }}
+                        placeholder="触发路径，如 src/web/**"
+                        className="min-w-[220px] flex-1 font-mono text-[11px]"
+                      />
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           )}
         </div>
@@ -613,7 +598,7 @@ export function ProjectSettingsModal() {
         <div className="flex flex-col gap-4 text-xs" data-testid="project-pane-worktree">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="wt-setup" className="text-xs font-medium text-foreground">
-              初始化脚本（setupScript）
+              初始化脚本
             </Label>
             <Input
               id="wt-setup"
@@ -626,7 +611,7 @@ export function ProjectSettingsModal() {
           </div>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="wt-preview" className="text-xs font-medium text-foreground">
-              沙箱预览命令（previewCommand）
+              预览命令
             </Label>
             <Input
               id="wt-preview"
@@ -639,7 +624,7 @@ export function ProjectSettingsModal() {
           </div>
           <div className="flex max-w-xs flex-col gap-1.5">
             <Label htmlFor="wt-idle" className="text-xs font-medium text-foreground">
-              空闲零改动回收阈值（小时）
+              空闲回收阈值（小时）
             </Label>
             <Input
               id="wt-idle"
@@ -658,7 +643,7 @@ export function ProjectSettingsModal() {
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="proj-privacy" className="text-xs font-medium text-foreground">
-                .mangosteen 隐私模式
+                隐私模式
               </Label>
               <SimpleSelect
                 id="proj-privacy"
@@ -666,14 +651,14 @@ export function ProjectSettingsModal() {
                 value={privacyMode}
                 onValueChange={(v) => setPrivacyMode(v as PrivacyMode)}
                 options={[
-                  { value: "local", label: "本地私有（local）" },
-                  { value: "tracked", label: "仓库跟踪（tracked）" },
+                  { value: "local", label: "仅本地" },
+                  { value: "tracked", label: "随仓库提交" },
                 ]}
               />
             </div>
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="proj-lang" className="text-xs font-medium text-foreground">
-                Agent 输出语言
+                输出语言
               </Label>
               <SimpleSelect
                 id="proj-lang"
@@ -681,9 +666,9 @@ export function ProjectSettingsModal() {
                 value={outputLanguage}
                 onValueChange={(v) => setOutputLanguage(v)}
                 options={[
-                  { value: "inherit", label: "跟随全局默认" },
-                  { value: "zh-CN", label: "简体中文 (zh-CN)" },
-                  { value: "en", label: "English (en)" },
+                  { value: "inherit", label: "跟随全局" },
+                  { value: "zh-CN", label: "简体中文" },
+                  { value: "en", label: "English" },
                 ]}
               />
             </div>

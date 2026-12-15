@@ -2,6 +2,7 @@ export type { BaselineSnapshot, ChangedFile, CommitInfo, GitObservation } from "
 export { resolveGitCommitEnv } from "./git/commands.ts";
 export {
   observeGitSnapshot,
+  observeGitSnapshotWithEntries,
   inspectWorkingTreeForDelivery,
   computeSelectedFilesContentTreeFingerprint,
   captureWorkingTreeTreeOid,

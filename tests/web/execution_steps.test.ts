@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RunTraceEvent } from "../../src/core/types.ts";
 import {
+  buildProcessTimeline,
   buildStepSummaryLine,
   extractExecutionSteps,
   getStepCategoryLabel,
@@ -169,5 +170,55 @@ describe("ExecutionSteps helpers", () => {
         totalTools: 6,
       }),
     ).toBe("思考 3s · 读取 3 个文件 · 编辑 a.ts、b.ts · 运行 2 条命令 ✓");
+  });
+
+  test("builds Route A process timeline with commentary, consecutive read grouping, and subagent nesting", () => {
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "thinking", turnIndex: 1, text: "先分析模块边界", durationMs: 2200 },
+      { seq: 2, ts: 1100, type: "assistant.message", turnIndex: 1, text: "我先核对两个核心文件。" },
+      { seq: 3, ts: 1200, type: "tool.start", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts" },
+      { seq: 4, ts: 1300, type: "tool.end", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts", durationMs: 100 },
+      { seq: 5, ts: 1350, type: "tool.start", turnIndex: 1, callId: "r2", toolName: "grep", category: "search", summary: "搜索 rewind" },
+      { seq: 6, ts: 1450, type: "tool.end", turnIndex: 1, callId: "r2", toolName: "grep", category: "search", summary: "搜索 rewind", durationMs: 100 },
+      { seq: 7, ts: 1500, type: "tool.start", turnIndex: 1, callId: "sub1", toolName: "invoke_subagent", category: "subagent", summary: "代码调研子代理" },
+      { seq: 8, ts: 1550, type: "tool.start", turnIndex: 1, callId: "child1", parentCallId: "sub1", toolName: "read_file", category: "read", summary: "读取 nested.ts" },
+      { seq: 9, ts: 1600, type: "tool.end", turnIndex: 1, callId: "child1", parentCallId: "sub1", toolName: "read_file", category: "read", summary: "读取 nested.ts", durationMs: 50 },
+      { seq: 10, ts: 1700, type: "tool.end", turnIndex: 1, callId: "sub1", toolName: "invoke_subagent", category: "subagent", summary: "代码调研子代理", durationMs: 200 },
+      { seq: 11, ts: 1800, type: "tool.start", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 a.ts", filesTouched: ["a.ts"] },
+      { seq: 12, ts: 1900, type: "tool.end", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 a.ts", filesTouched: ["a.ts"], durationMs: 100 },
+    ];
+
+    const timeline = buildProcessTimeline(events);
+    expect(timeline.map((n) => n.kind)).toEqual([
+      "thinking",
+      "commentary",
+      "explore_group",
+      "tool",
+      "tool",
+    ]);
+    const explore = timeline[2]!;
+    expect(explore.kind).toBe("explore_group");
+    if (explore.kind === "explore_group") {
+      expect(explore.steps.map((s) => s.id)).toEqual(["r1", "r2"]);
+      expect(explore.durationMs).toBe(200);
+    }
+    const subNode = timeline[3]!;
+    expect(subNode.kind).toBe("tool");
+    if (subNode.kind === "tool") {
+      expect(subNode.step.id).toBe("sub1");
+      expect(subNode.children.map((c) => c.id)).toEqual(["child1"]);
+    }
+  });
+
+  test("preserves chronological seq order when commentary precedes subsequent thinking", () => {
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: "先说明第一步思路。" },
+      { seq: 2, ts: 1100, type: "thinking", turnIndex: 1, text: "进一步思考边界条件", durationMs: 900 },
+      { seq: 3, ts: 1200, type: "tool.start", turnIndex: 1, callId: "t1", toolName: "edit_file", category: "write", summary: "编辑 app.ts" },
+      { seq: 4, ts: 1300, type: "tool.end", turnIndex: 1, callId: "t1", toolName: "edit_file", category: "write", summary: "编辑 app.ts", durationMs: 100 },
+    ];
+
+    const timeline = buildProcessTimeline(events);
+    expect(timeline.map((n) => n.kind)).toEqual(["commentary", "thinking", "tool"]);
   });
 });

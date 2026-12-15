@@ -13,7 +13,7 @@ import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
@@ -83,10 +83,6 @@ export function RunsTab({
 
   return (
     <div className="@container flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold text-foreground">执行记录与用量 ({runs.length})</h3>
-      </div>
-
       {/* Borderless soft-tinted single stat strip (container-queried 2 -> 4 cols) */}
       {runs.length > 0 && (
         <div
@@ -137,9 +133,6 @@ export function RunsTab({
           <EmptyHeader className="gap-1">
             <Activity aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
             <EmptyTitle className="text-xs font-medium">暂无运行记录</EmptyTitle>
-            <EmptyDescription className="text-[11px]">
-              发送消息或运行审查后，每轮执行耗时、Token 与原始日志会按时间线记录在此。
-            </EmptyDescription>
           </EmptyHeader>
         </Empty>
       ) : (
@@ -176,6 +169,11 @@ export function RunsTab({
                     <span className="truncate font-mono text-[11px] text-foreground">
                       {run.harness}/{run.effectiveModel || run.model}
                     </span>
+                    {run.rewound && (
+                      <Badge size="sm" variant="secondary" className="h-4 px-1.5 text-[10px]">
+                        已回退
+                      </Badge>
+                    )}
                   </div>
                   <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
                     <span>{(run.durationMs / 1000).toFixed(1)}s</span>

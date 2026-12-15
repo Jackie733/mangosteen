@@ -12,8 +12,18 @@ import {
   SquarePen,
   XCircle,
 } from "lucide-react";
-import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, type ReviewFinding } from "../../../core/types.ts";
-import { api } from "../../api.ts";
+import {
+  GENERAL_WORKSPACE_ID,
+  GENERAL_WORKSPACE_NAME,
+  type AgentRunRecord,
+  type AttachmentMeta,
+  type ReviewFinding,
+  type TaskMessage,
+  type TaskRewindMode,
+  type TaskRewindResult,
+} from "../../../core/types.ts";
+import { api, taskAttachmentUrl } from "../../api.ts";
+import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { adoptPlanFallbackRun, evaluatePlanAutoOpen, type PendingPlanRun } from "../../lib/planAutoOpen.ts";
 import {
   focusComposerInput,
@@ -23,6 +33,12 @@ import {
 } from "../../lib/quickNewTask.ts";
 import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
 import { invalidateProjectTasks, useHubStateQuery, useScratchFilesQuery, useTaskDetailQuery } from "../../queries.ts";
+import {
+  EMPTY_DRAFT,
+  hasUnsentDraftContent,
+  useDraftStore,
+  type PasteBlockDraft,
+} from "../../stores/draftStore.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -36,6 +52,7 @@ import { TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.ts
 import { MessageFeed } from "./MessageFeed.tsx";
 import { PromoteTaskDialog } from "./PromoteTaskDialog.tsx";
 import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
+import { RewindDialog } from "./RewindDialog.tsx";
 import { TaskDeliveryBar } from "./TaskDeliveryBar.tsx";
 import { TaskRecoveryBanner } from "./TaskRecoveryBanner.tsx";
 import type { WorkspaceDeliveryController } from "./MangosteenWorkspace.tsx";
@@ -247,7 +264,16 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [promoteOpen, setPromoteOpen] = useState(false);
+  const [rewindMessage, setRewindMessage] = useState<TaskMessage | null>(null);
+  const retryingRef = useRef(false);
   const expandButtonRef = useRef<HTMLButtonElement | null>(null);
+  const patchDraft = useDraftStore((s) => s.patchDraft);
+  const currentTaskDraft = useDraftStore((s) =>
+    selectedTaskId ? (s.draftsByKey[selectedTaskId] ?? EMPTY_DRAFT) : EMPTY_DRAFT,
+  );
+  const hasUnsentDraft = hasUnsentDraftContent(currentTaskDraft);
+  const setActiveRewindToast = useUiStore((s) => s.setActiveRewindToast);
+  const dismissRewindToast = useUiStore((s) => s.dismissRewindToast);
 
   useEffect(() => {
     if (sidebarToggleFocus !== "expand") return;
@@ -277,12 +303,258 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         { text, mode: "auto", dispatch: "send" },
         activeProjectId,
       );
+      dismissRewindToast(selectedTaskId);
       invalidateProjectTasks(activeProjectId, selectedTaskId);
       if (res.result.kind === "queued") {
         showToast("修复指令已加入待发队列，本轮结束后自动执行", "info");
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
+    }
+  };
+
+  const refillComposerFromMessage = (
+    taskId: string,
+    msg: TaskMessage,
+    projectId: string | null = activeProjectId,
+  ) => {
+    const segments = splitMessageWithPasteBlocks(msg.text, msg.pasteBlocks);
+    const textParts: string[] = [];
+    const pasteBlocks: PasteBlockDraft[] = [];
+    for (const seg of segments) {
+      if (seg.type === "paste") {
+        pasteBlocks.push({
+          id: `pb-${seg.block.start}-${seg.block.end}-${Date.now().toString(36)}`,
+          text: seg.text,
+          lineCount: seg.block.lineCount,
+          kind: seg.block.kind ?? "text",
+        });
+      } else if (seg.text) {
+        textParts.push(seg.text);
+      }
+    }
+    const sourceAttachments = msg.attachments ?? [];
+    const restagingToken =
+      sourceAttachments.length > 0
+        ? `restage-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+        : null;
+    patchDraft(taskId, {
+      text: textParts.join("\n\n"),
+      mentions: msg.mentions ? [...msg.mentions] : [],
+      pasteBlocks,
+      skillName: msg.skillName ?? null,
+      attachments: [],
+      planQuotes: [],
+      diffComments: [],
+      restagingAttachmentsToken: restagingToken,
+    });
+    if (restagingToken && sourceAttachments.length > 0) {
+      const capturedProjectId = projectId;
+      void (async () => {
+        const files: File[] = [];
+        let failedCount = 0;
+        try {
+          for (const meta of sourceAttachments) {
+            try {
+              const res = await fetch(taskAttachmentUrl(taskId, meta.id, capturedProjectId), {
+                credentials: "same-origin",
+              });
+              if (!res.ok) {
+                failedCount += 1;
+                continue;
+              }
+              const blob = await res.blob();
+              files.push(
+                new File([blob], meta.name, {
+                  type: meta.mimeType || blob.type || "application/octet-stream",
+                }),
+              );
+            } catch {
+              failedCount += 1;
+            }
+          }
+          let uploadedAttachments: AttachmentMeta[] = [];
+          if (files.length > 0) {
+            try {
+              const uploaded = await api.uploadFiles(files);
+              uploadedAttachments = uploaded.attachments;
+              if (uploadedAttachments.length < files.length) {
+                failedCount += files.length - uploadedAttachments.length;
+              }
+            } catch {
+              failedCount += files.length;
+            }
+          }
+          const applied = useDraftStore
+            .getState()
+            .finishAttachmentRestaging(taskId, restagingToken, uploadedAttachments);
+          if (applied && failedCount > 0) {
+            showToast(
+              uploadedAttachments.length > 0
+                ? `已恢复 ${uploadedAttachments.length} 个附件，另有 ${failedCount} 个附件恢复失败`
+                : "原消息附件恢复失败，请手动重新添加",
+              "warning",
+            );
+          }
+        } catch {
+          const applied = useDraftStore.getState().finishAttachmentRestaging(taskId, restagingToken, []);
+          if (applied) {
+            showToast("原消息附件恢复失败，请手动重新添加", "warning");
+          }
+        }
+      })();
+    }
+    window.setTimeout(() => focusComposerInput(), 40);
+  };
+
+  const handleUndoRewind = async (taskId: string, projectId: string | null, backupId: string) => {
+    try {
+      await api.undoTaskRewind(taskId, backupId, projectId);
+      dismissRewindToast(taskId);
+      invalidateProjectTasks(projectId, taskId);
+      showToast("已撤销回退，恢复到回退前状态", "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "撤销回退失败", "error");
+    }
+  };
+
+  const handleRewound = (
+    result: TaskRewindResult,
+    mode: TaskRewindMode,
+    opts: { refillComposer: boolean },
+  ) => {
+    if (!selectedTaskId) return;
+    const targetTaskId = selectedTaskId;
+    const targetProjectId = activeProjectId;
+    invalidateProjectTasks(targetProjectId, targetTaskId);
+    if (opts.refillComposer && (mode === "conversation_and_code" || mode === "conversation_only")) {
+      refillComposerFromMessage(targetTaskId, result.restoredMessage, targetProjectId);
+    }
+    const toastTitle =
+      mode === "code_only"
+        ? "已恢复 Worktree 代码到该消息前的检查点"
+        : result.restoredCode
+          ? opts.refillComposer
+            ? `已回退 ${result.removedMessages} 条消息并恢复代码，原消息已回填输入框`
+            : `已回退 ${result.removedMessages} 条消息并恢复代码（已保留输入框草稿）`
+          : opts.refillComposer
+            ? `已回退 ${result.removedMessages} 条消息，原消息已回填输入框`
+            : `已回退 ${result.removedMessages} 条消息（已保留输入框草稿）`;
+    const toastId = showToast(toastTitle, "success", {
+      timeout: 10_000,
+      action: {
+        label: "撤销回退",
+        onClick: () => void handleUndoRewind(targetTaskId, targetProjectId, result.backupId),
+      },
+    });
+    setActiveRewindToast(targetTaskId, toastId);
+  };
+
+  const handleRetryAssistant = async (
+    assistantMsg: TaskMessage,
+    prevUserMsg: TaskMessage,
+    run?: AgentRunRecord,
+  ) => {
+    if (!selectedTaskId || liveRun || pipelinePhase || backgroundBusy || retryingRef.current) return;
+    const messages = detail?.state.messages ?? [];
+    const runs = detail?.state.runs ?? [];
+    const prevUserIdx = messages.findIndex((m) => m.id === prevUserMsg.id);
+    const assistantIdx = messages.findIndex((m) => m.id === assistantMsg.id);
+    const hasLaterMessages = assistantIdx < 0 || assistantIdx < messages.length - 1;
+    const hasExtraBetween = prevUserIdx < 0 || assistantIdx > prevUserIdx + 1;
+    const anyCodeChangedAtOrAfter =
+      Boolean(run?.codeChanged) ||
+      runs.some((r) => !r.rewound && r.startedAt >= prevUserMsg.at && Boolean(r.codeChanged));
+    const hasQueuedTurns = (detail?.state.queuedTurns?.length ?? 0) > 0;
+
+    // Whenever retrying would truncate subsequent messages, remove intervening messages/queued turns,
+    // or involve code modifications, require explicit confirmation with full truncation/diff preview.
+    if (hasLaterMessages || hasExtraBetween || anyCodeChangedAtOrAfter || hasQueuedTurns) {
+      setRewindMessage(prevUserMsg);
+      return;
+    }
+
+    const targetTaskId = selectedTaskId;
+    const targetProjectId = activeProjectId;
+    retryingRef.current = true;
+    try {
+      let stagedAttachmentIds: string[] | undefined;
+      if (prevUserMsg.attachments && prevUserMsg.attachments.length > 0) {
+        const files: File[] = [];
+        for (const meta of prevUserMsg.attachments) {
+          const res = await fetch(taskAttachmentUrl(targetTaskId, meta.id, targetProjectId), {
+            credentials: "same-origin",
+          });
+          if (!res.ok) {
+            throw new Error(`无法重新加载附件 ${meta.name}，已取消重试`);
+          }
+          const blob = await res.blob();
+          files.push(
+            new File([blob], meta.name, {
+              type: meta.mimeType || blob.type || "application/octet-stream",
+            }),
+          );
+        }
+        if (files.length > 0) {
+          const uploaded = await api.uploadFiles(files);
+          if (uploaded.attachments.length !== files.length) {
+            throw new Error("附件重新上传不完整，已取消重试");
+          }
+          stagedAttachmentIds = uploaded.attachments.map((a) => a.id);
+        }
+      }
+      const pasteBlockHints =
+        prevUserMsg.pasteBlocks && prevUserMsg.pasteBlocks.length > 0
+          ? splitMessageWithPasteBlocks(prevUserMsg.text, prevUserMsg.pasteBlocks)
+              .filter((seg): seg is Extract<typeof seg, { type: "paste" }> => seg.type === "paste")
+              .map((seg) => buildPasteBlockHint(seg.text, seg.block.kind ?? "text"))
+          : undefined;
+      const { result: rewindRes } = await api.rewindTask(
+        targetTaskId,
+        { messageId: prevUserMsg.id, mode: "conversation_only" },
+        targetProjectId,
+      );
+      dismissRewindToast(targetTaskId);
+      try {
+        await api.dispatchTurn(
+          targetTaskId,
+          {
+            text: prevUserMsg.text,
+            mode: prevUserMsg.mode ?? detail?.state.mode ?? "auto",
+            stagedAttachmentIds,
+            mentions: prevUserMsg.mentions,
+            pasteBlockHints,
+            skillName: prevUserMsg.skillName,
+            dispatch: "send",
+          },
+          targetProjectId,
+        );
+        invalidateProjectTasks(targetProjectId, targetTaskId);
+      } catch (dispatchErr) {
+        invalidateProjectTasks(targetProjectId, targetTaskId);
+        // Preserve any unsent draft the user already has; only refill when empty.
+        const existingDraft = useDraftStore.getState().getDraft(targetTaskId);
+        if (!hasUnsentDraftContent(existingDraft)) {
+          refillComposerFromMessage(targetTaskId, rewindRes.restoredMessage, targetProjectId);
+        }
+        const toastId = showToast(
+          `重新发送失败：${dispatchErr instanceof Error ? dispatchErr.message : "未知错误"}`,
+          "error",
+          {
+            description: "原消息已回退，可点击撤销回退以恢复该轮对话。",
+            timeout: 12_000,
+            action: {
+              label: "撤销回退",
+              onClick: () => void handleUndoRewind(targetTaskId, targetProjectId, rewindRes.backupId),
+            },
+          },
+        );
+        setActiveRewindToast(targetTaskId, toastId);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重试本轮失败", "error");
+    } finally {
+      retryingRef.current = false;
     }
   };
 
@@ -368,9 +640,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             <Skeleton className="h-4 w-36 rounded-md" data-testid="task-title-skeleton" />
           ) : selectedTaskId && taskError ? (
             <span className="text-sm font-medium text-destructive-foreground">{isGeneral ? "会话加载失败" : "任务加载失败"}</span>
-          ) : (
-            <span className="text-sm font-medium text-muted-foreground">{isGeneral ? "新对话" : "新任务"}</span>
-          )}
+          ) : null}
 
           {detail && isGeneral ? (
             <Badge variant="secondary" size="sm" data-testid="header-general-badge" className="hidden sm:inline-flex">
@@ -543,16 +813,13 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           />
         ) : isNewCanvas ? (
           <div className="flex flex-1 basis-0 flex-col justify-end">
-            <div data-testid="new-task-canvas" className="new-task-heading mb-6 flex flex-col items-center px-4 text-center">
+            <div data-testid="new-task-canvas" className="new-task-heading mb-5 flex flex-col items-center px-4 text-center">
               <div className="mb-3 flex size-11 items-center justify-center rounded-2xl bg-brand-soft ring-1 ring-brand/15">
                 <BrandMark className="size-7" />
               </div>
               <h2 className="text-xl font-semibold tracking-tight text-foreground">
                 {isGeneral ? "开始自由对话" : "开始一个新任务"}
               </h2>
-              <p className="mt-1.5 text-sm text-muted-foreground">
-                {isGeneral ? "探讨方案、调研问题或分析附件，无需绑定代码仓库" : "描述需求即可开始"}
-              </p>
             </div>
           </div>
         ) : (
@@ -560,11 +827,14 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             projectId={activeProjectId}
             taskId={selectedTaskId}
             messages={taskMessages}
+            runs={detail?.state.runs ?? []}
             activeRun={liveRun}
             pipelinePhase={liveRun ? null : pipelinePhase}
             backgroundBusy={backgroundBusy}
             taskClosed={detail?.state.status === "closed"}
             onAskFixFindings={handleAskFixFindings}
+            onRequestRewind={(msg) => setRewindMessage(msg)}
+            onRetryAssistant={handleRetryAssistant}
           />
         )}
 
@@ -596,6 +866,19 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           detail={detail}
         />
       )}
+
+      <RewindDialog
+        open={Boolean(rewindMessage)}
+        onOpenChange={(next) => {
+          if (!next) setRewindMessage(null);
+        }}
+        projectId={activeProjectId}
+        taskId={selectedTaskId}
+        message={rewindMessage}
+        isBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
+        hasUnsentDraft={hasUnsentDraft}
+        onRewound={handleRewound}
+      />
     </main>
   );
 }

@@ -822,10 +822,16 @@ export function summarizeTraceSteps(events: readonly RunTraceEvent[]): TaskMessa
   let commandsFailed = 0;
   let totalTools = 0;
   let thinkingCount = 0;
+  let thinkingMsTotal = 0;
 
   for (const ev of events) {
     if (ev.type === "thinking") {
       thinkingCount += 1;
+      if (typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs) && ev.durationMs > 0) {
+        thinkingMsTotal += ev.durationMs;
+      } else {
+        thinkingMsTotal += 1500;
+      }
     } else if (ev.type === "tool.start") {
       totalTools += 1;
       if (ev.category === "read" || ev.category === "search") {
@@ -847,7 +853,7 @@ export function summarizeTraceSteps(events: readonly RunTraceEvent[]): TaskMessa
 
   if (totalTools === 0 && thinkingCount === 0) return undefined;
   return {
-    ...(thinkingCount > 0 ? { thinkingMs: thinkingCount * 1500 } : {}),
+    ...(thinkingCount > 0 ? { thinkingMs: Math.round(thinkingMsTotal) } : {}),
     readFiles,
     editedFiles: Array.from(editedSet).slice(0, 20),
     commandsRun,

@@ -29,6 +29,8 @@ export interface TaskComposerDraft {
   planQuotes: PlanQuoteDraft[];
   pasteBlocks: PasteBlockDraft[];
   diffComments: DiffLineComment[];
+  /** Non-null while rewound message attachments are still being re-uploaded into this draft. */
+  restagingAttachmentsToken?: string | null;
 }
 
 export const EMPTY_DRAFT: TaskComposerDraft = {
@@ -41,7 +43,20 @@ export const EMPTY_DRAFT: TaskComposerDraft = {
   planQuotes: [],
   pasteBlocks: [],
   diffComments: [],
+  restagingAttachmentsToken: null,
 };
+
+export function hasUnsentDraftContent(draft: TaskComposerDraft): boolean {
+  return Boolean(
+    draft.text.trim() ||
+    draft.attachments.length > 0 ||
+    draft.mentions.length > 0 ||
+    draft.skillName ||
+    (draft.planQuotes?.length ?? 0) > 0 ||
+    (draft.pasteBlocks?.length ?? 0) > 0 ||
+    (draft.diffComments?.length ?? 0) > 0,
+  );
+}
 
 export interface ClearAfterSendSnapshot {
   text: string;
@@ -61,6 +76,7 @@ interface DraftStoreState {
   addMention: (key: string, mention: TaskFileMention) => void;
   removeMention: (key: string, path: string) => void;
   addAttachments: (key: string, items: AttachmentMeta[]) => void;
+  finishAttachmentRestaging: (key: string, token: string, items: AttachmentMeta[]) => boolean;
   removeAttachment: (key: string, id: string) => void;
   addPlanQuote: (key: string, text: string) => AddPlanQuoteResult;
   removePlanQuote: (key: string, id: string) => void;
@@ -123,6 +139,27 @@ export const useDraftStore = create<DraftStoreState>((set, get) => ({
         },
       };
     }),
+  finishAttachmentRestaging: (key, token, items) => {
+    let applied = false;
+    set((s) => {
+      const prev = s.draftsByKey[key] ?? EMPTY_DRAFT;
+      if (prev.restagingAttachmentsToken !== token) return s;
+      applied = true;
+      const seen = new Set(prev.attachments.map((a) => a.id));
+      const merged = [...prev.attachments, ...items.filter((i) => !seen.has(i.id))];
+      return {
+        draftsByKey: {
+          ...s.draftsByKey,
+          [key]: {
+            ...prev,
+            attachments: merged,
+            restagingAttachmentsToken: null,
+          },
+        },
+      };
+    });
+    return applied;
+  },
   removeAttachment: (key, id) =>
     set((s) => {
       const prev = s.draftsByKey[key] ?? EMPTY_DRAFT;
@@ -235,6 +272,7 @@ export const useDraftStore = create<DraftStoreState>((set, get) => ({
               skillName: null,
               planQuotes: [],
               pasteBlocks: [],
+              restagingAttachmentsToken: null,
             },
           },
         };
@@ -255,6 +293,7 @@ export const useDraftStore = create<DraftStoreState>((set, get) => ({
             skillName: prev.skillName === snapshot.skillName ? null : prev.skillName,
             planQuotes: (prev.planQuotes ?? []).filter((q) => !sentQuoteIds.has(q.id)),
             pasteBlocks: (prev.pasteBlocks ?? []).filter((b) => !sentPasteIds.has(b.id)),
+            restagingAttachmentsToken: null,
           },
         },
       };

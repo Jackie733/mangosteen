@@ -15,9 +15,8 @@ import { cn } from "../../lib/utils.ts";
 import { useScratchFilePreviewQuery, useScratchFilesQuery } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { ImageLightbox, type LightboxImageItem } from "./AttachmentPreview.tsx";
@@ -132,15 +131,12 @@ export function ScratchFilesTab({
 
   if (files.length === 0) {
     return (
-      <Empty className="py-10" data-testid="scratch-files-empty">
+      <Empty className="gap-3 py-10" data-testid="scratch-files-empty">
         <EmptyHeader>
           <EmptyMedia variant="icon">
             <FolderOpen aria-hidden="true" />
           </EmptyMedia>
           <EmptyTitle className="text-sm">暂无临时文件</EmptyTitle>
-          <EmptyDescription className="text-xs">
-            Agent 在本会话独立沙箱目录生成的脚本、CSV、图表或文档会出现在这里，支持预览与下载。
-          </EmptyDescription>
         </EmptyHeader>
         <Button type="button" size="xs" variant="outline" loading={isFetching} onClick={handleRefresh}>
           <RefreshCw aria-hidden="true" className="size-3" />
@@ -153,12 +149,7 @@ export function ScratchFilesTab({
   return (
     <div className="flex flex-col gap-3" data-testid="scratch-files-tab">
       <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2">
-        <div className="flex items-center gap-1.5">
-          <span className="text-xs font-semibold text-foreground">沙箱临时文件</span>
-          <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
-            {files.length}
-          </Badge>
-        </div>
+        <span className="text-xs font-semibold text-foreground">沙箱文件</span>
         <Button
           type="button"
           size="icon-xs"
@@ -352,7 +343,7 @@ export function ScratchFilesTab({
             )
           ) : (
             <div className="flex flex-col items-center gap-2 py-8 text-center text-xs text-muted-foreground">
-              <span>该文件为二进制格式，暂不支持在线预览。</span>
+              <span>不支持在线预览</span>
               <Button
                 size="xs"
                 variant="outline"

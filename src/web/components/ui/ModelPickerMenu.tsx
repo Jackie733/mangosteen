@@ -58,8 +58,6 @@ function ModelPickerRow({
   const favoriteLabel = favorite
     ? `取消收藏 ${option.harnessLabel} · ${option.modelId}`
     : `收藏 ${option.harnessLabel} · ${option.modelId}`;
-  const secondary =
-    option.displayLabel !== option.modelId ? option.displayLabel : showHarness ? option.harnessLabel : "";
 
   return (
     <div className="flex items-center gap-1" data-testid={`${testIdPrefix}-row-${option.key}`}>
@@ -73,17 +71,8 @@ function ModelPickerRow({
         )}
       >
         <ModelVendorIcon vendor={resolveModelVendor(option)} />
-        <div className="min-w-0 flex-1">
-          <div className="truncate font-mono text-xs">
-            {showHarness ? `${option.harnessId} · ${option.modelId}` : option.modelId}
-          </div>
-          {secondary && (
-            <div className="truncate text-[11px] text-muted-foreground">
-              {showHarness && option.displayLabel !== option.modelId
-                ? `${option.harnessLabel} · ${secondary}`
-                : secondary}
-            </div>
-          )}
+        <div className="min-w-0 flex-1 truncate font-mono text-xs">
+          {showHarness ? `${option.harnessId} · ${option.modelId}` : option.modelId}
         </div>
         <span className="flex shrink-0 items-center gap-1">
           {cooldownUntil && cooldownUntil > Date.now() && (
@@ -278,8 +267,8 @@ export function ModelPickerMenu({
         </CommandList>
       </Command>
       {onManageModels && (
-        <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/30 px-2.5 py-1.5 text-[11px] text-muted-foreground">
-          <span className="truncate">{filtered ? "已按全局设置过滤" : "显示全部可用模型"}</span>
+        <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/30 px-2 py-1.5">
+          {filtered ? <Badge size="sm" variant="secondary">已过滤</Badge> : <span />}
           <Button
             type="button"
             size="xs"
@@ -289,7 +278,7 @@ export function ModelPickerMenu({
             className="h-6 px-1.5 text-[11px]"
           >
             <SlidersHorizontal aria-hidden="true" className="size-3" />
-            <span>管理显示模型</span>
+            <span>管理模型</span>
           </Button>
         </div>
       )}

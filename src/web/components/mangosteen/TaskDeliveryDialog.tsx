@@ -13,7 +13,6 @@ import { Checkbox } from "../ui/checkbox.tsx";
 import {
   Dialog,
   DialogClose,
-  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogPanel,
@@ -98,24 +97,18 @@ export function TaskDeliveryDialog({
     signalNotices.push({
       key: "checks-failed",
       variant: "error",
-      text: "Checks 存在失败项（不阻断交付）",
+      text: "Checks 存在失败项",
     });
   }
   if (view.checksStale) {
     signalNotices.push({
       key: "checks-stale",
       variant: "warning",
-      text: "上次检查后代码已有新变更，Checks 已过期（不阻断交付）",
+      text: "Checks 已过期",
     });
   }
 
-  const title = mode === "merge" ? "合入主干" : isPrUpdate ? "更新 PR" : "创建 PR";
-  const description =
-    mode === "merge"
-      ? "将把任务分支 Squash 合入目标主干并自动清理 Worktree。可手动基于最终 Diff 生成提交文本。"
-      : isPrUpdate
-        ? `将压缩提交、推送任务分支到远程仓库并更新现有 PR #${view.pr?.number ?? ""}。提交信息、PR 标题与 PR 正文相互分离。`
-        : "将压缩提交、推送任务分支到远程仓库并创建 PR。提交信息、PR 标题与 PR 正文相互分离。";
+  const title = mode === "merge" ? "合入主干" : isPrUpdate ? `更新 PR #${view.pr?.number ?? ""}` : "创建 PR";
   const confirmLabel =
     mode === "merge"
       ? "确认合入主干"
@@ -138,7 +131,6 @@ export function TaskDeliveryDialog({
       >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <form
           className="contents"
@@ -148,21 +140,31 @@ export function TaskDeliveryDialog({
           }}
         >
           <DialogPanel className="flex flex-col gap-3">
-            {(view.sourceBranch || view.targetBranch || (mode === "pr" && view.remoteRepo)) && (
+            {(view.sourceBranch || view.targetBranch || mode === "merge" || (mode === "pr" && view.remoteRepo)) && (
               <div
                 data-testid="delivery-context-summary"
                 className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground"
               >
-                <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
-                {view.sourceBranch && (
-                  <span className="font-mono text-foreground">{view.sourceBranch}</span>
+                {(view.sourceBranch || view.targetBranch) && (
+                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                    <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
+                    {view.sourceBranch && (
+                      <span className="truncate font-mono text-foreground">{view.sourceBranch}</span>
+                    )}
+                    {view.sourceBranch && view.targetBranch && <span aria-hidden="true">→</span>}
+                    {view.targetBranch && (
+                      <span className="truncate font-mono text-foreground">{view.targetBranch}</span>
+                    )}
+                  </span>
                 )}
-                {view.sourceBranch && view.targetBranch && <span aria-hidden="true">→</span>}
-                {view.targetBranch && (
-                  <span className="font-mono text-foreground">{view.targetBranch}</span>
+                {mode === "merge" && (
+                  <div className="ms-auto flex flex-wrap items-center gap-1.5">
+                    <Badge size="sm" variant="secondary">Squash 合入</Badge>
+                    <Badge size="sm" variant="secondary">自动清理 Worktree</Badge>
+                  </div>
                 )}
                 {mode === "pr" && view.remoteRepo && (
-                  <Badge size="sm" variant="outline" className="font-mono">
+                  <Badge size="sm" variant="outline" className="ms-auto font-mono">
                     {formatRemoteProviderLabel(view.remoteProvider ?? view.pr?.provider)} · {view.remoteRepo}
                   </Badge>
                 )}
@@ -214,7 +216,7 @@ export function TaskDeliveryDialog({
             </div>
 
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="mgs-delivery-body">提交信息正文</Label>
+              <Label htmlFor="mgs-delivery-body">提交正文</Label>
               <Textarea
                 id="mgs-delivery-body"
                 data-testid="delivery-body-input"
@@ -269,11 +271,7 @@ export function TaskDeliveryDialog({
                   checked={releaseAfterPr}
                   onCheckedChange={(value) => onReleaseAfterPrChange(Boolean(value))}
                 />
-                <span>
-                  {isPrUpdate
-                    ? "推送更新 PR 后立即释放本地 Worktree 磁盘空间"
-                    : "推送创建 PR 后立即释放本地 Worktree 磁盘空间"}
-                </span>
+                <span>推送后释放本地 Worktree</span>
               </Label>
             )}
 

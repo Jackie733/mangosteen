@@ -5,10 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   appendTaskMessage,
+  clearTaskProviderSessions,
   createTask,
   createTaskWorktree,
   getTask,
   initProject,
+  rewindTaskToMessage,
   saveTaskPlan,
   taskHandoffPath,
 } from "../../src/core/engine.ts";
@@ -545,10 +547,13 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     });
     await waitForTaskIdle(executor, repoRoot, task.id);
 
-    // Recent Turns section only contains post-compaction messages, NOT the compacted-away old turns.
+    // Compacted Context is carried forward via fresh_handoff, while Recent Turns only contains post-compaction messages.
+    const recentTurnsSection = nextPrompt.split("#### Recent Turns")[1] ?? "";
+    expect(nextPrompt).toContain("#### Compacted Context");
+    expect(nextPrompt).toContain("keep cache key format");
     expect(nextPrompt).toContain("Now add TTL support");
     expect(nextPrompt).toContain("foo.ts");
-    expect(nextPrompt).not.toContain("**User**:\nUNIQUE_OLD_PRE_COMPACT_PHRASE_XYZ");
+    expect(recentTurnsSection).not.toContain("**User**:\nUNIQUE_OLD_PRE_COMPACT_PHRASE_XYZ");
   });
 
   test("8: degraded empty-reply guard fails high-context empty coding turn, but allows Plan turn writing plan.md", async () => {
@@ -615,5 +620,183 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     await waitForTaskIdle(executor, repoRoot, task.id);
     const afterEmptyPlan = getTask(repoRoot, task.id).state;
     expect(afterEmptyPlan.runs.at(-1)?.status).toBe("succeeded");
+  });
+
+  test("9: surviving compacted summary uses fresh_handoff even when all prior runs are rewound", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repoRoot, { title: "Rewind keeps compaction" });
+    await createTaskWorktree(repoRoot, task.id);
+
+    const capturedPrompts: string[] = [];
+    const fakeDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false }),
+      resolveSpawn: () => ({
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        displayCommand: "mock",
+        stdioPipe: true,
+      }),
+      attach: (_child, options) => {
+        capturedPrompts.push(options.prompt);
+        options.onReplyText("Done turn.");
+        return {
+          driverId: "headless_cli",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done: Promise.resolve({ exitCode: 0 }),
+          cancel: () => {},
+          flush: () => {},
+          readReplyTail: () => "Done turn.",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnessCatalog(),
+      driverRegistry: new RunDriverRegistry([fakeDriver]),
+    });
+
+    // Seed pre-compaction messages with no runs yet, then compact them with a watermark
+    await appendTaskMessage(repoRoot, task.id, { id: "msg-pre-1", role: "user", text: "Initial architecture discussion" });
+    await appendTaskMessage(repoRoot, task.id, { id: "msg-pre-2", role: "assistant", text: "Agreed on JWT auth" });
+    await clearTaskProviderSessions(repoRoot, task.id, "RETAINED_COMPACT_FOCUS_JWT_V2", {
+      compactedUpToMessageId: "msg-pre-2",
+    });
+
+    // Run Turn 1 (after compaction), then rewind Turn 1 so activeRuns.length === 0 while compactedSummary survives!
+    await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "Try wrong implementation",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForTaskIdle(executor, repoRoot, task.id);
+
+    const turn1UserMsg = getTask(repoRoot, task.id).state.messages.find((m) => m.text === "Try wrong implementation")!;
+    await rewindTaskToMessage(repoRoot, task.id, { messageId: turn1UserMsg.id, mode: "conversation_only" });
+
+    const afterRewind = getTask(repoRoot, task.id).state;
+    expect(afterRewind.runs.every((r) => r.rewound)).toBe(true);
+    expect(afterRewind.compactedSummary).toBe("RETAINED_COMPACT_FOCUS_JWT_V2");
+
+    // Next turn MUST select fresh_handoff and carry the retained compacted summary!
+    capturedPrompts.length = 0;
+    await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "Implement clean JWT middleware",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForTaskIdle(executor, repoRoot, task.id);
+
+    expect(capturedPrompts).toHaveLength(1);
+    expect(capturedPrompts[0]).toContain("RETAINED_COMPACT_FOCUS_JWT_V2");
+    expect(capturedPrompts[0]).toContain("Implement clean JWT middleware");
+  });
+
+  test("10: checkpoints accepted steering messages and cleans up checkpoint ref if steer is declined", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repoRoot, { title: "Steer checkpoint test" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+    const wtPath = wt.path!;
+
+    const releaseRun = Promise.withResolvers<void>();
+    const runStarted = Promise.withResolvers<void>();
+    let allowSteer = true;
+
+    const fakeDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: false }),
+      resolveSpawn: () => ({
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 5000)"],
+        displayCommand: "mock",
+        stdioPipe: true,
+      }),
+      attach: (_child, options) => {
+        runStarted.resolve();
+        const done = (async () => {
+          await releaseRun.promise;
+          fs.writeFileSync(path.join(wtPath, "foo.ts"), "export const v = 999;\n", "utf8");
+          options.onReplyText("Finished with steer.");
+          return { exitCode: 0 };
+        })();
+        return {
+          driverId: "headless_cli",
+          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: false },
+          done,
+          cancel: () => releaseRun.resolve(),
+          steer: async () =>
+            allowSteer
+              ? { accepted: true, mode: "native_mid_turn" as const }
+              : { accepted: false, mode: "native_mid_turn" as const, reason: "initializing" as const },
+          flush: () => {},
+          readReplyTail: () => "Finished with steer.",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnessCatalog(),
+      driverRegistry: new RunDriverRegistry([fakeDriver]),
+    });
+
+    await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "Start long run",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await runStarted.promise;
+
+    // Simulate mid-turn file modification BEFORE user steers
+    fs.writeFileSync(path.join(wtPath, "foo.ts"), "export const v = 50; // mid-turn before steer\n", "utf8");
+
+    // 1. Accepted steer while active turn holds code-root write lock -> gets exact checkpoint
+    allowSteer = true;
+    const acceptedRes = await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "Steer immediately",
+      dispatch: "steer",
+    });
+    expect(acceptedRes.kind).toBe("steered");
+
+    // 2. Declined steer -> falls back to queued and does NOT leak a checkpoint ref
+    allowSteer = false;
+    const declinedRes = await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "Declined steer becomes queued",
+      dispatch: "steer",
+    });
+    expect(declinedRes.kind).toBe("queued");
+
+    // Release active run (and let queued turn finish quickly)
+    allowSteer = true;
+    releaseRun.resolve();
+    await waitForTaskIdle(executor, repoRoot, task.id);
+
+    const state = getTask(repoRoot, task.id).state;
+    const steerMsg = state.messages.find((m) => m.text === "Steer immediately");
+    expect(steerMsg).toBeTruthy();
+    expect(steerMsg!.checkpoint?.gitCommit).toBeTruthy();
+    expect(steerMsg!.checkpoint?.refName).toBeTruthy();
+
+    // Verify all pinned checkpoint refs belong ONLY to persisted messages (no leaked ref from declined steer)
+    const refsOut = execFileSync(
+      "git",
+      ["-C", repoRoot, "for-each-ref", "--format=%(refname)", `refs/mangosteen/checkpoints/${task.id}`],
+      { encoding: "utf8" },
+    ).trim();
+    const refs = refsOut ? refsOut.split("\n") : [];
+    const expectedMsgIds = new Set(state.messages.map((m) => m.id));
+    for (const ref of refs) {
+      const leaf = ref.split("/").pop()!.replace(/-idx$/, "");
+      expect(expectedMsgIds.has(leaf)).toBe(true);
+    }
+
+    // Rewinding to the steering message restores the exact mid-turn state before the steer!
+    await rewindTaskToMessage(repoRoot, task.id, {
+      messageId: steerMsg!.id,
+      mode: "conversation_and_code",
+    });
+    expect(fs.readFileSync(path.join(wtPath, "foo.ts"), "utf8")).toBe(
+      "export const v = 50; // mid-turn before steer\n",
+    );
   });
 });

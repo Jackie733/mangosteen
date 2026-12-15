@@ -19,7 +19,7 @@ import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { Meter, MeterIndicator, MeterLabel, MeterTrack } from "../ui/meter.tsx";
 import { RoutingModelPicker } from "../ui/RoutingModelPicker.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
@@ -188,10 +188,10 @@ export function ContextTab({
             handoffReason:
               runContext.handoffReason ??
               (runContext.handoffMode === "native_resume"
-                ? "原生续聊（按四水印增量注入）"
+                ? "原生续聊"
                 : runContext.handoffMode === "first_run"
                   ? "首次运行"
-                  : "Fresh Handoff 交接"),
+                  : "Fresh Handoff"),
             resumedSessionId: runContext.resumedSessionId,
             promptBytes: runContext.promptBytes,
             promptEstTokens: runContext.promptEstTokens,
@@ -320,9 +320,6 @@ export function ContextTab({
             <span className="text-[11px] text-muted-foreground">暂无模型上报</span>
           </div>
         )}
-        <p className="text-[11px] leading-relaxed text-muted-foreground">
-          走「原生续聊」时，历史对话保存在外部 CLI 内部会话中，Mangosteen 仅控制下方的本轮增量注入。
-        </p>
       </section>
 
       {/* Loading / Error / Empty / Main Breakdown */}
@@ -341,7 +338,6 @@ export function ContextTab({
           <EmptyHeader className="gap-1">
             <Layers aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
             <EmptyTitle className="text-xs font-medium">暂无上下文快照</EmptyTitle>
-            <EmptyDescription className="text-[11px]">该 Run 未记录上下文注入明细。</EmptyDescription>
           </EmptyHeader>
         </Empty>
       ) : (
@@ -398,7 +394,7 @@ export function ContextTab({
               )}
             </div>
             {activeData.sections.length === 0 ? (
-              <div className="text-[11px] text-muted-foreground">无分段明细（旧版本记录）。</div>
+              <div className="text-[11px] text-muted-foreground">无分段明细</div>
             ) : (
               <div data-testid="context-sections-list" className="divide-y divide-border/50">
                 {activeData.sections.map((sec) => (
@@ -444,7 +440,7 @@ export function ContextTab({
                     promptOpen && "rotate-180",
                   )}
                 />
-                <span className="truncate">本轮注入 Prompt 原文</span>
+                <span className="truncate">Prompt 原文</span>
               </CollapsibleTrigger>
               <Button
                 type="button"
@@ -490,7 +486,7 @@ export function ContextTab({
                     handoffOpen && "rotate-180",
                   )}
                 />
-                <span className="truncate">常活交接档案 (handoff.md)</span>
+                <span className="truncate font-mono">handoff.md</span>
               </CollapsibleTrigger>
               <Button
                 type="button"
@@ -510,7 +506,7 @@ export function ContextTab({
             <CollapsiblePanel>
               <ScrollArea className="h-auto" viewportProps={{ className: "max-h-72" }} overscrollContain>
                 <pre data-testid="context-handoff-raw" className="run-tree-log text-foreground">
-                  {activeData.handoffMarkdown || "（尚无 handoff.md，完成首轮运行后自动生成）"}
+                  {activeData.handoffMarkdown || "暂无 handoff.md"}
                 </pre>
               </ScrollArea>
             </CollapsiblePanel>

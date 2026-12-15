@@ -115,6 +115,7 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
     (raw.tracePath !== undefined && !isSafeText(raw.tracePath, 260, true)) ||
     (raw.contextPath !== undefined && !isSafeText(raw.contextPath, 260, true)) ||
     (raw.traceTruncated !== undefined && typeof raw.traceTruncated !== "boolean") ||
+    (raw.rewound !== undefined && typeof raw.rewound !== "boolean") ||
     (raw.healthWarnings !== undefined &&
       (!Array.isArray(raw.healthWarnings) ||
         raw.healthWarnings.length > 20 ||
