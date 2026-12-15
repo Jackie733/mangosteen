@@ -37,6 +37,7 @@ import type {
   TaskTier,
   WorkspaceKind,
 } from "../core/types.ts";
+import type { FeishuSettingsUpdate, FeishuSettingsView } from "../hub/channels/feishu_manager.ts";
 import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
 import type {
   HarnessInfo,
@@ -373,6 +374,12 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  feishuSettings: () => reqJson<FeishuSettingsView>("/api/hub/feishu"),
+  updateFeishuSettings: (payload: FeishuSettingsUpdate) =>
+    reqJson<FeishuSettingsView>("/api/hub/feishu", { method: "PUT", body: JSON.stringify(payload) }),
+  testFeishu: () => reqJson<{ ok: boolean }>("/api/hub/feishu/test", { method: "POST" }),
+  clearFeishuFocus: (taskId: string) =>
+    reqJson<FeishuSettingsView>(`/api/hub/feishu/focus?taskId=${encodeURIComponent(taskId)}`, { method: "DELETE" }),
   testWebhookNotification: (payload: { webhookUrl?: string; publicBaseUrl?: string }) =>
     reqJson<{ ok: boolean; status?: number }>("/api/hub/notifications/test", {
       method: "POST",

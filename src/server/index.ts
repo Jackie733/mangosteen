@@ -15,7 +15,7 @@ import { hubBindUrl } from "../core/net.ts";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MANGOSTEEN_DIR } from "../core/types.ts";
 import { appendHubLifecycleEvent, isPidAlive } from "../hub/diagnostics.ts";
 import { HubExecutor } from "../hub/executor.ts";
-import { readFeishuConfig, startFeishuBot } from "../hub/feishu_bot.ts";
+import { createFeishuChannelManager } from "../hub/channels/feishu_manager.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
 import { PrWatcher } from "../hub/pr_watcher.ts";
@@ -76,7 +76,6 @@ export async function startMangosteenServer(options: {
 }): Promise<MangosteenServerHandle> {
   const defaultRoot = canonicalRoot(options.root);
   const hubMode = options.hubMode === true;
-  const feishuConfig = hubMode ? readFeishuConfig() : undefined;
   const hostname = options.hostname ?? "127.0.0.1";
   const hubDir = resolveHubDir();
   if (!isLoopbackBind(hostname)) ensureAuthCredentials(hubDir);
@@ -300,7 +299,21 @@ export async function startMangosteenServer(options: {
     giteeDeps: options.giteeDeps,
   });
 
+  const feishu = hubMode && generalWorkspace ? createFeishuChannelManager({
+    channel: {
+      executor,
+      general: { id: GENERAL_WORKSPACE_ID, name: GENERAL_WORKSPACE_NAME, root: generalWorkspace.root },
+      projects: () => readHubConfig().projects.filter(({ root }) => fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()),
+      onTaskUpdated: ({ root, id }) => {
+        ensureWatcherFor(root);
+        broadcastUi({ type: "task.updated", root, taskId: id });
+      },
+    },
+    onStatusChange: () => broadcastUi({ type: "channel.updated", channel: "feishu", at: Date.now() }),
+  }) : undefined;
+
   const handleApi = createHubApiHandler({
+    feishu,
     defaultRoot,
     hubMode,
     executor,
@@ -577,6 +590,7 @@ export async function startMangosteenServer(options: {
       terminalManager.closeByTask(root, taskId);
     },
     onAttention: (ev) => {
+      const at = Date.now();
       broadcastUi({
         type: "task.attention",
         root: ev.root,
@@ -584,33 +598,24 @@ export async function startMangosteenServer(options: {
         kind: ev.kind,
         title: ev.title,
         body: ev.body,
-        at: Date.now(),
+        at,
       });
+      // PR watcher alerts bypass executor events, so forward them to the phone channel explicitly.
+      feishu?.notifyAttention({ root: ev.root, taskId: ev.taskId, kind: `pr_${ev.kind}`, title: ev.title, body: ev.body, at });
     },
   });
   prWatcher.start();
 
   executor.startHarnessDiscovery();
 
-  const stopFeishu = feishuConfig && generalWorkspace ? await startFeishuBot(feishuConfig, {
-    executor,
-    general: { id: GENERAL_WORKSPACE_ID, name: GENERAL_WORKSPACE_NAME, root: generalWorkspace.root },
-    projects: () => readHubConfig().projects.filter(({ root }) => fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()),
-    onTaskUpdated: ({ root, id }) => {
-      ensureWatcherFor(root);
-      broadcastUi({ type: "task.updated", root, taskId: id });
-    },
-  }).catch(() => {
-    console.warn("[mangosteen] 飞书机器人初始化失败");
-    return undefined;
-  }) : undefined;
+  void feishu?.start();
 
   return {
     port: actualPort,
     url: serverUrl,
     root: defaultRoot,
     stop() {
-      stopFeishu?.();
+      feishu?.stop();
       handleApi.stop();
       unsubExecutor();
       prWatcher.stop();

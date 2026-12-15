@@ -108,6 +108,14 @@ export interface HubTerminalConfig {
   allowRemote?: boolean;
 }
 
+/** Feishu private-chat bot settings. The App Secret is stored separately in a 0600 file, never here. */
+export interface HubFeishuConfig {
+  enabled?: boolean;
+  appId?: string;
+  /** The only Feishu user (open_id, `ou_…`) allowed to operate MGS. */
+  openId?: string;
+}
+
 export interface HubConfig {
   schemaVersion: 1;
   activeProjectId: string | null;
@@ -116,6 +124,7 @@ export interface HubConfig {
   modelVisibility?: HubModelVisibilityConfig;
   notifications?: HubNotificationsConfig;
   terminal?: HubTerminalConfig;
+  feishu?: HubFeishuConfig;
 
   observability?: HubObservabilityConfig;
 }

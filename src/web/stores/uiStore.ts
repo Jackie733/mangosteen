@@ -7,7 +7,7 @@ import {
 } from "../lib/taskRoute.ts";
 
 export type RightPanelTab = "diff" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
-export type GlobalSettingsSection = "general" | "cli" | "workspace";
+export type GlobalSettingsSection = "general" | "channels" | "cli" | "workspace";
 export type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
 export type TaskListFilter = "open" | "attention" | "closed";
 export type ThemeMode = "light" | "dark";

@@ -23,6 +23,7 @@ import {
   type TaskSummary,
   type WorkspaceKind,
 } from "../core/types.ts";
+import type { FeishuChannelManager } from "../hub/channels/feishu_manager.ts";
 import type { HubExecutor } from "../hub/executor.ts";
 import { promoteGeneralTaskToProject } from "../hub/promote.ts";
 import {
@@ -63,6 +64,8 @@ export const findProjectId = (cfg: HubConfig, root: string): string | undefined 
 
 interface HubApiContext {
   defaultRoot: string;
+  /** Present in Hub mode only. */
+  feishu?: FeishuChannelManager;
   hubMode: boolean;
   executor: HubExecutor;
   reloadWebBundle: (opts?: { manual?: boolean; broadcast?: boolean }) => Promise<{ reloaded: boolean }>;
@@ -82,6 +85,7 @@ const PROJECT_SNAPSHOT_TTL_MS = 3_000;
 
 export function createHubApiHandler(context: HubApiContext) {
   const {
+    feishu,
     defaultRoot,
     hubMode,
     executor,
@@ -343,6 +347,49 @@ export function createHubApiHandler(context: HubApiContext) {
         notifications: cfg.notifications ?? {},
         terminal: cfg.terminal ?? {},
       });
+    }
+
+    if (pathname === "/api/hub/feishu" || pathname.startsWith("/api/hub/feishu/")) {
+      if (!feishu) throw new MangosteenError("capability_unsupported", "仅 Hub 模式支持飞书机器人");
+      if (method === "GET" && pathname === "/api/hub/feishu") {
+        return jsonResponse(feishu.getSettings());
+      }
+      if (method === "PUT" && pathname === "/api/hub/feishu") {
+        const body = await readBody<unknown>(req);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new MangosteenError("invalid_input", "请求体必须为 JSON 对象");
+        }
+        const fields = body as Record<string, unknown>;
+        const optionalString = (key: string) => {
+          const value = fields[key];
+          if (value === undefined || value === null) return undefined;
+          if (typeof value !== "string") throw new MangosteenError("invalid_input", `${key} 必须为字符串`);
+          return value;
+        };
+        if (fields.enabled !== undefined && typeof fields.enabled !== "boolean") {
+          throw new MangosteenError("invalid_input", "enabled 必须为布尔值");
+        }
+        if (fields.clearSecret !== undefined && typeof fields.clearSecret !== "boolean") {
+          throw new MangosteenError("invalid_input", "clearSecret 必须为布尔值");
+        }
+        const settings = await feishu.update({
+          enabled: fields.enabled as boolean | undefined,
+          appId: optionalString("appId"),
+          openId: optionalString("openId"),
+          appSecret: optionalString("appSecret"),
+          clearSecret: fields.clearSecret === true,
+        });
+        return jsonResponse(settings);
+      }
+      if (method === "POST" && pathname === "/api/hub/feishu/test") {
+        await feishu.sendTest();
+        return jsonResponse({ ok: true });
+      }
+      if (method === "DELETE" && pathname === "/api/hub/feishu/focus") {
+        feishu.clearFocus(url.searchParams.get("taskId") ?? undefined);
+        return jsonResponse(feishu.getSettings());
+      }
+      throw new MangosteenError("not_found", "未知的飞书接口");
     }
 
     if (method === "POST" && pathname === "/api/hub/notifications/test") {

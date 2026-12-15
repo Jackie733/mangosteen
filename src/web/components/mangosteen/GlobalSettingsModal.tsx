@@ -5,6 +5,7 @@ import {
   FolderGit2,
   FolderPlus,
   Globe,
+  MessageCircle,
   Moon,
   Send,
   Settings,
@@ -30,6 +31,7 @@ import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.
 import { SimpleSelect } from "../ui/select.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { CliModelSettingsSection } from "./CliModelSettingsSection.tsx";
+import { FeishuChannelSettings } from "./FeishuChannelSettings.tsx";
 import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLayout.tsx";
 
 export function GlobalSettingsModal() {
@@ -54,6 +56,7 @@ export function GlobalSettingsModal() {
   const [allowRemoteTerminal, setAllowRemoteTerminal] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [feishuDirty, setFeishuDirty] = useState(false);
   const [refreshingCli, setRefreshingCli] = useState(false);
   const [clearingCooldown, setClearingCooldown] = useState(false);
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(() =>
@@ -211,6 +214,9 @@ export function GlobalSettingsModal() {
           icon: SlidersHorizontal,
           dirty: langDirty || notifDirty || terminalDirty,
         },
+        ...(hub?.hubMode
+          ? [{ id: "channels" as const, label: "消息渠道", icon: MessageCircle, dirty: feishuDirty }]
+          : []),
         {
           id: "cli",
           label: "CLI 与模型",
@@ -443,6 +449,13 @@ export function GlobalSettingsModal() {
               className="shrink-0"
             />
           </section>
+        </div>
+      )}
+
+      {/* Kept mounted while the modal is open so switching sections never drops an unsaved draft (incl. the secret). */}
+      {hub?.hubMode && (
+        <div hidden={section !== "channels"}>
+          <FeishuChannelSettings open={open} onDirtyChange={setFeishuDirty} />
         </div>
       )}
 

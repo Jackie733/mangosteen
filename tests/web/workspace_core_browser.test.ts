@@ -552,6 +552,24 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       expect(await page.$('[data-testid="global-settings-modal"] [data-slot="tabs-list"]')).toBeNull();
       await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-cli"]');
       await page.waitForSelector('[data-testid="global-pane-cli"]');
+      // Feishu channel pane: saving a disabled config stores the secret without echoing it back.
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-channels"]');
+      await page.waitForSelector('[data-testid="feishu-settings"]');
+      expect(await page.$eval('[data-testid="feishu-state"]', (el: Element) => el.textContent)).toBe("未启用");
+      await page.type('[data-testid="feishu-app-id"]', "cli_browsertest1");
+      await page.type('[data-testid="feishu-open-id"]', "ou_browserowner1");
+      await page.type('[data-testid="feishu-app-secret"]', "browser-secret");
+      // Switching sections keeps the unsaved draft, including the secret.
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-cli"]');
+      await page.waitForSelector('[data-testid="global-pane-cli"]');
+      await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-channels"]');
+      expect(await page.$eval('[data-testid="feishu-app-secret"]', (el: Element) => (el as HTMLInputElement).value)).toBe("browser-secret");
+      await page.click('[data-testid="feishu-save"]');
+      await page.waitForFunction(
+        () => document.querySelector<HTMLInputElement>('[data-testid="feishu-app-secret"]')?.value === ""
+          && Boolean(document.querySelector<HTMLInputElement>('[data-testid="feishu-app-secret"]')?.placeholder.includes("•")),
+        { timeout: 5_000 },
+      );
       await page.click('[data-testid="global-settings-modal"] [data-testid="settings-nav-workspace"]');
       await page.waitForSelector('[data-testid="global-pane-workspace"]');
       await page.keyboard.press("Escape");

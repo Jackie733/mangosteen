@@ -1,0 +1,153 @@
+import fs from "node:fs";
+import { atomicWriteJson } from "../../core/fs.ts";
+
+export interface TaskRef {
+  root: string;
+  taskId: string;
+}
+
+export type OutboundKind = "ack" | "result" | "elicitation" | "attention" | "info";
+
+export interface MessageRef extends TaskRef {
+  kind: OutboundKind;
+  runId?: string;
+  elicitationId?: string;
+}
+
+/** Persisted state of one single-owner private chat channel. */
+export interface ChannelState {
+  version: 1;
+  focus: TaskRef | null;
+  focusAt: number | null;
+  /** `/tasks` numbering snapshot, so `/use 2` stays stable between listings. */
+  taskList: TaskRef[];
+  /** `/projects` numbering snapshot, so `/new 2 需求` resolves the listed project. */
+  projectList: string[];
+  /** Outbound message id → task, used by quote replies across Hub restarts. */
+  messages: Record<string, MessageRef>;
+  /** Inbound event ids already handled (dedup window). */
+  seen: Record<string, number>;
+  /** Tasks started from or focused in the channel; their run results are pushed back. */
+  tracked: Record<string, number>;
+}
+
+const MAX_MESSAGES = 5000;
+const MAX_SEEN = 5000;
+const MAX_TRACKED = 500;
+const SEEN_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function taskKey(ref: TaskRef): string {
+  return `${ref.root}\u0000${ref.taskId}`;
+}
+
+function emptyState(): ChannelState {
+  return { version: 1, focus: null, focusAt: null, taskList: [], projectList: [], messages: {}, seen: {}, tracked: {} };
+}
+
+function isTaskRef(value: unknown): value is TaskRef {
+  const ref = value as TaskRef | null;
+  return Boolean(ref && typeof ref.root === "string" && typeof ref.taskId === "string");
+}
+
+function record<T>(value: unknown, keep: (item: unknown) => item is T): Record<string, T> {
+  const out: Record<string, T> = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return out;
+  for (const [key, item] of Object.entries(value)) if (keep(item)) out[key] = item;
+  return out;
+}
+
+const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
+
+export function parseChannelState(raw: unknown): ChannelState {
+  if (!raw || typeof raw !== "object") return emptyState();
+  const obj = raw as Record<string, unknown>;
+  if (obj.version !== 1) return emptyState();
+  return {
+    version: 1,
+    focus: isTaskRef(obj.focus) ? { root: obj.focus.root, taskId: obj.focus.taskId } : null,
+    focusAt: isNumber(obj.focusAt) ? obj.focusAt : null,
+    taskList: Array.isArray(obj.taskList) ? obj.taskList.filter(isTaskRef).slice(0, 50) : [],
+    projectList: Array.isArray(obj.projectList) ? obj.projectList.filter((id): id is string => typeof id === "string").slice(0, 100) : [],
+    messages: record(obj.messages, (item): item is MessageRef => isTaskRef(item) && typeof (item as MessageRef).kind === "string"),
+    seen: record(obj.seen, isNumber),
+    tracked: record(obj.tracked, isNumber),
+  };
+}
+
+/** Drops the oldest insertion-ordered keys beyond `max`. */
+function trim(map: Record<string, unknown>, max: number) {
+  const keys = Object.keys(map);
+  for (let i = 0; i < keys.length - max; i++) delete map[keys[i]!];
+}
+
+export interface ChannelStore {
+  readonly state: ChannelState;
+  /** Returns false when the event id was already handled. */
+  markSeen(eventId: string, now?: number): boolean;
+  setFocus(ref: TaskRef | null, now?: number): void;
+  track(ref: TaskRef, now?: number): void;
+  isTracked(ref: TaskRef): boolean;
+  recordMessage(messageId: string, ref: MessageRef): void;
+  lookupMessage(messageId: string): MessageRef | undefined;
+  save(): void;
+}
+
+/**
+ * Channel state persisted as one small JSON file under the Hub directory.
+ * Writes are synchronous and atomic; a corrupt or missing file starts empty.
+ */
+export function createChannelStore(filePath: string | null): ChannelStore {
+  let state = emptyState();
+  if (filePath) {
+    try {
+      state = parseChannelState(JSON.parse(fs.readFileSync(filePath, "utf8")));
+    } catch {
+      // Missing or corrupt state: start fresh.
+    }
+  }
+  const store: ChannelStore = {
+    get state() {
+      return state;
+    },
+    markSeen(eventId, now = Date.now()) {
+      for (const [id, at] of Object.entries(state.seen)) {
+        if (now - at < SEEN_TTL_MS) break;
+        delete state.seen[id];
+      }
+      if (state.seen[eventId] !== undefined) return false;
+      state.seen[eventId] = now;
+      trim(state.seen, MAX_SEEN);
+      return true;
+    },
+    setFocus(ref, now = Date.now()) {
+      state.focus = ref ? { root: ref.root, taskId: ref.taskId } : null;
+      state.focusAt = ref ? now : null;
+      if (ref) store.track(ref, now);
+    },
+    track(ref, now = Date.now()) {
+      const key = taskKey(ref);
+      delete state.tracked[key];
+      state.tracked[key] = now;
+      trim(state.tracked, MAX_TRACKED);
+    },
+    isTracked(ref) {
+      return state.tracked[taskKey(ref)] !== undefined;
+    },
+    recordMessage(messageId, ref) {
+      state.messages[messageId] = { ...ref };
+      trim(state.messages, MAX_MESSAGES);
+    },
+    lookupMessage(messageId) {
+      return state.messages[messageId];
+    },
+    save() {
+      if (!filePath) return;
+      try {
+        atomicWriteJson(filePath, state, { mode: 0o600 });
+      } catch {
+        console.warn("[mangosteen] 消息渠道状态保存失败");
+      }
+    },
+  };
+  return store;
+}

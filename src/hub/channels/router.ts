@@ -1,0 +1,81 @@
+/**
+ * Pure parsing of inbound channel text into an intent. No I/O here, so the
+ * routing table in docs/feishu design can be unit-tested directly.
+ */
+
+export type ChannelIntent =
+  | { type: "help" }
+  | { type: "ping" }
+  | { type: "projects" }
+  | { type: "tasks" }
+  | { type: "where" }
+  | { type: "end" }
+  | { type: "new"; target: string | null; text: string }
+  | { type: "use"; target: string }
+  | { type: "status"; target: string | null }
+  | { type: "stop"; target: string | null }
+  | { type: "unknown_command"; command: string }
+  | { type: "text"; text: string };
+
+export const CHANNEL_HELP = [
+  "直接发消息：继续当前任务（没有当前任务时新建一个通用对话）",
+  "引用我的某条消息回复：发给那条消息所属的任务，并切换为当前任务",
+  "",
+  "/new [项目] 需求 · 新建任务并切换（不带需求则下一条消息开新对话）",
+  "/tasks · 最近任务（带编号）",
+  "/use 编号 · 切换当前任务",
+  "/where · 查看当前任务",
+  "/end · 结束当前任务（不关闭，只解除绑定）",
+  "/status [编号] · 任务状态",
+  "/stop [编号] · 停止运行",
+  "/projects · 项目列表（编号可用于 /new）",
+].join("\n");
+
+export function parseChannelText(input: string): ChannelIntent {
+  const text = input.trim();
+  const match = /^\/(\S+)\s*([\s\S]*)$/.exec(text);
+  if (!match) return { type: "text", text };
+  const command = match[1]!.toLowerCase();
+  const args = match[2]!.trim();
+  const first = /^\S+/.exec(args)?.[0] ?? "";
+  const optionalTarget = first || null;
+  switch (command) {
+    case "help":
+    case "h":
+      return { type: "help" };
+    case "ping":
+      return { type: "ping" };
+    case "projects":
+    case "p":
+      return { type: "projects" };
+    case "tasks":
+    case "t":
+    case "ls":
+      return { type: "tasks" };
+    case "where":
+    case "w":
+      return { type: "where" };
+    case "end":
+      return { type: "end" };
+    case "new":
+    case "n":
+      // Project resolution needs workspace data; the controller decides whether `first` names a project.
+      return { type: "new", target: optionalTarget, text: args };
+    case "use":
+    case "u":
+    case "cd":
+      return first ? { type: "use", target: first } : { type: "help" };
+    case "status":
+    case "s":
+      return { type: "status", target: optionalTarget };
+    case "stop":
+      return { type: "stop", target: optionalTarget };
+    default:
+      return { type: "unknown_command", command };
+  }
+}
+
+/** Strips the first whitespace-delimited token from text. */
+export function dropFirstToken(text: string): string {
+  return text.replace(/^\S+\s*/, "").trim();
+}

@@ -32,6 +32,7 @@ export const queryClient = new QueryClient({
 export const qk = {
   auth: ["auth"] as const,
   hub: ["hub"] as const,
+  feishu: ["hub", "feishu"] as const,
   hubAttention: ["hubAttention"] as const,
   project: (projectId: string | null) => ["project", projectId ?? "__local__"] as const,
   tasks: (projectId: string | null, scope: string, q: string) => ["tasks", projectId ?? "__local__", scope, q] as const,
@@ -46,6 +47,10 @@ export const qk = {
 
 export function useAuthQuery() {
   return useQuery({ queryKey: qk.auth, queryFn: () => api.authStatus() });
+}
+
+export function useFeishuSettingsQuery(enabled = true) {
+  return useQuery({ queryKey: qk.feishu, enabled, queryFn: () => api.feishuSettings() });
 }
 
 export function useHubStateQuery(enabled = true) {
@@ -582,6 +587,9 @@ export function connectMangosteenWs(): () => void {
           // 读任务详情缓存，只失效列表会让详情停在旧值，故一并失效 task 查询
           // （详情接口会实时重算统计，服务端无变化时不重复写索引，不会成环）。
           void queryClient.invalidateQueries({ queryKey: ["task"] });
+          break;
+        case "channel.updated":
+          void queryClient.invalidateQueries({ queryKey: qk.feishu });
           break;
         case "web.reload":
           window.location.reload();

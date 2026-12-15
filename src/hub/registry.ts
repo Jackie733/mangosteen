@@ -18,6 +18,7 @@ import {
   type HubProjectEntry,
   type HubTerminalConfig,
   type ModelPriceOverride,
+  type HubFeishuConfig,
 } from "./types.ts";
 import { normalizeModelVisibilityConfig } from "./model_visibility.ts";
 
@@ -78,6 +79,7 @@ function cloneHubConfig(config: HubConfig): HubConfig {
     ...(config.modelVisibility ? { modelVisibility: structuredClone(config.modelVisibility) } : {}),
     ...(config.notifications ? { notifications: { ...config.notifications } } : {}),
     ...(config.terminal ? { terminal: { ...config.terminal } } : {}),
+    ...(config.feishu ? { feishu: { ...config.feishu } } : {}),
     ...(config.observability ? { observability: structuredClone(config.observability) } : {}),
   };
 }
@@ -145,6 +147,7 @@ function readHubConfigEntry(): HubConfigCacheEntry {
     const modelVisibility = normalizeModelVisibilityConfig(raw.modelVisibility);
     const notifications = normalizeNotificationsConfig(raw.notifications);
     const terminal = normalizeTerminalConfig(raw.terminal);
+    const feishu = normalizeFeishuConfig(raw.feishu);
     const observability = normalizeObservabilityConfig(raw.observability);
 
     const config: HubConfig = {
@@ -155,6 +158,7 @@ function readHubConfigEntry(): HubConfigCacheEntry {
       ...(modelVisibility ? { modelVisibility } : {}),
       ...(notifications ? { notifications } : {}),
       ...(terminal ? { terminal } : {}),
+      ...(feishu ? { feishu } : {}),
       ...(observability ? { observability } : {}),
     };
     hubConfigCache = buildHubConfigCacheEntry(filePath, sig, config);
@@ -388,6 +392,42 @@ export function updateHubPreferences(patch: {
     if (normalized) config.terminal = normalized;
     else delete config.terminal;
   }
+  return writeHubConfig(config);
+}
+
+const FEISHU_APP_ID_RE = /^cli_[A-Za-z0-9]{6,64}$/;
+const FEISHU_OPEN_ID_RE = /^ou_[A-Za-z0-9]{6,64}$/;
+
+export function isValidFeishuAppId(value: string): boolean {
+  return FEISHU_APP_ID_RE.test(value);
+}
+
+export function isValidFeishuOpenId(value: string): boolean {
+  return FEISHU_OPEN_ID_RE.test(value);
+}
+
+function normalizeFeishuConfig(raw: unknown): HubFeishuConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: HubFeishuConfig = {};
+  if (typeof obj.enabled === "boolean") out.enabled = obj.enabled;
+  if (typeof obj.appId === "string" && isValidFeishuAppId(obj.appId.trim())) out.appId = obj.appId.trim();
+  if (typeof obj.openId === "string" && isValidFeishuOpenId(obj.openId.trim())) out.openId = obj.openId.trim();
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** Replaces the Feishu bot settings. Invalid ids are rejected rather than silently dropped. */
+export function updateHubFeishuConfig(next: HubFeishuConfig): HubConfig {
+  if (next.appId !== undefined && !isValidFeishuAppId(next.appId)) {
+    throw new MangosteenError("invalid_input", "App ID 格式不正确，应以 cli_ 开头");
+  }
+  if (next.openId !== undefined && !isValidFeishuOpenId(next.openId)) {
+    throw new MangosteenError("invalid_input", "open_id 格式不正确，应以 ou_ 开头");
+  }
+  const config = readHubConfig();
+  const normalized = normalizeFeishuConfig(next);
+  if (normalized) config.feishu = normalized;
+  else delete config.feishu;
   return writeHubConfig(config);
 }
 
