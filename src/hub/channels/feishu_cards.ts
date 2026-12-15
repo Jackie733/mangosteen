@@ -225,6 +225,10 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
 
   const buttonField = canRenderOptionButtons(item.fields);
   if (buttonField) {
+    const fieldTitle = buttonField.title.trim();
+    if (fieldTitle && fieldTitle !== item.message.trim()) {
+      elements.push(markdown(`**${fieldTitle}**`));
+    }
     if (buttonField.description) elements.push(markdown(`<font color='grey'>${shorten(buttonField.description, 200)}</font>`));
     elements.push(hr());
     if (buttonField.kind === "boolean") {

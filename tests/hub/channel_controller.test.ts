@@ -8,11 +8,14 @@ import type { ChannelCardPayload } from "../../src/hub/channels/cards.ts";
 import { createChannelStore } from "../../src/hub/channels/channel_store.ts";
 import { createChannelController, type InboundResource } from "../../src/hub/channels/controller.ts";
 import {
+  enableCardFrameDispatch,
   extractCardActionValue,
   toInboundMessage,
   toMenuInboundMessage,
   type FeishuBotMenuEvent,
+  type FeishuCardActionEvent,
   type FeishuReceiveEvent,
+  type FeishuWsDataFrame,
 } from "../../src/hub/channels/feishu.ts";
 import { renderFeishuCard } from "../../src/hub/channels/feishu_cards.ts";
 import { parseElicitationAnswer } from "../../src/hub/channels/format.ts";
@@ -33,7 +36,12 @@ afterEach(() => {
   else process.env.MANGOSTEEN_HUB_DIR = originalHubDir;
 });
 
-function fixture(options: { directory?: string; defaultToProject?: boolean; downloadMap?: Record<string, Buffer> } = {}) {
+function fixture(options: {
+  directory?: string;
+  defaultToProject?: boolean;
+  downloadMap?: Record<string, Buffer>;
+  createTask?: typeof import("../../src/core/engine.ts").createTask;
+} = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), "mgs-channel-"));
   process.env.MANGOSTEEN_HUB_DIR = directory;
   const { root } = ensureGeneralWorkspaceInitializedSync();
@@ -96,6 +104,7 @@ function fixture(options: { directory?: string; defaultToProject?: boolean; down
       if (!bytes) throw new Error(`missing resource ${resource.key}`);
       return bytes;
     },
+    ...(options.createTask ? { createTask: options.createTask } : {}),
     onTaskUpdated() {},
     onFocusChange: () => focusChanges++,
   });
@@ -491,6 +500,147 @@ test("downloads image and file attachments into task storage and respects defaul
   await f.send("附带 exe", { resources: [{ type: "file", key: "file_bad", name: "evil.exe" }] });
   await f.settle(5);
   expect(f.replies[4]!.text).toContain("启动失败");
+});
+
+test("/new and /new project with attachments create and dispatch without dropping the attachment", async () => {
+  const f = fixture({ downloadMap: { img_a: TINY_PNG, img_b: TINY_PNG } });
+  await initProject(f.projectRoot, { privacyMode: "tracked" });
+  await f.send("/projects");
+  await f.settle(1);
+
+  await f.send("/new", { resources: [{ type: "image", key: "img_a" }] });
+  await f.settle(3);
+  expect(listTasks(f.root)).toHaveLength(1);
+  expect(f.dispatches[0]!.attachments).toHaveLength(1);
+
+  await f.send("/new 2", { resources: [{ type: "image", key: "img_b" }] });
+  await f.settle(5);
+  expect(listTasks(f.projectRoot)).toHaveLength(1);
+  expect(f.dispatches[1]!.attachments).toHaveLength(1);
+});
+
+test("card focus selection is not overwritten by an earlier message awaiting createTask, and stale end_focus cannot clear another task", async () => {
+  const { createTask } = await import("../../src/core/engine.ts");
+  let releaseCreate!: () => void;
+  let createStarted!: () => void;
+  const startedPromise = new Promise<void>((r) => (createStarted = r));
+  let delayNextCreate = false;
+  const f = fixture({
+    async createTask(root, input) {
+      if (delayNextCreate) {
+        delayNextCreate = false;
+        createStarted();
+        await new Promise<void>((r) => (releaseCreate = r));
+      }
+      return createTask(root, input);
+    },
+  });
+  await f.send("任务 A");
+  await f.send("/new 任务 B");
+  await f.settle(4);
+  const taskA = listTasks(f.root).find((t) => t.title === "任务 A")!;
+  const taskB = listTasks(f.root).find((t) => t.title === "任务 B")!;
+
+  // Clicking task A's old end_focus button while task B is focused must NOT clear task B.
+  const staleEnd = await f.controller.handleCardAction({ action: "end_focus", taskId: taskA.id });
+  expect(staleEnd.toast.content).toContain("已切换");
+  await f.send("仍在任务 B");
+  await f.settle(6);
+  expect(f.dispatches.at(-1)?.taskId).toBe(taskB.id);
+
+  // Start a slow /new creation, switch focus to task A via card mid-flight, then finish createTask.
+  await f.send("/end");
+  await f.settle(7);
+  delayNextCreate = true;
+  const slowSend = f.send("慢创建任务");
+  await startedPromise;
+  await f.controller.handleCardAction({ action: "use_task", taskId: taskA.id, projectId: "__general__", origin: "status" });
+  releaseCreate();
+  await slowSend;
+  await f.settle(9);
+
+  // Subsequent plain message must go to task A (the newer card selection), not the slow-created task.
+  await f.send("继续任务 A");
+  await f.settle(11);
+  expect(f.dispatches.at(-1)?.taskId).toBe(taskA.id);
+});
+
+test("single-field boolean confirmation card renders field.title when distinct from message", () => {
+  const card = renderFeishuCard({
+    type: "elicitation",
+    projectId: "proj-1",
+    workspaceName: "项目一",
+    taskId: "task-abc123",
+    title: "发布",
+    item: {
+      elicitationId: "ELI-BOOL",
+      runId: "run-1",
+      root: "/tmp/proj",
+      taskId: "task-abc123",
+      action: "turn",
+      harness: "codex",
+      message: "请确认是否继续",
+      fields: [{ key: "confirm", kind: "boolean", title: "Deploy to production?", required: true }],
+      requestedAt: Date.now(),
+    },
+  });
+  const json = JSON.stringify(card);
+  expect(json).toContain("Deploy to production?");
+  expect(json).toContain("answer_elicitation");
+});
+
+test("WSClient card frame patch dispatches card.action.trigger and ACKs with type=card", async () => {
+  const { EventDispatcher, WSClient } = await import("@larksuiteoapi/node-sdk");
+  const noop = () => {};
+  const logger = { error: noop, warn: noop, info: noop, debug: noop, trace: noop };
+  const ws = new WSClient({ appId: "cli_0123456789abcdef", appSecret: "secret", logger });
+  const dispatcher = new EventDispatcher({ logger }).register({
+    "card.action.trigger": async (raw: FeishuCardActionEvent) => {
+      const value = extractCardActionValue(raw, "ou_owner");
+      return {
+        toast: { type: "success", content: `ok:${String(value?.action ?? "")}` },
+        card: { type: "raw", data: { schema: "2.0", body: { elements: [] } } },
+      };
+    },
+  });
+  (ws as unknown as { eventDispatcher: unknown }).eventDispatcher = dispatcher;
+  const sentFrames: FeishuWsDataFrame[] = [];
+  (ws as unknown as { sendMessage: (frame: FeishuWsDataFrame) => void }).sendMessage = (frame) => {
+    sentFrames.push(frame);
+  };
+  enableCardFrameDispatch(ws);
+
+  const payload = new TextEncoder().encode(JSON.stringify({
+    schema: "2.0",
+    header: { event_id: "evt-card-1", event_type: "card.action.trigger" },
+    event: {
+      operator: { open_id: "ou_owner" },
+      context: { open_message_id: "om_1", open_chat_id: "oc_1" },
+      action: { tag: "button", value: { action: "use_task", taskId: "task-abc123" } },
+    },
+  }));
+  const frame: FeishuWsDataFrame = {
+    headers: [
+      { key: "type", value: "card" },
+      { key: "message_id", value: "ws-msg-card-1" },
+      { key: "sum", value: "1" },
+      { key: "seq", value: "0" },
+      { key: "trace_id", value: "trace-card-1" },
+    ],
+    payload,
+  };
+  await (ws as unknown as { handleEventData(f: FeishuWsDataFrame): Promise<void> }).handleEventData(frame);
+
+  expect(sentFrames).toHaveLength(1);
+  const ack = sentFrames[0]!;
+  expect(ack.headers.find((h) => h.key === "type")?.value).toBe("card");
+  const resp = JSON.parse(new TextDecoder().decode(ack.payload)) as { code: number; data?: string };
+  expect(resp.code).toBe(200);
+  const decoded = JSON.parse(Buffer.from(resp.data!, "base64").toString("utf8"));
+  expect(decoded).toEqual({
+    toast: { type: "success", content: "ok:use_task" },
+    card: { type: "raw", data: { schema: "2.0", body: { elements: [] } } },
+  });
 });
 
 test("reports focus changes and pushes externally sourced attention alerts", async () => {

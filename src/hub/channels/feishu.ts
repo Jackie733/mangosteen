@@ -223,6 +223,68 @@ export function clearFeishuSecret(): void {
   fs.rmSync(feishuSecretPath(), { force: true });
 }
 
+export interface FeishuWsDataFrame {
+  headers: Array<{ key: string; value: string }>;
+  payload?: Uint8Array;
+  [key: string]: unknown;
+}
+
+interface PatchableWsClient {
+  handleEventData?(data: FeishuWsDataFrame): Promise<void>;
+  sendMessage?(data: FeishuWsDataFrame): void;
+}
+
+/**
+ * `@larksuiteoapi/node-sdk` 1.78.0 drops WebSocket data frames whose `type`
+ * header is `"card"` (returning early before fragment merge, dispatch, or ACK).
+ * Patch the instance so `"card"` frames flow through the normal merge/invoke
+ * pipeline and preserve `type: "card"` on the ACK frame sent back to Feishu.
+ */
+export function enableCardFrameDispatch(ws: unknown): void {
+  const client = ws as PatchableWsClient;
+  const origHandle = client.handleEventData;
+  const origSend = client.sendMessage;
+  if (typeof origHandle !== "function" || typeof origSend !== "function") return;
+
+  const activeCardIds = new Map<string, number>();
+
+  const headerValue = (headers: Array<{ key: string; value: string }>, key: string) =>
+    headers.find((h) => h.key === key)?.value;
+
+  client.sendMessage = function (frame: FeishuWsDataFrame) {
+    const messageId = Array.isArray(frame?.headers) ? headerValue(frame.headers, "message_id") : undefined;
+    if (messageId && (activeCardIds.get(messageId) ?? 0) > 0) {
+      return origSend.call(this, {
+        ...frame,
+        headers: frame.headers.map((h) => (h.key === "type" ? { ...h, value: "card" } : h)),
+      });
+    }
+    return origSend.call(this, frame);
+  };
+
+  client.handleEventData = async function (frame: FeishuWsDataFrame) {
+    const type = Array.isArray(frame?.headers) ? headerValue(frame.headers, "type") : undefined;
+    if (type !== "card") {
+      return origHandle.call(this, frame);
+    }
+    const messageId = headerValue(frame.headers, "message_id") ?? "";
+    if (messageId) activeCardIds.set(messageId, (activeCardIds.get(messageId) ?? 0) + 1);
+    try {
+      const rewritten: FeishuWsDataFrame = {
+        ...frame,
+        headers: frame.headers.map((h) => (h.key === "type" ? { ...h, value: "event" } : h)),
+      };
+      return await origHandle.call(this, rewritten);
+    } finally {
+      if (messageId) {
+        const next = (activeCardIds.get(messageId) ?? 1) - 1;
+        if (next <= 0) activeCardIds.delete(messageId);
+        else activeCardIds.set(messageId, next);
+      }
+    }
+  };
+}
+
 export interface FeishuConnectionCallbacks {
   onReady?(): void;
   onReconnecting?(): void;
@@ -286,7 +348,10 @@ export async function startFeishuChannel(
     } catch (error) {
       if (error instanceof MangosteenError) throw error;
       console.warn("[mangosteen] 飞书附件下载失败");
-      throw new MangosteenError("execution_failed", "飞书附件下载失败，请确认应用已开通 im:resource 权限");
+      throw new MangosteenError(
+        "execution_failed",
+        "飞书附件下载失败，请确认应用已开通 im:message:readonly（或 im:message）权限并发布版本",
+      );
     }
   }
 
@@ -311,6 +376,7 @@ export async function startFeishuChannel(
       callbacks.onError?.();
     },
   });
+  enableCardFrameDispatch(ws);
 
   const dispatcher = new EventDispatcher({ logger }).register({
     "im.message.receive_v1": (event) => {

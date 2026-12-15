@@ -76,6 +76,8 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
   const savedConfig = (): HubFeishuConfig => readHubConfig().feishu ?? {};
 
   function resolveDefaultProjectId(): string {
+    // Environment-managed setups never inherit saved settings from hub.json.
+    if (envManaged(envConfig())) return GENERAL_WORKSPACE_ID;
     const configured = savedConfig().defaultProjectId;
     if (configured && configured !== GENERAL_WORKSPACE_ID && options.channel.projects().some((p) => p.id === configured)) {
       return configured;
@@ -211,10 +213,19 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
       const saved = savedConfig();
       const pick = (value: string | undefined, fallback: string | undefined) =>
         value === undefined ? fallback : value.trim() || undefined;
-      const rawDefaultProject = pick(input.defaultProjectId, saved.defaultProjectId);
-      const defaultProjectId = rawDefaultProject && rawDefaultProject !== GENERAL_WORKSPACE_ID ? rawDefaultProject : undefined;
-      if (defaultProjectId && !options.channel.projects().some((p) => p.id === defaultProjectId)) {
-        throw new MangosteenError("invalid_input", "默认工作空间不存在，请选择有效项目或通用会话");
+      const registeredIds = new Set(options.channel.projects().map((p) => p.id));
+      let defaultProjectId: string | undefined;
+      if (input.defaultProjectId !== undefined) {
+        const requested = input.defaultProjectId.trim();
+        if (requested && requested !== GENERAL_WORKSPACE_ID) {
+          if (!registeredIds.has(requested)) {
+            throw new MangosteenError("invalid_input", "默认工作空间不存在，请选择有效项目或通用会话");
+          }
+          defaultProjectId = requested;
+        }
+      } else if (saved.defaultProjectId && saved.defaultProjectId !== GENERAL_WORKSPACE_ID && registeredIds.has(saved.defaultProjectId)) {
+        // Silently drop a stale saved project ID when the caller updates unrelated fields (e.g. disabling the bot).
+        defaultProjectId = saved.defaultProjectId;
       }
       const next: HubFeishuConfig = {
         enabled: input.enabled ?? saved.enabled ?? false,
@@ -242,11 +253,14 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
         || saved.openId !== next.openId
         || Boolean(secret)
         || Boolean(input.clearSecret);
+      const shouldReload =
+        connectionChanged
+        || (Boolean(next.enabled) && (state === "failed" || state === "incomplete" || !handle));
       // Validate everything before writing anything.
       if (secret) writeFeishuSecret(secret);
       else if (input.clearSecret) clearFeishuSecret();
       updateHubFeishuConfig(next);
-      if (connectionChanged) await reload();
+      if (shouldReload) await reload();
       else options.onStatusChange();
       return this.getSettings();
     },

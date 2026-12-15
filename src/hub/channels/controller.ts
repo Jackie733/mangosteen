@@ -75,6 +75,8 @@ export interface ChannelControllerDeps {
   send(message: ChannelOutboundMessage, uuid: string): Promise<string | undefined>;
   /** Downloads an image or file attached to an inbound message. */
   downloadResource?(messageId: string, resource: InboundResource): Promise<Buffer>;
+  /** Injectable for tests; defaults to `core/engine.ts` `createTask`. */
+  createTask?: typeof createTask;
   onTaskUpdated(task: { root: string; id: string }): void;
   /** Called after the focus task changes, so settings views can refresh. */
   onFocusChange?(): void;
@@ -96,7 +98,9 @@ function lastMessage(state: TaskState | null, match: (msg: TaskMessage) => boole
  */
 export function createChannelController(deps: ChannelControllerDeps) {
   const { store, executor } = deps;
+  const createTaskImpl = deps.createTask ?? createTask;
   let stopped = false;
+  let focusEpoch = 0;
   let inbound: Promise<void> = Promise.resolve();
   /** Acks in flight per task, so a fast run result never overtakes its acknowledgement. */
   const pendingAcks = new Map<string, Promise<unknown>>();
@@ -154,6 +158,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
   }
 
   function focus(ref: TaskRef | null) {
+    focusEpoch++;
     const before = store.state.focus;
     store.setFocus(ref);
     if (!ref) store.setPendingProject(null);
@@ -163,6 +168,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
   }
 
   function pickPendingProject(projectId: string | null) {
+    focusEpoch++;
     const before = store.state.focus;
     store.setPendingProject(projectId);
     store.save();
@@ -307,9 +313,16 @@ export function createChannelController(deps: ChannelControllerDeps) {
     ref: TaskRef,
     text: string,
     sourceId: string,
-    opts: { note?: string; resources?: InboundResource[] } = {},
+    opts: { note?: string; resources?: InboundResource[]; expectedFocusEpoch?: number } = {},
   ) {
-    focus(ref);
+    if (opts.expectedFocusEpoch === undefined || opts.expectedFocusEpoch === focusEpoch) {
+      focus(ref);
+    } else {
+      // A newer user action (e.g. a card click) changed focus while this task was being created;
+      // keep tracking the task for result delivery without clobbering the newer selection.
+      store.track(ref);
+      store.save();
+    }
     const key = taskKey(ref);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
@@ -356,14 +369,15 @@ export function createChannelController(deps: ChannelControllerDeps) {
     sourceId: string,
     opts: { note?: string; resources?: InboundResource[] } = {},
   ) {
+    const expectedFocusEpoch = focusEpoch;
     const initialPrompt = text.trim() || (opts.resources?.every((r) => r.type === "image") ? "图片附件" : "文件附件");
-    const created = await createTask(ws.root, {
+    const created = await createTaskImpl(ws.root, {
       initialPrompt,
       ...(ws.root === deps.general.root ? {} : { worktree: { enabled: true } }),
     });
     const ref = { root: ws.root, taskId: created.id };
     deps.onTaskUpdated({ root: ws.root, id: created.id });
-    await dispatch(ref, text, sourceId, opts);
+    await dispatch(ref, text, sourceId, { ...opts, expectedFocusEpoch });
   }
 
   async function answer(quoted: MessageRef, text: string, sourceId: string) {
@@ -425,6 +439,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
       }
       case "new": {
         if (!intent.target) {
+          if (msg.resources?.length) {
+            return createAndDispatch(resolveDefaultWorkspace(), "", id, { resources: msg.resources });
+          }
           focus(null);
           const def = resolveDefaultWorkspace();
           return reply(`好的，下一条消息将在「${def.name}」开启新对话。`);
@@ -432,10 +449,13 @@ export function createChannelController(deps: ChannelControllerDeps) {
         const project = resolveProject(intent.target);
         const text = project ? dropFirstToken(intent.text) : intent.text;
         if (project && !text) {
+          if (msg.resources?.length) {
+            return createAndDispatch(project, "", id, { resources: msg.resources });
+          }
           pickPendingProject(project.id);
           return reply(`已选定「${project.name}」，直接发送下一条消息即可在此新建任务。`);
         }
-        if (!text) return reply("用法：/new [项目] 需求。发送 /projects 查看项目编号。");
+        if (!text && !msg.resources?.length) return reply("用法：/new [项目] 需求。发送 /projects 查看项目编号。");
         return createAndDispatch(project ?? resolveDefaultWorkspace(), text, id, { resources: msg.resources });
       }
     }
@@ -535,7 +555,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
       }
       case "end_focus": {
         const taskId = str("taskId");
-        const ref = taskId ? resolveTask(taskId) : store.state.focus ?? undefined;
+        const current = store.state.focus;
+        const ref = taskId ? resolveTask(taskId) : current ?? undefined;
+        if (taskId && current?.taskId !== taskId) {
+          return {
+            toast: { type: "info", content: "当前任务已切换，无需解除" },
+            ...(ref && readTask(ref) ? { card: buildStatusView(ref, { heading: "任务状态" }).card } : {}),
+          };
+        }
         focus(null);
         return {
           toast: { type: "info", content: "已解除当前任务" },

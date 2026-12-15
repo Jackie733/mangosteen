@@ -230,10 +230,10 @@ export function FeishuChannelSettings({
               size="sm"
               data-testid="feishu-save"
               loading={saving}
-              disabled={!dirty || saving}
+              disabled={(!dirty && !(enabled && data.state === "failed")) || saving}
               onClick={() => void handleSave()}
             >
-              保存飞书配置
+              {!dirty && enabled && data.state === "failed" ? "重新连接" : "保存飞书配置"}
             </Button>
           </div>
         )}

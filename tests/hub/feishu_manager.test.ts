@@ -48,10 +48,11 @@ function managerFixture() {
   let stops = 0;
   let statusChanges = 0;
   const store = createChannelStore(path.join(dir, "channels", "feishu.json"));
+  let projects = [{ id: "proj-a", name: "项目A", root: projectRoot }];
   const manager = createFeishuChannelManager({
     channel: {
       general: { id: "__general__", name: "通用", root },
-      projects: () => [{ id: "proj-a", name: "项目A", root: projectRoot }],
+      projects: () => projects,
       executor: {} as never,
       onTaskUpdated() {},
     },
@@ -69,7 +70,12 @@ function managerFixture() {
     },
   });
   cleanups.push(() => manager.stop());
-  return { dir, root, projectRoot, store, attentions, manager, starts, sent, stops: () => stops, statusChanges: () => statusChanges };
+  return {
+    dir, root, projectRoot, store, attentions, manager, starts, sent,
+    setProjects: (next: typeof projects) => (projects = next),
+    stops: () => stops,
+    statusChanges: () => statusChanges,
+  };
 }
 
 test("saving settings stores the secret in a 0600 file, never in hub.json or the view, and connects", async () => {
@@ -112,22 +118,39 @@ test("saving settings stores the secret in a 0600 file, never in hub.json or the
   f.starts[1]!.callbacks.onError?.();
   expect(f.manager.getSettings()).toMatchObject({ state: "failed" });
 
+  // Re-saving unchanged valid credentials retries a failed connection.
+  await f.manager.update({ enabled: true });
+  expect(f.starts).toHaveLength(3);
+  expect(f.manager.getSettings().state).toBe("connecting");
+  f.starts[2]!.callbacks.onReady?.();
+
+  // Removing a previously saved default project does not block disabling the bot.
+  f.setProjects([]);
   await f.manager.update({ enabled: false });
   expect(f.manager.getSettings().state).toBe("disabled");
-  expect(f.stops()).toBe(2);
+  expect(f.manager.getSettings().defaultProjectId).toBe("__general__");
+  expect(f.stops()).toBe(3);
   await expect(f.manager.sendTest()).rejects.toThrow("未启用");
 });
 
-test("environment variables take precedence and make settings read-only", async () => {
+test("environment variables take precedence, make settings read-only, and do not inherit saved defaultProjectId", async () => {
   const f = managerFixture();
+  await f.manager.update({ enabled: false, appId: "cli_saved12345", openId: "ou_saved12345", defaultProjectId: "proj-a" });
   const secretFile = path.join(f.dir, "env-secret");
   fs.writeFileSync(secretFile, "env-secret\n");
   process.env.MANGOSTEEN_FEISHU_APP_ID = "cli_envapp123";
   process.env.MANGOSTEEN_FEISHU_APP_SECRET_FILE = secretFile;
   process.env.MANGOSTEEN_FEISHU_OPEN_ID = "ou_envowner";
   await f.manager.start();
-  expect(f.manager.getSettings()).toMatchObject({ source: "env", enabled: true, appId: "cli_envapp123", state: "connecting" });
+  expect(f.manager.getSettings()).toMatchObject({
+    source: "env",
+    enabled: true,
+    appId: "cli_envapp123",
+    defaultProjectId: "__general__",
+    state: "connecting",
+  });
   expect(f.starts[0]!.appSecret).toBe("env-secret");
+  expect(f.starts[0]!.defaultWorkspace?.().id).toBe("__general__");
   await expect(f.manager.update({ enabled: false })).rejects.toThrow("环境变量");
 });
 

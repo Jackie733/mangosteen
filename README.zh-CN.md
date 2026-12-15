@@ -74,7 +74,7 @@ bun run dev
 
 #### 飞书私聊接入
 
-在飞书企业自建应用中启用机器人，授权接收私聊消息（`im:message.p2p_msg:readonly`）和以应用身份发送消息（`im:message:send_as_bot`）；如需发送图片/文件附件和交互式卡片，一并开通 `im:resource`、`im:message:update`。事件订阅选择长连接并添加 `im.message.receive_v1`（及自定义菜单事件 `application.bot.menu_v6`），回调配置选择长连接并添加 `card.action.trigger`，发布应用版本。飞书要求本地客户端在线才能保存长连接配置。 [飞书长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
+在飞书企业自建应用中启用机器人，授权接收私聊消息（`im:message.p2p_msg:readonly`）和以应用身份发送消息（`im:message:send_as_bot`）；如需下载用户发送的图片/文件附件，还需开通 `im:message:readonly`（或 `im:message`）；如需更新卡片消息或后续由机器人上传资源，可一并开通 `im:message:update`、`im:resource`。事件订阅选择长连接并添加 `im.message.receive_v1`（及自定义菜单事件 `application.bot.menu_v6`），回调配置选择长连接并添加 `card.action.trigger`，发布应用版本。飞书要求本地客户端在线才能保存长连接配置。 [飞书长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
 
 在 Web UI「全局设置 → 消息渠道」中填写 App ID、App Secret、允许操作的用户 `open_id` 及新对话默认工作空间，打开开关并保存，Hub 会立即连接，不需要重启。界面会实时显示连接状态，连接后可以发送测试消息。App Secret 只保存在本机的 `~/.mangosteen-hub/secrets/feishu_app_secret`（权限 `0600`），不写入 `hub.json`，接口不回显，也不会传给 Agent 子进程。此前使用同一个飞书应用的测试监听器应先退出。
 
@@ -89,8 +89,8 @@ bun run dev
 私聊采用「当前任务」模型，支持交互式卡片、自定义菜单和图片/文件附件：
 
 - 直接发消息（文本、图片、文件或图文混排）会继续当前任务。没有当前任务时，会在默认工作空间（或通过 `/projects` 卡片选定的项目）新建任务并设为当前任务。
-- 引用机器人的某条消息或卡片回复，会发给该消息所属的任务并切换为当前任务。
-- `/new [项目] [需求]`、`/tasks`、`/use 编号`、`/where`、`/end`、`/status`、`/stop`、`/projects`、`/help` 均支持指令输入或飞书自定义菜单（`application.bot.menu_v6`）触发。`/tasks`、`/projects`、`/where` 和 AI 提问会以交互式卡片展示，可直接点按钮切换任务、选定新建项目、停止运行或提交确认选项。
+- 引用机器人的**任务关联消息或卡片**（如确认、回复、状态、AI 提问、提醒卡片）回复，会发给该消息所属的任务并切换为当前任务；`/tasks`、`/projects` 列表卡片不绑定单个任务，无法通过引用回复路由，请直接点击卡片按钮或发送 `/use 编号`。
+- `/new [项目] [需求]`、`/tasks`、`/use 编号`、`/where`、`/end`、`/status`、`/stop`、`/projects`、`/help` 均支持指令输入；飞书自定义菜单（`application.bot.menu_v6`）仅支持无参数命令（如 `new`、`tasks`、`where`、`stop`、`projects`、`help`），带参数的操作请手动输入或点击卡片按钮。`/tasks`、`/projects`、`/where` 和 AI 提问会以交互式卡片展示，可直接点按钮切换任务、选定新建项目、停止运行或提交确认选项。
 - 从飞书发起或在飞书切换过的任务，每轮运行结果都会发回飞书。所有任务的 AI 提问、需人工介入、审查阻塞、待交付及 PR 提醒也会推送。
 
 当前任务、编号、消息与任务的对应关系保存在 Hub 目录的 `channels/feishu.json`，Hub 重启后仍可直接续聊或引用旧消息。
