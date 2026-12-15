@@ -60,11 +60,11 @@ export function SettingsDialogLayout<T extends string>({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup
         data-testid={testId}
-        className={cn("h-[min(640px,84vh)] sm:max-w-3xl", dialogClassName)}
+        className={cn("max-h-[min(600px,84vh)] min-h-[320px] sm:max-w-2xl", dialogClassName)}
       >
-        <DialogHeader className="shrink-0 border-b border-border/70 px-4 py-3 sm:px-5">
-          <div className="flex min-w-0 items-center gap-2.5 pe-8">
-            <DialogTitle className="flex min-w-0 items-center gap-2 text-base">
+        <DialogHeader className="shrink-0 border-b border-border px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2 pe-8">
+            <DialogTitle className="flex min-w-0 items-center gap-2 text-lg">
               <HeaderIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
               <span className="truncate">{title}</span>
             </DialogTitle>
@@ -76,24 +76,24 @@ export function SettingsDialogLayout<T extends string>({
         </DialogHeader>
 
         {bodyOverride ? (
-          <ScrollArea className="min-h-0 flex-1 bg-background" scrollFade>
-            <div className="p-5">{bodyOverride}</div>
+          <ScrollArea className="min-h-0 flex-1 bg-background">
+            <div className="p-4">{bodyOverride}</div>
           </ScrollArea>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
             <nav
               aria-label={`${title}导航`}
               data-testid="settings-sidebar-nav"
-              className="shrink-0 overflow-x-auto border-b border-border/70 bg-muted/30 px-3 py-2 md:w-48 md:overflow-y-auto md:border-b-0 md:border-e md:p-3"
+              className="shrink-0 overflow-x-auto border-b border-border bg-muted px-3 py-2 md:w-44 md:overflow-y-auto md:border-b-0 md:border-e md:p-3"
             >
               <div className="flex items-center gap-1 md:flex-col md:items-stretch md:gap-4">
                 {groups.map((group, groupIndex) => (
                   <div
                     key={group.title ?? groupIndex}
-                    className="flex items-center gap-1 md:flex-col md:items-stretch md:gap-0.5"
+                    className="flex items-center gap-1 md:flex-col md:items-stretch md:gap-1"
                   >
                     {group.title && (
-                      <span className="hidden px-2.5 pb-1 text-[11px] font-medium text-muted-foreground md:block">
+                      <span className="hidden px-2 pb-1 text-xs font-medium text-muted-foreground md:block">
                         {group.title}
                       </span>
                     )}
@@ -108,10 +108,10 @@ export function SettingsDialogLayout<T extends string>({
                           aria-current={active ? "page" : undefined}
                           onClick={() => onSelectSection(item.id)}
                           className={cn(
-                            "flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring md:w-full",
+                            "flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-sm font-medium outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring md:w-full",
                             active
-                              ? "bg-background text-foreground shadow-2xs ring-1 ring-border/80"
-                              : "text-muted-foreground hover:bg-background/60 hover:text-foreground",
+                              ? "border-border bg-background text-foreground"
+                              : "border-transparent text-muted-foreground hover:bg-background/60 hover:text-foreground",
                           )}
                         >
                           <span className="flex min-w-0 items-center gap-2">
@@ -136,8 +136,8 @@ export function SettingsDialogLayout<T extends string>({
             </nav>
 
             <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background">
-              <ScrollArea className="min-h-0 flex-1" scrollFade>
-                <div className="flex flex-col gap-5 p-5">
+              <ScrollArea className="min-h-0 flex-1">
+                <div className="flex flex-col gap-4 p-4">
                   {children}
                 </div>
               </ScrollArea>
@@ -146,7 +146,7 @@ export function SettingsDialogLayout<T extends string>({
         )}
 
         {footer && (
-          <DialogFooter className="shrink-0 flex-row items-center justify-end gap-2 border-t border-border/70 bg-background px-4 py-3 sm:px-5">
+          <DialogFooter className="shrink-0 flex-row items-center justify-end gap-2 border-t border-border bg-background px-4 py-3">
             {footer}
           </DialogFooter>
         )}

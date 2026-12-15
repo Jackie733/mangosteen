@@ -244,7 +244,7 @@ export function GlobalSettingsModal() {
       testId="global-settings-modal"
       title="全局设置"
       icon={Settings}
-      dialogClassName="sm:max-w-4xl"
+      dialogClassName="sm:max-w-3xl"
       groups={groups}
       activeSection={section}
       onSelectSection={setSection}
@@ -278,16 +278,16 @@ export function GlobalSettingsModal() {
       }
     >
       {section === "general" && (
-        <div className="divide-y divide-border/60 text-xs" data-testid="global-pane-general">
+        <div className="divide-y divide-border text-sm" data-testid="global-pane-general">
           {/* Theme */}
-          <section className="flex flex-wrap items-center justify-between gap-4 pb-3.5">
+          <section className="flex flex-wrap items-center justify-between gap-4 pb-3">
             <div className="flex min-w-0 items-center gap-2">
               {theme === "dark" ? (
                 <Moon aria-hidden="true" className="size-3.5 text-muted-foreground" />
               ) : (
                 <Sun aria-hidden="true" className="size-3.5 text-muted-foreground" />
               )}
-              <h4 className="font-semibold text-foreground">界面主题</h4>
+              <h4 className="font-medium text-foreground">界面主题</h4>
             </div>
             <SegmentedControl size="sm" role="radiogroup" aria-label="界面主题">
               {(
@@ -318,10 +318,10 @@ export function GlobalSettingsModal() {
           </section>
 
           {/* Desktop Notifications */}
-          <section className="flex items-center justify-between gap-4 py-3.5">
+          <section className="flex items-center justify-between gap-4 py-3">
             <div className="flex min-w-0 items-center gap-2">
               <Bell aria-hidden="true" className="size-3.5 text-muted-foreground" />
-              <Label htmlFor="global-desktop-notif" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+              <Label htmlFor="global-desktop-notif" className="cursor-pointer font-medium text-foreground text-sm">
                 后台桌面提醒
               </Label>
               {permissionBadge()}
@@ -335,15 +335,15 @@ export function GlobalSettingsModal() {
           </section>
 
           {/* Remote Webhook */}
-          <section className="flex flex-col gap-3 py-3.5" data-testid="global-webhook-section">
+          <section className="flex flex-col gap-3 py-3" data-testid="global-webhook-section">
             <div className="flex items-center justify-between gap-4">
               <div className="flex min-w-0 items-center gap-2">
                 <Webhook aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                <Label htmlFor="global-webhook-toggle" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+                <Label htmlFor="global-webhook-toggle" className="cursor-pointer font-medium text-foreground text-sm">
                   Webhook 推送
                 </Label>
               </div>
-              <div className="flex shrink-0 items-center gap-2.5">
+              <div className="flex shrink-0 items-center gap-2">
                 {webhookEnabled && (
                   <Button
                     type="button"
@@ -401,10 +401,10 @@ export function GlobalSettingsModal() {
           </section>
 
           {/* Default Output Language */}
-          <section className="flex flex-wrap items-center justify-between gap-4 py-3.5">
+          <section className="flex flex-wrap items-center justify-between gap-4 py-3">
             <div className="flex min-w-0 items-center gap-2">
               <Globe aria-hidden="true" className="size-3.5 text-muted-foreground" />
-              <Label htmlFor="global-output-lang" className="font-semibold text-foreground text-xs sm:text-xs">
+              <Label htmlFor="global-output-lang" className="font-medium text-foreground text-sm">
                 默认输出语言
               </Label>
             </div>
@@ -425,10 +425,10 @@ export function GlobalSettingsModal() {
           </section>
 
           {/* Worktree Terminal Security */}
-          <section className="flex items-center justify-between gap-4 pt-3.5" data-testid="global-terminal-section">
+          <section className="flex items-center justify-between gap-4 pt-3" data-testid="global-terminal-section">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <TerminalSquare aria-hidden="true" className="size-3.5 text-muted-foreground" />
-              <Label htmlFor="global-terminal-toggle" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+              <Label htmlFor="global-terminal-toggle" className="cursor-pointer font-medium text-foreground text-sm">
                 允许局域网访问交互终端
               </Label>
               {allowRemoteTerminal && (
@@ -460,12 +460,12 @@ export function GlobalSettingsModal() {
       )}
 
       {section === "workspace" && (
-        <div className="flex flex-col gap-4 text-xs" data-testid="global-pane-workspace">
+        <div className="flex flex-col gap-4 text-sm" data-testid="global-pane-workspace">
           {hub?.hubMode ? (
             hub.projects.length === 0 ? (
-              <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-10">
+              <Empty className="gap-3 rounded-xl bg-muted px-4 py-8">
                 <EmptyHeader className="gap-1">
-                  <EmptyTitle className="text-xs font-medium">尚未纳管项目</EmptyTitle>
+                  <EmptyTitle className="text-sm font-medium">尚未纳管项目</EmptyTitle>
                 </EmptyHeader>
                 <EmptyContent>
                   <Button
@@ -486,7 +486,7 @@ export function GlobalSettingsModal() {
               <>
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 tabular-nums">
-                    <span className="font-semibold text-foreground">{hub.projects.length} 个项目</span>
+                    <span className="font-medium text-foreground">{hub.projects.length} 个项目</span>
                     {hub.activeRuns.length > 0 && (
                       <Badge size="sm" variant="info">{hub.activeRuns.length} 运行中</Badge>
                     )}
@@ -504,15 +504,15 @@ export function GlobalSettingsModal() {
                     <span>添加项目</span>
                   </Button>
                 </div>
-                <div className="divide-y divide-border/60 border-y border-border/60">
+                <div className="divide-y divide-border border-y border-border">
                   {hub.projects.map((proj) => (
-                    <div key={proj.id} className="flex items-center justify-between gap-3 py-2.5">
+                    <div key={proj.id} className="flex items-center justify-between gap-3 py-3">
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-medium text-foreground">
+                        <div className="flex items-center gap-2 font-medium text-foreground">
                           <span className="truncate">{proj.name}</span>
                           {!proj.initialized && <Badge size="sm" variant="outline">未初始化</Badge>}
                         </div>
-                        <div className="truncate font-mono text-[11px] text-muted-foreground">{proj.root}</div>
+                        <div className="truncate font-mono text-xs text-muted-foreground">{proj.root}</div>
                       </div>
                       <Button
                         type="button"
@@ -532,9 +532,9 @@ export function GlobalSettingsModal() {
               </>
             )
           ) : (
-            <div className="flex items-center justify-between gap-3 rounded-xl bg-muted/40 px-3.5 py-3">
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-muted px-4 py-3">
               <div className="flex min-w-0 items-center gap-2">
-                <span className="font-semibold text-foreground">当前项目</span>
+                <span className="font-medium text-foreground">当前项目</span>
                 {(hub?.activeRuns.length ?? 0) > 0 && (
                   <Badge size="sm" variant="info" className="tabular-nums">
                     {hub?.activeRuns.length} 运行中

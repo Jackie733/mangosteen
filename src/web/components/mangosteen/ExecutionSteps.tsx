@@ -648,32 +648,32 @@ function ThinkingBlock({
           <button
             type="button"
             data-testid={`execution-step-toggle-${node.id}`}
-            className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
         {isLive ? (
           <Spinner className="size-3 shrink-0 text-brand" />
         ) : (
-          <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-brand/75" />
+          <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
         )}
-        <span className="shrink-0 font-medium text-foreground/80">
+        <span className="shrink-0 font-medium text-foreground">
           {isLive ? "思考中" : "思考"}
         </span>
         {durationText && (
-          <span className="shrink-0 font-mono text-[11px] text-muted-foreground/80 tabular-nums">
+          <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
             {durationText}
           </span>
         )}
         {!isOpen && preview && (
-          <span className="min-w-0 flex-1 truncate text-[11.5px] text-muted-foreground/75">
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
             · {preview}
           </span>
         )}
         <ChevronRight
           aria-hidden="true"
           className={cn(
-            "ms-auto size-3 shrink-0 text-muted-foreground/75 transition-transform duration-150",
+            "ms-auto size-3 shrink-0 text-muted-foreground transition-transform duration-150",
             isOpen && "rotate-90",
           )}
         />
@@ -687,14 +687,14 @@ function ThinkingBlock({
             setHasTopOverflow(e.currentTarget.scrollTop > 4);
           }}
           className={cn(
-            "ms-3.5 me-2 mt-1 mb-1.5 overflow-auto border-s-2 border-brand/35 ps-3 pe-1 py-1 text-xs leading-relaxed text-muted-foreground",
+            "ms-4 me-2 mt-1 mb-2 overflow-auto border-s-2 border-brand ps-3 pe-1 py-1 text-xs leading-relaxed text-muted-foreground",
             isLive ? "max-h-36" : "max-h-72",
             isLive && hasTopOverflow && "mgs-thinking-live-viewport",
           )}
         >
           <MarkdownContent
             content={node.text}
-            className="gap-1.5 text-[12px] leading-[1.6] text-muted-foreground"
+            className="gap-2 text-xs leading-relaxed text-muted-foreground"
           />
         </div>
       </CollapsiblePanel>
@@ -779,21 +779,21 @@ function StepRow({
   const rowContent = (
     <>
       <StepIcon step={step} />
-      <span className="shrink-0 text-[11px] font-medium text-muted-foreground">
+      <span className="shrink-0 text-xs font-medium text-muted-foreground">
         {categoryLabel}
       </span>
       <span
         className={cn(
-          "min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/88",
+          "min-w-0 flex-1 truncate font-mono text-xs text-foreground",
           step.status === "error" && "text-destructive-foreground",
         )}
         title={step.title}
       >
         {step.title}
       </span>
-      <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground/85">
+      <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
         {shape.kind === "patch" && (shape.additions > 0 || shape.deletions > 0) && (
-          <span className="font-mono text-[11px] tabular-nums">
+          <span className="font-mono text-xs tabular-nums">
             <span className="text-success-foreground">+{shape.additions}</span>{" "}
             <span className="text-destructive-foreground">-{shape.deletions}</span>
           </span>
@@ -802,7 +802,7 @@ function StepRow({
           <Badge
             size="sm"
             variant={shape.exitCode === 0 ? "success" : "error"}
-            className="h-4.5 px-1.5 font-mono text-[10.5px] tabular-nums"
+            className="h-5 px-2 font-mono text-xs tabular-nums"
           >
             exit {shape.exitCode}
           </Badge>
@@ -866,12 +866,12 @@ function StepRow({
           <CollapsiblePanel>
             <div
               data-testid={`execution-step-detail-${step.id}`}
-              className="ms-4 me-2 mt-1 mb-1.5 min-w-0 overflow-hidden rounded-e-lg border-s-2 border-border bg-background/85"
+              className="ms-4 me-2 mt-1 mb-2 min-w-0 overflow-hidden rounded-e-lg border-s-2 border-border bg-background"
             >
               {shape.kind === "command" ? (
-                <div className="divide-y divide-border/50">
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 font-mono text-[11px]">
-                    <span className="min-w-0 flex-1 truncate text-foreground/90" title={shape.command}>
+                <div className="divide-y divide-border">
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 font-mono text-xs">
+                    <span className="min-w-0 flex-1 truncate text-foreground" title={shape.command}>
                       $ {shape.command}
                     </span>
                     <div className="flex shrink-0 items-center gap-1">
@@ -879,7 +879,7 @@ function StepRow({
                       {shape.exitCode !== null && (
                         <span
                           className={cn(
-                            "shrink-0 text-[11px] tabular-nums",
+                            "shrink-0 text-xs tabular-nums",
                             shape.exitCode === 0 ? "text-success-foreground" : "text-destructive-foreground",
                           )}
                         >
@@ -889,21 +889,21 @@ function StepRow({
                     </div>
                   </div>
                   {step.output?.trim() && (
-                    <div className="p-2.5">
-                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <div className="p-3">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-xs text-muted-foreground">
                         <span>
                           {shape.truncated && !showFullOutput
                             ? `最近 5 / ${shape.totalOutputLines} 行`
                             : `${shape.totalOutputLines} 行`}
                         </span>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-2">
                           {shape.truncated && !showFullOutput && (
                             <Button
                               type="button"
                               size="xs"
                               variant="link"
                               onClick={() => setShowFullOutput(true)}
-                              className="h-auto p-0 text-[11px] text-brand"
+                              className="h-auto p-0 text-xs text-brand"
                             >
                               展开全部
                             </Button>
@@ -911,15 +911,15 @@ function StepRow({
                           <CopyIconButton text={step.output.trim()} label="复制输出" />
                         </div>
                       </div>
-                      <pre className="max-h-56 overflow-auto font-mono text-[11px] leading-relaxed text-foreground/85 whitespace-pre-wrap break-all">
+                      <pre className="max-h-56 overflow-auto font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
                         {showFullOutput || !shape.truncated ? step.output.trim() : shape.tailLines.join("\n")}
                       </pre>
                     </div>
                   )}
                 </div>
               ) : shape.kind === "patch" ? (
-                <div className="divide-y divide-border/50">
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
+                <div className="divide-y divide-border">
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                     {shape.filePath ? (
                       <button
                         type="button"
@@ -932,36 +932,36 @@ function StepRow({
                     ) : (
                       <span className="font-mono text-muted-foreground">补丁改动</span>
                     )}
-                    <span className="shrink-0 font-mono text-[11px] tabular-nums">
+                    <span className="shrink-0 font-mono text-xs tabular-nums">
                       <span className="text-success-foreground">+{shape.additions}</span>{" "}
                       <span className="text-destructive-foreground">-{shape.deletions}</span>
                     </span>
                   </div>
                   {shape.diffLines.length > 0 && (
-                    <div className="max-h-60 overflow-auto font-mono text-[11px] leading-relaxed">
+                    <div className="max-h-60 overflow-auto font-mono text-xs leading-relaxed">
                       {shape.diffLines.map((line, i) => (
                         <div
                           key={i}
                           className={cn(
-                            "px-2.5 whitespace-pre-wrap break-all",
+                            "px-3 whitespace-pre-wrap break-all",
                             line.kind === "add"
                               ? "bg-success/10 text-success-foreground"
                               : line.kind === "del"
                                 ? "bg-destructive/10 text-destructive-foreground"
                                 : line.kind === "hunk"
-                                  ? "bg-muted/50 text-muted-foreground"
-                                  : "text-foreground/75",
+                                  ? "bg-muted text-muted-foreground"
+                                  : "text-foreground",
                           )}
                         >
                           {line.text || " "}
                         </div>
                       ))}
                       {shape.truncated && (
-                        <div className="border-t border-border/50 px-2.5 py-1 text-[11px] text-muted-foreground">
+                        <div className="border-t border-border px-3 py-1 text-xs text-muted-foreground">
                           <button
                             type="button"
                             onClick={() => openFileInPanel(shape.filePath)}
-                            className="console-link font-sans text-[11px]"
+                            className="console-link font-sans text-xs"
                           >
                             查看完整 Diff
                           </button>
@@ -971,8 +971,8 @@ function StepRow({
                   )}
                 </div>
               ) : shape.kind === "write" ? (
-                <div className="divide-y divide-border/50">
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
+                <div className="divide-y divide-border">
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                     {shape.filePath ? (
                       <button
                         type="button"
@@ -986,22 +986,22 @@ function StepRow({
                       <span className="font-mono text-muted-foreground">写入文件</span>
                     )}
                     {shape.lineCount !== undefined && (
-                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                      <span className="shrink-0 font-mono text-xs text-muted-foreground">
                         {shape.lineCount} 行
                       </span>
                     )}
                   </div>
                   {(shape.preview || step.output?.trim()) && (
-                    <pre className="max-h-48 overflow-auto p-2.5 font-mono text-[11px] leading-relaxed text-foreground/85 whitespace-pre-wrap break-all">
+                    <pre className="max-h-48 overflow-auto p-3 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
                       {shape.preview || step.output?.trim()}
                     </pre>
                   )}
                 </div>
               ) : shape.kind === "plan" ? (
-                <div className="flex flex-col gap-1 p-2.5 text-xs">
+                <div className="flex flex-col gap-1 p-3 text-xs">
                   {shape.items.map((item, idx) => (
                     <div key={idx} className="flex items-start gap-2">
-                      <span className="mt-0.5 shrink-0 font-mono text-[11px] text-muted-foreground">
+                      <span className="mt-0.5 shrink-0 font-mono text-xs text-muted-foreground">
                         {item.status === "done"
                           ? "✓"
                           : item.status === "in_progress"
@@ -1016,7 +1016,7 @@ function StepRow({
                             ? "text-muted-foreground line-through"
                             : item.status === "in_progress"
                               ? "font-medium text-foreground"
-                              : "text-foreground/85"
+                              : "text-foreground"
                         }
                       >
                         {item.label}
@@ -1025,10 +1025,10 @@ function StepRow({
                   ))}
                 </div>
               ) : (
-                <div className="divide-y divide-border/50">
+                <div className="divide-y divide-border">
                   {step.detail?.trim() && (
-                    <div className="p-2.5">
-                      <div className="mb-1 flex items-center justify-between text-[11px] font-medium uppercase tracking-wide text-muted-foreground/80">
+                    <div className="p-3">
+                      <div className="mb-1 flex items-center justify-between text-xs font-medium uppercase tracking-wide text-muted-foreground">
                         <span>输入</span>
                         {step.filesTouched?.[0] && (
                           <button
@@ -1040,18 +1040,18 @@ function StepRow({
                           </button>
                         )}
                       </div>
-                      <pre className="max-h-44 overflow-auto font-mono text-[11px] leading-relaxed text-foreground/85 whitespace-pre-wrap break-all">
+                      <pre className="max-h-44 overflow-auto font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
                         {step.detail.trim()}
                       </pre>
                     </div>
                   )}
                   {step.output?.trim() && (
-                    <div className="p-2.5">
-                      <div className="mb-1 flex items-center justify-between text-[11px] font-medium uppercase tracking-wide text-muted-foreground/80">
+                    <div className="p-3">
+                      <div className="mb-1 flex items-center justify-between text-xs font-medium uppercase tracking-wide text-muted-foreground">
                         <span>输出</span>
                         <CopyIconButton text={step.output.trim()} label="复制输出" />
                       </div>
-                      <pre className="max-h-56 overflow-auto font-mono text-[11px] leading-relaxed text-foreground/85 whitespace-pre-wrap break-all">
+                      <pre className="max-h-56 overflow-auto font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
                         {step.output.trim()}
                       </pre>
                     </div>
@@ -1116,13 +1116,13 @@ function ExploreGroupRow({
         ) : (
           <Layers aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/85" />
         )}
-        <span className="shrink-0 font-medium text-foreground/80">{summaryLabel}</span>
+        <span className="shrink-0 font-medium text-foreground">{summaryLabel}</span>
         {runningStep && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
             {runningStep.title}
           </span>
         )}
-        <span className="ms-auto flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground/80">
+        <span className="ms-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
           {durationLabel && <span className="font-mono tabular-nums">{durationLabel}</span>}
           <ChevronRight
             aria-hidden="true"
@@ -1134,7 +1134,7 @@ function ExploreGroupRow({
         </span>
       </CollapsibleTrigger>
       <CollapsiblePanel>
-        <div className="ms-3.5 mt-0.5 mb-1 flex flex-col gap-0.5 border-s border-border/70 ps-2">
+        <div className="ms-4 mt-1 mb-1 flex flex-col gap-1 border-s border-border ps-2">
           {node.steps.map((step) => (
             <StepRow
               key={step.id}
@@ -1277,26 +1277,26 @@ export function ExecutionSteps({
         setExpanded(next);
       }}
       data-testid={live ? "live-execution-steps" : "message-execution-steps"}
-      className="mb-3 min-w-0 overflow-hidden rounded-xl border border-border/55 bg-muted/30"
+      className="mb-3 min-w-0 overflow-hidden rounded-xl border border-border bg-muted"
     >
       <CollapsibleTrigger
         render={
           <button
             type="button"
             data-testid={live ? "live-execution-steps-trigger" : "message-execution-steps-trigger"}
-            className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
-        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="flex min-w-0 flex-1 items-center gap-2">
           {expanded ? (
             <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
           ) : (
             <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
           )}
-          <span className="min-w-0 truncate font-medium text-foreground/85">{headerText}</span>
+          <span className="min-w-0 truncate font-medium text-foreground">{headerText}</span>
           {errorCount > 0 && (
-            <Badge size="sm" variant="error" className="h-4.5 shrink-0 px-1.5 text-[10.5px]">
+            <Badge size="sm" variant="error" className="h-5 shrink-0 px-2 text-xs">
               {errorCount} 失败
             </Badge>
           )}
@@ -1304,15 +1304,15 @@ export function ExecutionSteps({
       </CollapsibleTrigger>
 
       <CollapsiblePanel>
-        <div className="min-w-0 border-t border-border/50 px-1.5 py-1.5">
+        <div className="min-w-0 border-t border-border p-2">
           {loading ? (
-            <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-muted-foreground">
+            <div className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
               <Spinner className="size-3" />
               <span>加载中…</span>
             </div>
           ) : timelineNodes.length === 0 ? (
             live ? (
-              <div className="flex items-center gap-1.5 px-2 py-1 text-xs text-muted-foreground">
+              <div className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
                 <Spinner className="size-3 text-brand" />
                 <span>等待响应…</span>
               </div>
@@ -1320,7 +1320,7 @@ export function ExecutionSteps({
               <div className="px-2 py-1 text-xs text-muted-foreground">无明细</div>
             )
           ) : (
-            <div className="flex min-w-0 flex-col gap-0.5">
+            <div className="flex min-w-0 flex-col gap-1">
               {hiddenCount > 0 && (
                 <Button
                   type="button"
@@ -1328,7 +1328,7 @@ export function ExecutionSteps({
                   variant="ghost"
                   data-testid="execution-steps-show-all"
                   onClick={() => setShowAll(true)}
-                  className="w-full justify-start text-[11px] font-normal text-muted-foreground"
+                  className="w-full justify-start text-xs font-normal text-muted-foreground"
                 >
                   <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
                   <span>展开更早 {hiddenCount} 项</span>
@@ -1341,7 +1341,7 @@ export function ExecutionSteps({
                   variant="ghost"
                   data-testid="execution-steps-show-recent"
                   onClick={() => setShowAll(false)}
-                  className="w-full justify-start text-[11px] font-normal text-muted-foreground"
+                  className="w-full justify-start text-xs font-normal text-muted-foreground"
                 >
                   <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
                   <span>仅显示最近 {COMPACT_VISIBLE_NODES} 项</span>
@@ -1363,7 +1363,7 @@ export function ExecutionSteps({
                     <div
                       key={node.id}
                       data-testid={`execution-commentary-${node.id}`}
-                      className="mx-2 my-1 border-s border-border/75 ps-2.5 text-[12px] leading-relaxed text-muted-foreground"
+                      className="mx-2 my-1 border-s border-border ps-3 text-xs leading-relaxed text-muted-foreground"
                     >
                       {node.text}
                     </div>

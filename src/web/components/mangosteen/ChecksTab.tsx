@@ -106,14 +106,14 @@ export function ChecksTab({
   const failedCount = results.filter((r) => !r.passed && !r.skipped && !r.cancelled && r.outcome !== "cancelled").length;
 
   return (
-    <div className="flex flex-col gap-5 text-xs">
-      {/* Section 1: Project Checks (flat hairline-divided list) */}
+    <div className="flex flex-col gap-6 text-xs">
+      {/* Section 1: Project Checks */}
       <section className="flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <h3 className="text-xs font-semibold text-foreground">Checks</h3>
+            <h3 className="text-sm font-semibold text-foreground">Checks</h3>
             {results.length > 0 && (
-              <span className="text-[11px] text-muted-foreground tabular-nums">
+              <span className="text-xs text-muted-foreground tabular-nums">
                 {failedCount > 0 ? `${failedCount} 失败` : `${passedCount}/${results.length} 通过`}
               </span>
             )}
@@ -140,7 +140,7 @@ export function ChecksTab({
                 <AlertDescription>检查结果已过期</AlertDescription>
               </Alert>
             )}
-            <div className="divide-y divide-border/50">
+            <div className="divide-y divide-border">
               {results.map((r) => {
                 const isOpen = openCheckLogId === r.id;
                 const isCancelled = r.cancelled || r.outcome === "cancelled";
@@ -156,7 +156,7 @@ export function ChecksTab({
                       render={
                         <button
                           type="button"
-                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1.5 -mx-2 text-left transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-2 -mx-2 text-left transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                         />
                       }
                     >
@@ -166,11 +166,11 @@ export function ChecksTab({
                         ) : isCancelled ? (
                           <Square aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                         ) : r.passed ? (
-                          <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0 text-success" />
+                          <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
                         ) : (
                           <XCircle aria-hidden="true" className="size-3.5 shrink-0 text-destructive" />
                         )}
-                        <span className="shrink-0 text-foreground">{r.name}</span>
+                        <span className="shrink-0 text-sm text-foreground">{r.name}</span>
                         {r.skipped && (
                           <Badge size="sm" variant="secondary" className="shrink-0 font-normal">
                             已跳过
@@ -181,11 +181,11 @@ export function ChecksTab({
                             已取消
                           </Badge>
                         )}
-                        <span className="truncate font-mono text-[11px] font-normal text-muted-foreground">
+                        <span className="truncate font-mono text-xs font-normal text-muted-foreground">
                           {r.command}
                         </span>
                       </div>
-                      <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
                         <span className="tabular-nums">
                           {r.skipped
                             ? (r.skipReason ?? "未命中路径")
@@ -204,19 +204,18 @@ export function ChecksTab({
                     </CollapsibleTrigger>
 
                     <CollapsiblePanel>
-                      <div className="mt-1.5 mb-1.5 overflow-hidden rounded-e-lg border-s-2 border-border bg-muted/40">
-                        <div className="flex items-center justify-end px-2.5 pt-1.5 pb-1">
+                      <div className="my-2 overflow-hidden rounded-lg border border-border bg-surface">
+                        <div className="flex items-center justify-end px-2 pt-2 pb-1">
                           <Button
                             type="button"
                             size="xs"
                             variant="ghost"
                             aria-label={`复制 ${r.name} 日志`}
                             onClick={() => void handleCopyCheckLog(r.id, logContent)}
-                            className="h-5 px-1.5 text-[11px]"
                           >
                             {copiedLogId === r.id ? (
                               <>
-                                <Check aria-hidden="true" className="size-3 text-success-foreground" />
+                                <Check aria-hidden="true" className="size-3 text-brand" />
                                 <span>已复制</span>
                               </>
                             ) : (
@@ -228,13 +227,13 @@ export function ChecksTab({
                           </Button>
                         </div>
                         {loadingLogId === r.id ? (
-                          <div className="flex items-center gap-2 px-2.5 pb-2.5 text-[11px] text-muted-foreground">
+                          <div className="flex items-center gap-2 px-3 pb-3 text-xs text-muted-foreground">
                             <Spinner className="size-3" />
                             <span>加载中…</span>
                           </div>
                         ) : (
                           <ScrollArea className="h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
-                            <pre className="px-2.5 pb-2.5 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-foreground/90">
+                            <pre className="px-3 pb-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
                               {logContent}
                             </pre>
                           </ScrollArea>
@@ -247,7 +246,7 @@ export function ChecksTab({
             </div>
           </div>
         ) : (
-          <Empty className="gap-2.5 rounded-xl bg-muted/30 px-4 py-6">
+          <Empty className="gap-3 rounded-xl bg-muted px-4 py-6">
             <EmptyHeader className="gap-1">
               <EmptyTitle className="text-xs font-medium text-foreground">
                 {checksConfigured ? "暂无记录" : "未配置"}
@@ -270,8 +269,8 @@ export function ChecksTab({
       {/* Section 2: Manual Code Review (flat section, preserving testid) */}
       <section className="flex flex-col gap-3" data-testid="manual-review-card">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <h3 className="text-xs font-semibold text-foreground">代码审查</h3>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h3 className="text-sm font-semibold text-foreground">代码审查</h3>
             {state.latestReview && (
               <Badge
                 size="sm"
@@ -325,7 +324,7 @@ export function ChecksTab({
         )}
 
         {state.latestReview?.summary && (
-          <p className="line-clamp-2 border-s-2 border-border ps-2.5 text-[11px] leading-relaxed text-muted-foreground">
+          <p className="line-clamp-2 border-s-2 border-border ps-3 text-xs leading-relaxed text-muted-foreground">
             {state.latestReview.summary}
           </p>
         )}
@@ -333,18 +332,18 @@ export function ChecksTab({
 
       <Separator />
 
-      {/* Section 3: Sandbox Preview (flat row) */}
+      {/* Section 3: Sandbox Preview */}
       <section className="flex items-center justify-between gap-3">
-        <div className="min-w-0 flex flex-col gap-0.5">
-          <h3 className="text-xs font-semibold text-foreground">沙箱预览</h3>
+        <div className="min-w-0 flex flex-col gap-1">
+          <h3 className="text-sm font-semibold text-foreground">沙箱预览</h3>
           {previewCommand && (
-            <div className="truncate font-mono text-[11px] text-muted-foreground" title={previewCommand}>
+            <div className="truncate font-mono text-xs text-muted-foreground" title={previewCommand}>
               {previewCommand}
             </div>
           )}
         </div>
         {preview.state === "running" ? (
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-2">
             {preview.url && (
               <Button
                 size="xs"

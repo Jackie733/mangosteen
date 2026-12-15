@@ -49,9 +49,9 @@ function PasteBlockCard({
       open={expanded}
       onOpenChange={onToggle}
       data-testid="paste-block-card"
-      className="rounded-lg bg-muted/55 px-2.5 py-1.5 text-xs"
+      className="rounded-lg bg-muted px-3 py-2 text-xs"
     >
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-2">
         {block.kind === "code" ? (
           <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         ) : (
@@ -61,16 +61,16 @@ function PasteBlockCard({
           render={
             <button
               type="button"
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-sm"
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-sm"
               title={expanded ? "收起粘贴内容" : "展开查看粘贴内容"}
             />
           }
         >
-          <span className="shrink-0 font-medium text-foreground/90">
+          <span className="shrink-0 font-medium text-foreground">
             {block.kind === "code" ? "粘贴代码" : "粘贴文本"} · {block.lineCount} 行
           </span>
           {!expanded && firstLine && (
-            <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+            <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
               {firstLine}
             </span>
           )}
@@ -94,7 +94,7 @@ function PasteBlockCard({
         </Button>
       </div>
       <CollapsiblePanel>
-        <pre className="mt-1.5 max-h-44 overflow-auto rounded-md bg-background/80 p-2 font-mono text-[11px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
+        <pre className="mt-2 max-h-44 overflow-auto rounded-md bg-background p-2 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
           {block.text}
         </pre>
       </CollapsiblePanel>
@@ -120,10 +120,10 @@ function PlanQuoteCard({
       open={expanded}
       onOpenChange={onToggle}
       data-testid="plan-quote-card"
-      className="rounded-lg border-s-2 border-s-brand/60 bg-muted/55 px-2.5 py-2 text-xs"
+      className="rounded-lg border-s-2 border-s-brand bg-muted px-3 py-2 text-xs"
     >
-      <div className="flex items-center gap-1.5">
-        <Quote aria-hidden="true" className="size-3.5 shrink-0 text-brand/80" />
+      <div className="flex items-center gap-2">
+        <Quote aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
         <CollapsibleTrigger
           render={
             <button
@@ -133,7 +133,7 @@ function PlanQuoteCard({
             />
           }
         >
-          <span className="shrink-0 font-medium text-foreground/90">
+          <span className="shrink-0 font-medium text-foreground">
             plan.md · 引用 {index + 1}
           </span>
           <ChevronDown
@@ -156,12 +156,12 @@ function PlanQuoteCard({
         </Button>
       </div>
       {!expanded && (
-        <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-foreground/80">
+        <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-muted-foreground">
           {quote.text}
         </div>
       )}
       <CollapsiblePanel>
-        <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words text-foreground/90">
+        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words text-foreground">
           {quote.text}
         </pre>
       </CollapsiblePanel>
@@ -213,16 +213,16 @@ export function ElicitationCard({
     <Alert variant="info" data-testid={`elicitation-card-${item.elicitationId}`} className="min-w-0 overflow-hidden text-xs">
       <HelpCircle aria-hidden="true" />
       <AlertTitle className="break-words">{item.message || "需要确认"}</AlertTitle>
-      <AlertDescription className="min-w-0 gap-2.5 text-foreground">
+      <AlertDescription className="min-w-0 gap-3 text-foreground">
         {item.fields.map((field) => {
           const inputId = `${idPrefix}-${field.key}`;
           return (
             <div key={field.key} className="flex min-w-0 flex-col gap-1">
-              <Label htmlFor={field.options?.length ? undefined : inputId} className="break-words text-xs text-foreground/90">
+              <Label htmlFor={field.options?.length ? undefined : inputId} className="break-words text-xs text-foreground">
                 {field.title}
               </Label>
               {field.options && field.options.length > 0 ? (
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-2">
                   {field.options.map((opt) => (
                     <Button
                       key={opt.value}
@@ -247,7 +247,7 @@ export function ElicitationCard({
             </div>
           );
         })}
-        <div className="flex gap-1.5">
+        <div className="flex gap-2">
           <Button
             size="xs"
             disabled={busyAction !== null}
@@ -347,17 +347,17 @@ export function ComposerDock({
 
       {queuedTurns.length > 0 && (
         <div
-          className="divide-y divide-border/50 overflow-hidden rounded-lg bg-muted/45"
+          className="divide-y divide-border overflow-hidden rounded-lg bg-muted"
           data-testid="queued-turns-bar"
           aria-label="待发队列"
         >
           {queuedTurns.map((q) => (
             <div
               key={q.id}
-              className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+              className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
             >
               <ListPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate text-foreground/90">{q.text}</span>
+              <span className="min-w-0 flex-1 truncate text-foreground">{q.text}</span>
               <div className="flex shrink-0 items-center gap-1">
                 {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
                   <Button
@@ -388,7 +388,7 @@ export function ComposerDock({
       )}
 
       {planQuotes.length > 0 && (
-        <div className="flex flex-col gap-1.5" data-testid="plan-quotes">
+        <div className="flex flex-col gap-2" data-testid="plan-quotes">
           {planQuotes.map((quote, index) => (
             <PlanQuoteCard
               key={quote.id}
@@ -410,7 +410,7 @@ export function ComposerDock({
       )}
 
       {pasteBlocks.length > 0 && (
-        <div className="flex flex-col gap-1.5" data-testid="paste-blocks">
+        <div className="flex flex-col gap-2" data-testid="paste-blocks">
           {pasteBlocks.map((block) => (
             <PasteBlockCard
               key={block.id}
@@ -431,7 +431,7 @@ export function ComposerDock({
       )}
 
       {(skillName || mentions.length > 0 || attachments.length > 0) && (
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-2">
           {skillName && (
             <Badge variant="info" size="sm" className="gap-1">
               <Sparkles aria-hidden="true" className="size-3" />

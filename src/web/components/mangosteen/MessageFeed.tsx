@@ -85,11 +85,11 @@ function CopyMessageButton({
       onClick={() => void handleCopy()}
       className={cn(
         "text-muted-foreground hover:text-foreground",
-        showLabel ? "h-6 gap-1 px-1.5 text-[11px]" : "size-6",
+        showLabel ? "h-6 gap-1 px-2 text-xs" : "size-6",
       )}
     >
       {copied ? (
-        <Check aria-hidden="true" className="size-3.5 text-success-foreground" />
+        <Check aria-hidden="true" className="size-3.5 text-brand" />
       ) : (
         <Copy aria-hidden="true" className="size-3.5" />
       )}
@@ -106,13 +106,13 @@ function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string 
       open={expanded}
       onOpenChange={setExpanded}
       data-testid="msg-paste-block"
-      className="my-1.5 rounded-lg bg-background/70 px-2.5 py-1.5 text-xs"
+      className="my-2 rounded-lg border border-border bg-background px-3 py-2 text-xs"
     >
       <CollapsibleTrigger
         render={
           <button
             type="button"
-            className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-sm"
+            className="flex w-full min-w-0 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded"
           />
         }
       >
@@ -121,11 +121,11 @@ function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string 
         ) : (
           <ClipboardType aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
         )}
-        <span className="shrink-0 font-medium text-foreground/90">
+        <span className="shrink-0 font-medium text-foreground">
           {block.kind === "code" ? "粘贴代码" : "粘贴文本"} · {block.lineCount} 行
         </span>
         {!expanded && firstLine && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
             {firstLine}
           </span>
         )}
@@ -138,8 +138,8 @@ function FoldedPasteChip({ block, text }: { block: TaskPasteBlock; text: string 
         />
       </CollapsibleTrigger>
       <CollapsiblePanel>
-        <ScrollArea className="mt-1.5 h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
-          <pre className="rounded-md bg-muted/50 p-2 font-mono text-[11.5px] leading-relaxed text-foreground/90 whitespace-pre-wrap break-all">
+        <ScrollArea className="mt-2 h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
+          <pre className="rounded-md bg-surface p-2 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
             {text}
           </pre>
         </ScrollArea>
@@ -212,7 +212,7 @@ function LiveRunStream({
       <div className="mb-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <Spinner className="size-3.5 text-brand" />
         <span className="font-medium text-foreground">{actionLabel}</span>
-        <span className="font-mono text-[11px]">
+        <span className="font-mono text-xs">
           {run.harness}/{run.effectiveModel || run.model}
         </span>
         <span className="tabular-nums">{elapsedSec}s</span>
@@ -389,7 +389,7 @@ export function MessageFeed({
             const hasBubbleContent = Boolean(hasBadges || msg.text || hasMentions || fileAttachments.length > 0);
             return (
               <div key={msg.id} className="group/msg flex justify-end" data-testid={`msg-user-${msg.id}`}>
-                <div className="flex max-w-[85%] flex-col items-end gap-1.5">
+                <div className="flex max-w-[85%] flex-col items-end gap-2">
                   {imageAttachments.length > 0 && (
                     <AttachmentPreview
                       attachments={imageAttachments}
@@ -398,9 +398,9 @@ export function MessageFeed({
                     />
                   )}
                   {hasBubbleContent && (
-                    <div className="rounded-2xl border border-border/50 bg-muted/75 px-4 py-2.5 text-[14px] leading-[1.68] text-foreground">
+                    <div className="rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground">
                       {hasBadges && (
-                        <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+                        <div className="mb-2 flex flex-wrap items-center gap-2">
                           {msg.slashCommand && (
                             <Badge size="sm" variant="secondary">
                               /{msg.slashCommand}
@@ -420,9 +420,9 @@ export function MessageFeed({
                       )}
                       {msg.text && <UserMessageContent text={msg.text} pasteBlocks={msg.pasteBlocks} />}
                       {(hasMentions || fileAttachments.length > 0) && (
-                        <div className={cn("flex flex-col gap-1.5", (msg.text || hasBadges) && "mt-2")}>
+                        <div className={cn("flex flex-col gap-2", (msg.text || hasBadges) && "mt-2")}>
                           {hasMentions && (
-                            <div className="flex flex-wrap gap-1.5">
+                            <div className="flex flex-wrap gap-2">
                               {msg.mentions!.map((m) => (
                                 <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="outline" size="sm" className="font-mono">
                                   <FileCode2 aria-hidden="true" className="size-3" />
@@ -480,28 +480,28 @@ export function MessageFeed({
             const rev = msg.reviewReport;
             const toneClass =
               rev.verdict === "block"
-                ? "border-s-destructive bg-destructive/4"
+                ? "before:bg-destructive"
                 : rev.verdict === "concern"
-                  ? "border-s-warning bg-warning/4"
-                  : "border-s-success bg-success/4";
+                  ? "before:bg-foreground"
+                  : "before:bg-brand";
             return (
               <section
                 key={msg.id}
                 data-testid={`msg-reviewer-${msg.id}`}
                 className={cn(
-                  "group/msg flex flex-col gap-3 rounded-xl border border-border/55 border-s-2 px-4 py-3.5",
+                  "group/msg relative flex flex-col gap-3 overflow-hidden rounded-xl border border-border bg-surface p-4 before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-0.5",
                   toneClass,
                 )}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs">
-                    <ShieldAlert aria-hidden="true" className="size-4 text-foreground/80" />
+                    <ShieldAlert aria-hidden="true" className="size-4 text-foreground" />
                     <span className="font-semibold text-foreground">代码审查</span>
-                    <span className="font-mono text-[11px] text-muted-foreground">
+                    <span className="font-mono text-xs text-muted-foreground">
                       {rev.reviewerHarness}/{rev.reviewerModel}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2">
                     <Badge
                       size="sm"
                       variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
@@ -580,7 +580,7 @@ export function MessageFeed({
                 {checksTitle && <AlertTitle>{checksTitle}</AlertTitle>}
                 <AlertDescription className={!snap ? "text-foreground" : undefined}>
                   {snap ? (
-                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                    <div className="flex flex-wrap gap-2 pt-1">
                       {snap.results.map((r) => (
                         <Badge
                           key={r.id}
@@ -639,18 +639,18 @@ export function MessageFeed({
                 <div
                   data-testid={`msg-status-${runRecord!.status}`}
                   className={cn(
-                    "rounded-xl border px-3.5 py-2.5",
+                    "rounded-xl border p-3",
                     isFailed
-                      ? "border-destructive/30 bg-destructive/4"
-                      : "border-border/70 bg-muted/35",
+                      ? "border-destructive/30 bg-destructive/10"
+                      : "border-border bg-surface",
                   )}
                 >
-                  <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
-                    <span className="inline-flex items-center gap-1.5 font-medium">
+                  <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-2 font-medium">
                       {isFailed ? (
                         <>
                           <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
-                          <span className="text-destructive-foreground">运行失败</span>
+                          <span className="text-destructive">运行失败</span>
                         </>
                       ) : (
                         <>
@@ -674,7 +674,6 @@ export function MessageFeed({
                               : "重试"
                         }
                         onClick={() => void onRetryAssistant(msg, prevUserMsg!, runRecord)}
-                        className="h-6 px-2 text-[11px]"
                       >
                         <RotateCcw aria-hidden="true" className="size-3" />
                         <span>重试</span>
@@ -760,23 +759,23 @@ export function MessageFeed({
                     type="button"
                     onClick={() => showRightPanelTab("runs")}
                     title="在右侧 Runs 面板查看执行详情"
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground/85 transition-colors hover:bg-accent/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   >
                     <span className="font-mono">
                       {msg.harness}/{msg.effectiveModel || msg.model}
                     </span>
                     {msg.modelFallback && (
-                      <Badge size="sm" variant="warning" className="h-4 px-1 text-[10px]">
+                      <Badge size="sm" variant="warning">
                         降级
                       </Badge>
                     )}
                     {runRecord && runRecord.durationMs > 0 && (
-                      <span className="font-mono tabular-nums opacity-80">
+                      <span className="font-mono tabular-nums">
                         · {(runRecord.durationMs / 1000).toFixed(1)}s
                       </span>
                     )}
                     {runRecord?.usage?.totalTokens ? (
-                      <span className="font-mono tabular-nums opacity-80">
+                      <span className="font-mono tabular-nums">
                         · {formatCompactTokens(runRecord.usage.totalTokens)} tok
                       </span>
                     ) : null}
@@ -807,7 +806,7 @@ export function MessageFeed({
             aria-label="滚动到底部"
             data-testid="scroll-to-bottom-btn"
             onClick={handleScrollToBottomClick}
-            className="pointer-events-auto rounded-full shadow-md backdrop-blur before:rounded-full"
+            className="pointer-events-auto rounded-full bg-background"
           >
             <ArrowDown aria-hidden="true" className="size-4" />
           </Button>

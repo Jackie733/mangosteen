@@ -23,13 +23,13 @@ export function ProjectDirectoryBrowser({
 
   return (
     <div
-      className="overflow-hidden rounded-xl border border-border/80 bg-background"
+      className="overflow-hidden rounded-xl border border-border bg-background"
       data-testid="fs-browse-list"
     >
       {dirData ? (
         <>
           {showStatusBar && (
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 bg-muted/30 px-3 py-1.5">
+            <div className="flex flex-wrap items-center gap-2 border-b border-border bg-muted px-3 py-2">
               {dirData.isGitRepo && (
                 <Badge variant="success" size="sm">
                   <GitBranch aria-hidden="true" className="size-3" />
@@ -48,7 +48,7 @@ export function ProjectDirectoryBrowser({
             overscrollContain
           >
             {loading ? (
-              <div className="flex items-center justify-center gap-2 p-5 text-xs text-muted-foreground">
+              <div className="flex items-center justify-center gap-2 p-4 text-xs text-muted-foreground">
                 <Spinner className="size-3.5" />
                 <span>加载中…</span>
               </div>
@@ -61,11 +61,11 @@ export function ProjectDirectoryBrowser({
                 </EmptyHeader>
               </Empty>
             ) : (
-              <div className="divide-y divide-border/50">
+              <div className="divide-y divide-border">
                 {dirData.entries.map((entry) => (
                   <div
                     key={entry.path}
-                    className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs transition-colors hover:bg-accent/50"
+                    className="flex items-center justify-between gap-2 px-3 py-2 text-xs transition-colors hover:bg-accent"
                   >
                     <button
                       type="button"
@@ -74,13 +74,13 @@ export function ProjectDirectoryBrowser({
                       className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60"
                     >
                       {entry.isGitRepo ? (
-                        <FolderGit2 aria-hidden="true" className="size-4 shrink-0 text-success" />
+                        <FolderGit2 aria-hidden="true" className="size-4 shrink-0 text-brand" />
                       ) : (
                         <Folder aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
                       )}
                       <span className="truncate text-foreground">{entry.name}</span>
                     </button>
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-2">
                       {entry.mangosteenInitialized && <Badge variant="info" size="sm">mgs</Badge>}
                       {entry.isGitRepo && (
                         <Button

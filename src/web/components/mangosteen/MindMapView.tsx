@@ -20,23 +20,15 @@ import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog.tsx
 import { ScrollArea } from "../ui/scroll-area.tsx";
 
 const BRANCH_COLORS = [
-  "#7a2264", // Mangosteen plum
-  "#2563eb", // Blue
-  "#059669", // Emerald
-  "#d97706", // Amber
-  "#0891b2", // Cyan
-  "#7c3aed", // Violet
-  "#dc2626", // Red
+  "var(--token-accent)",
+  "var(--token-ink)",
+  "var(--token-danger)",
 ];
 
 const DARK_BRANCH_COLORS = [
-  "#dc84c8",
-  "#60a5fa",
-  "#34d399",
-  "#fbbf24",
-  "#22d3ee",
-  "#a78bfa",
-  "#f87171",
+  "var(--token-accent)",
+  "var(--token-ink)",
+  "var(--token-danger)",
 ];
 
 interface LayoutNode {
@@ -351,12 +343,8 @@ function MindMapCanvas({
                     isRoot
                       ? color
                       : isBranch
-                        ? dark
-                          ? "rgba(255,255,255,0.06)"
-                          : "rgba(0,0,0,0.025)"
-                        : dark
-                          ? "rgba(255,255,255,0.035)"
-                          : "#ffffff"
+                        ? "var(--token-surface)"
+                        : "var(--token-canvas)"
                   }
                   stroke={color}
                   strokeWidth={isRoot ? 0 : isBranch ? 1.5 : 1}
@@ -369,8 +357,8 @@ function MindMapCanvas({
                     y={textStartY + lineIdx * lineH}
                     textAnchor="middle"
                     fontSize={fontSize}
-                    fontWeight={isRoot ? 650 : isBranch ? 600 : 450}
-                    fill={isRoot ? (dark ? "#1a0717" : "#ffffff") : dark ? "#f5f5f5" : "#171717"}
+                    fontWeight={isRoot ? 600 : isBranch ? 600 : 400}
+                    fill={isRoot ? "var(--token-canvas)" : "var(--token-ink)"}
                     style={{ fontFamily: "var(--sans)" }}
                   >
                     {line}
@@ -390,7 +378,7 @@ function MindMapCanvas({
                       cx={item.x + item.width + 9}
                       cy={item.y + item.height / 2}
                       r={8}
-                      fill={item.collapsed ? color : dark ? "#1f1f23" : "#ffffff"}
+                      fill={item.collapsed ? color : "var(--token-canvas)"}
                       stroke={color}
                       strokeWidth={1.25}
                     />
@@ -398,9 +386,9 @@ function MindMapCanvas({
                       x={item.x + item.width + 9}
                       y={item.y + item.height / 2 + 3.5}
                       textAnchor="middle"
-                      fontSize={9.5}
+                      fontSize={12}
                       fontWeight={600}
-                      fill={item.collapsed ? (dark ? "#111111" : "#ffffff") : color}
+                      fill={item.collapsed ? "var(--token-canvas)" : color}
                       style={{ fontFamily: "var(--mono)" }}
                     >
                       {item.collapsed ? `${item.hiddenDescendantCount}` : "−"}
@@ -499,7 +487,7 @@ export function MindMapView({
   return (
     <div data-testid="markdown-mindmap" className="console-msg-codeblock">
       <div className="console-msg-code-head flex-wrap">
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+        <span className="inline-flex items-center gap-2 text-xs font-medium text-muted-foreground">
           <Network aria-hidden="true" className="size-3.5 text-brand" />
           <span>思维导图</span>
         </span>
@@ -516,7 +504,7 @@ export function MindMapView({
               >
                 <ZoomOut aria-hidden="true" className="size-3.5" />
               </Button>
-              <span className="min-w-[3.2ch] text-center font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              <span className="min-w-[3.2ch] text-center font-mono text-xs text-muted-foreground tabular-nums">
                 {Math.round(scale * 100)}%
               </span>
               <Button
@@ -583,7 +571,7 @@ export function MindMapView({
             type="button"
             size="xs"
             variant={viewMode === "source" ? "secondary" : "ghost"}
-            className="h-6 px-1.5 text-[11px]"
+            className="h-6 px-2 text-xs"
             onClick={() => setViewMode((v) => (v === "diagram" ? "source" : "diagram"))}
           >
             <Code2 aria-hidden="true" className="size-3" />

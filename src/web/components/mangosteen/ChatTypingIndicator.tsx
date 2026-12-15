@@ -15,11 +15,11 @@ export function ChatTypingIndicator({
       role="status"
       data-slot="chat-typing-indicator"
       data-testid="chat-typing-indicator"
-      className={cn("flex items-center gap-2.5 py-1", className)}
+      className={cn("flex items-center gap-2 py-1", className)}
     >
       <div
         aria-hidden="true"
-        className="flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-1.5"
+        className="flex items-center gap-1 rounded-full bg-brand-soft px-3 py-1"
       >
         <span className="discuss-typing-dot block size-1.5 rounded-full bg-brand motion-reduce:animate-none" />
         <span className="discuss-typing-dot block size-1.5 rounded-full bg-brand [animation-delay:160ms] motion-reduce:animate-none" />

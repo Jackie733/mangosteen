@@ -268,7 +268,7 @@ export function ContextTab({
                 key={m}
                 data-checked={previewMode === m ? "" : undefined}
                 onClick={() => setPreviewMode(m)}
-                className="px-2.5 text-[11px] uppercase"
+                className="px-2 text-xs uppercase"
               >
                 {m}
               </SegmentedControlItem>
@@ -294,11 +294,11 @@ export function ContextTab({
 
       {/* Honest Native CLI Context Layer (borderless soft surface + coss Meter) */}
       {nativeUsage && (
-        <section className="flex flex-col gap-2 rounded-xl bg-muted/40 px-3 py-2.5">
+        <section className="flex flex-col gap-2 rounded-lg border border-border bg-surface p-3">
           <Meter value={Math.min(100, Math.max(0, nativeUsage.percent))} min={0} max={100}>
             <div className="flex items-center justify-between gap-2">
               <MeterLabel>会话上下文</MeterLabel>
-              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
                 {formatCompactTokens(nativeUsage.peakContextTokens)} / {formatCompactTokens(nativeUsage.contextWindow)} ({nativeUsage.percent}%)
               </span>
             </div>
@@ -308,8 +308,8 @@ export function ContextTab({
                   nativeUsage.level === "high"
                     ? "bg-destructive"
                     : nativeUsage.level === "warn"
-                      ? "bg-warning"
-                      : "bg-success",
+                      ? "bg-foreground"
+                      : "bg-brand",
                 )}
               />
             </MeterTrack>
@@ -329,7 +329,7 @@ export function ContextTab({
           <AlertDescription className="text-foreground">{previewError}</AlertDescription>
         </Alert>
       ) : !activeData ? (
-        <Empty className="gap-1.5 py-8 px-2">
+        <Empty className="gap-2 py-8 px-2">
           <EmptyHeader className="gap-1">
             <Layers aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
             <EmptyTitle className="text-xs font-medium">暂无上下文快照</EmptyTitle>
@@ -340,32 +340,32 @@ export function ContextTab({
           <Separator />
 
           {/* Handoff Strategy Decision (flat section) */}
-          <section data-testid="context-handoff-decision" className="flex flex-col gap-1.5">
+          <section data-testid="context-handoff-decision" className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex min-w-0 items-center gap-1.5">
+              <div className="flex min-w-0 items-center gap-2">
                 {badge && (
                   <Badge size="sm" variant={badge.variant} data-testid="context-handoff-mode-badge">
                     {badge.label}
                   </Badge>
                 )}
-                <span className="truncate font-mono text-[11px] text-muted-foreground">
+                <span className="truncate font-mono text-xs text-muted-foreground">
                   {activeData.targetLabel}
                 </span>
               </div>
-              <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+              <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
                 约 {formatCompactTokens(activeData.promptEstTokens)} tok · {formatBytes(activeData.promptBytes)}
               </span>
             </div>
-            <p data-testid="context-handoff-reason" className="text-xs leading-relaxed text-foreground">
+            <p data-testid="context-handoff-reason" className="text-sm leading-relaxed text-foreground">
               {activeData.handoffReason}
             </p>
             {activeData.resumedSessionId && (
-              <div className="truncate font-mono text-[11px] text-muted-foreground">
+              <div className="truncate font-mono text-xs text-muted-foreground">
                 Session · {activeData.resumedSessionId}
               </div>
             )}
             {viewMode === "preview" && preview?.externalCodeChanges?.changed && (
-              <Alert variant="warning" className="mt-1 py-2 text-[11px]">
+              <Alert variant="warning" className="mt-1 py-2 text-xs">
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription>
                   外部代码改动 · {preview.externalCodeChanges.files.length} 文件
@@ -381,7 +381,7 @@ export function ContextTab({
               {/* Mangosteen Injected Sections (flat divided list) */}
               <section className="flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-xs font-semibold text-foreground">
+                  <h3 className="text-sm font-semibold text-foreground">
                     注入分段 ({activeData.sections.length})
                   </h3>
                   {activeData.truncatedSections.length > 0 && (
@@ -390,11 +390,11 @@ export function ContextTab({
                     </Badge>
                   )}
                 </div>
-                <div data-testid="context-sections-list" className="divide-y divide-border/50">
+                <div data-testid="context-sections-list" className="divide-y divide-border">
                   {activeData.sections.map((sec) => (
-                    <div key={`${sec.key}-${sec.priority}`} className="flex items-center justify-between gap-2 py-1.5">
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate text-foreground">{sec.label}</span>
+                    <div key={`${sec.key}-${sec.priority}`} className="flex items-center justify-between gap-2 py-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-sm text-foreground">{sec.label}</span>
                         {sec.truncated && (
                           <Badge
                             size="sm"
@@ -405,7 +405,7 @@ export function ContextTab({
                           </Badge>
                         )}
                       </div>
-                      <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                      <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
                         ~{formatCompactTokens(sec.estTokens)} tok · {formatBytes(sec.finalBytes)}
                       </span>
                     </div>
@@ -418,13 +418,13 @@ export function ContextTab({
           <Separator />
 
           {/* Collapsible Raw Prompt (coss Collapsible + ScrollArea) */}
-          <Collapsible open={promptOpen} onOpenChange={setPromptOpen} className="flex flex-col gap-1.5">
+          <Collapsible open={promptOpen} onOpenChange={setPromptOpen} className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <CollapsibleTrigger
                 render={
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-1 text-left font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   />
                 }
               >
@@ -445,7 +445,7 @@ export function ContextTab({
                 onClick={() => copyText("prompt", activeData.promptText)}
               >
                 {copiedBlock === "prompt" ? (
-                  <Check aria-hidden="true" className="size-3 text-success-foreground" />
+                  <Check aria-hidden="true" className="size-3 text-brand" />
                 ) : (
                   <Copy aria-hidden="true" className="size-3" />
                 )}
@@ -464,13 +464,13 @@ export function ContextTab({
           <Separator />
 
           {/* Collapsible Living handoff.md */}
-          <Collapsible open={handoffOpen} onOpenChange={setHandoffOpen} className="flex flex-col gap-1.5">
+          <Collapsible open={handoffOpen} onOpenChange={setHandoffOpen} className="flex flex-col gap-2">
             <div className="flex items-center justify-between gap-2">
               <CollapsibleTrigger
                 render={
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-1 text-left font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1 text-left font-medium text-foreground transition-colors hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   />
                 }
               >
@@ -491,7 +491,7 @@ export function ContextTab({
                 onClick={() => copyText("handoff", activeData.handoffMarkdown)}
               >
                 {copiedBlock === "handoff" ? (
-                  <Check aria-hidden="true" className="size-3 text-success-foreground" />
+                  <Check aria-hidden="true" className="size-3 text-brand" />
                 ) : (
                   <Copy aria-hidden="true" className="size-3" />
                 )}

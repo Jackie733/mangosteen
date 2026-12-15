@@ -105,8 +105,8 @@ function Toasts({
             <Toast.Root
               key={toast.id}
               className={cn(
-                "pointer-events-auto absolute z-[calc(9999-var(--toast-index))] h-(--toast-calc-height) w-full select-none rounded-lg border bg-popover not-dark:bg-clip-padding text-popover-foreground shadow-lg/5 [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s,background-color_.5s] before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-lg)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)] data-expanded:bg-popover dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
-                "data-[type=error]:border-destructive/36 data-[type=error]:bg-[color-mix(in_srgb,var(--destructive)_10%,var(--popover))] data-[type=error]:data-expanded:bg-[color-mix(in_srgb,var(--destructive)_10%,var(--popover))] dark:data-[type=error]:bg-[color-mix(in_srgb,var(--destructive)_15%,var(--popover))] dark:data-[type=error]:data-expanded:bg-[color-mix(in_srgb,var(--destructive)_15%,var(--popover))]",
+                "pointer-events-auto absolute z-[calc(9999-var(--toast-index))] h-(--toast-calc-height) w-full select-none rounded-lg border border-border bg-popover text-popover-foreground [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s,background-color_.5s] data-expanded:bg-popover",
+                "data-[type=error]:border-destructive/40 data-[type=error]:bg-destructive/10 data-[type=error]:data-expanded:bg-destructive/10",
                 // Base positioning using data-position
                 "data-[position*=right]:right-0 data-[position*=right]:left-auto",
                 "data-[position*=left]:right-auto data-[position*=left]:left-0",
@@ -156,7 +156,7 @@ function Toasts({
               swipeDirection={swipeDirection}
               toast={toast}
             >
-              <Toast.Content className="pointer-events-auto flex items-center justify-between gap-1.5 overflow-hidden px-3.5 py-3 text-sm transition-opacity duration-250 data-behind:not-data-expanded:pointer-events-none data-behind:opacity-0 data-expanded:opacity-100">
+              <Toast.Content className="pointer-events-auto flex items-center justify-between gap-2 overflow-hidden px-3 py-3 text-sm transition-opacity duration-250 data-behind:not-data-expanded:pointer-events-none data-behind:opacity-0 data-expanded:opacity-100">
                 <div className="flex min-w-0 gap-2">
                   {Icon && (
                     <div
@@ -178,7 +178,7 @@ function Toasts({
                     />
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="flex shrink-0 items-center gap-2">
                   {toast.actionProps && (
                     <Toast.Action
                       className={buttonVariants({ size: "xs" })}
@@ -241,10 +241,8 @@ function AnchoredToasts({
             >
               <Toast.Root
                 className={cn(
-                  "pointer-events-auto relative text-balance border bg-popover not-dark:bg-clip-padding text-popover-foreground text-xs transition-[scale,opacity] before:pointer-events-none before:absolute before:inset-0 before:shadow-[0_1px_--theme(--color-black/4%)] data-ending-style:opacity-0 data-starting-style:opacity-0 motion-safe:data-ending-style:scale-98 motion-safe:data-starting-style:scale-98 dark:before:shadow-[0_-1px_--theme(--color-white/6%)]",
-                  tooltipStyle
-                    ? "rounded-md shadow-md/5 before:rounded-[calc(var(--radius-md)-1px)]"
-                    : "rounded-lg shadow-lg/5 before:rounded-[calc(var(--radius-lg)-1px)]",
+                  "pointer-events-auto relative text-balance border border-border bg-popover text-popover-foreground text-xs transition-[scale,opacity] data-ending-style:opacity-0 data-starting-style:opacity-0 motion-safe:data-ending-style:scale-98 motion-safe:data-starting-style:scale-98",
+                  tooltipStyle ? "rounded-md" : "rounded-lg",
                   upsertReplayClassName(toast),
                 )}
                 {...toastData?.rootProps}
@@ -256,7 +254,7 @@ function AnchoredToasts({
                     <Toast.Title data-slot="toast-title" />
                   </Toast.Content>
                 ) : (
-                  <Toast.Content className="pointer-events-auto flex items-center justify-between gap-1.5 overflow-hidden px-3.5 py-3 text-sm">
+                  <Toast.Content className="pointer-events-auto flex items-center justify-between gap-2 overflow-hidden px-3 py-3 text-sm">
                     <div className="flex gap-2">
                       {Icon && (
                         <div

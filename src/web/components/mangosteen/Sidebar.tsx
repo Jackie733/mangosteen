@@ -61,14 +61,14 @@ import { MangosteenPanel } from "./MangosteenPanel.tsx";
 function statusDotClass(status: TaskDerivedStatus): string {
   switch (status) {
     case "running":
-      return "bg-brand animate-pulse shadow-[0_0_0_3px_var(--brand-soft)]";
+      return "bg-brand animate-pulse";
     case "needs_attention":
     case "checks_failed":
-      return "bg-destructive shadow-[0_0_0_3px_var(--danger-soft)]";
+      return "bg-destructive";
     case "review_concern":
-      return "bg-warning shadow-[0_0_0_3px_var(--warning-soft)]";
+      return "bg-foreground";
     case "ready_to_deliver":
-      return "bg-success";
+      return "bg-brand";
     default:
       return "bg-muted-foreground/45";
   }
@@ -121,6 +121,7 @@ function ProjectTaskRows({
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectTask = useUiStore((s) => s.selectTask);
+  const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const showToast = useUiStore((s) => s.showToast);
 
   const apiScope = filter === "closed" ? "closed" : "open";
@@ -160,7 +161,7 @@ function ProjectTaskRows({
 
   if (items.length === 0) {
     return (
-      <div className="px-3 py-1.5 text-xs text-muted-foreground/65">
+      <div className="px-3 py-1 text-xs text-muted-foreground">
         {searchQuery.trim() ? "无匹配" : "暂无"}
       </div>
     );
@@ -226,7 +227,7 @@ function ProjectTaskRows({
   };
 
   return (
-    <div className="flex flex-col gap-0.5 px-2">
+    <div className="flex flex-col gap-1 px-2">
       {items.map((task) => {
         const isSelected = selectedTaskId === task.id && (activeProjectId ?? null) === (projectId ?? null);
         const hasDiff =
@@ -241,7 +242,7 @@ function ProjectTaskRows({
 
         if (renamingId === task.id) {
           return (
-            <div key={task.id} className="flex items-center gap-1 py-0.5">
+            <div key={task.id} className="flex items-center gap-1 py-1">
               <Input
                 size="sm"
                 autoFocus
@@ -293,12 +294,15 @@ function ProjectTaskRows({
                 void api.activateHubProject(projectId).catch(() => {});
               }
               selectTask(task.id, projectId);
+              if (typeof window !== "undefined" && window.innerWidth < 640) {
+                setSidebarOpen(false);
+              }
             }}
             className={cn(
-              "group relative flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-[13px] transition-colors",
+              "group relative flex cursor-pointer items-center gap-2 rounded-lg px-2 py-2 text-sm transition-colors",
               isSelected
-                ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1.5 before:start-0.5 before:w-0.5 before:rounded-full before:bg-brand"
-                : "text-foreground/80 hover:bg-accent/60 hover:text-foreground",
+                ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1 before:start-0 before:w-0.5 before:rounded-full before:bg-brand"
+                : "text-foreground/80 hover:bg-accent hover:text-foreground",
             )}
           >
             <span
@@ -308,7 +312,7 @@ function ProjectTaskRows({
             <span className="min-w-0 flex-1 truncate">{task.title}</span>
             {overlapCount > 0 && (
               <span
-                className="shrink-0 text-warning"
+                className="shrink-0 text-muted-foreground"
                 title={overlapTooltip}
                 data-testid={`sidebar-overlap-${task.id}`}
               >
@@ -317,10 +321,10 @@ function ProjectTaskRows({
             )}
             <div className="grid shrink-0 items-center">
               {hasDiff && (
-                <span className="col-start-1 row-start-1 justify-self-end font-mono text-[11px] tabular-nums opacity-85 group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
-                  <span className="text-success-foreground">+{task.diffStats.additions}</span>
+                <span className="col-start-1 row-start-1 justify-self-end font-mono text-xs tabular-nums group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
+                  <span className="text-brand">+{task.diffStats.additions}</span>
                   {task.diffStats.deletions > 0 && (
-                    <span className="ms-1 text-destructive-foreground">-{task.diffStats.deletions}</span>
+                    <span className="ms-1 text-destructive">-{task.diffStats.deletions}</span>
                   )}
                 </span>
               )}
@@ -425,6 +429,9 @@ export function Sidebar() {
       void api.activateHubProject(quickTarget.projectId).catch(() => {});
     }
     selectTask(null, quickTarget.projectId);
+    if (typeof window !== "undefined" && window.innerWidth < 640) {
+      setSidebarOpen(false);
+    }
     focusComposerInput();
   };
 
@@ -491,19 +498,36 @@ export function Sidebar() {
     }
   };
 
+  const closeMobileSidebar = () => {
+    if (typeof window !== "undefined" && window.innerWidth < 640) {
+      setSidebarOpen(false);
+    }
+  };
+
   return (
+    <>
+      {sidebarOpen && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-backdrop sm:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
     <MangosteenPanel side="left" open={sidebarOpen} width={sidebarWidth}>
       {/* Top Bar aligned with CenterStage & RightPanel */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border/70 px-2.5">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
         <Button
           type="button"
           size="sm"
           variant="ghost"
-          className="gap-2 px-1.5 font-semibold tracking-tight text-foreground"
-          onClick={() => selectTask(null, activeProjectId)}
+          className="gap-2 px-1 font-semibold tracking-tight text-foreground"
+          onClick={() => {
+            selectTask(null, activeProjectId);
+            if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
+          }}
         >
           <BrandMark className="size-5 shrink-0" />
-          <span className="text-[13.5px] font-semibold tracking-[-0.015em]">Mangosteen</span>
+          <span className="text-sm font-semibold">Mangosteen</span>
         </Button>
         <Button
           ref={collapseButtonRef}
@@ -521,8 +545,8 @@ export function Sidebar() {
         </Button>
       </div>
 
-      {/* Quick New Task, Search & Filter (coss Button + InputGroup + SegmentedControl) */}
-      <div className="flex flex-col gap-2 px-2.5 py-2.5">
+      {/* Quick New Task, Search & Filter */}
+      <div className="flex flex-col gap-2 px-3 py-3">
         <Button
           size="sm"
           variant={isNewTaskCanvasActive ? "secondary" : "outline"}
@@ -538,26 +562,26 @@ export function Sidebar() {
           data-testid="sidebar-new-task-btn"
           onClick={handleQuickNewTask}
           className={cn(
-            "w-full justify-between px-2.5 text-xs font-medium",
-            isNewTaskCanvasActive && "bg-brand-soft text-brand hover:bg-brand-soft/80",
+            "h-8 w-full justify-between px-3 text-sm font-medium",
+            isNewTaskCanvasActive && "border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft",
           )}
         >
-          <span className="flex min-w-0 items-center gap-1.5">
+          <span className="flex min-w-0 items-center gap-2">
             <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
             <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
           </span>
           {quickTarget.isMultiProject && quickTarget.projectName && (
             <span
               data-testid="sidebar-new-task-project"
-              className="max-w-[120px] truncate font-normal text-muted-foreground"
+              className="max-w-[110px] truncate text-xs font-normal text-muted-foreground"
             >
               {quickTarget.projectName}
             </span>
           )}
         </Button>
 
-        <div className="flex items-center gap-1.5">
-          <InputGroup className="flex-1">
+        <div className="flex items-center gap-2">
+          <InputGroup className="flex-1 bg-background">
             <InputGroupInput
               type="search"
               size="sm"
@@ -587,19 +611,22 @@ export function Sidebar() {
           {hub?.hubMode && (
             <Button
               size="icon-sm"
-              variant="ghost"
+              variant="outline"
               title="添加本地项目"
               aria-label="添加本地项目"
               data-testid="sidebar-add-project-btn"
               className="shrink-0 text-muted-foreground hover:text-foreground"
-              onClick={() => setAddProjectOpen(true)}
+              onClick={() => {
+                closeMobileSidebar();
+                setAddProjectOpen(true);
+              }}
             >
               <FolderPlus aria-hidden="true" className="size-4" />
             </Button>
           )}
         </div>
 
-        <SegmentedControl size="sm" className="w-full" role="radiogroup" aria-label="任务筛选">
+        <SegmentedControl size="sm" className="w-full border border-border bg-background" role="radiogroup" aria-label="任务筛选">
           {(
             [
               ["open", "活跃"],
@@ -622,23 +649,23 @@ export function Sidebar() {
         </SegmentedControl>
       </div>
 
-      {/* General Conversations + Project -> Task Tree inside coss ScrollArea */}
-      <ScrollArea className="min-h-0 flex-1" scrollFade>
+      {/* General Conversations + Project -> Task Tree */}
+      <ScrollArea className="min-h-0 flex-1">
         <div className="pb-4">
           {generalWorkspace && (
             <Collapsible
               open={!collapsed[GENERAL_WORKSPACE_ID]}
               onOpenChange={(open) => setCollapsed((prev) => ({ ...prev, [GENERAL_WORKSPACE_ID]: !open }))}
               data-testid="sidebar-general-section"
-              className="mb-2 border-b border-border/60 pb-2"
+              className="mb-2 border-b border-border pb-2"
             >
-              <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
+              <div className="group flex items-center justify-between gap-1 px-3 py-1">
                 <CollapsibleTrigger
                   render={
                     <button
                       type="button"
                       className={cn(
-                        "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left text-[11.5px] font-semibold tracking-tight transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                        "flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md py-1 text-left text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                         activeProjectId === GENERAL_WORKSPACE_ID
                           ? "text-foreground"
                           : "text-muted-foreground hover:text-foreground",
@@ -654,13 +681,13 @@ export function Sidebar() {
                   <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                   <span className="truncate">{generalWorkspace.name}</span>
                   {generalWorkspace.runningCount > 0 && (
-                    <Badge size="sm" variant="info" className="ms-1 tabular-nums">
+                    <Badge size="sm" variant="success" className="ms-1 tabular-nums">
                       {generalWorkspace.runningCount}
                     </Badge>
                   )}
                 </CollapsibleTrigger>
 
-                <div className="flex shrink-0 items-center gap-0.5">
+                <div className="flex shrink-0 items-center gap-1">
                   <Button
                     type="button"
                     size="icon-xs"
@@ -674,6 +701,7 @@ export function Sidebar() {
                         await api.activateHubProject(GENERAL_WORKSPACE_ID).catch(() => {});
                       }
                       selectTask(null, GENERAL_WORKSPACE_ID);
+                      if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
                       focusComposerInput();
                     }}
                   >
@@ -695,12 +723,12 @@ export function Sidebar() {
           )}
 
           {projects.length === 0 ? (
-            <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-10"}>
+            <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-8"}>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
                   <FolderGit2 aria-hidden="true" />
                 </EmptyMedia>
-                <EmptyTitle className={generalWorkspace ? "text-sm" : "text-base"}>尚未纳管项目</EmptyTitle>
+                <EmptyTitle className="text-sm">尚未纳管项目</EmptyTitle>
               </EmptyHeader>
               <EmptyContent>
                 <Button size="sm" variant={generalWorkspace ? "outline" : "default"} onClick={() => setAddProjectOpen(true)}>
@@ -722,13 +750,13 @@ export function Sidebar() {
                   onOpenChange={(open) => setCollapsed((prev) => ({ ...prev, [key]: !open }))}
                   className="mb-2"
                 >
-                  <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
+                  <div className="group flex items-center justify-between gap-1 px-3 py-1">
                     <CollapsibleTrigger
                       render={
                         <button
                           type="button"
                           className={cn(
-                            "flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md py-0.5 text-left text-[11.5px] font-semibold tracking-tight transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                            "flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md py-1 text-left text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                             isActiveProject ? "text-foreground" : "text-muted-foreground hover:text-foreground",
                           )}
                         />
@@ -746,13 +774,13 @@ export function Sidebar() {
                         </Badge>
                       )}
                       {proj.runningCount > 0 && (
-                        <Badge size="sm" variant="info" className="ms-1 tabular-nums">
+                        <Badge size="sm" variant="success" className="ms-1 tabular-nums">
                           {proj.runningCount}
                         </Badge>
                       )}
                     </CollapsibleTrigger>
 
-                    <div className="flex shrink-0 items-center gap-0.5">
+                    <div className="flex shrink-0 items-center gap-1">
                       {hub?.hubMode && proj.id ? (
                         <Menu>
                           <MenuTrigger
@@ -835,7 +863,7 @@ export function Sidebar() {
       </ScrollArea>
 
       {/* Bottom Bar: Global Settings, Notifications & Theme */}
-      <div className="flex shrink-0 items-center justify-between border-t border-border/70 px-2.5 py-2">
+      <div className="flex shrink-0 items-center justify-between border-t border-border px-3 py-2">
         <Button
           size="icon-xs"
           variant="ghost"
@@ -843,7 +871,10 @@ export function Sidebar() {
           aria-label="全局设置"
           data-testid="sidebar-settings-btn"
           className="text-muted-foreground hover:text-foreground"
-          onClick={() => setGlobalSettingsOpen(true)}
+          onClick={() => {
+            closeMobileSidebar();
+            setGlobalSettingsOpen(true);
+          }}
         >
           <Settings aria-hidden="true" className="size-4" />
         </Button>
@@ -957,5 +988,6 @@ export function Sidebar() {
         </AlertDialogPopup>
       </AlertDialog>
     </MangosteenPanel>
+    </>
   );
 }

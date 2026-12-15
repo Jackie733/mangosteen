@@ -3,20 +3,18 @@ import type * as React from "react";
 import { cn } from "../../lib/utils.ts";
 
 const alertVariants = cva(
-  "relative grid w-full min-w-0 items-start gap-x-2 gap-y-0.5 rounded-xl border px-3.5 py-3 text-card-foreground text-sm has-[>svg]:has-data-[slot=alert-action]:grid-cols-[calc(var(--spacing)*4)_minmax(0,1fr)_auto] has-[>svg]:grid-cols-[calc(var(--spacing)*4)_minmax(0,1fr)] has-data-[slot=alert-action]:grid-cols-[minmax(0,1fr)_auto] has-[>svg]:gap-x-2 [&>svg]:h-lh [&>svg]:w-4",
+  "relative grid w-full min-w-0 items-start gap-x-2 gap-y-1 rounded-lg border px-3 py-2 text-foreground text-sm has-[>svg]:has-data-[slot=alert-action]:grid-cols-[16px_minmax(0,1fr)_auto] has-[>svg]:grid-cols-[16px_minmax(0,1fr)] has-data-[slot=alert-action]:grid-cols-[minmax(0,1fr)_auto] [&>svg]:mt-0.5 [&>svg]:size-4",
   {
     defaultVariants: {
       variant: "default",
     },
     variants: {
       variant: {
-        default:
-          "bg-transparent dark:bg-input/32 [&>svg]:text-muted-foreground",
-        error:
-          "border-destructive/32 bg-destructive/4 [&>svg]:text-destructive",
-        info: "border-info/32 bg-info/4 [&>svg]:text-info",
-        success: "border-success/32 bg-success/4 [&>svg]:text-success",
-        warning: "border-warning/32 bg-warning/4 [&>svg]:text-warning",
+        default: "border-border bg-surface [&>svg]:text-muted-foreground",
+        error: "border-destructive/30 bg-destructive/10 [&>svg]:text-destructive",
+        info: "border-border bg-surface [&>svg]:text-muted-foreground",
+        success: "border-brand/30 bg-brand-soft [&>svg]:text-brand",
+        warning: "border-border bg-surface [&>svg]:text-foreground",
       },
     },
   },
@@ -58,7 +56,7 @@ export function AlertDescription({
   return (
     <div
       className={cn(
-        "flex min-w-0 flex-col gap-2.5 text-muted-foreground [svg~&]:col-start-2",
+        "flex min-w-0 flex-col gap-2 text-muted-foreground [svg~&]:col-start-2",
         className,
       )}
       data-slot="alert-description"

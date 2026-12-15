@@ -145,15 +145,15 @@ export function RewindDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-lg" data-testid="rewind-dialog">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base">
+          <DialogTitle className="flex items-center gap-2 text-lg">
             <History aria-hidden="true" className="size-4 text-brand" />
             <span>回退到此节点</span>
           </DialogTitle>
         </DialogHeader>
 
-        <DialogPanel className="flex flex-col gap-3.5">
+        <DialogPanel className="flex flex-col gap-3">
           {message && (
-            <div className="rounded-lg border-s-2 border-s-brand/60 bg-muted/45 px-3 py-2 text-xs text-foreground/90">
+            <div className="rounded-lg border-s-2 border-s-brand bg-muted px-3 py-2 text-xs text-foreground">
               <div className="line-clamp-2 break-words">{snippetOf(message.text)}</div>
             </div>
           )}
@@ -179,7 +179,7 @@ export function RewindDialog({
                         data-testid={`rewind-mode-${opt.mode}`}
                         data-checked={selected ? "" : undefined}
                         onClick={() => setMode(opt.mode)}
-                        className="grow gap-1.5 text-xs"
+                        className="grow gap-2 text-xs"
                       >
                         <Icon aria-hidden="true" className="size-3.5 shrink-0" />
                         <span>{opt.title}</span>
@@ -190,7 +190,7 @@ export function RewindDialog({
               )}
 
               {preview && (
-                <div className="flex flex-col gap-2 rounded-xl border border-border/60 bg-background px-3 py-2.5 text-xs">
+                <div className="flex flex-col gap-2 rounded-xl border border-border bg-background px-3 py-3 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
                     {willRevertConversation ? (
                       <Badge size="sm" variant="secondary">
@@ -222,11 +222,11 @@ export function RewindDialog({
                   </div>
 
                   {willRevertCodeOrPlan && affectedPreviewFiles.length > 0 && (
-                    <div className="mt-0.5 flex flex-col gap-1 border-t border-border/50 pt-2 font-mono text-[11px]">
+                    <div className="mt-1 flex flex-col gap-1 border-t border-border pt-2 font-mono text-xs">
                       {affectedPreviewFiles.map((f) => (
                         <div key={f.path} className="flex items-center justify-between gap-2">
-                          <span className="min-w-0 truncate text-foreground/85" title={f.path}>
-                            <span className="me-1.5 text-muted-foreground">{f.status}</span>
+                          <span className="min-w-0 truncate text-foreground" title={f.path}>
+                            <span className="me-2 text-muted-foreground">{f.status}</span>
                             {f.path}
                           </span>
                           <span className="shrink-0 tabular-nums">
@@ -238,7 +238,7 @@ export function RewindDialog({
                         </div>
                       ))}
                       {hiddenFileCount > 0 && (
-                        <div className="text-[11px] text-muted-foreground">
+                        <div className="text-xs text-muted-foreground">
                           +{hiddenFileCount} 个文件
                         </div>
                       )}
@@ -250,7 +250,7 @@ export function RewindDialog({
               {willRevertConversation && hasUnsentDraft && (
                 <label
                   data-testid="rewind-preserve-draft-notice"
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-warning/35 bg-warning/8 px-3 py-2.5 text-xs text-foreground/90 select-none"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-border bg-muted px-3 py-3 text-xs text-foreground select-none"
                 >
                   <Checkbox
                     checked={replaceDraft}

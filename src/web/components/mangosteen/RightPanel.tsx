@@ -322,14 +322,14 @@ export function RightPanel({
 
   return (
     <RightPanelFrame open={rightPanelOpen}>
-      {/* Flat Underline coss Tabs Header aligned seamlessly to the panel seam */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border/70 px-2.5">
+      {/* Flat Underline Tabs Header aligned to panel seam */}
+      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-2">
         <div className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]">
           <Tabs value={effectiveTab} onValueChange={(v) => setRightTab(v as RightPanelTab)}>
             <TabsList
               size="sm"
               variant="underline"
-              className="h-12 gap-0.5 py-0 **:data-[slot=tab-indicator]:bg-brand"
+              className="h-12 gap-0 py-0 **:data-[slot=tab-indicator]:bg-brand"
             >
               {!isGeneral && (
                 <>
@@ -339,12 +339,12 @@ export function RightPanel({
                     title={diffTabTitle}
                     className="h-9 px-2 text-xs data-active:text-foreground"
                   >
-                    <FileDiff aria-hidden="true" className="size-3.5" />
+                    <FileDiff aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                     <span>Diff</span>
                     {hasChanges && (
                       <span
                         data-testid="right-tab-diff-count"
-                        className="rounded-sm bg-muted px-1 py-px font-mono text-[10px] tabular-nums text-muted-foreground"
+                        className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
                       >
                         {diffStats.filesChanged}
                       </span>
@@ -360,11 +360,11 @@ export function RightPanel({
                     {checksTabStatus === "failed" ? (
                       <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
                     ) : checksTabStatus === "stale" ? (
-                      <CheckCircle2 aria-hidden="true" className="size-3.5 text-warning opacity-100" />
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-muted-foreground opacity-100 sm:inline-block" />
                     ) : checksTabStatus === "passed" ? (
-                      <CheckCircle2 aria-hidden="true" className="size-3.5 text-success opacity-100" />
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-brand opacity-100 sm:inline-block" />
                     ) : (
-                      <CheckCircle2 aria-hidden="true" className="size-3.5" />
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                     )}
                     <span>Checks</span>
                   </TabsTab>
@@ -376,7 +376,7 @@ export function RightPanel({
                   data-testid="right-tab-plan"
                   className="h-9 px-2 text-xs data-active:text-foreground"
                 >
-                  <FileText aria-hidden="true" className="size-3.5" />
+                  <FileText aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                   <span>Plan</span>
                 </TabsTab>
               )}
@@ -386,12 +386,12 @@ export function RightPanel({
                   data-testid="right-tab-files"
                   className="h-9 px-2 text-xs data-active:text-foreground"
                 >
-                  <FolderOpen aria-hidden="true" className="size-3.5" />
+                  <FolderOpen aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                   <span>文件</span>
                   {scratchFileCount > 0 && (
                     <span
                       data-testid="right-tab-files-count"
-                      className="rounded-sm bg-muted px-1 py-px font-mono text-[10px] tabular-nums text-muted-foreground"
+                      className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
                     >
                       {scratchFileCount}
                     </span>
@@ -403,7 +403,7 @@ export function RightPanel({
                 data-testid="right-tab-context"
                 className="h-9 px-2 text-xs data-active:text-foreground"
               >
-                <Layers aria-hidden="true" className="size-3.5" />
+                <Layers aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                 <span>Context</span>
               </TabsTab>
               {!isGeneral && (
@@ -412,7 +412,7 @@ export function RightPanel({
                   data-testid="right-tab-terminal"
                   className="h-9 px-2 text-xs data-active:text-foreground"
                 >
-                  <TerminalSquare aria-hidden="true" className="size-3.5" />
+                  <TerminalSquare aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                   <span>终端</span>
                 </TabsTab>
               )}
@@ -421,7 +421,7 @@ export function RightPanel({
                 data-testid="right-tab-runs"
                 className="h-9 px-2 text-xs data-active:text-foreground"
               >
-                <Activity aria-hidden="true" className="size-3.5" />
+                <Activity aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                 <span>Runs</span>
               </TabsTab>
             </TabsList>
@@ -433,6 +433,7 @@ export function RightPanel({
           variant="ghost"
           aria-label="收起面板"
           title="收起面板"
+          data-testid="close-right-panel-btn"
           className="shrink-0 text-muted-foreground hover:text-foreground"
           onClick={() => {
             setRightPanelOpen(false);
@@ -508,52 +509,57 @@ export function RightPanel({
           signals={(failedChecks || detail.checksStale || reviewWarning || taskOverlaps.length > 0) && (
             <>
               {failedChecks && (
-                <Badge size="sm" variant="error" title="Checks 有失败项">
+                <span className="font-medium text-destructive" title="Checks 有失败项">
                   Checks 失败
-                </Badge>
+                </span>
               )}
               {detail.checksStale && (
-                <Badge size="sm" variant="warning" title="代码有新改动，Checks 已过期">
-                  Checks 已过期
-                </Badge>
+                <>
+                  {failedChecks && <span aria-hidden="true" className="text-muted-foreground/60">·</span>}
+                  <span className="text-muted-foreground" title="代码有新改动，Checks 已过期">
+                    Checks 已过期
+                  </span>
+                </>
               )}
               {reviewWarning && (
-                <Badge size="sm" variant="warning" title="代码审查存在阻塞建议">
-                  审查有阻塞
-                </Badge>
+                <>
+                  {(failedChecks || detail.checksStale) && (
+                    <span aria-hidden="true" className="text-muted-foreground/60">·</span>
+                  )}
+                  <span className="font-medium text-destructive" title="代码审查存在阻塞建议">
+                    审查有阻塞
+                  </span>
+                </>
               )}
               {taskOverlaps.length > 0 && (
-                <Badge
-                  size="sm"
-                  variant="warning"
-                  data-testid="diff-overlap-warning"
-                  title={taskOverlaps
-                    .map((o) => `与「${o.taskTitle}」共享：${o.files.join(", ")}`)
-                    .join("\n")}
-                  className="cursor-pointer gap-1"
-                  render={
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (taskOverlaps.length === 1) {
-                          selectTask(taskOverlaps[0]!.taskId, activeProjectId);
-                        } else {
-                          showToast(
-                            taskOverlaps
-                              .map((o) => `「${o.taskTitle}」(${o.files.slice(0, 2).join(", ")}${o.files.length > 2 ? "…" : ""})`)
-                              .join("；"),
-                            "warning",
-                          );
-                        }
-                      }}
-                    />
-                  }
-                >
-                  <GitCompareArrows aria-hidden="true" className="size-3" />
-                  <span>
-                    并行冲突 · {overlapFileCount} 文件
-                  </span>
-                </Badge>
+                <>
+                  {(failedChecks || detail.checksStale || reviewWarning) && (
+                    <span aria-hidden="true" className="text-muted-foreground/60">·</span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="diff-overlap-warning"
+                    title={taskOverlaps
+                      .map((o) => `与「${o.taskTitle}」共享：${o.files.join(", ")}`)
+                      .join("\n")}
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground underline-offset-2 hover:underline"
+                    onClick={() => {
+                      if (taskOverlaps.length === 1) {
+                        selectTask(taskOverlaps[0]!.taskId, activeProjectId);
+                      } else {
+                        showToast(
+                          taskOverlaps
+                            .map((o) => `「${o.taskTitle}」(${o.files.slice(0, 2).join(", ")}${o.files.length > 2 ? "…" : ""})`)
+                            .join("；"),
+                          "warning",
+                        );
+                      }
+                    }}
+                  >
+                    <GitCompareArrows aria-hidden="true" className="size-3" />
+                    <span>并行冲突 · {overlapFileCount} 文件</span>
+                  </button>
+                </>
               )}
             </>
           )}
@@ -564,7 +570,7 @@ export function RightPanel({
               </MenuTrigger>
               <MenuPopup align="end" className="min-w-48 max-w-72">
                 <MenuGroup>
-                  <MenuGroupLabel className="flex items-center gap-1.5 font-mono">
+                  <MenuGroupLabel className="flex items-center gap-2 font-mono">
                     <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
                     <span className="truncate" title={branchLabel}>{branchLabel}</span>
                   </MenuGroupLabel>
@@ -673,7 +679,7 @@ export function RightPanel({
       )}
 
       {effectiveTab !== "diff" && effectiveTab !== "terminal" && (
-        <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-4" }} scrollFade>
+        <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-4" }}>
           {effectiveTab === "checks" && (
             <ChecksTab
               projectId={activeProjectId}
@@ -709,9 +715,9 @@ export function RightPanel({
 
           {effectiveTab === "plan" && (
             <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
                 <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
-                <div className="flex shrink-0 gap-1.5">
+                <div className="flex shrink-0 gap-2">
                   {editingPlan ? (
                     <>
                       <Button

@@ -41,15 +41,15 @@ export function CommandInput({
   wrapperClassName?: string;
 }): React.ReactElement {
   return (
-    <div className={cn("px-2.5 py-1.5", wrapperClassName)}>
+    <div className={cn("px-2 py-1", wrapperClassName)}>
       <AutocompleteInput
         autoFocus
         className={cn(
-          "border-transparent! bg-transparent! shadow-none before:hidden has-focus-visible:ring-0",
+          "border-transparent! bg-transparent! has-focus-visible:ring-0",
           className,
         )}
         placeholder={placeholder}
-        size="lg"
+        size="default"
         startAddon={<SearchIcon />}
         {...props}
       />
@@ -102,7 +102,7 @@ export function CommandItem({
 }: React.ComponentProps<typeof AutocompleteItem>): React.ReactElement {
   return (
     <AutocompleteItem
-      className={cn("py-1.5", className)}
+      className={cn("py-1", className)}
       data-slot="command-item"
       {...props}
     />

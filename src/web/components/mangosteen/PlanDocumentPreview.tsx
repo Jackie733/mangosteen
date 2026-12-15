@@ -285,9 +285,9 @@ export function PlanDocumentPreview({
         onPointerUp={() => scheduleCapture()}
       >
         {content.trim() ? (
-          <MarkdownContent content={content} className="text-[13px] leading-[1.65]" />
+          <MarkdownContent content={content} className="text-sm leading-6" />
         ) : (
-          <div className="flex flex-col items-center gap-2.5 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 py-8 text-center">
             <p className="text-xs text-muted-foreground">plan.md 为空</p>
             {onEdit && !disabled && (
               <Button type="button" size="xs" variant="outline" onClick={onEdit}>
@@ -314,7 +314,7 @@ export function PlanDocumentPreview({
                     data-testid="plan-quote-add-btn"
                     aria-label="引用到 Composer"
                     title="引用到 Composer"
-                    className="border-brand bg-brand text-brand-foreground shadow-md hover:bg-brand/90"
+                    className="border-brand bg-brand text-brand-foreground hover:bg-brand/90"
                     onPointerDown={(event) => event.preventDefault()}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={handleAdd}

@@ -185,7 +185,7 @@ export function TaskRecoveryBanner({
         ) : (
           <AlertTriangle aria-hidden="true" />
         )}
-        <AlertDescription className="flex flex-wrap items-center gap-1.5 text-foreground">
+        <AlertDescription className="flex flex-wrap items-center gap-2 text-foreground">
           {hasAttentionFailure ? (
             <>
               <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
@@ -209,7 +209,7 @@ export function TaskRecoveryBanner({
           )}
         </AlertDescription>
 
-        <AlertAction className="flex-wrap items-center gap-1.5">
+        <AlertAction className="flex-wrap items-center gap-2">
           {hasAttentionFailure && isContextOverflow && (
             <Button
               type="button"

@@ -260,7 +260,7 @@ export function AttentionQueueDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-h-[82vh] max-w-xl" data-testid="attention-queue-dialog">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base">
+          <DialogTitle className="flex items-center gap-2 text-lg">
             <Inbox className="size-4 text-brand" aria-hidden="true" />
             <span>待处理队列</span>
           </DialogTitle>
@@ -268,18 +268,18 @@ export function AttentionQueueDialog({
 
         <DialogPanel className="pt-2">
           {items.length === 0 ? (
-            <Empty data-testid="attention-queue-empty" className="gap-2 py-10">
+            <Empty data-testid="attention-queue-empty" className="gap-2 py-8">
               <EmptyHeader>
                 <EmptyMedia className="mb-1">
-                  <CheckCircle2 className="size-6 text-success" aria-hidden="true" />
+                  <CheckCircle2 className="size-6 text-brand" aria-hidden="true" />
                 </EmptyMedia>
-                <EmptyTitle className="text-xs font-medium text-muted-foreground">
+                <EmptyTitle className="text-sm font-medium text-muted-foreground">
                   暂无待处理
                 </EmptyTitle>
               </EmptyHeader>
             </Empty>
           ) : (
-            <div className="flex flex-col divide-y divide-border/60" data-testid="attention-queue-list">
+            <div className="flex flex-col divide-y divide-border" data-testid="attention-queue-list">
               {items.map((item, idx) => {
                 const selected = idx === activeIdx;
                 return (
@@ -291,34 +291,34 @@ export function AttentionQueueDialog({
                     data-testid={`attention-item-${item.taskId}`}
                     onMouseEnter={() => setActiveIdx(idx)}
                     className={cn(
-                      "px-3 py-2.5 transition-colors first:rounded-t-lg last:rounded-b-lg",
-                      selected ? "bg-accent/65" : "hover:bg-accent/35",
+                      "px-3 py-3 transition-colors first:rounded-t-lg last:rounded-b-lg",
+                      selected ? "bg-muted" : "hover:bg-accent",
                     )}
                   >
-                    <div className="flex items-start justify-between gap-2.5">
-                      <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex min-w-0 flex-1 items-start gap-3">
                         {item.kind === "elicitation" ? (
-                          <HelpCircle className="mt-0.5 size-4 shrink-0 text-info" aria-hidden="true" />
+                          <HelpCircle className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
                         ) : item.kind === "needs_attention" ? (
                           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
                         ) : item.kind === "checks_failed" ? (
                           <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
                         ) : item.kind === "review_concern" ? (
-                          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+                          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
                         ) : (
-                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
+                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
                         )}
                         <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="truncate text-xs font-semibold text-foreground">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="truncate text-sm font-medium text-foreground">
                               {item.title}
                             </span>
                             {item.projectName && (
                               <Badge size="sm" variant="outline" className="gap-1 font-normal text-muted-foreground">
                                 {item.workspaceKind === "general" || item.projectId === GENERAL_WORKSPACE_ID ? (
-                                  <MessageSquare aria-hidden="true" className="size-2.5" />
+                                  <MessageSquare aria-hidden="true" className="size-3" />
                                 ) : (
-                                  <FolderGit2 aria-hidden="true" className="size-2.5" />
+                                  <FolderGit2 aria-hidden="true" className="size-3" />
                                 )}
                                 <span className="max-w-[110px] truncate">{item.projectName}</span>
                               </Badge>
@@ -347,7 +347,7 @@ export function AttentionQueueDialog({
                             </Badge>
                           </div>
                           {item.subtitle && (
-                            <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">
+                            <p className="mt-1 truncate text-xs text-muted-foreground">
                               {item.subtitle}
                             </p>
                           )}
@@ -366,7 +366,7 @@ export function AttentionQueueDialog({
                     </div>
 
                     {item.elicitation && (
-                      <div className="mt-2.5">
+                      <div className="mt-3">
                         <ElicitationCard item={item.elicitation} projectId={item.projectId} />
                       </div>
                     )}

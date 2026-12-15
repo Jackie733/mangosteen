@@ -8,7 +8,7 @@ export function Kbd({
   return (
     <kbd
       className={cn(
-        "pointer-events-none inline-flex h-5 min-w-5 select-none items-center justify-center gap-1 rounded border border-border/80 bg-muted px-1 font-sans font-medium text-[11px] text-muted-foreground [&_svg:not([class*='size-'])]:size-3",
+        "pointer-events-none inline-flex h-5 min-w-5 select-none items-center justify-center gap-1 rounded border border-border bg-surface px-1 font-mono font-medium text-xs text-muted-foreground [&_svg:not([class*='size-'])]:size-3",
         className,
       )}
       data-slot="kbd"
@@ -23,7 +23,7 @@ export function KbdGroup({
 }: React.ComponentProps<"span">): React.ReactElement {
   return (
     <span
-      className={cn("inline-flex items-center gap-0.5", className)}
+      className={cn("inline-flex items-center gap-1", className)}
       data-slot="kbd-group"
       {...props}
     />

@@ -44,12 +44,12 @@ class RootErrorBoundary extends Component<
     if (!this.state.hasError) return this.props.children;
     return (
       <div
-        className="isolate flex min-h-dvh w-full items-center justify-center bg-background p-6"
+        className="isolate flex min-h-dvh w-full items-center justify-center bg-surface p-4"
         data-testid="root-error-fallback"
       >
         <Card className="w-full max-w-lg">
           <CardHeader>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2">
               <BrandMark className="size-6" />
               <CardTitle>界面渲染异常</CardTitle>
             </div>
@@ -106,16 +106,17 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
 
   return (
     <div
-      className="isolate flex min-h-dvh w-full items-center justify-center bg-background bg-[radial-gradient(ellipse_at_top,var(--brand-soft),transparent_60%)] p-5"
+      className="isolate flex min-h-dvh w-full items-center justify-center bg-surface p-4"
       data-testid="login-view"
     >
-      <Card className="w-full max-w-sm">
+      <Card className="w-full max-w-sm gap-4 py-6">
         <form className="contents" onSubmit={(e) => void submit(e)}>
-          <CardHeader className="items-center text-center">
-            <div className="flex items-center justify-center gap-2.5">
-              <BrandMark className="size-7" />
-              <CardTitle>Mangosteen</CardTitle>
+          <CardHeader className="items-center gap-2 text-center">
+            <div className="flex items-center justify-center gap-2">
+              <BrandMark className="size-6" />
+              <CardTitle className="text-xl">Mangosteen</CardTitle>
             </div>
+            <p className="text-sm text-muted-foreground">输入访问密码以继续</p>
           </CardHeader>
           <CardPanel className="flex flex-col gap-3">
             <Input
@@ -137,8 +138,6 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
                 <AlertDescription className="text-foreground">{error}</AlertDescription>
               </Alert>
             )}
-          </CardPanel>
-          <CardFooter>
             <Button
               type="submit"
               className="w-full"
@@ -148,7 +147,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
             >
               {busy ? "验证中..." : "登录"}
             </Button>
-          </CardFooter>
+          </CardPanel>
         </form>
       </Card>
     </div>

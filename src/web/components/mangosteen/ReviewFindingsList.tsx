@@ -21,21 +21,21 @@ function severityMeta(severity: ReviewFinding["severity"]): {
 function FindingTitleRow({ finding, htmlFor }: { finding: ReviewFinding; htmlFor?: string }) {
   const sev = severityMeta(finding.severity);
   const content = (
-    <>
-      <Badge size="sm" variant={sev.variant}>
+    <span className="min-w-0 leading-5">
+      <Badge size="sm" variant={sev.variant} className="me-2 align-text-bottom">
         {sev.label}
       </Badge>
       <span className="font-medium text-foreground">{finding.title}</span>
-    </>
+    </span>
   );
   if (htmlFor) {
     return (
-      <Label htmlFor={htmlFor} className="flex cursor-pointer flex-wrap items-center gap-1.5 text-xs sm:text-xs">
+      <Label htmlFor={htmlFor} className="block cursor-pointer text-sm">
         {content}
       </Label>
     );
   }
-  return <div className="flex flex-wrap items-center gap-1.5 text-xs">{content}</div>;
+  return <div className="text-sm">{content}</div>;
 }
 
 function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
@@ -49,7 +49,7 @@ function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
         <p className="mt-1 leading-relaxed text-foreground/85">建议：{suggestion}</p>
       )}
       {finding.files && finding.files.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-muted-foreground">
+        <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
           {finding.files.map((rawFile, idx) => {
             const classified = openFileLink ? classifyMarkdownHref(rawFile) : null;
             return (
@@ -60,7 +60,7 @@ function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
                     type="button"
                     data-file-link={classified.path}
                     title={`在右侧边栏查看 ${rawFile}`}
-                    className="console-link text-left font-mono text-[11px]"
+                    className="console-link text-left font-mono text-xs"
                     onClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
@@ -124,7 +124,7 @@ export function ReviewFindingsList({
     const f = findings[0]!;
     return (
       <div
-        className="mt-3 border-t border-border/60 pt-3"
+        className="mt-3 border-t border-border pt-3"
         data-testid={`review-findings-${messageId}`}
       >
         <div className="flex items-start justify-between gap-3 text-xs">
@@ -170,11 +170,11 @@ export function ReviewFindingsList({
 
   return (
     <div
-      className="mt-3 flex flex-col gap-2 border-t border-border/60 pt-3"
+      className="mt-3 flex flex-col gap-3 border-t border-border pt-3"
       data-testid={`review-findings-${messageId}`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
-        <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground select-none sm:text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground select-none">
           <Checkbox
             checked={allSelected}
             indeterminate={someSelected}
@@ -206,7 +206,7 @@ export function ReviewFindingsList({
       </div>
 
       {/* Flat hairline-divided finding rows (no nested cards inside reviewer surface) */}
-      <div className="divide-y divide-border/50">
+      <div className="divide-y divide-border">
         {findings.map((f, idx) => {
           const isSelected = selectedIndices.has(idx);
           const checkboxId = `${idPrefix}-finding-${idx}`;
@@ -214,9 +214,9 @@ export function ReviewFindingsList({
           return (
             <div
               key={`${f.id}-${idx}`}
-              className="flex items-start justify-between gap-3 py-2.5 text-xs first:pt-1 last:pb-0"
+              className="flex items-start justify-between gap-3 py-3 text-xs first:pt-1 last:pb-0"
             >
-              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
                 <Checkbox
                   id={checkboxId}
                   checked={isSelected}

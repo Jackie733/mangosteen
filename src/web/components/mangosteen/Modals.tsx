@@ -117,8 +117,8 @@ export function AddProjectModal() {
             void handleAdd(pathInput);
           }}
         >
-          <DialogPanel className="flex flex-col gap-3.5">
-            <div className="flex items-center gap-1.5">
+          <DialogPanel className="flex flex-col gap-3">
+            <div className="flex items-center gap-2">
               {dirData?.parentPath && (
                 <Button
                   type="button"
@@ -175,7 +175,7 @@ export function AddProjectModal() {
             />
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="add-project-name" className="text-xs text-muted-foreground">
                   名称
                 </Label>
@@ -186,7 +186,7 @@ export function AddProjectModal() {
                   onChange={(e) => setNameInput(e.target.value)}
                 />
               </div>
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="add-project-privacy" className="text-xs text-muted-foreground">
                   隐私模式
                 </Label>
@@ -436,9 +436,9 @@ export function ProjectSettingsModal() {
       }
     >
       {section === "automation" && (
-        <div className="divide-y divide-border/60 text-xs" data-testid="project-pane-automation">
-          <div className="flex items-center justify-between gap-4 pb-3.5">
-            <Label htmlFor="proj-auto-check" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+        <div className="divide-y divide-border text-sm" data-testid="project-pane-automation">
+          <div className="flex items-center justify-between gap-4 pb-3">
+            <Label htmlFor="proj-auto-check" className="cursor-pointer font-medium text-foreground text-sm">
               产码后自动运行 Checks
             </Label>
             <Switch
@@ -449,8 +449,8 @@ export function ProjectSettingsModal() {
             />
           </div>
 
-          <div className="flex items-center justify-between gap-4 pt-3.5">
-            <Label htmlFor="proj-auto-heal" className="cursor-pointer font-semibold text-foreground text-xs sm:text-xs">
+          <div className="flex items-center justify-between gap-4 pt-3">
+            <Label htmlFor="proj-auto-heal" className="cursor-pointer font-medium text-foreground text-sm">
               Checks 失败时自动修复
             </Label>
             <Switch
@@ -466,9 +466,9 @@ export function ProjectSettingsModal() {
       {section === "checks" && (
         <div className="flex flex-col gap-3 text-xs" data-testid="project-pane-checks">
           {checks.length === 0 ? (
-            <Empty className="gap-3 rounded-xl bg-muted/30 px-4 py-8">
+            <Empty className="gap-3 rounded-xl bg-muted px-4 py-8">
               <EmptyHeader className="gap-1">
-                <EmptyTitle className="text-xs font-medium">未配置</EmptyTitle>
+                <EmptyTitle className="text-sm font-medium">未配置</EmptyTitle>
               </EmptyHeader>
               <EmptyContent>
                 <Button
@@ -485,9 +485,9 @@ export function ProjectSettingsModal() {
             </Empty>
           ) : (
             <div className="flex flex-col gap-3">
-              <div className="divide-y divide-border/60">
+              <div className="divide-y divide-border">
                 {checks.map((c, idx) => (
-                  <div key={c.id} className="flex flex-col gap-2.5 py-3.5 first:pt-0 last:pb-0">
+                  <div key={c.id} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0">
                     <div className="flex items-center gap-2">
                       <Input
                         size="sm"
@@ -528,7 +528,7 @@ export function ProjectSettingsModal() {
                       </Button>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      <Label className="cursor-pointer gap-2 text-[11px] font-normal text-muted-foreground sm:text-[11px]">
+                      <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground">
                         <Switch
                           size="sm"
                           checked={c.runOnAutoCheck !== false}
@@ -558,7 +558,7 @@ export function ProjectSettingsModal() {
                           );
                         }}
                         placeholder="路径过滤，如 src/web/**"
-                        className="min-w-[220px] flex-1 font-mono text-[11px]"
+                        className="min-w-[200px] flex-1 font-mono text-xs"
                       />
                     </div>
                   </div>
@@ -583,7 +583,7 @@ export function ProjectSettingsModal() {
 
       {section === "worktree" && (
         <div className="flex flex-col gap-4 text-xs" data-testid="project-pane-worktree">
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label htmlFor="wt-setup" className="text-xs font-medium text-foreground">
               初始化脚本
             </Label>
@@ -596,7 +596,7 @@ export function ProjectSettingsModal() {
               className="font-mono text-xs"
             />
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label htmlFor="wt-preview" className="text-xs font-medium text-foreground">
               预览命令
             </Label>
@@ -609,7 +609,7 @@ export function ProjectSettingsModal() {
               className="font-mono text-xs"
             />
           </div>
-          <div className="flex flex-col gap-1.5">
+          <div className="flex flex-col gap-2">
             <Label htmlFor="wt-idle" className="text-xs font-medium text-foreground">
               空闲回收阈值（小时）
             </Label>
@@ -644,9 +644,9 @@ export function ProjectSettingsModal() {
       )}
 
       {section === "general" && (
-        <div className="flex flex-col gap-5 text-xs" data-testid="project-pane-general">
+        <div className="flex flex-col gap-4 text-xs" data-testid="project-pane-general">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               <Label htmlFor="proj-privacy" className="text-xs font-medium text-foreground">
                 隐私模式
               </Label>
@@ -661,7 +661,7 @@ export function ProjectSettingsModal() {
                 ]}
               />
             </div>
-            <div className="flex flex-col gap-1.5">
+            <div className="flex flex-col gap-2">
               <Label htmlFor="proj-lang" className="text-xs font-medium text-foreground">
                 输出语言
               </Label>
@@ -680,9 +680,9 @@ export function ProjectSettingsModal() {
           </div>
 
           {projectData?.root && (
-            <div className="flex flex-col gap-1 rounded-xl bg-muted/40 px-3 py-2.5">
-              <span className="text-[11px] text-muted-foreground">项目目录</span>
-              <span className="break-all font-mono text-[11px] text-foreground">{projectData.root}</span>
+            <div className="flex flex-col gap-1 rounded-xl border border-border bg-muted px-3 py-3">
+              <span className="text-xs text-muted-foreground">项目目录</span>
+              <span className="break-all font-mono text-xs text-foreground">{projectData.root}</span>
             </div>
           )}
         </div>

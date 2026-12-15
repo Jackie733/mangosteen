@@ -592,9 +592,9 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
   return (
     <main data-testid="mgs-center-stage" className="flex min-w-0 flex-1 flex-col bg-background">
-      {/* Ultra-minimal coss Top Header Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-3 sm:px-4">
-        <div className="flex min-w-0 items-center gap-2">
+      {/* Minimal Top Header Bar (48px) */}
+      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-3 sm:px-4">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           {!sidebarOpen && (
             <div className="flex shrink-0 items-center gap-1">
               <Button
@@ -645,7 +645,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                   setTitleDraft(detail.state.title);
                   setEditingTitle(true);
                 }}
-                className="truncate rounded-md px-1.5 py-0.5 -mx-1.5 text-sm font-semibold text-foreground transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                className="min-w-0 truncate rounded-md px-1 py-1 -mx-1 text-base font-semibold text-foreground transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                 title="点击重命名"
               >
                 {detail.state.title}
@@ -654,24 +654,27 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           ) : selectedTaskId && taskLoading ? (
             <Skeleton className="h-4 w-36 rounded-md" data-testid="task-title-skeleton" />
           ) : selectedTaskId && taskError ? (
-            <span className="text-sm font-medium text-destructive-foreground">{isGeneral ? "会话加载失败" : "任务加载失败"}</span>
+            <span className="text-sm font-medium text-destructive">{isGeneral ? "会话加载失败" : "任务加载失败"}</span>
           ) : null}
 
           {detail && isGeneral ? (
-            <Badge variant="secondary" size="sm" data-testid="header-general-badge" className="hidden sm:inline-flex">
+            <span
+              data-testid="header-general-badge"
+              className="hidden shrink-0 items-center gap-1 text-xs text-muted-foreground sm:inline-flex"
+            >
               <MessageSquare aria-hidden="true" className="size-3" />
               <span>{GENERAL_WORKSPACE_NAME}</span>
-            </Badge>
+            </span>
           ) : detail?.state.worktree.branch ? (
-            <Badge variant="secondary" size="sm" className="hidden font-mono sm:inline-flex">
+            <span className="hidden shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground md:inline-flex">
               <GitBranch aria-hidden="true" className="size-3" />
               <span>{detail.state.worktree.branch}</span>
-            </Badge>
+            </span>
           ) : null}
         </div>
 
-        {/* Right Header Pills: collapsed projection of RightPanel signals */}
-        <div className="flex shrink-0 items-center gap-1.5">
+        {/* Right Header Controls: restrained desktop signal toggles + right panel button */}
+        <div className="flex shrink-0 items-center gap-1">
           {detail && (
             <>
               {!rightPanelOpen && (
@@ -680,15 +683,16 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     <Button
                       type="button"
                       size="xs"
-                      variant="outline"
+                      variant="ghost"
                       data-testid="header-diff-pill"
+                      className="hidden sm:inline-flex"
                       onClick={() => openRightPanelTab("diff")}
                     >
-                      <FileDiff aria-hidden="true" className="size-3.5" />
-                      <span className="font-mono text-[11px] tabular-nums">
-                        <span className="text-success-foreground">+{diffStats.additions}</span>
+                      <FileDiff aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                      <span className="font-mono text-xs tabular-nums">
+                        <span className="text-brand">+{diffStats.additions}</span>
                         {diffStats.deletions > 0 && (
-                          <span className="ms-1 text-destructive-foreground">-{diffStats.deletions}</span>
+                          <span className="ms-1 text-destructive">-{diffStats.deletions}</span>
                         )}
                       </span>
                     </Button>
@@ -698,16 +702,17 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     <Button
                       type="button"
                       size="xs"
-                      variant="outline"
+                      variant="ghost"
                       data-testid="header-checks-pill"
+                      className="hidden sm:inline-flex"
                       onClick={() => openRightPanelTab("checks")}
                     >
                       {latestChecks.allPassed ? (
-                        <CheckCircle2 aria-hidden="true" className="size-3.5 text-success opacity-100" />
+                        <CheckCircle2 aria-hidden="true" className="size-3.5 text-brand opacity-100" />
                       ) : (
                         <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
                       )}
-                      <span className={detail.checksStale ? "text-warning-foreground" : ""}>
+                      <span className={!latestChecks.allPassed ? "text-destructive" : "text-muted-foreground"}>
                         Checks{detail.checksStale ? " · 已过期" : ""}
                       </span>
                     </Button>
@@ -717,13 +722,14 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     <Button
                       type="button"
                       size="xs"
-                      variant="outline"
+                      variant="ghost"
                       data-testid="header-files-pill"
+                      className="hidden sm:inline-flex"
                       onClick={() => openRightPanelTab("files")}
                     >
-                      <FolderOpen aria-hidden="true" className="size-3.5" />
+                      <FolderOpen aria-hidden="true" className="size-3.5 text-muted-foreground" />
                       <span>文件</span>
-                      <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                      <span className="font-mono text-xs tabular-nums text-muted-foreground">
                         {scratchFileCount}
                       </span>
                     </Button>
@@ -733,11 +739,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     <Button
                       type="button"
                       size="xs"
-                      variant="outline"
+                      variant="ghost"
                       data-testid="header-plan-pill"
+                      className="hidden sm:inline-flex"
                       onClick={() => openRightPanelTab("plan")}
                     >
-                      <FileText aria-hidden="true" className="size-3.5" />
+                      <FileText aria-hidden="true" className="size-3.5 text-muted-foreground" />
                       <span>Plan</span>
                     </Button>
                   )}
@@ -828,10 +835,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           />
         ) : isNewCanvas ? (
           <div className="flex flex-1 basis-0 flex-col justify-end">
-            <div data-testid="new-task-canvas" className="new-task-heading mb-5 flex flex-col items-center px-4 text-center">
-              <div className="mb-3 flex size-11 items-center justify-center rounded-2xl bg-brand-soft ring-1 ring-brand/15">
-                <BrandMark className="size-7" />
-              </div>
+            <div data-testid="new-task-canvas" className="new-task-heading mb-6 flex flex-col items-center gap-3 px-4 text-center">
+              <BrandMark className="size-8" />
               <h2 className="text-xl font-semibold tracking-tight text-foreground">
                 {canvasTitle}
               </h2>

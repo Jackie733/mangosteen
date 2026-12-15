@@ -236,7 +236,7 @@ export function ImageLightbox({
 
   const isTransformed = scale !== 1 || rotation !== 0 || pan.x !== 0 || pan.y !== 0;
   const lightboxBtnClass =
-    "text-white/85 hover:bg-white/15 hover:text-white focus-visible:ring-white/60 disabled:opacity-40";
+    "text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-40";
 
   return (
     <Dialog
@@ -250,18 +250,18 @@ export function ImageLightbox({
     >
       {displayedImage && (
         <DialogPortal>
-          <DialogBackdrop className="bg-black/60 backdrop-blur-md" />
+          <DialogBackdrop className="bg-backdrop backdrop-blur-xs" />
           <DialogPrimitive.Popup
             data-testid="attachment-lightbox"
-            className="fixed inset-0 z-50 flex flex-col text-white outline-none transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0"
+            className="fixed inset-0 z-50 flex flex-col bg-background/95 text-foreground outline-none transition-opacity duration-150 data-ending-style:opacity-0 data-starting-style:opacity-0"
           >
-            <header className="flex h-12 shrink-0 items-center justify-between gap-4 px-4">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <DialogTitle className="truncate font-sans text-sm font-medium text-white/95">
+            <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border bg-background px-4">
+              <div className="flex min-w-0 items-center gap-3">
+                <DialogTitle className="truncate font-sans text-sm font-medium text-foreground">
                   {displayedImage.name}
                 </DialogTitle>
                 {images.length > 1 && activeIndex >= 0 && (
-                  <span className="shrink-0 text-xs text-white/70 tabular-nums">
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                     {activeIndex + 1} / {images.length}
                   </span>
                 )}
@@ -272,7 +272,7 @@ export function ImageLightbox({
                 </DialogDescription>
               </div>
 
-              <div className="flex shrink-0 items-center gap-0.5" data-testid="lightbox-controls">
+              <div className="flex shrink-0 items-center gap-1" data-testid="lightbox-controls">
                 <Button
                   type="button"
                   size="icon"
@@ -301,7 +301,7 @@ export function ImageLightbox({
                   disabled={!isTransformed}
                   data-testid="lightbox-zoom-reset"
                   onClick={resetTransform}
-                  className={`min-w-11 px-1.5 font-mono text-xs tabular-nums ${lightboxBtnClass}`}
+                  className={`min-w-12 px-2 font-mono text-xs tabular-nums ${lightboxBtnClass}`}
                 >
                   {Math.round(scale * 100)}%
                 </Button>
@@ -318,7 +318,7 @@ export function ImageLightbox({
                 >
                   <ZoomIn aria-hidden="true" className="size-4" />
                 </Button>
-                <Separator orientation="vertical" className="mx-1 h-4 bg-white/15" />
+                <Separator orientation="vertical" className="mx-1 h-4" />
                 <Button
                   type="button"
                   size="icon"
@@ -341,7 +341,7 @@ export function ImageLightbox({
                     title="生成提示词 (I)"
                     data-testid="lightbox-caption-toggle"
                     onClick={() => setShowCaption((prev) => !prev)}
-                    className={`${lightboxBtnClass} ${showCaption ? "bg-white/15 text-white" : ""}`}
+                    className={`${lightboxBtnClass} ${showCaption ? "bg-muted text-foreground" : ""}`}
                   >
                     <Info aria-hidden="true" className="size-4" />
                   </Button>
@@ -409,7 +409,7 @@ export function ImageLightbox({
                   transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale}) rotate(${rotation}deg)`,
                   transition: dragging ? "none" : "transform 160ms cubic-bezier(0.215, 0.61, 0.355, 1)",
                 }}
-                className={`max-h-full w-auto max-w-full rounded-sm object-contain shadow-2xl will-change-transform motion-reduce:transition-none ${
+                className={`max-h-full w-auto max-w-full rounded-sm border border-border object-contain will-change-transform motion-reduce:transition-none ${
                   scale > 1 ? (dragging ? "cursor-grabbing" : "cursor-grab") : "cursor-zoom-in"
                 }`}
               />
@@ -418,28 +418,28 @@ export function ImageLightbox({
                   <Button
                     type="button"
                     size="icon-lg"
-                    variant="ghost"
+                    variant="outline"
                     aria-label="上一张图片"
                     title="上一张图片 (←)"
                     onClick={(event) => {
                       event.stopPropagation();
                       onActiveIdChange(images[(activeIndex - 1 + images.length) % images.length]!.id);
                     }}
-                    className="absolute top-1/2 left-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
+                    className="absolute top-1/2 left-4 -translate-y-1/2 rounded-full"
                   >
                     <ChevronLeft aria-hidden="true" className="size-5" />
                   </Button>
                   <Button
                     type="button"
                     size="icon-lg"
-                    variant="ghost"
+                    variant="outline"
                     aria-label="下一张图片"
                     title="下一张图片 (→)"
                     onClick={(event) => {
                       event.stopPropagation();
                       onActiveIdChange(images[(activeIndex + 1) % images.length]!.id);
                     }}
-                    className="absolute top-1/2 right-4 -translate-y-1/2 rounded-full border border-white/15 bg-black/45 text-white/90 shadow-lg backdrop-blur-sm hover:bg-black/65 hover:text-white focus-visible:ring-white/60 before:rounded-full"
+                    className="absolute top-1/2 right-4 -translate-y-1/2 rounded-full"
                   >
                     <ChevronRight aria-hidden="true" className="size-5" />
                   </Button>
@@ -451,11 +451,11 @@ export function ImageLightbox({
                   onClick={(event) => event.stopPropagation()}
                   onWheel={(event) => event.stopPropagation()}
                   onPointerDown={(event) => event.stopPropagation()}
-                  className="absolute top-2 right-4 z-10 flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-white/15 bg-zinc-950/90 text-white shadow-2xl backdrop-blur-md"
+                  className="absolute top-2 right-4 z-10 flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
                 >
-                  <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-                    <span className="text-xs font-medium text-white/90">生成提示词</span>
-                    <div className="flex items-center gap-0.5">
+                  <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
+                    <span className="text-xs font-medium text-foreground">生成提示词</span>
+                    <div className="flex items-center gap-1">
                       <Button
                         type="button"
                         size="xs"
@@ -467,7 +467,7 @@ export function ImageLightbox({
                           if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
                           copyTimerRef.current = setTimeout(() => setCopiedCaption(false), 1600);
                         }}
-                        className={`h-6 px-2 text-[11px] ${lightboxBtnClass}`}
+                        className={`h-6 px-2 text-xs ${lightboxBtnClass}`}
                       >
                         {copiedCaption ? <Check aria-hidden="true" className="size-3" /> : <Copy aria-hidden="true" className="size-3" />}
                         <span>{copiedCaption ? "已复制" : "复制"}</span>
@@ -485,11 +485,10 @@ export function ImageLightbox({
                     </div>
                   </div>
                   <ScrollArea
-                    className="h-auto max-h-64 [&_[data-slot=scroll-area-thumb]]:bg-white/25"
-                    scrollFade
+                    className="h-auto max-h-64"
                     overscrollContain
                   >
-                    <p className="select-text px-3 py-2.5 text-xs leading-relaxed break-words whitespace-pre-wrap text-white/80">
+                    <p className="select-text px-3 py-3 text-xs leading-relaxed break-words whitespace-pre-wrap text-muted-foreground">
                       {displayedImage.caption}
                     </p>
                   </ScrollArea>
@@ -541,14 +540,14 @@ export function AttachmentPreview({
 
   return (
     <div
-      className={`flex flex-wrap items-center ${isGallery ? "mt-3 gap-3" : "gap-1.5"} ${align === "end" ? "justify-end" : ""}`}
+      className={`flex flex-wrap items-center ${isGallery ? "mt-3 gap-3" : "gap-2"} ${align === "end" ? "justify-end" : ""}`}
       data-testid={isGallery ? "assistant-attachment-gallery" : undefined}
     >
       {images.map((meta) =>
         isGallery ? (
           <figure
             key={meta.id}
-            className="group relative flex max-w-full flex-col overflow-hidden rounded-xl border border-border/65 bg-muted/25 shadow-xs"
+            className="group relative flex max-w-full flex-col overflow-hidden rounded-xl border border-border bg-muted"
           >
             <button
               type="button"
@@ -557,7 +556,7 @@ export function AttachmentPreview({
               title={`${meta.name} · ${formatSize(meta.size)}`}
               aria-label={`预览图片 ${meta.name}`}
               onClick={() => setPreviewId(meta.id)}
-              className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted/20 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+              className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
             >
               <img
                 src={urlFor(meta.id)}
@@ -567,7 +566,7 @@ export function AttachmentPreview({
                 className="max-h-96 w-auto max-w-full object-contain transition-opacity group-hover:opacity-95"
               />
             </button>
-            <figcaption className="flex items-center justify-between gap-2 border-t border-border/50 bg-background/80 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <figcaption className="flex items-center justify-between gap-2 border-t border-border bg-background px-3 py-2 text-xs text-muted-foreground">
               <span className="min-w-0 truncate font-mono" title={meta.name}>
                 {meta.name}
               </span>
@@ -581,7 +580,7 @@ export function AttachmentPreview({
                     data-testid={`reuse-attachment-${meta.id}`}
                     title="引用此图到输入框继续编辑"
                     onClick={() => onReuseImage(meta)}
-                    className="h-6 px-1.5 text-[11px]"
+                    className="h-6 px-2 text-xs"
                   >
                     <ImagePlus aria-hidden="true" className="size-3" />
                     <span>继续编辑</span>
@@ -609,7 +608,7 @@ export function AttachmentPreview({
               title={`${meta.name} · ${formatSize(meta.size)}`}
               aria-label={`预览图片 ${meta.name}`}
               onClick={() => setPreviewId(meta.id)}
-              className={`block cursor-pointer overflow-hidden border border-border/70 bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
+              className={`block cursor-pointer overflow-hidden border border-border bg-muted transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none ${
                 effectiveVariant === "compact" ? "rounded-lg" : "rounded-xl"
               }`}
             >
@@ -633,7 +632,7 @@ export function AttachmentPreview({
                 aria-label={`移除附件 ${meta.name}`}
                 title="移除附件"
                 onClick={() => onRemove(meta.id)}
-                className="absolute -top-1.5 -right-1.5 size-5 rounded-full bg-background p-0 text-muted-foreground shadow-sm hover:text-foreground before:rounded-full"
+                className="absolute -top-1 -right-1 size-5 rounded-full bg-background p-0 text-muted-foreground hover:text-foreground"
               >
                 <X aria-hidden="true" className="size-3" />
               </Button>

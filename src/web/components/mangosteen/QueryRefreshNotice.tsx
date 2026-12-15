@@ -66,7 +66,7 @@ export function QueryRefreshNotice({
   if (failed.length === 0) return null;
 
   return (
-    <div className="flex shrink-0 flex-col gap-1.5 px-3 pt-2 sm:px-4" data-testid="query-refresh-notices">
+    <div className="flex shrink-0 flex-col gap-2 px-3 pt-2 sm:px-4" data-testid="query-refresh-notices">
       {failed.map((query) => {
         const label = RESOURCE_LABELS[String(query.queryKey[0] ?? "")] ?? "相关数据";
         return (

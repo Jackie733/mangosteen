@@ -283,7 +283,7 @@ function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
         <span className="flex min-w-0 items-center gap-2">
           <span className="console-msg-code-lang">{lang || "text"}</span>
           {lineCount > 1 && (
-            <span className="font-mono text-[10.5px] text-muted-foreground/75 tabular-nums">
+            <span className="font-mono text-xs text-muted-foreground tabular-nums">
               {lineCount} 行
             </span>
           )}
@@ -306,7 +306,7 @@ function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
               type="button"
               size="xs"
               variant="ghost"
-              className="console-msg-code-copy h-6 px-1.5 text-[11px]"
+              className="console-msg-code-copy h-6 px-2 text-xs"
               data-testid="codeblock-expand-toggle"
               onClick={() => setExpanded((e) => !e)}
             >
@@ -737,7 +737,7 @@ function createImageComponent(
       <span
         data-testid="markdown-inline-image"
         data-attachment-id={resolved.attachmentId}
-        className="group relative my-2 inline-flex max-w-full flex-col overflow-hidden rounded-xl border border-border/65 bg-muted/25 shadow-xs align-middle"
+        className="group relative my-2 inline-flex max-w-full flex-col overflow-hidden rounded-lg border border-border bg-surface align-middle"
       >
         <button
           type="button"
@@ -764,7 +764,7 @@ function createImageComponent(
           />
         </button>
         {(canDownload || (matchedMeta && mediaContext?.onReuseAttachment)) && (
-          <span className="flex items-center justify-between gap-2 border-t border-border/50 bg-background/80 px-2.5 py-1 text-[11px] text-muted-foreground">
+          <span className="flex items-center justify-between gap-2 border-t border-border bg-background px-3 py-1 text-xs text-muted-foreground">
             <span className="min-w-0 truncate font-mono" title={resolved.fileName ?? label}>
               {resolved.fileName ?? label}
             </span>
@@ -777,7 +777,7 @@ function createImageComponent(
                   data-testid={`reuse-attachment-${matchedMeta.id}`}
                   title="引用此图到输入框继续编辑"
                   onClick={() => mediaContext.onReuseAttachment?.(matchedMeta)}
-                  className="h-6 px-1.5 text-[11px]"
+                  className="h-6 px-2 text-xs"
                 >
                   <ImagePlus aria-hidden="true" className="size-3" />
                   <span>继续编辑</span>
@@ -856,7 +856,7 @@ export const MarkdownContent = memo(function MarkdownContent({
   );
 
   return (
-    <div className={cn("console-msg-rich text-[14px] leading-[1.68]", streaming && "is-streaming", className)}>
+    <div className={cn("console-msg-rich text-base leading-6", streaming && "is-streaming", className)}>
       {blocks ? (
         blocks.map((block, idx) => (
           <MemoMarkdownBlock

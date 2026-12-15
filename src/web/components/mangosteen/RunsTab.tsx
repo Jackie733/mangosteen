@@ -83,15 +83,15 @@ export function RunsTab({
 
   return (
     <div className="@container flex flex-col gap-4">
-      {/* Borderless soft-tinted single stat strip (container-queried 2 -> 4 cols) */}
+      {/* Single stat strip (flat surface + hairline dividers) */}
       {runs.length > 0 && (
         <div
-          className="grid grid-cols-2 divide-y divide-border/50 overflow-hidden rounded-xl bg-muted/40 @[380px]:grid-cols-4 @[380px]:divide-y-0 @[380px]:divide-x"
+          className="grid grid-cols-2 divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface @[380px]:grid-cols-4 @[380px]:divide-y-0 @[380px]:divide-x"
           data-testid="runs-usage-summary"
         >
           <div className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">耗时</div>
-            <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
+            <div className="text-xs text-muted-foreground">耗时</div>
+            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
               {formatDurationBrief(summary.totalDurationMs)}
             </div>
           </div>
@@ -100,8 +100,8 @@ export function RunsTab({
             <TooltipTrigger
               render={
                 <div className="px-3 py-2">
-                  <div className="text-[11px] text-muted-foreground">Token</div>
-                  <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
+                  <div className="text-xs text-muted-foreground">Token</div>
+                  <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
                     {summary.totalTokens > 0 ? formatCompactTokens(summary.totalTokens) : "—"}
                   </div>
                 </div>
@@ -113,15 +113,15 @@ export function RunsTab({
           </Tooltip>
 
           <div className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">缓存</div>
-            <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
+            <div className="text-xs text-muted-foreground">缓存</div>
+            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
               {summary.cacheHitRate !== null ? `${Math.round(summary.cacheHitRate * 100)}%` : "—"}
             </div>
           </div>
 
           <div className="px-3 py-2">
-            <div className="text-[11px] text-muted-foreground">费用</div>
-            <div className="mt-0.5 text-xs font-semibold text-foreground tabular-nums">
+            <div className="text-xs text-muted-foreground">费用</div>
+            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">
               {summary.hasCostData ? formatCostUsd(summary.totalCostUsd, summary.hasEstimatedCost) : "—"}
             </div>
           </div>
@@ -129,7 +129,7 @@ export function RunsTab({
       )}
 
       {runs.length === 0 ? (
-        <Empty className="gap-1.5 rounded-xl bg-muted/30 px-4 py-8">
+        <Empty className="gap-2 rounded-xl bg-muted px-4 py-8">
           <EmptyHeader className="gap-1">
             <Activity aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
             <EmptyTitle className="text-xs font-medium">暂无运行记录</EmptyTitle>
@@ -166,16 +166,16 @@ export function RunsTab({
                     >
                       {run.action}
                     </Badge>
-                    <span className="truncate font-mono text-[11px] text-foreground">
+                    <span className="truncate font-mono text-xs text-foreground">
                       {run.harness}/{run.effectiveModel || run.model}
                     </span>
                     {run.rewound && (
-                      <Badge size="sm" variant="secondary" className="h-4 px-1.5 text-[10px]">
+                      <Badge size="sm" variant="secondary">
                         已回退
                       </Badge>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground tabular-nums">
+                  <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground tabular-nums">
                     <span>{(run.durationMs / 1000).toFixed(1)}s</span>
                     {run.usage?.totalTokens ? <span>{formatCompactTokens(run.usage.totalTokens)} tok</span> : null}
                     <ChevronDown
@@ -196,7 +196,7 @@ export function RunsTab({
                           data-testid={`run-mode-steps-${run.id}`}
                           data-checked={mode === "steps" ? "" : undefined}
                           onClick={() => void switchMode(run.id, "steps")}
-                          className="text-[11px]"
+                          className="text-xs"
                         >
                           <ListTree aria-hidden="true" className="size-3" />
                           <span>步骤</span>
@@ -205,7 +205,7 @@ export function RunsTab({
                           data-testid={`run-mode-log-${run.id}`}
                           data-checked={mode === "log" ? "" : undefined}
                           onClick={() => void switchMode(run.id, "log")}
-                          className="text-[11px]"
+                          className="text-xs"
                         >
                           <FileText aria-hidden="true" className="size-3" />
                           <span>日志</span>
@@ -243,7 +243,7 @@ export function RunsTab({
                         defaultExpanded
                       />
                     ) : loadingLogId === run.id ? (
-                      <div className="flex items-center gap-2 py-2 text-[11px] text-muted-foreground">
+                      <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
                         <Spinner className="size-3" />
                         <span>加载中…</span>
                       </div>

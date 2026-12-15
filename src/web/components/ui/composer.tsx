@@ -134,7 +134,7 @@ export function Composer({
         data-disabled={disabled ? "" : undefined}
         data-readonly={readOnly ? "" : undefined}
         className={cn(
-          "relative flex min-h-0 min-w-0 cursor-text flex-col rounded-2xl border border-input bg-background not-dark:bg-clip-padding text-foreground shadow-xs/5 ring-ring/24 transition-shadow before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-2xl,1rem)-1px)] focus-within:border-ring focus-within:shadow-none focus-within:ring-[3px] focus-within:before:shadow-none not-data-disabled:not-focus-within:before:shadow-[0_1px_--theme(--color-black/4%)] data-disabled:cursor-default data-disabled:opacity-64 dark:bg-input/32 dark:not-data-disabled:not-focus-within:before:shadow-[0_-1px_--theme(--color-white/6%)]",
+          "relative flex min-h-0 min-w-0 cursor-text flex-col rounded-xl border border-input bg-background text-foreground transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20 data-disabled:cursor-default data-disabled:opacity-50",
           className,
         )}
         onSubmit={handleFormSubmit}
@@ -168,7 +168,7 @@ export function ComposerHeader({
     <div
       data-slot="composer-header"
       className={cn(
-        "flex min-w-0 flex-col gap-1.5 border-b border-border/60 px-3 py-2 text-xs",
+        "flex min-w-0 flex-col gap-2 border-b border-border px-3 py-2 text-xs",
         className,
       )}
       {...props}
@@ -235,7 +235,7 @@ export function ComposerInput({
         }}
         onKeyDown={handleKeyDown}
         className={cn(
-          "block min-h-[44px] w-full min-w-0 resize-none overflow-hidden border-0 bg-transparent px-3 pt-2.5 pb-1.5 text-[13px] leading-[1.5] text-foreground outline-none placeholder:text-muted-foreground/75 disabled:cursor-default",
+          "block min-h-[44px] w-full min-w-0 resize-none overflow-hidden border-0 bg-transparent px-3 pt-3 pb-2 text-base leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-default",
           className,
         )}
         {...props}
@@ -252,7 +252,7 @@ export function ComposerActions({
     <div
       data-slot="composer-actions"
       className={cn(
-        "flex flex-wrap items-center justify-between gap-1.5 px-2 pb-2 pt-1",
+        "flex flex-wrap items-center justify-between gap-2 px-2 pb-2 pt-1",
         className,
       )}
       {...props}

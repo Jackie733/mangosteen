@@ -19,55 +19,55 @@ function ensureXtermStylesheet(): void {
   document.head.appendChild(link);
 }
 
-/** Harmonized Mangosteen neutral + plum terminal palette with legible 16-color ANSI tokens. */
+/** Strict 5-token Mangosteen terminal palette (canvas, surface, ink, accent, danger). */
 function buildXtermTheme(theme: "light" | "dark") {
   if (theme === "dark") {
     return {
-      background: "#121213",
-      foreground: "#e4e4e7",
-      cursor: "#dc84c8",
-      cursorAccent: "#121213",
-      selectionBackground: "rgba(220, 132, 200, 0.24)",
-      black: "#27272a",
-      red: "#f87171",
-      green: "#4ade80",
-      yellow: "#fbbf24",
-      blue: "#60a5fa",
-      magenta: "#dc84c8",
-      cyan: "#38bdf8",
-      white: "#e4e4e7",
-      brightBlack: "#71717a",
-      brightRed: "#fca5a5",
-      brightGreen: "#86efac",
-      brightYellow: "#fde047",
-      brightBlue: "#93c5fd",
-      brightMagenta: "#f0abfc",
-      brightCyan: "#7dd3fc",
-      brightWhite: "#fafafa",
+      background: "#111113",
+      foreground: "#f4f4f5",
+      cursor: "#d87cc4",
+      cursorAccent: "#111113",
+      selectionBackground: "#d87cc4",
+      black: "#1b1b1f",
+      red: "#f26d6d",
+      green: "#d87cc4",
+      yellow: "#f4f4f5",
+      blue: "#d87cc4",
+      magenta: "#d87cc4",
+      cyan: "#f4f4f5",
+      white: "#f4f4f5",
+      brightBlack: "#1b1b1f",
+      brightRed: "#f26d6d",
+      brightGreen: "#d87cc4",
+      brightYellow: "#f4f4f5",
+      brightBlue: "#d87cc4",
+      brightMagenta: "#d87cc4",
+      brightCyan: "#f4f4f5",
+      brightWhite: "#f4f4f5",
     };
   }
   return {
-    background: "#f7f7f8",
-    foreground: "#171717",
+    background: "#f4f4f5",
+    foreground: "#18181b",
     cursor: "#7a2264",
-    cursorAccent: "#f7f7f8",
-    selectionBackground: "rgba(122, 34, 100, 0.16)",
-    black: "#171717",
-    red: "#dc2626",
-    green: "#15803d",
-    yellow: "#b45309",
-    blue: "#2563eb",
+    cursorAccent: "#ffffff",
+    selectionBackground: "#7a2264",
+    black: "#18181b",
+    red: "#c81e1e",
+    green: "#7a2264",
+    yellow: "#18181b",
+    blue: "#7a2264",
     magenta: "#7a2264",
-    cyan: "#0e7490",
-    white: "#52525b",
-    brightBlack: "#71717a",
-    brightRed: "#ef4444",
-    brightGreen: "#16a34a",
-    brightYellow: "#d97706",
-    brightBlue: "#3b82f6",
-    brightMagenta: "#a21caf",
-    brightCyan: "#0891b2",
-    brightWhite: "#171717",
+    cyan: "#18181b",
+    white: "#f4f4f5",
+    brightBlack: "#18181b",
+    brightRed: "#c81e1e",
+    brightGreen: "#7a2264",
+    brightYellow: "#18181b",
+    brightBlue: "#7a2264",
+    brightMagenta: "#7a2264",
+    brightCyan: "#18181b",
+    brightWhite: "#ffffff",
   };
 }
 
@@ -323,7 +323,7 @@ export default function TerminalTab({
                   : "已断开"}
           </Badge>
           {cwdLabel && (
-            <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground" title={session?.cwd}>
+            <span className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={session?.cwd}>
               {cwdLabel}
             </span>
           )}
@@ -380,7 +380,7 @@ export default function TerminalTab({
         </div>
       ) : (
         <div
-          className="relative min-h-0 flex-1 overflow-hidden px-2.5 py-2"
+          className="relative min-h-0 flex-1 overflow-hidden px-3 py-2"
           style={{ background: buildXtermTheme(theme).background }}
         >
           {connecting && (

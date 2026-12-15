@@ -559,7 +559,7 @@ export function Composer({
             role="listbox"
             aria-label="命令与技能"
             data-testid="composer-slash-menu"
-            className="absolute right-1 bottom-full left-1 z-30 mb-1.5 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg/5 before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-xl)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)]"
+            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
           >
             <ScrollArea
               className="h-auto"
@@ -577,8 +577,8 @@ export function Composer({
                     e.preventDefault();
                     applySlashEntry(item);
                   }}
-                  className={`flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                    idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
+                  className={`flex w-full items-center justify-between gap-3 rounded-lg px-2 py-2 text-left text-xs transition-colors ${
+                    idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent"
                   }`}
                 >
                   <div className="flex items-center gap-2 font-mono font-medium">
@@ -598,7 +598,7 @@ export function Composer({
             role="listbox"
             aria-label="引用文件"
             data-testid="composer-mention-menu"
-            className="absolute right-1 bottom-full left-1 z-30 mb-1.5 overflow-hidden rounded-xl border bg-popover text-popover-foreground shadow-lg/5 before:pointer-events-none before:absolute before:inset-0 before:rounded-[calc(var(--radius-xl)-1px)] before:shadow-[0_1px_--theme(--color-black/4%)]"
+            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
           >
             <ScrollArea
               className="h-auto"
@@ -606,7 +606,7 @@ export function Composer({
               overscrollContain
             >
               {mentionFiles.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-xs text-muted-foreground">未找到匹配文件</div>
+                <div className="px-2 py-2 text-xs text-muted-foreground">未找到匹配文件</div>
               ) : (
                 mentionFiles.map((fp, idx) => (
                   <button
@@ -619,8 +619,8 @@ export function Composer({
                       e.preventDefault();
                       applyFileMention(fp);
                     }}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left font-mono text-xs transition-colors ${
-                      idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent/60"
+                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left font-mono text-xs transition-colors ${
+                      idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent"
                     }`}
                   >
                     <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
@@ -680,7 +680,7 @@ export function Composer({
                       ? "输入消息…"
                       : "描述需求…"
             }
-            className="text-[14px] leading-relaxed"
+            className="text-base leading-6"
             onPaste={(e) => {
               const files = Array.from(e.clipboardData?.files ?? []);
               if (files.length > 0) {
@@ -857,7 +857,7 @@ export function Composer({
                                 {proj.name}
                               </span>
                               <span
-                                className="max-w-full truncate font-mono text-[11px] text-muted-foreground"
+                                className="max-w-full truncate font-mono text-xs text-muted-foreground"
                                 title={proj.root}
                               >
                                 {proj.root}
@@ -885,7 +885,7 @@ export function Composer({
                   <div
                     data-testid="composer-project-indicator"
                     title={projectTooltip}
-                    className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded-md px-1.5 text-sm font-medium text-muted-foreground select-none sm:h-6 sm:text-xs"
+                    className="hidden h-6 max-w-[160px] items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground select-none sm:inline-flex"
                   >
                     <ProjectIcon className="size-3.5 shrink-0 opacity-80" />
                     <span className="truncate">{projectName}</span>
@@ -904,8 +904,8 @@ export function Composer({
                   onClick={() => patchDraft(draftKey, { useWorktree: !draft.useWorktree })}
                   className={
                     draft.useWorktree
-                      ? "max-w-[150px] text-success-foreground hover:bg-success/10"
-                      : "max-w-[150px] text-muted-foreground"
+                      ? "max-w-[140px] text-brand hover:bg-brand-soft"
+                      : "max-w-[140px] text-muted-foreground"
                   }
                 >
                   <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
@@ -915,7 +915,7 @@ export function Composer({
             </ComposerActionGroup>
 
             {/* Right Action Group: Context Usage + Model + Effort + Send / Stop / Steer+Queue */}
-            <ComposerActionGroup align="end" className="shrink flex-wrap justify-end gap-1.5">
+            <ComposerActionGroup align="end" className="shrink flex-wrap justify-end gap-1">
               {contextUsage && (
                 contextUsage.level === "high" && !taskClosed && !isBusy ? (
                   <Badge
@@ -924,7 +924,7 @@ export function Composer({
                     data-testid="composer-context-usage"
                     data-level={contextUsage.level}
                     title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）· 点击填入 /compact 压缩上下文`}
-                    className="cursor-pointer font-mono text-[11px] tabular-nums"
+                    className="cursor-pointer font-mono text-xs tabular-nums"
                     render={
                       <button
                         type="button"
@@ -943,15 +943,15 @@ export function Composer({
                     title={`上下文占用 ${formatCompactTokens(contextUsage.peakContextTokens)} / ${formatCompactTokens(contextUsage.contextWindow)}（${contextUsage.percent}%）`}
                     className={
                       contextUsage.level === "normal"
-                        ? "bg-transparent font-mono text-[11px] font-normal text-muted-foreground/85 tabular-nums"
-                        : "font-mono text-[11px] tabular-nums"
+                        ? "bg-transparent font-mono text-xs font-normal text-muted-foreground tabular-nums"
+                        : "font-mono text-xs tabular-nums"
                     }
                   >
                     {contextUsage.percent}%
                   </Badge>
                 )
               )}
-              {/* Searchable Model Picker (coss Popover + ModelPickerMenu) */}
+              {/* Searchable Model Picker */}
               <Popover open={modelPopoverOpen} onOpenChange={setModelPopoverOpen}>
                 <PopoverTrigger
                   render={
@@ -960,7 +960,7 @@ export function Composer({
                       size="xs"
                       variant="ghost"
                       data-testid="composer-model-btn"
-                      className="max-w-[200px] text-muted-foreground"
+                      className="max-w-[180px] text-muted-foreground"
                     >
                       <ModelVendorIcon vendor={activeModelVendor} className="size-3.5" />
                       <span className="truncate">{modelLabel}</span>
@@ -970,7 +970,7 @@ export function Composer({
                           variant="error"
                           data-testid="composer-pool-cooldown-badge"
                           title={`${activeTargetPool.label} 近期触发限流冷却（约剩余 ${activeTargetCooldownLabel}），建议切换其他订阅池模型`}
-                          className="h-4 shrink-0 px-1 text-[10px]"
+                          className="shrink-0"
                         >
                           冷却 {activeTargetCooldownLabel}
                         </Badge>
@@ -981,7 +981,7 @@ export function Composer({
                           variant="warning"
                           data-testid="composer-pool-concurrency-badge"
                           title={`${activeTargetPool.label} 订阅池已有 ${activeTargetPoolCount} 个任务并发运行，建议错开到其他引擎/订阅池以降低限速`}
-                          className="h-4 shrink-0 px-1 text-[10px]"
+                          className="shrink-0"
                         >
                           {activeTargetPoolCount} 并发
                         </Badge>
@@ -994,7 +994,7 @@ export function Composer({
                   align="end"
                   side="top"
                   sideOffset={6}
-                  className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0 before:rounded-[calc(var(--radius-xl)-1px)]"
+                  className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
                   viewportClassName="p-0"
                 >
                   <ModelPickerMenu
@@ -1079,7 +1079,7 @@ export function Composer({
               {isRestagingAttachments && (
                 <span
                   data-testid="composer-restaging-attachments"
-                  className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+                  className="inline-flex items-center gap-2 text-xs text-muted-foreground"
                 >
                   <Spinner className="size-3" />
                   <span>恢复附件…</span>
@@ -1121,7 +1121,7 @@ export function Composer({
                   data-testid="composer-stop-btn"
                   aria-label={isRunning ? "停止运行" : "停止后台检查/自愈"}
                   title={isRunning ? "停止运行" : "停止后台检查/自愈"}
-                  className="rounded-full before:rounded-full"
+                  className="rounded-full"
                   onClick={() => void handleStop()}
                 >
                   <Square aria-hidden="true" className="size-3.5" />
@@ -1151,7 +1151,7 @@ export function Composer({
                   data-testid="composer-send-btn"
                   aria-label={isRestagingAttachments ? "正在恢复附件，请稍候" : "发送消息"}
                   title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "发送 (Enter)"}
-                  className="rounded-full border-brand bg-brand text-brand-foreground shadow-brand/24 hover:bg-brand/90 before:rounded-full"
+                  className="rounded-full border-brand bg-brand text-brand-foreground hover:bg-brand/90"
                   onClick={() => void submitMessage({ dispatch: "send" })}
                 >
                   {submitting || isRestagingAttachments ? (

@@ -1,4 +1,4 @@
-import { AlertTriangle, GitBranch, RefreshCw, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowRight, GitBranch, RefreshCw, Sparkles } from "lucide-react";
 import type { ModelTarget } from "../../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
 import {
@@ -139,34 +139,35 @@ export function TaskDeliveryDialog({
             if (!submitting && !suggesting) onSubmit();
           }}
         >
-          <DialogPanel className="flex flex-col gap-3">
+          <DialogPanel className="flex flex-col gap-4">
             {(view.sourceBranch || view.targetBranch || mode === "merge" || (mode === "pr" && view.remoteRepo)) && (
               <div
                 data-testid="delivery-context-summary"
-                className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-lg bg-muted/45 px-3 py-2 text-xs text-muted-foreground"
+                className="flex flex-wrap items-center gap-x-2 gap-y-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
               >
                 {(view.sourceBranch || view.targetBranch) && (
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <span className="inline-flex min-w-0 items-center gap-2">
                     <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
                     {view.sourceBranch && (
                       <span className="truncate font-mono text-foreground">{view.sourceBranch}</span>
                     )}
-                    {view.sourceBranch && view.targetBranch && <span aria-hidden="true">→</span>}
+                    {view.sourceBranch && view.targetBranch && (
+                      <ArrowRight className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
+                    )}
                     {view.targetBranch && (
                       <span className="truncate font-mono text-foreground">{view.targetBranch}</span>
                     )}
                   </span>
                 )}
                 {mode === "merge" && (
-                  <div className="ms-auto flex flex-wrap items-center gap-1.5">
-                    <Badge size="sm" variant="secondary">Squash 合入</Badge>
-                    <Badge size="sm" variant="secondary">自动清理 Worktree</Badge>
-                  </div>
+                  <span className="ms-auto shrink-0 text-xs text-muted-foreground">
+                    Squash 合入 · 自动清理 Worktree
+                  </span>
                 )}
                 {mode === "pr" && view.remoteRepo && (
-                  <Badge size="sm" variant="outline" className="ms-auto font-mono">
+                  <span className="ms-auto shrink-0 font-mono text-xs text-muted-foreground">
                     {formatRemoteProviderLabel(view.remoteProvider ?? view.pr?.provider)} · {view.remoteRepo}
-                  </Badge>
+                  </span>
                 )}
               </div>
             )}
@@ -195,7 +196,7 @@ export function TaskDeliveryDialog({
             )}
 
             {signalNotices.length > 0 && (
-              <div className="flex flex-wrap gap-1.5" data-testid="delivery-dialog-signals">
+              <div className="flex flex-wrap gap-2" data-testid="delivery-dialog-signals">
                 {signalNotices.map((notice) => (
                   <Badge key={notice.key} size="sm" variant={notice.variant}>
                     {notice.text}
@@ -204,8 +205,8 @@ export function TaskDeliveryDialog({
               </div>
             )}
 
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="mgs-delivery-message">标题</Label>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="mgs-delivery-message" className="text-xs text-muted-foreground">标题</Label>
               <Input
                 id="mgs-delivery-message"
                 data-testid="delivery-subject-input"
@@ -215,8 +216,8 @@ export function TaskDeliveryDialog({
               />
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="mgs-delivery-body">提交正文</Label>
+            <div className="flex flex-col gap-2">
+              <Label htmlFor="mgs-delivery-body" className="text-xs text-muted-foreground">提交正文</Label>
               <Textarea
                 id="mgs-delivery-body"
                 data-testid="delivery-body-input"
@@ -228,8 +229,8 @@ export function TaskDeliveryDialog({
             </div>
 
             {mode === "pr" && (
-              <div className="flex flex-col gap-1.5">
-                <Label htmlFor="mgs-delivery-pr-body">PR 正文</Label>
+              <div className="flex flex-col gap-2">
+                <Label htmlFor="mgs-delivery-pr-body" className="text-xs text-muted-foreground">PR 正文</Label>
                 <Textarea
                   id="mgs-delivery-pr-body"
                   data-testid="delivery-pr-body-input"
@@ -241,7 +242,7 @@ export function TaskDeliveryDialog({
               </div>
             )}
 
-            <div className="flex flex-col gap-2 rounded-lg bg-muted/40 p-2 sm:flex-row sm:items-center">
+            <div className="flex flex-col gap-2 border-t border-border pt-3 sm:flex-row sm:items-center">
               <div className="min-w-0 flex-1">
                 {summarizerTarget ? (
                   <ModelTargetSettings
@@ -257,7 +258,7 @@ export function TaskDeliveryDialog({
                   />
                 ) : (
                   <div>
-                    <Skeleton className="h-7 w-full rounded-lg" />
+                    <Skeleton className="h-8 w-full rounded-lg" />
                     <span className="sr-only">加载中…</span>
                   </div>
                 )}

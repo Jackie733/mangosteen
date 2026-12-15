@@ -92,7 +92,7 @@ export function RoutingModelPicker({
         <PopoverPopup
           align="start"
           anchor={anchorRef}
-          className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0 before:rounded-[calc(var(--radius-xl)-1px)]"
+          className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
           finalFocus={triggerRef}
           positionerClassName="z-[80]"
           sideOffset={6}

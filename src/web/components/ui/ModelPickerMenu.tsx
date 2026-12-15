@@ -59,7 +59,7 @@ function ModelPickerRow({
         onClick={onSelect}
         data-testid={`${testIdPrefix}-option-${option.key}`}
         className={cn(
-          "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs cursor-pointer data-highlighted:bg-brand-soft data-highlighted:text-foreground",
+          "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs cursor-pointer data-highlighted:bg-brand-soft data-highlighted:text-foreground",
           selected && "font-semibold text-brand",
         )}
       >
@@ -106,7 +106,7 @@ function ModelPickerRow({
         title={favoriteLabel}
         className={cn(
           "size-6 shrink-0 text-muted-foreground hover:bg-brand-soft hover:text-brand",
-          favorite && "text-warning-foreground",
+          favorite && "text-brand",
         )}
         onClick={(event) => {
           event.preventDefault();
@@ -178,7 +178,7 @@ export function ModelPickerMenu({
   );
 
   return (
-    <div ref={rootRef} className="flex max-h-[360px] flex-col">
+    <div ref={rootRef} className="flex max-h-[min(360px,var(--available-height,360px))] flex-col overflow-hidden">
       <Command
         filter={null}
         value={query}
@@ -189,11 +189,11 @@ export function ModelPickerMenu({
       >
         <CommandInput
           data-testid={`${testIdPrefix}-search`}
-          wrapperClassName="border-b border-border px-2 py-1"
+          wrapperClassName="shrink-0 border-b border-border px-2 py-1"
           placeholder="搜索模型、CLI 或 Provider..."
-          className="text-[12.5px]"
+          className="text-sm"
         />
-        <CommandList className="p-1.5" viewportProps={{ className: "max-h-[310px]" }}>
+        <CommandList className="p-1" viewportProps={{ className: onManageModels ? "max-h-[268px]" : "max-h-[312px]" }}>
           {visibleOptions.length === 0 && (
             <div data-testid={`${testIdPrefix}-empty`} className="flex flex-col items-center gap-2 py-6 text-center text-xs text-muted-foreground">
               <div>{options.length === 0 && filtered ? "当前没有可见模型" : emptyText}</div>
@@ -213,7 +213,7 @@ export function ModelPickerMenu({
           )}
           {sections.favorites.length > 0 && (
             <CommandGroup data-testid={`${testIdPrefix}-favorites`}>
-              <CommandGroupLabel className="px-2 pt-1.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <CommandGroupLabel className="px-2 pt-2 pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 已收藏
               </CommandGroupLabel>
               {sections.favorites.map((option) => (
@@ -234,7 +234,7 @@ export function ModelPickerMenu({
           )}
           {sections.groups.map((group) => (
             <CommandGroup key={group.key} data-testid={`${testIdPrefix}-group-${group.key}`}>
-              <CommandGroupLabel className="px-2 pt-1.5 pb-1 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <CommandGroupLabel className="px-2 pt-2 pb-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                 {group.label}
               </CommandGroupLabel>
               {group.items.map((option) => (
@@ -256,7 +256,7 @@ export function ModelPickerMenu({
         </CommandList>
       </Command>
       {onManageModels && (
-        <div className="flex items-center justify-between gap-2 border-t border-border/70 bg-muted/30 px-2 py-1.5">
+        <div className="relative z-10 flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-2 py-2">
           {filtered ? <Badge size="sm" variant="secondary">已过滤</Badge> : <span />}
           <Button
             type="button"
@@ -264,7 +264,6 @@ export function ModelPickerMenu({
             variant="ghost"
             data-testid={`${testIdPrefix}-manage-models`}
             onClick={onManageModels}
-            className="h-6 px-1.5 text-[11px]"
           >
             <SlidersHorizontal aria-hidden="true" className="size-3" />
             <span>管理模型</span>

@@ -14,10 +14,10 @@ export function Switch({
   return (
     <SwitchPrimitive.Root
       className={cn(
-        "relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-input p-0.5 shadow-xs/5 outline-none ring-ring transition-[background-color,box-shadow] focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-offset-background data-checked:bg-primary data-disabled:cursor-not-allowed data-disabled:opacity-64 dark:bg-input/64 dark:data-checked:bg-primary",
+        "relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent bg-input p-0.5 outline-none ring-ring transition-colors focus-visible:ring-2 focus-visible:ring-offset-1 focus-visible:ring-offset-background data-checked:bg-primary data-disabled:cursor-not-allowed data-disabled:opacity-50",
         size === "sm"
-          ? "[--thumb-size:--spacing(3.5)] h-[calc(var(--thumb-size)+4px)] w-[calc(var(--thumb-size)*2+4px)]"
-          : "[--thumb-size:--spacing(4)] h-[calc(var(--thumb-size)+4px)] w-[calc(var(--thumb-size)*2+4px)]",
+          ? "[--thumb-size:14px] h-[18px] w-[32px]"
+          : "[--thumb-size:16px] h-[20px] w-[36px]",
         className,
       )}
       data-size={size}
@@ -25,9 +25,7 @@ export function Switch({
       {...props}
     >
       <SwitchPrimitive.Thumb
-        className={cn(
-          "pointer-events-none block size-(--thumb-size) rounded-full bg-background shadow-sm ring-0 transition-[translate,width] duration-150 ease-out motion-reduce:transition-none data-checked:translate-x-(--thumb-size)",
-        )}
+        className="pointer-events-none block size-(--thumb-size) rounded-full bg-background ring-0 transition-transform duration-150 ease-out motion-reduce:transition-none data-checked:translate-x-(--thumb-size)"
         data-slot="switch-thumb"
       />
     </SwitchPrimitive.Root>

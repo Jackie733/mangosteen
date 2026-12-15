@@ -61,7 +61,7 @@ export function EffortControl({
   if (effortCap.mode === "locked") {
     return (
       <span
-        className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/70 px-2.5 font-mono text-xs text-muted-foreground sm:h-7 sm:w-[152px]"
+        className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted px-3 font-mono text-xs text-muted-foreground sm:w-[152px]"
         data-testid={`${testId}-locked`}
         title={`${lockedLabel}（该模型思考深度由模型变体固定）`}
       >
@@ -72,7 +72,7 @@ export function EffortControl({
 
   return (
     <span
-      className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted/70 px-2.5 text-xs text-muted-foreground sm:h-7 sm:w-[152px]"
+      className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted px-3 text-xs text-muted-foreground sm:w-[152px]"
       data-testid={`${testId}-unsupported`}
       title="当前模型不支持配置思考深度"
     >

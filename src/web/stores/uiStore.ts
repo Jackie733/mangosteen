@@ -104,11 +104,12 @@ function readStoredDesktopNotifications(): boolean {
 const initialTheme = readStoredTheme();
 applyThemeToDom(initialTheme);
 const initialRoute = readCurrentTaskRoute();
+const initialSidebarOpen = typeof window !== "undefined" ? window.innerWidth >= 640 : true;
 
 export const useUiStore = create<UiState>((set, get) => ({
   theme: initialTheme,
   desktopNotifications: readStoredDesktopNotifications(),
-  sidebarOpen: true,
+  sidebarOpen: initialSidebarOpen,
   sidebarWidth: 276,
   sidebarToggleFocus: null,
   rightPanelOpen: false,

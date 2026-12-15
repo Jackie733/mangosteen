@@ -131,7 +131,7 @@ export function ScratchFilesTab({
 
   if (files.length === 0) {
     return (
-      <Empty className="gap-3 py-10" data-testid="scratch-files-empty">
+      <Empty className="gap-3 py-8" data-testid="scratch-files-empty">
         <EmptyHeader>
           <EmptyMedia variant="icon">
             <FolderOpen aria-hidden="true" />
@@ -147,9 +147,9 @@ export function ScratchFilesTab({
   }
 
   return (
-    <div className="flex flex-col gap-3" data-testid="scratch-files-tab">
-      {/* File List */}
-      <div className="flex max-h-48 flex-col gap-0.5 overflow-y-auto rounded-lg border border-border/60 bg-muted/20 p-1">
+    <div className="flex flex-col gap-4" data-testid="scratch-files-tab">
+      {/* File List (flat hairline list, no card-in-card nesting) */}
+      <div className="flex max-h-48 flex-col gap-1 overflow-y-auto border-b border-border pb-3">
         {files.map((file) => {
           const active = selectedFile?.path === file.path;
           return (
@@ -157,8 +157,8 @@ export function ScratchFilesTab({
               key={file.path}
               data-testid={`scratch-file-row-${file.path}`}
               className={cn(
-                "group flex items-center gap-2 rounded-md px-2 py-1.5 text-xs transition-colors",
-                active ? "bg-accent font-medium text-foreground" : "text-foreground/85 hover:bg-accent/50",
+                "group flex items-center gap-2 rounded-lg px-2 py-1 text-xs transition-colors",
+                active ? "bg-surface font-medium text-foreground" : "text-foreground/80 hover:bg-surface",
               )}
             >
               <button
@@ -167,14 +167,14 @@ export function ScratchFilesTab({
                 className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left focus-visible:outline-none"
               >
                 <FileKindIcon file={file} />
-                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]" title={file.path}>
+                <span className="min-w-0 flex-1 truncate font-mono text-xs" title={file.path}>
                   {file.path}
                 </span>
-                <span className="shrink-0 font-mono text-[10.5px] text-muted-foreground tabular-nums">
+                <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
                   {formatFileSize(file.size)}
                 </span>
               </button>
-              <div className="flex shrink-0 items-center gap-0.5">
+              <div className="flex shrink-0 items-center gap-1">
                 {!isClosed && (
                   <Button
                     type="button"
@@ -213,15 +213,15 @@ export function ScratchFilesTab({
         })}
       </div>
 
-      {/* Selected File Preview */}
+      {/* Selected File Preview (flat section) */}
       {selectedFile && (
-        <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background p-3" data-testid="scratch-file-preview">
-          <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2">
+        <div className="flex flex-col gap-3" data-testid="scratch-file-preview">
+          <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
             <div className="min-w-0">
-              <div className="truncate font-mono text-xs font-semibold text-foreground" title={selectedFile.path}>
+              <div className="truncate font-mono text-sm font-semibold text-foreground" title={selectedFile.path}>
                 {selectedFile.path}
               </div>
-              <div className="text-[11px] text-muted-foreground">
+              <div className="text-xs text-muted-foreground">
                 {formatFileSize(selectedFile.size)}
                 {previewData?.truncated ? " · 前 256 KB" : ""}
               </div>
@@ -244,14 +244,14 @@ export function ScratchFilesTab({
                   <SegmentedControlItem
                     data-checked={svgViewMode === "preview" ? "" : undefined}
                     onClick={() => setSvgViewMode("preview")}
-                    className="text-[11px]"
+                    className="text-xs"
                   >
                     预览
                   </SegmentedControlItem>
                   <SegmentedControlItem
                     data-checked={svgViewMode === "source" ? "" : undefined}
                     onClick={() => setSvgViewMode("source")}
-                    className="text-[11px]"
+                    className="text-xs"
                   >
                     源码
                   </SegmentedControlItem>
@@ -333,7 +333,7 @@ export function ScratchFilesTab({
                 </MarkdownMediaProvider>
               </div>
             ) : (
-              <pre className="max-h-[420px] overflow-auto rounded-lg bg-muted/40 p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+              <pre className="max-h-[420px] overflow-auto rounded-lg border border-border bg-surface p-3 font-mono text-xs leading-relaxed text-foreground">
                 {previewData?.content ?? ""}
               </pre>
             )

@@ -97,8 +97,8 @@ function ModelCheckRow({
     <Label
       data-testid={`cli-model-row-${harness.id}::${model.id}`}
       className={cn(
-        "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-normal transition-colors",
-        disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer hover:bg-accent/55",
+        "flex w-full items-center gap-2 rounded-lg px-3 py-2 text-xs font-normal transition-colors",
+        disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer hover:bg-accent",
         !checked && !disabled && "text-muted-foreground",
       )}
     >
@@ -110,7 +110,7 @@ function ModelCheckRow({
       />
       <ModelVendorIcon vendor={vendor} className="size-3.5 shrink-0" />
       <div className="min-w-0 flex-1 truncate font-mono text-xs text-foreground">{model.id}</div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-2">
         {isDefault && (
           <Badge size="sm" variant="outline" className="font-normal">
             默认
@@ -123,7 +123,7 @@ function ModelCheckRow({
         )}
         {favorite && (
           <Star
-            className="size-3 fill-warning text-warning"
+            className="size-3 fill-brand text-brand"
             aria-label="已收藏"
           />
         )}
@@ -380,31 +380,31 @@ export function CliModelSettingsSection({
   }, [harnesses, value, trimmedQuery, statusFilter]);
 
   return (
-    <div className="flex flex-col gap-5 text-xs" data-testid="global-pane-cli">
+    <div className="flex flex-col gap-4 text-xs" data-testid="global-pane-cli">
       {/* Unified KPI strip */}
-      <div className="grid grid-cols-3 divide-x divide-border/50 rounded-xl bg-muted/40">
-        <div className="px-3.5 py-2.5">
-          <div className="text-[11px] text-muted-foreground">已启用 CLI</div>
+      <div className="grid grid-cols-3 divide-x divide-border rounded-xl border border-border bg-muted">
+        <div className="px-3 py-3">
+          <div className="text-xs text-muted-foreground">已启用 CLI</div>
           <div
-            className="mt-0.5 text-sm font-semibold text-foreground tabular-nums"
+            className="mt-1 text-sm font-semibold text-foreground tabular-nums"
             data-testid="cli-kpi-enabled"
           >
             {enabledInstalledCount} / {installedHarnesses.length}
           </div>
         </div>
-        <div className="px-3.5 py-2.5">
-          <div className="text-[11px] text-muted-foreground">可见模型</div>
+        <div className="px-3 py-3">
+          <div className="text-xs text-muted-foreground">可见模型</div>
           <div
-            className="mt-0.5 text-sm font-semibold text-foreground tabular-nums"
+            className="mt-1 text-sm font-semibold text-foreground tabular-nums"
             data-testid="cli-kpi-visible-models"
           >
             {modelCounts.visible} / {modelCounts.total}
           </div>
         </div>
-        <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
+        <div className="flex items-center justify-between gap-2 px-3 py-3">
           <div className="min-w-0">
-            <div className="text-[11px] text-muted-foreground">冷却中</div>
-            <div className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">{cooldownCount}</div>
+            <div className="text-xs text-muted-foreground">冷却中</div>
+            <div className="mt-1 text-sm font-semibold text-foreground tabular-nums">{cooldownCount}</div>
           </div>
           {cooldownCount > 0 && (
             <Button
@@ -488,7 +488,7 @@ export function CliModelSettingsSection({
                 data-testid={`cli-filter-${id}`}
                 data-checked={statusFilter === id ? "" : undefined}
                 onClick={() => setStatusFilter(id)}
-                className="px-2.5 text-xs"
+                className="px-3 text-xs"
               >
                 {label}
               </SegmentedControlItem>
@@ -525,7 +525,7 @@ export function CliModelSettingsSection({
 
         {/* Harness Accordion List */}
         {harnesses.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 rounded-xl bg-muted/30 py-6 text-muted-foreground">
+          <div className="flex items-center justify-center gap-2 rounded-xl bg-muted py-6 text-muted-foreground">
             <Spinner className="size-3.5" />
             <span>加载中…</span>
           </div>
@@ -536,7 +536,7 @@ export function CliModelSettingsSection({
             </EmptyHeader>
           </Empty>
         ) : (
-          <div className="flex flex-col divide-y divide-border/60 border-y border-border/60">
+          <div className="flex flex-col divide-y divide-border border-y border-border">
             {filteredHarnesses.map(({ harness, rule, disabled, subProviders, models, autoExpand }) => {
               const isExpanded = Boolean(expandedHarnesses[harness.id] ?? autoExpand);
               const visibleModelsCount = getVisibleModelsForHarness(harness, value).length;
@@ -594,11 +594,11 @@ export function CliModelSettingsSection({
                   className={cn("transition-opacity", disabled && "opacity-70")}
                 >
                   {/* Harness Row Header */}
-                  <div className="flex items-center justify-between gap-2 py-2.5">
+                  <div className="flex items-center justify-between gap-2 py-3">
                     <CollapsibleTrigger
                       data-testid={`cli-expand-${harness.id}`}
                       title={harness.executable ?? harness.defaultModel ?? undefined}
-                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     >
                       <ChevronRight
                         aria-hidden="true"
@@ -607,8 +607,8 @@ export function CliModelSettingsSection({
                           isExpanded && "rotate-90",
                         )}
                       />
-                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-foreground">{harness.label}</span>
+                      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                        <span className="text-sm font-medium text-foreground">{harness.label}</span>
                         {!harness.installed && (
                           <Badge size="sm" variant="secondary">
                             未安装
@@ -633,10 +633,10 @@ export function CliModelSettingsSection({
                   <CollapsiblePanel className="transition-none">
                     <div
                       data-testid={`cli-panel-${harness.id}`}
-                      className="mb-3 ms-4 flex flex-col gap-2.5 border-s-2 border-border/70 ps-3.5 pt-1 pb-0.5"
+                      className="mb-3 ms-4 flex flex-col gap-3 border-s-2 border-border ps-3 pt-1 pb-1"
                     >
                       {disabled ? (
-                        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-3 py-2 text-muted-foreground">
+                        <div className="flex items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2 text-muted-foreground">
                           <span>已关闭</span>
                           <Button
                             type="button"
@@ -658,7 +658,7 @@ export function CliModelSettingsSection({
                                 data-testid={`cli-mode-all-${harness.id}`}
                                 data-checked={!isAllowlist ? "" : undefined}
                                 onClick={() => handleSetHarnessMode(harness, "all")}
-                                className="px-2 text-[11px]"
+                                className="px-2 text-xs"
                               >
                                 全部显示
                               </SegmentedControlItem>
@@ -668,7 +668,7 @@ export function CliModelSettingsSection({
                                 data-testid={`cli-mode-allowlist-${harness.id}`}
                                 data-checked={isAllowlist ? "" : undefined}
                                 onClick={() => handleSetHarnessMode(harness, "allowlist")}
-                                className="px-2 text-[11px]"
+                                className="px-2 text-xs"
                               >
                                 仅显示已选
                               </SegmentedControlItem>
@@ -720,13 +720,13 @@ export function CliModelSettingsSection({
 
                           {/* Models List (Multi-provider grouped OR flat) */}
                           {harness.models.length === 0 ? (
-                            <Empty className="gap-1.5 py-5">
+                            <Empty className="gap-2 py-6">
                               <EmptyHeader>
                                 <EmptyDescription className="text-xs">无可用模型</EmptyDescription>
                               </EmptyHeader>
                             </Empty>
                           ) : useMultiProvider ? (
-                            <div className="flex flex-col divide-y divide-border/50 rounded-lg bg-muted/25 px-2">
+                            <div className="flex flex-col divide-y divide-border rounded-lg bg-muted px-2">
                               {subProviders.map((subProvider) => {
                                 const allProviderModels = harness.models.filter(
                                   (m) => resolveModelSubProvider(m) === subProvider,
@@ -774,7 +774,7 @@ export function CliModelSettingsSection({
                                     <div className="flex items-center justify-between gap-2 py-2">
                                       <CollapsibleTrigger
                                         disabled={subDisabled}
-                                        className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-0.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+                                        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
                                       >
                                         <ChevronRight
                                           aria-hidden="true"
@@ -786,7 +786,7 @@ export function CliModelSettingsSection({
                                         <span className="truncate font-mono font-semibold text-foreground">
                                           {subProvider}
                                         </span>
-                                        <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                                        <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
                                           {subDisabled
                                             ? `已关闭 · ${allProviderModels.length} 模型`
                                             : isAllowlist
@@ -834,7 +834,7 @@ export function CliModelSettingsSection({
                                         viewportProps={{ className: "max-h-56" }}
                                         overscrollContain
                                       >
-                                        <div className="flex flex-col gap-0.5 pb-1.5">
+                                        <div className="flex flex-col gap-1 pb-2">
                                           {(subMatchesQuery && providerModels.length === 0
                                             ? allProviderModels
                                             : providerModels
@@ -863,11 +863,11 @@ export function CliModelSettingsSection({
                             </div>
                           ) : (
                             <ScrollArea
-                              className="h-auto rounded-lg bg-muted/25"
+                              className="h-auto rounded-lg bg-muted"
                               viewportProps={{ className: "max-h-60" }}
                               overscrollContain
                             >
-                              <div className="flex flex-col gap-0.5 p-1">
+                              <div className="flex flex-col gap-1 p-1">
                                 {models.length === 0 ? (
                                   <div className="py-4 text-center text-muted-foreground">无匹配模型</div>
                                 ) : (
@@ -952,11 +952,11 @@ function CustomAcpAgentsCard() {
   return (
     <section className="flex min-w-0 flex-col gap-3" data-testid="custom-acp-agents-section">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <Plug className="size-3.5 text-muted-foreground" aria-hidden="true" />
-          <h4 className="font-semibold text-foreground">自定义 ACP Agent</h4>
+          <h4 className="text-sm font-medium text-foreground">自定义 ACP Agent</h4>
         </div>
-        <code className="truncate font-mono text-[11px] text-muted-foreground">
+        <code className="truncate font-mono text-xs text-muted-foreground">
           {data?.configPath ?? "~/.mangosteen-hub/acp.json"}
         </code>
       </div>
@@ -974,19 +974,19 @@ function CustomAcpAgentsCard() {
       )}
 
       {data && data.ok && data.agents.length > 0 && (
-        <div className="flex flex-col divide-y divide-border/60 border-y border-border/60">
+        <div className="flex flex-col divide-y divide-border border-y border-border">
           {data.agents.map((agent) => {
             const testRes = testResults[agent.id];
             return (
               <div
                 key={agent.id}
                 data-testid={`custom-acp-agent-${agent.id}`}
-                className="flex items-center justify-between gap-2 py-2.5"
+                className="flex items-center justify-between gap-2 py-3"
               >
-                <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex min-w-0 flex-1 flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-foreground">{agent.name}</span>
-                    <Badge size="sm" variant="outline" className="font-mono text-[10px]">
+                    <Badge size="sm" variant="outline" className="font-mono text-xs">
                       acp/{agent.id}
                     </Badge>
                     {!agent.enabled && (
@@ -995,13 +995,13 @@ function CustomAcpAgentsCard() {
                       </Badge>
                     )}
                   </div>
-                  <div className="truncate font-mono text-[11px] text-muted-foreground">
+                  <div className="truncate font-mono text-xs text-muted-foreground">
                     {[agent.command, ...agent.args].join(" ")}
                   </div>
                   {testRes && (
                     <div
                       className={cn(
-                        "text-[11px]",
+                        "text-xs",
                         testRes.ok ? "text-success-foreground" : "text-destructive-foreground",
                       )}
                     >

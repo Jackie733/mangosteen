@@ -1,19 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Mangosteen favicon">
 <title>Mangosteen favicon</title>
-<defs>
-  <linearGradient id="mgs-shell" x1="0.18" y1="0.06" x2="0.82" y2="0.94">
-    <stop offset="0" stop-color="#84266E"/>
-    <stop offset="0.52" stop-color="#5B164C"/>
-    <stop offset="1" stop-color="#350B2D"/>
-  </linearGradient>
-  <linearGradient id="mgs-aril" x1="0.2" y1="0.08" x2="0.8" y2="0.94">
-    <stop offset="0" stop-color="#FFFFFF"/>
-    <stop offset="1" stop-color="#F7F4F6"/>
-  </linearGradient>
-</defs>
-<circle cx="256" cy="256" r="238" fill="url(#mgs-shell)"/>
-<circle cx="256" cy="256" r="236" fill="none" stroke="#BA56A3" stroke-opacity="0.2" stroke-width="4"/>
-<g fill="url(#mgs-aril)">
+<circle cx="256" cy="256" r="238" fill="#7A2264"/>
+<g fill="#FFFFFF">
   <path d="M 256 226 C 250.09 226 248.89 216.69 243.69 207.68 Q 216.93 170.32 197.95 128.46 C 187.41 110.2 193.72 92.17 214.18 87.1 A 174 174 0 0 1 297.82 87.1 C 318.28 92.17 324.59 110.2 314.05 128.46 Q 295.07 170.32 268.31 207.68 C 263.11 216.69 261.91 226 256 226 Z"/>
   <path d="M 256 226 C 250.09 226 248.89 216.69 243.69 207.68 Q 216.93 170.32 197.95 128.46 C 187.41 110.2 193.72 92.17 214.18 87.1 A 174 174 0 0 1 297.82 87.1 C 318.28 92.17 324.59 110.2 314.05 128.46 Q 295.07 170.32 268.31 207.68 C 263.11 216.69 261.91 226 256 226 Z" transform="rotate(60 256 256)"/>
   <path d="M 256 226 C 250.09 226 248.89 216.69 243.69 207.68 Q 216.93 170.32 197.95 128.46 C 187.41 110.2 193.72 92.17 214.18 87.1 A 174 174 0 0 1 297.82 87.1 C 318.28 92.17 324.59 110.2 314.05 128.46 Q 295.07 170.32 268.31 207.68 C 263.11 216.69 261.91 226 256 226 Z" transform="rotate(120 256 256)"/>

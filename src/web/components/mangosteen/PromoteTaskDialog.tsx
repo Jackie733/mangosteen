@@ -139,7 +139,7 @@ export function PromoteTaskDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup className="max-w-lg" data-testid="promote-task-dialog">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-base">
+          <DialogTitle className="flex items-center gap-2 text-lg">
             <FolderInput aria-hidden="true" className="size-4 text-brand" />
             <span>转入项目</span>
           </DialogTitle>
@@ -170,9 +170,9 @@ export function PromoteTaskDialog({
             </Empty>
           ) : (
             <>
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2">
                 <Label className="text-xs text-muted-foreground">项目</Label>
-                <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto pr-0.5">
+                <div className="flex max-h-44 flex-col gap-2 overflow-y-auto pr-1">
                   {projects.map((proj) => {
                     const active = selectedProject?.id === proj.id;
                     const Icon = proj.isGitRepo ? FolderGit2 : Folder;
@@ -183,16 +183,16 @@ export function PromoteTaskDialog({
                         data-testid={`promote-project-option-${proj.id}`}
                         onClick={() => setTargetProjectId(proj.id)}
                         className={cn(
-                          "flex w-full cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                          "flex w-full cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                           active
-                            ? "border-brand bg-brand-soft/60 text-foreground"
-                            : "border-border/70 bg-background hover:bg-accent/50",
+                            ? "border-brand bg-brand-soft text-foreground"
+                            : "border-border bg-background hover:bg-accent",
                         )}
                       >
                         <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-medium text-foreground">{proj.name}</div>
-                          <div className="truncate font-mono text-[11px] text-muted-foreground" title={proj.root}>
+                          <div className="truncate text-sm font-medium text-foreground">{proj.name}</div>
+                          <div className="truncate font-mono text-xs text-muted-foreground" title={proj.root}>
                             {proj.root}
                           </div>
                         </div>
@@ -203,7 +203,7 @@ export function PromoteTaskDialog({
                 </div>
               </div>
 
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="promote-task-title" className="text-xs text-muted-foreground">
                   标题
                 </Label>
@@ -218,10 +218,10 @@ export function PromoteTaskDialog({
               </div>
 
               {selectedProject?.isGitRepo && (
-                <div className="flex items-center justify-between gap-3 rounded-lg bg-muted/40 px-3 py-2">
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted px-3 py-2">
                   <Label
                     htmlFor="promote-worktree-switch"
-                    className="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-foreground sm:text-xs"
+                    className="flex cursor-pointer items-center gap-2 text-xs font-medium text-foreground"
                   >
                     <GitBranch aria-hidden="true" className="size-3.5 text-muted-foreground" />
                     <span>独立 Git Worktree</span>
@@ -236,7 +236,7 @@ export function PromoteTaskDialog({
                 </div>
               )}
 
-              <div className="flex flex-col gap-1.5">
+              <div className="flex flex-col gap-2">
                 <Label htmlFor="promote-initial-prompt" className="text-xs text-muted-foreground">
                   首条指令
                 </Label>
@@ -247,12 +247,12 @@ export function PromoteTaskDialog({
                   value={initialPrompt}
                   onChange={(e) => setInitialPrompt(e.target.value)}
                   placeholder="可选"
-                  className="text-xs"
+                  className="text-sm"
                 />
               </div>
 
               {(hasPlan || uniqueAttachmentCount > 0 || hasDiscussion) && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                   <span>继承</span>
                   {hasPlan && (
                     <Badge size="sm" variant="secondary" className="gap-1">

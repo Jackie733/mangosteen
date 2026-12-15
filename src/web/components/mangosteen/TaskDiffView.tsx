@@ -75,7 +75,7 @@ function DiffBinaryImagePreview({
         aria-label={`放大预览 ${name}`}
         title="点击放大预览"
         onClick={() => setLightboxOpen(true)}
-        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-border/65 bg-muted/25 p-2 shadow-xs focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        className="flex min-h-20 min-w-36 cursor-zoom-in items-center justify-center overflow-hidden rounded-xl border border-border bg-muted p-2 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       >
         <img
           src={src}
@@ -163,7 +163,7 @@ function FileList({ files, patches, selected, onSelect, searchRef, scrollable = 
 
   return (
     <>
-      <div className="px-2 pt-2 pb-1.5">
+      <div className="p-2">
         <InputGroup>
           <InputGroupInput
             ref={searchRef}
@@ -339,7 +339,7 @@ function PatchLines({
                   placeholder="输入批注…"
                   className="text-xs"
                 />
-                <div className="flex items-center justify-end gap-1.5">
+                <div className="flex items-center justify-end gap-2">
                   <Button
                     type="button"
                     size="xs"
@@ -367,7 +367,7 @@ function PatchLines({
         );
       })}
       {truncated && (
-        <div className="flex items-center justify-center border-t border-border/60 py-2.5">
+        <div className="flex items-center justify-center border-t border-border py-3">
           <Button
             type="button"
             size="xs"
@@ -498,7 +498,7 @@ export function TaskDiffView({
   } else if (request.failed && !observation) {
     isStatusBlock = true;
     content = (
-      <Empty className="gap-2.5 py-8 px-4">
+      <Empty className="gap-3 py-8 px-4">
         <EmptyHeader className="gap-1">
           <EmptyTitle className="text-xs font-medium">无法加载 Diff</EmptyTitle>
         </EmptyHeader>
@@ -551,7 +551,7 @@ export function TaskDiffView({
   } else if (observation) {
     isStatusBlock = true;
     content = (
-      <Empty className="gap-1.5 py-10 px-4">
+      <Empty className="gap-2 py-8 px-4">
         <EmptyHeader className="gap-1">
           <FileDiff aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
           <EmptyTitle className="text-xs font-medium">暂无代码改动</EmptyTitle>
@@ -617,7 +617,7 @@ export function TaskDiffView({
                   onClick={() => selectFileManually(files[selectedIndex - 1]!.path)}>
                   <ChevronLeft aria-hidden="true" className="size-3.5" />
                 </Button>
-                <span className="px-0.5 text-[11px] text-muted-foreground tabular-nums">{selectedIndex + 1}/{files.length}</span>
+                <span className="px-1 text-xs text-muted-foreground tabular-nums">{selectedIndex + 1}/{files.length}</span>
                 <Button size="icon-xs" variant="ghost" aria-label="下一个文件" title="下一个文件" disabled={selectedIndex === files.length - 1}
                   onClick={() => selectFileManually(files[selectedIndex + 1]!.path)}>
                   <ChevronRight aria-hidden="true" className="size-3.5" />
@@ -656,7 +656,7 @@ export function TaskDiffView({
           <Badge size="sm" variant="info">
             {diffComments.length} 条批注
           </Badge>
-          <div className="ms-auto flex shrink-0 items-center gap-1.5">
+          <div className="ms-auto flex shrink-0 items-center gap-2">
             {onClearDiffComments && (
               <Button
                 type="button"

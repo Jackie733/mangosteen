@@ -42,13 +42,17 @@ function DeliveryBarShell({
       data-testid="task-delivery-bar"
       data-delivery-kind={barKind}
       className={cn(
-        "@container shrink-0 border-b border-border/70 px-3 py-2 sm:px-4",
-        tone === "success" ? "bg-success/6" : "bg-muted/30",
+        "@container shrink-0 border-b border-border px-3 py-2 sm:px-4",
+        tone === "success" ? "bg-brand-soft" : "bg-surface",
       )}
     >
       {children}
     </section>
   );
+}
+
+function SignalDot() {
+  return <span aria-hidden="true" className="text-muted-foreground/50">·</span>;
 }
 
 export function TaskDeliveryBar({
@@ -71,15 +75,43 @@ export function TaskDeliveryBar({
   const renderCheckSignals = () => (
     <>
       {view.checksFailed && (
-        <Badge size="sm" variant="error" data-testid="delivery-bar-checks-failed">
-          Checks 失败
-        </Badge>
+        <>
+          <SignalDot />
+          <span
+            data-testid="delivery-bar-checks-failed"
+            className="font-medium text-destructive"
+          >
+            Checks 失败
+          </span>
+        </>
       )}
       {view.checksStale && (
-        <Badge size="sm" variant="warning" data-testid="delivery-bar-checks-stale">
-          Checks 已过期
-        </Badge>
+        <>
+          <SignalDot />
+          <span
+            data-testid="delivery-bar-checks-stale"
+            className="text-muted-foreground"
+          >
+            Checks 已过期
+          </span>
+        </>
       )}
+    </>
+  );
+
+  const renderReviewSignal = () => (
+    <>
+      <SignalDot />
+      <span
+        data-testid="delivery-bar-review-signal"
+        className={cn(
+          reviewBadge.variant === "error"
+            ? "font-medium text-destructive"
+            : "text-muted-foreground",
+        )}
+      >
+        {reviewBadge.label}
+      </span>
     </>
   );
 
@@ -91,12 +123,12 @@ export function TaskDeliveryBar({
           ref={receiptRef}
           tabIndex={-1}
           data-testid="delivery-bar-receipt"
-          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
+          className="flex flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+          <CheckCircle2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
           <span className="font-medium text-foreground">已合入本地主干</span>
           {delivery.targetBranch && (
-            <Badge size="sm" variant="secondary" className="font-mono" data-testid="delivery-receipt-branch">
+            <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-branch">
               {delivery.targetBranch}
             </Badge>
           )}
@@ -118,17 +150,15 @@ export function TaskDeliveryBar({
             ref={receiptRef}
             tabIndex={-1}
             data-testid="delivery-bar-receipt"
-            className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs outline-none focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex min-w-0 flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+            <CheckCircle2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
             <span className="font-medium text-foreground">PR #{pr.number} 已合并</span>
             {pr.baseBranch && (
-              <Badge size="sm" variant="secondary" className="font-mono">
-                {pr.baseBranch}
-              </Badge>
+              <span className="font-mono text-muted-foreground">{pr.baseBranch}</span>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 @[540px]:shrink-0 @[540px]:justify-end" data-testid="delivery-bar-actions">
+          <div className="flex flex-wrap items-center justify-end gap-2 @[540px]:shrink-0" data-testid="delivery-bar-actions">
             <Button
               key="view-pr"
               size="xs"
@@ -149,16 +179,15 @@ export function TaskDeliveryBar({
     return (
       <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs" data-testid="delivery-bar-status">
             <GitPullRequest className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
-            <span className="font-medium text-foreground">
-              PR #{pr.number}
-            </span>
-            <Badge size="sm" variant="secondary" data-testid="delivery-bar-paused-badge">
+            <span className="font-medium text-foreground">PR #{pr.number}</span>
+            <SignalDot />
+            <span className="text-muted-foreground" data-testid="delivery-bar-paused-badge">
               {view.busyReason === "waiting" ? "等待处理" : "执行中"}
-            </Badge>
+            </span>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 @[540px]:shrink-0 @[540px]:justify-end" data-testid="delivery-bar-actions">
+          <div className="flex flex-wrap items-center justify-end gap-2 @[540px]:shrink-0" data-testid="delivery-bar-actions">
             <Button
               key="view-pr"
               size="xs"
@@ -179,28 +208,30 @@ export function TaskDeliveryBar({
     return (
       <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
-            <GitPullRequest className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs" data-testid="delivery-bar-status">
+            <GitPullRequest className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
             <span className="font-medium text-foreground">PR #{pr.number}</span>
-            <Badge size="sm" variant="info" data-testid="delivery-bar-pr-state">
+            <span className="text-brand" data-testid="delivery-bar-pr-state">
               开放中
-            </Badge>
+            </span>
             {!view.hasWorktree && (
-              <span className="text-muted-foreground">Worktree 已释放</span>
+              <>
+                <SignalDot />
+                <span className="text-muted-foreground">Worktree 已释放</span>
+              </>
             )}
-            {view.canDeliverLocal && view.reviewStatus !== "passed" && (
-              <Badge size="sm" variant={reviewBadge.variant} data-testid="delivery-bar-review-signal">
-                {reviewBadge.label}
-              </Badge>
-            )}
+            {view.canDeliverLocal && view.reviewStatus !== "passed" && renderReviewSignal()}
             {view.canDeliverLocal && renderCheckSignals()}
             {view.remoteLoadFailed && (
-              <span className="text-muted-foreground" data-testid="delivery-bar-remote-error">
-                远程不可用
-              </span>
+              <>
+                <SignalDot />
+                <span className="text-muted-foreground" data-testid="delivery-bar-remote-error">
+                  远程不可用
+                </span>
+              </>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 @[540px]:shrink-0 @[540px]:justify-end" data-testid="delivery-bar-actions">
+          <div className="flex flex-wrap items-center justify-end gap-2 @[540px]:shrink-0" data-testid="delivery-bar-actions">
             {view.remoteLoadFailed && (
               <Button
                 key="retry-diff"
@@ -264,25 +295,24 @@ export function TaskDeliveryBar({
     return (
       <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
-          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs" data-testid="delivery-bar-status">
             <GitPullRequest className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
             <span className="font-medium text-foreground">PR #{pr.number}</span>
-            <Badge size="sm" variant="secondary" data-testid="delivery-bar-pr-state">
+            <span className="text-muted-foreground" data-testid="delivery-bar-pr-state">
               已关闭
-            </Badge>
-            {view.canDeliverLocal && view.reviewStatus !== "passed" && (
-              <Badge size="sm" variant={reviewBadge.variant} data-testid="delivery-bar-review-signal">
-                {reviewBadge.label}
-              </Badge>
-            )}
+            </span>
+            {view.canDeliverLocal && view.reviewStatus !== "passed" && renderReviewSignal()}
             {view.canDeliverLocal && renderCheckSignals()}
             {view.remoteLoadFailed && (
-              <span className="text-muted-foreground" data-testid="delivery-bar-remote-error">
-                远程不可用
-              </span>
+              <>
+                <SignalDot />
+                <span className="text-muted-foreground" data-testid="delivery-bar-remote-error">
+                  远程不可用
+                </span>
+              </>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-1.5 @[540px]:shrink-0 @[540px]:justify-end" data-testid="delivery-bar-actions">
+          <div className="flex flex-wrap items-center justify-end gap-2 @[540px]:shrink-0" data-testid="delivery-bar-actions">
             {view.remoteLoadFailed && (
               <Button
                 key="retry-diff"
@@ -364,26 +394,27 @@ export function TaskDeliveryBar({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
           {view.reviewStatus === "passed" ? (
             <>
-              <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+              <CheckCircle2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
               <span className="font-medium text-foreground">审核通过 · 待交付</span>
             </>
           ) : (
             <>
               <span className="font-medium text-foreground">待交付</span>
-              <Badge size="sm" variant={reviewBadge.variant} data-testid="delivery-bar-review-signal">
-                {reviewBadge.label}
-              </Badge>
+              {renderReviewSignal()}
             </>
           )}
           {renderCheckSignals()}
           {view.remoteLoadFailed && (
-            <span className="text-muted-foreground" data-testid="delivery-bar-remote-error">
-              远程状态暂不可用
-            </span>
+            <>
+              <SignalDot />
+              <span className="text-muted-foreground" data-testid="delivery-bar-remote-error">
+                远程状态暂不可用
+              </span>
+            </>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 @[540px]:shrink-0 @[540px]:justify-end" data-testid="delivery-bar-actions">
+        <div className="flex flex-wrap items-center justify-end gap-2 @[540px]:shrink-0" data-testid="delivery-bar-actions">
           {view.remoteLoadFailed && (
             <Button
               key="retry-diff"

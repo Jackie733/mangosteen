@@ -11,7 +11,7 @@ export function Meter({
 }: MeterPrimitive.Root.Props): React.ReactElement {
   return (
     <MeterPrimitive.Root
-      className={cn("flex w-full flex-col gap-1.5", className)}
+      className={cn("flex w-full flex-col gap-2", className)}
       data-slot="meter"
       {...props}
     >
@@ -46,7 +46,7 @@ export function MeterTrack({
   return (
     <MeterPrimitive.Track
       className={cn(
-        "block h-1.5 w-full overflow-hidden rounded-full bg-input",
+        "block h-1.5 w-full overflow-hidden rounded-full bg-border",
         className,
       )}
       data-slot="meter-track"

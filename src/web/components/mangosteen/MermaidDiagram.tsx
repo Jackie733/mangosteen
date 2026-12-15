@@ -173,9 +173,45 @@ export function MermaidDiagram({
         if (cancelled) return;
         const targetTheme = theme === "dark" ? "dark" : "default";
         if (lastInitializedTheme !== targetTheme) {
+          const isDark = targetTheme === "dark";
           mermaid.initialize({
             startOnLoad: false,
-            theme: targetTheme,
+            theme: "base",
+            themeVariables: isDark
+              ? {
+                  darkMode: true,
+                  background: "#111113",
+                  primaryColor: "#1b1b1f",
+                  primaryTextColor: "#f4f4f5",
+                  primaryBorderColor: "#d87cc4",
+                  lineColor: "#f4f4f5",
+                  secondaryColor: "#1b1b1f",
+                  tertiaryColor: "#111113",
+                  textColor: "#f4f4f5",
+                  mainBkg: "#1b1b1f",
+                  nodeBorder: "#d87cc4",
+                  clusterBkg: "#111113",
+                  clusterBorder: "#f4f4f5",
+                  errorBkgColor: "#f26d6d",
+                  errorTextColor: "#111113",
+                }
+              : {
+                  darkMode: false,
+                  background: "#ffffff",
+                  primaryColor: "#f4f4f5",
+                  primaryTextColor: "#18181b",
+                  primaryBorderColor: "#7a2264",
+                  lineColor: "#18181b",
+                  secondaryColor: "#f4f4f5",
+                  tertiaryColor: "#ffffff",
+                  textColor: "#18181b",
+                  mainBkg: "#f4f4f5",
+                  nodeBorder: "#7a2264",
+                  clusterBkg: "#ffffff",
+                  clusterBorder: "#18181b",
+                  errorBkgColor: "#c81e1e",
+                  errorTextColor: "#ffffff",
+                },
             securityLevel: "strict",
             suppressErrorRendering: true,
             fontFamily: "var(--sans)",
@@ -239,7 +275,7 @@ export function MermaidDiagram({
   return (
     <div data-testid="markdown-mermaid" className="console-msg-codeblock">
       <div className="console-msg-code-head flex-wrap">
-        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+        <span className="inline-flex items-center gap-2 text-xs font-medium text-muted-foreground">
           {isMindmap ? (
             <Network aria-hidden="true" className="size-3.5 text-brand" />
           ) : (
@@ -248,7 +284,7 @@ export function MermaidDiagram({
           <span>{isMindmap ? "思维导图" : "Mermaid"}</span>
           {rendering && <Spinner className="size-3 text-muted-foreground" />}
         </span>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1">
           {showDiagram && (
             <>
               <Button
@@ -261,7 +297,7 @@ export function MermaidDiagram({
               >
                 <ZoomOut aria-hidden="true" className="size-3.5" />
               </Button>
-              <span className="min-w-[3.2ch] text-center font-mono text-[10.5px] text-muted-foreground tabular-nums">
+              <span className="min-w-[3.2ch] text-center font-mono text-xs text-muted-foreground tabular-nums">
                 {Math.round(scale * 100)}%
               </span>
               <Button
@@ -313,7 +349,7 @@ export function MermaidDiagram({
               type="button"
               size="xs"
               variant={viewMode === "source" ? "secondary" : "ghost"}
-              className="h-6 px-1.5 text-[11px]"
+              className="h-6 px-2 text-xs"
               onClick={() => setViewMode((v) => (v === "diagram" ? "source" : "diagram"))}
             >
               <Code2 aria-hidden="true" className="size-3" />
@@ -348,7 +384,7 @@ export function MermaidDiagram({
       ) : (
         <div>
           {renderError && (
-            <div className="border-b border-border/60 bg-warning/8 px-3 py-1.5 text-[11px] text-warning-foreground">
+            <div className="border-b border-border bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">
               渲染失败
             </div>
           )}
@@ -362,8 +398,8 @@ export function MermaidDiagram({
 
       <Dialog open={fullscreen} onOpenChange={setFullscreen}>
         <DialogPopup className="max-w-5xl p-0 overflow-hidden">
-          <DialogHeader className="border-b border-border/70 px-4 py-3">
-            <DialogTitle className="flex items-center gap-2 text-sm font-semibold">
+          <DialogHeader className="border-b border-border px-4 py-3">
+            <DialogTitle className="flex items-center gap-2 text-base font-semibold">
               {isMindmap ? (
                 <Network aria-hidden="true" className="size-4 text-brand" />
               ) : (

@@ -11,12 +11,12 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="modulepreload" href="/app.js" />
     <style>
-      .app-boot { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; color: var(--foreground, #303044); font: 14px system-ui, sans-serif; }
-      .app-boot-spinner { width: 32px; height: 32px; color: var(--accent, #7a2264); animation: app-boot-spin 1s linear infinite; }
+      .app-boot { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: var(--token-canvas, #ffffff); color: var(--token-ink, #18181b); font: 14px system-ui, sans-serif; }
+      .app-boot-spinner { width: 32px; height: 32px; color: var(--token-accent, #7a2264); animation: app-boot-spin 1s linear infinite; }
       @keyframes app-boot-spin { to { transform: rotate(360deg); } }
       @media (prefers-color-scheme: dark) {
-        .app-boot { color: var(--foreground, #e4e4ed); }
-        .app-boot-spinner { color: var(--accent, #dc84c8); }
+        .app-boot { background: var(--token-canvas, #111113); color: var(--token-ink, #f4f4f5); }
+        .app-boot-spinner { color: var(--token-accent, #d87cc4); }
       }
       @media (prefers-reduced-motion: reduce) { .app-boot-spinner { animation: none; } }
     </style>

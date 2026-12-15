@@ -7,9 +7,9 @@ import { Skeleton } from "../ui/skeleton.tsx";
 export function TaskListSkeleton({ rows = 4 }: { rows?: number }) {
   const widths = ["w-3/4", "w-2/3", "w-5/6", "w-3/5", "w-4/5"];
   return (
-    <div className="flex flex-col gap-0.5 px-2" data-testid="task-list-skeleton" aria-busy="true">
+    <div className="flex flex-col gap-1 px-2" data-testid="task-list-skeleton" aria-busy="true">
       {Array.from({ length: rows }).map((_, index) => (
-        <div key={index} className="flex items-center gap-2 rounded-lg px-2 py-1.5">
+        <div key={index} className="flex items-center gap-2 rounded-lg px-2 py-2">
           <Skeleton className="size-2 shrink-0 rounded-full" />
           <Skeleton className={`h-3.5 rounded-md ${widths[index % widths.length]}`} />
           <Skeleton className="ms-auto h-3 w-7 shrink-0 rounded-md" />
@@ -27,7 +27,7 @@ export function TaskListErrorState({
   onRetry: () => Promise<unknown> | unknown;
 }) {
   return (
-    <div className="px-2 py-1.5" data-testid="task-list-error">
+    <div className="px-2 py-2" data-testid="task-list-error">
       <Alert variant="error" className="py-2 text-xs">
         <AlertTriangle aria-hidden="true" />
         <AlertDescription className="text-foreground">
@@ -53,12 +53,12 @@ export function TaskDetailLoadingState() {
     >
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-6">
         <div className="flex justify-end">
-          <div className="flex w-2/3 max-w-md flex-col items-end gap-2 rounded-2xl bg-muted/45 px-4 py-3">
+          <div className="flex w-2/3 max-w-md flex-col items-end gap-2 rounded-2xl bg-muted px-4 py-3">
             <Skeleton className="h-3.5 w-full rounded-md" />
             <Skeleton className="h-3.5 w-3/4 rounded-md" />
           </div>
         </div>
-        <div className="flex flex-col gap-2.5">
+        <div className="flex flex-col gap-3">
           <Skeleton className="h-3 w-28 rounded-md" />
           <Skeleton className="h-4 w-full rounded-md" />
           <Skeleton className="h-4 w-11/12 rounded-md" />
