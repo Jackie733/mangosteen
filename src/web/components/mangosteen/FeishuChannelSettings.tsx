@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import { MessageCircle, Send, X } from "lucide-react";
+import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../../core/types.ts";
 import type { FeishuConnectionState, FeishuSettingsView } from "../../../hub/channels/feishu_manager.ts";
 import { api } from "../../api.ts";
-import { queryClient, qk, useFeishuSettingsQuery } from "../../queries.ts";
+import { queryClient, qk, useFeishuSettingsQuery, useHubStateQuery } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
+import { SimpleSelect } from "../ui/select.tsx";
 import { Switch } from "../ui/switch.tsx";
 
 const STATE_BADGE: Record<FeishuConnectionState, { label: string; variant: "success" | "warning" | "error" | "secondary" }> = {
@@ -29,9 +31,11 @@ export function FeishuChannelSettings({
 }) {
   const showToast = useUiStore((s) => s.showToast);
   const { data } = useFeishuSettingsQuery(open);
+  const { data: hub } = useHubStateQuery(open);
   const [enabled, setEnabled] = useState(false);
   const [appId, setAppId] = useState("");
   const [openId, setOpenId] = useState("");
+  const [defaultProjectId, setDefaultProjectId] = useState<string>(GENERAL_WORKSPACE_ID);
   const [appSecret, setAppSecret] = useState("");
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -41,12 +45,17 @@ export function FeishuChannelSettings({
     setEnabled(data.enabled);
     setAppId(data.appId);
     setOpenId(data.openId);
+    setDefaultProjectId(data.defaultProjectId || GENERAL_WORKSPACE_ID);
     setAppSecret("");
-  }, [open, data?.enabled, data?.appId, data?.openId]);
+  }, [open, data?.enabled, data?.appId, data?.openId, data?.defaultProjectId]);
 
   const readOnly = data?.source === "env";
   const dirty = Boolean(data) && !readOnly && (
-    enabled !== data!.enabled || appId.trim() !== data!.appId || openId.trim() !== data!.openId || appSecret.trim() !== ""
+    enabled !== data!.enabled
+    || appId.trim() !== data!.appId
+    || openId.trim() !== data!.openId
+    || defaultProjectId !== (data!.defaultProjectId || GENERAL_WORKSPACE_ID)
+    || appSecret.trim() !== ""
   );
 
   useEffect(() => {
@@ -70,6 +79,7 @@ export function FeishuChannelSettings({
         enabled,
         appId: appId.trim(),
         openId: openId.trim(),
+        defaultProjectId,
         ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}),
       });
       apply(next);
@@ -180,7 +190,7 @@ export function FeishuChannelSettings({
             autoComplete="new-password"
           />
         </div>
-        <div className="flex flex-col gap-1 sm:col-span-2">
+        <div className="flex flex-col gap-1">
           <Label htmlFor="feishu-open-id" className="text-xs text-muted-foreground">
             允许操作的用户 open_id
           </Label>
@@ -194,6 +204,23 @@ export function FeishuChannelSettings({
             placeholder="ou_xxxxxxxxxxxx"
             className="font-mono text-xs"
             autoComplete="off"
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <Label htmlFor="feishu-default-project" className="text-xs text-muted-foreground">
+            新对话默认工作空间
+          </Label>
+          <SimpleSelect
+            id="feishu-default-project"
+            data-testid="feishu-default-project"
+            size="sm"
+            disabled={readOnly}
+            value={defaultProjectId}
+            onValueChange={(v) => setDefaultProjectId(v)}
+            options={[
+              { value: GENERAL_WORKSPACE_ID, label: GENERAL_WORKSPACE_NAME },
+              ...(hub?.projects ?? []).map((p) => ({ value: p.id, label: p.name })),
+            ]}
           />
         </div>
         {!readOnly && (
@@ -216,7 +243,9 @@ export function FeishuChannelSettings({
         <div className="min-w-0">
           <div className="font-medium text-foreground">手机端当前任务</div>
           <div className="truncate text-xs text-muted-foreground">
-            {data.focus ? `${data.focus.title}（${data.focus.taskId}）` : "无，下一条消息会新建通用对话"}
+            {data.focus
+              ? `${data.focus.title}（${data.focus.taskId}）`
+              : `无，下一条消息将在「${defaultProjectId === GENERAL_WORKSPACE_ID ? GENERAL_WORKSPACE_NAME : (hub?.projects.find((p) => p.id === defaultProjectId)?.name ?? GENERAL_WORKSPACE_NAME)}」新建对话`}
           </div>
         </div>
         {data.focus && (

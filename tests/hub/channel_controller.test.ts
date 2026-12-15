@@ -3,12 +3,26 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendTaskMessage, ensureGeneralWorkspaceInitializedSync, initProject, listTasks, readTaskState } from "../../src/core/engine.ts";
-import type { ElicitationResponsePayload, PendingElicitationItem } from "../../src/core/types.ts";
+import type { AttachmentMeta, ElicitationResponsePayload, PendingElicitationItem } from "../../src/core/types.ts";
+import type { ChannelCardPayload } from "../../src/hub/channels/cards.ts";
 import { createChannelStore } from "../../src/hub/channels/channel_store.ts";
-import { createChannelController } from "../../src/hub/channels/controller.ts";
-import { toInboundMessage, type FeishuReceiveEvent } from "../../src/hub/channels/feishu.ts";
+import { createChannelController, type InboundResource } from "../../src/hub/channels/controller.ts";
+import {
+  extractCardActionValue,
+  toInboundMessage,
+  toMenuInboundMessage,
+  type FeishuBotMenuEvent,
+  type FeishuReceiveEvent,
+} from "../../src/hub/channels/feishu.ts";
+import { renderFeishuCard } from "../../src/hub/channels/feishu_cards.ts";
 import { parseElicitationAnswer } from "../../src/hub/channels/format.ts";
 import { parseChannelText } from "../../src/hub/channels/router.ts";
+
+// Minimal valid 1x1 PNG header + chunks for raster image verification.
+const TINY_PNG = Buffer.from(
+  "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+  "hex",
+);
 
 const originalHubDir = process.env.MANGOSTEEN_HUB_DIR;
 const cleanups: Array<() => void> = [];
@@ -19,7 +33,7 @@ afterEach(() => {
   else process.env.MANGOSTEEN_HUB_DIR = originalHubDir;
 });
 
-function fixture(options: { directory?: string } = {}) {
+function fixture(options: { directory?: string; defaultToProject?: boolean; downloadMap?: Record<string, Buffer> } = {}) {
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), "mgs-channel-"));
   process.env.MANGOSTEEN_HUB_DIR = directory;
   const { root } = ensureGeneralWorkspaceInitializedSync();
@@ -27,25 +41,28 @@ function fixture(options: { directory?: string } = {}) {
   mkdirSync(projectRoot, { recursive: true });
   const statePath = join(directory, "channels", "feishu.json");
   const listeners = new Set<(event: Record<string, unknown>) => void>();
-  const replies: Array<{ id: string; text: string }> = [];
-  const dispatches: Array<{ taskId: string; text: string }> = [];
+  const replies: Array<{ id: string; text: string; card?: ChannelCardPayload }> = [];
+  const dispatches: Array<{ taskId: string; text: string; attachments?: AttachmentMeta[] }> = [];
   const cancellations: string[] = [];
   const pending: PendingElicitationItem[] = [];
   const resolved: Array<{ elicitationId: string; response: ElicitationResponsePayload }> = [];
   const emit = (event: Record<string, unknown>) => listeners.forEach((listener) => listener(event));
   let queueNext = false;
   let focusChanges = 0;
+  const general = { id: "__general__", name: "通用", root };
+  const project = { id: "project-1", name: "项目一", root: projectRoot };
   const controller = createChannelController({
-    general: { id: "__general__", name: "通用", root },
-    projects: () => [{ id: "project-1", name: "项目一", root: projectRoot }],
+    general,
+    projects: () => [project],
+    defaultWorkspace: () => (options.defaultToProject ? project : general),
     store: createChannelStore(statePath),
     executor: {
       subscribe(listener) {
         listeners.add(listener);
         return () => listeners.delete(listener);
       },
-      async dispatchTaskTurn(base, taskId, { text }) {
-        dispatches.push({ taskId, text });
+      async dispatchTaskTurn(base, taskId, { text, attachments }) {
+        dispatches.push({ taskId, text, ...(attachments ? { attachments } : {}) });
         if (queueNext) {
           queueNext = false;
           return { kind: "queued", queuedId: "queued-1" };
@@ -69,10 +86,15 @@ function fixture(options: { directory?: string } = {}) {
         return {} as never;
       },
     },
-    async send(text) {
+    async send(message) {
       const id = `bot-${replies.length + 1}`;
-      replies.push({ id, text });
+      replies.push({ id, text: message.text, ...(message.card ? { card: message.card } : {}) });
       return id;
+    },
+    async downloadResource(_messageId, resource) {
+      const bytes = options.downloadMap?.[resource.key];
+      if (!bytes) throw new Error(`missing resource ${resource.key}`);
+      return bytes;
     },
     onTaskUpdated() {},
     onFocusChange: () => focusChanges++,
@@ -81,8 +103,13 @@ function fixture(options: { directory?: string } = {}) {
   if (!options.directory) cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
 
   let seq = 0;
-  async function send(text: string, extra: { parentId?: string; messageId?: string } = {}) {
-    await controller.accept({ messageId: extra.messageId ?? `in-${++seq}`, text, ...(extra.parentId ? { parentId: extra.parentId } : {}) });
+  async function send(text: string, extra: { parentId?: string; messageId?: string; resources?: InboundResource[] } = {}) {
+    await controller.accept({
+      messageId: extra.messageId ?? `in-${++seq}`,
+      text,
+      ...(extra.resources ? { resources: extra.resources } : {}),
+      ...(extra.parentId ? { parentId: extra.parentId } : {}),
+    });
   }
   async function settle(count: number) {
     const deadline = Date.now() + 2000;
@@ -295,19 +322,175 @@ test("parses elicitation answers for each field kind", () => {
   expect(parseElicitationAnswer(custom, "自定义")).toEqual({ ok: true, response: { action: "accept", content: { m_custom: "自定义" } } });
 });
 
-test("feishu adapter only accepts the owner's private text", () => {
-  const event = (overrides: { openId?: string; chatType?: string; type?: string; text?: string }) => ({
+test("feishu adapter accepts owner private text, image, file, post, menu clicks and card callbacks", () => {
+  const event = (overrides: { openId?: string; chatType?: string; type?: string; content?: unknown }) => ({
     sender: { sender_type: "user", sender_id: { open_id: overrides.openId ?? "ou_owner" } },
     message: {
       message_id: "m", chat_id: "c", chat_type: overrides.chatType ?? "p2p", message_type: overrides.type ?? "text",
-      create_time: "0", content: JSON.stringify({ text: overrides.text ?? "hi" }), parent_id: "p",
+      create_time: "0", content: JSON.stringify(overrides.content ?? { text: "hi" }), parent_id: "p",
     },
   }) as unknown as FeishuReceiveEvent;
   expect(toInboundMessage(event({}), "ou_owner")).toEqual({ messageId: "m", text: "hi", parentId: "p" });
   expect(toInboundMessage(event({ openId: "ou_other" }), "ou_owner")).toBeUndefined();
   expect(toInboundMessage(event({ chatType: "group" }), "ou_owner")).toBeUndefined();
-  expect(toInboundMessage(event({ type: "image" }), "ou_owner")).toBeUndefined();
-  expect(toInboundMessage(event({ text: "  " }), "ou_owner")).toBeUndefined();
+  expect(toInboundMessage(event({ content: { text: "  " } }), "ou_owner")).toBeUndefined();
+  expect(toInboundMessage(event({ type: "image", content: { image_key: "img_1" } }), "ou_owner")).toEqual({
+    messageId: "m", text: "", resources: [{ type: "image", key: "img_1" }], parentId: "p",
+  });
+  expect(toInboundMessage(event({ type: "file", content: { file_key: "file_1", file_name: "notes.md" } }), "ou_owner")).toEqual({
+    messageId: "m", text: "", resources: [{ type: "file", key: "file_1", name: "notes.md" }], parentId: "p",
+  });
+  expect(toInboundMessage(event({
+    type: "post",
+    content: {
+      zh_cn: {
+        title: "报错截图",
+        content: [[{ tag: "text", text: "帮忙看看" }, { tag: "img", image_key: "img_2" }]],
+      },
+    },
+  }), "ou_owner")).toEqual({
+    messageId: "m", text: "报错截图\n帮忙看看", resources: [{ type: "image", key: "img_2" }], parentId: "p",
+  });
+
+  const menu = (overrides: { openId?: string; key?: string; eventId?: string } = {}) => ({
+    event_id: overrides.eventId ?? "evt_1",
+    operator: { operator_id: { open_id: overrides.openId ?? "ou_owner" } },
+    event_key: overrides.key ?? "tasks",
+    timestamp: 123,
+  }) as unknown as FeishuBotMenuEvent;
+  expect(toMenuInboundMessage(menu(), "ou_owner")).toEqual({ messageId: "menu:evt_1", text: "/tasks" });
+  expect(toMenuInboundMessage(menu({ key: "/new" }), "ou_owner")).toEqual({ messageId: "menu:evt_1", text: "/new" });
+  expect(toMenuInboundMessage(menu({ openId: "ou_other" }), "ou_owner")).toBeUndefined();
+  expect(toMenuInboundMessage(menu({ key: "bad key!" }), "ou_owner")).toBeUndefined();
+
+  expect(extractCardActionValue({ operator: { open_id: "ou_owner" }, action: { value: { action: "new_chat" } } }, "ou_owner"))
+    .toEqual({ action: "new_chat" });
+  expect(extractCardActionValue({ operator: { open_id: "ou_other" }, action: { value: { action: "new_chat" } } }, "ou_owner"))
+    .toBeUndefined();
+});
+
+test("card actions switch tasks, pick target project, stop runs and resolve elicitations in place", async () => {
+  const f = fixture();
+  await initProject(f.projectRoot, { privacyMode: "tracked" });
+  await f.send("话题一");
+  await f.send("/new 话题二");
+  await f.settle(4);
+  const first = listTasks(f.root).find((t) => t.title === "话题一")!;
+
+  await f.send("/tasks");
+  await f.settle(5);
+  expect(f.replies[4]!.card?.type).toBe("tasks");
+  const tasksCard = renderFeishuCard(f.replies[4]!.card!);
+  expect(tasksCard.schema).toBe("2.0");
+  expect(JSON.stringify(tasksCard)).not.toContain(f.root);
+  expect(JSON.stringify(tasksCard)).not.toContain('"tag":"action"');
+
+  // Switch task via card button.
+  const switched = await f.controller.handleCardAction({ action: "use_task", taskId: first.id, projectId: "__general__", origin: "tasks" });
+  expect(switched.toast.type).toBe("success");
+  expect(switched.card?.type).toBe("tasks");
+  await f.send("卡片切完后直接聊");
+  await f.settle(7);
+  expect(f.dispatches.at(-1)?.taskId).toBe(first.id);
+
+  // Pick a project via /projects card, then next plain message creates a worktree task there.
+  await f.send("/projects");
+  await f.settle(8);
+  expect(f.replies[7]!.card?.type).toBe("projects");
+  const picked = await f.controller.handleCardAction({ action: "pick_project", projectId: "project-1" });
+  expect(picked.toast.type).toBe("success");
+  expect(picked.card?.type).toBe("projects");
+  await f.send("在项目一实现功能");
+  await f.settle(10);
+  const projectTasks = listTasks(f.projectRoot);
+  expect(projectTasks).toHaveLength(1);
+  expect(readTaskState(f.projectRoot, projectTasks[0]!.id).worktree.enabled).toBe(true);
+
+  // Resolve a single-select elicitation via card button and verify the card updates in place.
+  const eliItem: PendingElicitationItem = {
+    elicitationId: "ELI-CARD",
+    runId: "run-card",
+    root: f.projectRoot,
+    taskId: projectTasks[0]!.id,
+    action: "turn",
+    harness: "codex",
+    message: "选择发布方式",
+    fields: [{
+      key: "mode",
+      kind: "single_select",
+      title: "发布方式",
+      required: true,
+      options: [{ value: "canary", label: "灰度" }, { value: "full", label: "全量" }],
+    }],
+    requestedAt: Date.now(),
+  };
+  f.pending.push(eliItem);
+  f.emit({ type: "elicitation.pending", root: f.projectRoot, item: eliItem });
+  await f.settle(11);
+  expect(f.replies[10]!.card?.type).toBe("elicitation");
+  const renderedEli = renderFeishuCard(f.replies[10]!.card!);
+  expect(JSON.stringify(renderedEli)).toContain("answer_elicitation");
+
+  const answered = await f.controller.handleCardAction({
+    action: "answer_elicitation",
+    projectId: "project-1",
+    taskId: projectTasks[0]!.id,
+    runId: "run-card",
+    elicitationId: "ELI-CARD",
+    fieldKey: "mode",
+    valueType: "string",
+    value: "canary",
+    label: "灰度",
+  });
+  expect(answered.toast.type).toBe("success");
+  expect(answered.card?.type).toBe("elicitation");
+  expect(f.resolved).toEqual([{ elicitationId: "ELI-CARD", response: { action: "accept", content: { mode: "canary" } } }]);
+  const updatedCard = renderFeishuCard(answered.card!);
+  expect(JSON.stringify(updatedCard)).not.toContain("answer_elicitation");
+  expect(JSON.stringify(updatedCard)).toContain("已选择：灰度");
+
+  // Clicking a second time handles the already-resolved elicitation gracefully.
+  const stale = await f.controller.handleCardAction({
+    action: "answer_elicitation",
+    projectId: "project-1",
+    taskId: projectTasks[0]!.id,
+    runId: "run-card",
+    elicitationId: "ELI-CARD",
+    fieldKey: "mode",
+    value: "full",
+  });
+  expect(stale.toast.content).toContain("已处理");
+});
+
+test("downloads image and file attachments into task storage and respects defaultWorkspace", async () => {
+  const f = fixture({
+    defaultToProject: true,
+    downloadMap: {
+      img_png: TINY_PNG,
+      file_md: Buffer.from("# hello\n", "utf8"),
+      file_bad: Buffer.from("binary", "utf8"),
+    },
+  });
+  await initProject(f.projectRoot, { privacyMode: "tracked" });
+  await f.send("看看这张图", { resources: [{ type: "image", key: "img_png" }] });
+  await f.settle(2);
+  const [task] = listTasks(f.projectRoot);
+  expect(task).toBeDefined();
+  expect(listTasks(f.root)).toHaveLength(0);
+  expect(f.dispatches[0]!.attachments).toHaveLength(1);
+  expect(f.dispatches[0]!.attachments![0]!.mimeType).toBe("image/png");
+  expect(readTaskState(f.projectRoot, task!.id).attachments).toHaveLength(1);
+
+  // File-only message with no text still dispatches with a sensible prompt.
+  await f.send("", { resources: [{ type: "file", key: "file_md", name: "spec.md" }] });
+  await f.settle(4);
+  expect(f.dispatches[1]!.text).toContain("附件");
+  expect(f.dispatches[1]!.attachments![0]!.name).toBe("spec.md");
+
+  // Unsupported extension reports a friendly error without crashing.
+  await f.send("附带 exe", { resources: [{ type: "file", key: "file_bad", name: "evil.exe" }] });
+  await f.settle(5);
+  expect(f.replies[4]!.text).toContain("启动失败");
 });
 
 test("reports focus changes and pushes externally sourced attention alerts", async () => {

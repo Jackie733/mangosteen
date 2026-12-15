@@ -33,7 +33,16 @@ function hubDir() {
 function managerFixture() {
   const dir = hubDir();
   const { root } = ensureGeneralWorkspaceInitializedSync();
-  const starts: Array<{ appId: string; appSecret: string; openId: string; callbacks: FeishuConnectionCallbacks; onFocusChange?: () => void }> = [];
+  const projectRoot = path.join(dir, "proj-a");
+  fs.mkdirSync(projectRoot, { recursive: true });
+  const starts: Array<{
+    appId: string;
+    appSecret: string;
+    openId: string;
+    callbacks: FeishuConnectionCallbacks;
+    onFocusChange?: () => void;
+    defaultWorkspace?: () => { id: string; name: string; root: string };
+  }> = [];
   const attentions: unknown[] = [];
   const sent: string[] = [];
   let stops = 0;
@@ -42,14 +51,14 @@ function managerFixture() {
   const manager = createFeishuChannelManager({
     channel: {
       general: { id: "__general__", name: "通用", root },
-      projects: () => [],
+      projects: () => [{ id: "proj-a", name: "项目A", root: projectRoot }],
       executor: {} as never,
       onTaskUpdated() {},
     },
     store,
     onStatusChange: () => statusChanges++,
     async startChannel(config, deps, callbacks = {}) {
-      starts.push({ ...config, callbacks, onFocusChange: deps.onFocusChange });
+      starts.push({ ...config, callbacks, onFocusChange: deps.onFocusChange, defaultWorkspace: deps.defaultWorkspace });
       return {
         async sendText(text) {
           sent.push(text);
@@ -60,7 +69,7 @@ function managerFixture() {
     },
   });
   cleanups.push(() => manager.stop());
-  return { dir, root, store, attentions, manager, starts, sent, stops: () => stops, statusChanges: () => statusChanges };
+  return { dir, root, projectRoot, store, attentions, manager, starts, sent, stops: () => stops, statusChanges: () => statusChanges };
 }
 
 test("saving settings stores the secret in a 0600 file, never in hub.json or the view, and connects", async () => {
@@ -82,6 +91,14 @@ test("saving settings stores the secret in a 0600 file, never in hub.json or the
 
   f.starts[0]!.callbacks.onReady?.();
   expect(f.manager.getSettings().state).toBe("connected");
+  expect(f.manager.getSettings().defaultProjectId).toBe("__general__");
+  await expect(f.manager.update({ defaultProjectId: "missing-proj" })).rejects.toThrow("默认工作空间");
+  // Updating only defaultProjectId takes effect immediately without reconnecting the WebSocket.
+  await f.manager.update({ defaultProjectId: "proj-a" });
+  expect(f.stops()).toBe(0);
+  expect(f.starts).toHaveLength(1);
+  expect(f.manager.getSettings().defaultProjectId).toBe("proj-a");
+  expect(f.starts[0]!.defaultWorkspace?.().id).toBe("proj-a");
   await f.manager.sendTest();
   expect(f.sent).toHaveLength(1);
 

@@ -19,6 +19,8 @@ export interface ChannelState {
   version: 1;
   focus: TaskRef | null;
   focusAt: number | null;
+  /** Workspace selected via `/projects` card or `/new 项目` for the next plain message. */
+  pendingProjectId: string | null;
   /** `/tasks` numbering snapshot, so `/use 2` stays stable between listings. */
   taskList: TaskRef[];
   /** `/projects` numbering snapshot, so `/new 2 需求` resolves the listed project. */
@@ -41,7 +43,17 @@ export function taskKey(ref: TaskRef): string {
 }
 
 function emptyState(): ChannelState {
-  return { version: 1, focus: null, focusAt: null, taskList: [], projectList: [], messages: {}, seen: {}, tracked: {} };
+  return {
+    version: 1,
+    focus: null,
+    focusAt: null,
+    pendingProjectId: null,
+    taskList: [],
+    projectList: [],
+    messages: {},
+    seen: {},
+    tracked: {},
+  };
 }
 
 function isTaskRef(value: unknown): value is TaskRef {
@@ -66,6 +78,7 @@ export function parseChannelState(raw: unknown): ChannelState {
     version: 1,
     focus: isTaskRef(obj.focus) ? { root: obj.focus.root, taskId: obj.focus.taskId } : null,
     focusAt: isNumber(obj.focusAt) ? obj.focusAt : null,
+    pendingProjectId: typeof obj.pendingProjectId === "string" && obj.pendingProjectId.trim() ? obj.pendingProjectId.trim() : null,
     taskList: Array.isArray(obj.taskList) ? obj.taskList.filter(isTaskRef).slice(0, 50) : [],
     projectList: Array.isArray(obj.projectList) ? obj.projectList.filter((id): id is string => typeof id === "string").slice(0, 100) : [],
     messages: record(obj.messages, (item): item is MessageRef => isTaskRef(item) && typeof (item as MessageRef).kind === "string"),
@@ -85,6 +98,7 @@ export interface ChannelStore {
   /** Returns false when the event id was already handled. */
   markSeen(eventId: string, now?: number): boolean;
   setFocus(ref: TaskRef | null, now?: number): void;
+  setPendingProject(projectId: string | null): void;
   track(ref: TaskRef, now?: number): void;
   isTracked(ref: TaskRef): boolean;
   recordMessage(messageId: string, ref: MessageRef): void;
@@ -122,7 +136,17 @@ export function createChannelStore(filePath: string | null): ChannelStore {
     setFocus(ref, now = Date.now()) {
       state.focus = ref ? { root: ref.root, taskId: ref.taskId } : null;
       state.focusAt = ref ? now : null;
-      if (ref) store.track(ref, now);
+      if (ref) {
+        state.pendingProjectId = null;
+        store.track(ref, now);
+      }
+    },
+    setPendingProject(projectId) {
+      state.pendingProjectId = projectId ? projectId.trim() || null : null;
+      if (state.pendingProjectId) {
+        state.focus = null;
+        state.focusAt = null;
+      }
     },
     track(ref, now = Date.now()) {
       const key = taskKey(ref);

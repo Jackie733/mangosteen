@@ -1,5 +1,6 @@
 import { readTaskStateOrNull } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
+import { GENERAL_WORKSPACE_ID } from "../../core/types.ts";
 import { isValidFeishuAppId, isValidFeishuOpenId, readHubConfig, updateHubFeishuConfig } from "../registry.ts";
 import type { HubFeishuConfig } from "../types.ts";
 import { createChannelStore, type ChannelStore } from "./channel_store.ts";
@@ -25,6 +26,7 @@ export interface FeishuSettingsView {
   enabled: boolean;
   appId: string;
   openId: string;
+  defaultProjectId: string;
   secretSet: boolean;
   state: FeishuConnectionState;
   error: string | null;
@@ -36,11 +38,12 @@ export interface FeishuSettingsUpdate {
   enabled?: boolean;
   appId?: string;
   openId?: string;
+  defaultProjectId?: string;
   appSecret?: string;
   clearSecret?: boolean;
 }
 
-type ChannelDeps = Omit<ChannelControllerDeps, "send" | "store">;
+type ChannelDeps = Omit<ChannelControllerDeps, "send" | "store" | "downloadResource" | "defaultWorkspace">;
 
 export interface FeishuChannelManagerOptions {
   channel: ChannelDeps;
@@ -71,6 +74,23 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
   const envConfig = (): FeishuEnvConfig => readFeishuEnvConfig();
   const envManaged = (env: FeishuEnvConfig) => env.kind !== "none";
   const savedConfig = (): HubFeishuConfig => readHubConfig().feishu ?? {};
+
+  function resolveDefaultProjectId(): string {
+    const configured = savedConfig().defaultProjectId;
+    if (configured && configured !== GENERAL_WORKSPACE_ID && options.channel.projects().some((p) => p.id === configured)) {
+      return configured;
+    }
+    return GENERAL_WORKSPACE_ID;
+  }
+
+  function resolveDefaultWorkspace() {
+    const id = resolveDefaultProjectId();
+    if (id !== GENERAL_WORKSPACE_ID) {
+      const project = options.channel.projects().find((p) => p.id === id);
+      if (project) return project;
+    }
+    return options.channel.general;
+  }
 
   function setState(next: FeishuConnectionState, nextError: string | null = null) {
     if (state === next && error === nextError) return;
@@ -108,7 +128,15 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
       if (current === generation && !stopped) fn();
     };
     try {
-      const next = await startChannel(config, { ...options.channel, store: getStore(), onFocusChange: options.onStatusChange }, {
+      const next = await startChannel(
+        config,
+        {
+          ...options.channel,
+          defaultWorkspace: resolveDefaultWorkspace,
+          store: getStore(),
+          onFocusChange: options.onStatusChange,
+        },
+        {
         onReady: guard(() => setState("connected")),
         onReconnecting: guard(() => setState("reconnecting")),
         onError: guard(() => setState("failed", "连接失败，请检查 App ID、App Secret 和网络")),
@@ -155,6 +183,7 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
           enabled: true,
           appId: config?.appId ?? process.env.MANGOSTEEN_FEISHU_APP_ID?.trim() ?? "",
           openId: config?.openId ?? process.env.MANGOSTEEN_FEISHU_OPEN_ID?.trim() ?? "",
+          defaultProjectId: GENERAL_WORKSPACE_ID,
           secretSet: Boolean(config),
           state,
           error,
@@ -167,6 +196,7 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
         enabled: Boolean(saved.enabled),
         appId: saved.appId ?? "",
         openId: saved.openId ?? "",
+        defaultProjectId: resolveDefaultProjectId(),
         secretSet: Boolean(readFeishuSecret()),
         state,
         error,
@@ -181,10 +211,16 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
       const saved = savedConfig();
       const pick = (value: string | undefined, fallback: string | undefined) =>
         value === undefined ? fallback : value.trim() || undefined;
+      const rawDefaultProject = pick(input.defaultProjectId, saved.defaultProjectId);
+      const defaultProjectId = rawDefaultProject && rawDefaultProject !== GENERAL_WORKSPACE_ID ? rawDefaultProject : undefined;
+      if (defaultProjectId && !options.channel.projects().some((p) => p.id === defaultProjectId)) {
+        throw new MangosteenError("invalid_input", "默认工作空间不存在，请选择有效项目或通用会话");
+      }
       const next: HubFeishuConfig = {
         enabled: input.enabled ?? saved.enabled ?? false,
         appId: pick(input.appId, saved.appId),
         openId: pick(input.openId, saved.openId),
+        ...(defaultProjectId ? { defaultProjectId } : {}),
       };
       if (next.appId && !isValidFeishuAppId(next.appId)) {
         throw new MangosteenError("invalid_input", "App ID 格式不正确，应以 cli_ 开头");
@@ -200,11 +236,18 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
       if (next.enabled && (!next.appId || !next.openId || !willHaveSecret)) {
         throw new MangosteenError("invalid_input", "启用前请填写 App ID、App Secret 和 open_id");
       }
+      const connectionChanged =
+        Boolean(saved.enabled) !== Boolean(next.enabled)
+        || saved.appId !== next.appId
+        || saved.openId !== next.openId
+        || Boolean(secret)
+        || Boolean(input.clearSecret);
       // Validate everything before writing anything.
       if (secret) writeFeishuSecret(secret);
       else if (input.clearSecret) clearFeishuSecret();
       updateHubFeishuConfig(next);
-      await reload();
+      if (connectionChanged) await reload();
+      else options.onStatusChange();
       return this.getSettings();
     },
     async sendTest(): Promise<void> {

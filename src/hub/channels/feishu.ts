@@ -1,12 +1,39 @@
 import fs, { readFileSync } from "node:fs";
 import path from "node:path";
 import type { EventDispatcher } from "@larksuiteoapi/node-sdk";
+import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteFile } from "../../core/fs.ts";
+import { MAX_ATTACHMENT_BYTES } from "../../core/types.ts";
 import { resolveHubDir } from "../registry.ts";
+import type { ChannelOutboundMessage } from "./cards.ts";
 import { createChannelStore, type ChannelStore } from "./channel_store.ts";
-import { createChannelController, type ChannelAttentionEvent, type ChannelControllerDeps, type InboundMessage } from "./controller.ts";
+import {
+  createChannelController,
+  type ChannelAttentionEvent,
+  type ChannelControllerDeps,
+  type InboundMessage,
+  type InboundResource,
+} from "./controller.ts";
+import { renderFeishuCard } from "./feishu_cards.ts";
 
 export type FeishuReceiveEvent = Parameters<NonNullable<Parameters<EventDispatcher["register"]>[0]["im.message.receive_v1"]>>[0];
+export type FeishuBotMenuEvent = Parameters<NonNullable<Parameters<EventDispatcher["register"]>[0]["application.bot.menu_v6"]>>[0];
+
+export interface FeishuCardActionEvent {
+  context?: {
+    open_message_id?: string;
+    open_chat_id?: string;
+  };
+  open_message_id?: string;
+  open_chat_id?: string;
+  operator?: {
+    open_id?: string;
+  };
+  action?: {
+    value?: unknown;
+    tag?: string;
+  };
+}
 
 export class FeishuSendError extends Error {
   constructor(readonly code: number | undefined) {
@@ -48,24 +75,125 @@ export function readFeishuEnvConfig(): FeishuEnvConfig {
   return { kind: "invalid", error: "环境变量指定的 App Secret 文件为空或无法读取" };
 }
 
-/** Keeps only the owner's private text messages and converts them to channel input. */
+function parsePostContent(raw: unknown): { text: string; resources: InboundResource[] } {
+  if (!raw || typeof raw !== "object") return { text: "", resources: [] };
+  const obj = raw as Record<string, unknown>;
+  // Post content can be either `{ title, content }` or `{ zh_cn: { title, content } }`.
+  const localized = (Array.isArray(obj.content) ? obj : (obj.zh_cn ?? obj.en_us ?? Object.values(obj).find((v) => v && typeof v === "object" && Array.isArray((v as Record<string, unknown>).content)))) as
+    | { title?: unknown; content?: unknown }
+    | undefined;
+  if (!localized || !Array.isArray(localized.content)) return { text: "", resources: [] };
+
+  const lines: string[] = [];
+  if (typeof localized.title === "string" && localized.title.trim()) lines.push(localized.title.trim());
+  const resources: InboundResource[] = [];
+  for (const row of localized.content) {
+    if (!Array.isArray(row)) continue;
+    const parts: string[] = [];
+    for (const node of row) {
+      if (!node || typeof node !== "object") continue;
+      const el = node as Record<string, unknown>;
+      if (el.tag === "text" && typeof el.text === "string") {
+        parts.push(el.text);
+      } else if (el.tag === "a" && typeof el.text === "string") {
+        parts.push(typeof el.href === "string" ? `${el.text} (${el.href})` : el.text);
+      } else if (el.tag === "img" && typeof el.image_key === "string" && el.image_key.trim()) {
+        resources.push({ type: "image", key: el.image_key.trim() });
+      }
+    }
+    const line = parts.join("").trim();
+    if (line) lines.push(line);
+  }
+  return { text: lines.join("\n").trim(), resources };
+}
+
+/** Keeps only the owner's private messages (text, image, file, rich-text post) and converts them to channel input. */
 export function toInboundMessage(event: FeishuReceiveEvent, ownerOpenId: string): InboundMessage | undefined {
   const { sender, message } = event;
   if (sender?.sender_type !== "user" || sender.sender_id?.open_id !== ownerOpenId) return;
-  if (message?.chat_type !== "p2p" || message.message_type !== "text" || !message.message_id) return;
-  let text: unknown;
+  if (message?.chat_type !== "p2p" || !message.message_id) return;
+  let parsed: Record<string, unknown>;
   try {
-    text = JSON.parse(message.content)?.text;
+    const raw = JSON.parse(message.content);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    parsed = raw as Record<string, unknown>;
   } catch {
     return;
   }
-  if (typeof text !== "string" || !text.trim()) return;
+
+  let text = "";
+  let resources: InboundResource[] = [];
+  switch (message.message_type) {
+    case "text": {
+      if (typeof parsed.text !== "string" || !parsed.text.trim()) return;
+      text = parsed.text.trim();
+      break;
+    }
+    case "image": {
+      if (typeof parsed.image_key !== "string" || !parsed.image_key.trim()) return;
+      resources = [{ type: "image", key: parsed.image_key.trim() }];
+      break;
+    }
+    case "file": {
+      if (typeof parsed.file_key !== "string" || !parsed.file_key.trim()) return;
+      const name = typeof parsed.file_name === "string" ? parsed.file_name.trim() : undefined;
+      resources = [{ type: "file", key: parsed.file_key.trim(), ...(name ? { name } : {}) }];
+      break;
+    }
+    case "post": {
+      const post = parsePostContent(parsed);
+      text = post.text;
+      resources = post.resources;
+      if (!text && !resources.length) return;
+      break;
+    }
+    default:
+      return;
+  }
+
   return {
     messageId: message.message_id,
-    text: text.trim(),
+    text,
+    ...(resources.length ? { resources } : {}),
     ...(message.parent_id ? { parentId: message.parent_id } : {}),
     ...(message.root_id ? { rootId: message.root_id } : {}),
   };
+}
+
+/** Converts a bot custom-menu click event (`application.bot.menu_v6`) into a slash command. */
+export function toMenuInboundMessage(event: FeishuBotMenuEvent, ownerOpenId: string): InboundMessage | undefined {
+  if (event?.operator?.operator_id?.open_id !== ownerOpenId) return;
+  const rawKey = typeof event.event_key === "string" ? event.event_key.trim() : "";
+  if (!rawKey) return;
+  const command = rawKey.startsWith("/") ? rawKey : `/${rawKey}`;
+  if (!/^\/[A-Za-z0-9_-]{1,32}$/.test(command)) return;
+  const id = event.event_id?.trim() || `${event.timestamp ?? Date.now()}:${command}`;
+  return {
+    messageId: `menu:${id}`,
+    text: command,
+  };
+}
+
+/** Validates a `card.action.trigger` event against the owner open_id and extracts its callback value. */
+export function extractCardActionValue(event: FeishuCardActionEvent, ownerOpenId: string): Record<string, unknown> | undefined {
+  if (event?.operator?.open_id !== ownerOpenId) return;
+  const value = event?.action?.value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  return value as Record<string, unknown>;
+}
+
+async function readStreamWithLimit(stream: AsyncIterable<Buffer | Uint8Array>, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new MangosteenError("payload_too_large", `附件超过单文件 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`);
+    }
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks, total);
 }
 
 export function feishuChannelStatePath(): string {
@@ -111,7 +239,7 @@ export interface FeishuChannelHandle {
 
 export async function startFeishuChannel(
   config: FeishuConfig,
-  deps: Omit<ChannelControllerDeps, "send" | "store"> & { store?: ChannelStore },
+  deps: Omit<ChannelControllerDeps, "send" | "store" | "downloadResource"> & { store?: ChannelStore },
   callbacks: FeishuConnectionCallbacks = {},
 ): Promise<FeishuChannelHandle> {
   const { Client, EventDispatcher, WSClient } = await import("@larksuiteoapi/node-sdk");
@@ -120,23 +248,55 @@ export async function startFeishuChannel(
   const logger = { error: ignoreSdkLog, warn: ignoreSdkLog, info: ignoreSdkLog, debug: ignoreSdkLog, trace: ignoreSdkLog };
   const options = { appId: config.appId, appSecret: config.appSecret, logger };
   const client = new Client(options);
-  async function send(text: string, uuid?: string) {
+
+  async function sendRaw(msgType: "text" | "interactive", content: string, uuid?: string) {
     // Address the owner by open_id so pushes work before the owner has messaged since a restart.
     const result = await client.im.v1.message.create({
       params: { receive_id_type: "open_id" },
-      data: { receive_id: config.openId, msg_type: "text", content: JSON.stringify({ text }), ...(uuid ? { uuid } : {}) },
+      data: { receive_id: config.openId, msg_type: msgType, content, ...(uuid ? { uuid } : {}) },
     });
     if (result.code !== 0) {
-      console.warn(`[mangosteen] 飞书发送消息失败，错误码 ${result.code}`);
+      console.warn(`[mangosteen] 飞书发送消息失败（${msgType}），错误码 ${result.code}`);
       throw new FeishuSendError(result.code);
     }
     return result.data?.message_id;
   }
+
+  async function send(message: ChannelOutboundMessage, uuid?: string) {
+    if (message.card) {
+      try {
+        return await sendRaw("interactive", JSON.stringify(renderFeishuCard(message.card)), uuid);
+      } catch {
+        // Fall back to plain text if card rendering or Feishu card validation fails.
+        const fallbackUuid = uuid ? `${uuid.slice(0, 32)}-txt` : undefined;
+        return sendRaw("text", JSON.stringify({ text: message.text }), fallbackUuid);
+      }
+    }
+    return sendRaw("text", JSON.stringify({ text: message.text }), uuid);
+  }
+
+  async function downloadResource(messageId: string, resource: InboundResource): Promise<Buffer> {
+    try {
+      const response = await client.im.v1.messageResource.get({
+        path: { message_id: messageId, file_key: resource.key },
+        params: { type: resource.type },
+      });
+      const stream = response.getReadableStream();
+      return await readStreamWithLimit(stream as unknown as AsyncIterable<Buffer | Uint8Array>, MAX_ATTACHMENT_BYTES);
+    } catch (error) {
+      if (error instanceof MangosteenError) throw error;
+      console.warn("[mangosteen] 飞书附件下载失败");
+      throw new MangosteenError("execution_failed", "飞书附件下载失败，请确认应用已开通 im:resource 权限");
+    }
+  }
+
   const controller = createChannelController({
     ...deps,
     store: deps.store ?? createChannelStore(feishuChannelStatePath()),
     send,
+    downloadResource,
   });
+
   const ws = new WSClient({
     ...options,
     handshakeTimeoutMs: 10_000,
@@ -151,20 +311,40 @@ export async function startFeishuChannel(
       callbacks.onError?.();
     },
   });
+
   const dispatcher = new EventDispatcher({ logger }).register({
     "im.message.receive_v1": (event) => {
       const inbound = toInboundMessage(event, config.openId);
       // Acknowledge the Feishu event without waiting on MGS or outbound requests.
       if (inbound) void controller.accept(inbound);
     },
+    "application.bot.menu_v6": (event) => {
+      const inbound = toMenuInboundMessage(event, config.openId);
+      if (inbound) void controller.accept(inbound);
+    },
+    "card.action.trigger": async (raw: FeishuCardActionEvent) => {
+      const value = extractCardActionValue(raw, config.openId);
+      if (!value) return { toast: { type: "error", content: "无权执行该操作" } };
+      try {
+        const result = await controller.handleCardAction(value);
+        return {
+          toast: result.toast,
+          ...(result.card ? { card: { type: "raw", data: renderFeishuCard(result.card) } } : {}),
+        };
+      } catch {
+        return { toast: { type: "error", content: "操作失败，请在 MGS 查看详情" } };
+      }
+    },
   });
+
   void ws.start({ eventDispatcher: dispatcher }).catch(() => {
     console.warn("[mangosteen] 飞书机器人启动失败");
     callbacks.onError?.();
   });
+
   return {
     async sendText(text) {
-      await send(text);
+      await sendRaw("text", JSON.stringify({ text }));
     },
     notifyAttention: (event) => controller.notifyAttention(event),
     stop() {

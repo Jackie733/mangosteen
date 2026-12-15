@@ -114,6 +114,8 @@ export interface HubFeishuConfig {
   appId?: string;
   /** The only Feishu user (open_id, `ou_…`) allowed to operate MGS. */
   openId?: string;
+  /** Default workspace id for new conversations (`__general__` or a registered project id). */
+  defaultProjectId?: string;
 }
 
 export interface HubConfig {

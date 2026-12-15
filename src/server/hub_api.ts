@@ -376,6 +376,7 @@ export function createHubApiHandler(context: HubApiContext) {
           enabled: fields.enabled as boolean | undefined,
           appId: optionalString("appId"),
           openId: optionalString("openId"),
+          defaultProjectId: optionalString("defaultProjectId"),
           appSecret: optionalString("appSecret"),
           clearSecret: fields.clearSecret === true,
         });

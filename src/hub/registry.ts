@@ -413,6 +413,10 @@ function normalizeFeishuConfig(raw: unknown): HubFeishuConfig | undefined {
   if (typeof obj.enabled === "boolean") out.enabled = obj.enabled;
   if (typeof obj.appId === "string" && isValidFeishuAppId(obj.appId.trim())) out.appId = obj.appId.trim();
   if (typeof obj.openId === "string" && isValidFeishuOpenId(obj.openId.trim())) out.openId = obj.openId.trim();
+  if (typeof obj.defaultProjectId === "string") {
+    const id = obj.defaultProjectId.trim();
+    if (id.length > 0 && id.length <= 128) out.defaultProjectId = id;
+  }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 

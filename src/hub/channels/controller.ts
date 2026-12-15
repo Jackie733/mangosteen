@@ -1,8 +1,30 @@
 import { createHash } from "node:crypto";
-import { createTask, listTasks, readTaskStateOrNull } from "../../core/engine.ts";
+import {
+  detectRasterImageFormat,
+  discardStagedAttachments,
+  stageUpload,
+  type StageUploadInput,
+} from "../../core/attachments.ts";
+import { claimTaskAttachments, createTask, listTasks, readTaskStateOrNull } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
-import type { AgentRunRecord, PendingElicitationItem, TaskMessage, TaskState } from "../../core/types.ts";
+import type {
+  AgentRunRecord,
+  AttachmentMeta,
+  ElicitationResponsePayload,
+  PendingElicitationItem,
+  TaskDerivedStatus,
+  TaskMessage,
+  TaskState,
+} from "../../core/types.ts";
 import type { HubExecutor } from "../executor.ts";
+import type {
+  ChannelCardActionResult,
+  ChannelCardPayload,
+  ChannelOutboundMessage,
+  ProjectsCardPayload,
+  StatusCardPayload,
+  TasksCardPayload,
+} from "./cards.ts";
 import { taskKey, type ChannelStore, type MessageRef, type OutboundKind, type TaskRef } from "./channel_store.ts";
 import { formatElicitation, parseElicitationAnswer, statusLabel, taskHeader, truncateBody } from "./format.ts";
 import { CHANNEL_HELP, dropFirstToken, parseChannelText, type ChannelIntent } from "./router.ts";
@@ -13,10 +35,18 @@ export interface ChannelWorkspace {
   root: string;
 }
 
-/** Already-authorized inbound text from the channel owner. */
+export interface InboundResource {
+  type: "image" | "file";
+  key: string;
+  name?: string;
+}
+
+/** Already-authorized inbound message from the channel owner. */
 export interface InboundMessage {
   messageId: string;
   text: string;
+  /** Optional images or files attached to the message (e.g. Feishu image/file/post). */
+  resources?: InboundResource[];
   /** Id of the quoted message, if the owner replied to one. */
   parentId?: string;
   rootId?: string;
@@ -34,31 +64,35 @@ export interface ChannelAttentionEvent {
 export interface ChannelControllerDeps {
   general: ChannelWorkspace;
   projects(): ChannelWorkspace[];
+  /** Default workspace when starting a fresh conversation without an explicit project. Defaults to `general`. */
+  defaultWorkspace?(): ChannelWorkspace;
   executor: Pick<
     HubExecutor,
     "subscribe" | "dispatchTaskTurn" | "getRuntimeSignalsForRoot" | "cancelTaskRun" | "listPendingElicitations" | "resolveElicitation"
   >;
   store: ChannelStore;
-  /** Sends text to the owner; resolves with the platform message id. `uuid` makes sends idempotent. */
-  send(text: string, uuid: string): Promise<string | undefined>;
+  /** Sends a message (plain text + optional interactive card) to the owner; resolves with platform message id. */
+  send(message: ChannelOutboundMessage, uuid: string): Promise<string | undefined>;
+  /** Downloads an image or file attached to an inbound message. */
+  downloadResource?(messageId: string, resource: InboundResource): Promise<Buffer>;
   onTaskUpdated(task: { root: string; id: string }): void;
   /** Called after the focus task changes, so settings views can refresh. */
   onFocusChange?(): void;
 }
 
 const LIST_LIMIT = 10;
+const PREVIEW_CHARS = 500;
 
 function lastMessage(state: TaskState | null, match: (msg: TaskMessage) => boolean): TaskMessage | undefined {
   const messages = state?.messages ?? [];
   for (let i = messages.length - 1; i >= 0; i--) if (match(messages[i]!)) return messages[i];
 }
-const PREVIEW_CHARS = 500;
 
 /**
  * Channel-agnostic remote console. Maintains a persistent "focus task": plain
- * text continues the focus, quoting a bot message targets (and focuses) that
- * message's task, and only `/new` or a missing focus creates a new task.
- * All task state changes go through core/engine and HubExecutor.
+ * text (and images/files) continues the focus, quoting a bot message targets
+ * (and focuses) that message's task, and only `/new` or a missing focus creates
+ * a new task. All task state changes go through core/engine and HubExecutor.
  */
 export function createChannelController(deps: ChannelControllerDeps) {
   const { store, executor } = deps;
@@ -69,6 +103,12 @@ export function createChannelController(deps: ChannelControllerDeps) {
 
   const workspaces = () => [deps.general, ...deps.projects()];
   const workspaceOf = (root: string) => workspaces().find((ws) => ws.root === root);
+  const workspaceById = (id: string) => workspaces().find((ws) => ws.id === id);
+  const resolveDefaultWorkspace = () => {
+    const candidate = deps.defaultWorkspace?.();
+    if (candidate && workspaceOf(candidate.root)) return candidate;
+    return deps.general;
+  };
 
   function readTask(ref: TaskRef): TaskState | null {
     if (!workspaceOf(ref.root)) return null;
@@ -79,10 +119,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
     }
   }
 
+  function taskIndexOf(ref: TaskRef): number | undefined {
+    const index = store.state.taskList.findIndex((item) => taskKey(item) === taskKey(ref));
+    return index >= 0 ? index + 1 : undefined;
+  }
+
   function header(ref: TaskRef, state?: TaskState | null): string {
     const title = (state ?? readTask(ref))?.title ?? ref.taskId;
-    const index = store.state.taskList.findIndex((item) => taskKey(item) === taskKey(ref));
-    return taskHeader({ workspaceName: workspaceOf(ref.root)?.name ?? "?", title, index: index >= 0 ? index + 1 : undefined });
+    return taskHeader({ workspaceName: workspaceOf(ref.root)?.name ?? "?", title, index: taskIndexOf(ref) });
   }
 
   function summaryOf(ref: TaskRef) {
@@ -93,10 +137,17 @@ export function createChannelController(deps: ChannelControllerDeps) {
     }).find((task) => task.id === ref.taskId);
   }
 
-  async function send(text: string, seed: string, ref?: TaskRef, kind: OutboundKind = "info", extra: Partial<MessageRef> = {}) {
+  async function send(
+    message: string | ChannelOutboundMessage,
+    seed: string,
+    ref?: TaskRef,
+    kind: OutboundKind = "info",
+    extra: Partial<MessageRef> = {},
+  ) {
     if (stopped) return;
+    const payload: ChannelOutboundMessage = typeof message === "string" ? { text: message } : message;
     const uuid = createHash("sha256").update(seed).digest("hex").slice(0, 36);
-    const id = await deps.send(text, uuid);
+    const id = await deps.send(payload, uuid);
     if (!id || !ref || stopped) return;
     store.recordMessage(id, { root: ref.root, taskId: ref.taskId, kind, ...extra });
     store.save();
@@ -105,14 +156,26 @@ export function createChannelController(deps: ChannelControllerDeps) {
   function focus(ref: TaskRef | null) {
     const before = store.state.focus;
     store.setFocus(ref);
+    if (!ref) store.setPendingProject(null);
     store.save();
     const changed = before?.root !== ref?.root || before?.taskId !== ref?.taskId;
     if (changed) deps.onFocusChange?.();
   }
 
-  function resolveTask(target: string): TaskRef | undefined {
+  function pickPendingProject(projectId: string | null) {
+    const before = store.state.focus;
+    store.setPendingProject(projectId);
+    store.save();
+    if (before) deps.onFocusChange?.();
+  }
+
+  function resolveTask(target: string, projectId?: string): TaskRef | undefined {
     if (/^\d+$/.test(target)) return store.state.taskList[Number(target) - 1];
     if (!/^task-[a-z0-9]{6,24}$/.test(target)) return;
+    if (projectId) {
+      const ws = workspaceById(projectId);
+      if (ws && readTaskStateOrNull(ws.root, target)) return { root: ws.root, taskId: target };
+    }
     for (const { root } of workspaces()) {
       if (listTasks(root, { scope: "all", query: target }).some((task) => task.id === target)) return { root, taskId: target };
     }
@@ -132,26 +195,154 @@ export function createChannelController(deps: ChannelControllerDeps) {
     return executor.listPendingElicitations(ref.root).find((item) => item.taskId === ref.taskId);
   }
 
-  async function dispatch(ref: TaskRef, text: string, sourceId: string, note?: string) {
+  function lastAssistantPreview(state: TaskState | null): string | undefined {
+    const message = lastMessage(state, (msg) => msg.role === "assistant" && Boolean(msg.text.trim()));
+    if (!message) return;
+    const text = message.text.trim();
+    return text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…` : text;
+  }
+
+  function buildTasksView(): { text: string; card: TasksCardPayload } {
+    const current = store.state.focus;
+    const tasks = workspaces().flatMap((ws) =>
+      listTasks(ws.root, { runtimeByTaskId: executor.getRuntimeSignalsForRoot(ws.root) }).map((task) => ({ task, ws })))
+      .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
+      .slice(0, LIST_LIMIT);
+    store.state.taskList = tasks.map(({ task, ws }) => ({ root: ws.root, taskId: task.id }));
+    store.save();
+    const items = tasks.map(({ task, ws }, i) => ({
+      index: i + 1,
+      projectId: ws.id,
+      taskId: task.id,
+      workspaceName: ws.name,
+      title: task.title,
+      status: task.derivedStatus,
+      isRunning: task.isRunning,
+      isFocus: Boolean(current && current.root === ws.root && current.taskId === task.id),
+    }));
+    const text = items.length === 0
+      ? "没有开放任务。直接发消息即可新建对话。"
+      : `${items.map((item) => `${item.isFocus ? "★ " : ""}${item.index}. [${item.workspaceName}] ${item.title} · ${statusLabel(item.status)}`).join("\n")}\n\n用法：/use 编号 切换当前任务`;
+    return { text, card: { type: "tasks", items } };
+  }
+
+  function buildProjectsView(): { text: string; card: ProjectsCardPayload } {
+    const all = workspaces();
+    const def = resolveDefaultWorkspace();
+    store.state.projectList = all.map((ws) => ws.id);
+    store.save();
+    const items = all.map((ws, i) => ({
+      index: i + 1,
+      id: ws.id,
+      name: ws.name,
+      isGeneral: ws.root === deps.general.root,
+      isDefault: ws.root === def.root,
+    }));
+    const text = `${items.map((ws) => `${ws.index}. ${ws.name}（${ws.id}）${ws.isDefault ? " [默认]" : ""}`).join("\n")}\n\n用法：/new 编号 需求`;
+    return { text, card: { type: "projects", pendingProjectId: store.state.pendingProjectId, items } };
+  }
+
+  function buildStatusView(ref: TaskRef, opts: { heading?: string; includePreview?: boolean } = {}): { text: string; card: StatusCardPayload } {
+    const state = readTask(ref);
+    const summary = summaryOf(ref);
+    const ws = workspaceOf(ref.root);
+    const pending = executor.listPendingElicitations(ref.root).filter((item) => item.taskId === ref.taskId).length;
+    const status: TaskDerivedStatus = summary?.derivedStatus ?? (state?.status === "closed" ? "closed" : "idle");
+    const isRunning = Boolean(summary?.isRunning);
+    const isFocus = Boolean(store.state.focus && store.state.focus.root === ref.root && store.state.focus.taskId === ref.taskId);
+    const preview = opts.includePreview ? lastAssistantPreview(state) : undefined;
+    const text = [
+      opts.heading,
+      header(ref, state),
+      `状态：${statusLabel(status)}`,
+      state?.queuedTurns.length ? `排队：${state.queuedTurns.length} 条` : undefined,
+      pending ? `等待你回答：${pending} 个问题` : undefined,
+      preview ? `最近回复：${preview}` : undefined,
+    ].filter(Boolean).join("\n");
+    return {
+      text,
+      card: {
+        type: "status",
+        projectId: ws?.id ?? deps.general.id,
+        workspaceName: ws?.name ?? "?",
+        taskId: ref.taskId,
+        title: state?.title ?? ref.taskId,
+        index: taskIndexOf(ref),
+        status,
+        isRunning,
+        queuedCount: state?.queuedTurns.length ?? 0,
+        pendingElicitations: pending,
+        isFocus,
+        ...(preview ? { preview } : {}),
+        ...(opts.heading ? { heading: opts.heading } : {}),
+      },
+    };
+  }
+
+  async function stageInboundResources(messageId: string, resources: InboundResource[]): Promise<AttachmentMeta[]> {
+    if (!resources.length) return [];
+    if (!deps.downloadResource) {
+      throw new MangosteenError("capability_unsupported", "当前渠道未启用附件下载");
+    }
+    const files: StageUploadInput[] = [];
+    for (const [index, resource] of resources.entries()) {
+      const bytes = await deps.downloadResource(messageId, resource);
+      let name = resource.name?.trim() || "";
+      if (resource.type === "image") {
+        const detected = detectRasterImageFormat(bytes);
+        if (!detected) {
+          throw new MangosteenError("invalid_input", "无法识别图片格式，仅支持 PNG/JPEG/GIF/WebP");
+        }
+        const base = name.replace(/\.[^.]+$/, "") || `feishu-image-${index + 1}`;
+        name = `${base}.${detected.ext}`;
+      } else if (!name) {
+        name = `feishu-file-${index + 1}`;
+      }
+      files.push({ name, bytes });
+    }
+    return stageUpload(files);
+  }
+
+  async function dispatch(
+    ref: TaskRef,
+    text: string,
+    sourceId: string,
+    opts: { note?: string; resources?: InboundResource[] } = {},
+  ) {
     focus(ref);
     const key = taskKey(ref);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     pendingAcks.set(key, gate);
+    let stagedIds: string[] = [];
     try {
       let status: string;
       try {
-        const result = await executor.dispatchTaskTurn(ref.root, ref.taskId, { text, dispatch: "send" });
+        let attachments: AttachmentMeta[] | undefined;
+        if (opts.resources?.length) {
+          const staged = await stageInboundResources(sourceId, opts.resources);
+          stagedIds = staged.map((item) => item.id);
+          attachments = await claimTaskAttachments(ref.root, ref.taskId, stagedIds);
+          stagedIds = [];
+        }
+        const prompt = text.trim() || (opts.resources?.every((r) => r.type === "image") ? "请查看图片附件并回复" : "请查看附件并回复");
+        const result = await executor.dispatchTaskTurn(ref.root, ref.taskId, {
+          text: prompt,
+          ...(attachments?.length ? { attachments } : {}),
+          dispatch: "send",
+        });
         const queued = readTask(ref)?.queuedTurns.length ?? 0;
-        status = result.kind === "queued" ? `已排队（第 ${Math.max(queued, 1)} 条），当前运行结束后处理`
-          : result.kind === "steered" ? "已插入当前运行"
+        const attNote = attachments?.length ? `（已附带 ${attachments.length} 个附件）` : "";
+        status = result.kind === "queued" ? `已排队（第 ${Math.max(queued, 1)} 条）${attNote}，当前运行结束后处理`
+          : result.kind === "steered" ? `已插入当前运行${attNote}`
           : result.kind === "checks" ? (result.checksAllPassed ? "检查全部通过" : "检查未全部通过")
           : result.kind === "compacted" ? "上下文已压缩"
-          : "已发送，正在处理…";
+          : `已发送${attNote}，正在处理…`;
       } catch (error) {
+        if (stagedIds.length) discardStagedAttachments(stagedIds);
         status = `启动失败${error instanceof MangosteenError ? `：${error.message}` : "，请在 MGS 查看详情"}`;
       }
-      await send([header(ref), note, status].filter(Boolean).join("\n"), `${sourceId}:ack`, ref, "ack")
+      await send([header(ref), opts.note, status].filter(Boolean).join("\n"), `${sourceId}:ack`, ref, "ack")
         .catch(() => console.warn("[mangosteen] 渠道确认消息发送失败"));
     } finally {
       release();
@@ -159,14 +350,20 @@ export function createChannelController(deps: ChannelControllerDeps) {
     }
   }
 
-  async function createAndDispatch(ws: ChannelWorkspace, text: string, sourceId: string, note?: string) {
+  async function createAndDispatch(
+    ws: ChannelWorkspace,
+    text: string,
+    sourceId: string,
+    opts: { note?: string; resources?: InboundResource[] } = {},
+  ) {
+    const initialPrompt = text.trim() || (opts.resources?.every((r) => r.type === "image") ? "图片附件" : "文件附件");
     const created = await createTask(ws.root, {
-      initialPrompt: text,
+      initialPrompt,
       ...(ws.root === deps.general.root ? {} : { worktree: { enabled: true } }),
     });
     const ref = { root: ws.root, taskId: created.id };
     deps.onTaskUpdated({ root: ws.root, id: created.id });
-    await dispatch(ref, text, sourceId, note);
+    await dispatch(ref, text, sourceId, opts);
   }
 
   async function answer(quoted: MessageRef, text: string, sourceId: string) {
@@ -187,28 +384,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
     return send(`${header(quoted)}\n${done}`, `${sourceId}:answer`, quoted, "ack");
   }
 
-  function lastAssistantPreview(state: TaskState | null): string | undefined {
-    const message = lastMessage(state, (msg) => msg.role === "assistant" && Boolean(msg.text.trim()));
-    if (!message) return;
-    const text = message.text.trim();
-    return `最近回复：${text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…` : text}`;
-  }
-
-  function statusText(ref: TaskRef): string {
-    const state = readTask(ref);
-    const summary = summaryOf(ref);
-    const pending = executor.listPendingElicitations(ref.root).filter((item) => item.taskId === ref.taskId).length;
-    return [
-      header(ref, state),
-      `状态：${summary ? statusLabel(summary.derivedStatus) : state?.status === "closed" ? "已关闭" : "未知"}`,
-      state?.queuedTurns.length ? `排队：${state.queuedTurns.length} 条` : undefined,
-      pending ? `等待你回答：${pending} 个问题` : undefined,
-    ].filter(Boolean).join("\n");
-  }
-
   async function command(intent: Exclude<ChannelIntent, { type: "text" }>, msg: InboundMessage, quoted?: MessageRef) {
     const id = msg.messageId;
-    const reply = (text: string, ref?: TaskRef) => send(text, `${id}:reply`, ref, "info");
+    const reply = (message: string | ChannelOutboundMessage, ref?: TaskRef) => send(message, `${id}:reply`, ref, "info");
     const current = store.state.focus;
     switch (intent.type) {
       case "ping":
@@ -217,30 +395,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
         return reply(`${CHANNEL_HELP}\n\n${current ? `当前任务：${header(current)}` : "当前没有任务"}`);
       case "unknown_command":
         return reply(`未知命令 /${intent.command}\n\n${CHANNEL_HELP}`);
-      case "projects": {
-        const all = workspaces();
-        store.state.projectList = all.map((ws) => ws.id);
-        store.save();
-        return reply(all.map((ws, i) => `${i + 1}. ${ws.name}（${ws.id}）`).join("\n") + "\n\n用法：/new 编号 需求");
-      }
-      case "tasks": {
-        const tasks = workspaces().flatMap((ws) =>
-          listTasks(ws.root, { runtimeByTaskId: executor.getRuntimeSignalsForRoot(ws.root) }).map((task) => ({ task, ws })))
-          .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
-          .slice(0, LIST_LIMIT);
-        store.state.taskList = tasks.map(({ task, ws }) => ({ root: ws.root, taskId: task.id }));
-        store.save();
-        if (!tasks.length) return reply("没有开放任务。直接发消息即可新建通用对话。");
-        const lines = tasks.map(({ task, ws }, i) => {
-          const mark = current && current.root === ws.root && current.taskId === task.id ? "★ " : "";
-          return `${mark}${i + 1}. [${ws.name}] ${task.title} · ${statusLabel(task.derivedStatus)}`;
-        });
-        return reply(`${lines.join("\n")}\n\n用法：/use 编号 切换当前任务`);
-      }
+      case "projects":
+        return reply(buildProjectsView());
+      case "tasks":
+        return reply(buildTasksView());
       case "where":
         return current && readTask(current)
-          ? reply(`当前任务\n${statusText(current)}`, current)
-          : reply("当前没有任务。直接发消息会新建通用对话。");
+          ? reply(buildStatusView(current, { heading: "当前任务" }), current)
+          : reply("当前没有任务。直接发消息会新建对话。");
       case "end":
         focus(null);
         return reply("已结束当前任务（任务未关闭，可用 /tasks 找回）。下一条消息将开启新对话。");
@@ -250,13 +412,13 @@ export function createChannelController(deps: ChannelControllerDeps) {
         if (!ref || !state) return reply("找不到该任务。发送 /tasks 查看编号。");
         if (state.status === "closed") return reply(`${header(ref, state)}\n该任务已关闭，无法继续。`);
         focus(ref);
-        return reply([`已切换当前任务`, statusText(ref), lastAssistantPreview(state)].filter(Boolean).join("\n"), ref);
+        return reply(buildStatusView(ref, { heading: "已切换当前任务", includePreview: true }), ref);
       }
       case "status":
       case "stop": {
         const ref = intent.target ? resolveTask(intent.target) : quoted ?? current ?? undefined;
         if (!ref || !readTask(ref)) return reply(intent.target ? "找不到该任务。发送 /tasks 查看编号。" : "当前没有任务。");
-        if (intent.type === "status") return reply(statusText(ref), ref);
+        if (intent.type === "status") return reply(buildStatusView(ref), ref);
         const cancelled = await executor.cancelTaskRun(ref.root, ref.taskId);
         if (cancelled) deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
         return reply(`${header(ref)}\n${cancelled ? "已请求停止" : "没有正在运行的任务"}`, ref);
@@ -264,14 +426,30 @@ export function createChannelController(deps: ChannelControllerDeps) {
       case "new": {
         if (!intent.target) {
           focus(null);
-          return reply("好的，下一条消息将开启新对话。");
+          const def = resolveDefaultWorkspace();
+          return reply(`好的，下一条消息将在「${def.name}」开启新对话。`);
         }
         const project = resolveProject(intent.target);
         const text = project ? dropFirstToken(intent.text) : intent.text;
+        if (project && !text) {
+          pickPendingProject(project.id);
+          return reply(`已选定「${project.name}」，直接发送下一条消息即可在此新建任务。`);
+        }
         if (!text) return reply("用法：/new [项目] 需求。发送 /projects 查看项目编号。");
-        return createAndDispatch(project ?? deps.general, text, id);
+        return createAndDispatch(project ?? resolveDefaultWorkspace(), text, id, { resources: msg.resources });
       }
     }
+  }
+
+  function resolveNewTargetWorkspace(): ChannelWorkspace {
+    const pendingId = store.state.pendingProjectId;
+    if (pendingId) {
+      const target = workspaceById(pendingId);
+      store.setPendingProject(null);
+      store.save();
+      if (target) return target;
+    }
+    return resolveDefaultWorkspace();
   }
 
   async function handle(msg: InboundMessage) {
@@ -280,19 +458,24 @@ export function createChannelController(deps: ChannelControllerDeps) {
     const quotedId = msg.parentId || msg.rootId;
     const quoted = (msg.parentId && store.lookupMessage(msg.parentId)) || (msg.rootId && store.lookupMessage(msg.rootId)) || undefined;
     const validQuoted = quoted && workspaceOf(quoted.root) ? quoted : undefined;
-    const intent = parseChannelText(msg.text);
+    const intent = msg.text ? parseChannelText(msg.text) : ({ type: "text", text: "" } as const);
     if (intent.type !== "text") return command(intent, msg, validQuoted);
 
     if (quotedId) {
       if (!validQuoted) {
         return send("找不到引用对应的任务。直接发消息会继续当前任务，或发送 /tasks 选择任务。", `${msg.messageId}:reply`);
       }
-      if (validQuoted.kind === "elicitation") return answer(validQuoted, intent.text, msg.messageId);
+      if (validQuoted.kind === "elicitation") {
+        if (!intent.text) {
+          return send(`${header(validQuoted)}\n请使用文字或点击卡片按钮回答该问题。`, `${msg.messageId}:reply`, validQuoted, "info");
+        }
+        return answer(validQuoted, intent.text, msg.messageId);
+      }
       const state = readTask(validQuoted);
       if (!state || state.status === "closed") {
         return send(`${header(validQuoted, state)}\n该任务已关闭或不存在。`, `${msg.messageId}:reply`);
       }
-      return dispatch(validQuoted, intent.text, msg.messageId);
+      return dispatch(validQuoted, intent.text, msg.messageId, { resources: msg.resources });
     }
 
     const current = store.state.focus;
@@ -300,15 +483,164 @@ export function createChannelController(deps: ChannelControllerDeps) {
       const state = readTask(current);
       if (state && state.status !== "closed") {
         if (pendingElicitation(current)) {
-          return send(`${header(current, state)}\n任务正在等待你回答问题，请「引用提问消息」回复，或发送 /stop 停止。`,
+          return send(`${header(current, state)}\n任务正在等待你回答问题，请点击提问卡片按钮或「引用提问消息」回复，也可以发送 /stop 停止。`,
             `${msg.messageId}:reply`, current, "info");
         }
-        return dispatch(current, intent.text, msg.messageId);
+        return dispatch(current, intent.text, msg.messageId, { resources: msg.resources });
       }
       focus(null);
-      return createAndDispatch(deps.general, intent.text, msg.messageId, "原任务已关闭，已开启新对话");
+      return createAndDispatch(resolveNewTargetWorkspace(), intent.text, msg.messageId, {
+        note: "原任务已关闭，已开启新对话",
+        resources: msg.resources,
+      });
     }
-    return createAndDispatch(deps.general, intent.text, msg.messageId);
+    return createAndDispatch(resolveNewTargetWorkspace(), intent.text, msg.messageId, { resources: msg.resources });
+  }
+
+  async function handleCardAction(value: Record<string, unknown>): Promise<ChannelCardActionResult> {
+    if (stopped) return { toast: { type: "warning", content: "机器人已停止" } };
+    const action = typeof value.action === "string" ? value.action : "";
+    const str = (key: string) => (typeof value[key] === "string" ? value[key] as string : "");
+
+    switch (action) {
+      case "noop":
+        return { toast: { type: "info", content: "已是当前任务" } };
+      case "new_chat": {
+        focus(null);
+        const def = resolveDefaultWorkspace();
+        return { toast: { type: "success", content: `已解除当前任务，下一条消息将在「${def.name}」开新对话` } };
+      }
+      case "refresh_tasks":
+        return { toast: { type: "info", content: "任务列表已刷新" }, card: buildTasksView().card };
+      case "pick_project": {
+        const ws = workspaceById(str("projectId"));
+        if (!ws) return { toast: { type: "error", content: "项目不存在或已移除" }, card: buildProjectsView().card };
+        pickPendingProject(ws.id);
+        return {
+          toast: { type: "success", content: `已选定「${ws.name}」，直接发下一条消息即可新建任务` },
+          card: buildProjectsView().card,
+        };
+      }
+      case "use_task": {
+        const ref = resolveTask(str("taskId"), str("projectId") || undefined);
+        const state = ref ? readTask(ref) : null;
+        if (!ref || !state) return { toast: { type: "error", content: "找不到该任务" } };
+        if (state.status === "closed") return { toast: { type: "warning", content: "该任务已关闭，无法继续" } };
+        focus(ref);
+        const origin = str("origin");
+        const card: ChannelCardPayload = origin === "tasks"
+          ? buildTasksView().card
+          : buildStatusView(ref, { heading: "已切换当前任务", includePreview: true }).card;
+        return { toast: { type: "success", content: `已切换到：${state.title}` }, card };
+      }
+      case "end_focus": {
+        const taskId = str("taskId");
+        const ref = taskId ? resolveTask(taskId) : store.state.focus ?? undefined;
+        focus(null);
+        return {
+          toast: { type: "info", content: "已解除当前任务" },
+          ...(ref && readTask(ref) ? { card: buildStatusView(ref, { heading: "任务状态" }).card } : {}),
+        };
+      }
+      case "refresh_status": {
+        const ref = resolveTask(str("taskId"), str("projectId") || undefined);
+        if (!ref || !readTask(ref)) return { toast: { type: "error", content: "找不到该任务" } };
+        return { toast: { type: "info", content: "状态已刷新" }, card: buildStatusView(ref).card };
+      }
+      case "stop_task": {
+        const ref = resolveTask(str("taskId"), str("projectId") || undefined);
+        if (!ref || !readTask(ref)) return { toast: { type: "error", content: "找不到该任务" } };
+        const cancelled = await executor.cancelTaskRun(ref.root, ref.taskId);
+        if (cancelled) deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
+        const origin = str("origin");
+        const card: ChannelCardPayload = origin === "tasks" ? buildTasksView().card : buildStatusView(ref).card;
+        return {
+          toast: { type: cancelled ? "success" : "info", content: cancelled ? "已请求停止运行" : "当前没有正在运行的任务" },
+          card,
+        };
+      }
+      case "answer_elicitation":
+      case "cancel_elicitation": {
+        const elicitationId = str("elicitationId");
+        const runId = str("runId");
+        const taskId = str("taskId");
+        const projectId = str("projectId");
+        const ref = resolveTask(taskId, projectId || undefined);
+        const ws = (ref && workspaceOf(ref.root)) || workspaceById(projectId) || deps.general;
+        const state = ref ? readTask(ref) : null;
+        const item = executor.listPendingElicitations(ref?.root).find((i) => i.elicitationId === elicitationId);
+        if (!item) {
+          const fallbackItem: PendingElicitationItem = {
+            elicitationId,
+            runId,
+            root: ref?.root ?? ws.root,
+            taskId,
+            action: "turn",
+            harness: "",
+            message: "该提问已处理或已失效",
+            fields: [],
+            requestedAt: Date.now(),
+          };
+          return {
+            toast: { type: "info", content: "该提问已处理或已失效" },
+            card: {
+              type: "elicitation",
+              projectId: ws.id,
+              workspaceName: ws.name,
+              taskId,
+              title: state?.title ?? taskId,
+              item: fallbackItem,
+              resolvedStatus: "cancelled",
+              resolvedSummary: "该提问已处理或已失效",
+            },
+          };
+        }
+
+        let response: ElicitationResponsePayload;
+        let summary: string;
+        let resolvedStatus: "accepted" | "cancelled";
+        if (action === "cancel_elicitation") {
+          response = { action: "cancel" };
+          summary = "已放弃回答";
+          resolvedStatus = "cancelled";
+        } else {
+          const fieldKey = str("fieldKey");
+          const rawValue = str("value");
+          const valueType = str("valueType");
+          const label = str("label") || rawValue;
+          if (!fieldKey) return { toast: { type: "error", content: "缺少字段标识" } };
+          const typedValue = valueType === "boolean" ? rawValue === "true" : rawValue;
+          response = { action: "accept", content: { [fieldKey]: typedValue } };
+          summary = `已选择：${label}（任务继续运行）`;
+          resolvedStatus = "accepted";
+        }
+
+        try {
+          executor.resolveElicitation(item.runId, item.elicitationId, response);
+        } catch (error) {
+          const reason = error instanceof MangosteenError ? error.message : "提交失败，请在 MGS 处理";
+          return { toast: { type: "error", content: reason } };
+        }
+        const taskRef = { root: item.root, taskId: item.taskId };
+        focus(taskRef);
+        return {
+          toast: { type: "success", content: resolvedStatus === "accepted" ? "已提交回答" : "已放弃回答" },
+          card: {
+            type: "elicitation",
+            projectId: workspaceOf(item.root)?.id ?? ws.id,
+            workspaceName: workspaceOf(item.root)?.name ?? ws.name,
+            taskId: item.taskId,
+            title: readTask(taskRef)?.title ?? item.taskId,
+            index: taskIndexOf(taskRef),
+            item,
+            resolvedStatus,
+            resolvedSummary: summary,
+          },
+        };
+      }
+      default:
+        return { toast: { type: "warning", content: "不支持的卡片操作" } };
+    }
   }
 
   async function pushResult(root: string, taskId: string, run: AgentRunRecord) {
@@ -316,29 +648,87 @@ export function createChannelController(deps: ChannelControllerDeps) {
     await pendingAcks.get(taskKey(ref));
     const state = readTask(ref);
     if (!state) return;
+    const ws = workspaceOf(root);
     const message = lastMessage(state, (msg) => msg.runId === run.id && msg.role === "assistant");
-    const body = run.status === "cancelled" ? "⏹ 运行已停止"
-      : run.status === "failed" ? `❌ 运行失败${run.errorSummary ? `：${run.errorSummary.slice(0, 300)}` : ""}\n请在 MGS 查看详情`
+    const status = run.status === "cancelled" ? "cancelled" : run.status === "failed" ? "failed" : "succeeded";
+    const body = status === "cancelled" ? "⏹ 运行已停止"
+      : status === "failed" ? `❌ 运行失败${run.errorSummary ? `：${run.errorSummary.slice(0, 300)}` : ""}\n请在 MGS 查看详情`
       : message?.text.trim() || "本轮运行已完成";
-    await send(`${header(ref, state)}\n${truncateBody(body)}`, `${run.id}:result`, ref, "result", { runId: run.id });
+    await send(
+      {
+        text: `${header(ref, state)}\n${truncateBody(body)}`,
+        card: {
+          type: "result",
+          projectId: ws?.id ?? deps.general.id,
+          workspaceName: ws?.name ?? "?",
+          taskId,
+          title: state.title,
+          index: taskIndexOf(ref),
+          status,
+          body,
+        },
+      },
+      `${run.id}:result`,
+      ref,
+      "result",
+      { runId: run.id },
+    );
   }
 
   async function pushElicitation(item: PendingElicitationItem) {
     const ref = { root: item.root, taskId: item.taskId };
     await pendingAcks.get(taskKey(ref));
-    await send(`${header(ref)}\n${formatElicitation(item)}`, `${item.elicitationId}:ask`, ref, "elicitation", {
-      runId: item.runId,
-      elicitationId: item.elicitationId,
-    });
+    const state = readTask(ref);
+    const ws = workspaceOf(item.root);
+    await send(
+      {
+        text: `${header(ref, state)}\n${formatElicitation(item)}`,
+        card: {
+          type: "elicitation",
+          projectId: ws?.id ?? deps.general.id,
+          workspaceName: ws?.name ?? "?",
+          taskId: item.taskId,
+          title: state?.title ?? item.taskId,
+          index: taskIndexOf(ref),
+          item,
+        },
+      },
+      `${item.elicitationId}:ask`,
+      ref,
+      "elicitation",
+      { runId: item.runId, elicitationId: item.elicitationId },
+    );
   }
 
   async function pushAttention(event: ChannelAttentionEvent) {
     const ref = { root: event.root, taskId: event.taskId };
-    if (!workspaceOf(ref.root)) return;
+    const ws = workspaceOf(ref.root);
+    if (!ws) return;
+    const state = readTask(ref);
     const title = (event.title || "需要你处理").replace(/^Mangosteen\s*·\s*/, "");
-    const body = typeof event.body === "string" && event.body.trim() ? `\n${truncateBody(event.body.trim(), 1500)}` : "";
-    await send(`${header(ref)}\n🔔 ${title}${body}\n\n引用本消息回复可继续该任务。`,
-      `${ref.taskId}:${event.kind}:${event.at ?? ""}`, ref, "attention");
+    const trimmedBody = typeof event.body === "string" && event.body.trim() ? event.body.trim() : undefined;
+    const bodyText = trimmedBody ? `\n${truncateBody(trimmedBody, 1500)}` : "";
+    const isFocus = Boolean(store.state.focus && store.state.focus.root === ref.root && store.state.focus.taskId === ref.taskId);
+    await send(
+      {
+        text: `${header(ref, state)}\n🔔 ${title}${bodyText}\n\n引用本消息回复可继续该任务。`,
+        card: {
+          type: "attention",
+          projectId: ws.id,
+          workspaceName: ws.name,
+          taskId: ref.taskId,
+          title: state?.title ?? ref.taskId,
+          index: taskIndexOf(ref),
+          kind: event.kind,
+          alertTitle: title,
+          ...(trimmedBody ? { body: trimmedBody } : {}),
+          isFocus,
+        },
+      },
+      `${ref.taskId}:${event.kind}:${event.at ?? ""}`,
+      ref,
+      "attention",
+    );
   }
 
   const unsubscribe = executor.subscribe((event) => {
@@ -369,11 +759,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
       if (stopped) return;
       void pushAttention(event).catch(() => console.warn("[mangosteen] 渠道推送发送失败"));
     },
+    handleCardAction,
     accept(msg: InboundMessage) {
-      if (stopped || !msg.text.trim()) return;
+      const trimmed = msg.text.trim();
+      const hasResources = Boolean(msg.resources?.length);
+      if (stopped || (!trimmed && !hasResources)) return;
       // Serialize inbound handling so rapid messages share one focus instead of racing to create tasks.
       inbound = inbound
-        .then(() => handle({ ...msg, text: msg.text.trim() }))
+        .then(() => handle({ ...msg, text: trimmed }))
         .catch((error: unknown) =>
           send(error instanceof MangosteenError ? error.message : "请求处理失败，请在 MGS 查看详情", `${msg.messageId}:error`)
             .catch(() => console.warn("[mangosteen] 渠道请求回复失败")));

@@ -74,9 +74,9 @@ bun run dev
 
 #### 飞书私聊接入
 
-在飞书企业自建应用中启用机器人，授权接收私聊消息和以应用身份发送消息。选择长连接订阅「接收消息」事件（`im.message.receive_v1`），并发布应用版本。飞书要求本地客户端在线才能保存长连接配置。 [飞书长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
+在飞书企业自建应用中启用机器人，授权接收私聊消息（`im:message.p2p_msg:readonly`）和以应用身份发送消息（`im:message:send_as_bot`）；如需发送图片/文件附件和交互式卡片，一并开通 `im:resource`、`im:message:update`。事件订阅选择长连接并添加 `im.message.receive_v1`（及自定义菜单事件 `application.bot.menu_v6`），回调配置选择长连接并添加 `card.action.trigger`，发布应用版本。飞书要求本地客户端在线才能保存长连接配置。 [飞书长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
 
-在 Web UI「全局设置 → 消息渠道」中填写 App ID、App Secret 和允许操作的用户 `open_id`，打开开关并保存，Hub 会立即连接，不需要重启。界面会实时显示连接状态，连接后可以发送测试消息。App Secret 只保存在本机的 `~/.mangosteen-hub/secrets/feishu_app_secret`（权限 `0600`），不写入 `hub.json`，接口不回显，也不会传给 Agent 子进程。此前使用同一个飞书应用的测试监听器应先退出。
+在 Web UI「全局设置 → 消息渠道」中填写 App ID、App Secret、允许操作的用户 `open_id` 及新对话默认工作空间，打开开关并保存，Hub 会立即连接，不需要重启。界面会实时显示连接状态，连接后可以发送测试消息。App Secret 只保存在本机的 `~/.mangosteen-hub/secrets/feishu_app_secret`（权限 `0600`），不写入 `hub.json`，接口不回显，也不会传给 Agent 子进程。此前使用同一个飞书应用的测试监听器应先退出。
 
 也可以改用下面三个环境变量。设置后以环境变量为准，界面变为只读。
 
@@ -86,12 +86,12 @@ bun run dev
 | `MANGOSTEEN_FEISHU_APP_SECRET_FILE` | 存有 App Secret 的本地文件路径。将文件放在仓库外，权限设为 `0600` |
 | `MANGOSTEEN_FEISHU_OPEN_ID` | 允许操作 MGS 的飞书用户 `open_id`，由同一个应用获取 |
 
-私聊采用「当前任务」模型：
+私聊采用「当前任务」模型，支持交互式卡片、自定义菜单和图片/文件附件：
 
-- 直接发消息会继续当前任务。没有当前任务时，会新建一个通用对话并把它设为当前任务。
-- 引用机器人的某条消息回复，会发给该消息所属的任务，并切换为当前任务。
-- `/new [项目] 需求` 新建任务并切换，只发 `/new` 表示下一条消息开启新对话。`/tasks` 列出最近任务并编号，`/use 编号` 切换任务，`/where` 查看当前任务，`/end` 解除当前任务，`/status`、`/stop` 默认作用于当前任务，`/projects` 列出项目编号，`/help` 查看全部命令。
-- 从飞书发起或在飞书切换过的任务，每轮运行结果都会发回飞书。所有任务的 AI 提问、需人工介入、审查阻塞和待交付提醒也会推送。引用 AI 提问消息回复编号或文本即可作答。
+- 直接发消息（文本、图片、文件或图文混排）会继续当前任务。没有当前任务时，会在默认工作空间（或通过 `/projects` 卡片选定的项目）新建任务并设为当前任务。
+- 引用机器人的某条消息或卡片回复，会发给该消息所属的任务并切换为当前任务。
+- `/new [项目] [需求]`、`/tasks`、`/use 编号`、`/where`、`/end`、`/status`、`/stop`、`/projects`、`/help` 均支持指令输入或飞书自定义菜单（`application.bot.menu_v6`）触发。`/tasks`、`/projects`、`/where` 和 AI 提问会以交互式卡片展示，可直接点按钮切换任务、选定新建项目、停止运行或提交确认选项。
+- 从飞书发起或在飞书切换过的任务，每轮运行结果都会发回飞书。所有任务的 AI 提问、需人工介入、审查阻塞、待交付及 PR 提醒也会推送。
 
 当前任务、编号、消息与任务的对应关系保存在 Hub 目录的 `channels/feishu.json`，Hub 重启后仍可直接续聊或引用旧消息。
 

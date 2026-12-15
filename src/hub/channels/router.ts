@@ -18,17 +18,17 @@ export type ChannelIntent =
   | { type: "text"; text: string };
 
 export const CHANNEL_HELP = [
-  "直接发消息：继续当前任务（没有当前任务时新建一个通用对话）",
+  "直接发消息（或图片/文件）：继续当前任务（没有当前任务时新建对话）",
   "引用我的某条消息回复：发给那条消息所属的任务，并切换为当前任务",
   "",
-  "/new [项目] 需求 · 新建任务并切换（不带需求则下一条消息开新对话）",
-  "/tasks · 最近任务（带编号）",
+  "/new [项目] [需求] · 新建任务并切换（只发 /new 或 /new 项目 则下一条消息建任务）",
+  "/tasks · 最近任务（可点按钮切换或停止）",
   "/use 编号 · 切换当前任务",
   "/where · 查看当前任务",
   "/end · 结束当前任务（不关闭，只解除绑定）",
   "/status [编号] · 任务状态",
   "/stop [编号] · 停止运行",
-  "/projects · 项目列表（编号可用于 /new）",
+  "/projects · 项目列表（可点按钮选定新建任务的项目）",
 ].join("\n");
 
 export function parseChannelText(input: string): ChannelIntent {
