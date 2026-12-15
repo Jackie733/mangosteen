@@ -72,6 +72,20 @@ bun run dev
 
 `bun run dev` 会开启 `MANGOSTEEN_DEV_WEB=1` 并在 `127.0.0.1:4318` 前台启动多项目 Hub。注意：不要在同一套安装上同时运行前台 Hub 与托管后台服务。
 
+#### 飞书私聊接入
+
+在飞书企业自建应用中启用机器人，授权接收私聊消息和以应用身份发送消息。选择长连接订阅「接收消息」事件（`im.message.receive_v1`），并发布应用版本。飞书要求本地客户端在线才能保存长连接配置。 [飞书长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-)
+
+启动 Hub 的进程需要下面三个环境变量。首次联调可以在本地终端设置变量后运行 `bun run serve`，看到「飞书机器人已连接」后私聊发送 `/ping`。此前使用同一个飞书应用的测试监听器应先退出。
+
+| 变量 | 值 |
+| --- | --- |
+| `MANGOSTEEN_FEISHU_APP_ID` | 企业自建应用的 App ID |
+| `MANGOSTEEN_FEISHU_APP_SECRET_FILE` | 存有 App Secret 的本地文件路径。将文件放在仓库外，权限设为 `0600` |
+| `MANGOSTEEN_FEISHU_OPEN_ID` | 允许操作 MGS 的飞书用户 `open_id`，由同一个应用获取 |
+
+发送普通文本会开启通用对话。发送 `/help` 查看命令，`/projects` 获取项目 ID，`/new 项目ID 需求` 创建工作树任务。可以引用机器人的任务回复继续对话，或用 `/reply 任务ID 消息` 指定任务。Hub 重启后，可以用任务 ID 接续原有任务。
+
 ### 3. 类型检查与测试
 
 ```sh

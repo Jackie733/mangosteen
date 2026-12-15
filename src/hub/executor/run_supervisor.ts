@@ -712,6 +712,7 @@ export class RunSupervisor {
         type: "run.started",
         root: input.base,
         taskId: input.taskId,
+        ...(input.consumeQueuedTurnId ? { queuedTurnId: input.consumeQueuedTurnId } : {}),
         run: {
           ...initialRunRecord,
           capabilities,
