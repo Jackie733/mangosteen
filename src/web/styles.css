@@ -18,7 +18,7 @@
   --text-xl: 1.25rem;
   --text-xl--line-height: 1.75rem;
 
-  /* Semantic roles derived strictly from the 5 color tokens */
+  /* Semantic roles: restrained neutral chrome + plum brand + functional status trio */
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-surface: var(--surface);
@@ -61,17 +61,16 @@
   --radius: 0.5rem;
 
   /* ================================================================
-   * STRICT 5 COLOR TOKENS (Light)
-   * 1. --token-canvas   Primary canvas
-   * 2. --token-surface  Recessed / secondary surface
-   * 3. --token-ink      Primary ink (muted & hairlines derive via mix)
-   * 4. --token-accent   Mangosteen plum brand / active / additions
-   * 5. --token-danger   Critical error / destructive / deletions
+   * CORE PALETTE (Light)
+   * Chrome:   canvas, surface, ink, brand accent (Mangosteen plum)
+   * Semantic: success (green), warning (amber), danger (crimson)
    * ================================================================ */
   --token-canvas: #ffffff;
   --token-surface: #f4f4f5;
   --token-ink: #18181b;
   --token-accent: #7a2264;
+  --token-success: #15803d;
+  --token-warning: #b45309;
   --token-danger: #c81e1e;
 
   /* ================================================================
@@ -94,7 +93,7 @@
   --type-lg: 16px;
   --type-xl: 20px;
 
-  /* Semantic aliases mapped strictly to the 5 color tokens */
+  /* Semantic aliases */
   --background: var(--token-canvas);
   --foreground: var(--token-ink);
   --surface: var(--token-surface);
@@ -120,15 +119,15 @@
   --danger: var(--token-danger);
   --danger-soft: color-mix(in srgb, var(--token-danger) 10%, var(--token-canvas));
 
-  /* Restrained non-destructive status roles (no extra rainbow hues) */
-  --success: var(--token-accent);
-  --success-foreground: var(--token-accent);
-  --success-soft: color-mix(in srgb, var(--token-accent) 10%, var(--token-canvas));
+  /* Functional status roles (restrained chrome: info stays neutral, status trio stays distinct) */
+  --success: var(--token-success);
+  --success-foreground: #166534;
+  --success-soft: color-mix(in srgb, var(--token-success) 10%, var(--token-canvas));
+  --warning: var(--token-warning);
+  --warning-foreground: #92400e;
+  --warning-soft: color-mix(in srgb, #d97706 10%, var(--token-canvas));
   --info: var(--token-ink);
   --info-foreground: color-mix(in srgb, var(--token-ink) 74%, var(--token-canvas));
-  --warning: var(--token-ink);
-  --warning-foreground: var(--token-ink);
-  --warning-soft: var(--token-surface);
 
   --border: color-mix(in srgb, var(--token-ink) 12%, var(--token-canvas));
   --coss-input: color-mix(in srgb, var(--token-ink) 18%, var(--token-canvas));
@@ -157,18 +156,23 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* STRICT 5 COLOR TOKENS (Dark) */
+  /* CORE PALETTE (Dark) */
   --token-canvas: #111113;
   --token-surface: #1b1b1f;
   --token-ink: #f4f4f5;
   --token-accent: #d87cc4;
+  --token-success: #34d399;
+  --token-warning: #f59e0b;
   --token-danger: #f26d6d;
 
-  /* Same 5-token derivations tuned for dark contrast */
+  /* Derivations tuned for dark contrast */
   --muted-foreground: color-mix(in srgb, var(--token-ink) 62%, var(--token-canvas));
   --brand-soft: color-mix(in srgb, var(--token-accent) 16%, var(--token-canvas));
   --danger-soft: color-mix(in srgb, var(--token-danger) 16%, var(--token-canvas));
-  --success-soft: color-mix(in srgb, var(--token-accent) 16%, var(--token-canvas));
+  --success-foreground: #4ade80;
+  --success-soft: color-mix(in srgb, var(--token-success) 15%, var(--token-canvas));
+  --warning-foreground: #fbbf24;
+  --warning-soft: color-mix(in srgb, var(--token-warning) 15%, var(--token-canvas));
   --border: color-mix(in srgb, var(--token-ink) 14%, var(--token-canvas));
   --coss-input: color-mix(in srgb, var(--token-ink) 22%, var(--token-canvas));
   --backdrop: color-mix(in srgb, var(--token-canvas) 72%, transparent);
@@ -377,7 +381,7 @@ body:has(.right-panel-resizer[data-dragging]) {
   font-variant-numeric: tabular-nums;
 }
 
-.task-diff-stats > :first-child { color: var(--token-accent); }
+.task-diff-stats > :first-child { color: var(--success-foreground); }
 .task-diff-stats > :last-child { color: var(--token-danger); }
 
 .task-diff-signals {
@@ -448,7 +452,7 @@ body:has(.right-panel-resizer[data-dragging]) {
   font: 600 var(--type-xs) / 16px var(--mono);
 }
 
-.task-diff-file-status:is([data-status="A"], [data-status="??"]) { color: var(--token-accent); }
+.task-diff-file-status:is([data-status="A"], [data-status="??"]) { color: var(--success-foreground); }
 .task-diff-file-status[data-status="D"] { color: var(--token-danger); }
 
 .task-diff-file-name {
@@ -466,7 +470,7 @@ body:has(.right-panel-resizer[data-dragging]) {
   font: 500 var(--type-xs) / 16px var(--mono);
   font-variant-numeric: tabular-nums;
 }
-.task-diff-stat-add { color: var(--token-accent); }
+.task-diff-stat-add { color: var(--success-foreground); }
 .task-diff-stat-del { color: var(--token-danger); }
 
 .task-diff-file-name > * {
@@ -556,7 +560,7 @@ body:has(.right-panel-resizer[data-dragging]) {
   font-size: var(--type-xs);
 }
 
-.task-diff-line[data-kind="add"] { background: var(--brand-soft); }
+.task-diff-line[data-kind="add"] { background: var(--success-soft); }
 .task-diff-line[data-kind="delete"] { background: var(--danger-soft); }
 .task-diff-line[data-targeted="true"] {
   box-shadow: inset 3px 0 0 var(--token-accent);
@@ -564,7 +568,7 @@ body:has(.right-panel-resizer[data-dragging]) {
 }
 .task-diff-gutter { padding-inline-end: 0.6ch; text-align: right; color: var(--muted-foreground); user-select: none; }
 .task-diff-sign { text-align: center; user-select: none; font-weight: 600; }
-[data-kind="add"] > .task-diff-sign { color: var(--token-accent); }
+[data-kind="add"] > .task-diff-sign { color: var(--success-foreground); }
 [data-kind="delete"] > .task-diff-sign { color: var(--token-danger); }
 .task-diff-line > code { padding-inline-end: var(--space-3); white-space: pre; tab-size: 4; }
 
@@ -634,7 +638,7 @@ body:has(.right-panel-resizer[data-dragging]) {
   flex-shrink: 0;
 }
 .run-tree-item:first-child .run-tree-dot { top: 12px; }
-.run-tree-dot[data-status="succeeded"] { border-color: var(--token-ink); background: var(--token-ink); }
+.run-tree-dot[data-status="succeeded"] { border-color: var(--success); background: var(--success); }
 .run-tree-dot[data-status="failed"] { border-color: var(--token-danger); background: var(--token-danger); }
 .run-tree-dot[data-status="running"] { border-color: var(--token-accent); background: var(--token-accent); box-shadow: 0 0 0 3px var(--brand-soft); }
 .run-tree-log {
@@ -774,8 +778,8 @@ body:has(.right-panel-resizer[data-dragging]) {
   padding: 0 var(--space-3);
 }
 .console-msg-diff-line[data-kind="add"] {
-  background: var(--brand-soft);
-  color: var(--token-accent);
+  background: var(--success-soft);
+  color: var(--success-foreground);
 }
 .console-msg-diff-line[data-kind="del"] {
   background: var(--danger-soft);
@@ -789,7 +793,7 @@ body:has(.right-panel-resizer[data-dragging]) {
 .console-msg-code-scroll.is-expanded { max-height: none; }
 .console-msg-code-scroll > [data-slot="scroll-area-viewport"] { max-height: inherit; }
 
-/* Strict 5-token Editorial Syntax Highlighting (Monochrome Ink + Plum Accent + Crimson Danger) */
+/* Restrained Editorial Syntax Highlighting */
 .hljs-comment,
 .hljs-quote { color: var(--muted-foreground); font-style: italic; }
 .hljs-keyword,
@@ -800,29 +804,38 @@ body:has(.right-panel-resizer[data-dragging]) {
 .hljs-doctag,
 .hljs-regexp,
 .hljs-template-tag,
-.hljs-addition { color: var(--token-accent); }
+.hljs-addition { color: var(--success-foreground); }
 .hljs-number,
 .hljs-literal,
 .hljs-variable,
 .hljs-template-variable,
 .hljs-tag .hljs-attr,
-.hljs-attr { color: color-mix(in srgb, var(--token-ink) 78%, var(--token-canvas)); }
+.hljs-attr { color: var(--warning-foreground); }
 .hljs-title,
 .hljs-section,
 .hljs-selector-id,
-.hljs-title.function_,
+.hljs-title.function_ { color: #1d4ed8; font-weight: 500; }
 .hljs-type,
 .hljs-class .hljs-title,
 .hljs-title.class_,
-.hljs-built_in { color: var(--token-ink); font-weight: 600; }
-.hljs-deletion,
+.hljs-built_in { color: #0f766e; font-weight: 500; }
 .hljs-symbol,
 .hljs-bullet,
-.hljs-meta { color: var(--token-danger); }
+.hljs-meta { color: color-mix(in srgb, var(--token-ink) 74%, var(--token-canvas)); }
+.hljs-deletion { color: var(--token-danger); }
 .hljs-emphasis { font-style: italic; }
 .hljs-strong { font-weight: 600; }
 
-/* Flat Callout Alerts (strict 5-token palette, straight inner accent bar) */
+[data-theme="dark"] .hljs-title,
+[data-theme="dark"] .hljs-section,
+[data-theme="dark"] .hljs-selector-id,
+[data-theme="dark"] .hljs-title.function_ { color: #93c5fd; }
+[data-theme="dark"] .hljs-type,
+[data-theme="dark"] .hljs-class .hljs-title,
+[data-theme="dark"] .hljs-title.class_,
+[data-theme="dark"] .hljs-built_in { color: #5eead4; }
+
+/* Flat Callout Alerts (straight inner accent bar) */
 .console-msg-callout {
   position: relative;
   overflow: hidden;
@@ -845,9 +858,9 @@ body:has(.right-panel-resizer[data-dragging]) {
   pointer-events: none;
 }
 .console-msg-callout[data-tone="info"]::before { background: var(--token-ink); }
-.console-msg-callout[data-tone="success"]::before { background: var(--token-accent); }
+.console-msg-callout[data-tone="success"]::before { background: var(--success); }
 .console-msg-callout[data-tone="brand"]::before { background: var(--token-accent); }
-.console-msg-callout[data-tone="warning"]::before { background: var(--token-ink); }
+.console-msg-callout[data-tone="warning"]::before { background: var(--warning); }
 .console-msg-callout[data-tone="destructive"]::before { background: var(--token-danger); }
 .console-msg-callout-title {
   display: inline-flex;
@@ -857,8 +870,9 @@ body:has(.right-panel-resizer[data-dragging]) {
   font-weight: 600;
   color: var(--token-ink);
 }
-.console-msg-callout[data-tone="success"] .console-msg-callout-title,
+.console-msg-callout[data-tone="success"] .console-msg-callout-title { color: var(--success-foreground); }
 .console-msg-callout[data-tone="brand"] .console-msg-callout-title { color: var(--token-accent); }
+.console-msg-callout[data-tone="warning"] .console-msg-callout-title { color: var(--warning-foreground); }
 .console-msg-callout[data-tone="destructive"] .console-msg-callout-title { color: var(--token-danger); }
 .console-msg-callout-body { display: flex; flex-direction: column; gap: var(--space-2); }
 

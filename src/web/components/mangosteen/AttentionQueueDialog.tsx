@@ -271,7 +271,7 @@ export function AttentionQueueDialog({
             <Empty data-testid="attention-queue-empty" className="gap-2 py-8">
               <EmptyHeader>
                 <EmptyMedia className="mb-1">
-                  <CheckCircle2 className="size-6 text-brand" aria-hidden="true" />
+                  <CheckCircle2 className="size-6 text-success" aria-hidden="true" />
                 </EmptyMedia>
                 <EmptyTitle className="text-sm font-medium text-muted-foreground">
                   暂无待处理
@@ -304,9 +304,9 @@ export function AttentionQueueDialog({
                         ) : item.kind === "checks_failed" ? (
                           <XCircle className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
                         ) : item.kind === "review_concern" ? (
-                          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+                          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
                         ) : (
-                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-brand" aria-hidden="true" />
+                          <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" aria-hidden="true" />
                         )}
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-center gap-2">

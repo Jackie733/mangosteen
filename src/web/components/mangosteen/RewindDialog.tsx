@@ -250,7 +250,7 @@ export function RewindDialog({
               {willRevertConversation && hasUnsentDraft && (
                 <label
                   data-testid="rewind-preserve-draft-notice"
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-border bg-muted px-3 py-3 text-xs text-foreground select-none"
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-warning/35 bg-warning/10 px-3 py-3 text-xs text-foreground select-none"
                 >
                   <Checkbox
                     checked={replaceDraft}

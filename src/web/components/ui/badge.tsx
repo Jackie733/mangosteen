@@ -20,6 +20,8 @@ export const badgeVariants = cva(
         sm: "h-5 min-w-5 px-1",
       },
       variant: {
+        brand:
+          "bg-brand-soft text-brand",
         default:
           "bg-primary text-primary-foreground [button&,a&]:hover:bg-primary/90",
         destructive:
@@ -33,9 +35,9 @@ export const badgeVariants = cva(
         secondary:
           "bg-secondary text-muted-foreground [button&,a&]:hover:bg-secondary/80",
         success:
-          "bg-brand-soft text-brand",
+          "bg-success/10 text-success-foreground dark:bg-success/15",
         warning:
-          "border-border bg-secondary text-foreground",
+          "bg-warning/10 text-warning-foreground dark:bg-warning/15",
       },
     },
   },

@@ -392,7 +392,7 @@ export function MermaidDiagram({
       ) : (
         <div>
           {renderError && (
-            <div className="border-b border-border bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">
+            <div className="border-b border-border bg-warning/10 px-3 py-2 text-xs text-warning-foreground">
               渲染失败
             </div>
           )}

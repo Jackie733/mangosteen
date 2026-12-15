@@ -43,7 +43,7 @@ function DeliveryBarShell({
       data-delivery-kind={barKind}
       className={cn(
         "@container shrink-0 border-b border-border px-3 py-2 sm:px-4",
-        tone === "success" ? "bg-brand-soft" : "bg-surface",
+        tone === "success" ? "bg-success/8 dark:bg-success/12" : "bg-surface",
       )}
     >
       {children}
@@ -90,7 +90,7 @@ export function TaskDeliveryBar({
           <SignalDot />
           <span
             data-testid="delivery-bar-checks-stale"
-            className="text-muted-foreground"
+            className="font-medium text-warning-foreground"
           >
             Checks 已过期
           </span>
@@ -107,7 +107,9 @@ export function TaskDeliveryBar({
         className={cn(
           reviewBadge.variant === "error"
             ? "font-medium text-destructive"
-            : "text-muted-foreground",
+            : reviewBadge.variant === "warning"
+              ? "font-medium text-warning-foreground"
+              : "text-muted-foreground",
         )}
       >
         {reviewBadge.label}
@@ -125,7 +127,7 @@ export function TaskDeliveryBar({
           data-testid="delivery-bar-receipt"
           className="flex flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <CheckCircle2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+          <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
           <span className="font-medium text-foreground">已合入本地主干</span>
           {delivery.targetBranch && (
             <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-branch">
@@ -152,7 +154,7 @@ export function TaskDeliveryBar({
             data-testid="delivery-bar-receipt"
             className="flex min-w-0 flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <CheckCircle2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+            <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
             <span className="font-medium text-foreground">PR #{pr.number} 已合并</span>
             {pr.baseBranch && (
               <span className="font-mono text-muted-foreground">{pr.baseBranch}</span>
@@ -209,9 +211,9 @@ export function TaskDeliveryBar({
       <DeliveryBarShell barKind={view.barKind}>
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs" data-testid="delivery-bar-status">
-            <GitPullRequest className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+            <GitPullRequest className="size-3.5 shrink-0 text-success" aria-hidden="true" />
             <span className="font-medium text-foreground">PR #{pr.number}</span>
-            <span className="text-brand" data-testid="delivery-bar-pr-state">
+            <span className="text-success-foreground" data-testid="delivery-bar-pr-state">
               开放中
             </span>
             {!view.hasWorktree && (
@@ -394,7 +396,7 @@ export function TaskDeliveryBar({
         <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs" data-testid="delivery-bar-status">
           {view.reviewStatus === "passed" ? (
             <>
-              <CheckCircle2 className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
+              <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
               <span className="font-medium text-foreground">审核通过 · 待交付</span>
             </>
           ) : (

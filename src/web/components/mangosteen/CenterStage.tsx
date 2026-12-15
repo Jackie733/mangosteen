@@ -729,7 +729,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     >
                       <FileDiff aria-hidden="true" className="size-3.5 text-muted-foreground" />
                       <span className="font-mono text-xs tabular-nums">
-                        <span className="text-brand">+{diffStats.additions}</span>
+                        <span className="text-success-foreground">+{diffStats.additions}</span>
                         {diffStats.deletions > 0 && (
                           <span className="ms-1 text-destructive">-{diffStats.deletions}</span>
                         )}
@@ -747,11 +747,22 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       onClick={() => openRightPanelTab("checks")}
                     >
                       {latestChecks.allPassed ? (
-                        <CheckCircle2 aria-hidden="true" className="size-3.5 text-brand opacity-100" />
+                        <CheckCircle2
+                          aria-hidden="true"
+                          className={`size-3.5 opacity-100 ${detail.checksStale ? "text-warning" : "text-success"}`}
+                        />
                       ) : (
                         <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
                       )}
-                      <span className={!latestChecks.allPassed ? "text-destructive" : "text-muted-foreground"}>
+                      <span
+                        className={
+                          !latestChecks.allPassed
+                            ? "text-destructive"
+                            : detail.checksStale
+                              ? "text-warning-foreground"
+                              : "text-muted-foreground"
+                        }
+                      >
                         Checks{detail.checksStale ? " · 已过期" : ""}
                       </span>
                     </Button>

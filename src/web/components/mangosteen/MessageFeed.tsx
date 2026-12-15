@@ -89,7 +89,7 @@ function CopyMessageButton({
       )}
     >
       {copied ? (
-        <Check aria-hidden="true" className="size-3.5 text-brand" />
+        <Check aria-hidden="true" className="size-3.5 text-success-foreground" />
       ) : (
         <Copy aria-hidden="true" className="size-3.5" />
       )}
@@ -797,8 +797,8 @@ export function MessageFeed({
               rev.verdict === "block"
                 ? "before:bg-destructive"
                 : rev.verdict === "concern"
-                  ? "before:bg-foreground"
-                  : "before:bg-brand";
+                  ? "before:bg-warning"
+                  : "before:bg-success";
             return (
               <section
                 key={msg.id}

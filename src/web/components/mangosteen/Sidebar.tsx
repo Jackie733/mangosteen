@@ -66,9 +66,9 @@ function statusDotClass(status: TaskDerivedStatus): string {
     case "checks_failed":
       return "bg-destructive";
     case "review_concern":
-      return "bg-foreground";
+      return "bg-warning";
     case "ready_to_deliver":
-      return "bg-brand";
+      return "bg-success";
     default:
       return "bg-muted-foreground/45";
   }
@@ -312,7 +312,7 @@ function ProjectTaskRows({
             <span className="min-w-0 flex-1 truncate">{task.title}</span>
             {overlapCount > 0 && (
               <span
-                className="shrink-0 text-muted-foreground"
+                className="shrink-0 text-warning"
                 title={overlapTooltip}
                 data-testid={`sidebar-overlap-${task.id}`}
               >
@@ -322,7 +322,7 @@ function ProjectTaskRows({
             <div className="grid shrink-0 items-center">
               {hasDiff && (
                 <span className="col-start-1 row-start-1 justify-self-end font-mono text-xs tabular-nums group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
-                  <span className="text-brand">+{task.diffStats.additions}</span>
+                  <span className="text-success-foreground">+{task.diffStats.additions}</span>
                   {task.diffStats.deletions > 0 && (
                     <span className="ms-1 text-destructive">-{task.diffStats.deletions}</span>
                   )}
@@ -681,7 +681,7 @@ export function Sidebar() {
                   <MessageSquare aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                   <span className="truncate">{generalWorkspace.name}</span>
                   {generalWorkspace.runningCount > 0 && (
-                    <Badge size="sm" variant="success" className="ms-1 tabular-nums">
+                    <Badge size="sm" variant="brand" className="ms-1 tabular-nums">
                       {generalWorkspace.runningCount}
                     </Badge>
                   )}
@@ -774,7 +774,7 @@ export function Sidebar() {
                         </Badge>
                       )}
                       {proj.runningCount > 0 && (
-                        <Badge size="sm" variant="success" className="ms-1 tabular-nums">
+                        <Badge size="sm" variant="brand" className="ms-1 tabular-nums">
                           {proj.runningCount}
                         </Badge>
                       )}

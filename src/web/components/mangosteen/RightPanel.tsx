@@ -360,9 +360,9 @@ export function RightPanel({
                     {checksTabStatus === "failed" ? (
                       <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
                     ) : checksTabStatus === "stale" ? (
-                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-muted-foreground opacity-100 sm:inline-block" />
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-warning opacity-100 sm:inline-block" />
                     ) : checksTabStatus === "passed" ? (
-                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-brand opacity-100 sm:inline-block" />
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-success opacity-100 sm:inline-block" />
                     ) : (
                       <CheckCircle2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                     )}
@@ -516,7 +516,7 @@ export function RightPanel({
               {detail.checksStale && (
                 <>
                   {failedChecks && <span aria-hidden="true" className="text-muted-foreground/60">·</span>}
-                  <span className="text-muted-foreground" title="代码有新改动，Checks 已过期">
+                  <span className="font-medium text-warning-foreground" title="代码有新改动，Checks 已过期">
                     Checks 已过期
                   </span>
                 </>
@@ -526,7 +526,7 @@ export function RightPanel({
                   {(failedChecks || detail.checksStale) && (
                     <span aria-hidden="true" className="text-muted-foreground/60">·</span>
                   )}
-                  <span className="font-medium text-destructive" title="代码审查存在阻塞建议">
+                  <span className="font-medium text-warning-foreground" title="代码审查存在阻塞建议">
                     审查有阻塞
                   </span>
                 </>
@@ -542,7 +542,7 @@ export function RightPanel({
                     title={taskOverlaps
                       .map((o) => `与「${o.taskTitle}」共享：${o.files.join(", ")}`)
                       .join("\n")}
-                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-foreground underline-offset-2 hover:underline"
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-warning-foreground underline-offset-2 hover:underline"
                     onClick={() => {
                       if (taskOverlaps.length === 1) {
                         selectTask(taskOverlaps[0]!.taskId, activeProjectId);

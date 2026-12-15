@@ -20,15 +20,21 @@ import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog.tsx
 import { ScrollArea } from "../ui/scroll-area.tsx";
 
 const BRANCH_COLORS = [
-  "var(--token-accent)",
-  "var(--token-ink)",
-  "var(--token-danger)",
+  "#7a2264", // Mangosteen plum
+  "#1d4ed8", // Slate cobalt
+  "#15803d", // Forest green
+  "#b45309", // Warm ochre
+  "#0f766e", // Muted teal
+  "#6d28d9", // Deep violet
 ];
 
 const DARK_BRANCH_COLORS = [
-  "var(--token-accent)",
-  "var(--token-ink)",
-  "var(--token-danger)",
+  "#d87cc4",
+  "#93c5fd",
+  "#34d399",
+  "#fbbf24",
+  "#5eead4",
+  "#c4b5fd",
 ];
 
 interface LayoutNode {

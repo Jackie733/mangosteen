@@ -308,8 +308,8 @@ export function ContextTab({
                   nativeUsage.level === "high"
                     ? "bg-destructive"
                     : nativeUsage.level === "warn"
-                      ? "bg-foreground"
-                      : "bg-brand",
+                      ? "bg-warning"
+                      : "bg-success",
                 )}
               />
             </MeterTrack>
@@ -445,7 +445,7 @@ export function ContextTab({
                 onClick={() => copyText("prompt", activeData.promptText)}
               >
                 {copiedBlock === "prompt" ? (
-                  <Check aria-hidden="true" className="size-3 text-brand" />
+                  <Check aria-hidden="true" className="size-3 text-success-foreground" />
                 ) : (
                   <Copy aria-hidden="true" className="size-3" />
                 )}
@@ -491,7 +491,7 @@ export function ContextTab({
                 onClick={() => copyText("handoff", activeData.handoffMarkdown)}
               >
                 {copiedBlock === "handoff" ? (
-                  <Check aria-hidden="true" className="size-3 text-brand" />
+                  <Check aria-hidden="true" className="size-3 text-success-foreground" />
                 ) : (
                   <Copy aria-hidden="true" className="size-3" />
                 )}

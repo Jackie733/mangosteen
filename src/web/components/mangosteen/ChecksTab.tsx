@@ -166,7 +166,7 @@ export function ChecksTab({
                         ) : isCancelled ? (
                           <Square aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                         ) : r.passed ? (
-                          <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+                          <CheckCircle2 aria-hidden="true" className="size-3.5 shrink-0 text-success" />
                         ) : (
                           <XCircle aria-hidden="true" className="size-3.5 shrink-0 text-destructive" />
                         )}
@@ -215,7 +215,7 @@ export function ChecksTab({
                           >
                             {copiedLogId === r.id ? (
                               <>
-                                <Check aria-hidden="true" className="size-3 text-brand" />
+                                <Check aria-hidden="true" className="size-3 text-success-foreground" />
                                 <span>已复制</span>
                               </>
                             ) : (
