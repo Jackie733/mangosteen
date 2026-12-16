@@ -9,12 +9,16 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     }
   }
   const focused = document.activeElement;
+  const container =
+    focused instanceof HTMLElement ? (focused.closest('[role="dialog"], [role="alertdialog"]') ?? document.body) : document.body;
   const field = document.createElement("textarea");
   field.value = text;
   field.readOnly = true;
   field.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none";
-  document.body.append(field);
+  container.append(field);
+  field.focus({ preventScroll: true });
   field.select();
+  field.setSelectionRange(0, text.length);
   try {
     return document.execCommand("copy");
   } catch {

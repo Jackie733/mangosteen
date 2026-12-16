@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Check, Copy, KeyRound, Plus, Server, Trash2 } from "lucide-react";
 import { api, type NodeSummary } from "../../api.ts";
+import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { queryClient, qk } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
@@ -88,11 +89,11 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
 
   const copyCommand = async () => {
     if (!issuedCommand) return;
-    try {
-      await navigator.clipboard.writeText(issuedCommand.command);
+    const ok = await copyTextToClipboard(issuedCommand.command);
+    if (ok) {
       setCopied(true);
       showToast("已复制接入命令", "success");
-    } catch {
+    } else {
       showToast("复制失败，请手动选中命令复制", "warning");
     }
   };
