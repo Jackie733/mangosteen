@@ -40,6 +40,11 @@ import { invalidateProjectTasks, queryClient, qk, useHubStateQuery, useProjectQu
 import { useUiStore, type TaskListFilter } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
 import {
+  DesktopHubSwitcher,
+  handleDesktopHeaderDoubleClick,
+  useDesktopRuntimeInfo,
+} from "./DesktopTitlebar.tsx";
+import {
   AlertDialog,
   AlertDialogClose,
   AlertDialogDescription,
@@ -526,6 +531,7 @@ export function Sidebar() {
       setSidebarOpen(false);
     }
   };
+  const { isDesktop, isMac } = useDesktopRuntimeInfo();
 
   return (
     <>
@@ -538,20 +544,33 @@ export function Sidebar() {
       )}
     <MangosteenPanel side="left" open={sidebarOpen} width={sidebarWidth}>
       {/* Top Bar aligned with CenterStage & RightPanel */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-3">
-        <Button
-          type="button"
-          size="sm"
-          variant="ghost"
-          className="gap-2 px-1 font-semibold tracking-tight text-foreground"
-          onClick={() => {
-            selectTask(null, activeProjectId);
-            if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
-          }}
-        >
-          <BrandMark className="size-5 shrink-0" />
-          <span className="text-sm font-semibold">Mangosteen</span>
-        </Button>
+      <div
+        data-tauri-drag-region={isDesktop ? "" : undefined}
+        onDoubleClick={handleDesktopHeaderDoubleClick}
+        className={cn(
+          "flex h-12 shrink-0 items-center justify-between gap-1 border-b border-border pr-3",
+          isDesktop && isMac ? "pl-[78px]" : "pl-3",
+        )}
+      >
+        {isDesktop ? (
+          <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center">
+            <DesktopHubSwitcher />
+          </div>
+        ) : (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="gap-2 px-1 font-semibold tracking-tight text-foreground"
+            onClick={() => {
+              selectTask(null, activeProjectId);
+              if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
+            }}
+          >
+            <BrandMark className="size-5 shrink-0" />
+            <span className="text-sm font-semibold">Mangosteen</span>
+          </Button>
+        )}
         <Button
           ref={collapseButtonRef}
           size="icon-xs"

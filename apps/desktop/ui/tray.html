@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mangosteen Tray</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="popover-body">
+  <div class="tray-shell">
+    <header class="tray-head">
+      <div class="titlebar-left">
+        <span class="status-dot" id="tray-dot"></span>
+        <span class="brand-name" id="tray-hub-name">Mangosteen</span>
+      </div>
+      <div class="tray-head-actions">
+        <button type="button" class="btn btn-sm" id="tray-refresh" title="刷新">刷新</button>
+        <button type="button" class="btn btn-sm btn-primary" id="tray-quickbar">快速派发</button>
+      </div>
+    </header>
+
+    <div class="status-banner" id="tray-status" hidden></div>
+
+    <main class="tray-content" id="tray-content">
+      <section class="tray-section" id="sec-elicitations" hidden>
+        <div class="section-title">待你确认的 AI 提问</div>
+        <div class="tray-list" id="tray-elicitations"></div>
+      </section>
+
+      <section class="tray-section">
+        <div class="section-title">需要关注与运行中任务</div>
+        <div class="tray-list" id="tray-tasks"></div>
+        <div class="tray-empty" id="tray-empty" hidden>所有跨设备任务均平静运行，暂无待处理事项。</div>
+      </section>
+    </main>
+
+    <footer class="tray-foot">
+      <button type="button" class="btn btn-sm" id="tray-launcher">切换 / 管理 Hub</button>
+      <button type="button" class="btn btn-sm btn-primary" id="tray-open-main">打开主工作台</button>
+    </footer>
+  </div>
+  <script src="./tray.js"></script>
+</body>
+</html>

@@ -31,6 +31,15 @@ fn handle_hub_event(app: &AppHandle, raw: &str) {
     };
     let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if ev_type == "task.attention" {
+        let notifications_enabled = app
+            .state::<crate::DesktopAppState>()
+            .config
+            .lock()
+            .unwrap()
+            .desktop_notifications_enabled;
+        if !notifications_enabled {
+            return;
+        }
         if let Some(win) = app.get_webview_window("main") {
             let visible = win.is_visible().unwrap_or(false);
             let focused = win.is_focused().unwrap_or(false);

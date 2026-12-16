@@ -43,6 +43,14 @@ import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
+import { DesktopOpenInMenu } from "./DesktopOpenInMenu.tsx";
+import {
+  DesktopHubSwitcher,
+  DesktopQuickBarButton,
+  DesktopWindowControls,
+  handleDesktopHeaderDoubleClick,
+  useDesktopRuntimeInfo,
+} from "./DesktopTitlebar.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
@@ -628,12 +636,21 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const hasDiff = !isGeneral && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0);
   const latestChecks = isGeneral ? null : (detail?.state.latestChecks ?? null);
   const hasPlan = Boolean(detail?.planMarkdown);
+  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
+  const showWindowControlsHere = isDesktop && !isMac && !rightPanelShowing;
 
   return (
     <main data-testid="mgs-center-stage" className="flex min-w-0 flex-1 flex-col bg-background">
-      {/* Minimal Top Header Bar (48px) */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border px-3 sm:px-4">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+      {/* Unified Top Header Bar (48px — merges frameless desktop chrome when running in Tauri) */}
+      <header
+        data-tauri-drag-region={isDesktop ? "" : undefined}
+        onDoubleClick={handleDesktopHeaderDoubleClick}
+        className={`flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border ${
+          isDesktop && isMac && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4"
+        } ${showWindowControlsHere ? "pr-0" : "pr-3 sm:pr-4"}`}
+      >
+        <div data-tauri-drag-region={isDesktop ? "" : undefined} className="flex min-w-0 flex-1 items-center gap-2">
           {!sidebarOpen && (
             <div className="flex shrink-0 items-center gap-1">
               <Button
@@ -660,6 +677,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               >
                 <SquarePen aria-hidden="true" className="size-4" />
               </Button>
+              {isDesktop && <DesktopHubSwitcher compact />}
             </div>
           )}
           {detail ? (
@@ -712,8 +730,15 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           ) : null}
         </div>
 
-        {/* Right Header Controls: restrained desktop signal toggles + right panel button */}
-        <div className="flex shrink-0 items-center gap-1">
+        {/* Right Header Controls: restrained desktop signal toggles + right panel button + desktop window controls */}
+        <div className="flex h-full shrink-0 items-center gap-1">
+          {detail && !isGeneral && detail.state.worktree.path && (
+            <DesktopOpenInMenu
+              path={detail.state.worktree.path}
+              nodeId={activeHubProject?.nodeId ?? null}
+            />
+          )}
+          <DesktopQuickBarButton />
           {detail && (
             <>
               {!rightPanelOpen && (
@@ -846,6 +871,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               </Button>
             </>
           )}
+          {showWindowControlsHere && <DesktopWindowControls />}
         </div>
       </header>
 

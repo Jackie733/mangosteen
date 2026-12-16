@@ -48,6 +48,11 @@ import { Tabs, TabsList, TabsTab } from "../ui/tabs.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 import { ChecksTab } from "./ChecksTab.tsx";
 import { ContextTab } from "./ContextTab.tsx";
+import {
+  DesktopWindowControls,
+  handleDesktopHeaderDoubleClick,
+  useDesktopRuntimeInfo,
+} from "./DesktopTitlebar.tsx";
 import { PlanDocumentPreview } from "./PlanDocumentPreview.tsx";
 import { RunsTab } from "./RunsTab.tsx";
 import { ScratchFilesTab } from "./ScratchFilesTab.tsx";
@@ -211,6 +216,8 @@ export function RightPanel({
   const [rollbackTarget, setRollbackTarget] = useState<{ hash: string; shortHash: string } | null>(null);
   const [forceCleanupConfirm, setForceCleanupConfirm] = useState(false);
   const deliveryTrigger = useRef<HTMLButtonElement>(null);
+  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  const showWindowControlsHere = isDesktop && !isMac && rightPanelOpen;
 
   if (!selectedTaskId || !taskData) return <RightPanelFrame open={false} />;
 
@@ -324,8 +331,17 @@ export function RightPanel({
   return (
     <RightPanelFrame open={rightPanelOpen}>
       {/* Flat Underline Tabs Header aligned to panel seam */}
-      <div className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border px-2">
-        <div className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]">
+      <div
+        data-tauri-drag-region={isDesktop ? "" : undefined}
+        onDoubleClick={handleDesktopHeaderDoubleClick}
+        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border pl-2 ${
+          showWindowControlsHere ? "pr-0" : "pr-2"
+        }`}
+      >
+        <div
+          data-tauri-drag-region={isDesktop ? "" : undefined}
+          className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]"
+        >
           <Tabs value={effectiveTab} onValueChange={(v) => setRightTab(v as RightPanelTab)}>
             <TabsList
               size="sm"
@@ -429,20 +445,23 @@ export function RightPanel({
           </Tabs>
         </div>
 
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          aria-label="收起面板"
-          title="收起面板"
-          data-testid="close-right-panel-btn"
-          className="shrink-0 text-muted-foreground hover:text-foreground"
-          onClick={() => {
-            setRightPanelOpen(false);
-            document.getElementById("mgs-right-panel-toggle")?.focus();
-          }}
-        >
-          <X aria-hidden="true" />
-        </Button>
+        <div className="flex h-full shrink-0 items-center gap-1">
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label="收起面板"
+            title="收起面板"
+            data-testid="close-right-panel-btn"
+            className="shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={() => {
+              setRightPanelOpen(false);
+              document.getElementById("mgs-right-panel-toggle")?.focus();
+            }}
+          >
+            <X aria-hidden="true" />
+          </Button>
+          {showWindowControlsHere && <DesktopWindowControls />}
+        </div>
       </div>
 
       {effectiveTab === "diff" && (
@@ -450,6 +469,8 @@ export function RightPanel({
           key={`${activeProjectId}/${selectedTaskId}`}
           projectId={activeProjectId}
           taskId={selectedTaskId}
+          worktreePath={detail.state.worktree.path ?? null}
+          nodeId={hubData?.projects.find((p) => p.id === activeProjectId)?.nodeId ?? null}
           observation={diffData?.observation}
           stats={diffData?.diffStats ?? detail.diffStats}
           request={{ loading: diffLoading, fetching: diffFetching, failed: diffFailed, refresh: () => void refetchDiff() }}

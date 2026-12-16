@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,6 +9,15 @@ use uuid::Uuid;
 pub const DEFAULT_LOCAL_HUB_ID: &str = "local-default";
 pub const DEFAULT_LOCAL_HUB_NAME: &str = "本机 Hub";
 pub const DEFAULT_LOCAL_HUB_URL: &str = "http://127.0.0.1:4318";
+pub const DEFAULT_QUICK_BAR_SHORTCUT: &str = "CommandOrControl+Shift+M";
+
+fn default_quick_bar_shortcut() -> String {
+    DEFAULT_QUICK_BAR_SHORTCUT.to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -26,6 +36,14 @@ pub struct DesktopConfig {
     pub close_to_tray: bool,
     pub active_profile_id: Option<String>,
     pub profiles: Vec<HubProfile>,
+    #[serde(default)]
+    pub preferred_editor: Option<String>,
+    #[serde(default = "default_quick_bar_shortcut")]
+    pub quick_bar_shortcut: String,
+    #[serde(default)]
+    pub node_wsl_map: BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub desktop_notifications_enabled: bool,
 }
 
 fn now_ms() -> u64 {
@@ -97,6 +115,10 @@ impl Default for DesktopConfig {
                 created_at: ts,
                 updated_at: ts,
             }],
+            preferred_editor: None,
+            quick_bar_shortcut: default_quick_bar_shortcut(),
+            node_wsl_map: BTreeMap::new(),
+            desktop_notifications_enabled: true,
         }
     }
 }

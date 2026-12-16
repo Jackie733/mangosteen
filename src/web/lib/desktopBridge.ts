@@ -12,6 +12,8 @@ export interface DesktopInfo {
   activeProfileName: string | null;
   activeHubUrl: string | null;
   closeToTray: boolean;
+  preferredEditor?: string | null;
+  quickBarShortcut?: string;
 }
 
 export interface DesktopHubProfile {
@@ -27,6 +29,37 @@ export interface DesktopHubProfile {
 export interface DesktopNavigatePayload {
   project?: string | null;
   task?: string | null;
+}
+
+export interface DesktopDetectedEditor {
+  id: string;
+  label: string;
+  command: string;
+  supportsWslRemote: boolean;
+}
+
+export interface DesktopEditorEnvironment {
+  editors: DesktopDetectedEditor[];
+  preferredEditor: string | null;
+  wslDistros: string[];
+  nodeWslMap: Record<string, string>;
+}
+
+export interface DesktopOpenInEditorRequest {
+  path: string;
+  line?: number;
+  column?: number;
+  editorId?: string | null;
+  nodeId?: string | null;
+  wslDistro?: string | null;
+}
+
+export interface DesktopScreenshotResult {
+  cancelled: boolean;
+  fileName?: string | null;
+  mimeType?: string | null;
+  base64?: string | null;
+  byteSize?: number | null;
 }
 
 interface TauriGlobalWindow {
@@ -54,7 +87,7 @@ interface TauriGlobal {
 
 function getTauriGlobal(): TauriGlobal | null {
   if (typeof window === "undefined") return null;
-  const g = (window as unknown as { __TAURI__?: TauriGlobal; __TAURI_INTERNALS__?: unknown });
+  const g = window as unknown as { __TAURI__?: TauriGlobal; __TAURI_INTERNALS__?: unknown };
   if (g.__TAURI__?.core?.invoke) return g.__TAURI__;
   return null;
 }
@@ -93,9 +126,152 @@ export function sendDesktopNotification(title: string, body?: string): Promise<v
   return invokeDesktop<void>("desktop_send_notification", { title, body: body ?? null }).then(() => undefined);
 }
 
+export function setDesktopNotificationsEnabled(enabled: boolean): Promise<void> {
+  return invokeDesktop<boolean>("desktop_set_notifications_enabled", { enabled }).then(() => undefined);
+}
+
+export function focusDesktopTask(projectId?: string | null, taskId?: string | null): Promise<void> {
+  return invokeDesktop<void>("desktop_focus_task", {
+    projectId: projectId ?? null,
+    taskId: taskId ?? null,
+  }).then(() => undefined);
+}
+
+export function isLoopbackHubUrl(url: string | null | undefined): boolean {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Determines whether a worktree/project path can safely be opened on the local desktop OS.
+ * Only permits:
+ * 1. Paths on the Hub's local node when connected to a loopback Hub on the same machine, OR
+ * 2. Linux paths on Windows that have an explicit node -> WSL distro mapping configured.
+ */
+export function canOpenPathLocally(params: {
+  hubUrl: string | null | undefined;
+  platform: string | null | undefined;
+  nodeId: string | null | undefined;
+  path: string | null | undefined;
+  nodeWslMap?: Record<string, string> | null;
+}): boolean {
+  const cleanPath = params.path?.trim();
+  if (!cleanPath) return false;
+  const effectiveNode = params.nodeId?.trim() || "local";
+  if (isLoopbackHubUrl(params.hubUrl) && effectiveNode === "local") {
+    return true;
+  }
+  if (params.platform === "windows" && cleanPath.startsWith("/")) {
+    const mapped = params.nodeWslMap?.[effectiveNode]?.trim();
+    return Boolean(mapped);
+  }
+  return false;
+}
+
 export function openDesktopExternalUrl(url: string): Promise<void> {
   return invokeDesktop<void>("desktop_open_external_url", { url }).then(() => undefined);
 }
+
+// ---------- M2: Editors, Terminal, File Manager & WSL ----------
+
+export function listDesktopEditors(): Promise<DesktopEditorEnvironment | null> {
+  return invokeDesktop<DesktopEditorEnvironment>("desktop_list_editors");
+}
+
+export function setDesktopPreferredEditor(editorId: string | null): Promise<string | null> {
+  return invokeDesktop<string | null>("desktop_set_preferred_editor", { editorId });
+}
+
+export function setDesktopNodeWslDistro(nodeId: string, distro: string | null): Promise<void> {
+  return invokeDesktop<void>("desktop_set_node_wsl_distro", { nodeId, distro }).then(() => undefined);
+}
+
+export function openInDesktopEditor(req: DesktopOpenInEditorRequest): Promise<string | null> {
+  return invokeDesktop<string>("desktop_open_in_editor", { req });
+}
+
+export function openInDesktopTerminal(
+  path: string,
+  options?: { nodeId?: string | null; wslDistro?: string | null },
+): Promise<void> {
+  return invokeDesktop<void>("desktop_open_in_terminal", {
+    path,
+    nodeId: options?.nodeId ?? null,
+    wslDistro: options?.wslDistro ?? null,
+  }).then(() => undefined);
+}
+
+export function revealInDesktopFileManager(
+  path: string,
+  options?: { nodeId?: string | null; wslDistro?: string | null },
+): Promise<void> {
+  return invokeDesktop<void>("desktop_reveal_in_file_manager", {
+    path,
+    nodeId: options?.nodeId ?? null,
+    wslDistro: options?.wslDistro ?? null,
+  }).then(() => undefined);
+}
+
+export function joinDesktopPath(baseDir: string, relPath: string): string {
+  const cleanRel = relPath.replace(/^[/\\]+/, "");
+  if (!cleanRel) return baseDir;
+  const sep = baseDir.includes("\\") && !baseDir.startsWith("/") ? "\\" : "/";
+  const trimmedBase = baseDir.replace(/[/\\]+$/, "");
+  const normalizedRel = sep === "\\" ? cleanRel.replaceAll("/", "\\") : cleanRel.replaceAll("\\", "/");
+  return `${trimmedBase}${sep}${normalizedRel}`;
+}
+
+// ---------- M2: Quick Command Bar ----------
+
+export function openDesktopQuickBar(): Promise<void> {
+  return invokeDesktop<void>("desktop_open_quickbar").then(() => undefined);
+}
+
+export function setDesktopQuickBarShortcut(shortcut: string): Promise<string | null> {
+  return invokeDesktop<string>("desktop_set_quickbar_shortcut", { shortcut });
+}
+
+// ---------- M2: Native Dialog, Clipboard & Screenshot ----------
+
+export function pickDesktopDirectory(defaultPath?: string): Promise<string | null> {
+  return invokeDesktop<string | null>("desktop_pick_directory", {
+    defaultPath: defaultPath ?? null,
+  });
+}
+
+export function readDesktopClipboardText(): Promise<string | null> {
+  return invokeDesktop<string>("desktop_read_clipboard_text").catch(() => null);
+}
+
+export function writeDesktopClipboardText(text: string): Promise<boolean> {
+  return invokeDesktop<void>("desktop_write_clipboard_text", { text })
+    .then((res) => res !== undefined)
+    .catch(() => false);
+}
+
+export function captureDesktopScreenshot(): Promise<DesktopScreenshotResult | null> {
+  return invokeDesktop<DesktopScreenshotResult>("desktop_capture_screenshot");
+}
+
+export function screenshotResultToFile(shot: DesktopScreenshotResult | null | undefined): File | null {
+  if (!shot || shot.cancelled || !shot.base64) return null;
+  const binary = atob(shot.base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const mimeType = shot.mimeType || "image/png";
+  const fileName = shot.fileName || `screenshot-${Date.now()}.png`;
+  return new File([bytes], fileName, { type: mimeType });
+}
+
+// ---------- Window Controls & Events ----------
 
 export function desktopWindowControl(action: "minimize" | "toggleMaximize" | "close" | "startDragging"): Promise<void> {
   const win = getTauriGlobal()?.window?.getCurrentWindow?.();

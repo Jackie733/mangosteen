@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
-import { Check, ChevronDown, Minus, Server, Settings2, Square, X } from "lucide-react";
+import { useEffect, useState, type MouseEvent } from "react";
+import { Check, ChevronDown, Minus, Server, Settings2, Square, X, Zap } from "lucide-react";
 import {
   desktopWindowControl,
   getDesktopInfo,
   isDesktopApp,
   listDesktopProfiles,
   openDesktopLauncher,
+  openDesktopQuickBar,
   switchDesktopProfile,
   type DesktopHubProfile,
   type DesktopInfo,
@@ -14,126 +15,216 @@ import { cn } from "../../lib/utils.ts";
 import { BrandMark } from "../BrandMark.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 
-/**
- * Frameless native desktop titlebar rendered only inside Mangosteen Desktop (Tauri 2).
- * Integrates macOS overlay traffic lights on the left and custom minimal window controls on Windows/Linux.
- */
-export function DesktopTitlebar() {
-  const desktop = isDesktopApp();
-  const [info, setInfo] = useState<DesktopInfo | null>(null);
-  const [profiles, setProfiles] = useState<DesktopHubProfile[]>([]);
+let cachedDesktopInfo: DesktopInfo | null = null;
+let desktopInfoPromise: Promise<DesktopInfo | null> | null = null;
+
+function loadSharedDesktopInfo(): Promise<DesktopInfo | null> {
+  if (cachedDesktopInfo) return Promise.resolve(cachedDesktopInfo);
+  if (!desktopInfoPromise) {
+    desktopInfoPromise = getDesktopInfo().then((next) => {
+      cachedDesktopInfo = next;
+      return next;
+    });
+  }
+  return desktopInfoPromise;
+}
+
+export function useDesktopRuntimeInfo(): {
+  isDesktop: boolean;
+  isMac: boolean;
+  info: DesktopInfo | null;
+} {
+  const isDesktop = isDesktopApp();
+  const [info, setInfo] = useState<DesktopInfo | null>(() => (isDesktop ? cachedDesktopInfo : null));
 
   useEffect(() => {
-    if (!desktop) return;
+    if (!isDesktop) return;
     let active = true;
-    void Promise.all([getDesktopInfo(), listDesktopProfiles()]).then(([nextInfo, nextProfiles]) => {
-      if (!active) return;
-      setInfo(nextInfo);
-      setProfiles(nextProfiles);
+    void loadSharedDesktopInfo().then((next) => {
+      if (active) setInfo(next);
     });
     return () => {
       active = false;
     };
-  }, [desktop]);
+  }, [isDesktop]);
 
-  if (!desktop) return null;
+  return {
+    isDesktop,
+    isMac: info?.platform === "macos",
+    info,
+  };
+}
 
-  const isMac = info?.platform === "macos";
-  const activeName = info?.activeProfileName || "Mangosteen Hub";
+export function handleDesktopHeaderDoubleClick(e: MouseEvent<HTMLElement>): void {
+  if (!isDesktopApp()) return;
+  if ((e.target as HTMLElement).closest("button, a, input, select, textarea, [role='menuitem'], [role='tab']")) {
+    return;
+  }
+  void desktopWindowControl("toggleMaximize");
+}
+
+export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
+  const { isDesktop, info } = useDesktopRuntimeInfo();
+  const [profiles, setProfiles] = useState<DesktopHubProfile[]>([]);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let active = true;
+    void listDesktopProfiles().then((next) => {
+      if (active) setProfiles(next);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isDesktop]);
+
+  if (!isDesktop) return null;
+
+  const activeName = info?.activeProfileName || "Mangosteen";
+
+  return (
+    <Menu
+      onOpenChange={(open) => {
+        if (open) {
+          void listDesktopProfiles().then(setProfiles);
+        }
+      }}
+    >
+      <MenuTrigger
+        render={
+          <button
+            type="button"
+            data-testid="desktop-hub-switcher"
+            title={`当前 Hub：${activeName}${info?.activeHubUrl ? ` (${info.activeHubUrl})` : ""}`}
+            className={cn(
+              "inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+              compact ? "max-w-36 text-xs font-medium" : "max-w-full text-sm font-semibold tracking-tight",
+            )}
+          />
+        }
+      >
+        <BrandMark className={cn("shrink-0", compact ? "size-4" : "size-5")} />
+        {!compact && <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" />}
+        <span className="truncate">{activeName}</span>
+        <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+      </MenuTrigger>
+      <MenuPopup align="start" sideOffset={6} className="w-64">
+        {profiles.map((profile) => (
+          <MenuItem
+            key={profile.id}
+            onClick={() => {
+              if (!profile.isActive) {
+                void switchDesktopProfile(profile.id);
+              }
+            }}
+          >
+            <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-xs font-medium">{profile.name}</div>
+              <div className="truncate font-mono text-[11px] text-muted-foreground">{profile.url}</div>
+            </div>
+            {profile.isActive && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
+          </MenuItem>
+        ))}
+        <MenuSeparator />
+        {info?.quickBarShortcut && (
+          <MenuItem onClick={() => void openDesktopQuickBar()}>
+            <Zap aria-hidden="true" className="size-3.5 text-brand" />
+            <span className="flex-1">快速派发任务</span>
+            <span className="font-mono text-[10px] text-muted-foreground">
+              {info.quickBarShortcut}
+            </span>
+          </MenuItem>
+        )}
+        <MenuItem onClick={() => void openDesktopLauncher()}>
+          <Settings2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
+          <span>管理 Hub 连接…</span>
+        </MenuItem>
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+export function DesktopQuickBarButton() {
+  const { isDesktop, info } = useDesktopRuntimeInfo();
+  if (!isDesktop || !info?.quickBarShortcut) return null;
+
+  return (
+    <button
+      type="button"
+      data-testid="desktop-quickbar-btn"
+      aria-label="全局快速派发任务"
+      title={`全局快速派发任务（${info?.quickBarShortcut || "CommandOrControl+Shift+M"}）`}
+      className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+      onClick={() => void openDesktopQuickBar()}
+    >
+      <Zap aria-hidden="true" className="size-3.5 text-brand" />
+    </button>
+  );
+}
+
+export function DesktopWindowControls({ className }: { className?: string }) {
+  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  if (!isDesktop || isMac) return null;
+
+  return (
+    <div
+      data-testid="desktop-window-controls"
+      className={cn("ms-1 flex h-full shrink-0 items-stretch border-l border-border/60", className)}
+    >
+      <button
+        type="button"
+        aria-label="最小化"
+        title="最小化"
+        className="inline-flex w-10 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        onClick={() => void desktopWindowControl("minimize")}
+      >
+        <Minus aria-hidden="true" className="size-3.5" />
+      </button>
+      <button
+        type="button"
+        aria-label="最大化或还原"
+        title="最大化或还原"
+        className="inline-flex w-10 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+        onClick={() => void desktopWindowControl("toggleMaximize")}
+      >
+        <Square aria-hidden="true" className="size-3" />
+      </button>
+      <button
+        type="button"
+        aria-label="关闭窗口"
+        title="关闭窗口"
+        className="inline-flex w-10 items-center justify-center text-muted-foreground transition-colors hover:bg-destructive hover:text-white"
+        onClick={() => void desktopWindowControl("close")}
+      >
+        <X aria-hidden="true" className="size-3.5" />
+      </button>
+    </div>
+  );
+}
+
+/**
+ * Standalone frameless titlebar used only on the unauthenticated LoginGate screen.
+ * Inside the main workspace, desktop controls are merged directly into the unified 48px top bar.
+ */
+export function DesktopTitlebar() {
+  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  if (!isDesktop) return null;
 
   return (
     <header
       data-tauri-drag-region
       data-testid="desktop-titlebar"
       className={cn(
-        "flex h-9 shrink-0 select-none items-center justify-between border-b border-border bg-surface text-xs",
+        "flex h-10 shrink-0 select-none items-center justify-between border-b border-border bg-surface text-xs",
         isMac ? "pl-[78px] pr-3" : "pl-3 pr-0",
       )}
-      onDoubleClick={(e) => {
-        if ((e.target as HTMLElement).closest("button, [role='menuitem']")) return;
-        void desktopWindowControl("toggleMaximize");
-      }}
+      onDoubleClick={handleDesktopHeaderDoubleClick}
     >
       <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
-        <BrandMark className="size-4 shrink-0" />
-        <Menu
-          onOpenChange={(open) => {
-            if (open) {
-              void listDesktopProfiles().then(setProfiles);
-            }
-          }}
-        >
-          <MenuTrigger
-            render={
-              <button
-                type="button"
-                data-testid="desktop-hub-switcher"
-                className="inline-flex h-6 max-w-64 cursor-pointer items-center gap-1.5 rounded-md px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              />
-            }
-          >
-            <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" />
-            <span className="truncate">{activeName}</span>
-            <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-          </MenuTrigger>
-          <MenuPopup align="start" sideOffset={6} className="w-64">
-            {profiles.map((profile) => (
-              <MenuItem
-                key={profile.id}
-                onClick={() => {
-                  if (!profile.isActive) {
-                    void switchDesktopProfile(profile.id);
-                  }
-                }}
-              >
-                <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-xs font-medium">{profile.name}</div>
-                  <div className="truncate font-mono text-[11px] text-muted-foreground">{profile.url}</div>
-                </div>
-                {profile.isActive && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
-              </MenuItem>
-            ))}
-            <MenuSeparator />
-            <MenuItem onClick={() => void openDesktopLauncher()}>
-              <Settings2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
-              <span>管理 Hub 连接…</span>
-            </MenuItem>
-          </MenuPopup>
-        </Menu>
+        <DesktopHubSwitcher compact />
       </div>
-
-      {!isMac && (
-        <div className="flex h-full shrink-0 items-stretch">
-          <button
-            type="button"
-            aria-label="最小化"
-            title="最小化"
-            className="inline-flex w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            onClick={() => void desktopWindowControl("minimize")}
-          >
-            <Minus aria-hidden="true" className="size-3.5" />
-          </button>
-          <button
-            type="button"
-            aria-label="最大化或还原"
-            title="最大化或还原"
-            className="inline-flex w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            onClick={() => void desktopWindowControl("toggleMaximize")}
-          >
-            <Square aria-hidden="true" className="size-3" />
-          </button>
-          <button
-            type="button"
-            aria-label="关闭窗口"
-            title="关闭窗口"
-            className="inline-flex w-11 items-center justify-center text-muted-foreground transition-colors hover:bg-destructive hover:text-white"
-            onClick={() => void desktopWindowControl("close")}
-          >
-            <X aria-hidden="true" className="size-3.5" />
-          </button>
-        </div>
-      )}
+      <DesktopWindowControls className="ms-0 border-l-0" />
     </header>
   );
 }

@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  canOpenPathLocally,
+  captureDesktopScreenshot,
   desktopWindowControl,
   getDesktopInfo,
   isDesktopApp,
   isDesktopWindowMaximized,
+  isLoopbackHubUrl,
+  joinDesktopPath,
+  listDesktopEditors,
   listDesktopProfiles,
   openDesktopLauncher,
+  openInDesktopEditor,
+  pickDesktopDirectory,
+  screenshotResultToFile,
   setDesktopBadgeCount,
   subscribeDesktopNavigate,
   switchDesktopProfile,
@@ -132,5 +140,101 @@ describe("desktopBridge", () => {
       { cmd: "desktop_set_badge_count", args: { count: 5 } },
       { cmd: "desktop_switch_profile", args: { id: "hub-2", navigate: true } },
     ]);
+  });
+
+  test("handles M2 desktop path joins, screenshot PNG conversion, and editor/dialog IPCs", async () => {
+    expect(joinDesktopPath("/home/tsien/code/app/", "src/main.ts")).toBe("/home/tsien/code/app/src/main.ts");
+    expect(joinDesktopPath("C:\\work\\app\\", "src/ui/App.tsx")).toBe("C:\\work\\app\\src\\ui\\App.tsx");
+
+    expect(screenshotResultToFile(null)).toBeNull();
+    expect(screenshotResultToFile({ cancelled: true })).toBeNull();
+    const file = screenshotResultToFile({
+      cancelled: false,
+      fileName: "shot.png",
+      mimeType: "image/png",
+      base64: btoa("PNGDATA"),
+      byteSize: 7,
+    });
+    expect(file).not.toBeNull();
+    expect(file?.name).toBe("shot.png");
+    expect(file?.type).toBe("image/png");
+    expect(await file?.text()).toBe("PNGDATA");
+
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    setMockWindow({
+      __TAURI__: {
+        core: {
+          async invoke(cmd: string, args?: Record<string, unknown>) {
+            invoked.push({ cmd, args });
+            if (cmd === "desktop_pick_directory") return "/tmp/demo";
+            if (cmd === "desktop_open_in_editor") return "Cursor";
+            if (cmd === "desktop_list_editors") {
+              return { editors: [], preferredEditor: null, wslDistros: ["Ubuntu"], nodeWslMap: {} };
+            }
+            if (cmd === "desktop_capture_screenshot") return { cancelled: true };
+            return null;
+          },
+        },
+      },
+    });
+
+    expect(await pickDesktopDirectory("/tmp")).toBe("/tmp/demo");
+    expect(await openInDesktopEditor({ path: "/home/dev/a.ts", line: 10 })).toBe("Cursor");
+    expect((await listDesktopEditors())?.wslDistros).toEqual(["Ubuntu"]);
+    expect((await captureDesktopScreenshot())?.cancelled).toBe(true);
+    expect(invoked.map((i) => i.cmd)).toEqual([
+      "desktop_pick_directory",
+      "desktop_open_in_editor",
+      "desktop_list_editors",
+      "desktop_capture_screenshot",
+    ]);
+  });
+
+  test("gates local path opening strictly to loopback local nodes or explicitly mapped Windows WSL nodes", () => {
+    expect(isLoopbackHubUrl("http://127.0.0.1:4318")).toBe(true);
+    expect(isLoopbackHubUrl("http://localhost:4318")).toBe(true);
+    expect(isLoopbackHubUrl("http://192.168.1.116:4318")).toBe(false);
+
+    // Loopback Hub + local node => local path
+    expect(
+      canOpenPathLocally({
+        hubUrl: "http://127.0.0.1:4318",
+        platform: "macos",
+        nodeId: "local",
+        path: "/Users/dev/project",
+      }),
+    ).toBe(true);
+
+    // Remote Hub + Hub's local node => NOT local to desktop!
+    expect(
+      canOpenPathLocally({
+        hubUrl: "http://192.168.1.116:4318",
+        platform: "macos",
+        nodeId: "local",
+        path: "/home/tsien/code/workbench",
+      }),
+    ).toBe(false);
+
+    // Windows + unmapped remote Linux node => NOT openable until explicitly mapped
+    expect(
+      canOpenPathLocally({
+        hubUrl: "http://192.168.1.116:4318",
+        platform: "windows",
+        nodeId: "wsl-1",
+        path: "/home/tsien/code/workbench",
+        nodeWslMap: {},
+      }),
+    ).toBe(false);
+
+    // Windows + explicitly mapped WSL node => openable via --remote wsl+<distro>
+    expect(
+      canOpenPathLocally({
+        hubUrl: "http://192.168.1.116:4318",
+        platform: "windows",
+        nodeId: "wsl-1",
+        path: "/home/tsien/code/workbench",
+        nodeWslMap: { "wsl-1": "Ubuntu-22.04" },
+      }),
+    ).toBe(true);
   });
 });

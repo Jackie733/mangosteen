@@ -1,4 +1,5 @@
 use crate::profiles::DesktopConfig;
+use crate::windows::{show_quickbar, toggle_tray_popover};
 use tauri::{
     menu::{Menu, MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
@@ -10,8 +11,14 @@ pub const TRAY_ID: &str = "mangosteen-tray";
 pub fn build_tray_menu(app: &AppHandle, cfg: &DesktopConfig) -> tauri::Result<Menu<tauri::Wry>> {
     let mut builder = MenuBuilder::new(app);
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
+    let quickbar_label = format!("快速派发任务 ({})", cfg.quick_bar_shortcut);
+    let quickbar_item = MenuItem::with_id(app, "tray_quickbar", quickbar_label, true, None::<&str>)?;
     let launcher_item = MenuItem::with_id(app, "tray_launcher", "管理 Hub 连接…", true, None::<&str>)?;
-    builder = builder.item(&show_item).item(&launcher_item).separator();
+    builder = builder
+        .item(&show_item)
+        .item(&quickbar_item)
+        .item(&launcher_item)
+        .separator();
 
     for profile in &cfg.profiles {
         let is_active = cfg.active_profile_id.as_deref() == Some(profile.id.as_str());
@@ -30,7 +37,7 @@ pub fn build_tray_menu(app: &AppHandle, cfg: &DesktopConfig) -> tauri::Result<Me
 }
 
 pub fn show_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Ok(win) = crate::ensure_main_window(app) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -50,6 +57,8 @@ where
             let id = event.id().as_ref();
             if id == "tray_show" {
                 show_main_window(app_handle);
+            } else if id == "tray_quickbar" {
+                show_quickbar(app_handle);
             } else if id == "tray_launcher" {
                 show_main_window(app_handle);
                 if let Some(win) = app_handle.get_webview_window("main") {
@@ -65,10 +74,11 @@ where
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                position,
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                toggle_tray_popover(tray.app_handle(), Some(position));
             }
         });
 

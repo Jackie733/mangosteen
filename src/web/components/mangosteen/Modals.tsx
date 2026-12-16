@@ -18,6 +18,7 @@ import {
   type ProjectCheckCommand,
 } from "../../../core/types.ts";
 import { api, type BrowseDirResponse } from "../../api.ts";
+import { getDesktopInfo, isDesktopApp, isLoopbackHubUrl, pickDesktopDirectory } from "../../lib/desktopBridge.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import { queryClient, qk, useHubStateQuery, useProjectQuery } from "../../queries.ts";
 import { useUiStore, type ProjectSettingsSection } from "../../stores/uiStore.ts";
@@ -61,7 +62,24 @@ export function AddProjectModal() {
   const [loadingDir, setLoadingDir] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [desktopLocalHub, setDesktopLocalHub] = useState(false);
   const browseSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open || !isDesktopApp()) {
+      setDesktopLocalHub(false);
+      return;
+    }
+    let cancelled = false;
+    void getDesktopInfo().then((info) => {
+      if (!cancelled) {
+        setDesktopLocalHub(isLoopbackHubUrl(info?.activeHubUrl));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   const browse = async (targetPath?: string, nodeIdOverride?: string) => {
     const effectiveNode = nodeIdOverride ?? targetNodeId;
@@ -205,6 +223,27 @@ export function AddProjectModal() {
               >
                 前往
               </Button>
+              {desktopLocalHub && targetNodeId === LOCAL_NODE_ID && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  data-testid="desktop-pick-dir-btn"
+                  disabled={loadingDir || busy}
+                  onClick={async () => {
+                    try {
+                      const picked = await pickDesktopDirectory(pathInput || undefined);
+                      if (picked) {
+                        setPathInput(picked);
+                        await browse(picked, LOCAL_NODE_ID);
+                      }
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : "打开文件夹选择器失败", "error");
+                    }
+                  }}
+                >
+                  系统选择
+                </Button>
+              )}
             </div>
 
             {browseError && (

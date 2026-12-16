@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mangosteen Quick Command Bar</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body class="popover-body">
+  <div class="quickbar-shell">
+    <header class="quickbar-head" data-tauri-drag-region>
+      <div class="titlebar-left" data-tauri-drag-region>
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name" data-tauri-drag-region>快速派发任务</span>
+        <span class="badge" id="qb-hub-name">连接中…</span>
+      </div>
+      <div class="quickbar-head-right">
+        <span class="kbd-hint">ESC 关闭</span>
+        <button type="button" class="btn btn-sm" id="qb-close" aria-label="关闭">✕</button>
+      </div>
+    </header>
+
+    <div class="quickbar-controls">
+      <select id="qb-project" class="select-input" aria-label="目标项目"></select>
+      <div class="seg-control" role="group" aria-label="执行模式">
+        <button type="button" class="seg-btn active" data-mode="auto">自动执行</button>
+        <button type="button" class="seg-btn" data-mode="plan">先出规划</button>
+      </div>
+      <button type="button" class="btn btn-sm" id="qb-screenshot" title="框选区域截屏并附加">截屏</button>
+    </div>
+
+    <div class="quickbar-editor">
+      <textarea
+        id="qb-prompt"
+        placeholder="输入要异步派发给编码智能体的需求…（支持直接粘贴截图；Enter 后台派发，Cmd/Ctrl+Enter 派发并打开主窗口）"
+        rows="5"
+      ></textarea>
+      <div class="qb-attachment" id="qb-attachment" hidden>
+        <img id="qb-att-preview" alt="附件预览" />
+        <div class="qb-att-meta">
+          <span id="qb-att-name"></span>
+          <button type="button" class="btn btn-sm btn-danger" id="qb-att-remove">移除</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="status-banner" id="qb-status" hidden></div>
+
+    <footer class="quickbar-foot">
+      <span class="muted small-hint">Enter 静默派发 · ⌘/Ctrl+Enter 派发并跳转</span>
+      <div class="quickbar-actions">
+        <button type="button" class="btn btn-sm" id="qb-open-main">打开主窗口</button>
+        <button type="button" class="btn btn-primary" id="qb-send">立即派发</button>
+      </div>
+    </footer>
+  </div>
+  <script src="./quickbar.js"></script>
+</body>
+</html>

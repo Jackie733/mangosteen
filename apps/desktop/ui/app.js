@@ -9,6 +9,8 @@
   const statusBanner = $("status-banner");
   const profileList = $("profile-list");
   const chkCloseToTray = $("chk-close-to-tray");
+  const fieldQuickShortcut = $("field-quickbar-shortcut");
+  const btnSaveShortcut = $("btn-save-shortcut");
   const btnConnectActive = $("btn-connect-active");
   const form = $("profile-form");
   const formTitle = $("form-title");
@@ -35,11 +37,14 @@
     statusBanner.textContent = text;
   }
 
+  let editingOriginalUrl = "";
+
   function resetForm() {
     fieldId.value = "";
     fieldName.value = "";
     fieldUrl.value = "";
     fieldPassword.value = "";
+    editingOriginalUrl = "";
     formTitle.textContent = "新增 Hub 连接";
     passwordLabel.textContent = "访问密码（局域网 Hub 需填写，保存在系统钥匙串）";
   }
@@ -49,11 +54,21 @@
     fieldName.value = profile.name;
     fieldUrl.value = profile.url;
     fieldPassword.value = "";
+    editingOriginalUrl = profile.url || "";
     formTitle.textContent = `编辑「${profile.name}」`;
     passwordLabel.textContent = profile.hasPassword
-      ? "访问密码（已保存在系统钥匙串，留空则不修改）"
+      ? "访问密码（已保存在系统钥匙串，留空则不修改；更改地址后需重新填写）"
       : "访问密码（局域网 Hub 需填写，本机回环可留空）";
   }
+
+  fieldUrl.addEventListener("input", () => {
+    if (!fieldId.value || !editingOriginalUrl) return;
+    const nextUrl = fieldUrl.value.trim().replace(/\/+$/, "");
+    const origUrl = editingOriginalUrl.trim().replace(/\/+$/, "");
+    if (nextUrl && nextUrl !== origUrl) {
+      passwordLabel.textContent = "访问密码（地址已变更，不会沿用旧密码；如新 Hub 需密码请填写）";
+    }
+  });
 
   function renderProfiles() {
     profileList.innerHTML = "";
@@ -171,6 +186,9 @@
     }
     versionBadge.textContent = `Desktop v${desktopInfo.version}`;
     chkCloseToTray.checked = Boolean(desktopInfo.closeToTray);
+    if (fieldQuickShortcut && desktopInfo.quickBarShortcut) {
+      fieldQuickShortcut.value = desktopInfo.quickBarShortcut;
+    }
 
     const pendingDl = await invoke("desktop_take_pending_deeplink");
     if (pendingDl && (pendingDl.project || pendingDl.task)) {
@@ -201,6 +219,19 @@
       setStatus(String(err), "err");
     }
   };
+
+  if (btnSaveShortcut && fieldQuickShortcut) {
+    btnSaveShortcut.onclick = async () => {
+      const val = fieldQuickShortcut.value.trim();
+      if (!val) return;
+      try {
+        const saved = await invoke("desktop_set_quickbar_shortcut", { shortcut: val });
+        setStatus(`全局悬浮指挥棒快捷键已更新为：${saved}`, "ok");
+      } catch (err) {
+        setStatus(String(err), "err");
+      }
+    };
+  }
 
   btnConnectActive.onclick = async () => {
     const active = profiles.find((p) => p.isActive) || profiles[0];

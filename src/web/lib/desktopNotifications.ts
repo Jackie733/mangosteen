@@ -1,5 +1,5 @@
 import type { AgentAction, PendingElicitationItem } from "../../core/types.ts";
-import { isDesktopApp, sendDesktopNotification } from "./desktopBridge.ts";
+import { focusDesktopTask, isDesktopApp, sendDesktopNotification } from "./desktopBridge.ts";
 
 export interface DesktopNotificationPayload {
   title: string;
@@ -117,8 +117,26 @@ export function deliverDesktopNotification(
   if (typeof document === "undefined" || typeof window === "undefined") return false;
   if (isDesktopApp()) {
     if (!options.enabled || !document.hidden) return false;
-    // task.attention is already dispatched natively by the Rust background Hub watcher.
+    // task.attention is already dispatched natively by the Rust background Hub watcher
+    // (which mirrors uiStore.desktopNotifications via desktop_set_notifications_enabled).
     if (payload.tag.startsWith("mgs-attention-")) return false;
+    const permission = getBrowserNotificationPermission();
+    if (permission === "granted") {
+      try {
+        const notice = new Notification(payload.title, {
+          body: payload.body,
+          tag: payload.tag,
+        });
+        notice.onclick = () => {
+          void focusDesktopTask(payload.projectId, payload.taskId);
+          options.onSelectTask(payload.taskId, payload.projectId);
+          notice.close();
+        };
+        return true;
+      } catch {
+        // Fall back to Rust native OS notification below.
+      }
+    }
     void sendDesktopNotification(payload.title, payload.body);
     return true;
   }

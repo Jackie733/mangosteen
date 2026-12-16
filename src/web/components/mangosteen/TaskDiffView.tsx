@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Code2,
   Download,
   FileDiff,
   MessageSquarePlus,
@@ -16,7 +17,16 @@ import {
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ChangedFile, GitObservation, TaskDiffStats } from "../../../core/types.ts";
 import { taskDiffImageUrl } from "../../api.ts";
+import {
+  canOpenPathLocally,
+  getDesktopInfo,
+  isDesktopApp,
+  joinDesktopPath,
+  listDesktopEditors,
+  openInDesktopEditor,
+} from "../../lib/desktopBridge.ts";
 import type { DiffLineComment } from "../../lib/diffComments.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
 import {
   DIFF_LINE_WINDOW,
   findPatchTargetRows,
@@ -386,6 +396,8 @@ function PatchLines({
 export function TaskDiffView({
   projectId,
   taskId,
+  worktreePath = null,
+  nodeId = null,
   observation,
   stats,
   request,
@@ -406,6 +418,8 @@ export function TaskDiffView({
 }: {
   projectId?: string | null;
   taskId?: string | null;
+  worktreePath?: string | null;
+  nodeId?: string | null;
   observation: GitObservation | undefined;
   stats: TaskDiffStats;
   request: { loading: boolean; fetching: boolean; failed: boolean; refresh: () => void };
@@ -430,6 +444,31 @@ export function TaskDiffView({
   const [activeLineTarget, setActiveLineTarget] = useState<DiffFileTarget | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [wrap, setWrap] = useState(false);
+  const [canOpenInLocalEditor, setCanOpenInLocalEditor] = useState(false);
+  const showToast = useUiStore((s) => s.showToast);
+
+  useEffect(() => {
+    if (!isDesktopApp() || !worktreePath) {
+      setCanOpenInLocalEditor(false);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([getDesktopInfo(), listDesktopEditors()]).then(([info, env]) => {
+      if (cancelled) return;
+      setCanOpenInLocalEditor(
+        canOpenPathLocally({
+          hubUrl: info?.activeHubUrl,
+          platform: info?.platform,
+          nodeId,
+          path: worktreePath,
+          nodeWslMap: env?.nodeWslMap,
+        }),
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [worktreePath, nodeId]);
   const layoutRef = useRef<HTMLDivElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -637,6 +676,27 @@ export function TaskDiffView({
                   onClick={() => onMention(file.path)}>
                   <AtSign aria-hidden="true" className="size-3.5" />
                 </Button>
+                {canOpenInLocalEditor && worktreePath && (
+                  <Button
+                    size="icon-xs"
+                    variant="ghost"
+                    data-testid="task-diff-open-editor-btn"
+                    aria-label="在本地编辑器打开此文件"
+                    title="在本地编辑器打开此文件"
+                    onClick={() => {
+                      const fullPath = joinDesktopPath(worktreePath, file.path);
+                      void openInDesktopEditor({
+                        path: fullPath,
+                        line: activeLineTarget?.path === file.path ? activeLineTarget.line : undefined,
+                        nodeId,
+                      }).catch((err) => {
+                        showToast(err instanceof Error ? err.message : String(err), "error");
+                      });
+                    }}
+                  >
+                    <Code2 aria-hidden="true" className="size-3.5" />
+                  </Button>
+                )}
               </div>
             </div>
           )}

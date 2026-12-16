@@ -1,10 +1,13 @@
 pub mod bridge;
+pub mod capture;
 pub mod commands;
 pub mod deeplink;
+pub mod editors;
 pub mod hub_watcher;
 pub mod keychain;
 pub mod profiles;
 pub mod tray;
+pub mod windows;
 
 use bridge::{start_local_bridge, BridgeState, BridgeTarget};
 use commands::sync_bridge_to_active_profile;
@@ -14,11 +17,12 @@ use keychain::load_hub_password;
 use profiles::{desktop_config_dir, load_config, save_config, DesktopConfig};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tokio::sync::watch;
 use tray::{init_tray, show_main_window};
 use url::Url;
+use windows::{prewarm_auxiliary_windows, register_quickbar_shortcut};
 
 pub struct DesktopAppState {
     pub config_dir: PathBuf,
@@ -50,6 +54,29 @@ pub fn launcher_manage_url() -> Url {
     #[cfg(not(target_os = "windows"))]
     let raw = "tauri://localhost/#manage";
     Url::parse(raw).expect("valid tauri launcher manage url")
+}
+
+pub fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    if let Some(existing) = app.get_webview_window("main") {
+        return Ok(existing);
+    }
+    let win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Mangosteen")
+        .inner_size(1360.0, 860.0)
+        .min_inner_size(920.0, 620.0)
+        .center()
+        .resizable(true);
+
+    #[cfg(target_os = "macos")]
+    let win_builder = win_builder
+        .decorations(true)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+
+    #[cfg(not(target_os = "macos"))]
+    let win_builder = win_builder.decorations(false);
+
+    win_builder.build()
 }
 
 fn route_deeplink(app: &AppHandle, raw_url: &str) {
@@ -107,20 +134,24 @@ pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_window_state::Builder::default().build());
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            show_main_window(app);
-            for arg in argv {
-                if arg.starts_with("mangosteen://") {
-                    route_deeplink(app, &arg);
-                    break;
+        builder = builder
+            .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+            .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+                show_main_window(app);
+                for arg in argv {
+                    if arg.starts_with("mangosteen://") {
+                        route_deeplink(app, &arg);
+                        break;
+                    }
                 }
-            }
-        }));
+            }));
     }
 
     builder
@@ -134,36 +165,50 @@ pub fn run() {
             commands::desktop_test_hub,
             commands::desktop_open_launcher,
             commands::desktop_open_workspace,
+            commands::desktop_focus_task,
             commands::desktop_set_badge_count,
             commands::desktop_send_notification,
+            commands::desktop_set_notifications_enabled,
             commands::desktop_set_close_to_tray,
             commands::desktop_take_pending_deeplink,
             commands::desktop_open_external_url,
+            // M2: Editors & WSL
+            commands::desktop_list_editors,
+            commands::desktop_set_preferred_editor,
+            commands::desktop_set_node_wsl_distro,
+            commands::desktop_open_in_editor,
+            commands::desktop_open_in_terminal,
+            commands::desktop_reveal_in_file_manager,
+            // M2: Quick Command Bar & Tray Popover
+            commands::desktop_toggle_quickbar,
+            commands::desktop_open_quickbar,
+            commands::desktop_hide_quickbar,
+            commands::desktop_hide_tray_popover,
+            commands::desktop_set_quickbar_shortcut,
+            commands::desktop_quick_list_projects,
+            commands::desktop_quick_dispatch_task,
+            commands::desktop_tray_snapshot,
+            commands::desktop_tray_answer_elicitation,
+            // M2: Native Dialog, Clipboard & Screenshot
+            commands::desktop_pick_directory,
+            commands::desktop_read_clipboard_text,
+            commands::desktop_write_clipboard_text,
+            commands::desktop_capture_screenshot,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
 
             // Build frameless main window with OS-appropriate native chrome.
-            let win_builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Mangosteen")
-                .inner_size(1360.0, 860.0)
-                .min_inner_size(920.0, 620.0)
-                .center()
-                .resizable(true);
+            let _main_win = ensure_main_window(&handle)?;
 
-            #[cfg(target_os = "macos")]
-            let win_builder = win_builder
-                .decorations(true)
-                .title_bar_style(tauri::TitleBarStyle::Overlay)
-                .hidden_title(true);
+            // Pre-warm hidden Quick Command Bar and Tray Popover windows for instant pop-up.
+            prewarm_auxiliary_windows(&handle);
 
-            #[cfg(not(target_os = "macos"))]
-            let win_builder = win_builder.decorations(false);
-
-            let _main_win = win_builder.build()?;
-
-            // System tray with live multi-Hub switcher.
+            // Register global shortcut for Quick Command Bar (ignore conflict errors gracefully).
             let cfg_snapshot = handle.state::<DesktopAppState>().config.lock().unwrap().clone();
+            let _ = register_quickbar_shortcut(&handle, &cfg_snapshot.quick_bar_shortcut, None);
+
+            // System tray with live multi-Hub switcher + Tray Popover on left click.
             let _tray = init_tray(&handle, &cfg_snapshot, |app_handle, profile_id| {
                 let app_clone = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
@@ -216,6 +261,9 @@ pub fn run() {
                     if close_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
+                    } else {
+                        // Exit cleanly so pre-warmed hidden auxiliary windows don't keep a zombie process alive.
+                        window.app_handle().exit(0);
                     }
                 }
             }

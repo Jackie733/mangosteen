@@ -61,7 +61,19 @@ fn is_allowed_bridge_origin(origin: &str, bridge_port: u16) -> bool {
         || trimmed == "https://tauri.localhost"
 }
 
-fn check_bridge_origin(headers: &HeaderMap, bridge_port: u16) -> Result<(), StatusCode> {
+fn is_allowed_bridge_host(host: &str, bridge_port: u16) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == format!("127.0.0.1:{bridge_port}") || lower == format!("localhost:{bridge_port}")
+}
+
+fn check_bridge_request(headers: &HeaderMap, bridge_port: u16) -> Result<(), StatusCode> {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_allowed_bridge_host(host, bridge_port) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) {
         if !is_allowed_bridge_origin(origin, bridge_port) {
             return Err(StatusCode::FORBIDDEN);
@@ -190,7 +202,7 @@ async fn ws_proxy_handler(
     OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(code) = check_bridge_origin(&headers, state.bridge_port) {
+    if let Err(code) = check_bridge_request(&headers, state.bridge_port) {
         return code.into_response();
     }
     let Some(target) = state.get_target().await else {
@@ -279,7 +291,7 @@ async fn http_proxy_handler(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    if let Err(code) = check_bridge_origin(&headers, state.bridge_port) {
+    if let Err(code) = check_bridge_request(&headers, state.bridge_port) {
         return code.into_response();
     }
     let Some(target) = state.get_target().await else {
@@ -426,7 +438,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enforces_strict_origin_whitelist_for_bridge() {
+    fn enforces_strict_origin_and_host_whitelist_for_bridge() {
+        assert!(is_allowed_bridge_host("127.0.0.1:54321", 54321));
+        assert!(is_allowed_bridge_host("localhost:54321", 54321));
+        assert!(is_allowed_bridge_host("LOCALHOST:54321", 54321));
+        assert!(!is_allowed_bridge_host("evil.example:54321", 54321));
+        assert!(!is_allowed_bridge_host("127.0.0.1:4318", 54321));
+        assert!(!is_allowed_bridge_host("", 54321));
+
         assert!(is_allowed_bridge_origin("http://127.0.0.1:54321", 54321));
         assert!(is_allowed_bridge_origin("http://localhost:54321/", 54321));
         assert!(is_allowed_bridge_origin("tauri://localhost", 54321));
@@ -501,5 +520,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let rebind_host = client
+            .get(format!("{}/api/ping", started.url))
+            .header("Host", format!("rebind.attacker.invalid:{}", started.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rebind_host.status(), StatusCode::FORBIDDEN);
     }
 }

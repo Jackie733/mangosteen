@@ -19,6 +19,7 @@ import {
   isDesktopApp,
   openDesktopLauncher,
   setDesktopBadgeCount,
+  setDesktopNotificationsEnabled,
   subscribeDesktopNavigate,
 } from "./lib/desktopBridge.ts";
 import {
@@ -174,6 +175,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
 function MangosteenShell() {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
   const selectTask = useUiStore((s) => s.selectTask);
 
@@ -202,6 +204,11 @@ function MangosteenShell() {
       ui.selectTask(target.task ?? null, target.project ?? ui.activeProjectId);
     });
   }, []);
+
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    void setDesktopNotificationsEnabled(desktopNotifications);
+  }, [desktopNotifications]);
 
   useEffect(() => {
     if (!isDesktopApp() || !hub) return;
@@ -279,12 +286,9 @@ function MangosteenShell() {
   }
 
   return (
-    <div className="isolate relative flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
-      <DesktopTitlebar />
-      <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
-        <Sidebar />
-        <MangosteenWorkspace />
-      </div>
+    <div className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground">
+      <Sidebar />
+      <MangosteenWorkspace />
       <AddProjectModal />
       <GlobalSettingsModal />
       <ProjectSettingsModal />
