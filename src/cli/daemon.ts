@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { buildSelfSpawnArgs, isCompiledBinary } from "../core/runtime_binary.ts";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -84,14 +85,16 @@ export async function startDaemon(options: {
   }
 
   const outFd = fs.openSync(logFile, "a", 0o600);
+  const binaryMode = !options.cliEntryPath && isCompiledBinary();
   const cliEntry = options.cliEntryPath ?? path.resolve(import.meta.dir, "./index.ts");
   const port = options.port ?? DEFAULT_HUB_PORT;
   const hostname = options.hostname ?? DEFAULT_HUB_HOST;
 
-  const args = ["run", cliEntry, "serve", "--hub", "--port", String(port), "--host", hostname];
+  const subArgs = ["serve", "--hub", "--port", String(port), "--host", hostname];
   if (options.registerRoot) {
-    args.push("--root", options.registerRoot);
+    subArgs.push("--root", options.registerRoot);
   }
+  const { cmd, args } = buildSelfSpawnArgs(subArgs, { cliPath: cliEntry, binaryMode });
 
   // Strip service-manager markers inherited from a hosted parent (e.g. Hub systemd/launchd service)
   // so CLI-spawned daemons are not misclassified as externally managed services.
@@ -99,8 +102,8 @@ export async function startDaemon(options: {
   delete childEnv.INVOCATION_ID;
   delete childEnv.XPC_SERVICE_NAME;
 
-  const child = spawn(process.execPath, args, {
-    cwd: path.resolve(cliEntry, "../../.."),
+  const child = spawn(cmd, args, {
+    cwd: binaryMode ? os.homedir() : path.resolve(cliEntry, "../../.."),
     detached: true,
     stdio: ["ignore", outFd, outFd],
     env: childEnv,

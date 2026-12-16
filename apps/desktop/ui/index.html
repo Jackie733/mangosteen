@@ -12,6 +12,7 @@
       <span class="brand-dot" aria-hidden="true"></span>
       <span class="brand-name" data-tauri-drag-region>Mangosteen</span>
       <span class="badge" id="app-version">Desktop</span>
+      <button type="button" class="btn btn-sm btn-ghost" id="btn-check-desktop-update" title="检查桌面端更新">检查更新</button>
     </div>
     <div class="window-controls" id="window-controls">
       <button type="button" class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
@@ -30,13 +31,37 @@
     <section class="panel">
       <div class="panel-header">
         <div>
-          <h1>连接到 Mangosteen 主控服务器（Hub）</h1>
-          <p class="muted">桌面端通常只需连接 1 个常驻主控 Hub（如局域网 Linux 或本机）；如需接入 WSL / Mac 等多台执行机，进入工作台后在「全局设置 → 设备节点」中添加即可。</p>
+          <h1>Mangosteen 主控服务器（Hub）</h1>
+          <p class="muted">单机使用可一键自动托管本机 / WSL2 Hub；多机用户支持通过 SSH 一键部署远程服务器并建立加密隧道。</p>
         </div>
         <button type="button" class="btn btn-primary" id="btn-connect-active">进入当前工作台</button>
       </div>
 
+      <!-- Quick Start Card: Auto-detected Local Mac / Windows WSL2 -->
+      <div class="hero-card" id="quickstart-card">
+        <div class="hero-copy">
+          <div class="hero-title-row">
+            <span class="hero-title" id="quickstart-title">正在检测本机环境…</span>
+            <span class="badge" id="quickstart-badge" hidden></span>
+          </div>
+          <p class="muted hero-desc" id="quickstart-desc">自动识别已运行的本机 Hub、WSL2 发行版与 SSH 配置。</p>
+        </div>
+        <div class="hero-actions" id="quickstart-actions">
+          <select id="wsl-distro-select" class="select-input" hidden aria-label="选择 WSL2 发行版"></select>
+          <button type="button" class="btn btn-primary" id="btn-quickstart" disabled>一键启动本机模式</button>
+        </div>
+      </div>
+
       <div class="status-banner" id="status-banner" hidden></div>
+
+      <!-- Live Provisioning Log Console -->
+      <div class="log-console" id="provision-log-panel" hidden>
+        <div class="log-console-header">
+          <span>部署日志</span>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-clear-log">收起</button>
+        </div>
+        <pre class="log-console-body" id="provision-log-body"></pre>
+      </div>
 
       <div class="grid">
         <div class="col">
@@ -54,27 +79,61 @@
           </div>
         </div>
 
-        <form class="col form-card" id="profile-form">
-          <div class="section-title" id="form-title">新增 / 编辑主控服务器</div>
-          <input type="hidden" id="field-id" />
-          <label class="field">
-            <span>服务器名称</span>
-            <input type="text" id="field-name" placeholder="例如：家里 Linux 主控 / 本机 Hub" required />
-          </label>
-          <label class="field">
-            <span>主控 Hub 地址</span>
-            <input type="text" id="field-url" placeholder="http://192.168.1.116:4318" required />
-          </label>
-          <label class="field">
-            <span id="password-label">访问密码（局域网 Hub 需填写，保存在系统钥匙串）</span>
-            <input type="password" id="field-password" placeholder="本机回环可留空；编辑时留空不修改" autocomplete="new-password" />
-          </label>
-          <div class="form-actions">
-            <button type="button" class="btn" id="btn-test">测试连接</button>
-            <button type="button" class="btn" id="btn-reset">新建</button>
-            <button type="submit" class="btn btn-primary" id="btn-save">保存并连接</button>
+        <div class="col form-card">
+          <div class="tab-bar" role="tablist" aria-label="连接方式">
+            <button type="button" role="tab" aria-selected="true" class="tab-btn active" id="tab-ssh">SSH 一键部署</button>
+            <button type="button" role="tab" aria-selected="false" class="tab-btn" id="tab-manual">手动 URL 连接</button>
           </div>
-        </form>
+
+          <!-- Tab 1: SSH One-Click Deploy -->
+          <form class="col" id="ssh-form">
+            <div class="ssh-chips" id="ssh-host-chips" hidden></div>
+            <label class="field">
+              <span>SSH 主机（支持 ~/.ssh/config 别名或 user@host）</span>
+              <input type="text" id="ssh-field-target" placeholder="例如：tsien@192.168.1.116 或 tsien-server" required />
+            </label>
+            <div class="field-row">
+              <label class="field" style="flex:1;">
+                <span>显示名称（可选）</span>
+                <input type="text" id="ssh-field-name" placeholder="例如：Ubuntu 主控" />
+              </label>
+              <label class="field" style="width:96px;">
+                <span>远端端口</span>
+                <input type="number" id="ssh-field-port" value="4318" min="1" max="65535" />
+              </label>
+            </div>
+            <label class="checkbox-label">
+              <input type="checkbox" id="ssh-chk-tunnel" checked />
+              <span>使用 SSH 本地加密隧道（推荐：远端仅监听 127.0.0.1，免开防火墙端口）</span>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary" id="btn-ssh-deploy">SSH 自动部署并连接</button>
+            </div>
+          </form>
+
+          <!-- Tab 2: Manual URL Form -->
+          <form class="col" id="profile-form" hidden>
+            <div class="section-title" id="form-title">新增 / 编辑主控服务器</div>
+            <input type="hidden" id="field-id" />
+            <label class="field">
+              <span>服务器名称</span>
+              <input type="text" id="field-name" placeholder="例如：家里 Linux 主控 / 本机 Hub" required />
+            </label>
+            <label class="field">
+              <span>主控 Hub 地址</span>
+              <input type="text" id="field-url" placeholder="http://192.168.1.116:4318" required />
+            </label>
+            <label class="field">
+              <span id="password-label">访问密码（局域网 Hub 需填写，保存在系统钥匙串）</span>
+              <input type="password" id="field-password" placeholder="本机回环可留空；编辑时留空不修改" autocomplete="new-password" />
+            </label>
+            <div class="form-actions">
+              <button type="button" class="btn" id="btn-test">测试连接</button>
+              <button type="button" class="btn" id="btn-reset">新建</button>
+              <button type="submit" class="btn btn-primary" id="btn-save">保存并连接</button>
+            </div>
+          </form>
+        </div>
       </div>
     </section>
   </main>

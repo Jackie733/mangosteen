@@ -42,6 +42,12 @@ import {
   type NodeSummary,
 } from "../hub/nodes/types.ts";
 import {
+  checkHubUpdate,
+  getHubVersionInfo,
+  performHubUpgrade,
+  scheduleHubRestart,
+} from "../hub/self_update.ts";
+import {
   prepareGeneralTaskPromoteBundle,
   promoteGeneralTaskToProject,
   readVerifiedPromotedAttachmentBytes,
@@ -94,6 +100,9 @@ interface HubApiContext {
   remotePreviewProxy?: RemotePreviewProxyManager;
   hubDir?: string;
   hubMode: boolean;
+  runtimeRole?: "hub" | "node";
+  getBindTarget?: () => { hostname: string; port: number };
+  shutdownSelf?: () => void;
   executor: HubExecutor;
   reloadWebBundle: (opts?: { manual?: boolean; broadcast?: boolean }) => Promise<{ reloaded: boolean }>;
   broadcastUi: (event: Record<string, unknown>) => void;
@@ -118,6 +127,9 @@ export function createHubApiHandler(context: HubApiContext) {
     hubDir,
     defaultRoot,
     hubMode,
+    runtimeRole = "hub",
+    getBindTarget,
+    shutdownSelf,
     executor,
     reloadWebBundle,
     broadcastUi,
@@ -314,7 +326,62 @@ export function createHubApiHandler(context: HubApiContext) {
     const method = req.method.toUpperCase();
 
     if (method === "GET" && pathname === "/api/health") {
-      return jsonResponse({ ok: true, root: defaultRoot, serverPid: process.pid, hubMode, schemaVersion: 7 });
+      const versionInfo = getHubVersionInfo(hubDir);
+      return jsonResponse({
+        ok: true,
+        root: defaultRoot,
+        serverPid: process.pid,
+        hubMode,
+        schemaVersion: 7,
+        version: versionInfo.version,
+        commit: versionInfo.commit,
+        installMode: versionInfo.installMode,
+        protocolVersion: versionInfo.protocolVersion,
+      });
+    }
+
+    if (method === "GET" && pathname === "/api/hub/version") {
+      return jsonResponse(getHubVersionInfo(hubDir));
+    }
+
+    if (method === "GET" && pathname === "/api/hub/update-check") {
+      if (!hubMode && runtimeRole !== "node") {
+        throw new MangosteenError("capability_unsupported", "仅 Hub 或节点模式支持检查服务更新");
+      }
+      const result = await checkHubUpdate();
+      return jsonResponse(result);
+    }
+
+    if (method === "POST" && pathname === "/api/hub/restart") {
+      if (!hubMode && runtimeRole !== "node") {
+        throw new MangosteenError("capability_unsupported", "仅 Hub 或节点模式支持重启主控服务");
+      }
+      const bind = getBindTarget?.();
+      const result = scheduleHubRestart({
+        hubDir,
+        role: runtimeRole,
+        hostname: bind?.hostname,
+        port: bind?.port,
+        root: defaultRoot,
+        onShutdown: shutdownSelf,
+      });
+      return jsonResponse({ ok: true, ...result }, 202);
+    }
+
+    if (method === "POST" && pathname === "/api/hub/upgrade") {
+      if (!hubMode && runtimeRole !== "node") {
+        throw new MangosteenError("capability_unsupported", "仅 Hub 或节点模式支持升级主控服务");
+      }
+      const bind = getBindTarget?.();
+      const result = await performHubUpgrade({
+        hubDir,
+        role: runtimeRole,
+        hostname: bind?.hostname,
+        port: bind?.port,
+        root: defaultRoot,
+        onShutdown: shutdownSelf,
+      });
+      return jsonResponse(result, result.restarting ? 202 : 200);
     }
 
     // Explicit node proxy prefix: /api/nodes/:nodeId/... (reject nested node prefixes)

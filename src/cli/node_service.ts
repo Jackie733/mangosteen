@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isCompiledBinary } from "../core/runtime_binary.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
 import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
@@ -148,15 +149,15 @@ export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: st
     PATH: s.path,
     MANGOSTEEN_HUB_DIR: s.hubDir,
   };
+  const nodeArgs = s.cliPath === s.bunPath ? [s.bunPath, "node", "run"] : [s.bunPath, "run", s.cliPath, "node", "run"];
   if (s.manager === "launchd") {
-    const args = [s.bunPath, "run", s.cliPath, "node", "run"];
     return [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
       '<plist version="1.0"><dict>',
       `  <key>Label</key><string>${escapeXml(s.id)}</string>`,
       "  <key>ProgramArguments</key><array>",
-      ...args.map((arg) => `    <string>${escapeXml(arg)}</string>`),
+      ...nodeArgs.map((arg) => `    <string>${escapeXml(arg)}</string>`),
       "  </array>",
       `  <key>WorkingDirectory</key><string>${escapeXml(s.workingDirectory)}</string>`,
       "  <key>EnvironmentVariables</key><dict>",
@@ -178,7 +179,7 @@ export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: st
     "Type=simple",
     `WorkingDirectory=${validateText(s.workingDirectory).replace(/%/g, "%%")}`,
     ...Object.entries(envVars).map(([k, v]) => `Environment=${escapeSystemdValue(`${k}=${v}`)}`),
-    `ExecStart=${[s.bunPath, "run", s.cliPath, "node", "run"].map((arg) => escapeSystemdValue(arg, true)).join(" ")}`,
+    `ExecStart=${nodeArgs.map((arg) => escapeSystemdValue(arg, true)).join(" ")}`,
     "Restart=always",
     "RestartSec=2",
     "KillMode=control-group",
@@ -283,7 +284,9 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
       const kind = manager();
       const id = identity(kind);
       const bunPath = fs.realpathSync(options.execPath ?? process.execPath);
-      const cliPath = path.resolve(options.cliPath ?? path.join(import.meta.dir, "index.ts"));
+      const cliPath = !options.cliPath && isCompiledBinary()
+        ? bunPath
+        : path.resolve(options.cliPath ?? path.join(import.meta.dir, "index.ts"));
       const searchPath = [
         ...new Set([
           ...(env.PATH ?? "").split(path.delimiter).filter((p) => p && path.isAbsolute(p)),

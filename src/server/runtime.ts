@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { buildSelfSpawnArgs } from "../core/runtime_binary.ts";
 import { canonicalRoot } from "../core/fs.ts";
 
 export interface ServerRuntimeInfo {
@@ -102,7 +103,10 @@ export async function ensureServerForProject(
     return existing;
   }
 
-  const child = spawn("bun", ["run", cliEntryPath, "serve", "--root", base, "--port", "0"], {
+  const selfSpawn = buildSelfSpawnArgs(["serve", "--root", base, "--port", "0"], {
+    cliPath: cliEntryPath,
+  });
+  const child = spawn(selfSpawn.cmd, selfSpawn.args, {
     cwd: base,
     detached: true,
     stdio: "ignore",

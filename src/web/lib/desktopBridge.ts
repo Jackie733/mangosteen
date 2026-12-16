@@ -20,10 +20,48 @@ export interface DesktopHubProfile {
   id: string;
   name: string;
   url: string;
+  kind?: "manual_url" | "local_mac" | "local_wsl" | "remote_ssh";
+  wslDistro?: string | null;
+  sshTarget?: string | null;
+  sshRemotePort?: number | null;
+  useSshTunnel?: boolean;
   hasPassword: boolean;
   isActive: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface DesktopEnvironmentInfo {
+  platform: string;
+  arch: string;
+  localHubReachable: boolean;
+  localHubVersion: string | null;
+  localMgsPath: string | null;
+  wslDistros: string[];
+  sshAvailable: boolean;
+  sshHosts: string[];
+}
+
+export interface DesktopProvisionResult {
+  ok: boolean;
+  url: string;
+  version: string | null;
+  serviceMode: string | null;
+  logs: string[];
+}
+
+export interface DesktopUpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  downloadUrl: string | null;
+  error: string | null;
+}
+
+export interface DesktopProvisionLogEvent {
+  line: string;
+  stream: string;
 }
 
 export interface DesktopNavigatePayload {
@@ -291,6 +329,51 @@ export function subscribeDesktopNavigate(handler: (target: DesktopNavigatePayloa
   let unlisten: (() => void) | null = null;
   let disposed = false;
   void listen<DesktopNavigatePayload>("desktop:navigate", (ev) => {
+    if (!disposed && ev?.payload) handler(ev.payload);
+  }).then((fn) => {
+    if (disposed) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+// ---------- Unified Provisioning & Auto-Update ----------
+
+export function detectDesktopEnvironment(): Promise<DesktopEnvironmentInfo | null> {
+  return invokeDesktop<DesktopEnvironmentInfo>("desktop_detect_environment").catch(() => null);
+}
+
+export function provisionDesktopWslNode(input: {
+  distro: string;
+  hubUrl: string;
+  nodeId: string;
+  token: string;
+}): Promise<DesktopProvisionResult | null> {
+  return invokeDesktop<DesktopProvisionResult>("desktop_provision_wsl_node", { input });
+}
+
+export function provisionDesktopSshNode(input: {
+  sshTarget: string;
+  hubUrl: string;
+  nodeId: string;
+  token: string;
+}): Promise<DesktopProvisionResult | null> {
+  return invokeDesktop<DesktopProvisionResult>("desktop_provision_ssh_node", { input });
+}
+
+export function checkDesktopAppUpdate(): Promise<DesktopUpdateCheckResult | null> {
+  return invokeDesktop<DesktopUpdateCheckResult>("desktop_check_update").catch(() => null);
+}
+
+export function subscribeDesktopProvisionLogs(handler: (ev: DesktopProvisionLogEvent) => void): () => void {
+  const listen = getTauriGlobal()?.event?.listen;
+  if (!listen) return () => {};
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listen<DesktopProvisionLogEvent>("desktop:provision-log", (ev) => {
     if (!disposed && ev?.payload) handler(ev.payload);
   }).then((fn) => {
     if (disposed) fn();

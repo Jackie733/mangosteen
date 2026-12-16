@@ -1,0 +1,106 @@
+name: Hub & CLI Release (Standalone Binaries)
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "hub-v*"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish draft GitHub Release (automatic on tags)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: hub-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-binaries:
+    name: Build ${{ matrix.artifact }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: mgs-linux-x64
+            bun_target: bun-linux-x64
+          - os: ubuntu-24.04-arm
+            artifact: mgs-linux-arm64
+            bun_target: bun-linux-arm64
+          - os: macos-latest
+            artifact: mgs-darwin-arm64
+            bun_target: bun-darwin-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Compile standalone mgs binary
+        run: bun run scripts/build-binary.ts --target ${{ matrix.bun_target }} --outfile dist/${{ matrix.artifact }}
+
+      - name: Smoke test binary
+        run: |
+          chmod +x dist/${{ matrix.artifact }}
+          ./dist/${{ matrix.artifact }} --help
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Draft Hub Release
+    needs: [build-binaries]
+    if: |
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/hub-v') || inputs.publish_release == true) &&
+      needs.build-binaries.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate unified manifest.json
+        run: |
+          TAG_NAME="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF" != refs/tags/* ]]; then
+            TAG_NAME="hub-manual-${GITHUB_RUN_NUMBER}"
+          fi
+          bun run scripts/build-binary.ts --manifest-only --repo "${GITHUB_REPOSITORY}" --tag "${TAG_NAME}"
+
+      - name: Publish draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          target_commitish: ${{ github.sha }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('hub-manual-{0}', github.run_number) }}
+          name: "Mangosteen Hub ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build #{0}', github.run_number) }}"
+          files: |
+            dist/mgs-*
+            dist/manifest.json
+            scripts/install.sh

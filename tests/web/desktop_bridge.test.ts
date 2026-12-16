@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   canOpenPathLocally,
   captureDesktopScreenshot,
+  checkDesktopAppUpdate,
   desktopWindowControl,
+  detectDesktopEnvironment,
   getDesktopInfo,
   isDesktopApp,
   isDesktopWindowMaximized,
@@ -13,9 +15,12 @@ import {
   openDesktopLauncher,
   openInDesktopEditor,
   pickDesktopDirectory,
+  provisionDesktopSshNode,
+  provisionDesktopWslNode,
   screenshotResultToFile,
   setDesktopBadgeCount,
   subscribeDesktopNavigate,
+  subscribeDesktopProvisionLogs,
   switchDesktopProfile,
 } from "../../src/web/lib/desktopBridge.ts";
 
@@ -50,6 +55,26 @@ describe("desktopBridge", () => {
     await setDesktopBadgeCount(3);
     const unsub = subscribeDesktopNavigate(() => {});
     expect(() => unsub()).not.toThrow();
+    expect(await detectDesktopEnvironment()).toBeNull();
+    expect(await checkDesktopAppUpdate()).toBeNull();
+    expect(
+      await provisionDesktopWslNode({
+        distro: "Ubuntu",
+        hubUrl: "http://192.168.1.10:4318",
+        nodeId: "wsl-1",
+        token: "tok",
+      }),
+    ).toBeNull();
+    expect(
+      await provisionDesktopSshNode({
+        sshTarget: "user@host",
+        hubUrl: "http://192.168.1.10:4318",
+        nodeId: "ssh-1",
+        token: "tok",
+      }),
+    ).toBeNull();
+    const unsubLog = subscribeDesktopProvisionLogs(() => {});
+    expect(() => unsubLog()).not.toThrow();
   });
 
   test("invokes Tauri IPC commands and event subscriptions when __TAURI__ is present", async () => {

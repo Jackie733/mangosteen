@@ -92,6 +92,8 @@ export function httpStatusForError(error: unknown): number {
         return 422;
       case "protocol_mismatch":
         return 426;
+      case "capability_unsupported":
+        return 501;
       case "node_unreachable":
         return 502;
       case "node_offline":

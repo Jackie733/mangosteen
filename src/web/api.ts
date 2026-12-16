@@ -366,6 +366,41 @@ export function taskDiffImageUrl(
   return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/diff/file?${params.toString()}`, projectId);
 }
 
+export interface HubVersionInfoResponse {
+  version: string;
+  commit: string;
+  buildTime: string;
+  installMode: "binary" | "source";
+  protocolVersion: number;
+  platform: string;
+  arch: string;
+  targetBinary: string | null;
+  serviceManaged: boolean;
+}
+
+export interface HubUpdateCheckResponse {
+  currentVersion: string;
+  currentCommit: string;
+  installMode: "binary" | "source";
+  latestVersion: string | null;
+  latestCommit: string | null;
+  updateAvailable: boolean;
+  downloadUrl: string | null;
+  sha256: string | null;
+  checkedAt: number;
+  error?: string;
+}
+
+export interface HubUpgradeResponse {
+  ok: boolean;
+  mode: "binary" | "source";
+  previousVersion: string;
+  targetVersion: string | null;
+  previousPid?: number;
+  restarting: boolean;
+  message: string;
+}
+
 export const api = {
   // Auth
   authStatus: () => reqJson<{ required: boolean; authenticated: boolean }>("/api/auth/status"),
@@ -375,6 +410,14 @@ export const api = {
   // Hub
   hubState: (stats = false) => reqJson<HubStateResponse>(`/api/hub/state${stats ? "?stats=1" : ""}`),
   hubAttention: () => reqJson<HubAttentionResponse>("/api/hub/attention"),
+  hubVersion: () => reqJson<HubVersionInfoResponse>("/api/hub/version"),
+  checkHubUpdate: () => reqJson<HubUpdateCheckResponse>("/api/hub/update-check"),
+  restartHub: () =>
+    reqJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon"; previousPid?: number }>(
+      "/api/hub/restart",
+      { method: "POST" },
+    ),
+  upgradeHub: () => reqJson<HubUpgradeResponse>("/api/hub/upgrade", { method: "POST" }),
   updateHubPreferences: (
     payload: {
       outputLanguage?: OutputLanguage;
@@ -460,6 +503,16 @@ export const api = {
     reqJson<{ ok: boolean; nodes: NodeSummary[] }>(`/api/hub/nodes/${encodeURIComponent(nodeId)}`, {
       method: "DELETE",
     }),
+  restartNode: (nodeId: string) =>
+    reqJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon" }>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/api/hub/restart`,
+      { method: "POST" },
+    ),
+  upgradeNode: (nodeId: string) =>
+    reqJson<HubUpgradeResponse>(
+      `/api/nodes/${encodeURIComponent(nodeId)}/api/hub/upgrade`,
+      { method: "POST" },
+    ),
 
   // Uploads (staged)
   uploadFiles: async (files: File[], projectId?: string | null): Promise<{ attachments: AttachmentMeta[] }> => {

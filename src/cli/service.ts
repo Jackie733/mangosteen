@@ -5,6 +5,7 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { isCompiledBinary } from "../core/runtime_binary.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
 import { hubBindUrl } from "../core/net.ts";
@@ -102,7 +103,8 @@ function unit(value: string, executableArgument = false): string {
   return `"${escaped}"`;
 }
 function serviceArgs(s: ServiceInstallation): string[] {
-  return [s.bunPath, "run", s.cliPath, "serve", "--hub", "--host", s.host ?? "127.0.0.1", "--port", String(s.port), "--root", s.workingDirectory];
+  const subArgs = ["serve", "--hub", "--host", s.host ?? "127.0.0.1", "--port", String(s.port), "--root", s.workingDirectory];
+  return s.cliPath === s.bunPath ? [s.bunPath, ...subArgs] : [s.bunPath, "run", s.cliPath, ...subArgs];
 }
 function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> | undefined {
   const proxyEnv: Record<string, string> = {};
@@ -289,13 +291,19 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     validateText(home);
     try { if (!fs.statSync(home).isDirectory()) fail("HOME 不是目录"); fs.accessSync(home, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK); } catch { fail(`用户 HOME 不可访问: ${home}`); }
     let bunPath: string;
-    const cliPath = path.resolve(options.cliPath ?? path.join(import.meta.dir, "index.ts"));
+    const binaryMode = !options.cliPath && isCompiledBinary();
+    let cliPath: string;
     try {
       bunPath = fs.realpathSync(options.execPath ?? process.execPath);
       fs.accessSync(bunPath, fs.constants.R_OK | fs.constants.X_OK);
-      fs.accessSync(cliPath, fs.constants.R_OK);
-      fs.accessSync(path.resolve(path.dirname(cliPath), "../../package.json"), fs.constants.R_OK);
-      fs.accessSync(path.resolve(path.dirname(cliPath), "../server/index.ts"), fs.constants.R_OK);
+      if (binaryMode) {
+        cliPath = bunPath;
+      } else {
+        cliPath = path.resolve(options.cliPath ?? path.join(import.meta.dir, "index.ts"));
+        fs.accessSync(cliPath, fs.constants.R_OK);
+        fs.accessSync(path.resolve(path.dirname(cliPath), "../../package.json"), fs.constants.R_OK);
+        fs.accessSync(path.resolve(path.dirname(cliPath), "../server/index.ts"), fs.constants.R_OK);
+      }
     } catch { fail("Bun 或 Mangosteen 源码不完整/不可读；请保留固定源码目录及其依赖后重装"); }
     const git = await run("git", ["--version"]);
     if (git.exitCode !== 0) fail(`Git 不可用: ${git.stderr || git.stdout}`);

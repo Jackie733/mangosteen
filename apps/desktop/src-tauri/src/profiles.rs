@@ -19,12 +19,32 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HubProfileKind {
+    #[default]
+    ManualUrl,
+    LocalMac,
+    LocalWsl,
+    RemoteSsh,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct HubProfile {
     pub id: String,
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub kind: HubProfileKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wsl_distro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_remote_port: Option<u16>,
+    #[serde(default)]
+    pub use_ssh_tunnel: bool,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -112,6 +132,15 @@ impl Default for DesktopConfig {
                 id: DEFAULT_LOCAL_HUB_ID.to_string(),
                 name: DEFAULT_LOCAL_HUB_NAME.to_string(),
                 url: DEFAULT_LOCAL_HUB_URL.to_string(),
+                kind: if cfg!(target_os = "macos") {
+                    HubProfileKind::LocalMac
+                } else {
+                    HubProfileKind::ManualUrl
+                },
+                wsl_distro: None,
+                ssh_target: None,
+                ssh_remote_port: None,
+                use_ssh_tunnel: false,
                 created_at: ts,
                 updated_at: ts,
             }],
@@ -162,12 +191,22 @@ pub fn save_config(dir: &Path, cfg: &DesktopConfig) -> Result<(), String> {
     })
 }
 
-pub fn upsert_profile(
+#[derive(Debug, Clone, Default)]
+pub struct ProfileMetadataPatch {
+    pub kind: Option<HubProfileKind>,
+    pub wsl_distro: Option<Option<String>>,
+    pub ssh_target: Option<Option<String>>,
+    pub ssh_remote_port: Option<Option<u16>>,
+    pub use_ssh_tunnel: Option<bool>,
+}
+
+pub fn upsert_profile_with_meta(
     cfg: &mut DesktopConfig,
     id: Option<String>,
     name: String,
     raw_url: String,
     activate: bool,
+    meta: ProfileMetadataPatch,
 ) -> Result<HubProfile, String> {
     let clean_name = name.trim();
     if clean_name.is_empty() {
@@ -180,6 +219,21 @@ pub fn upsert_profile(
         if let Some(item) = cfg.profiles.iter_mut().find(|p| p.id == existing_id) {
             item.name = clean_name.to_string();
             item.url = clean_url;
+            if let Some(k) = meta.kind {
+                item.kind = k;
+            }
+            if let Some(d) = meta.wsl_distro {
+                item.wsl_distro = d;
+            }
+            if let Some(t) = meta.ssh_target {
+                item.ssh_target = t;
+            }
+            if let Some(rp) = meta.ssh_remote_port {
+                item.ssh_remote_port = rp;
+            }
+            if let Some(ut) = meta.use_ssh_tunnel {
+                item.use_ssh_tunnel = ut;
+            }
             item.updated_at = ts;
             item.clone()
         } else {
@@ -187,6 +241,11 @@ pub fn upsert_profile(
                 id: existing_id,
                 name: clean_name.to_string(),
                 url: clean_url,
+                kind: meta.kind.unwrap_or_default(),
+                wsl_distro: meta.wsl_distro.flatten(),
+                ssh_target: meta.ssh_target.flatten(),
+                ssh_remote_port: meta.ssh_remote_port.flatten(),
+                use_ssh_tunnel: meta.use_ssh_tunnel.unwrap_or(false),
                 created_at: ts,
                 updated_at: ts,
             };
@@ -198,6 +257,11 @@ pub fn upsert_profile(
             id: format!("hub-{}", &Uuid::new_v4().simple().to_string()[..8]),
             name: clean_name.to_string(),
             url: clean_url,
+            kind: meta.kind.unwrap_or_default(),
+            wsl_distro: meta.wsl_distro.flatten(),
+            ssh_target: meta.ssh_target.flatten(),
+            ssh_remote_port: meta.ssh_remote_port.flatten(),
+            use_ssh_tunnel: meta.use_ssh_tunnel.unwrap_or(false),
             created_at: ts,
             updated_at: ts,
         };
@@ -209,6 +273,16 @@ pub fn upsert_profile(
         cfg.active_profile_id = Some(saved.id.clone());
     }
     Ok(saved)
+}
+
+pub fn upsert_profile(
+    cfg: &mut DesktopConfig,
+    id: Option<String>,
+    name: String,
+    raw_url: String,
+    activate: bool,
+) -> Result<HubProfile, String> {
+    upsert_profile_with_meta(cfg, id, name, raw_url, activate, ProfileMetadataPatch::default())
 }
 
 pub fn delete_profile(cfg: &mut DesktopConfig, id: &str) -> Result<(), String> {
@@ -259,6 +333,49 @@ mod tests {
         assert_eq!(cfg2.profiles.len(), 1);
         assert_eq!(cfg2.active_profile_id.as_deref(), Some(DEFAULT_LOCAL_HUB_ID));
         assert!(delete_profile(&mut cfg2, DEFAULT_LOCAL_HUB_ID).is_err());
+
+        // Legacy JSON without new kind/ssh/wsl fields loads cleanly
+        let legacy_json = r#"{
+          "schemaVersion": 1,
+          "closeToTray": true,
+          "activeProfileId": "hub-legacy",
+          "profiles": [{
+            "id": "hub-legacy",
+            "name": "Legacy",
+            "url": "http://192.168.1.5:4318",
+            "createdAt": 1,
+            "updatedAt": 2
+          }]
+        }"#;
+        fs::write(profiles_file_path(&dir), legacy_json).unwrap();
+        let legacy_loaded = load_config(&dir);
+        assert_eq!(legacy_loaded.profiles[0].kind, HubProfileKind::ManualUrl);
+        assert!(!legacy_loaded.profiles[0].use_ssh_tunnel);
+
+        // Remote SSH tunnel metadata persists cleanly
+        let mut ssh_cfg = legacy_loaded;
+        let ssh_prof = upsert_profile_with_meta(
+            &mut ssh_cfg,
+            None,
+            "Ubuntu SSH".into(),
+            "http://127.0.0.1:4318".into(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::RemoteSsh),
+                wsl_distro: Some(None),
+                ssh_target: Some(Some("tsien@192.168.1.116".into())),
+                ssh_remote_port: Some(Some(4318)),
+                use_ssh_tunnel: Some(true),
+            },
+        )
+        .unwrap();
+        save_config(&dir, &ssh_cfg).unwrap();
+        let reloaded_ssh = load_config(&dir);
+        let found = reloaded_ssh.profiles.iter().find(|p| p.id == ssh_prof.id).unwrap();
+        assert_eq!(found.kind, HubProfileKind::RemoteSsh);
+        assert_eq!(found.ssh_target.as_deref(), Some("tsien@192.168.1.116"));
+        assert!(found.use_ssh_tunnel);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

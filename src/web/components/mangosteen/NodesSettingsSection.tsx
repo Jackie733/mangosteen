@@ -1,7 +1,17 @@
-import { useState } from "react";
-import { Check, Copy, KeyRound, Plus, Server, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, Copy, Download, KeyRound, Plus, RotateCcw, Server, Terminal, Trash2, Zap } from "lucide-react";
 import { api, type NodeSummary } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import {
+  detectDesktopEnvironment,
+  isLoopbackHubUrl,
+  listDesktopProfiles,
+  provisionDesktopSshNode,
+  provisionDesktopWslNode,
+  subscribeDesktopProvisionLogs,
+  type DesktopEnvironmentInfo,
+  type DesktopHubProfile,
+} from "../../lib/desktopBridge.ts";
 import { queryClient, qk } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
@@ -9,6 +19,8 @@ import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
+import { SimpleSelect } from "../ui/select.tsx";
+import { useDesktopRuntimeInfo } from "./DesktopTitlebar.tsx";
 
 function formatLastSeen(ts: number | null): string {
   if (!ts) return "从未连接";
@@ -21,14 +33,99 @@ function formatLastSeen(ts: number | null): string {
   return `${Math.floor(hrs / 24)} 天前`;
 }
 
+function sanitizeNodeId(raw: string, fallback: string): string {
+  const clean = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  return clean && /^[a-z0-9]/.test(clean) ? clean : fallback;
+}
+
+function uniqueNodeId(base: string, existing: NodeSummary[]): string {
+  const taken = new Set(existing.map((n) => n.id));
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 50; i++) {
+    const candidate = `${base.slice(0, 24)}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${base.slice(0, 20)}-${Date.now().toString(36).slice(-4)}`;
+}
+
+function extractHubUrlFromCommand(command: string): string | null {
+  const match = /\bmgs\s+node\s+connect\s+(\S+)/.exec(command);
+  return match?.[1] ?? null;
+}
+
+function isLocalOnlyCallbackUrl(rawUrl: string | null | undefined): boolean {
+  if (!rawUrl) return false;
+  if (isLoopbackHubUrl(rawUrl)) return true;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "0.0.0.0" || host.startsWith("127.");
+  } catch {
+    return false;
+  }
+}
+
 export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
   const showToast = useUiStore((s) => s.showToast);
+  const { isDesktop, info: desktopInfo } = useDesktopRuntimeInfo();
   const [newNodeId, setNewNodeId] = useState("");
   const [newNodeName, setNewNodeName] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [issuedCommand, setIssuedCommand] = useState<{ nodeId: string; nodeName: string; command: string } | null>(null);
   const [copied, setCopied] = useState(false);
+
+  // Desktop 1-click node provisioning state
+  const [envInfo, setEnvInfo] = useState<DesktopEnvironmentInfo | null>(null);
+  const [activeDesktopProfile, setActiveDesktopProfile] = useState<DesktopHubProfile | null>(null);
+  const [selectedWslDistro, setSelectedWslDistro] = useState("");
+  const [sshHostInput, setSshHostInput] = useState("");
+  const [provisionHubUrl, setProvisionHubUrl] = useState("");
+  const [provisioningMode, setProvisioningMode] = useState<"wsl" | "ssh" | null>(null);
+  const [provisionLogs, setProvisionLogs] = useState<string[]>([]);
+
+  const localHubVersion = nodes.find((n) => n.isLocal)?.version ?? null;
+  const activeIsTunneledSsh = Boolean(
+    activeDesktopProfile?.kind === "remote_ssh" && activeDesktopProfile?.useSshTunnel,
+  );
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let cancelled = false;
+    void Promise.all([detectDesktopEnvironment(), listDesktopProfiles()]).then(([env, profs]) => {
+      if (cancelled) return;
+      if (env) {
+        setEnvInfo(env);
+        if (env.wslDistros.length > 0) {
+          setSelectedWslDistro((prev) => prev || env.wslDistros[0]!);
+        }
+      }
+      const active = profs.find((p) => p.isActive) ?? null;
+      setActiveDesktopProfile(active);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isDesktop]);
+
+  useEffect(() => {
+    // Only prefill a non-loopback Hub URL so remote SSH/WSL nodes never default to 127.0.0.1.
+    if (!provisionHubUrl && desktopInfo?.activeHubUrl && !isLocalOnlyCallbackUrl(desktopInfo.activeHubUrl)) {
+      setProvisionHubUrl(desktopInfo.activeHubUrl);
+    }
+  }, [desktopInfo?.activeHubUrl, provisionHubUrl]);
+
+  useEffect(() => {
+    if (!provisioningMode) return;
+    return subscribeDesktopProvisionLogs((ev) => {
+      if (ev.line) {
+        setProvisionLogs((prev) => [...prev.slice(-80), ev.line]);
+      }
+    });
+  }, [provisioningMode]);
 
   const handleAddNode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -51,6 +148,125 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
       showToast(err instanceof Error ? err.message : "创建节点失败", "error");
     } finally {
       setAdding(false);
+    }
+  };
+
+  const resolveCallbackHubUrl = (opts: { allowLoopback: boolean; connectCommand?: string }): string | null => {
+    const explicit = provisionHubUrl.trim();
+    if (explicit) {
+      if (!opts.allowLoopback && isLocalOnlyCallbackUrl(explicit)) return null;
+      return explicit;
+    }
+    const candidates = [
+      desktopInfo?.activeHubUrl ?? "",
+      opts.connectCommand ? extractHubUrlFromCommand(opts.connectCommand) ?? "" : "",
+      window.location.origin,
+    ].filter(Boolean);
+    for (const candidate of candidates) {
+      if (!isLocalOnlyCallbackUrl(candidate)) return candidate;
+    }
+    if (opts.allowLoopback && !activeIsTunneledSsh) {
+      return candidates[0] ?? null;
+    }
+    return null;
+  };
+
+  const handleOneClickWslNode = async () => {
+    const distro = selectedWslDistro.trim();
+    if (!distro || provisioningMode) return;
+    const precheckUrl = resolveCallbackHubUrl({ allowLoopback: !activeIsTunneledSsh });
+    if (!precheckUrl) {
+      showToast("当前通过 SSH 隧道连接远程 Hub，请先在上方填写节点可直连的主控 Hub 局域网/Tailscale 地址", "warning");
+      return;
+    }
+    setProvisioningMode("wsl");
+    setProvisionLogs([]);
+    try {
+      const nodeId = uniqueNodeId(sanitizeNodeId(`wsl-${distro}`, "wsl"), nodes);
+      const created = await api.createNode({ id: nodeId, name: `WSL (${distro})` });
+      const hubUrl = resolveCallbackHubUrl({
+        allowLoopback: !activeIsTunneledSsh,
+        connectCommand: created.connectCommand,
+      });
+      if (!hubUrl) {
+        throw new Error("未找到可用的主控 Hub 回连地址，请手动填写非回环地址");
+      }
+      await provisionDesktopWslNode({
+        distro,
+        hubUrl,
+        nodeId: created.node?.id ?? nodeId,
+        token: created.token,
+      });
+      await queryClient.invalidateQueries({ queryKey: qk.hub });
+      showToast(`已自动接入 WSL2 节点：${distro}`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `WSL2 节点接入失败：${String(err)}`, "error");
+    } finally {
+      setProvisioningMode(null);
+    }
+  };
+
+  const handleOneClickSshNode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const sshTarget = sshHostInput.trim();
+    if (!sshTarget || provisioningMode) return;
+    const precheckUrl = resolveCallbackHubUrl({ allowLoopback: false });
+    if (!precheckUrl) {
+      showToast("远端 SSH 节点不能回连 127.0.0.1 / localhost，请先在上方填写主控 Hub 的局域网或 Tailscale 地址", "warning");
+      return;
+    }
+    setProvisioningMode("ssh");
+    setProvisionLogs([]);
+    try {
+      const hostLabel = sshTarget.split("@").pop() || sshTarget;
+      const nodeId = uniqueNodeId(sanitizeNodeId(hostLabel, "ssh-node"), nodes);
+      const created = await api.createNode({ id: nodeId, name: hostLabel });
+      const hubUrl = resolveCallbackHubUrl({
+        allowLoopback: false,
+        connectCommand: created.connectCommand,
+      });
+      if (!hubUrl) {
+        throw new Error("远端 SSH 节点必须使用非回环的主控 Hub 地址");
+      }
+      await provisionDesktopSshNode({
+        sshTarget,
+        hubUrl,
+        nodeId: created.node?.id ?? nodeId,
+        token: created.token,
+      });
+      setSshHostInput("");
+      await queryClient.invalidateQueries({ queryKey: qk.hub });
+      showToast(`已通过 SSH 自动接入节点：${hostLabel}`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `SSH 节点接入失败：${String(err)}`, "error");
+    } finally {
+      setProvisioningMode(null);
+    }
+  };
+
+  const handleRestartNode = async (node: NodeSummary) => {
+    setBusyId(node.id);
+    try {
+      await api.restartNode(node.id);
+      showToast(`已向节点「${node.name}」下发重启指令，稍后将自动重连`, "info");
+      setTimeout(() => void queryClient.invalidateQueries({ queryKey: qk.hub }), 2_500);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重启节点失败", "error");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUpgradeNode = async (node: NodeSummary) => {
+    setBusyId(node.id);
+    try {
+      const res = await api.upgradeNode(node.id);
+      showToast(res.message || `已触发节点「${node.name}」更新并重启`, "info");
+      setTimeout(() => void queryClient.invalidateQueries({ queryKey: qk.hub }), 3_500);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "更新节点失败", "error");
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -98,78 +314,226 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
     }
   };
 
+  const canOneClickWsl = Boolean(isDesktop && envInfo?.platform === "windows" && envInfo.wslDistros.length > 0);
+  const canOneClickSsh = Boolean(isDesktop && envInfo?.sshAvailable);
+
   return (
     <div className="flex flex-col gap-5 text-sm" data-testid="nodes-settings-section">
       <div className="flex flex-col gap-1">
         <div className="font-medium text-foreground">执行设备节点</div>
         <p className="text-xs text-muted-foreground">
-          本机作为常驻主控 Hub，其他设备（如 Windows WSL）运行无头 <code className="font-mono">mgs node</code>{" "}
-          主动出站连接即可统一纳管项目、终端与飞书调度。
+          本机作为常驻主控 Hub，其他设备（如 Windows WSL2、Linux 服务器或另一台 Mac）运行无头{" "}
+          <code className="font-mono">mgs node</code> 主动出站连接即可统一纳管项目、终端与飞书调度。
         </p>
       </div>
 
       <div className="divide-y divide-border rounded-xl border border-border">
-        {nodes.map((node) => (
-          <div
-            key={node.id}
-            data-testid={`node-row-${node.id}`}
-            className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
-          >
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <span
-                  aria-hidden="true"
-                  className={`size-2 shrink-0 rounded-full ${node.online ? "bg-success" : "bg-muted-foreground/45"}`}
-                />
-                <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-                <span className="truncate font-medium text-foreground">{node.name}</span>
-                {node.isLocal ? (
-                  <Badge size="sm" variant="secondary">本机主控</Badge>
-                ) : (
-                  <Badge size="sm" variant={node.online ? "success" : "outline"}>
-                    {node.online ? "在线" : "离线"}
-                  </Badge>
-                )}
+        {nodes.map((node) => {
+          const versionMismatch = Boolean(
+            !node.isLocal && node.online && localHubVersion && node.version && node.version !== localHubVersion,
+          );
+          return (
+            <div
+              key={node.id}
+              data-testid={`node-row-${node.id}`}
+              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    aria-hidden="true"
+                    className={`size-2 shrink-0 rounded-full ${node.online ? "bg-success" : "bg-muted-foreground/45"}`}
+                  />
+                  <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="truncate font-medium text-foreground">{node.name}</span>
+                  {node.isLocal ? (
+                    <Badge size="sm" variant="secondary">本机主控</Badge>
+                  ) : (
+                    <Badge size="sm" variant={node.online ? "success" : "outline"}>
+                      {node.online ? "在线" : "离线"}
+                    </Badge>
+                  )}
+                  {versionMismatch && (
+                    <Badge size="sm" variant="warning">版本不一致</Badge>
+                  )}
+                </div>
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
+                  <span>id: {node.id}</span>
+                  <span>{node.projectCount} 个项目</span>
+                  {node.platform && <span>{node.platform}{node.arch ? `/${node.arch}` : ""}</span>}
+                  {node.version && <span>v{node.version}</span>}
+                  {!node.isLocal && !node.online && <span>{formatLastSeen(node.lastSeenAt)}</span>}
+                </div>
               </div>
-              <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 font-mono text-xs text-muted-foreground">
-                <span>id: {node.id}</span>
-                <span>{node.projectCount} 个项目</span>
-                {node.platform && <span>{node.platform}{node.arch ? `/${node.arch}` : ""}</span>}
-                {node.version && <span>v{node.version}</span>}
-                {!node.isLocal && !node.online && <span>{formatLastSeen(node.lastSeenAt)}</span>}
-              </div>
-            </div>
 
-            {!node.isLocal && (
-              <div className="flex shrink-0 items-center gap-1.5">
+              {!node.isLocal && (
+                <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                  {node.online && (
+                    <>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={versionMismatch ? "default" : "outline"}
+                        disabled={busyId === node.id}
+                        data-testid={`node-upgrade-btn-${node.id}`}
+                        onClick={() => void handleUpgradeNode(node)}
+                      >
+                        <Download aria-hidden="true" className="size-3" />
+                        <span>更新</span>
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={busyId === node.id}
+                        data-testid={`node-restart-btn-${node.id}`}
+                        onClick={() => void handleRestartNode(node)}
+                      >
+                        <RotateCcw aria-hidden="true" className="size-3" />
+                        <span>重启</span>
+                      </Button>
+                    </>
+                  )}
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={busyId === node.id}
+                    data-testid={`node-rotate-btn-${node.id}`}
+                    onClick={() => void handleRotateToken(node)}
+                  >
+                    <KeyRound aria-hidden="true" className="size-3" />
+                    <span>重置令牌</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={busyId === node.id}
+                    data-testid={`node-delete-btn-${node.id}`}
+                    className="text-destructive hover:text-destructive"
+                    onClick={() => void handleDeleteNode(node)}
+                  >
+                    <Trash2 aria-hidden="true" className="size-3" />
+                    <span>移除</span>
+                  </Button>
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Desktop One-Click Node Provisioning (WSL2 + SSH) */}
+      {(canOneClickWsl || canOneClickSsh) && (
+        <div
+          className="flex flex-col gap-3 rounded-xl border border-brand/25 bg-brand-soft/30 p-4"
+          data-testid="desktop-oneclick-node-card"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
+              <Zap aria-hidden="true" className="size-3.5 text-brand" />
+              <span>桌面端一键接入执行节点（免复制命令）</span>
+            </div>
+            <Badge size="sm" variant="secondary">自动安装并保活</Badge>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <Label htmlFor="node-provision-hub-url" className="text-xs text-muted-foreground">
+              节点回连的主控 Hub 地址（供目标机器访问）
+            </Label>
+            <Input
+              id="node-provision-hub-url"
+              size="sm"
+              value={provisionHubUrl}
+              onChange={(e) => setProvisionHubUrl(e.target.value)}
+              placeholder="例如: http://192.168.1.116:4318"
+              className="font-mono text-xs"
+            />
+          </div>
+
+          {canOneClickWsl && envInfo && (
+            <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background/80 p-3">
+              <div className="min-w-44 flex-1">
+                <Label htmlFor="oneclick-wsl-distro" className="mb-1 block text-xs text-muted-foreground">
+                  本机 WSL2 发行版（接入后自动绑定编辑器映射）
+                </Label>
+                <SimpleSelect
+                  id="oneclick-wsl-distro"
+                  size="sm"
+                  value={selectedWslDistro}
+                  onValueChange={(v) => setSelectedWslDistro(v)}
+                  options={envInfo.wslDistros.map((d) => ({ value: d, label: d }))}
+                />
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                data-testid="oneclick-wsl-node-btn"
+                disabled={Boolean(provisioningMode) || !selectedWslDistro}
+                loading={provisioningMode === "wsl"}
+                onClick={() => void handleOneClickWslNode()}
+              >
+                <Terminal aria-hidden="true" className="size-3.5" />
+                <span>一键接入本机 WSL2</span>
+              </Button>
+            </div>
+          )}
+
+          {canOneClickSsh && envInfo && (
+            <form
+              onSubmit={(e) => void handleOneClickSshNode(e)}
+              className="flex flex-col gap-2 rounded-lg border border-border bg-background/80 p-3"
+            >
+              <Label htmlFor="oneclick-ssh-host" className="text-xs text-muted-foreground">
+                通过 SSH 一键部署远端 Linux / Mac 执行节点
+              </Label>
+              {envInfo.sshHosts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-muted-foreground">~/.ssh/config：</span>
+                  {envInfo.sshHosts.slice(0, 6).map((host) => (
+                    <button
+                      key={host}
+                      type="button"
+                      onClick={() => setSshHostInput(host)}
+                      className="cursor-pointer rounded-full border border-border bg-surface px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-brand hover:text-brand"
+                    >
+                      {host}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center gap-2">
+                <Input
+                  id="oneclick-ssh-host"
+                  size="sm"
+                  value={sshHostInput}
+                  onChange={(e) => setSshHostInput(e.target.value)}
+                  placeholder="例如: user@192.168.1.50 或 mac-studio"
+                  className="flex-1 font-mono text-xs"
+                />
                 <Button
-                  type="button"
-                  size="xs"
+                  type="submit"
+                  size="sm"
                   variant="outline"
-                  disabled={busyId === node.id}
-                  data-testid={`node-rotate-btn-${node.id}`}
-                  onClick={() => void handleRotateToken(node)}
+                  data-testid="oneclick-ssh-node-btn"
+                  disabled={Boolean(provisioningMode) || !sshHostInput.trim()}
+                  loading={provisioningMode === "ssh"}
                 >
-                  <KeyRound aria-hidden="true" className="size-3" />
-                  <span>重置令牌</span>
-                </Button>
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  disabled={busyId === node.id}
-                  data-testid={`node-delete-btn-${node.id}`}
-                  className="text-destructive hover:text-destructive"
-                  onClick={() => void handleDeleteNode(node)}
-                >
-                  <Trash2 aria-hidden="true" className="size-3" />
-                  <span>移除</span>
+                  <Zap aria-hidden="true" className="size-3.5" />
+                  <span>SSH 一键接入</span>
                 </Button>
               </div>
-            )}
-          </div>
-        ))}
-      </div>
+            </form>
+          )}
+
+          {provisionLogs.length > 0 && (
+            <pre className="max-h-32 overflow-auto rounded-lg border border-border bg-surface p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
+              {provisionLogs.join("\n")}
+            </pre>
+          )}
+        </div>
+      )}
 
       {issuedCommand && (
         <Alert variant="info" data-testid="node-connect-command-alert">
@@ -198,7 +562,7 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
         className="flex flex-col gap-3 rounded-xl border border-border bg-muted/30 p-4"
         data-testid="add-node-form"
       >
-        <div className="text-xs font-medium text-foreground">添加远端执行节点</div>
+        <div className="text-xs font-medium text-foreground">手动生成远端节点接入命令</div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="new-node-id" className="text-xs">

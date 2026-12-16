@@ -221,6 +221,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
   const handleApi = createHubApiHandler({
     defaultRoot,
     hubMode: true,
+    runtimeRole: "node",
     executor,
     reloadWebBundle: async () => ({ reloaded: false }),
     broadcastUi,

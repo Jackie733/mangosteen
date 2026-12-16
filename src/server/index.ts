@@ -414,6 +414,9 @@ export async function startMangosteenServer(options: {
     onStatusChange: () => broadcastUi({ type: "channel.updated", channel: "feishu", at: Date.now() }),
   }) : undefined;
 
+  let actualBoundPort = options.port ?? 0;
+  let shutdownSelfHandle: (() => void) | undefined;
+
   const handleApi = createHubApiHandler({
     feishu,
     nodeTunnel,
@@ -421,6 +424,8 @@ export async function startMangosteenServer(options: {
     hubDir,
     defaultRoot,
     hubMode,
+    getBindTarget: () => ({ hostname, port: actualBoundPort }),
+    shutdownSelf: () => shutdownSelfHandle?.(),
     executor,
     reloadWebBundle: webAssets.reloadWebBundle,
     broadcastUi,
@@ -729,6 +734,7 @@ export async function startMangosteenServer(options: {
   });
 
   const actualPort = server.port ?? 0;
+  actualBoundPort = actualPort;
   const serverUrl = hubBindUrl(hostname, actualPort);
   const info: ServerRuntimeInfo = {
     pid: process.pid,
@@ -795,7 +801,7 @@ export async function startMangosteenServer(options: {
 
   void feishu?.start();
 
-  return {
+  const serverHandle: MangosteenServerHandle = {
     port: actualPort,
     url: serverUrl,
     root: defaultRoot,
@@ -827,4 +833,6 @@ export async function startMangosteenServer(options: {
       void server.stop(true);
     },
   };
+  shutdownSelfHandle = () => serverHandle.stop();
+  return serverHandle;
 }

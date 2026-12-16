@@ -2,11 +2,14 @@ import { useEffect, useState } from "react";
 import {
   Bell,
   Cpu,
+  Download,
   FolderGit2,
   FolderPlus,
   Globe,
   MessageCircle,
   Moon,
+  RefreshCw,
+  RotateCcw,
   Send,
   Server,
   Settings,
@@ -18,8 +21,13 @@ import {
 import type { OutputLanguage } from "../../../core/types.ts";
 import { areModelVisibilityConfigsEqual, normalizeModelVisibilityConfig } from "../../../hub/model_visibility.ts";
 import type { HubModelVisibilityConfig, HubNotificationsConfig } from "../../../hub/types.ts";
-import { api } from "../../api.ts";
-import { openDesktopLauncher } from "../../lib/desktopBridge.ts";
+import { api, type HubUpdateCheckResponse, type HubVersionInfoResponse } from "../../api.ts";
+import {
+  checkDesktopAppUpdate,
+  openDesktopExternalUrl,
+  openDesktopLauncher,
+  type DesktopUpdateCheckResult,
+} from "../../lib/desktopBridge.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
 import { useDesktopRuntimeInfo } from "./DesktopTitlebar.tsx";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
@@ -63,6 +71,12 @@ export function GlobalSettingsModal() {
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
   const [allowRemoteTerminal, setAllowRemoteTerminal] = useState(false);
   const [testingWebhook, setTestingWebhook] = useState(false);
+  const [hubVersionInfo, setHubVersionInfo] = useState<HubVersionInfoResponse | null>(null);
+  const [updateCheck, setUpdateCheck] = useState<HubUpdateCheckResponse | null>(null);
+  const [desktopUpdateCheck, setDesktopUpdateCheck] = useState<DesktopUpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [restartingHub, setRestartingHub] = useState(false);
+  const [upgradingHub, setUpgradingHub] = useState(false);
   const [saving, setSaving] = useState(false);
   const [feishuDirty, setFeishuDirty] = useState(false);
   const [refreshingCli, setRefreshingCli] = useState(false);
@@ -112,6 +126,122 @@ export function GlobalSettingsModal() {
       setOutputLanguage(hub.outputLanguage);
     }
   }, [hub?.outputLanguage, open]);
+
+  useEffect(() => {
+    if (!open || section !== "general" || !hub?.hubMode) return;
+    let cancelled = false;
+    void api
+      .hubVersion()
+      .then((v) => {
+        if (!cancelled) setHubVersionInfo(v);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, section, hub?.hubMode]);
+
+  const readCurrentHealthPid = async (): Promise<number | null> => {
+    try {
+      const res = await fetch("/api/health", { cache: "no-store" });
+      if (!res.ok) return null;
+      const body = (await res.json()) as { ok?: boolean; serverPid?: number };
+      return body.ok && typeof body.serverPid === "number" ? body.serverPid : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const waitForHubBackAndReload = async (previousPid: number | null): Promise<boolean> => {
+    const deadline = Date.now() + 25_000;
+    let observedDown = false;
+    await new Promise((r) => setTimeout(r, 800));
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (res.ok) {
+          const body = (await res.json()) as { ok?: boolean; serverPid?: number };
+          const nextPid = typeof body.serverPid === "number" ? body.serverPid : null;
+          const pidChanged =
+            previousPid !== null && nextPid !== null
+              ? nextPid !== previousPid
+              : observedDown;
+          if (body.ok && pidChanged) {
+            window.location.reload();
+            return true;
+          }
+        } else {
+          observedDown = true;
+        }
+      } catch {
+        observedDown = true;
+      }
+      await new Promise((r) => setTimeout(r, 700));
+    }
+    showToast("未检测到新 Hub 进程上线，请检查服务日志或稍后手动刷新", "warning");
+    return false;
+  };
+
+  const handleCheckHubUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const [res, desktopRes] = await Promise.all([
+        api.checkHubUpdate(),
+        isDesktop ? checkDesktopAppUpdate() : Promise.resolve(null),
+      ]);
+      setUpdateCheck(res);
+      if (desktopRes) setDesktopUpdateCheck(desktopRes);
+      if (res.error) {
+        showToast(res.error, "warning");
+      } else if (res.updateAvailable && desktopRes?.updateAvailable) {
+        showToast(`发现新版本：Hub v${res.latestVersion ?? ""} 与 Desktop v${desktopRes.latestVersion ?? ""}`, "info");
+      } else if (res.updateAvailable) {
+        showToast(`发现新版本 Hub v${res.latestVersion ?? ""}`, "info");
+      } else if (desktopRes?.updateAvailable) {
+        showToast(`发现新版本 Desktop v${desktopRes.latestVersion ?? ""}`, "info");
+      } else {
+        showToast("当前版本已是最新", "success");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "检查更新失败", "error");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleRestartHub = async () => {
+    setRestartingHub(true);
+    try {
+      const beforePid = await readCurrentHealthPid();
+      const res = await api.restartHub();
+      const prevPid = typeof res.previousPid === "number" ? res.previousPid : beforePid;
+      showToast("正在重启 Hub 服务，新进程就绪后将自动刷新…", "info");
+      await waitForHubBackAndReload(prevPid);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "重启 Hub 失败", "error");
+    } finally {
+      setRestartingHub(false);
+    }
+  };
+
+  const handleUpgradeHub = async () => {
+    setUpgradingHub(true);
+    try {
+      const beforePid = await readCurrentHealthPid();
+      const res = await api.upgradeHub();
+      if (!res.restarting) {
+        showToast(res.message || "当前已是最新版本", "success");
+        return;
+      }
+      const prevPid = typeof res.previousPid === "number" ? res.previousPid : beforePid;
+      showToast(res.message || "正在更新并重启 Hub…", "info");
+      await waitForHubBackAndReload(prevPid);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "升级 Hub 失败", "error");
+    } finally {
+      setUpgradingHub(false);
+    }
+  };
 
   useEffect(() => {
     if (!open || !hub) return;
@@ -517,6 +647,102 @@ export function GlobalSettingsModal() {
               className="shrink-0"
             />
           </section>
+
+          {/* Hub Version, Restart & Self-Upgrade (Hub mode only) */}
+          {hub?.hubMode && (
+          <section className="flex flex-col gap-2.5 pt-3" data-testid="global-hub-version-section">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <Server aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                <span className="font-medium text-foreground text-sm">服务版本与更新</span>
+                {hubVersionInfo && (
+                  <Badge size="sm" variant="outline" className="font-mono font-normal" data-testid="hub-version-badge">
+                    Hub v{hubVersionInfo.version}
+                    {hubVersionInfo.commit ? ` (${hubVersionInfo.commit.slice(0, 7)})` : ""}
+                  </Badge>
+                )}
+                {hubVersionInfo && (
+                  <Badge size="sm" variant="secondary" className="font-normal">
+                    {hubVersionInfo.installMode === "binary" ? "独立二进制" : "源码模式"}
+                  </Badge>
+                )}
+                {isDesktop && desktopInfo?.version && (
+                  <Badge size="sm" variant="outline" className="font-mono font-normal">
+                    Desktop v{desktopInfo.version}
+                  </Badge>
+                )}
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="hub-check-update-btn"
+                  disabled={checkingUpdate || restartingHub || upgradingHub}
+                  loading={checkingUpdate}
+                  onClick={() => void handleCheckHubUpdate()}
+                >
+                  <RefreshCw aria-hidden="true" className="size-3" />
+                  <span>检查更新</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant={updateCheck?.updateAvailable ? "default" : "outline"}
+                  data-testid="hub-upgrade-btn"
+                  disabled={checkingUpdate || restartingHub || upgradingHub}
+                  loading={upgradingHub}
+                  onClick={() => void handleUpgradeHub()}
+                >
+                  <Download aria-hidden="true" className="size-3" />
+                  <span>{updateCheck?.updateAvailable ? `升级至 v${updateCheck.latestVersion}` : "更新并重启"}</span>
+                </Button>
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="hub-restart-btn"
+                  disabled={checkingUpdate || restartingHub || upgradingHub}
+                  loading={restartingHub}
+                  onClick={() => void handleRestartHub()}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3" />
+                  <span>重启 Hub</span>
+                </Button>
+              </div>
+            </div>
+            {updateCheck?.updateAvailable && (
+              <div className="text-xs text-muted-foreground">
+                发现新版本 <span className="font-mono font-medium text-foreground">v{updateCheck.latestVersion}</span>
+                {updateCheck.latestCommit ? ` (${updateCheck.latestCommit.slice(0, 7)})` : ""}，点击「升级」将自动更新并重启服务。
+              </div>
+            )}
+            {desktopUpdateCheck?.updateAvailable && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs">
+                <span className="text-muted-foreground">
+                  发现新版桌面端{" "}
+                  <span className="font-mono font-medium text-foreground">v{desktopUpdateCheck.latestVersion}</span>
+                  （当前 v{desktopUpdateCheck.currentVersion}）
+                </span>
+                {(desktopUpdateCheck.downloadUrl || desktopUpdateCheck.releaseUrl) && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() =>
+                      void openDesktopExternalUrl(
+                        (desktopUpdateCheck.downloadUrl || desktopUpdateCheck.releaseUrl)!,
+                      )
+                    }
+                  >
+                    <Download aria-hidden="true" className="size-3" />
+                    <span>下载安装包</span>
+                  </Button>
+                )}
+              </div>
+            )}
+          </section>
+          )}
         </div>
       )}
 

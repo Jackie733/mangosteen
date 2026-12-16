@@ -6,7 +6,7 @@ import { readDaemonInfo } from "../hub/registry.ts";
 import { isDaemonHealthy } from "./daemon.ts";
 
 const STEP_TIMEOUT = 10_000;
-const CLI_ENTRY = path.resolve(import.meta.dir, "./index.ts");
+import { buildSelfSpawnArgs } from "../core/runtime_binary.ts";
 
 export interface DeploymentCheckItem {
   label: string;
@@ -152,7 +152,8 @@ export async function runDeploymentCheck(options: {
   await check("WS /ws handshake", () => checkWebSocket(base));
   if (options.root) {
     await check(`CLI mgs tasks --json (${options.root})`, async () => {
-      const out = execFileSync(process.execPath, ["run", CLI_ENTRY, "tasks", "--root", options.root!, "--json"], {
+      const selfSpawn = buildSelfSpawnArgs(["tasks", "--root", options.root!, "--json"]);
+      const out = execFileSync(selfSpawn.cmd, selfSpawn.args, {
         encoding: "utf8",
         timeout: STEP_TIMEOUT,
       });

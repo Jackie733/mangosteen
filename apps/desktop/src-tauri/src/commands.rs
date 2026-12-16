@@ -6,7 +6,16 @@ use crate::editors::{
     launch_in_terminal, EditorEnvironmentInfo, OpenInEditorRequest,
 };
 use crate::keychain::{delete_hub_password, has_hub_password, load_hub_password, store_hub_password};
-use crate::profiles::{delete_profile, normalize_hub_url, save_config, upsert_profile, HubProfile};
+use crate::profiles::{
+    delete_profile, normalize_hub_url, save_config, upsert_profile, upsert_profile_with_meta,
+    HubProfile, HubProfileKind, ProfileMetadataPatch,
+};
+use crate::provisioner::{
+    check_desktop_update, detect_environment, is_loopback_hub_url, provision_local_mac_hub,
+    provision_ssh_hub, provision_ssh_node, provision_wsl_hub, provision_wsl_node,
+    validate_ssh_target, validate_wsl_distro_name, wait_for_hub_reachable,
+    DesktopEnvironmentInfo, DesktopUpdateCheckResult, ProvisionResult,
+};
 use crate::tray::{refresh_tray_menu, show_main_window, update_tray_badge};
 use crate::windows::{
     hide_quickbar, hide_tray_popover, register_quickbar_shortcut, show_quickbar, toggle_quickbar,
@@ -18,7 +27,7 @@ use serde_json::Value;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
@@ -29,6 +38,11 @@ pub struct HubProfileView {
     pub id: String,
     pub name: String,
     pub url: String,
+    pub kind: HubProfileKind,
+    pub wsl_distro: Option<String>,
+    pub ssh_target: Option<String>,
+    pub ssh_remote_port: Option<u16>,
+    pub use_ssh_tunnel: bool,
     pub has_password: bool,
     pub is_active: bool,
     pub created_at: u64,
@@ -149,6 +163,11 @@ fn build_profile_views(state: &DesktopAppState) -> Vec<HubProfileView> {
             id: p.id.clone(),
             name: p.name.clone(),
             url: p.url.clone(),
+            kind: p.kind.clone(),
+            wsl_distro: p.wsl_distro.clone(),
+            ssh_target: p.ssh_target.clone(),
+            ssh_remote_port: p.ssh_remote_port,
+            use_ssh_tunnel: p.use_ssh_tunnel,
             has_password: has_hub_password(&state.config_dir, &p.id),
             is_active: cfg.active_profile_id.as_deref() == Some(p.id.as_str()),
             created_at: p.created_at,
@@ -157,7 +176,33 @@ fn build_profile_views(state: &DesktopAppState) -> Vec<HubProfileView> {
         .collect()
 }
 
-pub async fn sync_bridge_to_active_profile(app: &AppHandle, state: &DesktopAppState) -> Option<HubProfile> {
+pub async fn resolve_effective_profile_url(
+    state: &DesktopAppState,
+    profile: &HubProfile,
+) -> Result<String, String> {
+    if profile.kind == HubProfileKind::RemoteSsh && profile.use_ssh_tunnel {
+        let Some(ssh_target) = profile.ssh_target.clone() else {
+            return Err("该 SSH 隧道配置缺少 SSH 主机信息".to_string());
+        };
+        let remote_port = profile.ssh_remote_port.unwrap_or(4318);
+        let tunnel_mgr = state.ssh_tunnel.clone();
+        let profile_id = profile.id.clone();
+        // Always delegate to ensure_tunnel() so changes in ssh_target or remote_port
+        // tear down stale listeners instead of reusing by profile_id alone.
+        return tauri::async_runtime::spawn_blocking(move || {
+            tunnel_mgr.ensure_tunnel(&profile_id, &ssh_target, remote_port)
+        })
+        .await
+        .map_err(|e| format!("SSH 隧道任务异常: {e}"))?;
+    }
+    state.ssh_tunnel.stop_active();
+    Ok(profile.url.clone())
+}
+
+pub async fn sync_bridge_to_active_profile(
+    app: &AppHandle,
+    state: &DesktopAppState,
+) -> Result<Option<HubProfile>, String> {
     let active = {
         let cfg = state.config.lock().unwrap();
         cfg.active_profile_id
@@ -166,18 +211,35 @@ pub async fn sync_bridge_to_active_profile(app: &AppHandle, state: &DesktopAppSt
             .cloned()
     };
 
-    let target = active.as_ref().map(|p| BridgeTarget {
-        profile_id: p.id.clone(),
-        profile_name: p.name.clone(),
-        base_url: p.url.clone(),
-        bearer_token: load_hub_password(&state.config_dir, &p.id),
-    });
+    let target_res: Result<Option<BridgeTarget>, String> = if let Some(p) = active.as_ref() {
+        match resolve_effective_profile_url(state, p).await {
+            Ok(effective_url) => Ok(Some(BridgeTarget {
+                profile_id: p.id.clone(),
+                profile_name: p.name.clone(),
+                base_url: effective_url,
+                bearer_token: load_hub_password(&state.config_dir, &p.id),
+            })),
+            Err(err) => {
+                // Fail closed: disconnect the bridge completely so bearer credentials
+                // and requests can never leak to an unrelated local loopback listener.
+                state.bridge.set_target(None).await;
+                state.bump_watcher_generation();
+                let cfg_clone = state.config.lock().unwrap().clone();
+                refresh_tray_menu(app, &cfg_clone);
+                return Err(err);
+            }
+        }
+    } else {
+        state.ssh_tunnel.stop_active();
+        Ok(None)
+    };
 
+    let target = target_res?;
     state.bridge.set_target(target).await;
     state.bump_watcher_generation();
     let cfg_clone = state.config.lock().unwrap().clone();
     refresh_tray_menu(app, &cfg_clone);
-    active
+    Ok(active)
 }
 
 fn is_bundled_tauri_url(url: &Url) -> bool {
@@ -196,6 +258,19 @@ fn require_bundled_origin(window: &WebviewWindow) -> Result<(), String> {
         return Err("安全限制：仅应用内置页面可调用此敏感桌面命令".to_string());
     }
     Ok(())
+}
+
+fn require_trusted_desktop_origin(
+    window: &WebviewWindow,
+    state: &DesktopAppState,
+) -> Result<(), String> {
+    let url = window
+        .url()
+        .map_err(|_| "无法验证当前窗口来源".to_string())?;
+    if is_bundled_tauri_url(&url) || same_url_origin(url.as_str(), &state.bridge_url) {
+        return Ok(());
+    }
+    Err("安全限制：仅 Mangosteen 桌面端受信任页面可调用此命令".to_string())
 }
 
 fn same_url_origin(a: &str, b: &str) -> bool {
@@ -282,7 +357,7 @@ pub async fn desktop_save_profile(
         delete_hub_password(&state.config_dir, &saved.id)?;
     }
 
-    sync_bridge_to_active_profile(&app, &state).await;
+    sync_bridge_to_active_profile(&app, &state).await?;
     Ok(build_profile_views(&state))
 }
 
@@ -300,7 +375,7 @@ pub async fn desktop_delete_profile(
         save_config(&state.config_dir, &cfg)?;
     }
     let _ = delete_hub_password(&state.config_dir, &id);
-    sync_bridge_to_active_profile(&app, &state).await;
+    let _ = sync_bridge_to_active_profile(&app, &state).await;
     Ok(build_profile_views(&state))
 }
 
@@ -311,16 +386,28 @@ pub async fn desktop_switch_profile(
     id: String,
     navigate: Option<bool>,
 ) -> Result<DesktopInfo, String> {
-    {
+    let previous_active = {
         let mut cfg = state.config.lock().unwrap();
         if !cfg.profiles.iter().any(|p| p.id == id) {
             return Err("未找到目标 Hub 配置".to_string());
         }
+        let prev = cfg.active_profile_id.clone();
         cfg.active_profile_id = Some(id);
         save_config(&state.config_dir, &cfg)?;
-    }
+        prev
+    };
 
-    sync_bridge_to_active_profile(&app, &state).await;
+    if let Err(err) = sync_bridge_to_active_profile(&app, &state).await {
+        // Restore previous active profile id if tunnel/sync failed, keeping bridge disconnected on failure.
+        if let Some(prev_id) = previous_active {
+            let mut cfg = state.config.lock().unwrap();
+            if cfg.profiles.iter().any(|p| p.id == prev_id) {
+                cfg.active_profile_id = Some(prev_id);
+                let _ = save_config(&state.config_dir, &cfg);
+            }
+        }
+        return Err(err);
+    }
 
     if navigate.unwrap_or(true) {
         if let Some(win) = app.get_webview_window("main") {
@@ -342,16 +429,38 @@ pub async fn desktop_test_hub(
     password: Option<String>,
 ) -> Result<HubProbeResult, String> {
     require_bundled_origin(&window)?;
-    let base_url = match normalize_hub_url(&url) {
-        Ok(u) => u,
-        Err(err) => {
-            return Ok(HubProbeResult {
-                reachable: false,
-                authenticated: false,
-                auth_required: false,
-                hub_version: None,
-                error: Some(err),
-            });
+    let tunnel_profile = profile_id.as_deref().and_then(|pid| {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.id == pid && p.kind == HubProfileKind::RemoteSsh && p.use_ssh_tunnel)
+            .cloned()
+    });
+    let base_url = if let Some(tp) = tunnel_profile {
+        match resolve_effective_profile_url(&state, &tp).await {
+            Ok(u) => u,
+            Err(err) => {
+                return Ok(HubProbeResult {
+                    reachable: false,
+                    authenticated: false,
+                    auth_required: false,
+                    hub_version: None,
+                    error: Some(err),
+                });
+            }
+        }
+    } else {
+        match normalize_hub_url(&url) {
+            Ok(u) => u,
+            Err(err) => {
+                return Ok(HubProbeResult {
+                    reachable: false,
+                    authenticated: false,
+                    auth_required: false,
+                    hub_version: None,
+                    error: Some(err),
+                });
+            }
         }
     };
 
@@ -1040,6 +1149,337 @@ pub fn desktop_write_clipboard_text(app: AppHandle, text: String) -> Result<(), 
 #[tauri::command]
 pub async fn desktop_capture_screenshot(app: AppHandle) -> Result<ScreenshotResult, String> {
     capture_region_screenshot(&app).await
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionWslHubInput {
+    pub distro: String,
+    pub port: Option<u16>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionSshHubInput {
+    pub ssh_target: String,
+    pub name: Option<String>,
+    pub remote_port: Option<u16>,
+    pub use_tunnel: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionWslNodeInput {
+    pub distro: String,
+    pub hub_url: String,
+    pub node_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionSshNodeInput {
+    pub ssh_target: String,
+    pub hub_url: String,
+    pub node_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionHubResponse {
+    pub provision: ProvisionResult,
+    pub profile: HubProfileView,
+    pub profiles: Vec<HubProfileView>,
+}
+
+#[tauri::command]
+pub async fn desktop_detect_environment(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<DesktopEnvironmentInfo, String> {
+    require_trusted_desktop_origin(&window, &state)?;
+    Ok(detect_environment().await)
+}
+
+#[tauri::command]
+pub async fn desktop_provision_local_hub(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    port: Option<u16>,
+) -> Result<ProvisionHubResponse, String> {
+    require_bundled_origin(&window)?;
+    let port = port.unwrap_or(4318);
+    let provision = provision_local_mac_hub(&app, port).await?;
+    let saved = {
+        let mut cfg = state.config.lock().unwrap();
+        let profile = upsert_profile_with_meta(
+            &mut cfg,
+            Some("local-default".to_string()),
+            "本机 Hub".to_string(),
+            provision.url.clone(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::LocalMac),
+                wsl_distro: Some(None),
+                ssh_target: Some(None),
+                ssh_remote_port: Some(None),
+                use_ssh_tunnel: Some(false),
+            },
+        )?;
+        save_config(&state.config_dir, &cfg)?;
+        profile
+    };
+    sync_bridge_to_active_profile(&app, &state).await?;
+    let profiles = build_profile_views(&state);
+    let view = profiles
+        .iter()
+        .find(|p| p.id == saved.id)
+        .cloned()
+        .ok_or_else(|| "保存本机 Hub 配置失败".to_string())?;
+    Ok(ProvisionHubResponse {
+        provision,
+        profile: view,
+        profiles,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_provision_wsl_hub(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: ProvisionWslHubInput,
+) -> Result<ProvisionHubResponse, String> {
+    require_bundled_origin(&window)?;
+    let distro = validate_wsl_distro_name(&input.distro)?;
+    let port = input.port.unwrap_or(4318);
+    let provision = provision_wsl_hub(&app, &distro, port).await?;
+    let name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("本机 WSL ({distro})"));
+    let saved = {
+        let mut cfg = state.config.lock().unwrap();
+        let existing_id = cfg
+            .profiles
+            .iter()
+            .find(|p| p.kind == HubProfileKind::LocalWsl && p.wsl_distro.as_deref() == Some(distro.as_str()))
+            .map(|p| p.id.clone())
+            .or_else(|| Some("local-default".to_string()));
+        let profile = upsert_profile_with_meta(
+            &mut cfg,
+            existing_id,
+            name,
+            provision.url.clone(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::LocalWsl),
+                wsl_distro: Some(Some(distro)),
+                ssh_target: Some(None),
+                ssh_remote_port: Some(None),
+                use_ssh_tunnel: Some(false),
+            },
+        )?;
+        save_config(&state.config_dir, &cfg)?;
+        profile
+    };
+    sync_bridge_to_active_profile(&app, &state).await?;
+    let profiles = build_profile_views(&state);
+    let view = profiles
+        .iter()
+        .find(|p| p.id == saved.id)
+        .cloned()
+        .ok_or_else(|| "保存 WSL Hub 配置失败".to_string())?;
+    Ok(ProvisionHubResponse {
+        provision,
+        profile: view,
+        profiles,
+    })
+}
+
+#[tauri::command]
+pub async fn desktop_provision_ssh_hub(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: ProvisionSshHubInput,
+) -> Result<ProvisionHubResponse, String> {
+    require_bundled_origin(&window)?;
+    let ssh_target = validate_ssh_target(&input.ssh_target)?;
+    let remote_port = input.remote_port.unwrap_or(4318);
+    let use_tunnel = input.use_tunnel.unwrap_or(true);
+    let provision = provision_ssh_hub(&app, &ssh_target, remote_port, use_tunnel).await?;
+
+    let display_name = input
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("SSH · {ssh_target}"));
+
+    let existing_id = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
+            .iter()
+            .find(|p| p.kind == HubProfileKind::RemoteSsh && p.ssh_target.as_deref() == Some(ssh_target.as_str()))
+            .map(|p| p.id.clone())
+    };
+    let candidate_id = existing_id
+        .clone()
+        .unwrap_or_else(|| format!("hub-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+
+    // Verify the remote Hub is actually reachable (via SSH tunnel or LAN) BEFORE persisting & activating!
+    let effective_url = if use_tunnel {
+        let tunnel_mgr = state.ssh_tunnel.clone();
+        let target_clone = ssh_target.clone();
+        let pid_clone = candidate_id.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            tunnel_mgr.ensure_tunnel(&pid_clone, &target_clone, remote_port)
+        })
+        .await
+        .map_err(|e| format!("SSH 隧道任务异常: {e}"))??
+    } else {
+        provision.url.clone()
+    };
+
+    let Some(_reachable) = wait_for_hub_reachable(&effective_url, Duration::from_secs(12)).await else {
+        if use_tunnel {
+            state.ssh_tunnel.stop_active();
+        }
+        return Err(format!(
+            "远端 SSH 部署已完成，但无法访问 Hub（{effective_url}）；请检查远端服务日志或防火墙配置"
+        ));
+    };
+
+    let saved = {
+        let mut cfg = state.config.lock().unwrap();
+        let profile = upsert_profile_with_meta(
+            &mut cfg,
+            Some(candidate_id),
+            display_name,
+            provision.url.clone(),
+            true,
+            ProfileMetadataPatch {
+                kind: Some(HubProfileKind::RemoteSsh),
+                wsl_distro: Some(None),
+                ssh_target: Some(Some(ssh_target)),
+                ssh_remote_port: Some(Some(remote_port)),
+                use_ssh_tunnel: Some(use_tunnel),
+            },
+        )?;
+        save_config(&state.config_dir, &cfg)?;
+        profile
+    };
+
+    sync_bridge_to_active_profile(&app, &state).await?;
+
+    let profiles = build_profile_views(&state);
+    let view = profiles
+        .iter()
+        .find(|p| p.id == saved.id)
+        .cloned()
+        .ok_or_else(|| "保存 SSH Hub 配置失败".to_string())?;
+    Ok(ProvisionHubResponse {
+        provision,
+        profile: view,
+        profiles,
+    })
+}
+
+async fn confirm_native_node_provisioning(
+    app: &AppHandle,
+    target_desc: String,
+    hub_url: String,
+    node_id: String,
+) -> Result<(), String> {
+    let app_clone = app.clone();
+    let approved = tauri::async_runtime::spawn_blocking(move || {
+        let message = format!(
+            "当前工作台请求自动配置并启动执行节点：\n\n• 目标环境：{target_desc}\n• 节点 ID：{node_id}\n• 回连主控 Hub：{hub_url}\n\n确认后将使用你的本机权限在目标环境中安装/配置 mgs node 并连接至上述 Hub 地址。仅在你信任当前主控服务器时允许。"
+        );
+        app_clone
+            .dialog()
+            .message(message)
+            .title("确认自动接入执行节点")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "允许接入".to_string(),
+                "取消".to_string(),
+            ))
+            .blocking_show()
+    })
+    .await
+    .map_err(|e| format!("弹出确认对话框失败: {e}"))?;
+    if !approved {
+        return Err("已取消自动接入执行节点".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn desktop_provision_wsl_node(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: ProvisionWslNodeInput,
+) -> Result<ProvisionResult, String> {
+    require_trusted_desktop_origin(&window, &state)?;
+    let clean_hub_url = normalize_hub_url(&input.hub_url)?;
+    let distro = validate_wsl_distro_name(&input.distro)?;
+    confirm_native_node_provisioning(
+        &app,
+        format!("本机 WSL2 ({distro})"),
+        clean_hub_url.clone(),
+        input.node_id.clone(),
+    )
+    .await?;
+    let result = provision_wsl_node(&app, &distro, &clean_hub_url, &input.node_id, &input.token).await?;
+    // Auto-bind WSL distro mapping for seamless "Open in Editor (WSL)" immediately.
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.node_wsl_map.insert(input.node_id.trim().to_string(), distro);
+        let _ = save_config(&state.config_dir, &cfg);
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn desktop_provision_ssh_node(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: ProvisionSshNodeInput,
+) -> Result<ProvisionResult, String> {
+    require_trusted_desktop_origin(&window, &state)?;
+    let clean_hub_url = normalize_hub_url(&input.hub_url)?;
+    if is_loopback_hub_url(&clean_hub_url) {
+        return Err("远端 SSH 节点无法回连回环地址（127.0.0.1 / localhost），请填写主控 Hub 的局域网或 Tailscale 可达地址".to_string());
+    }
+    let ssh_target = validate_ssh_target(&input.ssh_target)?;
+    confirm_native_node_provisioning(
+        &app,
+        format!("SSH 远端主机 ({ssh_target})"),
+        clean_hub_url.clone(),
+        input.node_id.clone(),
+    )
+    .await?;
+    provision_ssh_node(&app, &ssh_target, &clean_hub_url, &input.node_id, &input.token).await
+}
+
+#[tauri::command]
+pub async fn desktop_check_update(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<DesktopUpdateCheckResult, String> {
+    require_trusted_desktop_origin(&window, &state)?;
+    Ok(check_desktop_update().await)
 }
 
 #[cfg(test)]

@@ -219,3 +219,25 @@ Invoke-RestMethod http://localhost:4318/api/health
 6. uninstall 后确认管理器不再注册且端口关闭，项目和 Hub 数据仍在，再清理自己创建的临时资源。
 
 必须分别记录 macOS、真实 Linux systemd user 会话及真实 WSL2 的结果。无 systemd 容器或注入的管理器测试不能替代实机验收；不可达环境应标记“未验证”，不能宣称跨平台运行已证实。
+
+## 9. 独立单文件二进制分发与桌面端一键部署
+
+除源码目录部署（`bun run deploy`）外，Mangosteen 支持构建自包含单文件 `mgs` 二进制（内嵌预构建前端 Web UI 资源，目标机器无需预装 Bun 或 `git clone`）：
+
+```sh
+# 在当前平台编译单文件二进制并生成 dist/manifest.json（含 SHA256）
+bun run build:binary
+
+# 终端一键安装并启动 Hub（自动识别 macOS / Linux / WSL2 架构，无 sudo）
+curl -fsSL https://github.com/tsien-dev/mangosteen/releases/latest/download/install.sh | sh -s -- --hub
+```
+
+- **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `v*` / `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`，并同步产出 `manifest.json` 与 `install.sh`。
+- **桌面端一键托管**：
+  - **macOS / Windows WSL2 单机**：启动页自动探测本机 Hub 与 WSL2 发行版，点击即可自动下载/拉起 `mgs` 并进入工作台。
+  - **SSH 远程部署 + 本地加密隧道**：启动页自动读取 `~/.ssh/config` 主机，默认通过 SSH 在远端仅监听 `127.0.0.1:4318` 并由桌面端维护 `ssh -L` 加密隧道，免开放防火墙端口。
+  - **一键接入执行节点**：桌面端在「全局设置 → 设备节点」中可直接一键接入本机 WSL2（自动绑定编辑器 WSL 映射）或通过 SSH 一键部署远端 Linux/Mac 节点。
+- **UI 内闭环更新与重启**：
+  - 「全局设置 → 通用 → 服务版本与更新」展示 Hub 版本（含独立二进制/源码模式）、Desktop 版本，支持检查更新、一键更新并重启 Hub（自动重连刷新）及检查桌面端安装包更新。
+  - 「全局设置 → 设备节点」对在线远端节点提供一键「更新」与「重启」按钮（经现有节点出站隧道下发）。
+

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readSourceRevision } from "../core/revision.ts";
+import { getEmbeddedWebAssets, type EmbeddedWebAssets } from "./embedded_web_assets.ts";
 
 // 只公开界面与浏览器图标实际使用的四个文件；精确路径映射到 brand 下的固定文件名。
 const BRAND_ASSETS: Record<string, { file: string; contentType: string }> = {
@@ -215,17 +216,40 @@ async function buildWebBundle(webDir: string, isDevWeb: boolean): Promise<WebBun
   return { html, css: prepareWebAsset(css), js: prepareWebAsset(entryJs), chunks };
 }
 
+function decodeBase64Bytes(b64: string): Uint8Array<ArrayBuffer> {
+  const buf = Buffer.from(b64, "base64");
+  const out = new Uint8Array(new ArrayBuffer(buf.byteLength));
+  out.set(buf);
+  return out;
+}
+
+function bundleFromEmbedded(embedded: EmbeddedWebAssets): WebBundle {
+  const chunks = new Map<string, WebAsset>();
+  for (const [route, b64] of Object.entries(embedded.chunks)) {
+    chunks.set(route, prepareLazyWebAsset(decodeBase64Bytes(b64)));
+  }
+  return {
+    html: embedded.html,
+    css: prepareWebAsset(embedded.css),
+    js: prepareWebAsset(embedded.js),
+    chunks,
+  };
+}
+
 export async function createWebAssets(
   webDir: string,
   isDevWeb: boolean,
   broadcastUi: (event: Record<string, unknown>) => void,
 ): Promise<WebAssets> {
+  const embedded = !isDevWeb ? getEmbeddedWebAssets() : null;
   let cachedWeb: WebBundle | null;
   let cachedDevSig = isDevWeb ? computeWebDirSignature(webDir) : "";
   let inFlightDevBuild: Promise<WebBundle | null> | null = null;
   const brandCache = new Map<string, { sig: string; body: ArrayBuffer }>();
 
-  if (isDevWeb) {
+  if (embedded) {
+    cachedWeb = bundleFromEmbedded(embedded);
+  } else if (isDevWeb) {
     cachedWeb = await buildWebBundle(webDir, isDevWeb);
   } else {
     let initial = initialWebBundles.get(webDir);
@@ -263,6 +287,9 @@ export async function createWebAssets(
     manual?: boolean;
     broadcast?: boolean;
   }): Promise<{ reloaded: boolean }> => {
+    if (embedded) {
+      return { reloaded: false };
+    }
     const nextSig = isDevWeb ? computeWebDirSignature(webDir) : "";
     const rebuilt = await buildWebBundle(webDir, isDevWeb);
     if (!rebuilt) return { reloaded: false };
@@ -278,6 +305,10 @@ export async function createWebAssets(
   let cachedXtermCss: WebAsset | null | undefined;
   const loadXtermCss = (): WebAsset | null => {
     if (cachedXtermCss !== undefined) return cachedXtermCss;
+    if (embedded?.xtermCss) {
+      cachedXtermCss = prepareWebAsset(embedded.xtermCss);
+      return cachedXtermCss;
+    }
     const candidates = [
       path.resolve(webDir, "../../node_modules/@xterm/xterm/css/xterm.css"),
       path.resolve(process.cwd(), "node_modules/@xterm/xterm/css/xterm.css"),
@@ -295,6 +326,10 @@ export async function createWebAssets(
   let cachedMermaidJs: WebAsset | null | undefined;
   const loadMermaidJs = (): WebAsset | null => {
     if (cachedMermaidJs !== undefined) return cachedMermaidJs;
+    if (embedded?.mermaidJs) {
+      cachedMermaidJs = prepareLazyWebAsset(decodeBase64Bytes(embedded.mermaidJs));
+      return cachedMermaidJs;
+    }
     const candidates = [
       path.resolve(webDir, "../../node_modules/mermaid/dist/mermaid.min.js"),
       path.resolve(process.cwd(), "node_modules/mermaid/dist/mermaid.min.js"),
@@ -322,6 +357,16 @@ export async function createWebAssets(
           return new Response("Method Not Allowed", {
             status: 405,
             headers: { Allow: "GET, HEAD", "Cache-Control": "no-store" },
+          });
+        }
+        if (embedded?.brand[url.pathname]) {
+          const bytes = decodeBase64Bytes(embedded.brand[url.pathname]!);
+          return new Response(method === "HEAD" ? null : bytes.buffer, {
+            headers: {
+              "Content-Type": brandAsset.contentType,
+              "Content-Length": String(bytes.byteLength),
+              "Cache-Control": "no-store",
+            },
           });
         }
         const brandPath = path.join(webDir, "brand", brandAsset.file);

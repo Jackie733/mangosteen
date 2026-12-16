@@ -10,6 +10,7 @@
     "dev": "MANGOSTEEN_DEV_WEB=1 bun run src/cli/index.ts serve",
     "mgs": "bun run src/cli/index.ts",
     "serve": "bun run src/cli/index.ts serve",
+    "build:binary": "bun run scripts/build-binary.ts",
     "deploy": "bun run scripts/deploy.ts",
     "deploy:check": "bun run scripts/check-deployment.ts",
     "test": "bun run scripts/test.ts",

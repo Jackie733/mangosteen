@@ -6,6 +6,7 @@ pub mod editors;
 pub mod hub_watcher;
 pub mod keychain;
 pub mod profiles;
+pub mod provisioner;
 pub mod tray;
 pub mod windows;
 
@@ -14,9 +15,10 @@ use commands::sync_bridge_to_active_profile;
 use deeplink::{parse_mangosteen_deeplink, DeepLinkTarget};
 use hub_watcher::spawn_hub_watcher;
 use keychain::load_hub_password;
-use profiles::{desktop_config_dir, load_config, save_config, DesktopConfig};
+use profiles::{desktop_config_dir, load_config, save_config, DesktopConfig, HubProfileKind};
+use provisioner::SshTunnelManager;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tokio::sync::watch;
@@ -31,6 +33,7 @@ pub struct DesktopAppState {
     pub bridge_url: String,
     pub pending_deeplink: Mutex<Option<DeepLinkTarget>>,
     pub watcher_gen_tx: watch::Sender<u64>,
+    pub ssh_tunnel: Arc<SshTunnelManager>,
 }
 
 impl DesktopAppState {
@@ -107,10 +110,12 @@ fn route_deeplink(app: &AppHandle, raw_url: &str) {
 pub fn run() {
     let config_dir = desktop_config_dir();
     let cfg = load_config(&config_dir);
+    // Fail closed for tunneled SSH profiles until the SSH tunnel is explicitly established.
     let initial_target = cfg
         .active_profile_id
         .as_deref()
         .and_then(|id| cfg.profiles.iter().find(|p| p.id == id))
+        .filter(|p| !(p.kind == HubProfileKind::RemoteSsh && p.use_ssh_tunnel))
         .map(|p| BridgeTarget {
             profile_id: p.id.clone(),
             profile_name: p.name.clone(),
@@ -129,6 +134,7 @@ pub fn run() {
         bridge_url: started_bridge.url.clone(),
         pending_deeplink: Mutex::new(None),
         watcher_gen_tx,
+        ssh_tunnel: Arc::new(SshTunnelManager::default()),
     };
 
     let mut builder = tauri::Builder::default()
@@ -194,6 +200,14 @@ pub fn run() {
             commands::desktop_read_clipboard_text,
             commands::desktop_write_clipboard_text,
             commands::desktop_capture_screenshot,
+            // Unified Provisioning, SSH Tunnel & Auto-Update
+            commands::desktop_detect_environment,
+            commands::desktop_provision_local_hub,
+            commands::desktop_provision_wsl_hub,
+            commands::desktop_provision_ssh_hub,
+            commands::desktop_provision_wsl_node,
+            commands::desktop_provision_ssh_node,
+            commands::desktop_check_update,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
@@ -220,10 +234,15 @@ pub fn run() {
                             let _ = save_config(&state.config_dir, &cfg);
                         }
                     }
-                    sync_bridge_to_active_profile(&app_clone, &state).await;
+                    let sync_res = sync_bridge_to_active_profile(&app_clone, &state).await;
                     show_main_window(&app_clone);
                     if let Some(win) = app_clone.get_webview_window("main") {
-                        if let Ok(url) = Url::parse(&format!("{}/", state.bridge_url)) {
+                        let dest = if sync_res.is_ok() {
+                            Url::parse(&format!("{}/", state.bridge_url)).ok()
+                        } else {
+                            Some(launcher_manage_url())
+                        };
+                        if let Some(url) = dest {
                             let _ = win.navigate(url);
                         }
                     }
@@ -270,10 +289,14 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Mangosteen Desktop")
-        .run(|_app_handle, _event| {
+        .run(|app_handle, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = _event {
-                show_main_window(_app_handle);
+            if let tauri::RunEvent::Reopen { .. } = event {
+                show_main_window(app_handle);
+            }
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<DesktopAppState>();
+                state.ssh_tunnel.stop_active();
             }
         });
 }
