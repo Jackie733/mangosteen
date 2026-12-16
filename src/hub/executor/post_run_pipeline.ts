@@ -11,6 +11,7 @@ import {
   upsertTaskRun,
 } from "../../core/engine.ts";
 import { atomicWriteFile } from "../../core/fs.ts";
+import { isPureGitSyncAfterTurn, type GitSyncBaseline } from "../../core/git.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
   MAX_RUN_LOG_BYTES,
@@ -44,6 +45,7 @@ import {
 
 export interface AttachCompletionInput {
   base: string;
+  codeRoot: string;
   opts: StartRunOptions;
   task: TaskState;
   projectMeta: ProjectMetadata;
@@ -55,6 +57,7 @@ export interface AttachCompletionInput {
   handoffMode: RunHandoffMode;
   codeTreeBefore: string | null;
   headBefore: string | null;
+  gitSyncBefore?: GitSyncBaseline | null;
   workspaceBefore?: WorkspaceSignalSummary;
   preRunImageSnapshot?: PreRunImageSnapshot;
   quotaPool: string;
@@ -85,6 +88,7 @@ export class PostRunPipeline {
   attach(input: AttachCompletionInput): void {
     const {
       base,
+      codeRoot,
       opts,
       task,
       projectMeta,
@@ -96,6 +100,7 @@ export class PostRunPipeline {
       handoffMode,
       codeTreeBefore,
       headBefore,
+      gitSyncBefore,
       workspaceBefore,
       preRunImageSnapshot,
       quotaPool,
@@ -140,6 +145,7 @@ export class PostRunPipeline {
           const isTurnOrHeal = opts.action === "turn" || opts.action === "heal";
           const isCodingRun = !isGeneral && isTurnOrHeal;
           let codeChanged = false;
+          let pureGitSync = false;
           let wipCommitHash: string | undefined;
           let afterCodeTreeHash: string | null = codeTreeBefore;
           let afterHead: string | null = headBefore;
@@ -160,6 +166,18 @@ export class PostRunPipeline {
               codeTreeHash: insp.codeTreeHash,
             };
             codeChanged = Boolean(afterCodeTreeHash && afterCodeTreeHash !== codeTreeBefore);
+            // Classify pure Git sync against the post-agent, pre-checkpoint state so the
+            // executor's own WIP checkpoint commit does not mask an unchanged dirty overlay.
+            if (
+              baseSucceeded &&
+              opts.action === "turn" &&
+              codeChanged &&
+              gitSyncBefore &&
+              afterHead &&
+              afterHead !== headBefore
+            ) {
+              pureGitSync = await isPureGitSyncAfterTurn(insp.codeRoot || codeRoot, gitSyncBefore, afterHead);
+            }
             if (insp.dirty) {
               const wip = await commitTaskWipCheckpoint(base, opts.taskId, opts.action);
               if (wip.committed) {
@@ -169,6 +187,7 @@ export class PostRunPipeline {
               }
             }
           }
+          const shouldRunAutoCheck = codeChanged && !pureGitSync;
 
           // Degraded empty-completion guard (excludes Plan runs which may legitimately write plan.md only).
           const rawReplyText = replyParts.join("\n\n").trim() || session.readReplyTail().trim();
@@ -254,7 +273,7 @@ export class PostRunPipeline {
           if (succeeded && isCodingRun) {
             const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
             const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
-            if (codeChanged && automation.autoCheck && autoCheckCmds.length > 0) {
+            if (shouldRunAutoCheck && automation.autoCheck && autoCheckCmds.length > 0) {
               this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
             } else {
               this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
@@ -499,9 +518,9 @@ export class PostRunPipeline {
           this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
           this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
 
-          // L1 background async post-run pipeline (only for successful code-changing turn/heal).
+          // L1 background async post-run pipeline (only for successful authored code-changing turn/heal).
           let pipelineCancelled = false;
-          if (succeeded && isCodingRun && codeChanged) {
+          if (succeeded && isCodingRun && shouldRunAutoCheck) {
             const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
             const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
 

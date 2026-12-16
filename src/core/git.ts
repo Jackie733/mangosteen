@@ -45,3 +45,9 @@ export {
   isBranchContentLanded,
   type MergeTreeConflictResult,
 } from "./git/merge.ts";
+export {
+  captureGitSyncBaseline,
+  computeDirtyOverlayHash,
+  isPureGitSyncAfterTurn,
+  type GitSyncBaseline,
+} from "./git/sync_detect.ts";

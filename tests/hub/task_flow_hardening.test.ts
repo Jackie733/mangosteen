@@ -787,4 +787,240 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(snap.results[1]?.skipReason).toBe("前置检查未通过");
     expect(fs.existsSync(secondMarker)).toBe(false);
   });
+
+  test("pure upstream git pull skips autoCheck and autoHeal, while authored edits still trigger autoCheck", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-pull-autocheck-"));
+    tempDirs.push(root);
+    const origin = path.join(root, "origin.git");
+    const upstream = path.join(root, "upstream");
+    const repo = path.join(root, "local");
+    fs.mkdirSync(origin);
+    execFileSync("git", ["-C", origin, "init", "--bare"], { stdio: "ignore" });
+    execFileSync("git", ["clone", origin, upstream], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "config", "user.name", "Test"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(upstream, "app.ts"), "export const v = 1;\n", "utf8");
+    fs.writeFileSync(path.join(upstream, "config.js"), "export default { env: 'dev' };\n", "utf8");
+    execFileSync("git", ["-C", upstream, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "commit", "-m", "init"], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "push", "-u", "origin", "HEAD"], { stdio: "ignore" });
+
+    execFileSync("git", ["clone", origin, repo], { stdio: "ignore" });
+    execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repo, "config", "user.name", "Test"], { stdio: "ignore" });
+
+    // Pre-existing local modification & untracked file preserved across pull.
+    fs.writeFileSync(path.join(repo, "config.js"), "export default { env: 'local' };\n", "utf8");
+    fs.writeFileSync(path.join(repo, "untracked.zip"), "zip-data", "utf8");
+
+    // Push a new upstream commit.
+    fs.writeFileSync(path.join(upstream, "app.ts"), "export const v = 2;\n", "utf8");
+    execFileSync("git", ["-C", upstream, "commit", "-am", "upstream update"], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "push"], { stdio: "ignore" });
+    const upstreamHead = execFileSync("git", ["-C", upstream, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+
+    const checkMarker = path.join(root, "check-ran.log");
+    await initProject(repo, {
+      automation: { autoCheck: true, autoHeal: true },
+      worktree: { enabled: false },
+      checks: {
+        commands: [
+          {
+            id: "test",
+            name: "Tests",
+            command: `echo ran >> ${JSON.stringify(checkMarker)} && exit 1`,
+            runOnAutoCheck: true,
+          },
+        ],
+      },
+    });
+    const task = await createTask(repo, { title: "Pull latest code", worktree: { enabled: false } });
+
+    let mode: "pull" | "edit" = "pull";
+    let lastAction: string = "turn";
+    const runActions: string[] = [];
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: (ctx) => {
+        lastAction = ctx.action;
+        return {
+          command: process.execPath,
+          args: ["-e", "process.exit(0)"],
+          displayCommand: "mock",
+          stdioPipe: false,
+        };
+      },
+      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
+      attach: (_child, options) => {
+        const action = lastAction;
+        return {
+          driverId: "headless_cli",
+          capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
+          done: (async () => {
+            runActions.push(action);
+            if (action === "turn") {
+              if (mode === "pull") {
+                execFileSync("git", ["-C", options.cwd, "fetch", "origin"], { stdio: "ignore" });
+                execFileSync("git", ["-C", options.cwd, "merge", "--ff-only", "@{upstream}"], { stdio: "ignore" });
+                options.onReplyText("已拉取最新代码。");
+              } else {
+                fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const v = 3;\n", "utf8");
+                options.onReplyText("已修改 app.ts。");
+              }
+            } else {
+              options.onReplyText("Heal attempted.");
+            }
+            return { exitCode: 0 };
+          })(),
+          cancel: () => {},
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const emittedPhases: Array<string | null> = [];
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnesses(),
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      onBroadcast: (ev) => {
+        if (ev.type === "pipeline.phase") {
+          emittedPhases.push((ev.phase as string | null) ?? null);
+        }
+      },
+    });
+
+    // Turn 1: pure upstream pull in place -> MUST succeed, advance HEAD, and NOT run autoCheck or autoHeal.
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "拉取最新代码",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const stateAfterPull = getTask(repo, task.id).state;
+    expect(stateAfterPull.runs).toHaveLength(1);
+    expect(stateAfterPull.runs[0]?.status).toBe("succeeded");
+    expect(stateAfterPull.runs[0]?.codeChanged).toBe(true);
+    expect(execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()).toBe(upstreamHead);
+    expect(fs.existsSync(checkMarker)).toBe(false);
+    expect(runActions).toEqual(["turn"]);
+    expect(emittedPhases).not.toContain("checks");
+    expect(stateAfterPull.latestChecks).toBeNull();
+
+    // Turn 2: real authored file edit -> MUST run autoCheck (and autoHeal on failure).
+    mode = "edit";
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "把 v 改成 3",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    expect(fs.existsSync(checkMarker)).toBe(true);
+    expect(getTask(repo, task.id).state.latestChecks?.allPassed).toBe(false);
+    expect(emittedPhases).toContain("checks");
+  });
+
+  test("linked worktree pure fast-forward with unchanged pre-existing dirty files skips autoCheck even after WIP checkpoint", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-wt-pull-autocheck-"));
+    tempDirs.push(root);
+    const origin = path.join(root, "origin.git");
+    const upstream = path.join(root, "upstream");
+    const repo = path.join(root, "local");
+    fs.mkdirSync(origin);
+    execFileSync("git", ["-C", origin, "init", "--bare"], { stdio: "ignore" });
+    execFileSync("git", ["clone", origin, upstream], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "config", "user.name", "Test"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(upstream, "app.ts"), "export const v = 1;\n", "utf8");
+    fs.writeFileSync(path.join(upstream, "config.js"), "export default { env: 'dev' };\n", "utf8");
+    execFileSync("git", ["-C", upstream, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "commit", "-m", "init"], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "push", "-u", "origin", "HEAD"], { stdio: "ignore" });
+    const defaultBranch = execFileSync("git", ["-C", upstream, "rev-parse", "--abbrev-ref", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+
+    execFileSync("git", ["clone", origin, repo], { stdio: "ignore" });
+    execFileSync("git", ["-C", repo, "config", "user.email", "test@example.com"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repo, "config", "user.name", "Test"], { stdio: "ignore" });
+
+    // Push a new upstream commit on origin/<defaultBranch>.
+    fs.writeFileSync(path.join(upstream, "app.ts"), "export const v = 2;\n", "utf8");
+    execFileSync("git", ["-C", upstream, "commit", "-am", "upstream update"], { stdio: "ignore" });
+    execFileSync("git", ["-C", upstream, "push"], { stdio: "ignore" });
+
+    const checkMarker = path.join(root, "wt-check-ran.log");
+    await initProject(repo, {
+      automation: { autoCheck: true, autoHeal: true },
+      checks: {
+        commands: [
+          {
+            id: "test",
+            name: "Tests",
+            command: `echo ran >> ${JSON.stringify(checkMarker)} && exit 1`,
+            runOnAutoCheck: true,
+          },
+        ],
+      },
+    });
+    const task = await createTask(repo, { title: "Worktree pull with dirty files" });
+    const wt = await createTaskWorktree(repo, task.id);
+
+    // Seed pre-existing dirty edit inside the linked worktree before the pull turn.
+    fs.writeFileSync(path.join(wt.path!, "config.js"), "export default { env: 'local-wt' };\n", "utf8");
+
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        displayCommand: "mock",
+        stdioPipe: false,
+      }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
+      attach: (_child, options) => ({
+        driverId: "headless_cli",
+        capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
+        done: (async () => {
+          execFileSync("git", ["-C", options.cwd, "fetch", "origin"], { stdio: "ignore" });
+          execFileSync("git", ["-C", options.cwd, "merge", "--ff-only", `origin/${defaultBranch}`], {
+            stdio: "ignore",
+          });
+          options.onReplyText("已在 Worktree 快进同步上游代码。");
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const emittedPhases: Array<string | null> = [];
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnesses(),
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      onBroadcast: (ev) => {
+        if (ev.type === "pipeline.phase") {
+          emittedPhases.push((ev.phase as string | null) ?? null);
+        }
+      },
+    });
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "同步上游代码",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const state = getTask(repo, task.id).state;
+    expect(state.runs).toHaveLength(1);
+    expect(state.runs[0]?.status).toBe("succeeded");
+    expect(state.runs[0]?.codeChanged).toBe(true);
+    expect(fs.readFileSync(path.join(wt.path!, "app.ts"), "utf8")).toBe("export const v = 2;\n");
+    expect(fs.existsSync(checkMarker)).toBe(false);
+    expect(emittedPhases).not.toContain("checks");
+    expect(state.latestChecks).toBeNull();
+  });
 });

@@ -18,6 +18,7 @@ import {
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
+import { captureGitSyncBaseline, type GitSyncBaseline } from "../core/git.ts";
 import { resolveEffectiveOutputLanguage } from "../core/language.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
@@ -510,6 +511,7 @@ export class HubExecutor {
     let fallbackFreshPrompt: string | undefined;
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
+    let gitSyncBefore: GitSyncBaseline | null = null;
     let workspaceBefore: WorkspaceSignalSummary | undefined;
 
     if (opts.action === "summarize") {
@@ -591,9 +593,15 @@ export class HubExecutor {
         });
       }
     } else {
-      const insp = isGeneral ? null : await inspectTaskWorktree(base, opts.taskId, { syncIndex: false });
+      const [insp, syncBaseline] = isGeneral
+        ? [null, null]
+        : await Promise.all([
+            inspectTaskWorktree(base, opts.taskId, { syncIndex: false }),
+            opts.action === "turn" ? captureGitSyncBaseline(codeRoot) : Promise.resolve(null),
+          ]);
       codeTreeBefore = insp?.codeTreeHash ?? null;
       headBefore = insp?.head ?? null;
+      gitSyncBefore = syncBaseline;
       workspaceBefore = insp
         ? {
             branch: insp.branch,
@@ -769,6 +777,7 @@ export class HubExecutor {
 
     this.pipeline.attach({
       base,
+      codeRoot,
       opts,
       task,
       projectMeta,
@@ -780,6 +789,7 @@ export class HubExecutor {
       handoffMode,
       codeTreeBefore,
       headBefore,
+      gitSyncBefore,
       workspaceBefore,
       preRunImageSnapshot,
       quotaPool: quotaInfo.quotaPool,
