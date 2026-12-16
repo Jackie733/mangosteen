@@ -10,6 +10,7 @@ import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "./components
 import { Input } from "./components/ui/input.tsx";
 import { AnchoredToastProvider, ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
+import { GlobalSearchDialog, isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
 import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
 import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/Modals.tsx";
@@ -231,9 +232,22 @@ function MangosteenShell() {
           }
         }
       }
+      if (isGlobalSearchShortcut(event)) {
+        const ui = useUiStore.getState();
+        if (ui.searchDialogOpen) {
+          event.preventDefault();
+          ui.setSearchDialogOpen(false);
+          return;
+        }
+        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
+        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+        event.preventDefault();
+        ui.setSearchDialogOpen(true);
+        return;
+      }
       if (!isQuickNewTaskShortcut(event)) return;
       const ui = useUiStore.getState();
-      if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
+      if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
       const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
       if (target.disabled) return;
@@ -290,6 +304,7 @@ function MangosteenShell() {
       <Sidebar />
       <MangosteenWorkspace />
       <AddProjectModal />
+      <GlobalSearchDialog />
       <GlobalSettingsModal />
       <ProjectSettingsModal />
     </div>

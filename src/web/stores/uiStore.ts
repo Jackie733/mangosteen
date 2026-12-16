@@ -42,7 +42,7 @@ interface UiState {
   /** Changes when navigation changes the selected task or its project. */
   taskSelectionVersion: number;
   taskFilter: TaskListFilter;
-  searchQuery: string;
+  searchDialogOpen: boolean;
   globalSettingsOpen: boolean;
   globalSettingsSection: GlobalSettingsSection;
   settingsOpen: boolean;
@@ -70,7 +70,7 @@ interface UiState {
     options?: { history?: TaskRouteHistoryMode },
   ) => void;
   setTaskFilter: (filter: TaskListFilter) => void;
-  setSearchQuery: (q: string) => void;
+  setSearchDialogOpen: (open: boolean) => void;
   setGlobalSettingsOpen: (open: boolean, section?: GlobalSettingsSection) => void;
   setGlobalSettingsSection: (section: GlobalSettingsSection) => void;
   setSettingsOpen: (open: boolean, projectId?: string | null, section?: ProjectSettingsSection) => void;
@@ -119,7 +119,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   selectedTaskId: initialRoute.taskId,
   taskSelectionVersion: 0,
   taskFilter: "open",
-  searchQuery: "",
+  searchDialogOpen: false,
   globalSettingsOpen: false,
   globalSettingsSection: "general",
   settingsOpen: false,
@@ -193,7 +193,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
   },
   setTaskFilter: (taskFilter) => set({ taskFilter }),
-  setSearchQuery: (searchQuery) => set({ searchQuery }),
+  setSearchDialogOpen: (searchDialogOpen) => set({ searchDialogOpen }),
   setGlobalSettingsOpen: (globalSettingsOpen, section) =>
     set({
       globalSettingsOpen,

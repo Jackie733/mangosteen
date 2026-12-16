@@ -14,7 +14,7 @@ import {
 import { cn } from "../../lib/utils.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
-import { Menu, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
+import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 
 let cachedDesktopInfo: DesktopInfo | null = null;
 let desktopInfoPromise: Promise<DesktopInfo | null> | null = null;
@@ -117,24 +117,26 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
         <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
       </MenuTrigger>
       <MenuPopup align="start" sideOffset={6} className="w-72">
-        <MenuGroupLabel>主控服务器（Hub）</MenuGroupLabel>
-        {profiles.map((profile) => (
-          <MenuItem
-            key={profile.id}
-            onClick={() => {
-              if (!profile.isActive) {
-                void switchDesktopProfile(profile.id);
-              }
-            }}
-          >
-            <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-xs font-medium">{profile.name}</div>
-              <div className="truncate font-mono text-[11px] text-muted-foreground">{profile.url}</div>
-            </div>
-            {profile.isActive && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
-          </MenuItem>
-        ))}
+        <MenuGroup>
+          <MenuGroupLabel>主控服务器（Hub）</MenuGroupLabel>
+          {profiles.map((profile) => (
+            <MenuItem
+              key={profile.id}
+              onClick={() => {
+                if (!profile.isActive) {
+                  void switchDesktopProfile(profile.id);
+                }
+              }}
+            >
+              <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-medium">{profile.name}</div>
+                <div className="truncate font-mono text-[11px] text-muted-foreground">{profile.url}</div>
+              </div>
+              {profile.isActive && <Check aria-hidden="true" className="size-3.5 shrink-0 text-brand" />}
+            </MenuItem>
+          ))}
+        </MenuGroup>
         <MenuSeparator />
         <MenuItem onClick={() => setGlobalSettingsOpen(true, "nodes")}>
           <Cpu aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />

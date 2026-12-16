@@ -58,10 +58,10 @@ import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
-import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
+import { getGlobalSearchShortcutHint } from "./GlobalSearchDialog.tsx";
 import { TaskListErrorState, TaskListSkeleton } from "./LoadingStates.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
 
@@ -115,7 +115,6 @@ function ProjectTaskRows({
   isGeneral = false,
   nodeOnline = true,
   filter,
-  searchQuery,
   onDirtyClosePrompt,
   onForceDeletePrompt,
 }: {
@@ -123,7 +122,6 @@ function ProjectTaskRows({
   isGeneral?: boolean;
   nodeOnline?: boolean;
   filter: TaskListFilter;
-  searchQuery: string;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
   onForceDeletePrompt: (task: TaskSummary, projectId: string | null) => void;
 }) {
@@ -134,7 +132,7 @@ function ProjectTaskRows({
   const showToast = useUiStore((s) => s.showToast);
 
   const apiScope = filter === "closed" ? "closed" : "open";
-  const { data, isLoading, isError, error, refetch } = useTasksQuery(projectId, apiScope, searchQuery, nodeOnline);
+  const { data, isLoading, isError, error, refetch } = useTasksQuery(projectId, apiScope, "", nodeOnline);
   const { data: overlapData } = useWorktreeOverlapsQuery(
     projectId,
     nodeOnline && !isGeneral && apiScope === "open" && (data?.items?.length ?? 0) >= 2,
@@ -175,7 +173,7 @@ function ProjectTaskRows({
   if (items.length === 0) {
     return (
       <div className="px-3 py-1 text-xs text-muted-foreground">
-        {searchQuery.trim() ? "无匹配" : "暂无"}
+        暂无
       </div>
     );
   }
@@ -405,10 +403,9 @@ export function Sidebar() {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const taskFilter = useUiStore((s) => s.taskFilter);
-  const searchQuery = useUiStore((s) => s.searchQuery);
   const selectTask = useUiStore((s) => s.selectTask);
   const setTaskFilter = useUiStore((s) => s.setTaskFilter);
-  const setSearchQuery = useUiStore((s) => s.setSearchQuery);
+  const setSearchDialogOpen = useUiStore((s) => s.setSearchDialogOpen);
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const setAddProjectOpen = useUiStore((s) => s.setAddProjectOpen);
@@ -431,6 +428,7 @@ export function Sidebar() {
 
   const quickTarget = resolveQuickNewTaskTarget(hub, activeProjectId);
   const quickShortcutHint = getQuickNewTaskShortcutHint();
+  const searchShortcutHint = getGlobalSearchShortcutHint();
   const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, quickShortcutHint);
   const isNewTaskCanvasActive = selectedTaskId === null && !quickTarget.disabled;
   const isQuickTargetGeneral = quickTarget.projectId === GENERAL_WORKSPACE_ID;
@@ -587,7 +585,7 @@ export function Sidebar() {
         </Button>
       </div>
 
-      {/* Quick New Task, Search & Filter */}
+      {/* Quick New Task & Filter */}
       <div className="flex flex-col gap-2 px-3 py-3">
         <Button
           size="sm"
@@ -604,69 +602,13 @@ export function Sidebar() {
           data-testid="sidebar-new-task-btn"
           onClick={handleQuickNewTask}
           className={cn(
-            "h-8 w-full justify-between px-3 text-sm font-medium",
+            "h-8 w-full justify-start gap-2 px-3 text-sm font-medium",
             isNewTaskCanvasActive && "border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft",
           )}
         >
-          <span className="flex min-w-0 items-center gap-2">
-            <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
-            <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
-          </span>
-          {quickTarget.isMultiProject && quickTarget.projectName && (
-            <span
-              data-testid="sidebar-new-task-project"
-              className="max-w-[110px] truncate text-xs font-normal text-muted-foreground"
-            >
-              {quickTarget.projectName}
-            </span>
-          )}
+          <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
+          <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
         </Button>
-
-        <div className="flex items-center gap-2">
-          <InputGroup className="flex-1 bg-background">
-            <InputGroupInput
-              type="search"
-              size="sm"
-              aria-label="搜索任务或分支"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索..."
-              className="text-xs"
-            />
-            <InputGroupAddon align="inline-start">
-              <Search aria-hidden="true" className="size-3.5 text-muted-foreground" />
-            </InputGroupAddon>
-            {searchQuery && (
-              <InputGroupAddon align="inline-end">
-                <Button
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label="清空搜索"
-                  className="size-5"
-                  onClick={() => setSearchQuery("")}
-                >
-                  <X aria-hidden="true" className="size-3" />
-                </Button>
-              </InputGroupAddon>
-            )}
-          </InputGroup>
-          {hub?.hubMode && (
-            <Button
-              size="icon-sm"
-              variant="outline"
-              title="添加本地项目"
-              aria-label="添加本地项目"
-              data-testid="sidebar-add-project-btn"
-              className="shrink-0 text-muted-foreground hover:text-foreground"
-              onClick={() => {
-                closeMobileSidebar();
-                setAddProjectOpen(true);
-              }}
-            >
-              <FolderPlus aria-hidden="true" className="size-4" />
-            </Button>
-          )}
-        </div>
 
         <SegmentedControl size="sm" className="w-full border border-border bg-background" role="radiogroup" aria-label="任务筛选">
           {(
@@ -756,12 +698,32 @@ export function Sidebar() {
                   projectId={GENERAL_WORKSPACE_ID}
                   isGeneral
                   filter={taskFilter}
-                  searchQuery={searchQuery}
                   onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
                   onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
                 />
               </CollapsiblePanel>
             </Collapsible>
+          )}
+
+          {hub?.hubMode && (
+            <div className="flex items-center justify-between gap-2 px-3 py-1">
+              <span className="text-[11px] font-medium text-muted-foreground">项目</span>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                title="添加本地项目"
+                aria-label="添加本地项目"
+                data-testid="sidebar-add-project-btn"
+                className="size-6 text-muted-foreground hover:text-foreground"
+                onClick={() => {
+                  closeMobileSidebar();
+                  setAddProjectOpen(true);
+                }}
+              >
+                <FolderPlus aria-hidden="true" className="size-3.5" />
+              </Button>
+            </div>
           )}
 
           {projects.length === 0 && !multiNode ? (
@@ -906,7 +868,6 @@ export function Sidebar() {
                         projectId={proj.id}
                         nodeOnline={proj.nodeOnline}
                         filter={taskFilter}
-                        searchQuery={searchQuery}
                         onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
                         onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
                       />
@@ -961,22 +922,38 @@ export function Sidebar() {
         </div>
       </ScrollArea>
 
-      {/* Bottom Bar: Global Settings, Notifications & Theme */}
+      {/* Bottom Bar: Global Settings, Search, Notifications & Theme */}
       <div className="flex shrink-0 items-center justify-between border-t border-border px-3 py-2">
-        <Button
-          size="icon-xs"
-          variant="ghost"
-          title="全局设置"
-          aria-label="全局设置"
-          data-testid="sidebar-settings-btn"
-          className="text-muted-foreground hover:text-foreground"
-          onClick={() => {
-            closeMobileSidebar();
-            setGlobalSettingsOpen(true);
-          }}
-        >
-          <Settings aria-hidden="true" className="size-4" />
-        </Button>
+        <div className="flex items-center gap-1">
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            title="全局设置"
+            aria-label="全局设置"
+            data-testid="sidebar-settings-btn"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={() => {
+              closeMobileSidebar();
+              setGlobalSettingsOpen(true);
+            }}
+          >
+            <Settings aria-hidden="true" className="size-4" />
+          </Button>
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            title={`搜索 (${searchShortcutHint})`}
+            aria-label={`搜索 (${searchShortcutHint})`}
+            data-testid="sidebar-search-btn"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={() => {
+              closeMobileSidebar();
+              setSearchDialogOpen(true);
+            }}
+          >
+            <Search aria-hidden="true" className="size-4" />
+          </Button>
+        </div>
         <div className="flex items-center gap-1">
           <Button
             size="icon-xs"

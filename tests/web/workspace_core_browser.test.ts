@@ -1132,16 +1132,17 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.waitForSelector(`[data-testid="sidebar-task-${taskAlpha.id}"]`, { timeout: 10_000 });
       await page.waitForSelector(`[data-testid="sidebar-task-${taskBeta.id}"]`, { timeout: 10_000 });
 
-      // Initially targets the active Hub project (Alpha) and header quick button is hidden while sidebar is open.
+      // Initially targets the active Hub project (Alpha), without inline project badge, and header quick button is hidden while sidebar is open.
       expect(await page.$('[data-testid="header-new-task-btn"]')).toBeNull();
+      expect(await page.$('[data-testid="sidebar-new-task-project"]')).toBeNull();
       expect(
-        await page.$eval('[data-testid="sidebar-new-task-project"]', (el) => el.textContent?.trim()),
-      ).toBe("Alpha");
+        await page.$eval('[data-testid="sidebar-new-task-btn"]', (el) => el.getAttribute("title")),
+      ).toContain("Alpha");
 
       // Select Beta's task, then use sidebar quick button -> creates blank canvas targeting Beta and focuses composer.
       await page.click(`[data-testid="sidebar-task-${taskBeta.id}"]`);
       await page.waitForFunction(
-        () => document.querySelector('[data-testid="sidebar-new-task-project"]')?.textContent?.trim() === "Beta",
+        () => document.querySelector('[data-testid="sidebar-new-task-btn"]')?.getAttribute("title")?.includes("Beta"),
         { timeout: 5_000 },
       );
       await page.click('[data-testid="sidebar-new-task-btn"]');
@@ -1151,6 +1152,32 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         { timeout: 5_000 },
       );
       await page.waitForFunction(() => document.activeElement?.id === "mgs-composer-input", { timeout: 5_000 });
+
+      // Bottom-bar search button opens global search dialog; typing filters across projects and Enter navigates.
+      await page.click('[data-testid="sidebar-search-btn"]');
+      await page.waitForSelector('[data-testid="global-search-input"]', { visible: true, timeout: 5_000 });
+      await page.type('[data-testid="global-search-input"]', "Alpha task");
+      await page.waitForSelector(`[data-testid="global-search-task-${taskAlpha.id}"]`, { timeout: 5_000 });
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="global-search-dialog"]') === null,
+        { timeout: 5_000 },
+      );
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="new-task-canvas"]') === null,
+        { timeout: 5_000 },
+      );
+
+      // Ctrl+K toggles global search dialog from anywhere.
+      await page.keyboard.down("Control");
+      await page.keyboard.press("KeyK");
+      await page.keyboard.up("Control");
+      await page.waitForSelector('[data-testid="global-search-input"]', { visible: true, timeout: 5_000 });
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="global-search-dialog"]') === null,
+        { timeout: 5_000 },
+      );
 
       // Select Alpha's task, collapse sidebar -> header quick button appears with Alpha tooltip and launches Alpha canvas.
       await page.click(`[data-testid="sidebar-task-${taskAlpha.id}"]`);

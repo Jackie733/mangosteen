@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Check, ChevronDown, Code2, FolderOpen, Terminal } from "lucide-react";
 import { Button } from "../ui/button.tsx";
-import { Menu, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
+import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import {
   canOpenPathLocally,
   type DesktopEditorEnvironment,
@@ -142,19 +142,21 @@ export function DesktopOpenInMenu({ path, nodeId }: DesktopOpenInMenuProps) {
       <MenuPopup align="end" sideOffset={6} className="min-w-56">
         {canOpenDirect && editors.length > 0 && (
           <>
-            <MenuGroupLabel>代码编辑器</MenuGroupLabel>
-            {editors.map((editor) => (
-              <MenuItem
-                key={editor.id}
-                onClick={() => void handleOpenEditor(editor.id)}
-              >
-                <Code2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                <span className="flex-1">在 {editor.label} 中打开</span>
-                {editor.id === preferredEditor?.id && (
-                  <Check aria-hidden="true" className="size-3.5 text-brand" />
-                )}
-              </MenuItem>
-            ))}
+            <MenuGroup>
+              <MenuGroupLabel>代码编辑器</MenuGroupLabel>
+              {editors.map((editor) => (
+                <MenuItem
+                  key={editor.id}
+                  onClick={() => void handleOpenEditor(editor.id)}
+                >
+                  <Code2 aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                  <span className="flex-1">在 {editor.label} 中打开</span>
+                  {editor.id === preferredEditor?.id && (
+                    <Check aria-hidden="true" className="size-3.5 text-brand" />
+                  )}
+                </MenuItem>
+              ))}
+            </MenuGroup>
             <MenuSeparator />
           </>
         )}
@@ -175,20 +177,22 @@ export function DesktopOpenInMenu({ path, nodeId }: DesktopOpenInMenuProps) {
         {canConfigureWsl && (
           <>
             {canOpenDirect && <MenuSeparator />}
-            <MenuGroupLabel>WSL 发行版映射（本机）</MenuGroupLabel>
-            {wslDistros.map((distro) => (
-              <MenuItem key={distro} onClick={() => void handleBindWsl(distro)}>
-                <span className="flex-1 font-mono text-xs">{distro}</span>
-                {mappedWslDistro === distro && (
-                  <Check aria-hidden="true" className="size-3.5 text-brand" />
-                )}
-              </MenuItem>
-            ))}
-            {mappedWslDistro && (
-              <MenuItem onClick={() => void handleBindWsl(null)}>
-                <span className="flex-1 text-xs text-muted-foreground">清除 WSL 绑定</span>
-              </MenuItem>
-            )}
+            <MenuGroup>
+              <MenuGroupLabel>WSL 发行版映射（本机）</MenuGroupLabel>
+              {wslDistros.map((distro) => (
+                <MenuItem key={distro} onClick={() => void handleBindWsl(distro)}>
+                  <span className="flex-1 font-mono text-xs">{distro}</span>
+                  {mappedWslDistro === distro && (
+                    <Check aria-hidden="true" className="size-3.5 text-brand" />
+                  )}
+                </MenuItem>
+              ))}
+              {mappedWslDistro && (
+                <MenuItem onClick={() => void handleBindWsl(null)}>
+                  <span className="flex-1 text-xs text-muted-foreground">清除 WSL 绑定</span>
+                </MenuItem>
+              )}
+            </MenuGroup>
           </>
         )}
       </MenuPopup>
