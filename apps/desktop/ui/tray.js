@@ -215,5 +215,9 @@
     });
   }
 
+  if (/Mac/i.test(navigator.platform || navigator.userAgent || "")) {
+    document.body.classList.add("is-macos");
+  }
+
   void refresh();
 })();

@@ -5,8 +5,11 @@ import {
   checkDesktopAppUpdate,
   desktopWindowControl,
   detectDesktopEnvironment,
+  formatDesktopShortcut,
   getDesktopInfo,
   isDesktopApp,
+  isDesktopLocalHub,
+  isDesktopWindowFullscreen,
   isDesktopWindowMaximized,
   isLoopbackHubUrl,
   joinDesktopPath,
@@ -15,10 +18,13 @@ import {
   openDesktopLauncher,
   openInDesktopEditor,
   pickDesktopDirectory,
+  provisionDesktopLocalNode,
   provisionDesktopSshNode,
   provisionDesktopWslNode,
   screenshotResultToFile,
   setDesktopBadgeCount,
+  subscribeDesktopFullscreen,
+  subscribeDesktopMenuAction,
   subscribeDesktopNavigate,
   subscribeDesktopProvisionLogs,
   switchDesktopProfile,
@@ -50,13 +56,25 @@ describe("desktopBridge", () => {
     expect(await listDesktopProfiles()).toEqual([]);
     expect(await switchDesktopProfile("p1")).toBeNull();
     expect(await isDesktopWindowMaximized()).toBe(false);
+    expect(await isDesktopWindowFullscreen()).toBe(false);
     await desktopWindowControl("minimize");
     await openDesktopLauncher();
     await setDesktopBadgeCount(3);
     const unsub = subscribeDesktopNavigate(() => {});
     expect(() => unsub()).not.toThrow();
+    const unsubFs = subscribeDesktopFullscreen(() => {});
+    expect(() => unsubFs()).not.toThrow();
+    const unsubMenu = subscribeDesktopMenuAction(() => {});
+    expect(() => unsubMenu()).not.toThrow();
     expect(await detectDesktopEnvironment()).toBeNull();
     expect(await checkDesktopAppUpdate()).toBeNull();
+    expect(
+      await provisionDesktopLocalNode({
+        hubUrl: "http://192.168.1.10:4318",
+        nodeId: "mac",
+        token: "tok",
+      }),
+    ).toBeNull();
     expect(
       await provisionDesktopWslNode({
         distro: "Ubuntu",
@@ -261,5 +279,109 @@ describe("desktopBridge", () => {
         nodeWslMap: { "wsl-1": "Ubuntu-22.04" },
       }),
     ).toBe(true);
+
+    // Remote SSH tunneled Hub bound to 127.0.0.1 locally => NEVER treated as local Hub!
+    expect(
+      canOpenPathLocally({
+        hubUrl: "http://127.0.0.1:4318",
+        platform: "macos",
+        nodeId: "local",
+        path: "/home/ubuntu/repo",
+        profileKind: "remote_ssh",
+        usesSshTunnel: true,
+        isLocalHub: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      isDesktopLocalHub({
+        version: "0.2.0",
+        platform: "macos",
+        arch: "aarch64",
+        bridgeUrl: "http://127.0.0.1:50000",
+        activeProfileId: "ssh-1",
+        activeProfileName: "Ubuntu SSH",
+        activeHubUrl: "http://127.0.0.1:4318",
+        activeProfileKind: "remote_ssh",
+        activeProfileUsesSshTunnel: true,
+        activeProfileIsLocal: false,
+        closeToTray: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      isDesktopLocalHub({
+        version: "0.2.0",
+        platform: "macos",
+        arch: "aarch64",
+        bridgeUrl: "http://127.0.0.1:50000",
+        activeProfileId: "local-default",
+        activeProfileName: "本机 Hub",
+        activeHubUrl: "http://127.0.0.1:4318",
+        activeProfileKind: "local_mac",
+        activeProfileUsesSshTunnel: false,
+        activeProfileIsLocal: true,
+        closeToTray: true,
+      }),
+    ).toBe(true);
+  });
+
+  test("formats macOS shortcuts natively and subscribes to fullscreen & menu actions", async () => {
+    expect(formatDesktopShortcut("CommandOrControl+Shift+M", true)).toBe("⌘⇧M");
+    expect(formatDesktopShortcut("Alt+Shift+Space", true)).toBe("⌥⇧Space");
+    expect(formatDesktopShortcut("CommandOrControl+Shift+M", false)).toBe("CommandOrControl+Shift+M");
+
+    const handlers = new Map<string, (ev: { payload: unknown }) => void>();
+    setMockWindow({
+      __TAURI__: {
+        core: {
+          async invoke() {
+            return null;
+          },
+        },
+        event: {
+          async listen(event: string, handler: (ev: { payload: unknown }) => void) {
+            handlers.set(event, handler);
+            return () => {
+              handlers.delete(event);
+            };
+          },
+        },
+        window: {
+          getCurrentWindow() {
+            return {
+              async minimize() {},
+              async toggleMaximize() {},
+              async close() {},
+              async isMaximized() {
+                return false;
+              },
+              async isFullscreen() {
+                return true;
+              },
+              async startDragging() {},
+            };
+          },
+        },
+      },
+    });
+
+    expect(await isDesktopWindowFullscreen()).toBe(true);
+    const fsEvents: boolean[] = [];
+    const menuEvents: string[] = [];
+    const unsubFs = subscribeDesktopFullscreen((v) => fsEvents.push(v));
+    const unsubMenu = subscribeDesktopMenuAction((a) => menuEvents.push(a));
+    await Promise.resolve();
+
+    handlers.get("desktop:fullscreen-changed")?.({ payload: { fullscreen: true } });
+    handlers.get("desktop:fullscreen-changed")?.({ payload: { fullscreen: false } });
+    handlers.get("desktop:menu-action")?.({ payload: { action: "open-settings" } });
+    handlers.get("desktop:menu-action")?.({ payload: { action: "close-or-hide" } });
+
+    unsubFs();
+    unsubMenu();
+
+    expect(fsEvents).toEqual([true, false]);
+    expect(menuEvents).toEqual(["open-settings", "close-or-hide"]);
   });
 });

@@ -136,18 +136,72 @@ fn is_shell_batch_script(program: &str) -> bool {
 }
 
 fn find_in_path(bin: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
     // On Windows, ONLY resolve direct executables (.exe), never .cmd/.bat shell wrappers.
     let exts: &[&str] = if cfg!(windows) { &[".exe"] } else { &[""] };
-    for dir in std::env::split_paths(&path_var) {
-        for ext in exts {
-            let candidate = dir.join(format!("{bin}{ext}"));
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for ext in exts {
+                let candidate = dir.join(format!("{bin}{ext}"));
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    // macOS GUI apps launched from Finder/Dock inherit a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin),
+    // so also probe standard Homebrew, user local, and JetBrains Toolbox bin directories.
+    #[cfg(target_os = "macos")]
+    {
+        let mut extra_dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            extra_dirs.push(home.join(".local").join("bin"));
+            extra_dirs.push(
+                home.join("Library")
+                    .join("Application Support")
+                    .join("JetBrains")
+                    .join("Toolbox")
+                    .join("scripts"),
+            );
+        }
+        for dir in extra_dirs {
+            let candidate = dir.join(bin);
             if candidate.is_file() {
                 return Some(candidate.to_string_lossy().to_string());
             }
         }
     }
     None
+}
+
+#[cfg(target_os = "macos")]
+fn find_macos_app_binary(app_path: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(app_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let (Some(home), Some(rel)) = (dirs::home_dir(), app_path.strip_prefix("/Applications/")) {
+        let user_app = home.join("Applications").join(rel);
+        if user_app.is_file() {
+            return Some(user_app);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_exists(bundle_name: &str) -> bool {
+    if Path::new("/Applications").join(bundle_name).exists() {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir() {
+        if home.join("Applications").join(bundle_name).exists() {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_candidate(c: &EditorCandidate) -> Option<DetectedEditor> {
@@ -195,11 +249,11 @@ fn detect_candidate(c: &EditorCandidate) -> Option<DetectedEditor> {
     #[cfg(target_os = "macos")]
     {
         for app_path in c.mac_apps {
-            if Path::new(app_path).is_file() {
+            if let Some(found) = find_macos_app_binary(app_path) {
                 return Some(DetectedEditor {
                     id: c.id.to_string(),
                     label: c.label.to_string(),
-                    command: (*app_path).to_string(),
+                    command: found.to_string_lossy().to_string(),
                     supports_wsl_remote: c.supports_wsl_remote,
                 });
             }
@@ -380,12 +434,34 @@ pub fn build_terminal_command(
             }
         }
         "macos" => {
-            let app = if Path::new("/Applications/Warp.app").exists() {
-                "Warp"
-            } else if Path::new("/Applications/iTerm.app").exists() {
-                "iTerm"
-            } else {
-                "Terminal"
+            let app = {
+                #[cfg(target_os = "macos")]
+                {
+                    const CANDIDATES: &[(&str, &str)] = &[
+                        ("Ghostty.app", "Ghostty"),
+                        ("Warp.app", "Warp"),
+                        ("iTerm.app", "iTerm"),
+                        ("WezTerm.app", "WezTerm"),
+                    ];
+                    CANDIDATES
+                        .iter()
+                        .find_map(|(bundle, name)| macos_app_exists(bundle).then_some(*name))
+                        .unwrap_or("Terminal")
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if Path::new("/Applications/Ghostty.app").exists() {
+                        "Ghostty"
+                    } else if Path::new("/Applications/Warp.app").exists() {
+                        "Warp"
+                    } else if Path::new("/Applications/iTerm.app").exists() {
+                        "iTerm"
+                    } else if Path::new("/Applications/WezTerm.app").exists() {
+                        "WezTerm"
+                    } else {
+                        "Terminal"
+                    }
+                }
             };
             Ok(CommandSpec {
                 program: "open".to_string(),
@@ -435,10 +511,19 @@ pub fn build_file_manager_command(
                 args: vec![target],
             })
         }
-        "macos" => Ok(CommandSpec {
-            program: "open".to_string(),
-            args: vec![clean_path],
-        }),
+        "macos" => {
+            if Path::new(&clean_path).is_file() {
+                Ok(CommandSpec {
+                    program: "open".to_string(),
+                    args: vec!["-R".into(), clean_path],
+                })
+            } else {
+                Ok(CommandSpec {
+                    program: "open".to_string(),
+                    args: vec![clean_path],
+                })
+            }
+        }
         _ => Ok(CommandSpec {
             program: "xdg-open".to_string(),
             args: vec![clean_path],
@@ -652,5 +737,20 @@ mod tests {
             resolve_effective_wsl_distro(None, Some("wsl-node"), &map).as_deref(),
             Some("Ubuntu-22.04")
         );
+    }
+
+    #[test]
+    fn reveals_existing_file_with_finder_r_flag_and_opens_directory_normally_on_macos() {
+        let dir = std::env::temp_dir();
+        let dir_spec = build_file_manager_command(dir.to_str().unwrap(), None, "macos").unwrap();
+        assert_eq!(dir_spec.program, "open");
+        assert_eq!(dir_spec.args, vec![dir.to_str().unwrap().to_string()]);
+
+        let tmp_file = dir.join(format!("mgs-reveal-test-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_file, "ok").unwrap();
+        let file_spec = build_file_manager_command(tmp_file.to_str().unwrap(), None, "macos").unwrap();
+        let _ = std::fs::remove_file(&tmp_file);
+        assert_eq!(file_spec.program, "open");
+        assert_eq!(file_spec.args, vec!["-R".to_string(), tmp_file.to_str().unwrap().to_string()]);
     }
 }

@@ -636,7 +636,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const hasDiff = !isGeneral && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0);
   const latestChecks = isGeneral ? null : (detail?.state.latestChecks ?? null);
   const hasPlan = Boolean(detail?.planMarkdown);
-  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
   const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
   const showWindowControlsHere = isDesktop && !isMac && !rightPanelShowing;
 
@@ -646,8 +646,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       <header
         data-tauri-drag-region={isDesktop ? "" : undefined}
         onDoubleClick={handleDesktopHeaderDoubleClick}
-        className={`flex h-12 shrink-0 items-center justify-between gap-3 border-b border-border ${
-          isDesktop && isMac && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4"
+        className={`flex h-12 shrink-0 select-none items-center justify-between gap-3 border-b border-border ${
+          showMacTrafficLightInset && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4"
         } ${showWindowControlsHere ? "pr-0" : "pr-3 sm:pr-4"}`}
       >
         <div data-tauri-drag-region={isDesktop ? "" : undefined} className="flex min-w-0 flex-1 items-center gap-2">

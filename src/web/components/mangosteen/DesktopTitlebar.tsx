@@ -2,11 +2,14 @@ import { useEffect, useState, type MouseEvent } from "react";
 import { Check, ChevronDown, Cpu, Minus, Server, Settings2, Square, X, Zap } from "lucide-react";
 import {
   desktopWindowControl,
+  formatDesktopShortcut,
   getDesktopInfo,
   isDesktopApp,
+  isDesktopWindowFullscreen,
   listDesktopProfiles,
   openDesktopLauncher,
   openDesktopQuickBar,
+  subscribeDesktopFullscreen,
   switchDesktopProfile,
   type DesktopHubProfile,
   type DesktopInfo,
@@ -33,31 +36,52 @@ function loadSharedDesktopInfo(): Promise<DesktopInfo | null> {
 export function useDesktopRuntimeInfo(): {
   isDesktop: boolean;
   isMac: boolean;
+  isFullscreen: boolean;
+  showMacTrafficLightInset: boolean;
   info: DesktopInfo | null;
 } {
   const isDesktop = isDesktopApp();
   const [info, setInfo] = useState<DesktopInfo | null>(() => (isDesktop ? cachedDesktopInfo : null));
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   useEffect(() => {
     if (!isDesktop) return;
     let active = true;
     void loadSharedDesktopInfo().then((next) => {
-      if (active) setInfo(next);
+      if (!active) return;
+      setInfo(next);
+      if (next?.platform && typeof document !== "undefined") {
+        document.documentElement.dataset.desktopOs = next.platform;
+      }
+    });
+    void isDesktopWindowFullscreen().then((fs) => {
+      if (active) setIsFullscreen(fs);
+    });
+    const unsubFs = subscribeDesktopFullscreen((fs) => {
+      if (active) setIsFullscreen(fs);
     });
     return () => {
       active = false;
+      unsubFs();
     };
   }, [isDesktop]);
 
+  const isMac = info?.platform === "macos";
+
   return {
     isDesktop,
-    isMac: info?.platform === "macos",
+    isMac,
+    isFullscreen,
+    showMacTrafficLightInset: isDesktop && isMac && !isFullscreen,
     info,
   };
 }
 
 export function handleDesktopHeaderDoubleClick(e: MouseEvent<HTMLElement>): void {
   if (!isDesktopApp()) return;
+  // On macOS, native TitleBarStyle::Overlay already honors System Settings -> Desktop & Dock
+  // double-click title bar action (Zoom / Minimize). Calling toggleMaximize() from JS conflicts with it.
+  if (cachedDesktopInfo?.platform === "macos") return;
   if ((e.target as HTMLElement).closest("button, a, input, select, textarea, [role='menuitem'], [role='tab']")) {
     return;
   }
@@ -65,7 +89,7 @@ export function handleDesktopHeaderDoubleClick(e: MouseEvent<HTMLElement>): void
 }
 
 export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
-  const { isDesktop, info } = useDesktopRuntimeInfo();
+  const { isDesktop, isMac, info } = useDesktopRuntimeInfo();
   const [profiles, setProfiles] = useState<DesktopHubProfile[]>([]);
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
 
@@ -156,7 +180,7 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
               <Zap aria-hidden="true" className="size-3.5 text-brand" />
               <span className="flex-1">快速派发任务</span>
               <span className="font-mono text-[10px] text-muted-foreground">
-                {info.quickBarShortcut}
+                {formatDesktopShortcut(info.quickBarShortcut, isMac)}
               </span>
             </MenuItem>
           </>
@@ -167,15 +191,16 @@ export function DesktopHubSwitcher({ compact = false }: { compact?: boolean }) {
 }
 
 export function DesktopQuickBarButton() {
-  const { isDesktop, info } = useDesktopRuntimeInfo();
+  const { isDesktop, isMac, info } = useDesktopRuntimeInfo();
   if (!isDesktop || !info?.quickBarShortcut) return null;
+  const shortcutLabel = formatDesktopShortcut(info.quickBarShortcut, isMac) || "CommandOrControl+Shift+M";
 
   return (
     <button
       type="button"
       data-testid="desktop-quickbar-btn"
       aria-label="全局快速派发任务"
-      title={`全局快速派发任务（${info?.quickBarShortcut || "CommandOrControl+Shift+M"}）`}
+      title={`全局快速派发任务（${shortcutLabel}）`}
       className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
       onClick={() => void openDesktopQuickBar()}
     >
@@ -229,7 +254,7 @@ export function DesktopWindowControls({ className }: { className?: string }) {
  * Inside the main workspace, desktop controls are merged directly into the unified 48px top bar.
  */
 export function DesktopTitlebar() {
-  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
   if (!isDesktop) return null;
 
   return (
@@ -237,8 +262,9 @@ export function DesktopTitlebar() {
       data-tauri-drag-region
       data-testid="desktop-titlebar"
       className={cn(
-        "flex h-10 shrink-0 select-none items-center justify-between border-b border-border bg-surface text-xs",
-        isMac ? "pl-[78px] pr-3" : "pl-3 pr-0",
+        "flex shrink-0 select-none items-center justify-between border-b border-border bg-surface text-xs",
+        isMac ? "h-12 pr-3" : "h-10 pr-0",
+        showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
       )}
       onDoubleClick={handleDesktopHeaderDoubleClick}
     >

@@ -462,6 +462,9 @@ export function TaskDiffView({
           nodeId,
           path: worktreePath,
           nodeWslMap: env?.nodeWslMap,
+          profileKind: info?.activeProfileKind,
+          usesSshTunnel: info?.activeProfileUsesSshTunnel,
+          isLocalHub: info?.activeProfileIsLocal,
         }),
       );
     });

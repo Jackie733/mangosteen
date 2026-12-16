@@ -32,7 +32,19 @@ pub struct BridgeTarget {
 pub struct BridgeState {
     pub target: Arc<RwLock<Option<BridgeTarget>>>,
     pub client: reqwest::Client,
+    pub direct_client: reqwest::Client,
     pub bridge_port: u16,
+}
+
+pub fn is_loopback_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    match parsed.host_str().map(str::to_ascii_lowercase).as_deref() {
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]") => true,
+        Some(host) if host.starts_with("127.") => true,
+        _ => false,
+    }
 }
 
 impl BridgeState {
@@ -43,6 +55,14 @@ impl BridgeState {
 
     pub async fn get_target(&self) -> Option<BridgeTarget> {
         self.target.read().await.clone()
+    }
+
+    pub fn client_for(&self, url: &str) -> &reqwest::Client {
+        if is_loopback_url(url) {
+            &self.direct_client
+        } else {
+            &self.client
+        }
     }
 }
 
@@ -165,6 +185,7 @@ fn offline_recovery_html(profile_name: &str, hub_url: &str, detail: &str) -> Htm
     p {{ margin: 6px 0; font-size: 13px; color: #9aa3b2; line-height: 1.5; }}
     code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #cbd5e1; }}
     .actions {{ display: flex; gap: 10px; margin-top: 18px; }}
+    .drag-strip {{ position: fixed; top: 0; left: 0; right: 0; height: 48px; }}
     button {{
       flex: 1; height: 34px; border-radius: 8px; border: 1px solid #2e3440; background: #1f2430;
       color: #f1f5f9; font-size: 13px; cursor: pointer;
@@ -174,6 +195,7 @@ fn offline_recovery_html(profile_name: &str, hub_url: &str, detail: &str) -> Htm
   </style>
 </head>
 <body>
+  <div class="drag-strip" data-tauri-drag-region></div>
   <div class="card">
     <h1>无法连接到 {safe_name}</h1>
     <p>目标地址：<code>{safe_url}</code></p>
@@ -183,6 +205,14 @@ fn offline_recovery_html(profile_name: &str, hub_url: &str, detail: &str) -> Htm
       <button onclick="window.__TAURI__?.core?.invoke('desktop_open_launcher')">管理主控服务器（Hub）</button>
     </div>
   </div>
+  <script>
+    window.__TAURI__?.event?.listen('desktop:menu-action', (ev) => {{
+      const action = ev && ev.payload && ev.payload.action;
+      if (action === 'close-or-hide') {{
+        window.__TAURI__?.window?.getCurrentWindow?.().close();
+      }}
+    }});
+  </script>
 </body>
 </html>"#
     ))
@@ -308,7 +338,7 @@ async fn http_proxy_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
-    let mut req_builder = state.client.request(req_method, &upstream_url);
+    let mut req_builder = state.client_for(&upstream_url).request(req_method, &upstream_url);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
         if is_hop_by_hop_request_header(&lower) {
@@ -409,10 +439,16 @@ pub async fn start_local_bridge(initial_target: Option<BridgeTarget>) -> Result<
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let direct_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|e| format!("初始化直连 HTTP 客户端失败: {e}"))?;
 
     let state = BridgeState {
         target: Arc::new(RwLock::new(initial_target)),
         client,
+        direct_client,
         bridge_port: port,
     };
 
@@ -491,7 +527,7 @@ mod tests {
         .await
         .unwrap();
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let ok = client
             .get(format!("{}/api/ping", started.url))
             .header("Origin", &started.url)

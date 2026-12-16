@@ -71,7 +71,28 @@ pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8
 }
 
 #[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+#[cfg(target_os = "macos")]
 pub async fn capture_region_screenshot(_app: &AppHandle) -> Result<ScreenshotResult, String> {
+    // SAFETY: CoreGraphics screen capture permission checks take no arguments and are thread-safe.
+    let has_permission = unsafe { CGPreflightScreenCaptureAccess() };
+    if !has_permission {
+        // Trigger macOS to register Mangosteen under Screen Recording settings and prompt the user.
+        let _ = unsafe { CGRequestScreenCaptureAccess() };
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .spawn();
+        return Err(
+            "未授予 macOS「屏幕录制」权限：已在系统设置中为你打开授权页，勾选 Mangosteen 并重启应用即可使用区域截屏"
+                .to_string(),
+        );
+    }
+
     let tmp_path = std::env::temp_dir().join(format!("mgs-shot-{}.png", Uuid::new_v4()));
     let path_clone = tmp_path.clone();
     let status = tokio::task::spawn_blocking(move || {

@@ -226,5 +226,11 @@
     });
   }
 
+  if (/Mac/i.test(navigator.platform || navigator.userAgent || "")) {
+    document.body.classList.add("is-macos");
+    const hint = document.querySelector(".quickbar-foot .small-hint");
+    if (hint) hint.textContent = "↩ 静默派发 · ⌘↩ 派发并跳转";
+  }
+
   void refreshProjects();
 })();

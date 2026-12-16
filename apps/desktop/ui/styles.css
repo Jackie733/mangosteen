@@ -45,6 +45,7 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
+  -webkit-touch-callout: none;
   user-select: none;
 }
 
@@ -59,8 +60,17 @@ html, body {
 }
 
 .titlebar.is-macos {
+  height: 48px;
   padding-left: 78px;
   padding-right: 14px;
+}
+
+.titlebar.is-macos.is-fullscreen {
+  padding-left: 14px;
+}
+
+body.is-macos .shell {
+  height: calc(100% - 48px);
 }
 
 .titlebar-left {
@@ -516,6 +526,11 @@ body.popover-body {
   overflow: hidden;
 }
 
+html:has(body.popover-body.is-macos),
+body.popover-body.is-macos {
+  background: transparent;
+}
+
 .quickbar-shell,
 .tray-shell {
   height: 100%;
@@ -523,6 +538,12 @@ body.popover-body {
   flex-direction: column;
   border: 1px solid var(--border);
   background: var(--surface);
+}
+
+body.popover-body.is-macos .quickbar-shell,
+body.popover-body.is-macos .tray-shell {
+  border-radius: 12px;
+  overflow: hidden;
 }
 
 .quickbar-head,

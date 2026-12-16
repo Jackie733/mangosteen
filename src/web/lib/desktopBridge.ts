@@ -11,10 +11,20 @@ export interface DesktopInfo {
   activeProfileId: string | null;
   activeProfileName: string | null;
   activeHubUrl: string | null;
+  activeProfileKind?: "manual_url" | "local_mac" | "local_wsl" | "remote_ssh" | null;
+  activeProfileUsesSshTunnel?: boolean;
+  activeProfileIsLocal?: boolean;
   closeToTray: boolean;
   preferredEditor?: string | null;
   quickBarShortcut?: string;
 }
+
+export type DesktopMenuAction =
+  | "open-settings"
+  | "check-update"
+  | "new-task"
+  | "global-search"
+  | "close-or-hide";
 
 export interface DesktopHubProfile {
   id: string;
@@ -105,6 +115,7 @@ interface TauriGlobalWindow {
   toggleMaximize(): Promise<void>;
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
+  isFullscreen?(): Promise<boolean>;
   startDragging(): Promise<void>;
 }
 
@@ -186,10 +197,59 @@ export function isLoopbackHubUrl(url: string | null | undefined): boolean {
   }
 }
 
+export function isDesktopLocalHub(info: DesktopInfo | null | undefined): boolean {
+  if (!info) return false;
+  if (typeof info.activeProfileIsLocal === "boolean") {
+    return info.activeProfileIsLocal;
+  }
+  if (info.activeProfileKind === "remote_ssh" || info.activeProfileUsesSshTunnel) {
+    return false;
+  }
+  return isLoopbackHubUrl(info.activeHubUrl);
+}
+
+export function formatDesktopShortcut(shortcut: string | null | undefined, isMac: boolean): string {
+  const clean = shortcut?.trim() ?? "";
+  if (!clean || !isMac) return clean;
+  return clean
+    .split("+")
+    .map((part) => {
+      const lower = part.trim().toLowerCase();
+      switch (lower) {
+        case "commandorcontrol":
+        case "cmdorctrl":
+        case "command":
+        case "cmd":
+        case "super":
+        case "meta":
+          return "⌘";
+        case "shift":
+          return "⇧";
+        case "alt":
+        case "option":
+          return "⌥";
+        case "control":
+        case "ctrl":
+          return "⌃";
+        case "enter":
+        case "return":
+          return "↩";
+        case "escape":
+        case "esc":
+          return "⎋";
+        case "space":
+          return "Space";
+        default:
+          return part.trim().toUpperCase();
+      }
+    })
+    .join("");
+}
+
 /**
  * Determines whether a worktree/project path can safely be opened on the local desktop OS.
  * Only permits:
- * 1. Paths on the Hub's local node when connected to a loopback Hub on the same machine, OR
+ * 1. Paths on the Hub's local node when connected to a genuine local loopback Hub (never an SSH tunnel), OR
  * 2. Linux paths on Windows that have an explicit node -> WSL distro mapping configured.
  */
 export function canOpenPathLocally(params: {
@@ -198,11 +258,18 @@ export function canOpenPathLocally(params: {
   nodeId: string | null | undefined;
   path: string | null | undefined;
   nodeWslMap?: Record<string, string> | null;
+  profileKind?: string | null;
+  usesSshTunnel?: boolean;
+  isLocalHub?: boolean;
 }): boolean {
   const cleanPath = params.path?.trim();
   if (!cleanPath) return false;
   const effectiveNode = params.nodeId?.trim() || "local";
-  if (isLoopbackHubUrl(params.hubUrl) && effectiveNode === "local") {
+  const genuinelyLocalHub =
+    typeof params.isLocalHub === "boolean"
+      ? params.isLocalHub
+      : params.profileKind !== "remote_ssh" && !params.usesSshTunnel && isLoopbackHubUrl(params.hubUrl);
+  if (genuinelyLocalHub && effectiveNode === "local") {
     return true;
   }
   if (params.platform === "windows" && cleanPath.startsWith("/")) {
@@ -323,6 +390,50 @@ export function isDesktopWindowMaximized(): Promise<boolean> {
   return win.isMaximized().catch(() => false);
 }
 
+export function isDesktopWindowFullscreen(): Promise<boolean> {
+  const win = getTauriGlobal()?.window?.getCurrentWindow?.();
+  if (!win?.isFullscreen) return Promise.resolve(false);
+  return win.isFullscreen().catch(() => false);
+}
+
+export function subscribeDesktopFullscreen(handler: (fullscreen: boolean) => void): () => void {
+  const listen = getTauriGlobal()?.event?.listen;
+  if (!listen) return () => {};
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listen<{ fullscreen?: boolean }>("desktop:fullscreen-changed", (ev) => {
+    if (!disposed && typeof ev?.payload?.fullscreen === "boolean") {
+      handler(ev.payload.fullscreen);
+    }
+  }).then((fn) => {
+    if (disposed) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+export function subscribeDesktopMenuAction(handler: (action: DesktopMenuAction) => void): () => void {
+  const listen = getTauriGlobal()?.event?.listen;
+  if (!listen) return () => {};
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listen<{ action?: DesktopMenuAction }>("desktop:menu-action", (ev) => {
+    if (!disposed && ev?.payload?.action) {
+      handler(ev.payload.action);
+    }
+  }).then((fn) => {
+    if (disposed) fn();
+    else unlisten = fn;
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
 export function subscribeDesktopNavigate(handler: (target: DesktopNavigatePayload) => void): () => void {
   const listen = getTauriGlobal()?.event?.listen;
   if (!listen) return () => {};
@@ -344,6 +455,14 @@ export function subscribeDesktopNavigate(handler: (target: DesktopNavigatePayloa
 
 export function detectDesktopEnvironment(): Promise<DesktopEnvironmentInfo | null> {
   return invokeDesktop<DesktopEnvironmentInfo>("desktop_detect_environment").catch(() => null);
+}
+
+export function provisionDesktopLocalNode(input: {
+  hubUrl: string;
+  nodeId: string;
+  token: string;
+}): Promise<DesktopProvisionResult | null> {
+  return invokeDesktop<DesktopProvisionResult>("desktop_provision_local_node", { input });
 }
 
 export function provisionDesktopWslNode(input: {

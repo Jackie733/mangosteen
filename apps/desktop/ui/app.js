@@ -397,11 +397,23 @@
         const line = event?.payload?.line;
         if (typeof line === "string") appendLog(line);
       });
+      void listen("desktop:fullscreen-changed", (event) => {
+        const fs = Boolean(event?.payload?.fullscreen);
+        titlebar.classList.toggle("is-fullscreen", fs);
+      });
+      void listen("desktop:menu-action", (event) => {
+        if (event?.payload?.action === "check-update") {
+          btnCheckDesktopUpdate.click();
+        }
+      });
     }
 
     desktopInfo = await invoke("desktop_get_info");
     if (desktopInfo.platform === "macos") {
+      document.body.classList.add("is-macos");
       titlebar.classList.add("is-macos");
+      const isFs = await winApi?.isFullscreen?.().catch(() => false);
+      titlebar.classList.toggle("is-fullscreen", Boolean(isFs));
     }
     versionBadge.textContent = `Desktop v${desktopInfo.version}`;
     chkCloseToTray.checked = Boolean(desktopInfo.closeToTray);

@@ -12,8 +12,8 @@ use crate::profiles::{
 };
 use crate::provisioner::{
     check_desktop_update, detect_environment, is_loopback_hub_url, provision_local_mac_hub,
-    provision_ssh_hub, provision_ssh_node, provision_wsl_hub, provision_wsl_node,
-    validate_ssh_target, validate_wsl_distro_name, wait_for_hub_reachable,
+    provision_local_node, provision_ssh_hub, provision_ssh_node, provision_wsl_hub,
+    provision_wsl_node, validate_ssh_target, validate_wsl_distro_name, wait_for_hub_reachable,
     DesktopEnvironmentInfo, DesktopUpdateCheckResult, ProvisionResult,
 };
 use crate::tray::{refresh_tray_menu, show_main_window, update_tray_badge};
@@ -59,9 +59,18 @@ pub struct DesktopInfo {
     pub active_profile_id: Option<String>,
     pub active_profile_name: Option<String>,
     pub active_hub_url: Option<String>,
+    pub active_profile_kind: Option<HubProfileKind>,
+    pub active_profile_uses_ssh_tunnel: bool,
+    pub active_profile_is_local: bool,
     pub close_to_tray: bool,
     pub preferred_editor: Option<String>,
     pub quick_bar_shortcut: String,
+}
+
+pub fn is_profile_local_hub(profile: &HubProfile) -> bool {
+    profile.kind != HubProfileKind::RemoteSsh
+        && !profile.use_ssh_tunnel
+        && is_loopback_hub_url(&profile.url)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -313,6 +322,9 @@ pub fn desktop_get_info(state: State<'_, DesktopAppState>) -> DesktopInfo {
         active_profile_id: active.map(|p| p.id.clone()),
         active_profile_name: active.map(|p| p.name.clone()),
         active_hub_url: active.map(|p| p.url.clone()),
+        active_profile_kind: active.map(|p| p.kind.clone()),
+        active_profile_uses_ssh_tunnel: active.is_some_and(|p| p.use_ssh_tunnel),
+        active_profile_is_local: active.is_some_and(is_profile_local_hub),
         close_to_tray: cfg.close_to_tray,
         preferred_editor: cfg.preferred_editor.clone(),
         quick_bar_shortcut: cfg.quick_bar_shortcut.clone(),
@@ -483,10 +495,11 @@ pub async fn desktop_test_hub(
         load_hub_password(&state.config_dir, pid)
     });
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+    let mut client_builder = reqwest::Client::builder().timeout(Duration::from_secs(5));
+    if is_loopback_hub_url(&base_url) {
+        client_builder = client_builder.no_proxy();
+    }
+    let client = match client_builder.build() {
         Ok(c) => c,
         Err(e) => {
             return Ok(HubProbeResult {
@@ -821,7 +834,7 @@ pub async fn desktop_quick_list_projects(
     };
 
     let url = format!("{}/api/hub/state", target.base_url.trim_end_matches('/'));
-    let req = apply_hub_auth(state.bridge.client.get(&url).timeout(Duration::from_secs(6)), &target);
+    let req = apply_hub_auth(state.bridge.client_for(&url).get(&url).timeout(Duration::from_secs(6)), &target);
     let res = match req.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -942,7 +955,7 @@ pub async fn desktop_quick_dispatch_task(
             .mime_str(&att.mime_type)
             .map_err(|e| format!("构造上传附件失败: {e}"))?;
         let form = reqwest::multipart::Form::new().part("files", part);
-        let up_res = apply_hub_auth(state.bridge.client.post(&upload_url).multipart(form), &target)
+        let up_res = apply_hub_auth(state.bridge.client_for(&upload_url).post(&upload_url).multipart(form), &target)
             .send()
             .await
             .map_err(|e| format!("上传图片附件失败: {e}"))?;
@@ -973,7 +986,7 @@ pub async fn desktop_quick_dispatch_task(
         payload["stagedAttachmentIds"] = serde_json::json!(staged_attachment_ids);
     }
 
-    let res = apply_hub_auth(state.bridge.client.post(&create_url).json(&payload), &target)
+    let res = apply_hub_auth(state.bridge.client_for(&create_url).post(&create_url).json(&payload), &target)
         .send()
         .await
         .map_err(|e| format!("派发任务失败: {e}"))?;
@@ -1028,7 +1041,7 @@ pub async fn desktop_tray_snapshot(
     };
 
     let url = format!("{}/api/hub/attention", target.base_url.trim_end_matches('/'));
-    let req = apply_hub_auth(state.bridge.client.get(&url).timeout(Duration::from_secs(6)), &target);
+    let req = apply_hub_auth(state.bridge.client_for(&url).get(&url).timeout(Duration::from_secs(6)), &target);
     let res = match req.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
@@ -1098,7 +1111,7 @@ pub async fn desktop_tray_answer_elicitation(
     if let Some(content) = input.content {
         payload["content"] = content;
     }
-    let res = apply_hub_auth(state.bridge.client.post(&url).json(&payload), &target)
+    let res = apply_hub_auth(state.bridge.client_for(&url).post(&url).json(&payload), &target)
         .send()
         .await
         .map_err(|e| format!("提交确认失败: {e}"))?;
@@ -1181,6 +1194,14 @@ pub struct ProvisionWslNodeInput {
 #[serde(rename_all = "camelCase")]
 pub struct ProvisionSshNodeInput {
     pub ssh_target: String,
+    pub hub_url: String,
+    pub node_id: String,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionLocalNodeInput {
     pub hub_url: String,
     pub node_id: String,
     pub token: String,
@@ -1474,6 +1495,33 @@ pub async fn desktop_provision_ssh_node(
 }
 
 #[tauri::command]
+pub async fn desktop_provision_local_node(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    input: ProvisionLocalNodeInput,
+) -> Result<ProvisionResult, String> {
+    require_trusted_desktop_origin(&window, &state)?;
+    let clean_hub_url = normalize_hub_url(&input.hub_url)?;
+    if is_loopback_hub_url(&clean_hub_url) {
+        return Err("本机作为执行节点接入远程主控 Hub 时不能使用 127.0.0.1 / localhost，请填写主控 Hub 的局域网或 Tailscale 可达地址".to_string());
+    }
+    let host_label = if cfg!(target_os = "macos") {
+        "当前 Mac 本机"
+    } else {
+        "当前本机"
+    };
+    confirm_native_node_provisioning(
+        &app,
+        host_label.to_string(),
+        clean_hub_url.clone(),
+        input.node_id.clone(),
+    )
+    .await?;
+    provision_local_node(&app, &clean_hub_url, &input.node_id, &input.token).await
+}
+
+#[tauri::command]
 pub async fn desktop_check_update(
     window: WebviewWindow,
     state: State<'_, DesktopAppState>,
@@ -1502,5 +1550,36 @@ mod tests {
         assert!(!same_url_origin("http://192.168.1.10:4318", "http://192.168.1.11:4318"));
         assert!(!same_url_origin("http://192.168.1.10:4318", "http://192.168.1.10:4319"));
         assert!(!same_url_origin("http://hub.example.com", "https://hub.example.com"));
+    }
+
+    #[test]
+    fn never_misclassifies_ssh_tunneled_remote_hub_as_local() {
+        let local_mac = HubProfile {
+            id: "local-default".into(),
+            name: "本机 Hub".into(),
+            url: "http://127.0.0.1:4318".into(),
+            kind: HubProfileKind::LocalMac,
+            wsl_distro: None,
+            ssh_target: None,
+            ssh_remote_port: None,
+            use_ssh_tunnel: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert!(is_profile_local_hub(&local_mac));
+
+        let tunneled_ssh = HubProfile {
+            id: "hub-ssh".into(),
+            name: "Ubuntu SSH".into(),
+            url: "http://127.0.0.1:4318".into(),
+            kind: HubProfileKind::RemoteSsh,
+            wsl_distro: None,
+            ssh_target: Some("dev@192.168.1.116".into()),
+            ssh_remote_port: Some(4318),
+            use_ssh_tunnel: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert!(!is_profile_local_hub(&tunneled_ssh));
     }
 }

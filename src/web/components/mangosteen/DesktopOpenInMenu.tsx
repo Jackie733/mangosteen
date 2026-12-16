@@ -59,6 +59,9 @@ export function DesktopOpenInMenu({ path, nodeId }: DesktopOpenInMenuProps) {
     nodeId,
     path,
     nodeWslMap: env?.nodeWslMap,
+    profileKind: info.activeProfileKind,
+    usesSshTunnel: info.activeProfileUsesSshTunnel,
+    isLocalHub: info.activeProfileIsLocal,
   });
   const canConfigureWsl = info.platform === "windows" && path.startsWith("/") && wslDistros.length > 0;
 

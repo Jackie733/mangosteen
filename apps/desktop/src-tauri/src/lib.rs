@@ -5,6 +5,7 @@ pub mod deeplink;
 pub mod editors;
 pub mod hub_watcher;
 pub mod keychain;
+pub mod menu;
 pub mod profiles;
 pub mod provisioner;
 pub mod tray;
@@ -18,13 +19,16 @@ use keychain::load_hub_password;
 use profiles::{desktop_config_dir, load_config, save_config, DesktopConfig, HubProfileKind};
 use provisioner::SshTunnelManager;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_deep_link::DeepLinkExt;
 use tokio::sync::watch;
 use tray::{init_tray, show_main_window};
 use url::Url;
-use windows::{prewarm_auxiliary_windows, register_quickbar_shortcut};
+use windows::{
+    prewarm_auxiliary_windows, register_quickbar_shortcut, QUICKBAR_LABEL, TRAY_POPOVER_LABEL,
+};
 
 pub struct DesktopAppState {
     pub config_dir: PathBuf,
@@ -34,6 +38,7 @@ pub struct DesktopAppState {
     pub pending_deeplink: Mutex<Option<DeepLinkTarget>>,
     pub watcher_gen_tx: watch::Sender<u64>,
     pub ssh_tunnel: Arc<SshTunnelManager>,
+    pub main_fullscreen: AtomicBool,
 }
 
 impl DesktopAppState {
@@ -74,7 +79,9 @@ pub fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let win_builder = win_builder
         .decorations(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
-        .hidden_title(true);
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(14.0, 22.0))
+        .allow_link_preview(false);
 
     #[cfg(not(target_os = "macos"))]
     let win_builder = win_builder.decorations(false);
@@ -135,6 +142,7 @@ pub fn run() {
         pending_deeplink: Mutex::new(None),
         watcher_gen_tx,
         ssh_tunnel: Arc::new(SshTunnelManager::default()),
+        main_fullscreen: AtomicBool::new(false),
     };
 
     let mut builder = tauri::Builder::default()
@@ -143,7 +151,11 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_window_state::Builder::default().build());
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_denylist(&[QUICKBAR_LABEL, TRAY_POPOVER_LABEL])
+                .build(),
+        );
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -205,21 +217,34 @@ pub fn run() {
             commands::desktop_provision_local_hub,
             commands::desktop_provision_wsl_hub,
             commands::desktop_provision_ssh_hub,
+            commands::desktop_provision_local_node,
             commands::desktop_provision_wsl_node,
             commands::desktop_provision_ssh_node,
             commands::desktop_check_update,
         ])
+        .on_menu_event(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            menu::handle_macos_menu_event(app_handle, event.id().as_ref());
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
 
             // Build frameless main window with OS-appropriate native chrome.
             let _main_win = ensure_main_window(&handle)?;
 
+            // Install a native macOS menu bar with standard Edit/View/Window items + Mangosteen actions.
+            let cfg_snapshot = handle.state::<DesktopAppState>().config.lock().unwrap().clone();
+            #[cfg(target_os = "macos")]
+            if let Ok(app_menu) = menu::build_macos_app_menu(&handle, &cfg_snapshot) {
+                let _ = app.set_menu(app_menu);
+            }
+
             // Pre-warm hidden Quick Command Bar and Tray Popover windows for instant pop-up.
             prewarm_auxiliary_windows(&handle);
 
             // Register global shortcut for Quick Command Bar (ignore conflict errors gracefully).
-            let cfg_snapshot = handle.state::<DesktopAppState>().config.lock().unwrap().clone();
             let _ = register_quickbar_shortcut(&handle, &cfg_snapshot.quick_bar_shortcut, None);
 
             // System tray with live multi-Hub switcher + Tray Popover on left click.
@@ -269,21 +294,36 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    let close_to_tray = window
-                        .app_handle()
-                        .state::<DesktopAppState>()
-                        .config
-                        .lock()
-                        .unwrap()
-                        .close_to_tray;
-                    if close_to_tray {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    } else {
-                        // Exit cleanly so pre-warmed hidden auxiliary windows don't keep a zombie process alive.
-                        window.app_handle().exit(0);
+                match event {
+                    WindowEvent::Resized(_) => {
+                        if let Ok(is_fs) = window.is_fullscreen() {
+                            let state = window.app_handle().state::<DesktopAppState>();
+                            let prev = state.main_fullscreen.swap(is_fs, Ordering::Relaxed);
+                            if prev != is_fs {
+                                let _ = window.emit(
+                                    "desktop:fullscreen-changed",
+                                    serde_json::json!({ "fullscreen": is_fs }),
+                                );
+                            }
+                        }
                     }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let close_to_tray = window
+                            .app_handle()
+                            .state::<DesktopAppState>()
+                            .config
+                            .lock()
+                            .unwrap()
+                            .close_to_tray;
+                        if close_to_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        } else {
+                            // Exit cleanly so pre-warmed hidden auxiliary windows don't keep a zombie process alive.
+                            window.app_handle().exit(0);
+                        }
+                    }
+                    _ => {}
                 }
             }
         })

@@ -17,10 +17,12 @@ import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/M
 import { Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
 import {
+  desktopWindowControl,
   isDesktopApp,
   openDesktopLauncher,
   setDesktopBadgeCount,
   setDesktopNotificationsEnabled,
+  subscribeDesktopMenuAction,
   subscribeDesktopNavigate,
 } from "./lib/desktopBridge.ts";
 import {
@@ -219,10 +221,58 @@ function MangosteenShell() {
   }, [hub]);
 
   useEffect(() => {
+    if (!isDesktopApp()) return;
+    return subscribeDesktopMenuAction((action) => {
+      const ui = useUiStore.getState();
+      if (action === "close-or-hide") {
+        if (ui.searchDialogOpen) {
+          ui.setSearchDialogOpen(false);
+          return;
+        }
+        if (ui.rightPanelOpen) {
+          ui.setRightPanelOpen(false);
+          return;
+        }
+        void desktopWindowControl("close");
+        return;
+      }
+      if (!authed) return;
+      if (action === "open-settings" || action === "check-update") {
+        ui.setGlobalSettingsOpen(true, "general");
+        return;
+      }
+      if (action === "global-search") {
+        if (ui.searchDialogOpen) {
+          ui.setSearchDialogOpen(false);
+          return;
+        }
+        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
+        ui.setSearchDialogOpen(true);
+        return;
+      }
+      if (action === "new-task") {
+        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
+        const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
+        if (target.disabled) return;
+        if (hub?.hubMode && target.projectId && target.projectId !== hub.activeProjectId) {
+          void api.activateHubProject(target.projectId).catch(() => {});
+        }
+        ui.selectTask(null, target.projectId);
+        focusComposerInput();
+      }
+    });
+  }, [authed, hub]);
+
+  useEffect(() => {
     if (!authed) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (isDesktopApp() && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
         const lower = event.key.toLowerCase();
+        if (lower === ",") {
+          event.preventDefault();
+          useUiStore.getState().setGlobalSettingsOpen(true, "general");
+          return;
+        }
         if (lower === "w") {
           const ui = useUiStore.getState();
           if (ui.rightPanelOpen) {

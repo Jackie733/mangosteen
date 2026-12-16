@@ -1,5 +1,7 @@
 use crate::profiles::DesktopConfig;
 use crate::windows::{show_quickbar, toggle_tray_popover};
+#[cfg(target_os = "macos")]
+use tauri::image::Image;
 use tauri::{
     menu::{Menu, MenuBuilder, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
@@ -8,10 +10,34 @@ use tauri::{
 
 pub const TRAY_ID: &str = "mangosteen-tray";
 
+pub fn format_shortcut_for_os(shortcut: &str, is_macos: bool) -> String {
+    let trimmed = shortcut.trim();
+    if !is_macos || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    for raw in trimmed.split('+') {
+        let token = raw.trim();
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" | "meta" => out.push('⌘'),
+            "shift" => out.push('⇧'),
+            "alt" | "option" => out.push('⌥'),
+            "control" | "ctrl" => out.push('⌃'),
+            "enter" | "return" => out.push('↩'),
+            "escape" | "esc" => out.push('⎋'),
+            "space" => out.push_str("Space"),
+            _ => out.push_str(&token.to_ascii_uppercase()),
+        }
+    }
+    out
+}
+
 pub fn build_tray_menu(app: &AppHandle, cfg: &DesktopConfig) -> tauri::Result<Menu<tauri::Wry>> {
     let mut builder = MenuBuilder::new(app);
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
-    let quickbar_label = format!("快速派发任务 ({})", cfg.quick_bar_shortcut);
+    let shortcut_display = format_shortcut_for_os(&cfg.quick_bar_shortcut, cfg!(target_os = "macos"));
+    let quickbar_label = format!("快速派发任务 ({shortcut_display})");
     let quickbar_item = MenuItem::with_id(app, "tray_quickbar", quickbar_label, true, None::<&str>)?;
     let launcher_item = MenuItem::with_id(app, "tray_launcher", "管理主控服务器（Hub）…", true, None::<&str>)?;
     builder = builder
@@ -82,8 +108,19 @@ where
             }
         });
 
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(template_icon) = Image::from_bytes(include_bytes!("../icons/tray-template.png")) {
+            builder = builder.icon_templated(template_icon);
+        } else if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(icon) = app.default_window_icon() {
+            builder = builder.icon(icon.clone());
+        }
     }
 
     builder.build(app)
@@ -109,5 +146,20 @@ pub fn update_tray_badge(app: &AppHandle, count: u32) {
     if let Some(win) = app.get_webview_window("main") {
         let badge = if count > 0 { Some(count as i64) } else { None };
         let _ = win.set_badge_count(badge);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_shortcuts_with_macos_glyphs_and_keeps_windows_readable() {
+        assert_eq!(format_shortcut_for_os("CommandOrControl+Shift+M", true), "⌘⇧M");
+        assert_eq!(format_shortcut_for_os("Alt+Shift+Space", true), "⌥⇧Space");
+        assert_eq!(
+            format_shortcut_for_os("CommandOrControl+Shift+M", false),
+            "CommandOrControl+Shift+M"
+        );
     }
 }

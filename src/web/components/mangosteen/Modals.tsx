@@ -18,7 +18,7 @@ import {
   type ProjectCheckCommand,
 } from "../../../core/types.ts";
 import { api, type BrowseDirResponse } from "../../api.ts";
-import { getDesktopInfo, isDesktopApp, isLoopbackHubUrl, pickDesktopDirectory } from "../../lib/desktopBridge.ts";
+import { getDesktopInfo, isDesktopApp, isDesktopLocalHub, pickDesktopDirectory } from "../../lib/desktopBridge.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import { queryClient, qk, useHubStateQuery, useProjectQuery } from "../../queries.ts";
 import { useUiStore, type ProjectSettingsSection } from "../../stores/uiStore.ts";
@@ -73,7 +73,7 @@ export function AddProjectModal() {
     let cancelled = false;
     void getDesktopInfo().then((info) => {
       if (!cancelled) {
-        setDesktopLocalHub(isLoopbackHubUrl(info?.activeHubUrl));
+        setDesktopLocalHub(isDesktopLocalHub(info));
       }
     });
     return () => {

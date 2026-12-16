@@ -994,4 +994,14 @@ body:has(.right-panel-resizer[data-dragging]) {
     animation: none;
   }
 }
+
+/* Native macOS desktop WebView polish: suppress web callouts and accidental chrome selection */
+:root[data-desktop-os="macos"] {
+  -webkit-touch-callout: none;
+}
+:root[data-desktop-os="macos"] [data-tauri-drag-region],
+:root[data-desktop-os="macos"] #mgs-sidebar {
+  -webkit-user-select: none;
+  user-select: none;
+}
 }

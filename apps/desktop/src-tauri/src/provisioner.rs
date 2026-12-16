@@ -198,22 +198,50 @@ pub fn is_ssh_available() -> bool {
 
 pub fn find_local_mgs_binary() -> Option<PathBuf> {
     if let Some(home) = dirs::home_dir() {
-        let preferred = home.join(".local").join("bin").join("mgs");
-        if preferred.is_file() {
-            return Some(preferred);
+        for candidate in [
+            home.join(".local").join("bin").join("mgs"),
+            home.join(".bun").join("bin").join("mgs"),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(out) = Command::new("sh")
-            .args(["-lc", "command -v mgs"])
-            .stdin(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(PathBuf::from(s));
+        for static_bin in ["/opt/homebrew/bin/mgs", "/usr/local/bin/mgs"] {
+            let p = PathBuf::from(static_bin);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        // macOS GUI apps inherit a minimal PATH and users default to zsh, so probe the user's
+        // login shell (e.g. /bin/zsh) before falling back to /bin/sh.
+        let mut shells: Vec<String> = Vec::new();
+        if let Ok(sh) = std::env::var("SHELL") {
+            let trimmed = sh.trim();
+            if !trimmed.is_empty() && PathBuf::from(trimmed).is_file() {
+                shells.push(trimmed.to_string());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if !shells.iter().any(|s| s == "/bin/zsh") && PathBuf::from("/bin/zsh").is_file() {
+            shells.push("/bin/zsh".to_string());
+        }
+        if !shells.iter().any(|s| s == "sh" || s == "/bin/sh") {
+            shells.push("sh".to_string());
+        }
+        for shell in shells {
+            if let Ok(out) = Command::new(&shell)
+                .args(["-lc", "command -v mgs"])
+                .stdin(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() && PathBuf::from(&s).is_file() {
+                        return Some(PathBuf::from(s));
+                    }
                 }
             }
         }
@@ -289,10 +317,11 @@ pub async fn resolve_latest_hub_installer(repo: &str) -> Result<ResolvedHubRelea
 }
 
 pub async fn probe_hub_health(base_url: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
+    if is_loopback_hub_url(base_url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
     let url = format!("{}/api/health", base_url.trim_end_matches('/'));
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -319,10 +348,11 @@ pub async fn probe_hub_reachable(base_url: &str) -> Option<Option<String>> {
     if let Some(v) = probe_hub_health(base_url).await {
         return Some(Some(v));
     }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()
-        .ok()?;
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(2));
+    if is_loopback_hub_url(base_url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder.build().ok()?;
     let url = format!("{}/api/auth/status", base_url.trim_end_matches('/'));
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
@@ -475,7 +505,7 @@ fi
 echo "检测到已安装 mgs: $BIN，正在接入主控 Hub..."
 "$BIN" node connect {q_hub} --id {q_id} --token {q_token} --save-only
 SERVICE_MODE="daemon"
-if "$BIN" node service install >/dev/null 2>&1; then
+if "$BIN" node install >/dev/null 2>&1; then
   SERVICE_MODE="service"
 else
   echo "用户级服务不可用，改用后台进程启动节点..."
@@ -815,6 +845,51 @@ pub async fn provision_ssh_node(
     })
     .await
     .map_err(|e| format!("SSH 节点接入任务异常: {e}"))??;
+
+    Ok(ProvisionResult {
+        ok: true,
+        url: hub_url.to_string(),
+        version: None,
+        service_mode: parsed.and_then(|p| p.service_mode),
+        logs,
+    })
+}
+
+pub async fn provision_local_node(
+    app: &AppHandle,
+    hub_url: &str,
+    node_id: &str,
+    token: &str,
+) -> Result<ProvisionResult, String> {
+    if cfg!(target_os = "windows") {
+        return Err("Windows 本机请使用 WSL2 节点接入".to_string());
+    }
+    if is_loopback_hub_url(hub_url) {
+        return Err("本机作为远端执行节点接入时，请填写主控 Hub 的局域网或 Tailscale 可达地址（不能使用 127.0.0.1 / localhost）".to_string());
+    }
+    let clean_id = validate_node_identifier(node_id, "节点 ID")?;
+    let clean_token = validate_node_identifier(token, "节点 Token")?;
+    emit_log(
+        app,
+        &format!("正在将本机配置为执行节点 {clean_id} 并接入 {hub_url}..."),
+        "stdout",
+    );
+
+    let repo = release_repo();
+    let installer = if find_local_mgs_binary().is_some() {
+        None
+    } else {
+        resolve_latest_hub_installer(&repo).await.ok()
+    };
+    let script = build_node_bootstrap_script(hub_url, &clean_id, &clean_token, &repo, installer.as_ref());
+    let app_clone = app.clone();
+    let (logs, parsed) = tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("sh");
+        cmd.arg("-s");
+        run_command_streaming(&app_clone, cmd, Some(script))
+    })
+    .await
+    .map_err(|e| format!("本机节点接入任务异常: {e}"))??;
 
     Ok(ProvisionResult {
         ok: true,
@@ -1238,7 +1313,8 @@ Host dev_mac
         let tricky_url = "http://192.168.1.116:4318/$(whoami)\"`id`";
         let node_script = build_node_bootstrap_script(tricky_url, "wsl-1", "tok_abc", "tsien-dev/mangosteen", Some(&installer));
         assert!(node_script.contains("--version 'hub-v7.1.0'"));
-        assert!(node_script.contains("node service install"));
+        assert!(node_script.contains("node install"));
+        assert!(!node_script.contains("node service install"));
         assert!(!node_script.contains(&format!("\"\\\"{tricky_url}\\\"\"")));
         let expected_json_arg = shell_single_quote(&serde_json::to_string(tricky_url).unwrap());
         assert!(node_script.contains(&expected_json_arg));

@@ -72,11 +72,44 @@ fn find_monitor_for_point(app: &AppHandle, px: i32, py: i32) -> Option<MonitorRe
     })
 }
 
+#[cfg(target_os = "macos")]
+fn configure_macos_floating_panel(win: &WebviewWindow, corner_radius: f64) {
+    use objc2_app_kit::{NSColor, NSWindow, NSWindowCollectionBehavior};
+
+    let Ok(raw_ns_window) = win.ns_window() else {
+        return;
+    };
+    if raw_ns_window.is_null() {
+        return;
+    }
+    // SAFETY: Tauri guarantees `ns_window()` returns a valid `NSWindow` pointer on the main thread
+    // during window construction / setup.
+    unsafe {
+        let ns_win = &*(raw_ns_window as *const NSWindow);
+        let behavior = ns_win.collectionBehavior()
+            | NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle;
+        ns_win.setCollectionBehavior(behavior);
+        ns_win.setOpaque(false);
+        ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
+        ns_win.setHasShadow(true);
+
+        if let Some(content_view) = ns_win.contentView() {
+            content_view.setWantsLayer(true);
+            if let Some(layer) = content_view.layer() {
+                layer.setCornerRadius(corner_radius);
+                layer.setMasksToBounds(true);
+            }
+        }
+    }
+}
+
 fn ensure_quickbar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(QUICKBAR_LABEL) {
         return Ok(existing);
     }
-    let win = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         QUICKBAR_LABEL,
         WebviewUrl::App("quickbar.html".into()),
@@ -88,8 +121,19 @@ fn ensure_quickbar_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .always_on_top(true)
     .skip_taskbar(true)
     .center()
-    .visible(false)
-    .build()?;
+    .visible(false);
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .transparent(true)
+        .shadow(true)
+        .visible_on_all_workspaces(true)
+        .allow_link_preview(false);
+
+    let win = builder.build()?;
+
+    #[cfg(target_os = "macos")]
+    configure_macos_floating_panel(&win, 12.0);
 
     let win_clone = win.clone();
     win.on_window_event(move |event| {
@@ -104,7 +148,7 @@ fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     if let Some(existing) = app.get_webview_window(TRAY_POPOVER_LABEL) {
         return Ok(existing);
     }
-    let win = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         TRAY_POPOVER_LABEL,
         WebviewUrl::App("tray.html".into()),
@@ -115,8 +159,19 @@ fn ensure_tray_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     .resizable(false)
     .always_on_top(true)
     .skip_taskbar(true)
-    .visible(false)
-    .build()?;
+    .visible(false);
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .transparent(true)
+        .shadow(true)
+        .visible_on_all_workspaces(true)
+        .allow_link_preview(false);
+
+    let win = builder.build()?;
+
+    #[cfg(target_os = "macos")]
+    configure_macos_floating_panel(&win, 12.0);
 
     let win_clone = win.clone();
     win.on_window_event(move |event| {

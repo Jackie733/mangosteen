@@ -529,7 +529,7 @@ export function Sidebar() {
       setSidebarOpen(false);
     }
   };
-  const { isDesktop, isMac } = useDesktopRuntimeInfo();
+  const { isDesktop, showMacTrafficLightInset } = useDesktopRuntimeInfo();
 
   return (
     <>
@@ -546,8 +546,8 @@ export function Sidebar() {
         data-tauri-drag-region={isDesktop ? "" : undefined}
         onDoubleClick={handleDesktopHeaderDoubleClick}
         className={cn(
-          "flex h-12 shrink-0 items-center justify-between gap-1 border-b border-border pr-3",
-          isDesktop && isMac ? "pl-[78px]" : "pl-3",
+          "flex h-12 shrink-0 select-none items-center justify-between gap-1 border-b border-border pr-3",
+          showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
         )}
       >
         {isDesktop ? (

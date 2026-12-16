@@ -149,7 +149,7 @@ elif [ "$MODE" = "node" ]; then
   fi
   log "Connecting execution node ${NODE_ID} -> ${NODE_HUB_URL}..."
   "$BIN_PATH" node connect "$NODE_HUB_URL" --id "$NODE_ID" --token "$NODE_TOKEN" --save-only >/dev/null
-  if "$BIN_PATH" node service install >/dev/null 2>&1; then
+  if "$BIN_PATH" node install >/dev/null 2>&1; then
     NODE_MODE="service"
   else
     nohup "$BIN_PATH" node run >/dev/null 2>&1 &

@@ -4,8 +4,10 @@ import { api, type NodeSummary } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import {
   detectDesktopEnvironment,
+  isDesktopLocalHub,
   isLoopbackHubUrl,
   listDesktopProfiles,
+  provisionDesktopLocalNode,
   provisionDesktopSshNode,
   provisionDesktopWslNode,
   subscribeDesktopProvisionLogs,
@@ -84,7 +86,7 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
   const [selectedWslDistro, setSelectedWslDistro] = useState("");
   const [sshHostInput, setSshHostInput] = useState("");
   const [provisionHubUrl, setProvisionHubUrl] = useState("");
-  const [provisioningMode, setProvisioningMode] = useState<"wsl" | "ssh" | null>(null);
+  const [provisioningMode, setProvisioningMode] = useState<"local" | "wsl" | "ssh" | null>(null);
   const [provisionLogs, setProvisionLogs] = useState<string[]>([]);
 
   const localHubVersion = nodes.find((n) => n.isLocal)?.version ?? null;
@@ -169,6 +171,41 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
       return candidates[0] ?? null;
     }
     return null;
+  };
+
+  const handleOneClickLocalNode = async () => {
+    if (provisioningMode) return;
+    const precheckUrl = resolveCallbackHubUrl({ allowLoopback: false });
+    if (!precheckUrl) {
+      showToast("本机接入远程主控 Hub 不能回连 127.0.0.1 / localhost，请先在上方填写主控 Hub 的局域网或 Tailscale 地址", "warning");
+      return;
+    }
+    setProvisioningMode("local");
+    setProvisionLogs([]);
+    try {
+      const baseId = envInfo?.platform === "macos" ? "mac" : "local-node";
+      const displayName = envInfo?.platform === "macos" ? "本机 Mac" : "本机节点";
+      const nodeId = uniqueNodeId(sanitizeNodeId(baseId, "mac"), nodes);
+      const created = await api.createNode({ id: nodeId, name: displayName });
+      const hubUrl = resolveCallbackHubUrl({
+        allowLoopback: false,
+        connectCommand: created.connectCommand,
+      });
+      if (!hubUrl) {
+        throw new Error("本机接入远程主控 Hub 必须使用非回环的主控地址");
+      }
+      await provisionDesktopLocalNode({
+        hubUrl,
+        nodeId: created.node?.id ?? nodeId,
+        token: created.token,
+      });
+      await queryClient.invalidateQueries({ queryKey: qk.hub });
+      showToast(`已将${displayName}自动接入并安装常驻节点服务`, "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `本机节点接入失败：${String(err)}`, "error");
+    } finally {
+      setProvisioningMode(null);
+    }
   };
 
   const handleOneClickWslNode = async () => {
@@ -314,6 +351,9 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
     }
   };
 
+  const canOneClickLocalMac = Boolean(
+    isDesktop && envInfo?.platform === "macos" && !isDesktopLocalHub(desktopInfo),
+  );
   const canOneClickWsl = Boolean(isDesktop && envInfo?.platform === "windows" && envInfo.wslDistros.length > 0);
   const canOneClickSsh = Boolean(isDesktop && envInfo?.sshAvailable);
 
@@ -424,8 +464,8 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
         })}
       </div>
 
-      {/* Desktop One-Click Node Provisioning (WSL2 + SSH) */}
-      {(canOneClickWsl || canOneClickSsh) && (
+      {/* Desktop One-Click Node Provisioning (Local Mac / WSL2 / SSH) */}
+      {(canOneClickLocalMac || canOneClickWsl || canOneClickSsh) && (
         <div
           className="flex flex-col gap-3 rounded-xl border border-brand/25 bg-brand-soft/30 p-4"
           data-testid="desktop-oneclick-node-card"
@@ -451,6 +491,28 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
               className="font-mono text-xs"
             />
           </div>
+
+          {canOneClickLocalMac && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/80 p-3">
+              <div className="min-w-44 flex-1">
+                <div className="text-xs font-medium text-foreground">将当前 Mac 本机接入为执行节点</div>
+                <div className="text-[11px] text-muted-foreground">
+                  自动复用或下载独立版 mgs 并注册为 macOS LaunchAgent 常驻保活，连接当前远端主控 Hub。
+                </div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                data-testid="oneclick-local-mac-node-btn"
+                disabled={Boolean(provisioningMode)}
+                loading={provisioningMode === "local"}
+                onClick={() => void handleOneClickLocalNode()}
+              >
+                <Terminal aria-hidden="true" className="size-3.5" />
+                <span>一键接入本机 Mac</span>
+              </Button>
+            </div>
+          )}
 
           {canOneClickWsl && envInfo && (
             <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background/80 p-3">
