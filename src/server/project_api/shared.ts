@@ -86,8 +86,16 @@ export function httpStatusForError(error: unknown): number {
       case "lock_timeout":
       case "schema_mismatch":
         return 409;
+      case "payload_too_large":
+        return 413;
       case "corrupt_record":
         return 422;
+      case "protocol_mismatch":
+        return 426;
+      case "node_unreachable":
+        return 502;
+      case "node_offline":
+        return 503;
       default:
         return 500;
     }

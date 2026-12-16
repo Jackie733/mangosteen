@@ -31,6 +31,7 @@ const BOOLEAN_FLAGS: Record<string, true> = {
   hub: true,
   single: true,
   "keep-home": true,
+  "save-only": true,
 };
 
 export function parseCliArgs(argv: string[]): ParsedArgs {
@@ -60,7 +61,9 @@ export function parseCliArgs(argv: string[]): ParsedArgs {
       } else {
         const key = token.slice(2);
         const next = argv[i + 1];
-        const isBoolean = Object.hasOwn(BOOLEAN_FLAGS, key);
+        const cmd = positionals[0];
+        const isBoolean =
+          key === "hub" && cmd === "nodes" ? false : Object.hasOwn(BOOLEAN_FLAGS, key);
         if (!isBoolean && next !== undefined && !next.startsWith("--")) {
           flags.set(key, next);
           i += 1;

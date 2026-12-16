@@ -4,6 +4,7 @@ import { GENERAL_WORKSPACE_ID, type AgentRunRecord, type ModelTarget, type RunFa
 import { pickRecommendedFailoverTarget, resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
 import { formatModelLabel } from "../../lib/models.ts";
+import { resolveNodeCooldowns, resolveNodeHarnesses } from "../../lib/nodeScope.ts";
 import { invalidateProjectTasks } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -53,7 +54,8 @@ export function TaskRecoveryBanner({
   const hasAttentionFailure = Boolean(!isClosed && !isBusy && state.attentionReason && failedRun);
   const idleQueuedCount = !isClosed && !isBusy ? state.queuedTurns.length : 0;
 
-  const harnesses = hub?.harnesses ?? [];
+  const harnesses = useMemo(() => resolveNodeHarnesses(hub, projectId), [hub, projectId]);
+  const nodeCooldowns = useMemo(() => resolveNodeCooldowns(hub, projectId), [hub, projectId]);
   const currentTarget = useMemo<ModelTarget>(() => {
     if (failedRun) {
       return {
@@ -70,10 +72,10 @@ export function TaskRecoveryBanner({
         current: currentTarget,
         harnesses,
         modelVisibility: hub?.modelVisibility,
-        activeCooldowns: hub?.activeCooldowns,
-        poolCooldowns: hub?.poolCooldowns,
+        activeCooldowns: nodeCooldowns.activeCooldowns,
+        poolCooldowns: nodeCooldowns.poolCooldowns,
       }),
-    [currentTarget, harnesses, hub?.modelVisibility, hub?.activeCooldowns, hub?.poolCooldowns],
+    [currentTarget, harnesses, hub?.modelVisibility, nodeCooldowns],
   );
 
   if (!hasAttentionFailure && idleQueuedCount === 0) {

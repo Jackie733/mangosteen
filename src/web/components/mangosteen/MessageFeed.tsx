@@ -547,7 +547,7 @@ export function MessageFeed({
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const blob = await res.blob();
         const file = new File([blob], meta.name, { type: meta.mimeType || blob.type || "image/png" });
-        const uploaded = await api.uploadFiles([file]);
+        const uploaded = await api.uploadFiles([file], projectId);
         if (uploaded.attachments.length > 0) {
           addAttachments(taskId, uploaded.attachments);
           document.getElementById("mgs-composer-input")?.focus();

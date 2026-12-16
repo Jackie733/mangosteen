@@ -39,6 +39,7 @@ import type {
 } from "../core/types.ts";
 import type { FeishuSettingsUpdate, FeishuSettingsView } from "../hub/channels/feishu_manager.ts";
 import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
+import type { NodeSummary } from "../hub/nodes/types.ts";
 import type {
   HarnessInfo,
   HubModelVisibilityConfig,
@@ -46,6 +47,9 @@ import type {
   HubTerminalConfig,
 } from "../hub/types.ts";
 import { ApiError } from "./api_error.ts";
+import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
+
+export type { NodeSummary };
 
 export interface HubProjectSummary {
   id: string;
@@ -57,6 +61,9 @@ export interface HubProjectSummary {
   openCount: number;
   attentionCount: number;
   runningCount: number;
+  nodeId?: string;
+  nodeName?: string;
+  nodeOnline?: boolean;
 }
 
 export interface LiveRunInfo {
@@ -64,6 +71,8 @@ export interface LiveRunInfo {
   taskId: string;
   root: string;
   projectId?: string;
+  nodeId?: string;
+  nodeName?: string;
   action: string;
   harness: string;
   model: string;
@@ -96,6 +105,7 @@ export interface HubStateResponse {
   hubMode: boolean;
   activeProjectId: string | null;
   generalWorkspace?: HubGeneralWorkspaceSummary | null;
+  nodes?: NodeSummary[];
   projects: HubProjectSummary[];
   harnesses: HarnessInfo[];
   outputLanguage: OutputLanguage;
@@ -233,11 +243,15 @@ export interface HubAttentionTaskSummary extends TaskSummary {
   projectId: string | null;
   projectName: string;
   workspaceKind: WorkspaceKind;
+  nodeId?: string;
+  nodeName?: string;
 }
 
 export interface HubAttentionElicitation extends PendingElicitationItem {
   projectName?: string;
   workspaceKind?: WorkspaceKind;
+  nodeId?: string;
+  nodeName?: string;
 }
 
 export interface HubAttentionResponse {
@@ -321,8 +335,10 @@ export function taskAttachmentUrl(taskId: string, attachmentId: string, projectI
   return projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attachmentId)}`, projectId);
 }
 
-export function stagedAttachmentUrl(attachmentId: string): string {
-  return `/api/uploads/${encodeURIComponent(attachmentId)}`;
+export function stagedAttachmentUrl(attachmentId: string, projectId?: string | null): string {
+  const nodeId = resolveNodeIdForProject(projectId);
+  const base = `/api/uploads/${encodeURIComponent(attachmentId)}`;
+  return nodeId !== LOCAL_NODE_ID ? `${base}?node=${encodeURIComponent(nodeId)}` : base;
 }
 
 export function scratchFileUrl(
@@ -385,7 +401,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  addHubProject: (input: { root: string; name?: string; initPrivacy?: PrivacyMode }) =>
+  addHubProject: (input: { root: string; name?: string; initPrivacy?: PrivacyMode; nodeId?: string }) =>
     reqJson<{ project: HubProjectSummary; activeProjectId: string | null; projects: HubProjectSummary[] }>("/api/hub/projects", {
       method: "POST",
       body: JSON.stringify(input),
@@ -399,19 +415,49 @@ export const api = {
     ),
   removeHubProject: (projectId: string) =>
     reqJson<{ activeProjectId: string | null }>(`/api/hub/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" }),
-  browseFs: (dirPath?: string) =>
-    reqJson<BrowseDirResponse>(`/api/fs/browse${dirPath ? `?path=${encodeURIComponent(dirPath)}` : ""}`),
-  refreshHarnesses: () => reqJson<{ harnesses: HarnessInfo[] }>("/api/hub/harnesses/refresh", { method: "POST" }),
+  browseFs: (dirPath?: string, nodeId?: string) => {
+    const qs = new URLSearchParams();
+    if (dirPath) qs.set("path", dirPath);
+    if (nodeId && nodeId !== LOCAL_NODE_ID) qs.set("node", nodeId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return reqJson<BrowseDirResponse>(`/api/fs/browse${suffix}`);
+  },
+  refreshHarnesses: (nodeId?: string) => {
+    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
+    return reqJson<{ harnesses: HarnessInfo[] }>(`/api/hub/harnesses/refresh${suffix}`, { method: "POST" });
+  },
   getAcpAgents: () => reqJson<AcpAgentsResponse>("/api/hub/acp-agents"),
   testAcpAgent: (agentId: string) =>
     reqJson<CustomAcpTestResult>(`/api/hub/acp-agents/${encodeURIComponent(agentId)}/test`, { method: "POST" }),
-  clearCooldown: () => reqJson<{ ok?: boolean }>("/api/hub/telemetry/clear-cooldown", { method: "POST", body: JSON.stringify({}) }),
+  clearCooldown: (nodeId?: string) => {
+    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
+    return reqJson<{ ok?: boolean }>(`/api/hub/telemetry/clear-cooldown${suffix}`, { method: "POST", body: JSON.stringify({}) });
+  },
+
+  // Nodes (multi-device execution nodes)
+  listNodes: () => reqJson<{ nodes: NodeSummary[] }>("/api/hub/nodes"),
+  createNode: (input: { id: string; name?: string }) =>
+    reqJson<{ node: NodeSummary | null; token: string; connectCommand: string; nodes: NodeSummary[] }>("/api/hub/nodes", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  rotateNodeToken: (nodeId: string) =>
+    reqJson<{ node: NodeSummary | null; token: string; connectCommand: string; nodes: NodeSummary[] }>(
+      `/api/hub/nodes/${encodeURIComponent(nodeId)}/rotate-token`,
+      { method: "POST" },
+    ),
+  deleteNode: (nodeId: string) =>
+    reqJson<{ ok: boolean; nodes: NodeSummary[] }>(`/api/hub/nodes/${encodeURIComponent(nodeId)}`, {
+      method: "DELETE",
+    }),
 
   // Uploads (staged)
-  uploadFiles: async (files: File[]): Promise<{ attachments: AttachmentMeta[] }> => {
+  uploadFiles: async (files: File[], projectId?: string | null): Promise<{ attachments: AttachmentMeta[] }> => {
     const form = new FormData();
     for (const f of files) form.append("files", f);
-    return reqJson<{ attachments: AttachmentMeta[] }>("/api/uploads", { method: "POST", body: form });
+    const nodeId = resolveNodeIdForProject(projectId);
+    const url = nodeId !== LOCAL_NODE_ID ? `/api/uploads?node=${encodeURIComponent(nodeId)}` : "/api/uploads";
+    return reqJson<{ attachments: AttachmentMeta[] }>(url, { method: "POST", body: form });
   },
 
   // Project

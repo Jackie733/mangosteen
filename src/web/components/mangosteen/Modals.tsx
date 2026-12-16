@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowUp,
@@ -18,6 +18,7 @@ import {
   type ProjectCheckCommand,
 } from "../../../core/types.ts";
 import { api, type BrowseDirResponse } from "../../api.ts";
+import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import { queryClient, qk, useHubStateQuery, useProjectQuery } from "../../queries.ts";
 import { useUiStore, type ProjectSettingsSection } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
@@ -47,6 +48,12 @@ export function AddProjectModal() {
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
 
+  const { data: hub } = useHubStateQuery(open);
+  const multiNode = isMultiNodeHub(hub);
+  const onlineNodes = (hub?.nodes ?? []).filter((n) => n.online);
+
+  const [targetNodeId, setTargetNodeId] = useState<string>(LOCAL_NODE_ID);
+  const [loadedNodeId, setLoadedNodeId] = useState<string | null>(null);
   const [dirData, setDirData] = useState<BrowseDirResponse | null>(null);
   const [pathInput, setPathInput] = useState("");
   const [nameInput, setNameInput] = useState("");
@@ -54,41 +61,56 @@ export function AddProjectModal() {
   const [loadingDir, setLoadingDir] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const browseSeqRef = useRef(0);
 
-  const browse = async (targetPath?: string) => {
+  const browse = async (targetPath?: string, nodeIdOverride?: string) => {
+    const effectiveNode = nodeIdOverride ?? targetNodeId;
+    const seq = ++browseSeqRef.current;
     setLoadingDir(true);
     setBrowseError(null);
     try {
-      const res = await api.browseFs(targetPath);
+      const res = await api.browseFs(targetPath, effectiveNode);
+      if (seq !== browseSeqRef.current) return;
       setDirData(res);
+      setLoadedNodeId(effectiveNode);
       setPathInput(res.currentPath ?? "");
     } catch (err) {
+      if (seq !== browseSeqRef.current) return;
       const msg = err instanceof Error ? err.message : "浏览目录失败";
       setBrowseError(msg);
       showToast(msg, "error");
     } finally {
-      setLoadingDir(false);
+      if (seq === browseSeqRef.current) {
+        setLoadingDir(false);
+      }
     }
   };
 
   useEffect(() => {
     if (open) {
+      setTargetNodeId(LOCAL_NODE_ID);
+      setLoadedNodeId(null);
+      setDirData(null);
+      setPathInput("");
       setNameInput("");
       setPrivacyMode("local");
       setBrowseError(null);
-      void browse();
+      void browse(undefined, LOCAL_NODE_ID);
     }
   }, [open]);
 
+  const canSubmitForNode = loadedNodeId === targetNodeId && !loadingDir && !busy && Boolean(pathInput.trim());
+
   const handleAdd = async (targetPath: string) => {
     const cleanRoot = targetPath.trim();
-    if (!cleanRoot || busy) return;
+    if (!cleanRoot || busy || loadingDir || loadedNodeId !== targetNodeId) return;
     setBusy(true);
     try {
       const res = await api.addHubProject({
         root: cleanRoot,
         name: nameInput.trim() || undefined,
         initPrivacy: privacyMode,
+        ...(targetNodeId !== LOCAL_NODE_ID ? { nodeId: targetNodeId } : {}),
       });
       await queryClient.invalidateQueries({ queryKey: qk.hub });
       await queryClient.invalidateQueries({ queryKey: ["project"] });
@@ -118,6 +140,32 @@ export function AddProjectModal() {
           }}
         >
           <DialogPanel className="flex flex-col gap-3">
+            {multiNode && onlineNodes.length > 0 && (
+              <div className="flex items-center gap-2">
+                <Label htmlFor="add-project-node" className="shrink-0 text-xs text-muted-foreground">
+                  目标设备
+                </Label>
+                <SimpleSelect
+                  id="add-project-node"
+                  data-testid="add-project-node-select"
+                  value={targetNodeId}
+                  disabled={busy || loadingDir}
+                  options={onlineNodes.map((n) => ({
+                    value: n.id,
+                    label: n.isLocal ? `${n.name}（本机）` : n.name,
+                  }))}
+                  onValueChange={(nextNode) => {
+                    if (!nextNode || nextNode === targetNodeId) return;
+                    setTargetNodeId(nextNode);
+                    setLoadedNodeId(null);
+                    setDirData(null);
+                    setPathInput("");
+                    setBrowseError(null);
+                    void browse(undefined, nextNode);
+                  }}
+                />
+              </div>
+            )}
             <div className="flex items-center gap-2">
               {dirData?.parentPath && (
                 <Button
@@ -210,7 +258,7 @@ export function AddProjectModal() {
             <Button
               type="submit"
               data-testid="add-project-submit-btn"
-              disabled={busy || !pathInput.trim()}
+              disabled={!canSubmitForNode}
               loading={busy}
             >
               添加当前目录

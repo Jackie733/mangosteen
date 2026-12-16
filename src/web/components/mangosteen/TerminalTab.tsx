@@ -3,6 +3,7 @@ import { RotateCw, Square, Terminal as TerminalIcon, Trash2 } from "lucide-react
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import { api, type TerminalSessionInfo } from "../../api.ts";
+import { LOCAL_NODE_ID, resolveNodeIdForProject } from "../../lib/nodeScope.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -180,7 +181,9 @@ export default function TerminalTab({
         setExitCode(info.exitCode);
 
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const wsUrl = `${proto}//${window.location.host}/ws/terminal?termId=${encodeURIComponent(info.id)}`;
+        const nodeId = resolveNodeIdForProject(projectId);
+        const nodeSuffix = nodeId !== LOCAL_NODE_ID ? `&node=${encodeURIComponent(nodeId)}` : "";
+        const wsUrl = `${proto}//${window.location.host}/ws/terminal?termId=${encodeURIComponent(info.id)}${nodeSuffix}`;
         const ws = new WebSocket(wsUrl);
         wsRef.current = ws;
 

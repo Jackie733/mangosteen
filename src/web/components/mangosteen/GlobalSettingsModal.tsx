@@ -8,6 +8,7 @@ import {
   MessageCircle,
   Moon,
   Send,
+  Server,
   Settings,
   SlidersHorizontal,
   Sun,
@@ -32,6 +33,7 @@ import { SimpleSelect } from "../ui/select.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { CliModelSettingsSection } from "./CliModelSettingsSection.tsx";
 import { FeishuChannelSettings } from "./FeishuChannelSettings.tsx";
+import { NodesSettingsSection } from "./NodesSettingsSection.tsx";
 import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLayout.tsx";
 
 export function GlobalSettingsModal() {
@@ -215,7 +217,10 @@ export function GlobalSettingsModal() {
           dirty: langDirty || notifDirty || terminalDirty,
         },
         ...(hub?.hubMode
-          ? [{ id: "channels" as const, label: "消息渠道", icon: MessageCircle, dirty: feishuDirty }]
+          ? [
+              { id: "nodes" as const, label: "设备节点", icon: Server },
+              { id: "channels" as const, label: "消息渠道", icon: MessageCircle, dirty: feishuDirty },
+            ]
           : []),
         {
           id: "cli",
@@ -470,6 +475,10 @@ export function GlobalSettingsModal() {
           refreshingCli={refreshingCli}
           onRefreshCli={() => void handleRefreshCli()}
         />
+      )}
+
+      {section === "nodes" && hub?.hubMode && (
+        <NodesSettingsSection nodes={hub.nodes ?? []} />
       )}
 
       {section === "workspace" && (

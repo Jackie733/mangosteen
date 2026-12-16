@@ -29,14 +29,26 @@ import type {
   StatusCardPayload,
   TasksCardPayload,
 } from "./cards.ts";
-import { taskKey, type ChannelStore, type MessageRef, type OutboundKind, type TaskRef } from "./channel_store.ts";
+import {
+  normalizeTaskRefNodeId,
+  sameTaskRef,
+  taskKey,
+  type ChannelStore,
+  type MessageRef,
+  type OutboundKind,
+  type TaskRef,
+} from "./channel_store.ts";
 import { formatElicitation, parseElicitationAnswer, statusLabel, taskHeader, truncateBody } from "./format.ts";
 import { CHANNEL_HELP, dropFirstToken, parseChannelText, type ChannelIntent } from "./router.ts";
+import type { ChannelWorkspaceBackend } from "./workspace_backend.ts";
 
 export interface ChannelWorkspace {
   id: string;
   name: string;
   root: string;
+  nodeId?: string;
+  nodeName?: string;
+  online?: boolean;
 }
 
 export interface ChannelModelOption {
@@ -69,6 +81,7 @@ export interface InboundMessage {
 export interface ChannelAttentionEvent {
   root: string;
   taskId: string;
+  nodeId?: string;
   kind: string;
   title: string;
   body?: string;
@@ -82,6 +95,8 @@ export interface ChannelControllerDeps {
   defaultWorkspace?(): ChannelWorkspace;
   /** Visible, installed CLI/models the owner may select from the channel. */
   listModels?(): ChannelModelOption[];
+  /** Optional async multi-node workspace backend; defaults to local core/engine + executor. */
+  backend?: ChannelWorkspaceBackend;
   executor: Pick<
     HubExecutor,
     "subscribe" | "dispatchTaskTurn" | "getRuntimeSignalsForRoot" | "cancelTaskRun" | "listPendingElicitations" | "resolveElicitation"
@@ -116,6 +131,64 @@ function lastMessage(state: TaskState | null, match: (msg: TaskMessage) => boole
 export function createChannelController(deps: ChannelControllerDeps) {
   const { store, executor } = deps;
   const createTaskImpl = deps.createTask ?? createTask;
+  const backend: ChannelWorkspaceBackend = deps.backend ?? {
+    async listTasks(ws, opts = {}) {
+      return listTasks(ws.root, {
+        scope: opts.scope,
+        query: opts.query,
+        runtimeByTaskId: executor.getRuntimeSignalsForRoot(ws.root),
+      });
+    },
+    async readTask(ws, taskId) {
+      try {
+        return readTaskStateOrNull(ws.root, taskId);
+      } catch {
+        return null;
+      }
+    },
+    async createTask(ws, input) {
+      const created = await createTaskImpl(ws.root, {
+        initialPrompt: input.initialPrompt,
+        ...(input.useWorktree ? { worktree: { enabled: true } } : {}),
+      });
+      return { id: created.id };
+    },
+    async dispatchTaskTurn(ws, taskId, input) {
+      let stagedIds: string[] = [];
+      try {
+        let attachments: AttachmentMeta[] | undefined;
+        if (input.files?.length) {
+          const staged = stageUpload(input.files);
+          stagedIds = staged.map((item) => item.id);
+          attachments = await claimTaskAttachments(ws.root, taskId, stagedIds);
+          stagedIds = [];
+        }
+        const result = await executor.dispatchTaskTurn(ws.root, taskId, {
+          text: input.text,
+          ...(attachments?.length ? { attachments } : {}),
+          ...(input.runnerOverride ? { runnerOverride: input.runnerOverride } : {}),
+          dispatch: "send",
+        });
+        return {
+          kind: result.kind,
+          checksAllPassed: "checksAllPassed" in result ? result.checksAllPassed : undefined,
+          attachmentCount: attachments?.length ?? 0,
+        };
+      } catch (error) {
+        if (stagedIds.length) discardStagedAttachments(stagedIds);
+        throw error;
+      }
+    },
+    async cancelTaskRun(ws, taskId) {
+      return executor.cancelTaskRun(ws.root, taskId);
+    },
+    async listPendingElicitations(ws) {
+      return executor.listPendingElicitations(ws.root);
+    },
+    async resolveElicitation(_ws, runId, elicitationId, response) {
+      executor.resolveElicitation(runId, elicitationId, response);
+    },
+  };
   let stopped = false;
   let focusEpoch = 0;
   let inbound: Promise<void> = Promise.resolve();
@@ -123,18 +196,41 @@ export function createChannelController(deps: ChannelControllerDeps) {
   const pendingAcks = new Map<string, Promise<unknown>>();
 
   const workspaces = () => [deps.general, ...deps.projects()];
-  const workspaceOf = (root: string) => workspaces().find((ws) => ws.root === root);
+  const workspaceOf = (root: string, nodeId?: string) => {
+    const targetNode = normalizeTaskRefNodeId(nodeId);
+    return workspaces().find((ws) => normalizeTaskRefNodeId(ws.nodeId) === targetNode && ws.root === root);
+  };
+  const workspaceOfRef = (ref: TaskRef) => workspaceOf(ref.root, ref.nodeId);
   const workspaceById = (id: string) => workspaces().find((ws) => ws.id === id);
+  const workspaceLabel = (ws: ChannelWorkspace): string => {
+    const node = normalizeTaskRefNodeId(ws.nodeId);
+    const base = node !== "local" ? `[${ws.nodeName || node}] ${ws.name}` : ws.name;
+    return ws.online === false ? `${base} (离线)` : base;
+  };
+  const makeRef = (ws: ChannelWorkspace, taskId: string): TaskRef => {
+    const node = normalizeTaskRefNodeId(ws.nodeId);
+    return node === "local" ? { root: ws.root, taskId } : { root: ws.root, taskId, nodeId: node };
+  };
+  const offlineMessage = (ws: ChannelWorkspace) =>
+    `设备「${ws.nodeName || ws.nodeId || "远端节点"}」当前离线，开机重连后可继续操作。`;
   const resolveDefaultWorkspace = () => {
     const candidate = deps.defaultWorkspace?.();
-    if (candidate && workspaceOf(candidate.root)) return candidate;
+    if (candidate && workspaceOf(candidate.root, candidate.nodeId)) return candidate;
     return deps.general;
   };
 
-  function readTask(ref: TaskRef): TaskState | null {
-    if (!workspaceOf(ref.root)) return null;
+  async function readTaskStrict(ref: TaskRef): Promise<TaskState | null> {
+    const ws = workspaceOfRef(ref);
+    if (!ws) return null;
+    if (ws.online === false) {
+      throw new MangosteenError("node_offline", offlineMessage(ws));
+    }
+    return backend.readTask(ws, ref.taskId);
+  }
+
+  async function readTask(ref: TaskRef): Promise<TaskState | null> {
     try {
-      return readTaskStateOrNull(ref.root, ref.taskId);
+      return await readTaskStrict(ref);
     } catch {
       return null;
     }
@@ -146,16 +242,16 @@ export function createChannelController(deps: ChannelControllerDeps) {
   }
 
   function header(ref: TaskRef, state?: TaskState | null): string {
-    const title = (state ?? readTask(ref))?.title ?? ref.taskId;
-    return taskHeader({ workspaceName: workspaceOf(ref.root)?.name ?? "?", title, index: taskIndexOf(ref) });
+    const ws = workspaceOfRef(ref);
+    const title = state?.title ?? ref.taskId;
+    return taskHeader({ workspaceName: ws ? workspaceLabel(ws) : "?", title, index: taskIndexOf(ref) });
   }
 
-  function summaryOf(ref: TaskRef) {
-    return listTasks(ref.root, {
-      scope: "all",
-      query: ref.taskId,
-      runtimeByTaskId: executor.getRuntimeSignalsForRoot(ref.root),
-    }).find((task) => task.id === ref.taskId);
+  async function summaryOf(ref: TaskRef) {
+    const ws = workspaceOfRef(ref);
+    if (!ws || ws.online === false) return undefined;
+    const list = await backend.listTasks(ws, { scope: "all", query: ref.taskId });
+    return list.find((task) => task.id === ref.taskId);
   }
 
   async function send(
@@ -170,7 +266,13 @@ export function createChannelController(deps: ChannelControllerDeps) {
     const uuid = createHash("sha256").update(seed).digest("hex").slice(0, 36);
     const id = await deps.send(payload, uuid);
     if (!id || !ref || stopped) return;
-    store.recordMessage(id, { root: ref.root, taskId: ref.taskId, kind, ...extra });
+    store.recordMessage(id, {
+      root: ref.root,
+      taskId: ref.taskId,
+      ...(ref.nodeId && ref.nodeId !== "local" ? { nodeId: ref.nodeId } : {}),
+      kind,
+      ...extra,
+    });
     store.save();
   }
 
@@ -180,7 +282,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
     store.setFocus(ref);
     if (!ref) store.setPendingProject(null);
     store.save();
-    const changed = before?.root !== ref?.root || before?.taskId !== ref?.taskId;
+    const changed = !sameTaskRef(before, ref);
     if (changed) deps.onFocusChange?.();
   }
 
@@ -192,15 +294,22 @@ export function createChannelController(deps: ChannelControllerDeps) {
     if (before) deps.onFocusChange?.();
   }
 
-  function resolveTask(target: string, projectId?: string): TaskRef | undefined {
+  async function resolveTask(target: string, projectId?: string): Promise<TaskRef | undefined> {
     if (/^\d+$/.test(target)) return store.state.taskList[Number(target) - 1];
     if (!/^task-[a-z0-9]{6,24}$/.test(target)) return;
     if (projectId) {
       const ws = workspaceById(projectId);
-      if (ws && readTaskStateOrNull(ws.root, target)) return { root: ws.root, taskId: target };
+      if (!ws || ws.online === false) return undefined;
+      try {
+        return (await backend.readTask(ws, target)) ? makeRef(ws, target) : undefined;
+      } catch {
+        return undefined;
+      }
     }
-    for (const { root } of workspaces()) {
-      if (listTasks(root, { scope: "all", query: target }).some((task) => task.id === target)) return { root, taskId: target };
+    for (const ws of workspaces()) {
+      if (ws.online === false) continue;
+      const items = await backend.listTasks(ws, { scope: "all", query: target });
+      if (items.some((task) => task.id === target)) return makeRef(ws, target);
     }
   }
 
@@ -211,11 +320,19 @@ export function createChannelController(deps: ChannelControllerDeps) {
       return id ? all.find((ws) => ws.id === id) : undefined;
     }
     const lower = token.toLowerCase();
-    return all.find((ws) => ws.id.toLowerCase() === lower || ws.name.toLowerCase() === lower);
+    return all.find(
+      (ws) =>
+        ws.id.toLowerCase() === lower ||
+        ws.name.toLowerCase() === lower ||
+        workspaceLabel(ws).toLowerCase() === lower,
+    );
   }
 
-  function pendingElicitation(ref: TaskRef): PendingElicitationItem | undefined {
-    return executor.listPendingElicitations(ref.root).find((item) => item.taskId === ref.taskId);
+  async function pendingElicitation(ref: TaskRef): Promise<PendingElicitationItem | undefined> {
+    const ws = workspaceOfRef(ref);
+    if (!ws || ws.online === false) return undefined;
+    const list = await backend.listPendingElicitations(ws);
+    return list.find((item) => item.taskId === ref.taskId);
   }
 
   function lastAssistantPreview(state: TaskState | null): string | undefined {
@@ -225,23 +342,30 @@ export function createChannelController(deps: ChannelControllerDeps) {
     return text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…` : text;
   }
 
-  function buildTasksView(): { text: string; card: TasksCardPayload } {
+  async function buildTasksView(): Promise<{ text: string; card: TasksCardPayload }> {
     const current = store.state.focus;
-    const tasks = workspaces().flatMap((ws) =>
-      listTasks(ws.root, { runtimeByTaskId: executor.getRuntimeSignalsForRoot(ws.root) }).map((task) => ({ task, ws })))
+    const allWs = workspaces().filter((ws) => ws.online !== false);
+    const results = await Promise.all(
+      allWs.map(async (ws) => {
+        const items = await backend.listTasks(ws, {});
+        return items.map((task) => ({ task, ws }));
+      }),
+    );
+    const tasks = results
+      .flat()
       .sort((a, b) => b.task.updatedAt - a.task.updatedAt)
       .slice(0, LIST_LIMIT);
-    store.state.taskList = tasks.map(({ task, ws }) => ({ root: ws.root, taskId: task.id }));
+    store.state.taskList = tasks.map(({ task, ws }) => makeRef(ws, task.id));
     store.save();
     const items = tasks.map(({ task, ws }, i) => ({
       index: i + 1,
       projectId: ws.id,
       taskId: task.id,
-      workspaceName: ws.name,
+      workspaceName: workspaceLabel(ws),
       title: task.title,
       status: task.derivedStatus,
       isRunning: task.isRunning,
-      isFocus: Boolean(current && current.root === ws.root && current.taskId === task.id),
+      isFocus: sameTaskRef(current, makeRef(ws, task.id)),
     }));
     const text = items.length === 0
       ? "没有开放任务。直接发消息即可新建对话。"
@@ -257,9 +381,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
     const items = all.map((ws, i) => ({
       index: i + 1,
       id: ws.id,
-      name: ws.name,
-      isGeneral: ws.root === deps.general.root,
-      isDefault: ws.root === def.root,
+      name: workspaceLabel(ws),
+      isGeneral: ws.id === deps.general.id && normalizeTaskRefNodeId(ws.nodeId) === "local",
+      isDefault: ws.id === def.id && normalizeTaskRefNodeId(ws.nodeId) === normalizeTaskRefNodeId(def.nodeId),
     }));
     const text = `${items.map((ws) => `${ws.index}. ${ws.name}（${ws.id}）${ws.isDefault ? " [默认]" : ""}`).join("\n")}\n\n用法：/new 编号 需求`;
     return { text, card: { type: "projects", pendingProjectId: store.state.pendingProjectId, items } };
@@ -270,7 +394,20 @@ export function createChannelController(deps: ChannelControllerDeps) {
     return `${target.harness} / ${target.model}${target.reasoningEffort ? ` (${target.reasoningEffort})` : ""}`;
   }
 
-  function availableModels(): ChannelModelOption[] {
+  function activeModelNodeId(): string {
+    if (store.state.focus) return normalizeTaskRefNodeId(store.state.focus.nodeId);
+    if (store.state.pendingProjectId) {
+      const ws = workspaceById(store.state.pendingProjectId);
+      if (ws) return normalizeTaskRefNodeId(ws.nodeId);
+    }
+    return normalizeTaskRefNodeId(resolveDefaultWorkspace().nodeId);
+  }
+
+  function availableModels(nodeId?: string): ChannelModelOption[] {
+    const targetNode = nodeId ?? activeModelNodeId();
+    if (backend.listModelsForNode) {
+      return backend.listModelsForNode(targetNode).slice(0, MODEL_LIST_LIMIT);
+    }
     return (deps.listModels?.() ?? []).slice(0, MODEL_LIST_LIMIT);
   }
 
@@ -307,14 +444,16 @@ export function createChannelController(deps: ChannelControllerDeps) {
       ?? models.find((m) => m.model.toLowerCase().includes(lower) || m.label.toLowerCase().includes(lower));
   }
 
-  function buildStatusView(ref: TaskRef, opts: { heading?: string; includePreview?: boolean } = {}): { text: string; card: StatusCardPayload } {
-    const state = readTask(ref);
-    const summary = summaryOf(ref);
-    const ws = workspaceOf(ref.root);
-    const pending = executor.listPendingElicitations(ref.root).filter((item) => item.taskId === ref.taskId).length;
+  async function buildStatusView(ref: TaskRef, opts: { heading?: string; includePreview?: boolean } = {}): Promise<{ text: string; card: StatusCardPayload }> {
+    const ws = workspaceOfRef(ref);
+    const state = await readTask(ref);
+    const summary = await summaryOf(ref);
+    const pending = ws && ws.online !== false
+      ? (await backend.listPendingElicitations(ws)).filter((item) => item.taskId === ref.taskId).length
+      : 0;
     const status: TaskDerivedStatus = summary?.derivedStatus ?? (state?.status === "closed" ? "closed" : "idle");
     const isRunning = Boolean(summary?.isRunning);
-    const isFocus = Boolean(store.state.focus && store.state.focus.root === ref.root && store.state.focus.taskId === ref.taskId);
+    const isFocus = sameTaskRef(store.state.focus, ref);
     const preview = opts.includePreview ? lastAssistantPreview(state) : undefined;
     const modelLabel = formatModelTarget(store.state.runnerOverride);
     const text = [
@@ -331,7 +470,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
       card: {
         type: "status",
         projectId: ws?.id ?? deps.general.id,
-        workspaceName: ws?.name ?? "?",
+        workspaceName: ws ? workspaceLabel(ws) : "?",
         taskId: ref.taskId,
         title: state?.title ?? ref.taskId,
         index: taskIndexOf(ref),
@@ -347,7 +486,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
     };
   }
 
-  async function stageInboundResources(messageId: string, resources: InboundResource[]): Promise<AttachmentMeta[]> {
+  async function downloadInboundResources(messageId: string, resources: InboundResource[]): Promise<StageUploadInput[]> {
     if (!resources.length) return [];
     if (!deps.downloadResource) {
       throw new MangosteenError("capability_unsupported", "当前渠道未启用附件下载");
@@ -368,7 +507,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
       }
       files.push({ name, bytes });
     }
-    return stageUpload(files);
+    return files;
   }
 
   async function dispatch(
@@ -377,6 +516,15 @@ export function createChannelController(deps: ChannelControllerDeps) {
     sourceId: string,
     opts: { note?: string; resources?: InboundResource[]; expectedFocusEpoch?: number } = {},
   ) {
+    const ws = workspaceOfRef(ref);
+    if (!ws) {
+      await send("找不到目标项目。", `${sourceId}:ack`, ref, "info");
+      return;
+    }
+    if (ws.online === false) {
+      await send(`${header(ref)}\n${offlineMessage(ws)}`, `${sourceId}:ack`, ref, "info");
+      return;
+    }
     if (opts.expectedFocusEpoch === undefined || opts.expectedFocusEpoch === focusEpoch) {
       focus(ref);
     } else {
@@ -389,44 +537,38 @@ export function createChannelController(deps: ChannelControllerDeps) {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
     pendingAcks.set(key, gate);
-    let stagedIds: string[] = [];
     try {
       let status: string;
+      let latestState: TaskState | null = null;
       try {
-        let attachments: AttachmentMeta[] | undefined;
-        if (opts.resources?.length) {
-          const staged = await stageInboundResources(sourceId, opts.resources);
-          stagedIds = staged.map((item) => item.id);
-          attachments = await claimTaskAttachments(ref.root, ref.taskId, stagedIds);
-          stagedIds = [];
-        }
+        const files = opts.resources?.length ? await downloadInboundResources(sourceId, opts.resources) : undefined;
         const prompt = text.trim() || (opts.resources?.every((r) => r.type === "image") ? "请查看图片附件并回复" : "请查看附件并回复");
         let runnerOverride = store.state.runnerOverride ?? undefined;
-        if (runnerOverride && deps.listModels) {
-          const models = availableModels();
+        if (runnerOverride && (deps.listModels || backend.listModelsForNode)) {
+          const models = availableModels(normalizeTaskRefNodeId(ws.nodeId));
           if (models.length > 0 && !models.some((m) => m.harness === runnerOverride!.harness && m.model === runnerOverride!.model)) {
             setModel(null);
             runnerOverride = undefined;
           }
         }
-        const result = await executor.dispatchTaskTurn(ref.root, ref.taskId, {
+        const result = await backend.dispatchTaskTurn(ws, ref.taskId, {
           text: prompt,
-          ...(attachments?.length ? { attachments } : {}),
+          ...(files?.length ? { files } : {}),
           ...(runnerOverride ? { runnerOverride } : {}),
-          dispatch: "send",
         });
-        const queued = readTask(ref)?.queuedTurns.length ?? 0;
-        const attNote = attachments?.length ? `（已附带 ${attachments.length} 个附件）` : "";
+        latestState = await readTask(ref);
+        const queued = latestState?.queuedTurns.length ?? 0;
+        const attCount = result.attachmentCount ?? files?.length ?? 0;
+        const attNote = attCount > 0 ? `（已附带 ${attCount} 个附件）` : "";
         status = result.kind === "queued" ? `已排队（第 ${Math.max(queued, 1)} 条）${attNote}，当前运行结束后处理`
           : result.kind === "steered" ? `已插入当前运行${attNote}`
           : result.kind === "checks" ? (result.checksAllPassed ? "检查全部通过" : "检查未全部通过")
           : result.kind === "compacted" ? "上下文已压缩"
           : `已发送${attNote}，正在处理…`;
       } catch (error) {
-        if (stagedIds.length) discardStagedAttachments(stagedIds);
         status = `启动失败${error instanceof MangosteenError ? `：${error.message}` : "，请在 MGS 查看详情"}`;
       }
-      await send([header(ref), opts.note, status].filter(Boolean).join("\n"), `${sourceId}:ack`, ref, "ack")
+      await send([header(ref, latestState), opts.note, status].filter(Boolean).join("\n"), `${sourceId}:ack`, ref, "ack")
         .catch(() => console.warn("[mangosteen] 渠道确认消息发送失败"));
     } finally {
       release();
@@ -440,33 +582,44 @@ export function createChannelController(deps: ChannelControllerDeps) {
     sourceId: string,
     opts: { note?: string; resources?: InboundResource[] } = {},
   ) {
+    if (ws.online === false) {
+      await send(offlineMessage(ws), `${sourceId}:offline`);
+      return;
+    }
     const expectedFocusEpoch = focusEpoch;
     const initialPrompt = text.trim() || (opts.resources?.every((r) => r.type === "image") ? "图片附件" : "文件附件");
-    const created = await createTaskImpl(ws.root, {
+    const isGeneral = ws.id === deps.general.id && normalizeTaskRefNodeId(ws.nodeId) === "local";
+    const created = await backend.createTask(ws, {
       initialPrompt,
-      ...(ws.root === deps.general.root ? {} : { worktree: { enabled: true } }),
+      useWorktree: !isGeneral,
     });
-    const ref = { root: ws.root, taskId: created.id };
-    deps.onTaskUpdated({ root: ws.root, id: created.id });
+    const ref = makeRef(ws, created.id);
+    if (normalizeTaskRefNodeId(ws.nodeId) === "local") {
+      deps.onTaskUpdated({ root: ws.root, id: created.id });
+    }
     await dispatch(ref, text, sourceId, { ...opts, expectedFocusEpoch });
   }
 
   async function answer(quoted: MessageRef, text: string, sourceId: string) {
-    const item = executor.listPendingElicitations(quoted.root).find((i) => i.elicitationId === quoted.elicitationId);
-    if (!item) return send(`${header(quoted)}\n该提问已处理或已失效。`, `${sourceId}:answer`, quoted, "info");
+    const ws = workspaceOfRef(quoted);
+    if (!ws) return send("找不到引用对应的项目。", `${sourceId}:answer`);
+    if (ws.online === false) return send(`${header(quoted)}\n${offlineMessage(ws)}`, `${sourceId}:answer`, quoted, "info");
+    const item = (await backend.listPendingElicitations(ws)).find((i) => i.elicitationId === quoted.elicitationId);
+    const state = await readTask(quoted);
+    if (!item) return send(`${header(quoted, state)}\n该提问已处理或已失效。`, `${sourceId}:answer`, quoted, "info");
     const parsed = parseElicitationAnswer(item.fields, text);
     if (!parsed.ok) {
-      return send(`${header(quoted)}\n${parsed.error}。请重新「引用提问消息」回复。`, `${sourceId}:answer`, quoted, "info");
+      return send(`${header(quoted, state)}\n${parsed.error}。请重新「引用提问消息」回复。`, `${sourceId}:answer`, quoted, "info");
     }
     try {
-      executor.resolveElicitation(item.runId, item.elicitationId, parsed.response);
+      await backend.resolveElicitation(ws, item.runId, item.elicitationId, parsed.response);
     } catch (error) {
       const reason = error instanceof MangosteenError ? error.message : "提交失败，请在 MGS 处理";
-      return send(`${header(quoted)}\n${reason}`, `${sourceId}:answer`, quoted, "info");
+      return send(`${header(quoted, state)}\n${reason}`, `${sourceId}:answer`, quoted, "info");
     }
     focus(quoted);
     const done = parsed.response.action === "accept" ? "已提交回答，任务继续运行" : "已放弃回答";
-    return send(`${header(quoted)}\n${done}`, `${sourceId}:answer`, quoted, "ack");
+    return send(`${header(quoted, state)}\n${done}`, `${sourceId}:answer`, quoted, "ack");
   }
 
   async function command(intent: Exclude<ChannelIntent, { type: "text" }>, msg: InboundMessage, quoted?: MessageRef) {
@@ -476,14 +629,16 @@ export function createChannelController(deps: ChannelControllerDeps) {
     switch (intent.type) {
       case "ping":
         return reply("pong · MGS 已连接");
-      case "help":
-        return reply(`${CHANNEL_HELP}\n\n${current ? `当前任务：${header(current)}` : "当前没有任务"}`);
+      case "help": {
+        const curState = current ? await readTask(current) : null;
+        return reply(`${CHANNEL_HELP}\n\n${current ? `当前任务：${header(current, curState)}` : "当前没有任务"}`);
+      }
       case "unknown_command":
         return reply(`未知命令 /${intent.command}\n\n${CHANNEL_HELP}`);
       case "projects":
         return reply(buildProjectsView());
       case "tasks":
-        return reply(buildTasksView());
+        return reply(await buildTasksView());
       case "model": {
         if (!intent.target) return reply(buildModelsView());
         if (/^(auto|default|默认|自动|reset)$/i.test(intent.target)) {
@@ -499,29 +654,38 @@ export function createChannelController(deps: ChannelControllerDeps) {
         });
         return reply(buildModelsView());
       }
-      case "where":
-        return current && readTask(current)
-          ? reply(buildStatusView(current, { heading: "当前任务" }), current)
+      case "where": {
+        const curState = current ? await readTask(current) : null;
+        return current && curState
+          ? reply(await buildStatusView(current, { heading: "当前任务" }), current)
           : reply("当前没有任务。直接发消息会新建对话。");
+      }
       case "end":
         focus(null);
         return reply("已结束当前任务（任务未关闭，可用 /tasks 找回）。下一条消息将开启新对话。");
       case "use": {
-        const ref = resolveTask(intent.target);
-        const state = ref ? readTask(ref) : null;
+        const ref = await resolveTask(intent.target);
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        if (ws && ws.online === false) return reply(offlineMessage(ws));
+        const state = ref ? await readTask(ref) : null;
         if (!ref || !state) return reply("找不到该任务。发送 /tasks 查看编号。");
         if (state.status === "closed") return reply(`${header(ref, state)}\n该任务已关闭，无法继续。`);
         focus(ref);
-        return reply(buildStatusView(ref, { heading: "已切换当前任务", includePreview: true }), ref);
+        return reply(await buildStatusView(ref, { heading: "已切换当前任务", includePreview: true }), ref);
       }
       case "status":
       case "stop": {
-        const ref = intent.target ? resolveTask(intent.target) : quoted ?? current ?? undefined;
-        if (!ref || !readTask(ref)) return reply(intent.target ? "找不到该任务。发送 /tasks 查看编号。" : "当前没有任务。");
-        if (intent.type === "status") return reply(buildStatusView(ref), ref);
-        const cancelled = await executor.cancelTaskRun(ref.root, ref.taskId);
-        if (cancelled) deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
-        return reply(`${header(ref)}\n${cancelled ? "已请求停止" : "没有正在运行的任务"}`, ref);
+        const ref = intent.target ? await resolveTask(intent.target) : quoted ?? current ?? undefined;
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        if (ws && ws.online === false) return reply(offlineMessage(ws));
+        const state = ref ? await readTask(ref) : null;
+        if (!ref || !ws || !state) return reply(intent.target ? "找不到该任务。发送 /tasks 查看编号。" : "当前没有任务。");
+        if (intent.type === "status") return reply(await buildStatusView(ref), ref);
+        const cancelled = await backend.cancelTaskRun(ws, ref.taskId);
+        if (cancelled && normalizeTaskRefNodeId(ws.nodeId) === "local") {
+          deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
+        }
+        return reply(`${header(ref, state)}\n${cancelled ? "已请求停止" : "没有正在运行的任务"}`, ref);
       }
       case "new": {
         if (!intent.target) {
@@ -530,16 +694,19 @@ export function createChannelController(deps: ChannelControllerDeps) {
           }
           focus(null);
           const def = resolveDefaultWorkspace();
-          return reply(`好的，下一条消息将在「${def.name}」开启新对话。`);
+          return reply(`好的，下一条消息将在「${workspaceLabel(def)}」开启新对话。`);
         }
         const project = resolveProject(intent.target);
+        if (project && project.online === false) {
+          return reply(offlineMessage(project));
+        }
         const text = project ? dropFirstToken(intent.text) : intent.text;
         if (project && !text) {
           if (msg.resources?.length) {
             return createAndDispatch(project, "", id, { resources: msg.resources });
           }
           pickPendingProject(project.id);
-          return reply(`已选定「${project.name}」，直接发送下一条消息即可在此新建任务。`);
+          return reply(`已选定「${workspaceLabel(project)}」，直接发送下一条消息即可在此新建任务。`);
         }
         if (!text && !msg.resources?.length) return reply("用法：/new [项目] 需求。发送 /projects 查看项目编号。");
         return createAndDispatch(project ?? resolveDefaultWorkspace(), text, id, { resources: msg.resources });
@@ -563,7 +730,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
     store.save();
     const quotedId = msg.parentId || msg.rootId;
     const quoted = (msg.parentId && store.lookupMessage(msg.parentId)) || (msg.rootId && store.lookupMessage(msg.rootId)) || undefined;
-    const validQuoted = quoted && workspaceOf(quoted.root) ? quoted : undefined;
+    const validQuoted = quoted && workspaceOfRef(quoted) ? quoted : undefined;
     const intent = msg.text ? parseChannelText(msg.text) : ({ type: "text", text: "" } as const);
     if (intent.type !== "text") return command(intent, msg, validQuoted);
 
@@ -571,13 +738,23 @@ export function createChannelController(deps: ChannelControllerDeps) {
       if (!validQuoted) {
         return send("找不到引用对应的任务。直接发消息会继续当前任务，或发送 /tasks 选择任务。", `${msg.messageId}:reply`);
       }
+      const quotedWs = workspaceOfRef(validQuoted);
+      if (quotedWs && quotedWs.online === false) {
+        return send(`${header(validQuoted)}\n${offlineMessage(quotedWs)}`, `${msg.messageId}:reply`, validQuoted, "info");
+      }
       if (validQuoted.kind === "elicitation") {
         if (!intent.text) {
           return send(`${header(validQuoted)}\n请使用文字或点击卡片按钮回答该问题。`, `${msg.messageId}:reply`, validQuoted, "info");
         }
         return answer(validQuoted, intent.text, msg.messageId);
       }
-      const state = readTask(validQuoted);
+      let state: TaskState | null;
+      try {
+        state = await readTaskStrict(validQuoted);
+      } catch (err) {
+        const reason = err instanceof MangosteenError ? err.message : "读取目标任务状态失败，请稍后重试";
+        return send(`${header(validQuoted)}\n${reason}`, `${msg.messageId}:reply`, validQuoted, "info");
+      }
       if (!state || state.status === "closed") {
         return send(`${header(validQuoted, state)}\n该任务已关闭或不存在。`, `${msg.messageId}:reply`);
       }
@@ -586,9 +763,24 @@ export function createChannelController(deps: ChannelControllerDeps) {
 
     const current = store.state.focus;
     if (current) {
-      const state = readTask(current);
+      const currentWs = workspaceOfRef(current);
+      if (currentWs && currentWs.online === false) {
+        return send(`${header(current)}\n${offlineMessage(currentWs)}可发送 /end 切换回其他在线项目。`, `${msg.messageId}:reply`, current, "info");
+      }
+      let state: TaskState | null;
+      try {
+        state = await readTaskStrict(current);
+      } catch (err) {
+        const reason = err instanceof MangosteenError ? err.message : "读取当前任务状态失败（节点暂时不可达）";
+        return send(
+          `${header(current)}\n${reason}，已保留当前任务焦点，请稍后重试或发送 /end 切换。`,
+          `${msg.messageId}:reply`,
+          current,
+          "info",
+        );
+      }
       if (state && state.status !== "closed") {
-        if (pendingElicitation(current)) {
+        if (await pendingElicitation(current)) {
           return send(`${header(current, state)}\n任务正在等待你回答问题，请点击提问卡片按钮或「引用提问消息」回复，也可以发送 /stop 停止。`,
             `${msg.messageId}:reply`, current, "info");
         }
@@ -617,7 +809,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         return { toast: { type: "success", content: `已解除当前任务，下一条消息将在「${def.name}」开新对话` } };
       }
       case "refresh_tasks":
-        return { toast: { type: "info", content: "任务列表已刷新" }, card: buildTasksView().card };
+        return { toast: { type: "info", content: "任务列表已刷新" }, card: (await buildTasksView()).card };
       case "open_models":
         return { toast: { type: "info", content: "请选择要使用的模型" }, card: buildModelsView().card };
       case "reset_model":
@@ -651,52 +843,58 @@ export function createChannelController(deps: ChannelControllerDeps) {
       case "pick_project": {
         const ws = workspaceById(str("projectId"));
         if (!ws) return { toast: { type: "error", content: "项目不存在或已移除" }, card: buildProjectsView().card };
+        if (ws.online === false) {
+          return { toast: { type: "warning", content: offlineMessage(ws) }, card: buildProjectsView().card };
+        }
         pickPendingProject(ws.id);
         return {
-          toast: { type: "success", content: `已选定「${ws.name}」，直接发下一条消息即可新建任务` },
+          toast: { type: "success", content: `已选定「${workspaceLabel(ws)}」，直接发下一条消息即可新建任务` },
           card: buildProjectsView().card,
         };
       }
       case "use_task": {
-        const ref = resolveTask(str("taskId"), str("projectId") || undefined);
-        const state = ref ? readTask(ref) : null;
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const state = ref ? await readTask(ref) : null;
         if (!ref || !state) return { toast: { type: "error", content: "找不到该任务" } };
         if (state.status === "closed") return { toast: { type: "warning", content: "该任务已关闭，无法继续" } };
         focus(ref);
         const origin = str("origin");
         const card: ChannelCardPayload = origin === "tasks"
-          ? buildTasksView().card
-          : buildStatusView(ref, { heading: "已切换当前任务", includePreview: true }).card;
+          ? (await buildTasksView()).card
+          : (await buildStatusView(ref, { heading: "已切换当前任务", includePreview: true })).card;
         return { toast: { type: "success", content: `已切换到：${state.title}` }, card };
       }
       case "end_focus": {
         const taskId = str("taskId");
         const current = store.state.focus;
-        const ref = taskId ? resolveTask(taskId) : current ?? undefined;
+        const ref = taskId ? await resolveTask(taskId) : current ?? undefined;
         if (taskId && current?.taskId !== taskId) {
           return {
             toast: { type: "info", content: "当前任务已切换，无需解除" },
-            ...(ref && readTask(ref) ? { card: buildStatusView(ref, { heading: "任务状态" }).card } : {}),
+            ...(ref && (await readTask(ref)) ? { card: (await buildStatusView(ref, { heading: "任务状态" })).card } : {}),
           };
         }
         focus(null);
         return {
           toast: { type: "info", content: "已解除当前任务" },
-          ...(ref && readTask(ref) ? { card: buildStatusView(ref, { heading: "任务状态" }).card } : {}),
+          ...(ref && (await readTask(ref)) ? { card: (await buildStatusView(ref, { heading: "任务状态" })).card } : {}),
         };
       }
       case "refresh_status": {
-        const ref = resolveTask(str("taskId"), str("projectId") || undefined);
-        if (!ref || !readTask(ref)) return { toast: { type: "error", content: "找不到该任务" } };
-        return { toast: { type: "info", content: "状态已刷新" }, card: buildStatusView(ref).card };
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        if (!ref || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
+        return { toast: { type: "info", content: "状态已刷新" }, card: (await buildStatusView(ref)).card };
       }
       case "stop_task": {
-        const ref = resolveTask(str("taskId"), str("projectId") || undefined);
-        if (!ref || !readTask(ref)) return { toast: { type: "error", content: "找不到该任务" } };
-        const cancelled = await executor.cancelTaskRun(ref.root, ref.taskId);
-        if (cancelled) deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        if (!ref || !ws || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
+        const cancelled = await backend.cancelTaskRun(ws, ref.taskId);
+        if (cancelled && normalizeTaskRefNodeId(ws.nodeId) === "local") {
+          deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
+        }
         const origin = str("origin");
-        const card: ChannelCardPayload = origin === "tasks" ? buildTasksView().card : buildStatusView(ref).card;
+        const card: ChannelCardPayload = origin === "tasks" ? (await buildTasksView()).card : (await buildStatusView(ref)).card;
         return {
           toast: { type: cancelled ? "success" : "info", content: cancelled ? "已请求停止运行" : "当前没有正在运行的任务" },
           card,
@@ -708,10 +906,13 @@ export function createChannelController(deps: ChannelControllerDeps) {
         const runId = str("runId");
         const taskId = str("taskId");
         const projectId = str("projectId");
-        const ref = resolveTask(taskId, projectId || undefined);
-        const ws = (ref && workspaceOf(ref.root)) || workspaceById(projectId) || deps.general;
-        const state = ref ? readTask(ref) : null;
-        const item = executor.listPendingElicitations(ref?.root).find((i) => i.elicitationId === elicitationId);
+        const ref = await resolveTask(taskId, projectId || undefined);
+        const ws = (ref && workspaceOfRef(ref)) || workspaceById(projectId) || deps.general;
+        if (ws.online === false) {
+          return { toast: { type: "warning", content: offlineMessage(ws) } };
+        }
+        const state = ref ? await readTask(ref) : null;
+        const item = (await backend.listPendingElicitations(ws)).find((i) => i.elicitationId === elicitationId);
         if (!item) {
           const fallbackItem: PendingElicitationItem = {
             elicitationId,
@@ -729,7 +930,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
             card: {
               type: "elicitation",
               projectId: ws.id,
-              workspaceName: ws.name,
+              workspaceName: workspaceLabel(ws),
               taskId,
               title: state?.title ?? taskId,
               item: fallbackItem,
@@ -759,21 +960,22 @@ export function createChannelController(deps: ChannelControllerDeps) {
         }
 
         try {
-          executor.resolveElicitation(item.runId, item.elicitationId, response);
+          await backend.resolveElicitation(ws, item.runId, item.elicitationId, response);
         } catch (error) {
           const reason = error instanceof MangosteenError ? error.message : "提交失败，请在 MGS 处理";
           return { toast: { type: "error", content: reason } };
         }
-        const taskRef = { root: item.root, taskId: item.taskId };
+        const taskRef = makeRef(ws, item.taskId);
         focus(taskRef);
+        const latestState = await readTask(taskRef);
         return {
           toast: { type: "success", content: resolvedStatus === "accepted" ? "已提交回答" : "已放弃回答" },
           card: {
             type: "elicitation",
-            projectId: workspaceOf(item.root)?.id ?? ws.id,
-            workspaceName: workspaceOf(item.root)?.name ?? ws.name,
+            projectId: ws.id,
+            workspaceName: workspaceLabel(ws),
             taskId: item.taskId,
-            title: readTask(taskRef)?.title ?? item.taskId,
+            title: latestState?.title ?? item.taskId,
             index: taskIndexOf(taskRef),
             item,
             resolvedStatus,
@@ -786,12 +988,13 @@ export function createChannelController(deps: ChannelControllerDeps) {
     }
   }
 
-  async function pushResult(root: string, taskId: string, run: AgentRunRecord) {
-    const ref = { root, taskId };
+  async function pushResult(root: string, taskId: string, run: AgentRunRecord, nodeId?: string) {
+    const normNode = normalizeTaskRefNodeId(nodeId);
+    const ref: TaskRef = normNode === "local" ? { root, taskId } : { root, taskId, nodeId: normNode };
     await pendingAcks.get(taskKey(ref));
-    const state = readTask(ref);
+    const state = await readTask(ref);
     if (!state) return;
-    const ws = workspaceOf(root);
+    const ws = workspaceOfRef(ref);
     const message = lastMessage(state, (msg) => msg.runId === run.id && msg.role === "assistant");
     const status = run.status === "cancelled" ? "cancelled" : run.status === "failed" ? "failed" : "succeeded";
     const body = status === "cancelled" ? "⏹ 运行已停止"
@@ -804,7 +1007,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         card: {
           type: "result",
           projectId: ws?.id ?? deps.general.id,
-          workspaceName: ws?.name ?? "?",
+          workspaceName: ws ? workspaceLabel(ws) : "?",
           taskId,
           title: state.title,
           index: taskIndexOf(ref),
@@ -820,18 +1023,19 @@ export function createChannelController(deps: ChannelControllerDeps) {
     );
   }
 
-  async function pushElicitation(item: PendingElicitationItem) {
-    const ref = { root: item.root, taskId: item.taskId };
+  async function pushElicitation(item: PendingElicitationItem, nodeId?: string) {
+    const normNode = normalizeTaskRefNodeId(nodeId);
+    const ref: TaskRef = normNode === "local" ? { root: item.root, taskId: item.taskId } : { root: item.root, taskId: item.taskId, nodeId: normNode };
     await pendingAcks.get(taskKey(ref));
-    const state = readTask(ref);
-    const ws = workspaceOf(item.root);
+    const state = await readTask(ref);
+    const ws = workspaceOfRef(ref);
     await send(
       {
         text: `${header(ref, state)}\n${formatElicitation(item)}`,
         card: {
           type: "elicitation",
           projectId: ws?.id ?? deps.general.id,
-          workspaceName: ws?.name ?? "?",
+          workspaceName: ws ? workspaceLabel(ws) : "?",
           taskId: item.taskId,
           title: state?.title ?? item.taskId,
           index: taskIndexOf(ref),
@@ -846,21 +1050,22 @@ export function createChannelController(deps: ChannelControllerDeps) {
   }
 
   async function pushAttention(event: ChannelAttentionEvent) {
-    const ref = { root: event.root, taskId: event.taskId };
-    const ws = workspaceOf(ref.root);
+    const normNode = normalizeTaskRefNodeId(event.nodeId);
+    const ref: TaskRef = normNode === "local" ? { root: event.root, taskId: event.taskId } : { root: event.root, taskId: event.taskId, nodeId: normNode };
+    const ws = workspaceOfRef(ref);
     if (!ws) return;
-    const state = readTask(ref);
+    const state = await readTask(ref);
     const title = (event.title || "需要你处理").replace(/^Mangosteen\s*·\s*/, "");
     const trimmedBody = typeof event.body === "string" && event.body.trim() ? event.body.trim() : undefined;
     const bodyText = trimmedBody ? `\n${truncateBody(trimmedBody, 1500)}` : "";
-    const isFocus = Boolean(store.state.focus && store.state.focus.root === ref.root && store.state.focus.taskId === ref.taskId);
+    const isFocus = sameTaskRef(store.state.focus, ref);
     await send(
       {
         text: `${header(ref, state)}\n🔔 ${title}${bodyText}\n\n引用本消息回复可继续该任务。`,
         card: {
           type: "attention",
           projectId: ws.id,
-          workspaceName: ws.name,
+          workspaceName: workspaceLabel(ws),
           taskId: ref.taskId,
           title: state?.title ?? ref.taskId,
           index: taskIndexOf(ref),
@@ -876,19 +1081,26 @@ export function createChannelController(deps: ChannelControllerDeps) {
     );
   }
 
-  const unsubscribe = executor.subscribe((event) => {
+  const subscribeEvents = backend.subscribe ?? ((listener) => executor.subscribe(listener));
+  const unsubscribe = subscribeEvents((event) => {
     if (stopped || typeof event.root !== "string") return;
+    const eventNodeId = typeof event.nodeId === "string" ? event.nodeId : undefined;
     const warn = () => console.warn("[mangosteen] 渠道推送发送失败");
     if (event.type === "run.ended" && typeof event.taskId === "string" && !event.ephemeral) {
       const run = event.run as AgentRunRecord | undefined;
       if (!run?.id || (run.action && run.action !== "turn" && run.action !== "plan")) return;
-      if (!store.isTracked({ root: event.root, taskId: event.taskId })) return;
-      void pushResult(event.root, event.taskId, run).catch(warn);
+      const ref: TaskRef =
+        normalizeTaskRefNodeId(eventNodeId) === "local"
+          ? { root: event.root, taskId: event.taskId }
+          : { root: event.root, taskId: event.taskId, nodeId: eventNodeId };
+      if (!store.isTracked(ref)) return;
+      void pushResult(event.root, event.taskId, run, eventNodeId).catch(warn);
     } else if (event.type === "elicitation.pending") {
       const item = event.item as PendingElicitationItem | undefined;
-      if (item && workspaceOf(item.root)) void pushElicitation(item).catch(warn);
+      if (item && workspaceOf(item.root, eventNodeId)) void pushElicitation(item, eventNodeId).catch(warn);
     } else if (event.type === "task.attention" && typeof event.taskId === "string" && event.kind !== "elicitation") {
       void pushAttention({
+        nodeId: eventNodeId,
         root: event.root,
         taskId: event.taskId,
         kind: String(event.kind ?? "attention"),

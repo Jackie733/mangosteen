@@ -1,0 +1,337 @@
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { MangosteenError } from "../core/errors.ts";
+import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
+import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
+import { resolveHubDir } from "../hub/registry.ts";
+
+type Manager = "launchd" | "systemd";
+export type NodeServiceAction = "install" | "start" | "stop" | "restart" | "status" | "uninstall";
+
+export interface NodeServiceInstallation {
+  schemaVersion: 1;
+  manager: Manager;
+  id: string;
+  definitionPath: string;
+  bunPath: string;
+  cliPath: string;
+  workingDirectory: string;
+  hubDir: string;
+  path: string;
+}
+
+export interface NodeServiceStatus {
+  installed: boolean;
+  manager: Manager | null;
+  id: string | null;
+  active: boolean;
+  definitionPath: string | null;
+  hubUrl: string | null;
+  nodeId: string | null;
+}
+
+export interface NodeServiceCommandResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface NodeServiceOptions {
+  hubDir?: string;
+  home?: string;
+  platform?: NodeJS.Platform;
+  cliPath?: string;
+  execPath?: string;
+  uid?: number;
+  env?: NodeJS.ProcessEnv;
+  runCommand?: (command: string, args: string[]) => Promise<NodeServiceCommandResult>;
+}
+
+const NOT_INSTALLED: NodeServiceStatus = {
+  installed: false,
+  manager: null,
+  id: null,
+  active: false,
+  definitionPath: null,
+  hubUrl: null,
+  nodeId: null,
+};
+
+function fail(message: string): never {
+  throw new MangosteenError("execution_failed", message);
+}
+
+function validateText(value: string): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new MangosteenError("invalid_input", "服务配置包含不允许的控制字符或换行符");
+  }
+  return value;
+}
+
+function escapeXml(value: string): string {
+  return validateText(value).replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]!,
+  );
+}
+
+// ExecStart is parsed by systemd, not a shell. Escape both specifiers (%) and variable expansion ($).
+export function escapeSystemdValue(value: string, executableArgument = false): string {
+  let escaped = validateText(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  if (executableArgument) escaped = escaped.replace(/\$/g, "$$$$");
+  return `"${escaped}"`;
+}
+
+function execCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<NodeServiceCommandResult> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { env, encoding: "utf8", maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (!err) return resolve({ exitCode: 0, stdout, stderr });
+      const code = (err as NodeJS.ErrnoException).code;
+      resolve({
+        exitCode: typeof code === "number" ? code : 1,
+        stdout,
+        stderr: stderr || err.message,
+      });
+    });
+  });
+}
+
+export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: string): string {
+  const logPath = path.join(s.hubDir, "node_service.log");
+  const envVars: Record<string, string> = {
+    HOME: home,
+    PATH: s.path,
+    MANGOSTEEN_HUB_DIR: s.hubDir,
+  };
+  if (s.manager === "launchd") {
+    const args = [s.bunPath, s.cliPath, "node", "run"];
+    return [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+      '<plist version="1.0"><dict>',
+      `  <key>Label</key><string>${escapeXml(s.id)}</string>`,
+      "  <key>ProgramArguments</key><array>",
+      ...args.map((arg) => `    <string>${escapeXml(arg)}</string>`),
+      "  </array>",
+      `  <key>WorkingDirectory</key><string>${escapeXml(s.workingDirectory)}</string>`,
+      "  <key>EnvironmentVariables</key><dict>",
+      ...Object.entries(envVars).map(([k, v]) => `    <key>${escapeXml(k)}</key><string>${escapeXml(v)}</string>`),
+      "  </dict>",
+      "  <key>RunAtLoad</key><true/>",
+      "  <key>KeepAlive</key><true/>",
+      `  <key>StandardOutPath</key><string>${escapeXml(logPath)}</string>`,
+      `  <key>StandardErrorPath</key><string>${escapeXml(logPath)}</string>`,
+      "</dict></plist>\n",
+    ].join("\n");
+  }
+  return [
+    "[Unit]",
+    "Description=Mangosteen Remote Execution Node",
+    "After=network-online.target",
+    "",
+    "[Service]",
+    "Type=simple",
+    `WorkingDirectory=${escapeSystemdValue(s.workingDirectory)}`,
+    ...Object.entries(envVars).map(([k, v]) => `Environment=${escapeSystemdValue(`${k}=${v}`)}`),
+    `ExecStart=${[s.bunPath, s.cliPath, "node", "run"].map((arg) => escapeSystemdValue(arg, true)).join(" ")}`,
+    "Restart=always",
+    "RestartSec=2",
+    "KillMode=control-group",
+    "",
+    "[Install]",
+    "WantedBy=default.target",
+    "",
+  ].join("\n");
+}
+
+export function createNodeServiceManager(options: NodeServiceOptions = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const home = path.resolve(options.home ?? env.HOME ?? os.homedir());
+  const hubDir = path.resolve(options.hubDir ?? resolveHubDir());
+  const configPath = path.join(hubDir, "node_service.json");
+  const uid = options.uid ?? (typeof process.getuid === "function" ? process.getuid() : 0);
+  const domain = `gui/${uid}`;
+  const run = options.runCommand ?? ((cmd: string, args: string[]) => execCommand(cmd, args, env));
+
+  const manager = (): Manager => {
+    if (platform === "darwin") return "launchd";
+    if (platform === "linux") return "systemd";
+    fail(`不支持在当前平台 (${platform}) 安装节点常驻服务`);
+  };
+
+  const identity = (kind: Manager): { id: string; definitionPath: string } => {
+    const suffix =
+      hubDir === path.join(home, ".mangosteen-hub")
+        ? ""
+        : `-${createHash("sha256").update(hubDir).digest("hex").slice(0, 8)}`;
+    const configHome = env.XDG_CONFIG_HOME || path.join(home, ".config");
+    return kind === "launchd"
+      ? {
+          id: `io.mangosteen.node${suffix}`,
+          definitionPath: path.join(home, "Library", "LaunchAgents", `io.mangosteen.node${suffix}.plist`),
+        }
+      : {
+          id: `mangosteen-node${suffix}.service`,
+          definitionPath: path.join(configHome, "systemd", "user", `mangosteen-node${suffix}.service`),
+        };
+  };
+
+  const readInstallation = (): NodeServiceInstallation | null => {
+    if (!fs.existsSync(configPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as NodeServiceInstallation;
+    if (!raw || raw.schemaVersion !== 1 || !raw.id || !raw.definitionPath) return null;
+    return raw;
+  };
+
+  const checked = async (kind: Manager, args: string[]) => {
+    const cmd = kind === "systemd" ? "systemctl" : "launchctl";
+    const fullArgs = kind === "systemd" ? ["--user", ...args] : args;
+    const res = await run(cmd, fullArgs);
+    if (res.exitCode !== 0) {
+      fail(`${cmd} ${fullArgs.join(" ")} 失败: ${res.stderr.trim() || res.stdout.trim()}`);
+    }
+    return res;
+  };
+
+  const nativeState = async (s: NodeServiceInstallation): Promise<{ loaded: boolean; active: boolean }> => {
+    if (s.manager === "systemd") {
+      const res = await run("systemctl", ["--user", "is-active", s.id]);
+      const active = res.stdout.trim() === "active";
+      return { loaded: active, active };
+    }
+    const res = await run("launchctl", ["print", `${domain}/${s.id}`]);
+    return {
+      loaded: res.exitCode === 0,
+      active: res.exitCode === 0 && /state\s*=\s*running/.test(res.stdout),
+    };
+  };
+
+  const getStatus = async (s: NodeServiceInstallation | null = readInstallation()): Promise<NodeServiceStatus> => {
+    const clientCfg = readNodeClientConfig(hubDir);
+    if (!s) {
+      return {
+        ...NOT_INSTALLED,
+        hubUrl: clientCfg?.hubUrl ?? null,
+        nodeId: clientCfg?.nodeId ?? null,
+      };
+    }
+    const state = await nativeState(s);
+    return {
+      installed: true,
+      manager: s.manager,
+      id: s.id,
+      active: state.active,
+      definitionPath: s.definitionPath,
+      hubUrl: clientCfg?.hubUrl ?? null,
+      nodeId: clientCfg?.nodeId ?? null,
+    };
+  };
+
+  const control = async (action: NodeServiceAction): Promise<NodeServiceStatus> => {
+    if (action === "install") {
+      const clientCfg = readNodeClientConfig(hubDir);
+      if (!clientCfg) {
+        fail("尚未配置节点连接信息；请先运行 mgs node connect <hubUrl> --id <id> --token <token> --save-only");
+      }
+      const kind = manager();
+      const id = identity(kind);
+      const bunPath = fs.realpathSync(options.execPath ?? process.execPath);
+      const cliPath = path.resolve(options.cliPath ?? path.join(import.meta.dir, "index.ts"));
+      const searchPath = [
+        ...new Set([
+          ...(env.PATH ?? "").split(path.delimiter).filter((p) => p && path.isAbsolute(p)),
+          path.dirname(bunPath),
+        ]),
+      ].join(path.delimiter);
+      const next: NodeServiceInstallation = {
+        schemaVersion: 1,
+        manager: kind,
+        id: id.id,
+        definitionPath: id.definitionPath,
+        bunPath,
+        cliPath,
+        workingDirectory: home,
+        hubDir,
+        path: validateText(searchPath),
+      };
+      const rendered = renderNodeServiceDefinition(next, home);
+      const prevDef = fs.existsSync(next.definitionPath) ? fs.readFileSync(next.definitionPath, "utf8") : null;
+      fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(path.dirname(next.definitionPath), { recursive: true });
+      atomicWriteFile(next.definitionPath, rendered, 0o644);
+      try {
+        if (kind === "systemd") {
+          await checked("systemd", ["daemon-reload"]);
+          await checked("systemd", ["enable", "--now", next.id]);
+        } else {
+          const prevState = await nativeState(next);
+          if (prevState.loaded) {
+            await run("launchctl", ["bootout", domain, next.definitionPath]);
+          }
+          await checked("launchd", ["bootstrap", domain, next.definitionPath]);
+        }
+      } catch (err) {
+        // Roll back unit/plist file on failure so we never leave a false installation record.
+        try {
+          if (prevDef !== null) {
+            atomicWriteFile(next.definitionPath, prevDef, 0o644);
+          } else if (fs.existsSync(next.definitionPath)) {
+            fs.unlinkSync(next.definitionPath);
+          }
+        } catch {
+          // Best-effort rollback.
+        }
+        throw err;
+      }
+      // Persist installation record only AFTER native service registration succeeds.
+      atomicWriteJson(configPath, next, 0o600);
+      await delay(options.runCommand ? 0 : 300);
+      return getStatus(next);
+    }
+
+    const existing = readInstallation();
+    if (!existing) {
+      if (action === "status" || action === "uninstall") return getStatus(null);
+      fail("尚未安装节点常驻服务；运行 mgs node install");
+    }
+    if (action === "status") return getStatus(existing);
+    if (action === "start" || action === "restart") {
+      if (existing.manager === "systemd") {
+        await checked("systemd", [action === "restart" ? "restart" : "start", existing.id]);
+      } else {
+        const state = await nativeState(existing);
+        if (state.loaded) {
+          await checked("launchd", ["kickstart", ...(action === "restart" ? ["-k"] : []), `${domain}/${existing.id}`]);
+        } else {
+          await checked("launchd", ["bootstrap", domain, existing.definitionPath]);
+        }
+      }
+      await delay(options.runCommand ? 0 : 200);
+      return getStatus(existing);
+    }
+    if (existing.manager === "systemd") {
+      await checked("systemd", action === "uninstall" ? ["disable", "--now", existing.id] : ["stop", existing.id]);
+    } else {
+      const state = await nativeState(existing);
+      if (state.loaded) {
+        await checked("launchd", ["bootout", domain, existing.definitionPath]);
+      }
+    }
+    if (action === "uninstall") {
+      if (fs.existsSync(existing.definitionPath)) fs.unlinkSync(existing.definitionPath);
+      if (existing.manager === "systemd") {
+        await checked("systemd", ["daemon-reload"]).catch(() => {});
+      }
+      if (fs.existsSync(configPath)) fs.unlinkSync(configPath);
+      return getStatus(null);
+    }
+    return getStatus(existing);
+  };
+
+  return { readInstallation, getStatus, control };
+}

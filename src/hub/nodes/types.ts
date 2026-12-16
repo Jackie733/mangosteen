@@ -1,0 +1,248 @@
+import type { PendingElicitationItem } from "../../core/types.ts";
+import type { HarnessInfo, HubTerminalConfig } from "../types.ts";
+
+export const LOCAL_NODE_ID = "local";
+export const NODE_PROTOCOL_VERSION = 1;
+export const NODE_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const NODE_TOKEN_PREFIX = "mgsn_";
+
+export interface ScopedProjectRef {
+  nodeId: string;
+  localProjectId: string;
+  isRemote: boolean;
+}
+
+export function isValidRemoteNodeId(value: string): boolean {
+  return value !== LOCAL_NODE_ID && NODE_ID_RE.test(value);
+}
+
+export function formatScopedProjectId(nodeId: string, localProjectId: string): string {
+  if (!nodeId || nodeId === LOCAL_NODE_ID) return localProjectId;
+  return `${nodeId}::${localProjectId}`;
+}
+
+export function parseScopedProjectId(scopedId: string): ScopedProjectRef {
+  const idx = scopedId.indexOf("::");
+  if (idx <= 0) {
+    return { nodeId: LOCAL_NODE_ID, localProjectId: scopedId, isRemote: false };
+  }
+  const nodeId = scopedId.slice(0, idx);
+  const localProjectId = scopedId.slice(idx + 2);
+  if (!localProjectId || nodeId === LOCAL_NODE_ID) {
+    return { nodeId: LOCAL_NODE_ID, localProjectId: scopedId, isRemote: false };
+  }
+  return { nodeId, localProjectId, isRemote: true };
+}
+
+export interface NodeProjectSnapshot {
+  id: string;
+  name: string;
+  root: string;
+  pinned?: boolean;
+  initialized: boolean;
+  isGitRepo: boolean;
+  openCount: number;
+  attentionCount: number;
+  runningCount: number;
+}
+
+export interface NodeLiveRunSnapshot {
+  id: string;
+  taskId: string;
+  root: string;
+  projectId?: string;
+  action: string;
+  harness: string;
+  model: string;
+  effectiveModel?: string;
+  modelFallback?: boolean;
+  reasoningEffort?: string;
+  status: "running" | "succeeded" | "failed" | "cancelled";
+  startedAt: number;
+  endedAt: number | null;
+  exitCode: number | null;
+  durationMs: number;
+  capabilities?: {
+    steerMode: "native_mid_turn" | "cancel_and_continue" | "none";
+    tokenStreaming: boolean;
+    nativeResume: boolean;
+  };
+  waitingElicitationCount: number;
+}
+
+export interface NodeRuntimeSnapshot {
+  projects: NodeProjectSnapshot[];
+  harnesses: HarnessInfo[];
+  activeRuns: NodeLiveRunSnapshot[];
+  pendingElicitations: PendingElicitationItem[];
+  activeCooldowns: Array<{ harness: string; model: string; until: number }>;
+  poolCooldowns: Record<string, number>;
+  terminal?: HubTerminalConfig;
+}
+
+export interface NodeSummary {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  platform?: string;
+  arch?: string;
+  version?: string;
+  hostname?: string;
+  createdAt?: number;
+  lastSeenAt: number | null;
+  connectedAt: number | null;
+  projectCount: number;
+  harnesses: HarnessInfo[];
+  activeCooldowns: Array<{ harness: string; model: string; until: number }>;
+  poolCooldowns: Record<string, number>;
+  terminal?: HubTerminalConfig;
+}
+
+export interface StoredCachedProject {
+  id: string;
+  name: string;
+  root: string;
+  pinned?: boolean;
+  initialized: boolean;
+  isGitRepo: boolean;
+}
+
+export interface StoredNodeRecord {
+  id: string;
+  name: string;
+  tokenHash: string;
+  createdAt: number;
+  lastSeenAt: number | null;
+  lastMeta?: {
+    platform?: string;
+    arch?: string;
+    hostname?: string;
+    version?: string;
+  };
+  cachedProjects?: StoredCachedProject[];
+}
+
+export interface NodeRegistryFile {
+  schemaVersion: 1;
+  nodes: StoredNodeRecord[];
+}
+
+export interface NodeClientConfig {
+  schemaVersion: 1;
+  hubUrl: string;
+  nodeId: string;
+  token: string;
+  updatedAt: number;
+}
+
+/** Tunnel frames exchanged over `/ws/node`. */
+export type NodeToHubFrame =
+  | {
+      type: "hello";
+      protocolVersion: number;
+      nodeId: string;
+      version: string;
+      platform: string;
+      arch: string;
+      hostname: string;
+      snapshot: NodeRuntimeSnapshot;
+    }
+  | {
+      type: "snapshot";
+      snapshot: NodeRuntimeSnapshot;
+    }
+  | {
+      type: "event";
+      event: Record<string, unknown>;
+    }
+  | {
+      type: "pong";
+      at: number;
+    }
+  | {
+      type: "http_res_head";
+      reqId: string;
+      status: number;
+      headers: Array<[string, string]>;
+    }
+  | {
+      type: "http_res_chunk";
+      reqId: string;
+      dataBase64: string;
+    }
+  | {
+      type: "http_res_end";
+      reqId: string;
+      error?: string;
+    }
+  | {
+      type: "stream_opened";
+      streamId: string;
+    }
+  | {
+      type: "stream_data";
+      streamId: string;
+      text?: string;
+      dataBase64?: string;
+    }
+  | {
+      type: "stream_close";
+      streamId: string;
+      code?: number;
+      reason?: string;
+    };
+
+export type HubToNodeFrame =
+  | {
+      type: "hello_ack";
+      protocolVersion: number;
+      hubVersion: string;
+      nodeId: string;
+      nodeName: string;
+      heartbeatMs: number;
+    }
+  | {
+      type: "ping";
+      at: number;
+    }
+  | {
+      type: "http_req";
+      reqId: string;
+      method: string;
+      path: string;
+      headers: Array<[string, string]>;
+      hasBody: boolean;
+    }
+  | {
+      type: "http_req_chunk";
+      reqId: string;
+      dataBase64: string;
+    }
+  | {
+      type: "http_req_end";
+      reqId: string;
+    }
+  | {
+      type: "http_req_abort";
+      reqId: string;
+    }
+  | {
+      type: "stream_open";
+      streamId: string;
+      kind: "terminal";
+      termId: string;
+      cursor?: number;
+    }
+  | {
+      type: "stream_data";
+      streamId: string;
+      text?: string;
+      dataBase64?: string;
+    }
+  | {
+      type: "stream_close";
+      streamId: string;
+      code?: number;
+      reason?: string;
+    };

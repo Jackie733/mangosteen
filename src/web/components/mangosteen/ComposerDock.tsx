@@ -466,7 +466,7 @@ export function ComposerDock({
           {attachments.length > 0 && (
             <AttachmentPreview
               attachments={attachments}
-              urlFor={stagedAttachmentUrl}
+              urlFor={(attId) => stagedAttachmentUrl(attId, projectId)}
               onRemove={onRemoveAttachment}
               compact
             />

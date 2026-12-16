@@ -1,5 +1,5 @@
 import { QueryClient, useQuery } from "@tanstack/react-query";
-import { api, type HubAttentionResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
+import { api, type HubAttentionResponse, type HubStateResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
 import { ApiError } from "./api_error.ts";
 import {
   buildAttentionNotification,
@@ -579,7 +579,39 @@ export function connectMangosteenWs(): () => void {
           }
           break;
         }
-        case "hub.updated":
+        case "hub.updated": {
+          const reason = typeof msg.reason === "string" ? msg.reason : "";
+          const eventNodeId = typeof msg.nodeId === "string" ? msg.nodeId : null;
+          if (reason === "node.offline" && eventNodeId) {
+            queryClient.setQueryData<HubStateResponse>(qk.hub, (prev) => {
+              if (!prev) return prev;
+              return {
+                ...prev,
+                nodes: prev.nodes?.map((n) => (n.id === eventNodeId ? { ...n, online: false } : n)),
+                projects: prev.projects.map((p) => (p.nodeId === eventNodeId ? { ...p, nodeOnline: false } : p)),
+              };
+            });
+            void queryClient.invalidateQueries({ queryKey: qk.hub });
+            void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+            break;
+          }
+          if (
+            (reason === "node.online" || reason === "node.snapshot" || reason === "node.added" || reason === "node.removed" || reason === "node.token_rotated") &&
+            eventNodeId
+          ) {
+            void queryClient.invalidateQueries({ queryKey: qk.hub });
+            void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+            if (reason === "node.online" || reason === "node.snapshot") {
+              const prefix = `${eventNodeId}::`;
+              void queryClient.invalidateQueries({
+                predicate: (query) =>
+                  (query.queryKey[0] === "tasks" || query.queryKey[0] === "project" || query.queryKey[0] === "task") &&
+                  typeof query.queryKey[1] === "string" &&
+                  query.queryKey[1].startsWith(prefix),
+              });
+            }
+            break;
+          }
           void queryClient.invalidateQueries({ queryKey: qk.hub });
           void queryClient.invalidateQueries({ queryKey: ["project"] });
           void queryClient.invalidateQueries({ queryKey: ["tasks"] });
@@ -588,6 +620,7 @@ export function connectMangosteenWs(): () => void {
           // （详情接口会实时重算统计，服务端无变化时不重复写索引，不会成环）。
           void queryClient.invalidateQueries({ queryKey: ["task"] });
           break;
+        }
         case "channel.updated":
           void queryClient.invalidateQueries({ queryKey: qk.feishu });
           break;

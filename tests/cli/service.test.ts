@@ -572,15 +572,17 @@ describe("service-aware CLI routing in isolated child environments", () => {
     expect(credentials.password.length).toBeGreaterThan(0);
   });
 
-  test("help describes only local Hub commands and removed commands are rejected", async () => {
+  test("help describes Hub and node commands and unknown commands are rejected", async () => {
     const help = await child([["help"]]);
     expect(help.results).toEqual([0]);
     expect(help.stdout).toContain("service install");
     expect(help.stdout).toContain("mgs check");
-    expect(help.stdout).not.toMatch(/\bnode\b|reconnect|--token|--no-open/);
-    const removed = await child([["node", "status"]]);
-    expect(removed.results).toEqual([1]);
-    expect(removed.stderr).toContain('"code": "invalid_input"');
+    expect(help.stdout).toContain("mgs nodes add");
+    expect(help.stdout).toContain("mgs node connect");
+    expect(help.stdout).not.toMatch(/reconnect|--no-open/);
+    const unknown = await child([["reconnect"]]);
+    expect(unknown.results).toEqual([1]);
+    expect(unknown.stderr).toContain('"code": "invalid_input"');
   });
 
   test("status outputs concise human-readable text without --json", async () => {

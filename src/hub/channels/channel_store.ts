@@ -5,6 +5,8 @@ import type { ModelTarget } from "../../core/types.ts";
 export interface TaskRef {
   root: string;
   taskId: string;
+  /** Execution node id ("local" or omitted for Primary Hub local projects). */
+  nodeId?: string;
 }
 
 export type OutboundKind = "ack" | "result" | "elicitation" | "attention" | "info";
@@ -41,8 +43,18 @@ const MAX_SEEN = 5000;
 const MAX_TRACKED = 500;
 const SEEN_TTL_MS = 24 * 60 * 60 * 1000;
 
+export function normalizeTaskRefNodeId(nodeId?: string): string {
+  return nodeId && nodeId !== "local" ? nodeId : "local";
+}
+
+export function sameTaskRef(a: TaskRef | null | undefined, b: TaskRef | null | undefined): boolean {
+  if (!a || !b) return false;
+  return normalizeTaskRefNodeId(a.nodeId) === normalizeTaskRefNodeId(b.nodeId) && a.root === b.root && a.taskId === b.taskId;
+}
+
 export function taskKey(ref: TaskRef): string {
-  return `${ref.root}\u0000${ref.taskId}`;
+  const node = normalizeTaskRefNodeId(ref.nodeId);
+  return node === "local" ? `${ref.root}\u0000${ref.taskId}` : `${node}\u0000${ref.root}\u0000${ref.taskId}`;
 }
 
 function emptyState(): ChannelState {
@@ -75,7 +87,18 @@ function isModelTarget(value: unknown): value is ModelTarget {
 
 function isTaskRef(value: unknown): value is TaskRef {
   const ref = value as TaskRef | null;
-  return Boolean(ref && typeof ref.root === "string" && typeof ref.taskId === "string");
+  return Boolean(
+    ref &&
+      typeof ref.root === "string" &&
+      typeof ref.taskId === "string" &&
+      (ref.nodeId === undefined || typeof ref.nodeId === "string"),
+  );
+}
+
+function cloneTaskRef(ref: TaskRef): TaskRef {
+  return ref.nodeId && ref.nodeId !== "local"
+    ? { root: ref.root, taskId: ref.taskId, nodeId: ref.nodeId }
+    : { root: ref.root, taskId: ref.taskId };
 }
 
 function record<T>(value: unknown, keep: (item: unknown) => item is T): Record<string, T> {
@@ -93,7 +116,7 @@ export function parseChannelState(raw: unknown): ChannelState {
   if (obj.version !== 1) return emptyState();
   return {
     version: 1,
-    focus: isTaskRef(obj.focus) ? { root: obj.focus.root, taskId: obj.focus.taskId } : null,
+    focus: isTaskRef(obj.focus) ? cloneTaskRef(obj.focus) : null,
     focusAt: isNumber(obj.focusAt) ? obj.focusAt : null,
     pendingProjectId: typeof obj.pendingProjectId === "string" && obj.pendingProjectId.trim() ? obj.pendingProjectId.trim() : null,
     runnerOverride: isModelTarget(obj.runnerOverride)
@@ -103,7 +126,7 @@ export function parseChannelState(raw: unknown): ChannelState {
           ...(obj.runnerOverride.reasoningEffort ? { reasoningEffort: obj.runnerOverride.reasoningEffort } : {}),
         }
       : null,
-    taskList: Array.isArray(obj.taskList) ? obj.taskList.filter(isTaskRef).slice(0, 50) : [],
+    taskList: Array.isArray(obj.taskList) ? obj.taskList.filter(isTaskRef).map(cloneTaskRef).slice(0, 50) : [],
     projectList: Array.isArray(obj.projectList) ? obj.projectList.filter((id): id is string => typeof id === "string").slice(0, 100) : [],
     messages: record(obj.messages, (item): item is MessageRef => isTaskRef(item) && typeof (item as MessageRef).kind === "string"),
     seen: record(obj.seen, isNumber),
@@ -159,7 +182,7 @@ export function createChannelStore(filePath: string | null): ChannelStore {
       return true;
     },
     setFocus(ref, now = Date.now()) {
-      state.focus = ref ? { root: ref.root, taskId: ref.taskId } : null;
+      state.focus = ref ? cloneTaskRef(ref) : null;
       state.focusAt = ref ? now : null;
       if (ref) {
         state.pendingProjectId = null;

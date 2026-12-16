@@ -18,6 +18,9 @@ export type MangosteenErrorCode =
   | "unsupported_schema"
   | "schema_mismatch"
   | "lock_timeout"
+  | "node_offline"
+  | "node_unreachable"
+  | "protocol_mismatch"
   | "execution_failed";
 
 /** Domain and storage error with a stable machine-readable error code. */

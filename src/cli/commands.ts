@@ -3,13 +3,24 @@ import { ensureGeneralWorkspaceInitializedSync, initProject, listTasks } from ".
 import { normalizeOutputLanguage } from "../core/language.ts";
 import { GENERAL_WORKSPACE_ID } from "../core/types.ts";
 import { collectDiagnostics, writeDiagnosticsBundle } from "../hub/diagnostics.ts";
-import { isAutoRegistrableProjectRoot, registerHubProject } from "../hub/registry.ts";
+import {
+  createRegisteredNode,
+  listRegisteredNodes,
+  readNodeClientConfig,
+  removeRegisteredNode,
+  rotateRegisteredNodeToken,
+  writeNodeClientConfig,
+} from "../hub/nodes/node_registry.ts";
+import { startMangosteenNode } from "../hub/nodes/node_runtime.ts";
+import { isAutoRegistrableProjectRoot, readDaemonInfo, registerHubProject, resolveHubDir } from "../hub/registry.ts";
 import { ensureAuthCredentials, isLoopbackBind, resetAuthPassword } from "../server/auth.ts";
 import { startMangosteenServer } from "../server/index.ts";
 import { resolveForegroundServePort, type ParsedArgs } from "./args.ts";
 import { runDeploymentCheck } from "./check.ts";
-import { getDaemonStatus, lanUrlFor, openUrlInBrowser, startDaemon, stopDaemon } from "./daemon.ts";
+import { getDaemonStatus, isDaemonHealthy, lanUrlFor, openUrlInBrowser, startDaemon, stopDaemon } from "./daemon.ts";
 import { printJson } from "./helpers.ts";
+import { requestLocalHubJson } from "./hub_http.ts";
+import { createNodeServiceManager, type NodeServiceAction } from "./node_service.ts";
 import type * as userService from "./service.ts";
 
 function localBrowserUrl(url: string): string {
@@ -439,6 +450,272 @@ export async function executeCliCommand(
         );
       }
       return 0;
+    }
+
+    case "nodes": {
+      const action = positionals[0] ?? "list";
+      const hubDir = resolveHubDir();
+      const resolveDisplayHubUrl = (): { url: string; warning?: string } => {
+        const explicit = flags.get("hub");
+        if (typeof explicit === "string" && explicit.trim()) {
+          const cleaned = explicit.trim().replace(/\/+$/, "");
+          let warning: string | undefined;
+          try {
+            if (isLoopbackBind(new URL(cleaned).hostname)) {
+              warning = "注意：指定的 --hub 为本机回环地址，仅限同机测试；跨设备请提供局域网/Tailscale 可达地址。";
+            }
+          } catch {
+            // Invalid URL will be rejected by node connect.
+          }
+          return { url: cleaned, warning };
+        }
+        const daemon = readDaemonInfo();
+        if (daemon) {
+          const lan = lanUrlFor(daemon.hostname, daemon.port);
+          if (lan) return { url: lan };
+          if (isLoopbackBind(daemon.hostname)) {
+            const suggestedLan = lanUrlFor("0.0.0.0", daemon.port) ?? `http://<hub-lan-ip>:${daemon.port}`;
+            return {
+              url: suggestedLan,
+              warning: `注意：当前 Hub 仅监听本机回环地址 (${daemon.url})，远端设备无法直连；请先运行 mgs service install --host 0.0.0.0（或 mgs serve --host 0.0.0.0）监听局域网，或通过 --hub <可达地址> 指定地址。`,
+            };
+          }
+          return { url: daemon.url };
+        }
+        return {
+          url: "http://<hub-lan-ip>:4318",
+          warning: "提示：尚未检测到运行中的局域网 Hub；请先在主控机运行 mgs service install --host 0.0.0.0，并将 <hub-lan-ip> 替换为实际局域网地址（或使用 --hub <url>）。",
+        };
+      };
+
+      const tryCallRunningHub = async <T>(
+        method: "POST" | "DELETE",
+        pathname: string,
+        body?: unknown,
+      ): Promise<T | null> => {
+        const daemon = readDaemonInfo();
+        if (!daemon) return null;
+        if (!(await isDaemonHealthy(daemon, hubDir))) return null;
+        return requestLocalHubJson<T>(
+          daemon.hostname,
+          daemon.port,
+          method,
+          pathname,
+          hubDir,
+          body,
+          AbortSignal.timeout(5_000),
+        );
+      };
+
+      if (action === "list") {
+        const nodes = listRegisteredNodes();
+        if (asJson) {
+          printJson({
+            nodes: nodes.map((n) => ({
+              id: n.id,
+              name: n.name,
+              createdAt: n.createdAt,
+              lastSeenAt: n.lastSeenAt,
+              lastMeta: n.lastMeta,
+              cachedProjectCount: n.cachedProjects?.length ?? 0,
+            })),
+          });
+        } else if (nodes.length === 0) {
+          process.stdout.write("尚未注册远端执行节点（运行 mgs nodes add <id> [--name <显示名>] 创建）。\n");
+        } else {
+          for (const n of nodes) {
+            const seen = n.lastSeenAt ? new Date(n.lastSeenAt).toLocaleString() : "从未连接";
+            const host = n.lastMeta?.hostname ? ` (${n.lastMeta.hostname})` : "";
+            process.stdout.write(`- ${n.id}  ${n.name}${host}  项目缓存: ${n.cachedProjects?.length ?? 0}  最后活跃: ${seen}\n`);
+          }
+        }
+        return 0;
+      }
+
+      if (action === "add") {
+        const id = positionals[1];
+        if (!id) throw new MangosteenError("invalid_input", "用法: mgs nodes add <id> [--name <显示名>] [--hub <url>]");
+        const name = typeof flags.get("name") === "string" ? (flags.get("name") as string) : undefined;
+        const liveRes = await tryCallRunningHub<{
+          node: { id: string; name: string; createdAt?: number } | null;
+          token: string;
+        }>("POST", "/api/hub/nodes", { id, name });
+        const { node, token } = liveRes?.node
+          ? { node: { id: liveRes.node.id, name: liveRes.node.name, createdAt: liveRes.node.createdAt ?? Date.now() }, token: liveRes.token }
+          : createRegisteredNode({ id, name });
+        const { url: hubUrl, warning } = resolveDisplayHubUrl();
+        const connectCommand = `mgs node connect ${hubUrl} --id ${node.id} --token ${token}`;
+        if (asJson) {
+          printJson({
+            node: { id: node.id, name: node.name, createdAt: node.createdAt },
+            token,
+            connectCommand,
+            ...(warning ? { warning } : {}),
+          });
+        } else {
+          process.stdout.write(
+            [
+              `已注册远端执行节点：${node.name} (${node.id})`,
+              ...(warning ? ["", warning] : []),
+              "",
+              "请在目标设备（如 Windows WSL）上执行以下命令接入主控 Hub：",
+              `  ${connectCommand}`,
+              "",
+              "如需开机自启，可加 --save-only 保存配置后运行：",
+              "  mgs node install",
+              "",
+              "提示：此令牌仅展示一次，如需重置请运行 mgs nodes rotate-token " + node.id,
+            ].join("\n") + "\n",
+          );
+        }
+        return 0;
+      }
+
+      if (action === "rotate-token") {
+        const id = positionals[1];
+        if (!id) throw new MangosteenError("invalid_input", "用法: mgs nodes rotate-token <id> [--hub <url>]");
+        const liveRes = await tryCallRunningHub<{
+          node: { id: string; name: string } | null;
+          token: string;
+        }>("POST", `/api/hub/nodes/${encodeURIComponent(id)}/rotate-token`);
+        const { node, token } = liveRes?.node
+          ? { node: liveRes.node, token: liveRes.token }
+          : rotateRegisteredNodeToken(id);
+        const { url: hubUrl, warning } = resolveDisplayHubUrl();
+        const connectCommand = `mgs node connect ${hubUrl} --id ${node.id} --token ${token}`;
+        if (asJson) {
+          printJson({
+            node: { id: node.id, name: node.name },
+            token,
+            connectCommand,
+            revokedLiveSession: Boolean(liveRes),
+            ...(warning ? { warning } : {}),
+          });
+        } else {
+          process.stdout.write(
+            [
+              `已为节点 ${node.name} (${node.id}) 轮换访问令牌${liveRes ? "并断开旧连接" : ""}：`,
+              ...(warning ? ["", warning] : []),
+              `  ${connectCommand}`,
+            ].join("\n") + "\n",
+          );
+        }
+        return 0;
+      }
+
+      if (action === "remove" || action === "rm") {
+        const id = positionals[1];
+        if (!id) throw new MangosteenError("invalid_input", "用法: mgs nodes remove <id>");
+        const liveRes = await tryCallRunningHub<{ ok: boolean }>("DELETE", `/api/hub/nodes/${encodeURIComponent(id)}`);
+        if (!liveRes) {
+          removeRegisteredNode(id);
+        }
+        if (asJson) printJson({ ok: true, removed: id, revokedLiveSession: Boolean(liveRes) });
+        else process.stdout.write(`已移除远端节点：${id}${liveRes ? "（已断开在线会话）" : ""}\n`);
+        return 0;
+      }
+
+      throw new MangosteenError("invalid_input", "用法: mgs nodes list | add <id> [--name <显示名>] | rotate-token <id> | remove <id>");
+    }
+
+    case "node": {
+      const action = positionals[0];
+      if (!action) {
+        throw new MangosteenError(
+          "invalid_input",
+          "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install | start | stop | restart | uninstall",
+        );
+      }
+
+      if (action === "connect") {
+        const hubUrl = positionals[1];
+        const nodeId = typeof flags.get("id") === "string" ? (flags.get("id") as string) : "";
+        const token = typeof flags.get("token") === "string" ? (flags.get("token") as string) : "";
+        if (!hubUrl || !nodeId || !token) {
+          throw new MangosteenError("invalid_input", "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only]");
+        }
+        const saved = writeNodeClientConfig({ hubUrl, nodeId, token });
+        if (flags.get("save-only") === true) {
+          if (asJson) {
+            printJson({ saved: true, hubUrl: saved.hubUrl, nodeId: saved.nodeId });
+          } else {
+            process.stdout.write(`已保存节点配置 (${saved.nodeId} → ${saved.hubUrl})；运行 mgs node run 或 mgs node install 启动。\n`);
+          }
+          return 0;
+        }
+        const handle = await startMangosteenNode({
+          hubUrl: saved.hubUrl,
+          nodeId: saved.nodeId,
+          token: saved.token,
+          root,
+          onStatusChange: (st, detail) => {
+            if (!asJson) {
+              process.stdout.write(`[mangosteen-node:${saved.nodeId}] ${st}${detail ? ` — ${detail}` : ""}\n`);
+            }
+          },
+        });
+        const shutdown = () => {
+          handle.stop();
+          process.exit(0);
+        };
+        process.once("SIGINT", shutdown);
+        process.once("SIGTERM", shutdown);
+        await new Promise(() => {});
+        return 0;
+      }
+
+      if (action === "run") {
+        const saved = readNodeClientConfig();
+        if (!saved) {
+          throw new MangosteenError("not_initialized", "尚未配置节点连接信息；请先运行 mgs node connect <hubUrl> --id <id> --token <token>");
+        }
+        const handle = await startMangosteenNode({
+          hubUrl: saved.hubUrl,
+          nodeId: saved.nodeId,
+          token: saved.token,
+          root,
+          onStatusChange: (st, detail) => {
+            if (!asJson) {
+              process.stdout.write(`[mangosteen-node:${saved.nodeId}] ${st}${detail ? ` — ${detail}` : ""}\n`);
+            }
+          },
+        });
+        const shutdown = () => {
+          handle.stop();
+          process.exit(0);
+        };
+        process.once("SIGINT", shutdown);
+        process.once("SIGTERM", shutdown);
+        await new Promise(() => {});
+        return 0;
+      }
+
+      if (["install", "start", "stop", "restart", "status", "uninstall"].includes(action)) {
+        const nodeSvc = createNodeServiceManager();
+        const res = await nodeSvc.control(action as NodeServiceAction);
+        if (asJson) {
+          printJson(res);
+        } else if (!res.installed) {
+          process.stdout.write(
+            action === "uninstall"
+              ? "Mangosteen 节点用户服务已卸载。\n"
+              : `Mangosteen 节点用户服务未安装${res.hubUrl ? `（已保存配置: ${res.nodeId} → ${res.hubUrl}，运行 mgs node install 安装自启）` : "（请先运行 mgs node connect）"}。\n`,
+          );
+        } else {
+          process.stdout.write(
+            [
+              `Mangosteen 节点服务状态：${res.active ? "运行中" : "已停止"} (${res.id}, ${res.manager})`,
+              ...(res.nodeId && res.hubUrl ? [`  节点标识：${res.nodeId} → ${res.hubUrl}`] : []),
+            ].join("\n") + "\n",
+          );
+        }
+        return 0;
+      }
+
+      throw new MangosteenError(
+        "invalid_input",
+        "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install | start | stop | restart | uninstall",
+      );
     }
 
     default:

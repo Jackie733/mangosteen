@@ -17,6 +17,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  Server,
   Settings,
   SquarePen,
   Sun,
@@ -27,6 +28,7 @@ import { GENERAL_WORKSPACE_ID, type TaskDerivedStatus, type TaskSummary } from "
 import { api, type HubProjectSummary } from "../../api.ts";
 import { ApiError } from "../../api_error.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
+import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
@@ -106,6 +108,7 @@ function formatRelative(ts: number): string {
 function ProjectTaskRows({
   projectId,
   isGeneral = false,
+  nodeOnline = true,
   filter,
   searchQuery,
   onDirtyClosePrompt,
@@ -113,6 +116,7 @@ function ProjectTaskRows({
 }: {
   projectId: string | null;
   isGeneral?: boolean;
+  nodeOnline?: boolean;
   filter: TaskListFilter;
   searchQuery: string;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
@@ -125,15 +129,19 @@ function ProjectTaskRows({
   const showToast = useUiStore((s) => s.showToast);
 
   const apiScope = filter === "closed" ? "closed" : "open";
-  const { data, isLoading, isError, error, refetch } = useTasksQuery(projectId, apiScope, searchQuery, true);
+  const { data, isLoading, isError, error, refetch } = useTasksQuery(projectId, apiScope, searchQuery, nodeOnline);
   const { data: overlapData } = useWorktreeOverlapsQuery(
     projectId,
-    !isGeneral && apiScope === "open" && (data?.items?.length ?? 0) >= 2,
+    nodeOnline && !isGeneral && apiScope === "open" && (data?.items?.length ?? 0) >= 2,
   );
   const overlapsByTask = overlapData?.overlaps ?? {};
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
   const cancelRenameRef = useRef(false);
+
+  if (!nodeOnline) {
+    return <div className="px-6 py-1.5 text-xs text-muted-foreground">设备离线，上线后自动同步任务</div>;
+  }
 
   if (isLoading && !data) {
     return <TaskListSkeleton rows={3} />;
@@ -435,24 +443,39 @@ export function Sidebar() {
     focusComposerInput();
   };
 
-  const projects: Array<{ id: string | null; name: string; root: string; runningCount: number; initialized: boolean }> =
-    hub?.hubMode
-      ? (hub.projects as HubProjectSummary[]).map((p) => ({
-          id: p.id,
-          name: p.name,
-          root: p.root,
-          runningCount: p.runningCount,
-          initialized: p.initialized,
-        }))
-      : [
-          {
-            id: null,
-            name: localProject?.project?.name ?? "当前项目",
-            root: localProject?.root ?? "",
-            runningCount: (localProject?.activeRuns ?? []).length,
-            initialized: localProject?.initialized ?? true,
-          },
-        ];
+  const multiNode = isMultiNodeHub(hub);
+  const projects: Array<{
+    id: string | null;
+    name: string;
+    root: string;
+    runningCount: number;
+    initialized: boolean;
+    nodeId: string;
+    nodeName: string;
+    nodeOnline: boolean;
+  }> = hub?.hubMode
+    ? (hub.projects as HubProjectSummary[]).map((p) => ({
+        id: p.id,
+        name: p.name,
+        root: p.root,
+        runningCount: p.runningCount,
+        initialized: p.initialized,
+        nodeId: p.nodeId ?? LOCAL_NODE_ID,
+        nodeName: p.nodeName ?? "本机",
+        nodeOnline: p.nodeOnline !== false,
+      }))
+    : [
+        {
+          id: null,
+          name: localProject?.project?.name ?? "当前项目",
+          root: localProject?.root ?? "",
+          runningCount: (localProject?.activeRuns ?? []).length,
+          initialized: localProject?.initialized ?? true,
+          nodeId: LOCAL_NODE_ID,
+          nodeName: "本机",
+          nodeOnline: true,
+        },
+      ];
 
   const finishDirtyClose = async (discardWorktree: boolean) => {
     if (!dirtyCloseTarget) return;
@@ -722,7 +745,7 @@ export function Sidebar() {
             </Collapsible>
           )}
 
-          {projects.length === 0 ? (
+          {projects.length === 0 && !multiNode ? (
             <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-8"}>
               <EmptyHeader>
                 <EmptyMedia variant="icon">
@@ -738,126 +761,183 @@ export function Sidebar() {
               </EmptyContent>
             </Empty>
           ) : (
-            projects.map((proj) => {
-              const key = proj.id ?? "__local__";
-              const isCollapsed = Boolean(collapsed[key]);
-              const isActiveProject = (proj.id ?? null) === (activeProjectId ?? null);
+            (() => {
+              const renderProjectItem = (proj: (typeof projects)[number]) => {
+                const key = proj.id ?? "__local__";
+                const isCollapsed = Boolean(collapsed[key] ?? !proj.nodeOnline);
+                const isActiveProject = (proj.id ?? null) === (activeProjectId ?? null);
 
-              return (
-                <Collapsible
-                  key={key}
-                  open={!isCollapsed}
-                  onOpenChange={(open) => setCollapsed((prev) => ({ ...prev, [key]: !open }))}
-                  className="mb-2"
-                >
-                  <div className="group flex items-center justify-between gap-1 px-3 py-1">
-                    <CollapsibleTrigger
-                      render={
-                        <button
-                          type="button"
-                          className={cn(
-                            "flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md py-1 text-left text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                            isActiveProject ? "text-foreground" : "text-muted-foreground hover:text-foreground",
-                          )}
-                        />
-                      }
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
-                      ) : (
-                        <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
-                      )}
-                      <span className="truncate">{proj.name}</span>
-                      {!proj.initialized && (
-                        <Badge size="sm" variant="outline" className="ms-1 font-normal">
-                          未初始化
-                        </Badge>
-                      )}
-                      {proj.runningCount > 0 && (
-                        <Badge size="sm" variant="brand" className="ms-1 tabular-nums">
-                          {proj.runningCount}
-                        </Badge>
-                      )}
-                    </CollapsibleTrigger>
-
-                    <div className="flex shrink-0 items-center gap-1">
-                      {hub?.hubMode && proj.id ? (
-                        <Menu>
-                          <MenuTrigger
-                            render={
-                              <Button
-                                size="icon-xs"
-                                variant="ghost"
-                                aria-label="项目操作"
-                                data-testid={`project-menu-btn-${key}`}
-                                className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-popup-open:opacity-100"
-                              >
-                                <MoreHorizontal aria-hidden="true" className="size-3.5" />
-                              </Button>
-                            }
+                return (
+                  <Collapsible
+                    key={key}
+                    open={!isCollapsed}
+                    onOpenChange={(open) => setCollapsed((prev) => ({ ...prev, [key]: !open }))}
+                    className="mb-2"
+                  >
+                    <div className="group flex items-center justify-between gap-1 px-3 py-1">
+                      <CollapsibleTrigger
+                        render={
+                          <button
+                            type="button"
+                            className={cn(
+                              "flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md py-1 text-left text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                              !proj.nodeOnline
+                                ? "text-muted-foreground/65"
+                                : isActiveProject
+                                  ? "text-foreground"
+                                  : "text-muted-foreground hover:text-foreground",
+                            )}
                           />
-                          <MenuPopup align="end" sideOffset={4} className="min-w-36">
-                            <MenuItem
-                              data-testid={`project-menu-settings-${key}`}
-                              onClick={() => setSettingsOpen(true, proj.id)}
-                            >
-                              <Settings aria-hidden="true" className="size-3.5" />
-                              <span>项目设置</span>
-                            </MenuItem>
-                            <MenuSeparator />
-                            <MenuItem
-                              variant="destructive"
-                              onClick={() => setRemoveProjectTarget({ id: proj.id!, name: proj.name })}
-                            >
-                              <Trash2 aria-hidden="true" className="size-3.5" />
-                              <span>从 Hub 移除</span>
-                            </MenuItem>
-                          </MenuPopup>
-                        </Menu>
-                      ) : (
+                        }
+                      >
+                        {isCollapsed ? (
+                          <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+                        ) : (
+                          <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
+                        )}
+                        <span className="truncate">{proj.name}</span>
+                        {!proj.nodeOnline && (
+                          <Badge size="sm" variant="outline" className="ms-1 font-normal opacity-75">
+                            离线
+                          </Badge>
+                        )}
+                        {proj.nodeOnline && !proj.initialized && (
+                          <Badge size="sm" variant="outline" className="ms-1 font-normal">
+                            未初始化
+                          </Badge>
+                        )}
+                        {proj.nodeOnline && proj.runningCount > 0 && (
+                          <Badge size="sm" variant="brand" className="ms-1 tabular-nums">
+                            {proj.runningCount}
+                          </Badge>
+                        )}
+                      </CollapsibleTrigger>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {hub?.hubMode && proj.id ? (
+                          <Menu>
+                            <MenuTrigger
+                              render={
+                                <Button
+                                  size="icon-xs"
+                                  variant="ghost"
+                                  aria-label="项目操作"
+                                  disabled={!proj.nodeOnline}
+                                  data-testid={`project-menu-btn-${key}`}
+                                  className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-popup-open:opacity-100"
+                                >
+                                  <MoreHorizontal aria-hidden="true" className="size-3.5" />
+                                </Button>
+                              }
+                            />
+                            <MenuPopup align="end" sideOffset={4} className="min-w-36">
+                              <MenuItem
+                                data-testid={`project-menu-settings-${key}`}
+                                onClick={() => setSettingsOpen(true, proj.id)}
+                              >
+                                <Settings aria-hidden="true" className="size-3.5" />
+                                <span>项目设置</span>
+                              </MenuItem>
+                              <MenuSeparator />
+                              <MenuItem
+                                variant="destructive"
+                                onClick={() => setRemoveProjectTarget({ id: proj.id!, name: proj.name })}
+                              >
+                                <Trash2 aria-hidden="true" className="size-3.5" />
+                                <span>从 Hub 移除</span>
+                              </MenuItem>
+                            </MenuPopup>
+                          </Menu>
+                        ) : (
+                          <Button
+                            size="icon-xs"
+                            variant="ghost"
+                            title="项目设置"
+                            aria-label="项目设置"
+                            data-testid={`project-settings-btn-${key}`}
+                            className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+                            onClick={() => setSettingsOpen(true, proj.id)}
+                          >
+                            <Settings aria-hidden="true" className="size-3.5" />
+                          </Button>
+                        )}
                         <Button
                           size="icon-xs"
                           variant="ghost"
-                          title="项目设置"
-                          aria-label="项目设置"
-                          data-testid={`project-settings-btn-${key}`}
-                          className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
-                          onClick={() => setSettingsOpen(true, proj.id)}
+                          disabled={!proj.nodeOnline}
+                          data-testid={`new-task-btn-${key}`}
+                          aria-label={`在 ${proj.name} 新建任务`}
+                          title={proj.nodeOnline ? "新建任务" : "设备离线"}
+                          className="size-6"
+                          onClick={async () => {
+                            if (!proj.nodeOnline) return;
+                            if (hub?.hubMode && proj.id && proj.id !== activeProjectId) {
+                              await api.activateHubProject(proj.id).catch(() => {});
+                            }
+                            selectTask(null, proj.id);
+                            focusComposerInput();
+                          }}
                         >
-                          <Settings aria-hidden="true" className="size-3.5" />
+                          <Plus aria-hidden="true" className="size-3.5" />
                         </Button>
-                      )}
-                      <Button
-                        size="icon-xs"
-                        variant="ghost"
-                        data-testid={`new-task-btn-${key}`}
-                        aria-label={`在 ${proj.name} 新建任务`}
-                        title="新建任务"
-                        className="size-6"
-                        onClick={async () => {
-                          if (hub?.hubMode && proj.id && proj.id !== activeProjectId) {
-                            await api.activateHubProject(proj.id).catch(() => {});
-                          }
-                          selectTask(null, proj.id);
-                          focusComposerInput();
-                        }}
-                      >
-                        <Plus aria-hidden="true" className="size-3.5" />
-                      </Button>
+                      </div>
                     </div>
+                    <CollapsiblePanel>
+                      <ProjectTaskRows
+                        projectId={proj.id}
+                        nodeOnline={proj.nodeOnline}
+                        filter={taskFilter}
+                        searchQuery={searchQuery}
+                        onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
+                        onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
+                      />
+                    </CollapsiblePanel>
+                  </Collapsible>
+                );
+              };
+
+              if (!multiNode) {
+                return projects.map(renderProjectItem);
+              }
+
+              const nodeList = hub?.nodes ?? [];
+              return nodeList.map((node) => {
+                const nodeProjects = projects.filter((p) => p.nodeId === node.id);
+                return (
+                  <div
+                    key={node.id}
+                    data-testid={`sidebar-node-group-${node.id}`}
+                    className="mb-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 px-3 py-1 text-[11px] font-medium text-muted-foreground">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span
+                          aria-hidden="true"
+                          className={cn(
+                            "size-1.5 shrink-0 rounded-full",
+                            node.online ? "bg-success" : "bg-muted-foreground/45",
+                          )}
+                        />
+                        <Server aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+                        <span className="truncate">{node.isLocal ? `${node.name}（本机）` : node.name}</span>
+                      </div>
+                      {!node.isLocal && (
+                        <span className={cn("shrink-0 text-[10px]", node.online ? "text-success" : "text-muted-foreground/70")}>
+                          {node.online ? "在线" : "离线"}
+                        </span>
+                      )}
+                    </div>
+                    {nodeProjects.length === 0 ? (
+                      <div className="px-6 py-1 text-xs text-muted-foreground/70">
+                        {node.online ? "暂无项目" : "设备离线"}
+                      </div>
+                    ) : (
+                      nodeProjects.map(renderProjectItem)
+                    )}
                   </div>
-                  <CollapsiblePanel>
-                    <ProjectTaskRows
-                      projectId={proj.id}
-                      filter={taskFilter}
-                      searchQuery={searchQuery}
-                      onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
-                      onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
-                    />
-                  </CollapsiblePanel>
-                </Collapsible>
-              );
-            })
+                );
+              });
+            })()
           )}
         </div>
       </ScrollArea>

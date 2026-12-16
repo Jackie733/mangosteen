@@ -1,0 +1,177 @@
+import { describe, expect } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { Page } from "puppeteer-core";
+import { initProject } from "../../src/core/engine.ts";
+import { HubExecutor } from "../../src/hub/executor.ts";
+import { NodeTunnelClient } from "../../src/hub/nodes/node_tunnel_client.ts";
+import type { NodeRuntimeSnapshot } from "../../src/hub/nodes/types.ts";
+import { registerHubProject } from "../../src/hub/registry.ts";
+import { startMangosteenServer } from "../../src/server/index.ts";
+import { createBrowserTestHarness } from "./browser_helpers.ts";
+
+const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
+
+describe("Mangosteen Multi-Node Browser E2E", () => {
+  runTest("stays zero-noise in single-node mode and transitions smoothly to multi-node online/offline views", async () => {
+    const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
+    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-web-multinode-"));
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { name: "UbuntuLocal", automation: { autoCheck: false, autoHeal: false } });
+    registerHubProject(repoRoot, { name: "UbuntuLocal", activate: true });
+
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    let tunnelClient: NodeTunnelClient | null = null;
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
+
+      // 1. Single-node standalone mode: zero multi-node grouping noise.
+      const singleNodeGroups = await page.$$('[data-testid^="sidebar-node-group-"]');
+      expect(singleNodeGroups.length).toBe(0);
+
+      // 2. Open Global Settings -> Nodes section -> create a remote WSL node via UI.
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="global-settings-modal"]');
+      await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
+        const nodesBtn = buttons.find((b) => b.textContent?.includes("设备节点"));
+        if (nodesBtn) (nodesBtn as HTMLButtonElement).click();
+      });
+      await page.waitForSelector('[data-testid="nodes-settings-section"]');
+
+      await page.type('[data-testid="new-node-id-input"]', "wsl");
+      await page.type('[data-testid="new-node-name-input"]', "Windows WSL");
+      await page.click('[data-testid="add-node-submit-btn"]');
+      await page.waitForSelector('[data-testid="node-connect-command-text"]');
+      const cmdText = await page.$eval('[data-testid="node-connect-command-text"]', (el) => el.textContent ?? "");
+      const tokenMatch = /--token\s+(\S+)/.exec(cmdText);
+      expect(tokenMatch?.[1]).toBeTruthy();
+
+      // Close modal to inspect sidebar.
+      await page.keyboard.press("Escape");
+
+      // 3. Connect simulated WSL node over real WS tunnel.
+      const remoteSnapshot: NodeRuntimeSnapshot = {
+        projects: [
+          {
+            id: "wsl-repo-a1b2c3d4",
+            name: "WslRepo",
+            root: "/home/win/code/wsl-repo",
+            initialized: true,
+            isGitRepo: true,
+            openCount: 1,
+            attentionCount: 0,
+            runningCount: 0,
+          },
+        ],
+        harnesses: [],
+        activeRuns: [],
+        pendingElicitations: [],
+        activeCooldowns: [],
+        poolCooldowns: {},
+      };
+      tunnelClient = new NodeTunnelClient({
+        hubUrl: server.url,
+        nodeId: "wsl",
+        token: tokenMatch![1]!,
+        version: "7.0.0",
+        baseReconnectMs: 100,
+        maxReconnectMs: 300,
+        getSnapshot: () => remoteSnapshot,
+        handleHttp: async (_req, url) => {
+          if (url.pathname === "/api/tasks") {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    id: "task-wslui1",
+                    title: "WSL 前端联调任务",
+                    status: "open",
+                    tier: "standard",
+                    branch: null,
+                    worktreePath: null,
+                    hasPlan: false,
+                    messageCount: 1,
+                    queuedCount: 0,
+                    checksAllPassed: null,
+                    reviewVerdict: null,
+                    hasDelivery: false,
+                    attentionReason: null,
+                    derivedStatus: "idle",
+                    isRunning: false,
+                    waitingElicitationCount: 0,
+                    createdAt: Date.now(),
+                    updatedAt: Date.now(),
+                    diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      });
+      tunnelClient.start();
+      await tunnelClient.waitUntilConnected(5_000);
+
+      // Sidebar should now render both local and wsl device groups, showing WslRepo and its remote task.
+      await page.waitForSelector('[data-testid="sidebar-node-group-local"]');
+      await page.waitForSelector('[data-testid="sidebar-node-group-wsl"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WslRepo"),
+        { timeout: 10_000 },
+      );
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WSL 前端联调任务"),
+        { timeout: 10_000 },
+      );
+
+      // 4. Disconnect WSL node -> sidebar shows offline state without console/page errors.
+      tunnelClient.stop();
+      tunnelClient = null;
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("离线"),
+        { timeout: 10_000 },
+      );
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      tunnelClient?.stop();
+      await browser.close();
+      if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+      else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
+      fs.rmSync(hubDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+});

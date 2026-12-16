@@ -16,6 +16,9 @@ import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MANGOSTEEN_DIR } from "..
 import { appendHubLifecycleEvent, isPidAlive } from "../hub/diagnostics.ts";
 import { HubExecutor } from "../hub/executor.ts";
 import { createFeishuChannelManager } from "../hub/channels/feishu_manager.ts";
+import { createHubChannelBackend } from "../hub/channels/workspace_backend.ts";
+import { NodeTunnelServer, type TunnelStreamHandle } from "../hub/nodes/node_tunnel_server.ts";
+import { LOCAL_NODE_ID, parseScopedProjectId } from "../hub/nodes/types.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
 import { PrWatcher } from "../hub/pr_watcher.ts";
@@ -52,7 +55,9 @@ import { createWebAssets } from "./web_assets.ts";
 
 type WsClientData =
   | { kind: "ui" }
-  | { kind: "terminal"; termId: string; cursor?: number; unsubscribe?: () => void };
+  | { kind: "node"; nodeId: string; nodeName: string; tokenHash: string }
+  | { kind: "terminal"; termId: string; cursor?: number; unsubscribe?: () => void }
+  | { kind: "remote_terminal"; nodeId: string; termId: string; cursor?: number; tunnelStream?: TunnelStreamHandle };
 
 export interface MangosteenServerHandle {
   port: number;
@@ -200,30 +205,60 @@ export async function startMangosteenServer(options: {
 
   executor.startBackgroundSweep(getManagedRoots);
 
-  const unsubExecutor = executor.subscribe((ev) => {
-    broadcastUi(ev);
-    if (ev.type === "task.attention" && typeof ev.taskId === "string" && typeof ev.title === "string") {
-      const cfg = readHubConfig();
-      if (cfg.notifications?.webhookEnabled && cfg.notifications.webhookUrl) {
-        const rootStr = typeof ev.root === "string" ? ev.root : "";
-        const isGeneralRoot = Boolean(hubMode && rootStr && isGeneralWorkspacePath(rootStr));
-        const project = hubMode && rootStr && !isGeneralRoot ? cfg.projects.find((p) => p.root === rootStr) : undefined;
-        void sendWebhookNotification(cfg.notifications, {
-          kind: (ev.kind as AttentionNotificationKind) ?? "attention",
-          projectId: isGeneralRoot ? GENERAL_WORKSPACE_ID : (project?.id ?? null),
-          projectName: isGeneralRoot ? GENERAL_WORKSPACE_NAME : project?.name,
-          taskId: ev.taskId,
-          taskTitle: typeof ev.taskTitle === "string" ? ev.taskTitle : ev.taskId,
-          title: ev.title,
-          body: typeof ev.body === "string" ? ev.body : "",
-          at: typeof ev.at === "number" ? ev.at : Date.now(),
-        }).then((res) => {
-          if (!res.sent && res.error) {
-            console.error(`[mangosteen] webhook notification failed: ${res.error}`);
-          }
-        });
+  const hubEventListeners = new Set<(ev: Record<string, unknown>) => void>();
+  const emitHubEvent = (ev: Record<string, unknown>) => {
+    for (const listener of hubEventListeners) {
+      try {
+        listener(ev);
+      } catch {
+        // Ignore subscriber errors.
       }
     }
+  };
+
+  const dispatchAttentionWebhook = (ev: Record<string, unknown>, opts?: { nodeId?: string; nodeName?: string }) => {
+    if (ev.type !== "task.attention" || typeof ev.taskId !== "string" || typeof ev.title !== "string") return;
+    const cfg = readHubConfig();
+    if (!cfg.notifications?.webhookEnabled || !cfg.notifications.webhookUrl) return;
+    const rootStr = typeof ev.root === "string" ? ev.root : "";
+    const isRemote = Boolean(opts?.nodeId && opts.nodeId !== LOCAL_NODE_ID);
+    const isGeneralRoot = Boolean(!isRemote && hubMode && rootStr && isGeneralWorkspacePath(rootStr));
+    const project = !isRemote && hubMode && rootStr && !isGeneralRoot ? cfg.projects.find((p) => p.root === rootStr) : undefined;
+    const projectId =
+      typeof ev.projectId === "string" && ev.projectId
+        ? ev.projectId
+        : isGeneralRoot
+          ? GENERAL_WORKSPACE_ID
+          : (project?.id ?? null);
+    const rawProjectName = isGeneralRoot
+      ? GENERAL_WORKSPACE_NAME
+      : typeof ev.projectName === "string" && ev.projectName
+        ? ev.projectName
+        : project?.name;
+    const projectName =
+      isRemote && opts?.nodeName
+        ? `[${opts.nodeName}] ${rawProjectName || projectId || ""}`.trim()
+        : rawProjectName;
+    void sendWebhookNotification(cfg.notifications, {
+      kind: (ev.kind as AttentionNotificationKind) ?? "attention",
+      projectId,
+      projectName,
+      taskId: ev.taskId,
+      taskTitle: typeof ev.taskTitle === "string" ? ev.taskTitle : ev.taskId,
+      title: ev.title,
+      body: typeof ev.body === "string" ? ev.body : "",
+      at: typeof ev.at === "number" ? ev.at : Date.now(),
+    }).then((res) => {
+      if (!res.sent && res.error) {
+        console.error(`[mangosteen] webhook notification failed: ${res.error}`);
+      }
+    });
+  };
+
+  const unsubExecutor = executor.subscribe((ev) => {
+    broadcastUi(ev);
+    emitHubEvent({ ...ev, nodeId: LOCAL_NODE_ID });
+    dispatchAttentionWebhook(ev);
   });
 
   const ensureWatcherFor = (projectRoot: string) => {
@@ -286,8 +321,16 @@ export async function startMangosteenServer(options: {
   });
 
   const terminalManager = new TerminalManager();
-  const isTerminalPath = (pathname: string) =>
-    pathname === "/ws/terminal" || /^\/api\/tasks\/[^/]+\/terminals(?:\/.*)?$/.test(pathname);
+  const isTerminalPath = (pathname: string) => {
+    let resolved = pathname;
+    // Unwrap any number of `/api/nodes/:id` proxy prefixes so nested prefixes can never bypass terminal auth.
+    for (let depth = 0; depth < 8; depth++) {
+      const m = /^\/api\/nodes\/[^/]+(\/.*)$/.exec(resolved);
+      if (!m) break;
+      resolved = m[1]!;
+    }
+    return resolved === "/ws/terminal" || /^\/api\/tasks\/[^/]+\/terminals(?:\/.*)?$/.test(resolved);
+  };
 
   const handleProjectApi = createProjectApiHandler({
     executor,
@@ -299,11 +342,59 @@ export async function startMangosteenServer(options: {
     giteeDeps: options.giteeDeps,
   });
 
-  const feishu = hubMode && generalWorkspace ? createFeishuChannelManager({
+  let feishu: ReturnType<typeof createFeishuChannelManager> | undefined;
+
+  const nodeTunnel = hubMode
+    ? new NodeTunnelServer({
+        hubDir,
+        hubVersion: packageInfo.version,
+        onNodeEvent: (nodeId, ev) => {
+          broadcastUi(ev);
+          emitHubEvent(ev);
+          const nodeName = typeof ev.nodeName === "string" ? ev.nodeName : nodeTunnel?.getNodeDisplayName(nodeId);
+          dispatchAttentionWebhook(ev, { nodeId, nodeName });
+          if (ev.type === "task.attention" && typeof ev.taskId === "string" && typeof ev.root === "string" && typeof ev.title === "string") {
+            feishu?.notifyAttention({
+              nodeId,
+              root: ev.root,
+              taskId: ev.taskId,
+              kind: typeof ev.kind === "string" ? ev.kind : "attention",
+              title: ev.title,
+              body: typeof ev.body === "string" ? ev.body : "",
+              at: typeof ev.at === "number" ? ev.at : Date.now(),
+            });
+          }
+        },
+      })
+    : undefined;
+
+  feishu = hubMode && generalWorkspace ? createFeishuChannelManager({
     channel: {
       executor,
-      general: { id: GENERAL_WORKSPACE_ID, name: GENERAL_WORKSPACE_NAME, root: generalWorkspace.root },
-      projects: () => readHubConfig().projects.filter(({ root }) => fs.statSync(root, { throwIfNoEntry: false })?.isDirectory()),
+      backend: createHubChannelBackend({
+        executor,
+        nodeTunnel,
+        subscribeHubEvents: (listener) => {
+          hubEventListeners.add(listener);
+          return () => hubEventListeners.delete(listener);
+        },
+      }),
+      general: { id: GENERAL_WORKSPACE_ID, name: GENERAL_WORKSPACE_NAME, root: generalWorkspace.root, nodeId: LOCAL_NODE_ID, online: true },
+      projects: () => [
+        ...readHubConfig()
+          .projects.filter(({ root }) => fs.statSync(root, { throwIfNoEntry: false })?.isDirectory())
+          .map((p) => ({ id: p.id, name: p.name, root: p.root, nodeId: LOCAL_NODE_ID, online: true })),
+        ...(nodeTunnel
+          ? nodeTunnel.listRemoteProjects().map((p) => ({
+              id: p.id,
+              name: p.name,
+              root: p.root,
+              nodeId: p.nodeId,
+              nodeName: p.nodeName,
+              online: p.nodeOnline,
+            }))
+          : []),
+      ],
       onTaskUpdated: ({ root, id }) => {
         ensureWatcherFor(root);
         broadcastUi({ type: "task.updated", root, taskId: id });
@@ -314,6 +405,8 @@ export async function startMangosteenServer(options: {
 
   const handleApi = createHubApiHandler({
     feishu,
+    nodeTunnel,
+    hubDir,
     defaultRoot,
     hubMode,
     executor,
@@ -334,6 +427,19 @@ export async function startMangosteenServer(options: {
     idleTimeout: 255,
     async fetch(req, bunServer) {
       const url = new URL(req.url);
+
+      // Remote node outbound tunnel authenticates with its dedicated per-node Bearer token.
+      if (url.pathname === "/ws/node") {
+        if (!nodeTunnel) return new Response("Not Found", { status: 404 });
+        const nodeAuth = nodeTunnel.authenticateUpgrade(req);
+        if (!nodeAuth) return new Response("Unauthorized", { status: 401 });
+        const upgraded = bunServer.upgrade(req, {
+          data: { kind: "node", nodeId: nodeAuth.nodeId, nodeName: nodeAuth.name, tokenHash: nodeAuth.tokenHash },
+        });
+        if (upgraded) return undefined;
+        return new Response("WebSocket upgrade failed", { status: 400 });
+      }
+
       if (
         (url.pathname === "/ws" || url.pathname === "/ws/terminal" || url.pathname.startsWith("/api/")) &&
         isCrossOriginRequest(req, allowedOrigins)
@@ -416,15 +522,31 @@ export async function startMangosteenServer(options: {
 
       if (url.pathname === "/ws/terminal") {
         const termId = url.searchParams.get("termId")?.trim() ?? "";
-        if (!termId || !terminalManager.getInfo(termId)) {
-          return new Response("Terminal session not found", { status: 404 });
-        }
         const cursorRaw = url.searchParams.get("cursor");
         const cursorParsed = cursorRaw !== null ? Number(cursorRaw) : undefined;
         const cursor =
           cursorParsed !== undefined && Number.isFinite(cursorParsed) && cursorParsed >= 0
             ? Math.floor(cursorParsed)
             : undefined;
+        const explicitNode = url.searchParams.get("node")?.trim();
+        const projectParam = url.searchParams.get("project")?.trim() ?? "";
+        const targetNodeId = explicitNode || parseScopedProjectId(projectParam).nodeId;
+
+        if (targetNodeId !== LOCAL_NODE_ID) {
+          if (!termId) return new Response("Terminal session not found", { status: 404 });
+          if (!nodeTunnel || !nodeTunnel.isNodeOnline(targetNodeId)) {
+            return new Response("Remote node offline", { status: 503 });
+          }
+          const upgraded = bunServer.upgrade(req, {
+            data: { kind: "remote_terminal", nodeId: targetNodeId, termId, cursor },
+          });
+          if (upgraded) return undefined;
+          return new Response("WebSocket upgrade failed", { status: 400 });
+        }
+
+        if (!termId || !terminalManager.getInfo(termId)) {
+          return new Response("Terminal session not found", { status: 404 });
+        }
         const upgraded = bunServer.upgrade(req, { data: { kind: "terminal", termId, cursor } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
@@ -474,6 +596,39 @@ export async function startMangosteenServer(options: {
     },
     websocket: {
       open(ws) {
+        if (ws.data.kind === "node") {
+          nodeTunnel?.handleOpen(ws, ws.data.nodeId, ws.data.nodeName, ws.data.tokenHash);
+          return;
+        }
+        if (ws.data.kind === "remote_terminal") {
+          const remoteTermData = ws.data;
+          if (!nodeTunnel) {
+            ws.close(1011, "node tunnel unavailable");
+            return;
+          }
+          try {
+            remoteTermData.tunnelStream = nodeTunnel.openTerminalStream(remoteTermData.nodeId, remoteTermData.termId, remoteTermData.cursor, {
+              onMessage: (text) => {
+                try {
+                  ws.send(text);
+                } catch {
+                  // Ignore broken client socket.
+                }
+              },
+              onClose: (code, reason) => {
+                remoteTermData.tunnelStream = undefined;
+                try {
+                  ws.close(code ?? 1000, reason ?? "");
+                } catch {
+                  // Ignore.
+                }
+              },
+            });
+          } catch (err) {
+            ws.close(1011, err instanceof Error ? err.message : "remote terminal failed");
+          }
+          return;
+        }
         if (ws.data.kind === "terminal") {
           const termId = ws.data.termId;
           const replayed = terminalManager.replay(termId, ws.data.cursor);
@@ -505,6 +660,15 @@ export async function startMangosteenServer(options: {
         uiSockets.add(ws);
       },
       message(ws, message) {
+        if (ws.data.kind === "node") {
+          nodeTunnel?.handleMessage(ws, ws.data.nodeId, message);
+          return;
+        }
+        if (ws.data.kind === "remote_terminal") {
+          const raw = typeof message === "string" ? message : Buffer.from(message).toString("utf8");
+          ws.data.tunnelStream?.send(raw);
+          return;
+        }
         if (ws.data.kind !== "terminal") return;
         const raw = typeof message === "string" ? message : Buffer.from(message).toString("utf8");
         let parsed: Record<string, unknown>;
@@ -532,7 +696,16 @@ export async function startMangosteenServer(options: {
           }
         }
       },
-      close(ws) {
+      close(ws, code, reason) {
+        if (ws.data.kind === "node") {
+          nodeTunnel?.handleClose(ws, ws.data.nodeId, code, reason);
+          return;
+        }
+        if (ws.data.kind === "remote_terminal") {
+          ws.data.tunnelStream?.close(code, reason);
+          ws.data.tunnelStream = undefined;
+          return;
+        }
         if (ws.data.kind === "terminal") {
           ws.data.unsubscribe?.();
           ws.data.unsubscribe = undefined;
@@ -616,6 +789,7 @@ export async function startMangosteenServer(options: {
     root: defaultRoot,
     stop() {
       feishu?.stop();
+      nodeTunnel?.stop();
       handleApi.stop();
       unsubExecutor();
       prWatcher.stop();

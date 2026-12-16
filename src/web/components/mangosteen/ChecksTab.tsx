@@ -16,6 +16,7 @@ import {
 import type { ModelTarget, TaskDetail } from "../../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
 import { api, type SandboxPreviewInfo } from "../../api.ts";
+import { parseScopedProjectId } from "../../lib/nodeScope.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { cn } from "../../lib/utils.ts";
 import { Alert, AlertDescription } from "../ui/alert.tsx";
@@ -333,54 +334,69 @@ export function ChecksTab({
       <Separator />
 
       {/* Section 3: Sandbox Preview */}
-      <section className="flex items-center justify-between gap-3">
-        <div className="min-w-0 flex flex-col gap-1">
-          <h3 className="text-sm font-semibold text-foreground">沙箱预览</h3>
-          {previewCommand && (
-            <div className="truncate font-mono text-xs text-muted-foreground" title={previewCommand}>
-              {previewCommand}
+      {(() => {
+        const isRemoteProject = parseScopedProjectId(projectId).isRemote;
+        return (
+          <section className="flex items-center justify-between gap-3">
+            <div className="min-w-0 flex flex-col gap-1">
+              <h3 className="text-sm font-semibold text-foreground">沙箱预览</h3>
+              {isRemoteProject ? (
+                <div className="text-xs text-muted-foreground">
+                  远端节点暂不支持沙箱预览穿透（本地预览地址在浏览器侧不可直达）
+                </div>
+              ) : (
+                previewCommand && (
+                  <div className="truncate font-mono text-xs text-muted-foreground" title={previewCommand}>
+                    {previewCommand}
+                  </div>
+                )
+              )}
             </div>
-          )}
-        </div>
-        {preview.state === "running" ? (
-          <div className="flex shrink-0 items-center gap-2">
-            {preview.url && (
+            {isRemoteProject ? (
+              <Button size="xs" variant="outline" disabled title="远端节点暂不支持沙箱预览">
+                <span>暂不支持</span>
+              </Button>
+            ) : preview.state === "running" ? (
+              <div className="flex shrink-0 items-center gap-2">
+                {preview.url && (
+                  <Button
+                    size="xs"
+                    render={<a href={preview.url} target="_blank" rel="noreferrer" />}
+                  >
+                    <span>打开预览</span>
+                    <ExternalLink aria-hidden="true" className="size-3" />
+                  </Button>
+                )}
+                <Button
+                  size="icon-xs"
+                  variant="destructive"
+                  aria-label="停止预览"
+                  title="停止预览"
+                  onClick={() => void onStopPreview()}
+                >
+                  <Square aria-hidden="true" className="size-3" />
+                </Button>
+              </div>
+            ) : !previewCommand && onConfigurePreview ? (
+              <Button type="button" size="xs" variant="outline" onClick={onConfigurePreview}>
+                <Settings aria-hidden="true" className="size-3" />
+                <span>配置</span>
+              </Button>
+            ) : (
               <Button
                 size="xs"
-                render={<a href={preview.url} target="_blank" rel="noreferrer" />}
+                variant="outline"
+                disabled={!previewCommand || busyAction !== null}
+                loading={busyAction === "start-preview"}
+                onClick={() => void onStartPreview()}
               >
-                <span>打开预览</span>
-                <ExternalLink aria-hidden="true" className="size-3" />
+                <Play aria-hidden="true" className="size-3" />
+                <span>启动</span>
               </Button>
             )}
-            <Button
-              size="icon-xs"
-              variant="destructive"
-              aria-label="停止预览"
-              title="停止预览"
-              onClick={() => void onStopPreview()}
-            >
-              <Square aria-hidden="true" className="size-3" />
-            </Button>
-          </div>
-        ) : !previewCommand && onConfigurePreview ? (
-          <Button type="button" size="xs" variant="outline" onClick={onConfigurePreview}>
-            <Settings aria-hidden="true" className="size-3" />
-            <span>配置</span>
-          </Button>
-        ) : (
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={!previewCommand || busyAction !== null}
-            loading={busyAction === "start-preview"}
-            onClick={() => void onStartPreview()}
-          >
-            <Play aria-hidden="true" className="size-3" />
-            <span>启动</span>
-          </Button>
-        )}
-      </section>
+          </section>
+        );
+      })()}
     </div>
   );
 }

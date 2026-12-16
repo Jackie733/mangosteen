@@ -42,6 +42,13 @@ import {
 } from "../../lib/models.ts";
 import { resolveModelVendor } from "../../lib/modelVendor.ts";
 import {
+  isProjectNodeOffline,
+  parseScopedProjectId,
+  resolveNodeCooldowns,
+  resolveNodeForProject,
+  resolveNodeHarnesses,
+} from "../../lib/nodeScope.ts";
+import {
   hasCoreSlashCommand,
   isPlanDispatchIntent,
   togglePlanCommandPrefix,
@@ -225,7 +232,11 @@ export function Composer({
     return q ? all.filter((item) => item.id.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) : all;
   }, [skills, slashQuery, isGeneral]);
 
-  const harnesses = hub?.harnesses ?? [];
+  const isRemoteProject = parseScopedProjectId(projectId).isRemote;
+  const harnesses = useMemo(() => resolveNodeHarnesses(hub, projectId), [hub, projectId]);
+  const nodeCooldowns = useMemo(() => resolveNodeCooldowns(hub, projectId), [hub, projectId]);
+  const nodeOffline = isProjectNodeOffline(hub, projectId);
+  const currentNode = resolveNodeForProject(hub, projectId);
   const modelVisibility = hub?.modelVisibility;
   const hasVisibilityFilter = hasActiveModelVisibilityFilter(modelVisibility);
 
@@ -264,8 +275,8 @@ export function Composer({
   const cooldownUntilByOptionKey = useMemo(() => {
     const map: Record<string, number> = {};
     const now = Date.now();
-    const activeCooldowns = hub?.activeCooldowns ?? [];
-    const poolCooldowns = hub?.poolCooldowns ?? {};
+    const activeCooldowns = nodeCooldowns.activeCooldowns;
+    const poolCooldowns = nodeCooldowns.poolCooldowns;
     for (const option of modelOptions) {
       const modelUntil =
         activeCooldowns.find((c) => c.harness === option.harnessId && c.model === option.modelId)?.until ?? 0;
@@ -275,11 +286,11 @@ export function Composer({
       if (maxUntil > now) map[option.key] = maxUntil;
     }
     return map;
-  }, [modelOptions, hub?.activeCooldowns, hub?.poolCooldowns]);
+  }, [modelOptions, nodeCooldowns]);
   const activeTargetCooldownUntil =
     cooldownUntilByOptionKey[`${activeTarget.harness}::${activeTarget.model}`] ??
-    ((hub?.poolCooldowns?.[activeTargetPool.quotaPool] ?? 0) > Date.now()
-      ? hub?.poolCooldowns?.[activeTargetPool.quotaPool]
+    ((nodeCooldowns.poolCooldowns[activeTargetPool.quotaPool] ?? 0) > Date.now()
+      ? nodeCooldowns.poolCooldowns[activeTargetPool.quotaPool]
       : undefined);
   const activeTargetCooldownLabel =
     activeTargetCooldownUntil && activeTargetCooldownUntil > Date.now()
@@ -294,9 +305,13 @@ export function Composer({
 
   const handleUploadFiles = async (files: File[]) => {
     if (files.length === 0) return;
+    if (nodeOffline) {
+      showToast(`设备「${currentNode?.name ?? "远端节点"}」当前离线，无法上传附件`, "warning");
+      return;
+    }
     setUploading(true);
     try {
-      const res = await api.uploadFiles(files);
+      const res = await api.uploadFiles(files, projectId);
       addAttachments(draftKey, res.attachments);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "上传附件失败", "error");
@@ -325,7 +340,7 @@ export function Composer({
   const submitMessage = async (opts: { dispatch?: "send" | "steer" | "queue"; stayNewAfterCreate?: boolean } = {}) => {
     const userText = draft.text.trim();
     const pasteBlocks = [...(draft.pasteBlocks ?? [])];
-    if ((!userText && pasteBlocks.length === 0) || submitting || taskClosed || isRestagingAttachments) return;
+    if ((!userText && pasteBlocks.length === 0) || submitting || taskClosed || nodeOffline || isRestagingAttachments) return;
     const planQuotes = [...(draft.planQuotes ?? [])];
     const incompatible = planQuotes.length > 0 ? getIncompatibleSlashCommand(userText) : null;
     if (incompatible) {
@@ -359,8 +374,10 @@ export function Composer({
             mentions: draft.mentions,
             ...(pasteBlockHints.length > 0 ? { pasteBlockHints } : {}),
             // Keep the dispatched target aligned with what the Composer shows: an explicit pick
-            // or the project's remembered model, otherwise the backend falls back to the CLI default.
-            runnerOverride: draft.runnerOverride ?? rememberedRunner ?? undefined,
+            // or the project's remembered model; for remote nodes always send the displayed target
+            // so the remote executor does not fall back to different node-local preferences.
+            runnerOverride:
+              draft.runnerOverride ?? rememberedRunner ?? (isRemoteProject ? activeTarget : undefined),
             skillName: draft.skillName ?? undefined,
           },
           projectId,
@@ -401,7 +418,7 @@ export function Composer({
             stagedAttachmentIds,
             mentions: draft.mentions,
             ...(pasteBlockHints.length > 0 ? { pasteBlockHints } : {}),
-            runnerOverride: draft.runnerOverride ?? undefined,
+            runnerOverride: draft.runnerOverride ?? (isRemoteProject ? activeTarget : undefined),
             skillName: draft.skillName ?? undefined,
             dispatch: dispatchMode,
           },
@@ -637,7 +654,7 @@ export function Composer({
           data-testid="mgs-composer"
           value={draft.text}
           onValueChange={onTextChange}
-          disabled={taskClosed}
+          disabled={taskClosed || nodeOffline}
           submitOnEnter={false}
           onSubmit={() => void submitMessage({ dispatch: isBusy ? "queue" : "send" })}
         >
@@ -666,7 +683,9 @@ export function Composer({
             data-testid="composer-input"
             rows={2}
             placeholder={
-              taskClosed
+              nodeOffline
+                ? `设备「${currentNode?.name ?? "远端节点"}」当前离线，开机重连后可继续发送…`
+                : taskClosed
                 ? isGeneral
                   ? "会话已关闭"
                   : "任务已关闭"
@@ -792,7 +811,7 @@ export function Composer({
                 variant="ghost"
                 aria-label="添加附件"
                 title="添加附件"
-                disabled={uploading || taskClosed}
+                disabled={uploading || taskClosed || nodeOffline}
                 onClick={() => fileInputRef.current?.click()}
               >
                 {uploading ? <Spinner className="size-3.5" /> : <Paperclip className="size-3.5" />}

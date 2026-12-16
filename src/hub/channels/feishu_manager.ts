@@ -5,7 +5,7 @@ import type { HubExecutor } from "../executor.ts";
 import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibility.ts";
 import { isValidFeishuAppId, isValidFeishuOpenId, readHubConfig, updateHubFeishuConfig } from "../registry.ts";
 import type { HubFeishuConfig } from "../types.ts";
-import { createChannelStore, type ChannelStore } from "./channel_store.ts";
+import { createChannelStore, normalizeTaskRefNodeId, type ChannelStore } from "./channel_store.ts";
 import type { ChannelAttentionEvent, ChannelControllerDeps, ChannelModelOption } from "./controller.ts";
 import {
   clearFeishuSecret,
@@ -188,13 +188,18 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
     const focus = getStore().state.focus;
     if (!focus) return null;
     const general = options.channel.general;
-    const workspace = [general, ...options.channel.projects()].find((ws) => ws.root === focus.root);
+    const focusNode = normalizeTaskRefNodeId(focus.nodeId);
+    const workspace = [general, ...options.channel.projects()].find(
+      (ws) => normalizeTaskRefNodeId(ws.nodeId) === focusNode && ws.root === focus.root,
+    );
     if (!workspace) return null;
     let title = focus.taskId;
-    try {
-      title = readTaskStateOrNull(focus.root, focus.taskId)?.title || focus.taskId;
-    } catch {
-      // Best-effort title lookup.
+    if (focusNode === "local") {
+      try {
+        title = readTaskStateOrNull(focus.root, focus.taskId)?.title || focus.taskId;
+      } catch {
+        // Best-effort title lookup.
+      }
     }
     return { projectId: workspace.id, taskId: focus.taskId, title };
   }

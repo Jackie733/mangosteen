@@ -21,6 +21,7 @@ import {
   type HubFeishuConfig,
 } from "./types.ts";
 import { normalizeModelVisibilityConfig } from "./model_visibility.ts";
+import { parseScopedProjectId } from "./nodes/types.ts";
 
 export function resolveHubDir(): string {
   const custom = process.env.MANGOSTEEN_HUB_DIR?.trim();
@@ -139,7 +140,8 @@ function readHubConfigEntry(): HubConfigCacheEntry {
     const activeId =
       raw.activeProjectId === GENERAL_WORKSPACE_ID
         ? GENERAL_WORKSPACE_ID
-        : typeof raw.activeProjectId === "string" && projects.some((p) => p.id === raw.activeProjectId)
+        : typeof raw.activeProjectId === "string" &&
+            (projects.some((p) => p.id === raw.activeProjectId) || parseScopedProjectId(raw.activeProjectId).isRemote)
           ? raw.activeProjectId
           : (projects[0]?.id ?? null);
 
@@ -281,6 +283,24 @@ export function setActiveGeneralWorkspace(): HubConfig {
   const config = readHubConfig();
   config.activeProjectId = GENERAL_WORKSPACE_ID;
   return writeHubConfig(config);
+}
+
+export function setActiveRemoteProject(scopedProjectId: string): HubConfig {
+  if (!parseScopedProjectId(scopedProjectId).isRemote) {
+    throw new MangosteenError("invalid_input", `无效的远端项目 ID: ${scopedProjectId}`);
+  }
+  const config = readHubConfig();
+  config.activeProjectId = scopedProjectId;
+  return writeHubConfig(config);
+}
+
+export function clearActiveProjectForNode(nodeId: string): HubConfig {
+  const config = readHubConfig();
+  if (config.activeProjectId && parseScopedProjectId(config.activeProjectId).nodeId === nodeId) {
+    config.activeProjectId = config.projects[0]?.id ?? GENERAL_WORKSPACE_ID;
+    return writeHubConfig(config);
+  }
+  return config;
 }
 
 export function updateHubProject(

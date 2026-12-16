@@ -413,7 +413,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           let uploadedAttachments: AttachmentMeta[] = [];
           if (files.length > 0) {
             try {
-              const uploaded = await api.uploadFiles(files);
+              const uploaded = await api.uploadFiles(files, projectId);
               uploadedAttachments = uploaded.attachments;
               if (uploadedAttachments.length < files.length) {
                 failedCount += files.length - uploadedAttachments.length;
@@ -534,7 +534,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           );
         }
         if (files.length > 0) {
-          const uploaded = await api.uploadFiles(files);
+          const uploaded = await api.uploadFiles(files, targetProjectId);
           if (uploaded.attachments.length !== files.length) {
             throw new Error("附件重新上传不完整，已取消重试");
           }
