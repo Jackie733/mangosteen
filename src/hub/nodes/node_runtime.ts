@@ -272,6 +272,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       })),
       activeCooldowns: telemetry.activeCooldowns,
       poolCooldowns: telemetry.poolCooldowns,
+      modelVisibility: cfg.modelVisibility,
       terminal: cfg.terminal,
     };
   };

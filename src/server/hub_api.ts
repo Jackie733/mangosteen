@@ -138,6 +138,7 @@ export function createHubApiHandler(context: HubApiContext) {
       harnesses: executor.getHarnessesSnapshot(),
       activeCooldowns: telemetry.activeCooldowns,
       poolCooldowns: telemetry.poolCooldowns,
+      modelVisibility: cfg.modelVisibility ?? {},
       terminal: cfg.terminal,
     };
   };
@@ -480,6 +481,14 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "PUT" && pathname === "/api/hub/preferences") {
+      const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
+      if (remoteNodeId && nodeTunnel) {
+        const res = await nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        if (res.ok) {
+          broadcastUi({ type: "hub.updated", reason: "preferences.updated", nodeId: remoteNodeId, at: Date.now() });
+        }
+        return res;
+      }
       const body = await readBody(req);
       const outputLanguage = body.outputLanguage !== undefined ? normalizeOutputLanguage(body.outputLanguage) : undefined;
       if (body.outputLanguage !== undefined && !outputLanguage) {
@@ -844,6 +853,10 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (pathname === "/api/hub/acp-agents") {
+      const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
+      if (remoteNodeId && nodeTunnel) {
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+      }
       if (method === "GET") {
         const status = tryReadAcpConfigStatus();
         if (!status.ok) {
@@ -875,6 +888,10 @@ export function createHubApiHandler(context: HubApiContext) {
 
     const acpAgentMatch = /^\/api\/hub\/acp-agents\/([a-z0-9][a-z0-9-]{0,31})(?:\/(test))?$/.exec(pathname);
     if (acpAgentMatch) {
+      const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
+      if (remoteNodeId && nodeTunnel) {
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+      }
       const agentId = acpAgentMatch[1]!;
       const subAction = acpAgentMatch[2];
       if (method === "DELETE" && !subAction) {
@@ -906,7 +923,9 @@ export function createHubApiHandler(context: HubApiContext) {
       if (remoteNodeId && nodeTunnel) {
         return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
       }
-      return jsonResponse({ harnesses: await executor.refreshHarnesses() });
+      const harnesses = await executor.refreshHarnesses();
+      broadcastUi({ type: "hub.updated", reason: "harnesses.refreshed", at: Date.now() });
+      return jsonResponse({ harnesses });
     }
 
     if (method === "POST" && pathname === "/api/hub/telemetry/clear-cooldown") {

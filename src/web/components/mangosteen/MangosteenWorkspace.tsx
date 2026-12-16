@@ -4,6 +4,7 @@ import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type ProjectStatusResponse, type ScratchFileEntry, type TaskDetailResponse, type TaskDiffResponse } from "../../api.ts";
 import { resolveFileLinkTarget, type ParsedFileLink } from "../../lib/markdownLinks.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
+import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import {
   buildDeterministicDeliveryDraft,
   deriveTaskDeliveryView,
@@ -282,13 +283,13 @@ export function MangosteenWorkspace() {
   useEffect(() => {
     if (dialogMode === null || !detail || userChangedSummarizerRef.current) return;
     if (hubData === undefined && detail.state.runs.length === 0 && !rememberedSummarizer) return;
-    const harnesses = hubData?.harnesses ?? [];
-    const modelVisibility = hubData?.modelVisibility;
+    const harnesses = resolveNodeHarnesses(hubData, activeProjectId);
+    const modelVisibility = resolveNodeModelVisibility(hubData, activeProjectId);
     const resolved =
       resolveRememberedModelTarget(harnesses, rememberedSummarizer, modelVisibility) ??
       resolveConversationTarget(harnesses, detail.state.runs, modelVisibility);
     if (resolved) setSummarizerTarget(resolved);
-  }, [dialogMode, detail, hubData, rememberedSummarizer]);
+  }, [dialogMode, detail, hubData, activeProjectId, rememberedSummarizer]);
 
   // If diff data arrives after opening the dialog (e.g. after retry), backfill unedited deterministic fields.
   useEffect(() => {
@@ -374,8 +375,8 @@ export function MangosteenWorkspace() {
     userChangedSummarizerRef.current = false;
     diffAppliedRef.current = Boolean(diffQuery.data);
 
-    const harnesses = hubData?.harnesses ?? [];
-    const modelVisibility = hubData?.modelVisibility;
+    const harnesses = resolveNodeHarnesses(hubData, activeProjectId);
+    const modelVisibility = resolveNodeModelVisibility(hubData, activeProjectId);
     setSummarizerTarget(
       resolveRememberedModelTarget(harnesses, rememberedSummarizer, modelVisibility) ??
         resolveConversationTarget(harnesses, detail.state.runs, modelVisibility),
@@ -805,8 +806,8 @@ export function MangosteenWorkspace() {
         prBody={deliveryPrBody}
         releaseAfterPr={releaseAfterPr}
         summarizerTarget={summarizerTarget}
-        harnesses={hubData?.harnesses ?? []}
-        modelVisibility={hubData?.modelVisibility}
+        harnesses={resolveNodeHarnesses(hubData, activeProjectId)}
+        modelVisibility={resolveNodeModelVisibility(hubData, activeProjectId)}
         suggesting={suggesting}
         suggestDone={suggestDone}
         submitting={currentBusyAction === "merge" || currentBusyAction === "pr"}

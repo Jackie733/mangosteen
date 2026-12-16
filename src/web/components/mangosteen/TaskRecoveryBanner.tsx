@@ -4,7 +4,7 @@ import { GENERAL_WORKSPACE_ID, type AgentRunRecord, type ModelTarget, type RunFa
 import { pickRecommendedFailoverTarget, resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
 import { formatModelLabel } from "../../lib/models.ts";
-import { resolveNodeCooldowns, resolveNodeHarnesses } from "../../lib/nodeScope.ts";
+import { resolveNodeCooldowns, resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { invalidateProjectTasks } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -55,6 +55,7 @@ export function TaskRecoveryBanner({
   const idleQueuedCount = !isClosed && !isBusy ? state.queuedTurns.length : 0;
 
   const harnesses = useMemo(() => resolveNodeHarnesses(hub, projectId), [hub, projectId]);
+  const modelVisibility = useMemo(() => resolveNodeModelVisibility(hub, projectId), [hub, projectId]);
   const nodeCooldowns = useMemo(() => resolveNodeCooldowns(hub, projectId), [hub, projectId]);
   const currentTarget = useMemo<ModelTarget>(() => {
     if (failedRun) {
@@ -63,19 +64,19 @@ export function TaskRecoveryBanner({
         model: failedRun.model,
       };
     }
-    return resolveConversationTarget(harnesses, state.runs, hub?.modelVisibility);
-  }, [failedRun, harnesses, state.runs, hub?.modelVisibility]);
+    return resolveConversationTarget(harnesses, state.runs, modelVisibility);
+  }, [failedRun, harnesses, state.runs, modelVisibility]);
 
   const failoverTarget = useMemo(
     () =>
       pickRecommendedFailoverTarget({
         current: currentTarget,
         harnesses,
-        modelVisibility: hub?.modelVisibility,
+        modelVisibility,
         activeCooldowns: nodeCooldowns.activeCooldowns,
         poolCooldowns: nodeCooldowns.poolCooldowns,
       }),
-    [currentTarget, harnesses, hub?.modelVisibility, nodeCooldowns],
+    [currentTarget, harnesses, modelVisibility, nodeCooldowns],
   );
 
   if (!hasAttentionFailure && idleQueuedCount === 0) {

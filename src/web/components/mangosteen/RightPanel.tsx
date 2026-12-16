@@ -25,7 +25,7 @@ import { api } from "../../api.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
-import { resolveNodeHarnesses } from "../../lib/nodeScope.ts";
+import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";
 import { EMPTY_DRAFT, useDraftStore } from "../../stores/draftStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
@@ -217,7 +217,7 @@ export function RightPanel({
   const { detail, preview, activeRun } = taskData;
   const state = detail.state;
   const harnesses = resolveNodeHarnesses(hubData, activeProjectId);
-  const modelVisibility = hubData?.modelVisibility;
+  const modelVisibility = resolveNodeModelVisibility(hubData, activeProjectId);
   const reviewerTarget = hubData
     ? resolveRememberedModelTarget(harnesses, rememberedReviewer, modelVisibility) ??
       resolveConversationTarget(harnesses, state.runs, modelVisibility)

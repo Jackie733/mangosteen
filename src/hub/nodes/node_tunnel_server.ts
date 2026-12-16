@@ -541,6 +541,7 @@ export class NodeTunnelServer {
         harnesses: online ? session!.snapshot.harnesses : [],
         activeCooldowns: online ? session!.snapshot.activeCooldowns : [],
         poolCooldowns: online ? session!.snapshot.poolCooldowns : {},
+        modelVisibility: online ? session!.snapshot.modelVisibility : undefined,
         terminal: online ? session!.snapshot.terminal : undefined,
       };
     });
@@ -813,6 +814,7 @@ export class NodeTunnelServer {
       pendingElicitations: Array.isArray(snapshot.pendingElicitations) ? snapshot.pendingElicitations : [],
       activeCooldowns: Array.isArray(snapshot.activeCooldowns) ? snapshot.activeCooldowns : [],
       poolCooldowns: snapshot.poolCooldowns && typeof snapshot.poolCooldowns === "object" ? snapshot.poolCooldowns : {},
+      modelVisibility: snapshot.modelVisibility,
       terminal: snapshot.terminal,
     };
     for (const [eid, owner] of this.elicitationOwner) {

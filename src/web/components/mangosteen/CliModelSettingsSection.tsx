@@ -133,6 +133,7 @@ function ModelCheckRow({
 }
 
 export function CliModelSettingsSection({
+  nodeId,
   harnesses,
   value,
   onChange,
@@ -142,6 +143,7 @@ export function CliModelSettingsSection({
   refreshingCli = false,
   onRefreshCli,
 }: {
+  nodeId?: string;
   harnesses: HarnessInfo[];
   value: HubModelVisibilityConfig;
   onChange: (next: HubModelVisibilityConfig) => void;
@@ -905,12 +907,12 @@ export function CliModelSettingsSection({
       <Separator />
 
       {/* Custom ACP Agents (~/.mangosteen-hub/acp.json) */}
-      <CustomAcpAgentsCard />
+      <CustomAcpAgentsCard nodeId={nodeId} />
     </div>
   );
 }
 
-function CustomAcpAgentsCard() {
+function CustomAcpAgentsCard({ nodeId }: { nodeId?: string }) {
   const showToast = useUiStore((s) => s.showToast);
   const [data, setData] = useState<AcpAgentsResponse | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -918,8 +920,10 @@ function CustomAcpAgentsCard() {
 
   useEffect(() => {
     let cancelled = false;
+    setData(null);
+    setTestResults({});
     api
-      .getAcpAgents()
+      .getAcpAgents(nodeId)
       .then((res) => {
         if (!cancelled) setData(res);
       })
@@ -929,12 +933,12 @@ function CustomAcpAgentsCard() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [nodeId]);
 
   const handleTest = async (agentId: string) => {
     setTestingId(agentId);
     try {
-      const res = await api.testAcpAgent(agentId);
+      const res = await api.testAcpAgent(agentId, nodeId);
       const detail = res.ok
         ? `握手成功 (${res.latencyMs}ms)`
         : res.error || "握手失败";

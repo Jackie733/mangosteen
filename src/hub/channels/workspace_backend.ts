@@ -19,7 +19,7 @@ import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibili
 import type { NodeTunnelServer } from "../nodes/node_tunnel_server.ts";
 import { LOCAL_NODE_ID, parseScopedProjectId } from "../nodes/types.ts";
 import { readHubConfig } from "../registry.ts";
-import type { HarnessInfo } from "../types.ts";
+import type { HarnessInfo, HubModelVisibilityConfig } from "../types.ts";
 import type { ChannelModelOption, ChannelWorkspace } from "./controller.ts";
 
 export interface ChannelDispatchResult {
@@ -49,8 +49,10 @@ export interface ChannelWorkspaceBackend {
   subscribe?(listener: (event: Record<string, unknown>) => void): () => void;
 }
 
-function visibleModelsFromHarnesses(harnesses: HarnessInfo[]): ChannelModelOption[] {
-  const visibility = readHubConfig().modelVisibility;
+function visibleModelsFromHarnesses(
+  harnesses: HarnessInfo[],
+  visibility?: HubModelVisibilityConfig,
+): ChannelModelOption[] {
   const out: ChannelModelOption[] = [];
   for (const harness of harnesses) {
     if (!harness.installed || isHarnessDisabled(visibility, harness.id)) continue;
@@ -300,7 +302,7 @@ export function createHubChannelBackend(options: {
 
     listModelsForNode(nodeId) {
       if (!nodeId || nodeId === LOCAL_NODE_ID || !nodeTunnel) {
-        return visibleModelsFromHarnesses(executor.getHarnessesSnapshot());
+        return visibleModelsFromHarnesses(executor.getHarnessesSnapshot(), readHubConfig().modelVisibility);
       }
       const localPlaceholder = {
         id: LOCAL_NODE_ID,
@@ -315,7 +317,7 @@ export function createHubChannelBackend(options: {
         poolCooldowns: {},
       };
       const node = nodeTunnel.listNodeSummaries(localPlaceholder).find((n) => n.id === nodeId);
-      return visibleModelsFromHarnesses(node?.harnesses ?? []);
+      return visibleModelsFromHarnesses(node?.harnesses ?? [], node?.modelVisibility);
     },
 
     subscribe(listener) {

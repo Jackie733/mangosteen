@@ -375,21 +375,26 @@ export const api = {
   // Hub
   hubState: (stats = false) => reqJson<HubStateResponse>(`/api/hub/state${stats ? "?stats=1" : ""}`),
   hubAttention: () => reqJson<HubAttentionResponse>("/api/hub/attention"),
-  updateHubPreferences: (payload: {
-    outputLanguage?: OutputLanguage;
-    modelVisibility?: HubModelVisibilityConfig | null;
-    notifications?: HubNotificationsConfig | null;
-    terminal?: HubTerminalConfig | null;
-  }) =>
-    reqJson<{
+  updateHubPreferences: (
+    payload: {
+      outputLanguage?: OutputLanguage;
+      modelVisibility?: HubModelVisibilityConfig | null;
+      notifications?: HubNotificationsConfig | null;
+      terminal?: HubTerminalConfig | null;
+    },
+    nodeId?: string,
+  ) => {
+    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
+    return reqJson<{
       outputLanguage: OutputLanguage;
       modelVisibility?: HubModelVisibilityConfig;
       notifications?: HubNotificationsConfig;
       terminal?: HubTerminalConfig;
-    }>("/api/hub/preferences", {
+    }>(`/api/hub/preferences${suffix}`, {
       method: "PUT",
       body: JSON.stringify(payload),
-    }),
+    });
+  },
   feishuSettings: () => reqJson<FeishuSettingsView>("/api/hub/feishu"),
   updateFeishuSettings: (payload: FeishuSettingsUpdate) =>
     reqJson<FeishuSettingsView>("/api/hub/feishu", { method: "PUT", body: JSON.stringify(payload) }),
@@ -426,9 +431,14 @@ export const api = {
     const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
     return reqJson<{ harnesses: HarnessInfo[] }>(`/api/hub/harnesses/refresh${suffix}`, { method: "POST" });
   },
-  getAcpAgents: () => reqJson<AcpAgentsResponse>("/api/hub/acp-agents"),
-  testAcpAgent: (agentId: string) =>
-    reqJson<CustomAcpTestResult>(`/api/hub/acp-agents/${encodeURIComponent(agentId)}/test`, { method: "POST" }),
+  getAcpAgents: (nodeId?: string) => {
+    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
+    return reqJson<AcpAgentsResponse>(`/api/hub/acp-agents${suffix}`);
+  },
+  testAcpAgent: (agentId: string, nodeId?: string) => {
+    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
+    return reqJson<CustomAcpTestResult>(`/api/hub/acp-agents/${encodeURIComponent(agentId)}/test${suffix}`, { method: "POST" });
+  },
   clearCooldown: (nodeId?: string) => {
     const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
     return reqJson<{ ok?: boolean }>(`/api/hub/telemetry/clear-cooldown${suffix}`, { method: "POST", body: JSON.stringify({}) });

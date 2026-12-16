@@ -20,6 +20,7 @@ import { areModelVisibilityConfigsEqual, normalizeModelVisibilityConfig } from "
 import type { HubModelVisibilityConfig, HubNotificationsConfig } from "../../../hub/types.ts";
 import { api } from "../../api.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
+import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import { queryClient, qk, useHubStateQuery } from "../../queries.ts";
 import { useUiStore, type GlobalSettingsSection, type ThemeMode } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
@@ -50,8 +51,10 @@ export function GlobalSettingsModal() {
   const showToast = useUiStore((s) => s.showToast);
 
   const { data: hub } = useHubStateQuery(open);
+  const multiNode = isMultiNodeHub(hub);
+  const [cliNodeId, setCliNodeId] = useState<string>(LOCAL_NODE_ID);
   const [outputLanguage, setOutputLanguage] = useState<OutputLanguage>("zh-CN");
-  const [modelVisibilityDraft, setModelVisibilityDraft] = useState<HubModelVisibilityConfig>({});
+  const [modelVisibilityDrafts, setModelVisibilityDrafts] = useState<Record<string, HubModelVisibilityConfig>>({});
   const [webhookEnabled, setWebhookEnabled] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState("");
   const [publicBaseUrl, setPublicBaseUrl] = useState("");
@@ -65,12 +68,26 @@ export function GlobalSettingsModal() {
     getBrowserNotificationPermission(),
   );
 
+  const selectedCliNode = hub?.nodes?.find((n) => n.id === cliNodeId) ?? hub?.nodes?.find((n) => n.isLocal) ?? null;
+  const savedVisibilityForNode = (nodeId: string): HubModelVisibilityConfig => {
+    if (nodeId === LOCAL_NODE_ID) {
+      return hub?.nodes?.find((n) => n.isLocal)?.modelVisibility ?? hub?.modelVisibility ?? {};
+    }
+    return hub?.nodes?.find((n) => n.id === nodeId)?.modelVisibility ?? {};
+  };
+
   const savedLanguage: OutputLanguage = hub?.outputLanguage ?? "zh-CN";
-  const savedModelVisibility: HubModelVisibilityConfig = hub?.modelVisibility ?? {};
   const savedNotifications: HubNotificationsConfig = hub?.notifications ?? {};
   const savedAllowRemoteTerminal = Boolean(hub?.terminal?.allowRemote);
   const langDirty = Boolean(hub && outputLanguage !== savedLanguage);
-  const cliDirty = Boolean(hub && !areModelVisibilityConfigsEqual(modelVisibilityDraft, savedModelVisibility));
+  const dirtyCliNodeIds = hub
+    ? Object.keys(modelVisibilityDrafts).filter((nid) => {
+        const node = hub.nodes?.find((n) => n.id === nid);
+        if (nid !== LOCAL_NODE_ID && node && !node.online) return false;
+        return !areModelVisibilityConfigsEqual(modelVisibilityDrafts[nid], savedVisibilityForNode(nid));
+      })
+    : [];
+  const cliDirty = dirtyCliNodeIds.length > 0;
   const notifDirty = Boolean(
     hub &&
       (webhookEnabled !== Boolean(savedNotifications.webhookEnabled) ||
@@ -83,6 +100,7 @@ export function GlobalSettingsModal() {
   useEffect(() => {
     if (!open) return;
     setNotifPermission(getBrowserNotificationPermission());
+    setCliNodeId(LOCAL_NODE_ID);
   }, [open]);
 
   useEffect(() => {
@@ -94,8 +112,16 @@ export function GlobalSettingsModal() {
 
   useEffect(() => {
     if (!open || !hub) return;
-    setModelVisibilityDraft(normalizeModelVisibilityConfig(hub.modelVisibility) ?? {});
-  }, [hub?.modelVisibility, open]);
+    const nextDrafts: Record<string, HubModelVisibilityConfig> = {
+      [LOCAL_NODE_ID]: normalizeModelVisibilityConfig(savedVisibilityForNode(LOCAL_NODE_ID)) ?? {},
+    };
+    for (const node of hub.nodes ?? []) {
+      if (!node.isLocal) {
+        nextDrafts[node.id] = normalizeModelVisibilityConfig(node.modelVisibility) ?? {};
+      }
+    }
+    setModelVisibilityDrafts(nextDrafts);
+  }, [hub?.modelVisibility, hub?.nodes, open]);
 
   useEffect(() => {
     if (!open || !hub) return;
@@ -105,7 +131,14 @@ export function GlobalSettingsModal() {
     setAllowRemoteTerminal(Boolean(hub.terminal?.allowRemote));
   }, [hub?.notifications, hub?.terminal, open]);
 
-  const harnesses = hub?.harnesses ?? [];
+  const effectiveCliNodeId = selectedCliNode?.id ?? LOCAL_NODE_ID;
+  const cliNodeOnline = selectedCliNode ? selectedCliNode.online : true;
+  const harnesses = selectedCliNode ? selectedCliNode.harnesses : (hub?.harnesses ?? []);
+  const activeCooldownCount = selectedCliNode ? selectedCliNode.activeCooldowns.length : (hub?.cooldownCount ?? 0);
+  const activeModelVisibilityDraft =
+    modelVisibilityDrafts[effectiveCliNodeId] ??
+    normalizeModelVisibilityConfig(savedVisibilityForNode(effectiveCliNodeId)) ??
+    {};
 
   const handleToggleDesktopNotifications = async (checked: boolean) => {
     if (!checked) {
@@ -134,11 +167,17 @@ export function GlobalSettingsModal() {
   };
 
   const handleRefreshCli = async () => {
+    if (!cliNodeOnline) return;
     setRefreshingCli(true);
     try {
-      await api.refreshHarnesses();
+      await api.refreshHarnesses(effectiveCliNodeId);
       await queryClient.invalidateQueries({ queryKey: qk.hub });
-      showToast("已重新探测本机 CLI 模型", "success");
+      showToast(
+        effectiveCliNodeId === LOCAL_NODE_ID
+          ? "已重新探测本机 CLI 模型"
+          : `已重新探测 ${selectedCliNode?.name ?? effectiveCliNodeId} CLI 模型`,
+        "success",
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "探测失败", "error");
     } finally {
@@ -147,9 +186,10 @@ export function GlobalSettingsModal() {
   };
 
   const handleClearCooldown = async () => {
+    if (!cliNodeOnline) return;
     setClearingCooldown(true);
     try {
-      await api.clearCooldown();
+      await api.clearCooldown(effectiveCliNodeId);
       await queryClient.invalidateQueries({ queryKey: qk.hub });
       showToast("已清除所有模型限流冷却", "success");
     } catch (err) {
@@ -182,12 +222,24 @@ export function GlobalSettingsModal() {
         ...(webhookUrl.trim() ? { webhookUrl: webhookUrl.trim() } : {}),
         ...(publicBaseUrl.trim() ? { publicBaseUrl: publicBaseUrl.trim().replace(/\/+$/, "") } : {}),
       };
-      await api.updateHubPreferences({
-        ...(langDirty ? { outputLanguage } : {}),
-        ...(cliDirty ? { modelVisibility: normalizeModelVisibilityConfig(modelVisibilityDraft) ?? null } : {}),
-        ...(notifDirty ? { notifications: nextNotifications } : {}),
-        ...(terminalDirty ? { terminal: { allowRemote: allowRemoteTerminal } } : {}),
-      });
+      const localCliDirty = dirtyCliNodeIds.includes(LOCAL_NODE_ID);
+      if (langDirty || localCliDirty || notifDirty || terminalDirty) {
+        await api.updateHubPreferences({
+          ...(langDirty ? { outputLanguage } : {}),
+          ...(localCliDirty
+            ? { modelVisibility: normalizeModelVisibilityConfig(modelVisibilityDrafts[LOCAL_NODE_ID]) ?? null }
+            : {}),
+          ...(notifDirty ? { notifications: nextNotifications } : {}),
+          ...(terminalDirty ? { terminal: { allowRemote: allowRemoteTerminal } } : {}),
+        });
+      }
+      for (const remoteNodeId of dirtyCliNodeIds) {
+        if (remoteNodeId === LOCAL_NODE_ID) continue;
+        await api.updateHubPreferences(
+          { modelVisibility: normalizeModelVisibilityConfig(modelVisibilityDrafts[remoteNodeId]) ?? null },
+          remoteNodeId,
+        );
+      }
       await queryClient.invalidateQueries({ queryKey: qk.hub });
       showToast("全局默认设置已保存", "success");
       setGlobalSettingsOpen(false);
@@ -200,7 +252,15 @@ export function GlobalSettingsModal() {
 
   const handleDiscardChanges = () => {
     setOutputLanguage(savedLanguage);
-    setModelVisibilityDraft(normalizeModelVisibilityConfig(savedModelVisibility) ?? {});
+    const resetDrafts: Record<string, HubModelVisibilityConfig> = {
+      [LOCAL_NODE_ID]: normalizeModelVisibilityConfig(savedVisibilityForNode(LOCAL_NODE_ID)) ?? {},
+    };
+    for (const node of hub?.nodes ?? []) {
+      if (!node.isLocal) {
+        resetDrafts[node.id] = normalizeModelVisibilityConfig(node.modelVisibility) ?? {};
+      }
+    }
+    setModelVisibilityDrafts(resetDrafts);
     setWebhookEnabled(Boolean(savedNotifications.webhookEnabled));
     setWebhookUrl(savedNotifications.webhookUrl ?? "");
     setPublicBaseUrl(savedNotifications.publicBaseUrl ?? "");
@@ -465,16 +525,56 @@ export function GlobalSettingsModal() {
       )}
 
       {section === "cli" && (
-        <CliModelSettingsSection
-          harnesses={harnesses}
-          value={modelVisibilityDraft}
-          onChange={setModelVisibilityDraft}
-          cooldownCount={hub?.cooldownCount ?? 0}
-          clearingCooldown={clearingCooldown}
-          onClearCooldown={() => void handleClearCooldown()}
-          refreshingCli={refreshingCli}
-          onRefreshCli={() => void handleRefreshCli()}
-        />
+        <div className="flex flex-col gap-4">
+          {multiNode && (hub?.nodes?.length ?? 0) > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/30 px-3.5 py-2.5">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Server aria-hidden="true" className="size-3.5" />
+                <span>配置设备</span>
+              </div>
+              <div className="w-full sm:w-56">
+                <SimpleSelect
+                  id="cli-settings-node"
+                  data-testid="cli-settings-node-select"
+                  size="sm"
+                  value={effectiveCliNodeId}
+                  onValueChange={(next) => {
+                    if (next) setCliNodeId(next);
+                  }}
+                  options={(hub?.nodes ?? []).map((n) => ({
+                    value: n.id,
+                    label: n.isLocal
+                      ? `${n.name}（本机）`
+                      : `${n.name}${n.online ? "" : "（离线）"}`,
+                  }))}
+                />
+              </div>
+            </div>
+          )}
+
+          {!cliNodeOnline ? (
+            <div className="rounded-xl border border-border bg-muted/30 px-4 py-6 text-center text-xs text-muted-foreground">
+              设备「{selectedCliNode?.name ?? effectiveCliNodeId}」当前离线，上线后可查看并配置其 CLI 与模型可见性。
+            </div>
+          ) : (
+            <CliModelSettingsSection
+              nodeId={effectiveCliNodeId}
+              harnesses={harnesses}
+              value={activeModelVisibilityDraft}
+              onChange={(next) =>
+                setModelVisibilityDrafts((prev) => ({
+                  ...prev,
+                  [effectiveCliNodeId]: next,
+                }))
+              }
+              cooldownCount={activeCooldownCount}
+              clearingCooldown={clearingCooldown}
+              onClearCooldown={() => void handleClearCooldown()}
+              refreshingCli={refreshingCli}
+              onRefreshCli={() => void handleRefreshCli()}
+            />
+          )}
+        </div>
       )}
 
       {section === "nodes" && hub?.hubMode && (

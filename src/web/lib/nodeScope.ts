@@ -1,5 +1,5 @@
 import type { NodeSummary } from "../../hub/nodes/types.ts";
-import type { HarnessInfo } from "../../hub/types.ts";
+import type { HarnessInfo, HubModelVisibilityConfig } from "../../hub/types.ts";
 import type { HubStateResponse } from "../api.ts";
 
 export const LOCAL_NODE_ID = "local";
@@ -51,6 +51,17 @@ export function resolveNodeHarnesses(
   const node = resolveNodeForProject(hub, projectId);
   if (node) return node.harnesses;
   return hub?.harnesses ?? [];
+}
+
+export function resolveNodeModelVisibility(
+  hub: HubStateResponse | undefined | null,
+  projectId: string | null | undefined,
+): HubModelVisibilityConfig | undefined {
+  const node = resolveNodeForProject(hub, projectId);
+  if (node) {
+    return node.isLocal ? (node.modelVisibility ?? hub?.modelVisibility) : node.modelVisibility;
+  }
+  return hub?.modelVisibility;
 }
 
 export function resolveNodeCooldowns(

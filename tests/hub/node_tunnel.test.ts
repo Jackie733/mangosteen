@@ -163,6 +163,14 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
           if (!stored) return new Response("Not Found", { status: 404 });
           return new Response(new Uint8Array(stored.bytes), { status: 200, headers: { "Content-Type": "text/plain" } });
         }
+        if (req.method === "PUT" && url.pathname === "/api/hub/preferences") {
+          const body = (await req.json()) as { modelVisibility?: NodeRuntimeSnapshot["modelVisibility"] };
+          remoteSnapshot.modelVisibility = body.modelVisibility ?? {};
+          return new Response(JSON.stringify({ modelVisibility: remoteSnapshot.modelVisibility }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
         if (req.method === "POST" && url.pathname === "/api/hub/projects/demo-app-11223344/activate") {
           return new Response(JSON.stringify({ activeProjectId: "demo-app-11223344" }), {
             status: 200,
@@ -275,6 +283,15 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
     expect(activateRes.status).toBe(200);
     const afterActivate = (await (await fetch(`${server.url}/api/hub/state`)).json()) as { activeProjectId: string };
     expect(afterActivate.activeProjectId).toBe("wsl::demo-app-11223344");
+
+    // 9c-2. Per-node modelVisibility preference proxies to the remote node cleanly.
+    const prefRes = await fetch(`${server.url}/api/hub/preferences?node=wsl`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ modelVisibility: { harnesses: { codex: { disabled: true } } } }),
+    });
+    expect(prefRes.status).toBe(200);
+    expect(remoteSnapshot.modelVisibility?.harnesses?.codex?.disabled).toBe(true);
 
     // 9d. Remote sandbox preview is explicitly rejected rather than returning a broken 127.0.0.1 URL.
     const previewRes = await fetch(

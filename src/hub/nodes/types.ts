@@ -1,5 +1,5 @@
 import type { PendingElicitationItem } from "../../core/types.ts";
-import type { HarnessInfo, HubTerminalConfig } from "../types.ts";
+import type { HarnessInfo, HubModelVisibilityConfig, HubTerminalConfig } from "../types.ts";
 
 export const LOCAL_NODE_ID = "local";
 export const NODE_PROTOCOL_VERSION = 1;
@@ -77,6 +77,7 @@ export interface NodeRuntimeSnapshot {
   pendingElicitations: PendingElicitationItem[];
   activeCooldowns: Array<{ harness: string; model: string; until: number }>;
   poolCooldowns: Record<string, number>;
+  modelVisibility?: HubModelVisibilityConfig;
   terminal?: HubTerminalConfig;
 }
 
@@ -96,6 +97,7 @@ export interface NodeSummary {
   harnesses: HarnessInfo[];
   activeCooldowns: Array<{ harness: string; model: string; until: number }>;
   poolCooldowns: Record<string, number>;
+  modelVisibility?: HubModelVisibilityConfig;
   terminal?: HubTerminalConfig;
 }
 

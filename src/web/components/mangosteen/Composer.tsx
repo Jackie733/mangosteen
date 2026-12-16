@@ -47,6 +47,7 @@ import {
   resolveNodeCooldowns,
   resolveNodeForProject,
   resolveNodeHarnesses,
+  resolveNodeModelVisibility,
 } from "../../lib/nodeScope.ts";
 import {
   hasCoreSlashCommand,
@@ -237,7 +238,7 @@ export function Composer({
   const nodeCooldowns = useMemo(() => resolveNodeCooldowns(hub, projectId), [hub, projectId]);
   const nodeOffline = isProjectNodeOffline(hub, projectId);
   const currentNode = resolveNodeForProject(hub, projectId);
-  const modelVisibility = hub?.modelVisibility;
+  const modelVisibility = useMemo(() => resolveNodeModelVisibility(hub, projectId), [hub, projectId]);
   const hasVisibilityFilter = hasActiveModelVisibilityFilter(modelVisibility);
 
   const rememberedRunner = taskId ? null : resolveRememberedModelTarget(harnesses, rememberedTarget, modelVisibility);
