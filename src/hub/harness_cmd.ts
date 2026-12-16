@@ -372,6 +372,7 @@ export function buildHarnessCommand(
       const selection = resolveAgyVariant(model, effort, modelInfo);
       const resolvedModel = selection.model;
       const resolvedEffort = selection.reasoningEffort;
+      const cliEffort = selection.passEffortFlag ? resolvedEffort : undefined;
 
       // AGY ignores `--mode plan` with a warning whenever `--disable-slash-commands` is active;
       // read-only review/summarize runs are already enforced by the Hub's mandatory OS sandbox.
@@ -393,7 +394,7 @@ export function buildHarnessCommand(
         ...isolationFlags,
         ...addDirFlags,
         ...(resolvedModel && resolvedModel !== "default" ? ["--model", resolvedModel] : []),
-        ...(resolvedEffort ? ["--effort", resolvedEffort] : []),
+        ...(cliEffort ? ["--effort", cliEffort] : []),
         ...(effectiveSessionId ? ["--conversation", effectiveSessionId] : []),
       ];
       return {

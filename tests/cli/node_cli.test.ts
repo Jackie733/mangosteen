@@ -159,4 +159,239 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
     expect(calls.some((c) => c[0] === "launchctl" && c[1] === "bootstrap")).toBe(true);
     expect(calls.some((c) => c[0] === "launchctl" && c[1] === "kickstart")).toBe(false);
   });
+
+  test("captures and renders proxyEnv on systemd and launchd with 0600 permissions, and restarts active systemd on reinstall", async () => {
+    for (const platform of ["linux", "darwin"] as const) {
+      const home = makeTempDir(`mgs-node-proxy-${platform}-`);
+      const hubDir = path.join(home, ".mangosteen-hub");
+      writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "wsl", token: "mgsn_test" }, hubDir);
+
+      let active = false;
+      const calls: string[][] = [];
+      const env: NodeJS.ProcessEnv = {
+        HOME: home,
+        PATH: "/usr/bin:/bin",
+        http_proxy: "http://127.0.0.1:2334",
+        HTTPS_PROXY: "http://user:pass@127.0.0.1:2334",
+        all_proxy: "socks5h://127.0.0.1:2334",
+        NO_PROXY: "localhost,127.0.0.1",
+        UNRELATED_SECRET: "must-not-be-persisted",
+      };
+
+      const mgr = createNodeServiceManager({
+        home,
+        hubDir,
+        platform,
+        uid: 501,
+        env,
+        runCommand: async (cmd, args) => {
+          calls.push([cmd, ...args]);
+          if (platform === "linux") {
+            if (args[1] === "is-active") {
+              return active
+                ? { exitCode: 0, stdout: "active\n", stderr: "" }
+                : { exitCode: 3, stdout: "inactive\n", stderr: "" };
+            }
+            if (args[1] === "enable" || args[1] === "restart") active = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          if (args[0] === "print") {
+            return active
+              ? { exitCode: 0, stdout: "state = running\n", stderr: "" }
+              : { exitCode: 113, stdout: "", stderr: "Could not find service" };
+          }
+          if (args[0] === "bootstrap") active = true;
+          if (args[0] === "bootout") active = false;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        },
+      });
+
+      const first = await mgr.control("install");
+      expect(first.installed).toBe(true);
+      expect(first.active).toBe(true);
+
+      const installed = mgr.readInstallation()!;
+      expect(installed.proxyEnv).toEqual({
+        HTTPS_PROXY: "http://user:pass@127.0.0.1:2334",
+        NO_PROXY: "localhost,127.0.0.1",
+        http_proxy: "http://127.0.0.1:2334",
+        all_proxy: "socks5h://127.0.0.1:2334",
+      });
+
+      const text = fs.readFileSync(installed.definitionPath, "utf8");
+      expect(text).not.toContain("UNRELATED_SECRET");
+      expect(text).not.toContain("must-not-be-persisted");
+      if (platform === "linux") {
+        expect(text).toContain('Environment="http_proxy=http://127.0.0.1:2334"');
+        expect(text).toContain('Environment="HTTPS_PROXY=http://user:pass@127.0.0.1:2334"');
+        expect(text).toContain('Environment="all_proxy=socks5h://127.0.0.1:2334"');
+        expect(text).toContain('Environment="NO_PROXY=localhost,127.0.0.1"');
+      } else {
+        expect(text).toContain("<key>http_proxy</key><string>http://127.0.0.1:2334</string>");
+        expect(text).toContain("<key>HTTPS_PROXY</key><string>http://user:pass@127.0.0.1:2334</string>");
+        expect(text).toContain("<key>all_proxy</key><string>socks5h://127.0.0.1:2334</string>");
+        expect(text).toContain("<key>NO_PROXY</key><string>localhost,127.0.0.1</string>");
+      }
+      expect(fs.statSync(installed.definitionPath).mode & 0o777).toBe(0o600);
+
+      if (platform === "linux") {
+        // Reinstalling while active must restart systemd so new Environment= lines take effect.
+        calls.length = 0;
+        env.http_proxy = "http://127.0.0.1:7890";
+        await mgr.control("install");
+        expect(calls.some((c) => c[0] === "systemctl" && c[2] === "restart")).toBe(true);
+        expect(fs.readFileSync(installed.definitionPath, "utf8")).toContain('Environment="http_proxy=http://127.0.0.1:7890"');
+      }
+    }
+  });
+
+  test("rejects control characters in proxyEnv values and malformed persisted proxyEnv records", async () => {
+    const home = makeTempDir("mgs-node-proxy-bad-");
+    const hubDir = path.join(home, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "wsl", token: "mgsn_test" }, hubDir);
+
+    const badMgr = createNodeServiceManager({
+      home,
+      hubDir,
+      platform: "linux",
+      env: { HOME: home, PATH: "/usr/bin", http_proxy: "http://127.0.0.1:2334\nExecStart=/bin/evil" },
+      runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+    await expect(badMgr.control("install")).rejects.toThrow("控制字符或换行符");
+
+    const goodMgr = createNodeServiceManager({
+      home,
+      hubDir,
+      platform: "linux",
+      env: { HOME: home, PATH: "/usr/bin" },
+      runCommand: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+    });
+    await goodMgr.control("install");
+    const recordPath = path.join(hubDir, "node_service.json");
+    const record = JSON.parse(fs.readFileSync(recordPath, "utf8")) as Record<string, unknown>;
+    fs.writeFileSync(recordPath, JSON.stringify({ ...record, proxyEnv: { API_KEY: "secret" } }));
+    expect(() => goodMgr.readInstallation()).toThrow("proxyEnv.API_KEY");
+  });
+
+  test("failed systemd reinstall restores previous unit, enabled state, and running service without disabling", async () => {
+    const home = makeTempDir("mgs-node-rollback-systemd-");
+    const hubDir = path.join(home, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "wsl", token: "mgsn_test" }, hubDir);
+
+    let active = false;
+    let enabled = false;
+    let failFirstRestart = false;
+    const calls: string[][] = [];
+    const env: NodeJS.ProcessEnv = { HOME: home, PATH: "/usr/bin", http_proxy: "http://127.0.0.1:2334" };
+
+    const mgr = createNodeServiceManager({
+      home,
+      hubDir,
+      platform: "linux",
+      env,
+      runCommand: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        const sub = args[1];
+        if (sub === "is-active") {
+          return active
+            ? { exitCode: 0, stdout: "active\n", stderr: "" }
+            : { exitCode: 3, stdout: "inactive\n", stderr: "" };
+        }
+        if (sub === "is-enabled") {
+          return enabled
+            ? { exitCode: 0, stdout: "enabled\n", stderr: "" }
+            : { exitCode: 1, stdout: "disabled\n", stderr: "" };
+        }
+        if (sub === "enable") {
+          enabled = true;
+          if (args.includes("--now")) active = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (sub === "disable") {
+          enabled = false;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (sub === "restart") {
+          if (failFirstRestart) {
+            failFirstRestart = false;
+            active = false;
+            return { exitCode: 1, stdout: "", stderr: "restart failed" };
+          }
+          active = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    await mgr.control("install");
+    const installed = mgr.readInstallation()!;
+    const prevUnit = fs.readFileSync(installed.definitionPath, "utf8");
+    expect(active).toBe(true);
+    expect(enabled).toBe(true);
+
+    // Simulate a failed reinstall after proxy change where restart stops the old process and fails.
+    calls.length = 0;
+    env.http_proxy = "http://127.0.0.1:9999";
+    failFirstRestart = true;
+    await expect(mgr.control("install")).rejects.toThrow("restart failed");
+
+    // Previous unit file, enabled state, and running service must all be restored.
+    expect(fs.readFileSync(installed.definitionPath, "utf8")).toBe(prevUnit);
+    expect(fs.statSync(installed.definitionPath).mode & 0o777).toBe(0o600);
+    expect(enabled).toBe(true);
+    expect(active).toBe(true);
+    expect(calls.some((c) => c[2] === "disable")).toBe(false);
+    expect(mgr.readInstallation()!.proxyEnv).toEqual({ http_proxy: "http://127.0.0.1:2334" });
+  });
+
+  test("failed launchd reinstall restores previous plist and re-bootstraps running service", async () => {
+    const home = makeTempDir("mgs-node-rollback-launchd-");
+    const hubDir = path.join(home, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "mac", token: "mgsn_test" }, hubDir);
+
+    let loaded = false;
+    let failNextBootstrap = false;
+    const env: NodeJS.ProcessEnv = { HOME: home, PATH: "/usr/bin", http_proxy: "http://127.0.0.1:2334" };
+
+    const mgr = createNodeServiceManager({
+      home,
+      hubDir,
+      platform: "darwin",
+      uid: 501,
+      env,
+      runCommand: async (_cmd, args) => {
+        if (args[0] === "print") {
+          return loaded
+            ? { exitCode: 0, stdout: "state = running\n", stderr: "" }
+            : { exitCode: 113, stdout: "", stderr: "Could not find service" };
+        }
+        if (args[0] === "bootout") {
+          loaded = false;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "bootstrap") {
+          if (failNextBootstrap) {
+            failNextBootstrap = false;
+            return { exitCode: 5, stdout: "", stderr: "bootstrap failed" };
+          }
+          loaded = true;
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    await mgr.control("install");
+    const installed = mgr.readInstallation()!;
+    const prevPlist = fs.readFileSync(installed.definitionPath, "utf8");
+    expect(loaded).toBe(true);
+
+    env.http_proxy = "http://127.0.0.1:9999";
+    failNextBootstrap = true;
+    await expect(mgr.control("install")).rejects.toThrow("bootstrap failed");
+
+    expect(fs.readFileSync(installed.definitionPath, "utf8")).toBe(prevPlist);
+    expect(loaded).toBe(true);
+  });
 });

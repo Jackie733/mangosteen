@@ -22,6 +22,7 @@ export interface NodeServiceInstallation {
   workingDirectory: string;
   hubDir: string;
   path: string;
+  proxyEnv?: Record<string, string>;
 }
 
 export interface NodeServiceStatus {
@@ -61,6 +62,20 @@ const NOT_INSTALLED: NodeServiceStatus = {
   nodeId: null,
 };
 
+// Managed services do not inherit the installing shell's environment. Persist only the standard
+// proxy variables (both casings are used by different agent CLIs) so model traffic on remote
+// nodes can reach the network through the user's system proxy.
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+] as const;
+
 function fail(message: string): never {
   throw new MangosteenError("execution_failed", message);
 }
@@ -70,6 +85,30 @@ function validateText(value: string): string {
     throw new MangosteenError("invalid_input", "服务配置包含不允许的控制字符或换行符");
   }
   return value;
+}
+
+function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> | undefined {
+  const proxyEnv: Record<string, string> = {};
+  for (const key of PROXY_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value) proxyEnv[key] = validateText(value);
+  }
+  return Object.keys(proxyEnv).length > 0 ? proxyEnv : undefined;
+}
+
+function validateProxyEnv(proxyEnv: unknown): void {
+  if (!proxyEnv || typeof proxyEnv !== "object" || Array.isArray(proxyEnv)) {
+    fail("节点服务安装记录字段无效: proxyEnv");
+  }
+  for (const [key, value] of Object.entries(proxyEnv)) {
+    if (!(PROXY_ENV_KEYS as readonly string[]).includes(key)) {
+      fail(`节点服务安装记录字段无效: proxyEnv.${key}`);
+    }
+    if (typeof value !== "string" || !value) {
+      fail(`节点服务安装记录字段无效: proxyEnv.${key}`);
+    }
+    validateText(value);
+  }
 }
 
 function escapeXml(value: string): string {
@@ -102,7 +141,9 @@ function execCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promi
 
 export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: string): string {
   const logPath = path.join(s.hubDir, "node_service.log");
+  // Fixed keys come last so a tampered record can never override HOME/PATH/MANGOSTEEN_HUB_DIR.
   const envVars: Record<string, string> = {
+    ...(s.proxyEnv ?? {}),
     HOME: home,
     PATH: s.path,
     MANGOSTEEN_HUB_DIR: s.hubDir,
@@ -185,6 +226,7 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
     if (!fs.existsSync(configPath)) return null;
     const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as NodeServiceInstallation;
     if (!raw || raw.schemaVersion !== 1 || !raw.id || !raw.definitionPath) return null;
+    if (raw.proxyEnv !== undefined) validateProxyEnv(raw.proxyEnv);
     return raw;
   };
 
@@ -248,6 +290,7 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
           path.dirname(bunPath),
         ]),
       ].join(path.delimiter);
+      const proxyEnv = collectProxyEnv(env);
       const next: NodeServiceInstallation = {
         schemaVersion: 1,
         manager: kind,
@@ -258,34 +301,64 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
         workingDirectory: home,
         hubDir,
         path: validateText(searchPath),
+        ...(proxyEnv ? { proxyEnv } : {}),
       };
       const rendered = renderNodeServiceDefinition(next, home);
       const prevDef = fs.existsSync(next.definitionPath) ? fs.readFileSync(next.definitionPath, "utf8") : null;
+      const prevDefMode = prevDef !== null ? fs.statSync(next.definitionPath).mode & 0o777 : 0o644;
+      const prevState = await nativeState(next);
+      const prevEnabled =
+        kind === "systemd" && prevDef !== null
+          ? await run("systemctl", ["--user", "is-enabled", next.id])
+              .then((res) => res.exitCode === 0 && /^enabled\b/.test(res.stdout.trim()))
+              .catch(() => false)
+          : false;
       fs.mkdirSync(hubDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(path.dirname(next.definitionPath), { recursive: true });
-      atomicWriteFile(next.definitionPath, rendered, 0o644);
+      // Proxy URLs may embed credentials. systemd --user and launchd gui load the file as the same
+      // user, so a private mode does not affect service startup.
+      atomicWriteFile(next.definitionPath, rendered, next.proxyEnv ? 0o600 : 0o644);
       try {
         if (kind === "systemd") {
           await checked("systemd", ["daemon-reload"]);
           await checked("systemd", ["enable", "--now", next.id]);
+          if (prevState.active) {
+            // `enable --now` is a no-op for already-active units; restart so updated env/unit takes effect.
+            await checked("systemd", ["restart", next.id]);
+          }
         } else {
-          const prevState = await nativeState(next);
           if (prevState.loaded) {
             await run("launchctl", ["bootout", domain, next.definitionPath]);
           }
           await checked("launchd", ["bootstrap", domain, next.definitionPath]);
         }
       } catch (err) {
-        // Roll back unit/plist file on failure so we never leave a false installation record.
+        // Roll back unit/plist file on failure and restore any previously working service so a
+        // failed reinstall never leaves an already-running node offline.
         try {
           if (prevDef !== null) {
-            atomicWriteFile(next.definitionPath, prevDef, 0o644);
+            atomicWriteFile(next.definitionPath, prevDef, prevDefMode);
           } else if (fs.existsSync(next.definitionPath)) {
             fs.unlinkSync(next.definitionPath);
           }
           if (kind === "systemd") {
-            await run("systemctl", ["--user", "disable", next.id]).catch(() => {});
-            await run("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+            if (prevDef !== null) {
+              if (!prevEnabled) {
+                await run("systemctl", ["--user", "disable", next.id]).catch(() => {});
+              }
+              await run("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+              if (prevEnabled) {
+                await run("systemctl", ["--user", "enable", next.id]).catch(() => {});
+              }
+              if (prevState.active) {
+                await run("systemctl", ["--user", "restart", next.id]).catch(() => {});
+              }
+            } else {
+              await run("systemctl", ["--user", "disable", next.id]).catch(() => {});
+              await run("systemctl", ["--user", "daemon-reload"]).catch(() => {});
+            }
+          } else if (prevDef !== null && prevState.loaded) {
+            await run("launchctl", ["bootstrap", domain, next.definitionPath]).catch(() => {});
           }
         } catch {
           // Best-effort rollback.

@@ -43,6 +43,15 @@ export function clampEffortToModel(
   return best;
 }
 
+const AGY_EFFORT_VALUES: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
+const AGY_EFFORT_SUFFIX_RE = /^.+-(minimal|low|medium|high|xhigh|max)$/i;
+
+function extractAgyEffortSuffix(model: string): ReasoningEffort | undefined {
+  const match = AGY_EFFORT_SUFFIX_RE.exec(model.trim());
+  if (!match) return undefined;
+  return match[1]!.toLowerCase() as ReasoningEffort;
+}
+
 /**
  * Resolve a configured model id that names an AGY-style effort variant (e.g.
  * `gemini-4-hydrogen-low`) back to its family model plus the implied reasoning effort. Without
@@ -52,40 +61,58 @@ export function clampEffortToModel(
  */
 export function resolveTargetVariant(target: ModelTarget, harnesses: HarnessInfo[]): ModelTarget {
   const harnessInfo = harnesses.find((harness) => harness.id === target.harness);
-  if (!harnessInfo) return target;
+  if (harnessInfo) {
+    const exact = harnessInfo.models.find((model) => model.id === target.model);
+    if (exact) {
+      if (!target.reasoningEffort) return target;
+      const adapted = clampEffortToModel(target.reasoningEffort, exact);
+      return {
+        harness: target.harness,
+        model: target.model,
+        ...(adapted ? { reasoningEffort: adapted } : {}),
+      };
+    }
 
-  const exact = harnessInfo.models.find((model) => model.id === target.model);
-  if (exact) {
-    if (!target.reasoningEffort) return target;
-    const adapted = clampEffortToModel(target.reasoningEffort, exact);
-    return {
-      harness: target.harness,
-      model: target.model,
-      ...(adapted ? { reasoningEffort: adapted } : {}),
-    };
+    for (const family of harnessInfo.models) {
+      if (!family.effortVariants) continue;
+      const implied = (Object.entries(family.effortVariants) as Array<[ReasoningEffort, string]>).find(
+        ([, variantId]) => variantId === target.model,
+      )?.[0];
+      if (!implied) continue;
+      const adapted = clampEffortToModel(target.reasoningEffort ?? implied, family) ?? implied;
+      return {
+        harness: target.harness,
+        model: family.id,
+        reasoningEffort: adapted,
+      };
+    }
   }
 
-  for (const family of harnessInfo.models) {
-    if (!family.effortVariants) continue;
-    const implied = (Object.entries(family.effortVariants) as Array<[ReasoningEffort, string]>).find(
-      ([, variantId]) => variantId === target.model,
-    )?.[0];
-    if (!implied) continue;
-    const adapted = clampEffortToModel(target.reasoningEffort ?? implied, family) ?? implied;
-    return {
-      harness: target.harness,
-      model: family.id,
-      reasoningEffort: adapted,
-    };
+  // Without catalog metadata, an explicit AGY suffixed model (e.g. `gemini-4-hydrogen-low`)
+  // always runs the variant baked into its ID; align reasoningEffort with the suffix so persisted
+  // run records and UI/log displays never contradict the launched variant.
+  if (target.harness === "agy") {
+    const suffixEffort = extractAgyEffortSuffix(target.model);
+    if (suffixEffort) {
+      return {
+        harness: target.harness,
+        model: target.model,
+        reasoningEffort: suffixEffort,
+      };
+    }
   }
   return target;
 }
 
-const AGY_EFFORT_VALUES: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
 export interface ResolvedVariant {
   model: string;
   reasoningEffort?: ReasoningEffort;
+  /**
+   * Whether the caller should pass `--effort <reasoningEffort>` to the `agy` CLI.
+   * Effort-suffixed variants (`effortVariants`, `effortLocked`, or explicit `*-medium` IDs)
+   * already encode the depth in `--model`, and AGY rejects `--effort` on those model IDs.
+   */
+  passEffortFlag?: boolean;
 }
 
 /**
@@ -98,30 +125,51 @@ export function resolveAgyVariant(
   effort: ReasoningEffort | undefined,
   modelInfo: DiscoveredModel | undefined,
 ): ResolvedVariant {
+  const suffixEffort = extractAgyEffortSuffix(model);
   let resolvedModel = model;
   let resolvedEffort = effort && AGY_EFFORT_VALUES.includes(effort) ? effort : undefined;
+  let passEffortFlag = Boolean(resolvedEffort && !suffixEffort);
   if (modelInfo?.effortVariants) {
     // Saved depths may be outside the current model's range; clamp so the launched variant
     // matches the persisted run record instead of silently falling back to the family default.
     const targetEff = clampEffortToModel(effort, modelInfo) ?? modelInfo.defaultEffort;
     if (targetEff && modelInfo.effortVariants[targetEff]) {
       resolvedModel = modelInfo.effortVariants[targetEff]!;
-      if (AGY_EFFORT_VALUES.includes(targetEff)) resolvedEffort = targetEff;
+      resolvedEffort = AGY_EFFORT_VALUES.includes(targetEff) ? targetEff : undefined;
     } else if (modelInfo.defaultEffort && modelInfo.effortVariants[modelInfo.defaultEffort]) {
       resolvedModel = modelInfo.effortVariants[modelInfo.defaultEffort]!;
+      resolvedEffort = AGY_EFFORT_VALUES.includes(modelInfo.defaultEffort) ? modelInfo.defaultEffort : undefined;
     } else {
-      const firstVariant = Object.values(modelInfo.effortVariants)[0];
-      if (firstVariant) resolvedModel = firstVariant;
+      const firstEntry = Object.entries(modelInfo.effortVariants)[0] as [ReasoningEffort, string] | undefined;
+      if (firstEntry) {
+        resolvedModel = firstEntry[1];
+        resolvedEffort = AGY_EFFORT_VALUES.includes(firstEntry[0]) ? firstEntry[0] : undefined;
+      } else {
+        resolvedEffort = undefined;
+      }
     }
+    passEffortFlag = false;
   } else if (modelInfo?.effortLocked) {
     resolvedEffort =
       modelInfo.defaultEffort && AGY_EFFORT_VALUES.includes(modelInfo.defaultEffort)
         ? modelInfo.defaultEffort
         : undefined;
+    passEffortFlag = false;
   } else if (modelInfo?.supportedEfforts && modelInfo.supportedEfforts.length === 0) {
     resolvedEffort = undefined;
+    passEffortFlag = false;
+  } else if (suffixEffort) {
+    // Without catalog metadata, an explicit suffixed model (e.g. `gemini-4-hydrogen-low`)
+    // runs the variant encoded in its ID; report the suffix as the effective effort instead of
+    // retaining a conflicting requested effort.
+    resolvedEffort = suffixEffort;
+    passEffortFlag = false;
   }
-  return { model: resolvedModel, ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}) };
+  return {
+    model: resolvedModel,
+    ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+    passEffortFlag,
+  };
 }
 
 /**

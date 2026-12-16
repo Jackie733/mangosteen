@@ -25,6 +25,7 @@ import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { AgentVerifiedCheckTracker, matchAutoCheckCommands } from "../../src/hub/executor/check_reuse.ts";
 import { buildHarnessCommand } from "../../src/hub/harness_cmd.ts";
+import { resolveAgyVariant, resolveTargetVariant } from "../../src/hub/routing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
   buildTurnPromptWithMetrics,
@@ -390,6 +391,8 @@ describe("AGY CLI flags & stream adapter hardening (P1/P2)", () => {
     expect(summarizeCmd.args).toContain("--disable-slash-commands");
     expect(summarizeCmd.args).not.toContain("--mode");
     expect(summarizeCmd.args).not.toContain("--dangerously-skip-permissions");
+    expect(summarizeCmd.args).toContain("gemini-4-neon-low");
+    expect(summarizeCmd.args).not.toContain("--effort");
     expect(summarizeCmd.displayCommand).toContain("effort=low");
 
     const resumedCmd = buildHarnessCommand(
@@ -403,8 +406,39 @@ describe("AGY CLI flags & stream adapter hardening (P1/P2)", () => {
       },
     );
     expect(resumedCmd.args).toContain("--conversation");
+    expect(resumedCmd.args).toContain("gemini-4-neon-high");
+    expect(resumedCmd.args).not.toContain("--effort");
     expect(resumedCmd.displayCommand).toContain("--conversation conv-123");
     expect(resumedCmd.displayCommand).toContain("effort=high");
+
+    // Explicit effort-suffixed model IDs (even without catalog metadata) must also omit --effort
+    // and report the suffix as the effective effort rather than a conflicting requested depth.
+    expect(
+      resolveTargetVariant({ harness: "agy", model: "gemini-4-hydrogen-low", reasoningEffort: "high" }, []),
+    ).toEqual({ harness: "agy", model: "gemini-4-hydrogen-low", reasoningEffort: "low" });
+    expect(resolveAgyVariant("gemini-4-hydrogen-low", "high", undefined)).toEqual({
+      model: "gemini-4-hydrogen-low",
+      reasoningEffort: "low",
+      passEffortFlag: false,
+    });
+
+    const explicitVariantCmd = buildHarnessCommand(
+      { harness: "agy", model: "gemini-4-hydrogen-low", reasoningEffort: "high" },
+      { root: "/tmp/repo", action: "turn", prompt: "pull", harnesses: [] },
+    );
+    expect(explicitVariantCmd.args).toContain("gemini-4-hydrogen-low");
+    expect(explicitVariantCmd.args).not.toContain("--effort");
+    expect(explicitVariantCmd.displayCommand).toContain("model=gemini-4-hydrogen-low, effort=low");
+    expect(explicitVariantCmd.displayCommand).not.toContain("effort=high");
+
+    const unsuffixedModelCmd = buildHarnessCommand(
+      { harness: "agy", model: "gemini-5-custom", reasoningEffort: "high" },
+      { root: "/tmp/repo", action: "turn", prompt: "pull", harnesses: [] },
+    );
+    expect(unsuffixedModelCmd.args).toContain("gemini-5-custom");
+    expect(unsuffixedModelCmd.args).toContain("--effort");
+    expect(unsuffixedModelCmd.args).toContain("high");
+    expect(unsuffixedModelCmd.displayCommand).toContain("model=gemini-5-custom, effort=high");
   });
 
   test("AgyStreamAdapter parses run_command exit codes and omits cumulative duration on resumed sessions", () => {
