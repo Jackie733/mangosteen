@@ -4,7 +4,7 @@ import { getEmbeddedWebAssets } from "../server/embedded_web_assets.ts";
 import { readSourceRevision } from "./revision.ts";
 
 export const HUB_PROTOCOL_VERSION = 1;
-export const DEFAULT_GITHUB_REPO = "tsien-dev/mangosteen";
+export const DEFAULT_GITHUB_REPO = "Jackie733/mangosteen";
 
 export type InstallMode = "binary" | "source";
 

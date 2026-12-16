@@ -5,7 +5,7 @@
 
 set -eu
 
-REPO="${MANGOSTEEN_REPO:-tsien-dev/mangosteen}"
+REPO="${MANGOSTEEN_REPO:-Jackie733/mangosteen}"
 VERSION="${MANGOSTEEN_VERSION:-latest}"
 INSTALL_DIR="${MANGOSTEEN_INSTALL_DIR:-$HOME/.local/bin}"
 BASE_URL="${MANGOSTEEN_RELEASE_BASE_URL:-}"

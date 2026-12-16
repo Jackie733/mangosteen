@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use url::Url;
 
-pub const DEFAULT_RELEASE_REPO: &str = "tsien-dev/mangosteen";
+pub const DEFAULT_RELEASE_REPO: &str = "Jackie733/mangosteen";
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;

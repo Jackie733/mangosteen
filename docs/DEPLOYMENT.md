@@ -229,7 +229,7 @@ Invoke-RestMethod http://localhost:4318/api/health
 bun run build:binary
 
 # 终端一键安装并启动 Hub（自动识别 macOS / Linux / WSL2 架构，无 sudo）
-curl -fsSL https://github.com/tsien-dev/mangosteen/releases/latest/download/install.sh | sh -s -- --hub
+curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- --hub
 ```
 
 - **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `v*` / `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`，并同步产出 `manifest.json` 与 `install.sh`。
