@@ -19,7 +19,9 @@ import type { OutputLanguage } from "../../../core/types.ts";
 import { areModelVisibilityConfigsEqual, normalizeModelVisibilityConfig } from "../../../hub/model_visibility.ts";
 import type { HubModelVisibilityConfig, HubNotificationsConfig } from "../../../hub/types.ts";
 import { api } from "../../api.ts";
+import { openDesktopLauncher } from "../../lib/desktopBridge.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
+import { useDesktopRuntimeInfo } from "./DesktopTitlebar.tsx";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import { queryClient, qk, useHubStateQuery } from "../../queries.ts";
 import { useUiStore, type GlobalSettingsSection, type ThemeMode } from "../../stores/uiStore.ts";
@@ -48,6 +50,7 @@ export function GlobalSettingsModal() {
   const setTheme = useUiStore((s) => s.setTheme);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setDesktopNotifications = useUiStore((s) => s.setDesktopNotifications);
+  const { isDesktop, info: desktopInfo } = useDesktopRuntimeInfo();
   const showToast = useUiStore((s) => s.showToast);
 
   const { data: hub } = useHubStateQuery(open);
@@ -578,7 +581,35 @@ export function GlobalSettingsModal() {
       )}
 
       {section === "nodes" && hub?.hubMode && (
-        <NodesSettingsSection nodes={hub.nodes ?? []} />
+        <div className="flex flex-col gap-4">
+          {isDesktop && desktopInfo && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-surface px-3.5 py-2.5 text-xs">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-success" />
+                  <span>当前主控服务器（Hub）：{desktopInfo.activeProfileName || "主控 Hub"}</span>
+                  {desktopInfo.activeHubUrl && (
+                    <span className="truncate font-mono text-[11px] font-normal text-muted-foreground">
+                      {desktopInfo.activeHubUrl}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  下方「设备节点」用于把 WSL / Mac 等执行机接入当前主控 Hub；只有切换另一套独立 Hub 时才需修改主控服务器。
+                </p>
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={() => void openDesktopLauncher()}
+              >
+                切换主控服务器…
+              </Button>
+            </div>
+          )}
+          <NodesSettingsSection nodes={hub.nodes ?? []} />
+        </div>
       )}
 
       {section === "workspace" && (

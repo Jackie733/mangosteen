@@ -452,7 +452,7 @@ export function RightPanel({
             aria-label="收起面板"
             title="收起面板"
             data-testid="close-right-panel-btn"
-            className="shrink-0 text-muted-foreground hover:text-foreground"
+            className="shrink-0 text-muted-foreground hover:text-foreground min-[960px]:hidden"
             onClick={() => {
               setRightPanelOpen(false);
               document.getElementById("mgs-right-panel-toggle")?.focus();
@@ -460,7 +460,7 @@ export function RightPanel({
           >
             <X aria-hidden="true" />
           </Button>
-          {showWindowControlsHere && <DesktopWindowControls />}
+          {showWindowControlsHere && <DesktopWindowControls className="ms-0" />}
         </div>
       </div>
 

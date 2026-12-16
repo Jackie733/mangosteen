@@ -45,7 +45,7 @@
     fieldUrl.value = "";
     fieldPassword.value = "";
     editingOriginalUrl = "";
-    formTitle.textContent = "新增 Hub 连接";
+    formTitle.textContent = "新增主控服务器（Hub）";
     passwordLabel.textContent = "访问密码（局域网 Hub 需填写，保存在系统钥匙串）";
   }
 

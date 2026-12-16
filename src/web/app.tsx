@@ -162,7 +162,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
                 className="w-full"
                 onClick={() => void openDesktopLauncher()}
               >
-                前往连接管理（钥匙串保存密码）
+                管理主控服务器（Hub）（钥匙串保存密码）
               </Button>
             )}
           </CardPanel>

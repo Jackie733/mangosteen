@@ -180,7 +180,7 @@ fn offline_recovery_html(profile_name: &str, hub_url: &str, detail: &str) -> Htm
     <p>{safe_detail}</p>
     <div class="actions">
       <button class="primary" onclick="location.reload()">重试连接</button>
-      <button onclick="window.__TAURI__?.core?.invoke('desktop_open_launcher')">管理 Hub 连接</button>
+      <button onclick="window.__TAURI__?.core?.invoke('desktop_open_launcher')">管理主控服务器（Hub）</button>
     </div>
   </div>
 </body>

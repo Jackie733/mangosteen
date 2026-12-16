@@ -13,7 +13,7 @@ pub fn build_tray_menu(app: &AppHandle, cfg: &DesktopConfig) -> tauri::Result<Me
     let show_item = MenuItem::with_id(app, "tray_show", "显示主窗口", true, None::<&str>)?;
     let quickbar_label = format!("快速派发任务 ({})", cfg.quick_bar_shortcut);
     let quickbar_item = MenuItem::with_id(app, "tray_quickbar", quickbar_label, true, None::<&str>)?;
-    let launcher_item = MenuItem::with_id(app, "tray_launcher", "管理 Hub 连接…", true, None::<&str>)?;
+    let launcher_item = MenuItem::with_id(app, "tray_launcher", "管理主控服务器（Hub）…", true, None::<&str>)?;
     builder = builder
         .item(&show_item)
         .item(&quickbar_item)

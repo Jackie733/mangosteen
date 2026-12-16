@@ -30,8 +30,8 @@
     <section class="panel">
       <div class="panel-header">
         <div>
-          <h1>连接到 Mangosteen Hub</h1>
-          <p class="muted">管理本机、局域网或 Tailscale 主控 Hub，访问密码安全保存在系统钥匙串中。</p>
+          <h1>连接到 Mangosteen 主控服务器（Hub）</h1>
+          <p class="muted">桌面端通常只需连接 1 个常驻主控 Hub（如局域网 Linux 或本机）；如需接入 WSL / Mac 等多台执行机，进入工作台后在「全局设置 → 设备节点」中添加即可。</p>
         </div>
         <button type="button" class="btn btn-primary" id="btn-connect-active">进入当前工作台</button>
       </div>
@@ -40,7 +40,7 @@
 
       <div class="grid">
         <div class="col">
-          <div class="section-title">已保存的 Hub</div>
+          <div class="section-title">已保存的主控服务器（Hub）</div>
           <div class="profile-list" id="profile-list"></div>
           <div class="pref-row">
             <label class="checkbox-label">
@@ -55,14 +55,14 @@
         </div>
 
         <form class="col form-card" id="profile-form">
-          <div class="section-title" id="form-title">新增 / 编辑 Hub 连接</div>
+          <div class="section-title" id="form-title">新增 / 编辑主控服务器</div>
           <input type="hidden" id="field-id" />
           <label class="field">
-            <span>名称</span>
-            <input type="text" id="field-name" placeholder="例如：Linux 主控 / 本机 Hub" required />
+            <span>服务器名称</span>
+            <input type="text" id="field-name" placeholder="例如：家里 Linux 主控 / 本机 Hub" required />
           </label>
           <label class="field">
-            <span>Hub 地址</span>
+            <span>主控 Hub 地址</span>
             <input type="text" id="field-url" placeholder="http://192.168.1.116:4318" required />
           </label>
           <label class="field">
