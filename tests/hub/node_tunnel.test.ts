@@ -112,6 +112,8 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
     };
 
     const terminalReceived: string[] = [];
+    const promotedImports: Array<Record<string, unknown>> = [];
+    let previewStopped = false;
     const client = new NodeTunnelClient({
       hubUrl: server.url,
       nodeId: "wsl",
@@ -163,6 +165,48 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
           if (!stored) return new Response("Not Found", { status: 404 });
           return new Response(new Uint8Array(stored.bytes), { status: 200, headers: { "Content-Type": "text/plain" } });
         }
+        if (req.method === "POST" && url.pathname === "/api/tasks/import-promoted") {
+          const body = (await req.json()) as Record<string, unknown>;
+          promotedImports.push(body);
+          return new Response(
+            JSON.stringify({
+              detail: { state: { id: "task-wslprom01", title: body.title ?? "promoted" } },
+              copiedPlan: Boolean(body.planMarkdown),
+              copiedAttachmentsCount: Array.isArray(body.stagedAttachmentIds) ? body.stagedAttachmentIds.length : 0,
+              hasSummary: Boolean(body.compactedSummary),
+              dispatch: null,
+            }),
+            { status: 201, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (req.method === "POST" && url.pathname === "/api/tasks/task-wsl001/preview") {
+          previewStopped = false;
+          return new Response(
+            JSON.stringify({
+              preview: {
+                projectRoot: "/home/win/code/demo-app",
+                taskId: "task-wsl001",
+                codeRoot: "/home/win/code/demo-app",
+                command: "bun dev",
+                state: "running",
+                port: 5173,
+                url: "http://127.0.0.1:5173",
+                pid: 9999,
+                startedAt: Date.now(),
+                lastAccessAt: Date.now(),
+                idleTimeoutMs: 60000,
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (req.method === "DELETE" && url.pathname === "/api/tasks/task-wsl001/preview") {
+          previewStopped = true;
+          return new Response(
+            JSON.stringify({ preview: { stopped: true } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
         if (req.method === "PUT" && url.pathname === "/api/hub/preferences") {
           const body = (await req.json()) as { modelVisibility?: NodeRuntimeSnapshot["modelVisibility"] };
           remoteSnapshot.modelVisibility = body.modelVisibility ?? {};
@@ -190,6 +234,34 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
           });
         }
         return new Response(JSON.stringify({ error: { code: "not_found", message: "not found" } }), { status: 404 });
+      },
+      handlePreviewHttp: async (port, req, reqPath) => {
+        if (port !== 5173 || previewStopped) return new Response("Not Running", { status: 502 });
+        if (reqPath === "/no-content") return new Response(null, { status: 204 });
+        if (reqPath === "/not-modified") return new Response(null, { status: 304 });
+        const headers = new Headers({ "Content-Type": "text/plain; charset=utf-8" });
+        headers.append("Set-Cookie", "sid=preview123; Path=/");
+        headers.append("Set-Cookie", "mgs_session=spoofed; Path=/");
+        return new Response(`preview-ok:${req.method}:${reqPath}:cookie=${req.headers.get("cookie") ?? ""}`, {
+          status: 200,
+          headers,
+        });
+      },
+      openPreviewWs: (port, reqPath, protocols, callbacks) => {
+        if (port !== 5173 || previewStopped) return null;
+        const chosen = protocols?.includes("vite-hmr") ? "vite-hmr" : undefined;
+        callbacks.onOpen?.(chosen);
+        callbacks.onMessage(`hmr-connected:${reqPath}`);
+        return {
+          write: (msg) => {
+            if (msg === "close-1006") {
+              callbacks.onClose(1006, "abnormal");
+              return;
+            }
+            callbacks.onMessage(msg === "" ? "" : `hmr-echo:${msg}`);
+          },
+          close: () => {},
+        };
       },
       openTerminal: (termId, _cursor, callbacks) => {
         if (termId !== "term-wsl-1") return null;
@@ -293,14 +365,116 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
     expect(prefRes.status).toBe(200);
     expect(remoteSnapshot.modelVisibility?.harnesses?.codex?.disabled).toBe(true);
 
-    // 9d. Remote sandbox preview is explicitly rejected rather than returning a broken 127.0.0.1 URL.
+    // 9d. Remote sandbox preview allocates a Hub-side reverse proxy supporting both HTTP (+ cookies) and WebSocket HMR.
     const previewRes = await fetch(
       `${server.url}/api/tasks/task-wsl001/preview?project=${encodeURIComponent("wsl::demo-app-11223344")}`,
       { method: "POST" },
     );
-    expect(previewRes.status).toBe(500);
-    const previewErr = (await previewRes.json()) as { error: { code: string } };
-    expect(previewErr.error.code).toBe("capability_unsupported");
+    expect(previewRes.status).toBe(200);
+    const previewPayload = (await previewRes.json()) as { preview: { state: string; port: number; url: string } };
+    expect(previewPayload.preview.state).toBe("running");
+    expect(previewPayload.preview.port).not.toBe(5173);
+    expect(previewPayload.preview.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+
+    const proxiedHttp = await fetch(`${previewPayload.preview.url}/hello?v=1`, {
+      headers: { Cookie: "mgs_session=secret-hub-token; theme=dark" },
+    });
+    expect(proxiedHttp.status).toBe(200);
+    // Hub mgs_session cookie MUST be stripped in both request & response while preview cookies pass through.
+    expect(await proxiedHttp.text()).toBe("preview-ok:GET:/hello?v=1:cookie=theme=dark");
+    const setCookies = proxiedHttp.headers.get("set-cookie") ?? "";
+    expect(setCookies).toContain("sid=preview123");
+    expect(setCookies).not.toContain("mgs_session");
+
+    // 204 & 304 bodyless responses succeed cleanly over the tunnel.
+    expect((await fetch(`${previewPayload.preview.url}/no-content`)).status).toBe(204);
+    expect((await fetch(`${previewPayload.preview.url}/not-modified`)).status).toBe(304);
+
+    // WebSocket subprotocol negotiation (e.g. vite-hmr), empty text frame, and abnormal 1006 close normalization.
+    const previewWsUrl = `${previewPayload.preview.url.replace("http://", "ws://")}/__vite_hmr`;
+    const previewWs = new WebSocket(previewWsUrl, ["vite-hmr"]);
+    const previewWsMsgs: string[] = [];
+    await new Promise<void>((resolve) => previewWs.addEventListener("open", () => resolve(), { once: true }));
+    expect(previewWs.protocol).toBe("vite-hmr");
+    const gotHmrEcho = new Promise<void>((resolve) => {
+      previewWs.addEventListener("message", (evt) => {
+        const text = String(evt.data);
+        previewWsMsgs.push(text);
+        if (text === "hmr-echo:ping") resolve();
+      });
+    });
+    const gotEmptyMsg = new Promise<void>((resolve) => {
+      previewWs.addEventListener("message", (evt) => {
+        if (String(evt.data) === "") resolve();
+      });
+    });
+    previewWs.send("");
+    await gotEmptyMsg;
+    previewWs.send("ping");
+    await gotHmrEcho;
+    const closedPromise = new Promise<number>((resolve) => {
+      previewWs.addEventListener("close", (evt) => resolve(evt.code), { once: true });
+    });
+    previewWs.send("close-1006");
+    const closeCode = await closedPromise;
+    expect(closeCode).toBe(1011);
+    expect(previewWsMsgs).toContain("hmr-connected:/__vite_hmr");
+
+    // Remote preview lifecycle stop event tears down the Hub proxy listener automatically.
+    client.sendEvent({
+      type: "task.updated",
+      reason: "preview.updated",
+      root: "/home/win/code/demo-app",
+      taskId: "task-wsl001",
+      previewState: "stopped",
+      previewPort: null,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    await expect(fetch(`${previewPayload.preview.url}/hello`)).rejects.toThrow();
+
+    const delPreviewRes = await fetch(
+      `${server.url}/api/tasks/task-wsl001/preview?project=${encodeURIComponent("wsl::demo-app-11223344")}`,
+      { method: "DELETE" },
+    );
+    expect(delPreviewRes.status).toBe(200);
+    expect(previewStopped).toBe(true);
+
+    // 9d-2. Cross-node promote from Primary Hub general workspace to remote node project carries plan + summary.
+    const genTaskRes = await fetch(`${server.url}/api/tasks?project=__general__`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "跨设备方案讨论", useWorktree: false }),
+    });
+    expect(genTaskRes.status).toBe(201);
+    const genTask = (await genTaskRes.json()) as { detail: { state: { id: string } } };
+    const genTaskId = genTask.detail.state.id;
+    await fetch(`${server.url}/api/tasks/${genTaskId}/plan?project=__general__`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ markdown: "# 跨节点实施计划\n\n- 步骤一" }),
+    });
+    const promoteRes = await fetch(`${server.url}/api/tasks/${genTaskId}/promote?project=__general__`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        targetProjectId: "wsl::demo-app-11223344",
+        title: "跨设备实施任务",
+        useWorktree: true,
+      }),
+    });
+    expect(promoteRes.status).toBe(201);
+    const promoteJson = (await promoteRes.json()) as {
+      projectId: string;
+      projectName: string;
+      copiedPlan: boolean;
+      detail: { state: { id: string } };
+    };
+    expect(promoteJson.projectId).toBe("wsl::demo-app-11223344");
+    expect(promoteJson.projectName).toBe("[Windows WSL] demo-app");
+    expect(promoteJson.copiedPlan).toBe(true);
+    expect(promoteJson.detail.state.id).toBe("task-wslprom01");
+    expect(promotedImports).toHaveLength(1);
+    expect(String(promotedImports[0]?.planMarkdown ?? "")).toContain("跨节点实施计划");
 
     // 9e. Remote elicitation.pending event updates Hub pending cache immediately before snapshot push.
     client.sendEvent({
@@ -356,4 +530,87 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
     // Verify helper still validates disk registration cleanly.
     expect(createRegisteredNode({ id: "second-box" }, hubDir).node.id).toBe("second-box");
   }, 15_000);
+
+  test("RemotePreviewProxyManager enforces authentication and importPromotedTaskIntoProject validates staged IDs & attachment integrity", async () => {
+    const { RemotePreviewProxyManager } = await import("../../src/hub/nodes/remote_preview_proxy.ts");
+    const { importPromotedTaskIntoProject, readVerifiedPromotedAttachmentBytes } = await import("../../src/hub/promote.ts");
+    const { listTasks } = await import("../../src/core/engine.ts");
+    const { stageUpload } = await import("../../src/core/attachments.ts");
+
+    // 1. Auth gating on RemotePreviewProxyManager
+    const fakeTunnel = {
+      proxyPreviewHttp: async () => new Response("secret", { status: 200 }),
+      openPreviewWsStream: () => ({ send() {}, close() {} }),
+    } as never;
+    let allowAuth = false;
+    const proxyMgr = new RemotePreviewProxyManager(fakeTunnel, "127.0.0.1", {
+      authenticateRequest: () => allowAuth,
+    });
+    try {
+      const { url } = proxyMgr.ensureProxy({
+        nodeId: "wsl",
+        localProjectId: "p1",
+        taskId: "task-auth01",
+        remotePort: 5173,
+      });
+      const unauthed = await fetch(`${url}/`);
+      expect(unauthed.status).toBe(401);
+      allowAuth = true;
+      const authed = await fetch(`${url}/`);
+      expect(authed.status).toBe(200);
+      expect(await authed.text()).toBe("secret");
+    } finally {
+      proxyMgr.stopAll();
+    }
+
+    // 2. Source attachment digest verification rejects tampered files
+    const tmpDir = makeTempDir("mgs-promote-sec-");
+    const fakeFile = path.join(tmpDir, "note.txt");
+    fs.writeFileSync(fakeFile, "tampered");
+    expect(() =>
+      readVerifiedPromotedAttachmentBytes({
+        fullPath: fakeFile,
+        meta: {
+          id: "ATT-1",
+          name: "note.txt",
+          mimeType: "text/plain",
+          size: 8,
+          sha256: "0".repeat(64),
+          addedAt: Date.now(),
+        },
+      }),
+    ).toThrow(/完整性校验失败/);
+
+    // 3. Invalid staged attachment ID fails BEFORE creating any task or worktree, and valid import preserves source/caption
+    const prevHub = process.env.MANGOSTEEN_HUB_DIR;
+    const isolatedHub = makeTempDir("mgs-promote-hub-");
+    process.env.MANGOSTEEN_HUB_DIR = isolatedHub;
+    const targetRepo = makeTempDir("mgs-promote-repo-");
+    try {
+      await expect(
+        importPromotedTaskIntoProject({
+          targetRoot: targetRepo,
+          title: "Should Not Persist",
+          useWorktree: false,
+          stagedAttachmentIds: ["ATT-nonexistent-000000"],
+        }),
+      ).rejects.toThrow();
+      expect(fs.existsSync(path.join(targetRepo, ".mangosteen"))).toBe(false);
+
+      const staged = stageUpload([{ name: "diagram.txt", bytes: Buffer.from("arch diagram") }]);
+      const res = await importPromotedTaskIntoProject({
+        targetRoot: targetRepo,
+        title: "Imported With Provenance",
+        useWorktree: false,
+        stagedAttachmentIds: [staged[0]!.id],
+        attachmentMetadata: [{ stagedId: staged[0]!.id, source: "assistant", caption: "生成的架构图" }],
+      });
+      expect(listTasks(targetRepo).length).toBe(1);
+      expect(res.task.attachments[0]?.source).toBe("assistant");
+      expect(res.task.attachments[0]?.caption).toBe("生成的架构图");
+    } finally {
+      if (prevHub === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+      else process.env.MANGOSTEEN_HUB_DIR = prevHub;
+    }
+  });
 });

@@ -199,6 +199,8 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
         reason: "preview.updated",
         root: info.projectRoot,
         taskId: info.taskId,
+        previewState: info.state,
+        previewPort: info.port,
         at: Date.now(),
       });
     },
@@ -302,6 +304,137 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
           500,
         );
       }
+    },
+    handlePreviewHttp: async (port, req, reqPath, taskId) => {
+      if (!previewManager.isActivePort(port, taskId)) {
+        return new Response("Preview server is not running on this port", { status: 502 });
+      }
+      const upstreamUrl = `http://127.0.0.1:${port}${reqPath}`;
+      const upstreamHeaders = new Headers();
+      req.headers.forEach((value, key) => {
+        const lower = key.toLowerCase();
+        if (lower === "host" || lower === "connection" || lower === "content-length" || lower === "transfer-encoding") return;
+        upstreamHeaders.append(key, value);
+      });
+      upstreamHeaders.set("host", `127.0.0.1:${port}`);
+      const method = req.method.toUpperCase();
+      const body = method !== "GET" && method !== "HEAD" ? await req.arrayBuffer() : undefined;
+      try {
+        const upstreamRes = await fetch(upstreamUrl, {
+          method,
+          headers: upstreamHeaders,
+          ...(body && body.byteLength > 0 ? { body } : {}),
+          redirect: "manual",
+        });
+        const resHeaders = new Headers(upstreamRes.headers);
+        const location = resHeaders.get("location");
+        if (location) {
+          try {
+            const locUrl = new URL(location);
+            if ((locUrl.hostname === "127.0.0.1" || locUrl.hostname === "localhost") && Number(locUrl.port) === port) {
+              resHeaders.set("location", `${locUrl.pathname}${locUrl.search}${locUrl.hash}`);
+            }
+          } catch {
+            // Relative Location header is already safe.
+          }
+        }
+        return new Response(upstreamRes.body, {
+          status: upstreamRes.status,
+          headers: resHeaders,
+        });
+      } catch (err) {
+        return new Response(
+          `远端沙箱预览连接失败：${err instanceof Error ? err.message : String(err)}`,
+          { status: 502, headers: { "Content-Type": "text/plain; charset=utf-8" } },
+        );
+      }
+    },
+    openPreviewWs: (port, reqPath, protocols, callbacks, taskId) => {
+      if (!previewManager.isActivePort(port, taskId)) return null;
+      const upstreamUrl = `ws://127.0.0.1:${port}${reqPath.startsWith("/") ? reqPath : `/${reqPath}`}`;
+      let ws: WebSocket;
+      try {
+        ws = protocols && protocols.length > 0 ? new WebSocket(upstreamUrl, protocols) : new WebSocket(upstreamUrl);
+      } catch {
+        return null;
+      }
+      ws.binaryType = "arraybuffer";
+      const pendingQueue: Array<string | Uint8Array> = [];
+      let closed = false;
+
+      ws.addEventListener("open", () => {
+        if (closed) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore.
+          }
+          return;
+        }
+        callbacks.onOpen?.(ws.protocol || undefined);
+        for (const msg of pendingQueue.splice(0)) {
+          try {
+            ws.send(msg);
+          } catch {
+            // Ignore.
+          }
+        }
+      });
+      ws.addEventListener("message", (evt) => {
+        if (closed) return;
+        if (typeof evt.data === "string") {
+          callbacks.onMessage(evt.data);
+        } else if (evt.data instanceof ArrayBuffer) {
+          callbacks.onBinary(new Uint8Array(evt.data));
+        } else if (ArrayBuffer.isView(evt.data)) {
+          callbacks.onBinary(new Uint8Array(evt.data.buffer, evt.data.byteOffset, evt.data.byteLength));
+        }
+      });
+      ws.addEventListener("close", (evt) => {
+        if (closed) return;
+        closed = true;
+        callbacks.onClose(evt.code || 1000, evt.reason || "");
+      });
+      ws.addEventListener("error", () => {
+        // Close event handles teardown.
+      });
+
+      return {
+        write: (text) => {
+          if (closed) return;
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(text);
+            } catch {
+              // Ignore.
+            }
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            pendingQueue.push(text);
+          }
+        },
+        writeBinary: (bytes) => {
+          if (closed) return;
+          if (ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(bytes);
+            } catch {
+              // Ignore.
+            }
+          } else if (ws.readyState === WebSocket.CONNECTING) {
+            pendingQueue.push(bytes);
+          }
+        },
+        close: () => {
+          if (closed) return;
+          closed = true;
+          pendingQueue.length = 0;
+          try {
+            ws.close(1000, "closed");
+          } catch {
+            // Ignore.
+          }
+        },
+      };
     },
     openTerminal: (termId, cursor, callbacks) => {
       const replayed = terminalManager.replay(termId, cursor);

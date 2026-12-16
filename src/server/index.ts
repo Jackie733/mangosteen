@@ -18,6 +18,7 @@ import { HubExecutor } from "../hub/executor.ts";
 import { createFeishuChannelManager } from "../hub/channels/feishu_manager.ts";
 import { createHubChannelBackend } from "../hub/channels/workspace_backend.ts";
 import { NodeTunnelServer, type TunnelStreamHandle } from "../hub/nodes/node_tunnel_server.ts";
+import { RemotePreviewProxyManager } from "../hub/nodes/remote_preview_proxy.ts";
 import { LOCAL_NODE_ID, parseScopedProjectId } from "../hub/nodes/types.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
@@ -343,28 +344,36 @@ export async function startMangosteenServer(options: {
   });
 
   let feishu: ReturnType<typeof createFeishuChannelManager> | undefined;
+  let remotePreviewProxy: RemotePreviewProxyManager | undefined;
 
   const nodeTunnel = hubMode
     ? new NodeTunnelServer({
         hubDir,
         hubVersion: packageInfo.version,
         onNodeEvent: (nodeId, ev) => {
+          if (
+            ev.type === "task.updated" &&
+            ev.reason === "preview.updated" &&
+            typeof ev.taskId === "string" &&
+            ev.previewState !== "running"
+          ) {
+            remotePreviewProxy?.closeForNodeTask(nodeId, ev.taskId);
+          }
           broadcastUi(ev);
           emitHubEvent(ev);
           const nodeName = typeof ev.nodeName === "string" ? ev.nodeName : nodeTunnel?.getNodeDisplayName(nodeId);
           dispatchAttentionWebhook(ev, { nodeId, nodeName });
-          if (ev.type === "task.attention" && typeof ev.taskId === "string" && typeof ev.root === "string" && typeof ev.title === "string") {
-            feishu?.notifyAttention({
-              nodeId,
-              root: ev.root,
-              taskId: ev.taskId,
-              kind: typeof ev.kind === "string" ? ev.kind : "attention",
-              title: ev.title,
-              body: typeof ev.body === "string" ? ev.body : "",
-              at: typeof ev.at === "number" ? ev.at : Date.now(),
-            });
-          }
         },
+        onNodeStateChange: (nodeId, online) => {
+          if (!online) remotePreviewProxy?.closeForNode(nodeId);
+        },
+      })
+    : undefined;
+
+  remotePreviewProxy = nodeTunnel
+    ? new RemotePreviewProxyManager(nodeTunnel, hostname, {
+        authenticateRequest: (req, remoteAddress) =>
+          isLocalRequest(remoteAddress, req.headers.get("host"), hostname) || isAuthenticated(req),
       })
     : undefined;
 
@@ -374,6 +383,8 @@ export async function startMangosteenServer(options: {
       backend: createHubChannelBackend({
         executor,
         nodeTunnel,
+        previewManager,
+        terminalManager,
         subscribeHubEvents: (listener) => {
           hubEventListeners.add(listener);
           return () => hubEventListeners.delete(listener);
@@ -406,6 +417,7 @@ export async function startMangosteenServer(options: {
   const handleApi = createHubApiHandler({
     feishu,
     nodeTunnel,
+    remotePreviewProxy,
     hubDir,
     defaultRoot,
     hubMode,
@@ -789,6 +801,7 @@ export async function startMangosteenServer(options: {
     root: defaultRoot,
     stop() {
       feishu?.stop();
+      remotePreviewProxy?.stopAll();
       nodeTunnel?.stop();
       handleApi.stop();
       unsubExecutor();

@@ -1431,7 +1431,7 @@ export async function restoreTaskWorktreeToCheckpoint(
 export async function cleanupTaskWorktree(
   projectRoot: string,
   taskId: string,
-  opts: { force?: boolean; deleteBranch?: boolean; markRecycled?: boolean } = {},
+  opts: { force?: boolean; deleteBranch?: boolean; markRecycled?: boolean; dryRun?: boolean } = {},
 ): Promise<{ cleaned: boolean; hadUnsavedWork: boolean; contentAlreadyLanded?: boolean; reason?: string }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
@@ -1459,6 +1459,14 @@ export async function cleanupTaskWorktree(
         reason: "unsaved_work",
       };
     }
+  }
+  if (opts.dryRun) {
+    return {
+      cleaned: false,
+      hadUnsavedWork: false,
+      contentAlreadyLanded,
+      reason: "dry_run_clean",
+    };
   }
 
   await withCodeRootLock(base, "write", { kind: "worktree:cleanup", taskId }, () => {

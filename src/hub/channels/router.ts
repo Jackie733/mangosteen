@@ -3,6 +3,8 @@
  * routing table in docs/feishu design can be unit-tested directly.
  */
 
+export type CoreAgentSlashCommand = "plan" | "review" | "check" | "compact";
+
 export type ChannelIntent =
   | { type: "help" }
   | { type: "ping" }
@@ -15,7 +17,10 @@ export type ChannelIntent =
   | { type: "status"; target: string | null }
   | { type: "stop"; target: string | null }
   | { type: "model"; target: string | null }
-  | { type: "unknown_command"; command: string }
+  | { type: "diff"; target: string | null }
+  | { type: "close"; target: string | null; force?: boolean }
+  | { type: "agent_slash"; command: CoreAgentSlashCommand; text: string }
+  | { type: "unknown_command"; command: string; args: string; rawText: string }
   | { type: "text"; text: string };
 
 export const CHANNEL_HELP = [
@@ -28,16 +33,21 @@ export const CHANNEL_HELP = [
   "/where · 查看当前任务",
   "/end · 结束当前任务（不关闭，只解除绑定）",
   "/status [编号] · 任务状态",
+  "/diff [编号] · 查看代码变更摘要",
+  "/close [编号] · 关闭任务（有未合并改动时弹出确认）",
   "/stop [编号] · 停止运行",
-  "/model [编号|名称|auto] · 查看或切换模型",
+  "/model [编号|名称|auto] · 查看或切换当前设备节点的模型",
   "/projects · 项目列表（可点按钮选定新建任务的项目）",
+  "",
+  "工程指令（直接透传给当前任务）：/plan [需求] · /review · /check · /compact [重点] · /<技能名>",
 ].join("\n");
 
 export function parseChannelText(input: string): ChannelIntent {
   const text = input.trim();
   const match = /^\/(\S+)\s*([\s\S]*)$/.exec(text);
   if (!match) return { type: "text", text };
-  const command = match[1]!.toLowerCase();
+  const rawCommand = match[1]!;
+  const command = rawCommand.toLowerCase();
   const args = match[2]!.trim();
   const first = /^\S+/.exec(args)?.[0] ?? "";
   const optionalTarget = first || null;
@@ -76,8 +86,22 @@ export function parseChannelText(input: string): ChannelIntent {
     case "models":
     case "m":
       return { type: "model", target: args || null };
+    case "diff":
+    case "d":
+      return { type: "diff", target: optionalTarget };
+    case "close": {
+      const tokens = args ? args.split(/\s+/).filter(Boolean) : [];
+      const force = tokens.some((tok) => /^(--force|-f|force|强制)$/i.test(tok));
+      const target = tokens.find((tok) => !/^(--force|-f|force|强制)$/i.test(tok)) ?? null;
+      return { type: "close", target, ...(force ? { force: true } : {}) };
+    }
+    case "plan":
+    case "review":
+    case "check":
+    case "compact":
+      return { type: "agent_slash", command, text };
     default:
-      return { type: "unknown_command", command };
+      return { type: "unknown_command", command: rawCommand, args, rawText: text };
   }
 }
 

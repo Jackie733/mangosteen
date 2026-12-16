@@ -114,6 +114,13 @@ export function FeishuChannelSettings({
     }
   };
 
+  const formatProjectLabel = (p: { name: string; nodeId?: string; nodeName?: string; nodeOnline?: boolean }) => {
+    const isRemote = Boolean(p.nodeId && p.nodeId !== "local");
+    const base = isRemote ? `[${p.nodeName || p.nodeId}] ${p.name}` : p.name;
+    return p.nodeOnline === false ? `${base}（离线）` : base;
+  };
+  const selectedDefaultProject = hub?.projects.find((p) => p.id === defaultProjectId);
+
   return (
     <div className="flex flex-col divide-y divide-border text-sm" data-testid="feishu-settings">
       <section className="flex items-center justify-between gap-4 pb-3">
@@ -219,7 +226,7 @@ export function FeishuChannelSettings({
             onValueChange={(v) => setDefaultProjectId(v)}
             options={[
               { value: GENERAL_WORKSPACE_ID, label: GENERAL_WORKSPACE_NAME },
-              ...(hub?.projects ?? []).map((p) => ({ value: p.id, label: p.name })),
+              ...(hub?.projects ?? []).map((p) => ({ value: p.id, label: formatProjectLabel(p) })),
             ]}
           />
         </div>
@@ -244,8 +251,8 @@ export function FeishuChannelSettings({
           <div className="font-medium text-foreground">手机端当前任务</div>
           <div className="truncate text-xs text-muted-foreground">
             {data.focus
-              ? `${data.focus.title}（${data.focus.taskId}）`
-              : `无，下一条消息将在「${defaultProjectId === GENERAL_WORKSPACE_ID ? GENERAL_WORKSPACE_NAME : (hub?.projects.find((p) => p.id === defaultProjectId)?.name ?? GENERAL_WORKSPACE_NAME)}」新建对话`}
+              ? `${data.focus.nodeId ? `[${data.focus.nodeName || data.focus.nodeId}] ` : ""}${data.focus.title}（${data.focus.taskId}）`
+              : `无，下一条消息将在「${defaultProjectId === GENERAL_WORKSPACE_ID ? GENERAL_WORKSPACE_NAME : (selectedDefaultProject ? formatProjectLabel(selectedDefaultProject) : GENERAL_WORKSPACE_NAME)}」新建对话`}
           </div>
         </div>
         {data.focus && (

@@ -3,6 +3,7 @@ import { MangosteenError } from "../../core/errors.ts";
 import { GENERAL_WORKSPACE_ID } from "../../core/types.ts";
 import type { HubExecutor } from "../executor.ts";
 import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibility.ts";
+import { buildTaskDeepLink } from "../notifications.ts";
 import { isValidFeishuAppId, isValidFeishuOpenId, readHubConfig, updateHubFeishuConfig } from "../registry.ts";
 import type { HubFeishuConfig } from "../types.ts";
 import { createChannelStore, normalizeTaskRefNodeId, type ChannelStore } from "./channel_store.ts";
@@ -33,7 +34,7 @@ export interface FeishuSettingsView {
   state: FeishuConnectionState;
   error: string | null;
   connectedAt: number | null;
-  focus: { projectId: string; taskId: string; title: string } | null;
+  focus: { projectId: string; taskId: string; title: string; nodeId?: string; nodeName?: string } | null;
 }
 
 export interface FeishuSettingsUpdate {
@@ -45,7 +46,7 @@ export interface FeishuSettingsUpdate {
   clearSecret?: boolean;
 }
 
-type ChannelDeps = Omit<ChannelControllerDeps, "send" | "store" | "downloadResource" | "defaultWorkspace">;
+type ChannelDeps = Omit<ChannelControllerDeps, "send" | "store" | "downloadResource" | "defaultWorkspace" | "updateMessage" | "uploadImage" | "buildTaskUrl">;
 
 export interface FeishuChannelManagerOptions {
   channel: ChannelDeps;
@@ -161,6 +162,8 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
           ...options.channel,
           defaultWorkspace: resolveDefaultWorkspace,
           listModels: listVisibleModels,
+          buildTaskUrl: (projectId, taskId) =>
+            buildTaskDeepLink(readHubConfig().notifications?.publicBaseUrl, projectId, taskId),
           store: getStore(),
           onFocusChange: options.onStatusChange,
         },
@@ -185,7 +188,8 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
   }
 
   function focusView(): FeishuSettingsView["focus"] {
-    const focus = getStore().state.focus;
+    const channelState = getStore().state;
+    const focus = channelState.focus;
     if (!focus) return null;
     const general = options.channel.general;
     const focusNode = normalizeTaskRefNodeId(focus.nodeId);
@@ -193,15 +197,20 @@ export function createFeishuChannelManager(options: FeishuChannelManagerOptions)
       (ws) => normalizeTaskRefNodeId(ws.nodeId) === focusNode && ws.root === focus.root,
     );
     if (!workspace) return null;
-    let title = focus.taskId;
+    let title = channelState.focusTitle?.trim() || focus.taskId;
     if (focusNode === "local") {
       try {
-        title = readTaskStateOrNull(focus.root, focus.taskId)?.title || focus.taskId;
+        title = readTaskStateOrNull(focus.root, focus.taskId)?.title || title;
       } catch {
         // Best-effort title lookup.
       }
     }
-    return { projectId: workspace.id, taskId: focus.taskId, title };
+    return {
+      projectId: workspace.id,
+      taskId: focus.taskId,
+      title,
+      ...(focusNode !== "local" ? { nodeId: focusNode, ...(workspace.nodeName ? { nodeName: workspace.nodeName } : {}) } : {}),
+    };
   }
 
   return {

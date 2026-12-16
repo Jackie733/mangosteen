@@ -411,6 +411,14 @@ function readStagedMeta(id: string): { meta: AttachmentMeta; dir: string; filePa
   return { meta, dir, filePath };
 }
 
+/** 校验一组暂存附件 ID 是否均存在且完整（不移动文件），用于创建任务前预检。 */
+export function validateStagedAttachmentIds(ids: string[]): AttachmentMeta[] {
+  const unique = Array.from(new Set(ids));
+  const metas = unique.map((id) => readStagedMeta(id).meta);
+  assertAttachmentSetWithinLimits(metas);
+  return metas;
+}
+
 /** 丢弃尚未认领的暂存附件（例如痛点被 RSI 深度抑制时）。 */
 export function discardStagedAttachments(ids: string[]): void {
   for (const id of ids) {

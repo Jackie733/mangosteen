@@ -43,6 +43,8 @@ export interface ModelsCardItem {
 
 export interface ModelsCardPayload {
   type: "models";
+  nodeId?: string;
+  nodeName?: string;
   current: ModelTarget | null;
   items: ModelsCardItem[];
 }
@@ -62,6 +64,7 @@ export interface StatusCardPayload {
   modelLabel?: string;
   preview?: string;
   heading?: string;
+  openUrl?: string;
 }
 
 export interface ElicitationCardPayload {
@@ -74,6 +77,7 @@ export interface ElicitationCardPayload {
   item: PendingElicitationItem;
   resolvedStatus?: "accepted" | "cancelled" | "declined";
   resolvedSummary?: string;
+  openUrl?: string;
 }
 
 export interface AttentionCardPayload {
@@ -87,6 +91,12 @@ export interface AttentionCardPayload {
   alertTitle: string;
   body?: string;
   isFocus: boolean;
+  openUrl?: string;
+}
+
+export interface ResultCardImage {
+  imageKey: string;
+  caption?: string;
 }
 
 export interface ResultCardPayload {
@@ -99,6 +109,60 @@ export interface ResultCardPayload {
   status: "succeeded" | "failed" | "cancelled";
   modelLabel?: string;
   body: string;
+  images?: ResultCardImage[];
+  openUrl?: string;
+}
+
+export interface ProgressCardPayload {
+  type: "progress";
+  projectId: string;
+  workspaceName: string;
+  taskId: string;
+  title: string;
+  index?: number;
+  phase: "running" | "succeeded" | "failed" | "cancelled";
+  stageText: string;
+  note?: string;
+  modelLabel?: string;
+  toolCount?: number;
+  elapsedSec?: number;
+  openUrl?: string;
+}
+
+export interface DiffCardFileItem {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface DiffCardPayload {
+  type: "diff";
+  projectId: string;
+  workspaceName: string;
+  taskId: string;
+  title: string;
+  index?: number;
+  branch?: string | null;
+  baseBranch?: string | null;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  files: DiffCardFileItem[];
+  truncatedCount?: number;
+  openUrl?: string;
+}
+
+export interface CloseConfirmCardPayload {
+  type: "close_confirm";
+  projectId: string;
+  workspaceName: string;
+  taskId: string;
+  title: string;
+  index?: number;
+  message: string;
+  resolvedSummary?: string;
+  openUrl?: string;
 }
 
 export type ChannelCardPayload =
@@ -108,7 +172,10 @@ export type ChannelCardPayload =
   | StatusCardPayload
   | ElicitationCardPayload
   | AttentionCardPayload
-  | ResultCardPayload;
+  | ResultCardPayload
+  | ProgressCardPayload
+  | DiffCardPayload
+  | CloseConfirmCardPayload;
 
 export interface ChannelOutboundMessage {
   /** Plain-text representation used as fallback and by non-card transports. */

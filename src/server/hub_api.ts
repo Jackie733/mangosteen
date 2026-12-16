@@ -33,13 +33,19 @@ import {
   rotateRegisteredNodeToken,
 } from "../hub/nodes/node_registry.ts";
 import type { NodeTunnelServer } from "../hub/nodes/node_tunnel_server.ts";
+import type { RemotePreviewProxyManager } from "../hub/nodes/remote_preview_proxy.ts";
+import type { SandboxPreviewInfo } from "../hub/preview.ts";
 import {
   formatScopedProjectId,
   LOCAL_NODE_ID,
   parseScopedProjectId,
   type NodeSummary,
 } from "../hub/nodes/types.ts";
-import { promoteGeneralTaskToProject } from "../hub/promote.ts";
+import {
+  prepareGeneralTaskPromoteBundle,
+  promoteGeneralTaskToProject,
+  readVerifiedPromotedAttachmentBytes,
+} from "../hub/promote.ts";
 import {
   deleteCustomAcpAgent,
   readAcpConfigFile,
@@ -84,6 +90,8 @@ interface HubApiContext {
   feishu?: FeishuChannelManager;
   /** Present in Hub mode only: manages outbound WS tunnels from remote execution nodes. */
   nodeTunnel?: NodeTunnelServer;
+  /** Present in Hub mode only: reverse-proxies remote node sandbox preview ports (HTTP + WS). */
+  remotePreviewProxy?: RemotePreviewProxyManager;
   hubDir?: string;
   hubMode: boolean;
   executor: HubExecutor;
@@ -106,6 +114,7 @@ export function createHubApiHandler(context: HubApiContext) {
   const {
     feishu,
     nodeTunnel,
+    remotePreviewProxy,
     hubDir,
     defaultRoot,
     hubMode,
@@ -1115,10 +1124,107 @@ export function createHubApiHandler(context: HubApiContext) {
       if (!targetProjectId || targetProjectId === GENERAL_WORKSPACE_ID) {
         throw new MangosteenError("invalid_input", "请选择有效的目标本地项目");
       }
-      if (parseScopedProjectId(targetProjectId).isRemote) {
-        throw new MangosteenError(
-          "capability_unsupported",
-          "暂不支持将通用会话跨设备转入远端节点项目，请转入本机项目或在目标节点项目内直接新建任务",
+      const scopedTarget = parseScopedProjectId(targetProjectId);
+      if (scopedTarget.isRemote) {
+        if (!nodeTunnel || !nodeTunnel.isNodeOnline(scopedTarget.nodeId)) {
+          throw new MangosteenError("node_offline", "目标远端节点当前离线，请待节点上线后再转入");
+        }
+        const remoteProj = nodeTunnel.listRemoteProjects().find((p) => p.id === targetProjectId);
+        if (!remoteProj) {
+          throw new MangosteenError("not_found", `未找到目标远端项目: ${targetProjectId}`);
+        }
+        const bundle = prepareGeneralTaskPromoteBundle({
+          sourceRoot: sourceTarget.root,
+          sourceTaskId,
+          title: typeof body.title === "string" ? body.title : undefined,
+        });
+
+        let stagedAttachmentIds: string[] = [];
+        let attachmentMetadata: Array<{ stagedId: string; source?: "user" | "assistant"; caption?: string }> = [];
+        if (bundle.attachments.length > 0) {
+          const form = new FormData();
+          for (const item of bundle.attachments) {
+            const bytes = readVerifiedPromotedAttachmentBytes(item);
+            form.append("files", new Blob([new Uint8Array(bytes)], { type: item.meta.mimeType }), item.meta.name);
+          }
+          const uploadReq = new Request("http://hub.internal/api/uploads", { method: "POST", body: form });
+          const uploadRes = await nodeTunnel.proxyHttp(scopedTarget.nodeId, uploadReq, "/api/uploads");
+          const uploadJson = (await uploadRes.json().catch(() => null)) as {
+            attachments?: Array<{ id: string }>;
+            error?: { message?: string };
+          } | null;
+          if (!uploadRes.ok || !uploadJson?.attachments) {
+            throw new MangosteenError("execution_failed", uploadJson?.error?.message || "跨设备转入时附件上传失败");
+          }
+          stagedAttachmentIds = uploadJson.attachments.map((att) => att.id);
+          attachmentMetadata = uploadJson.attachments.flatMap((att, index) => {
+            const srcMeta = bundle.attachments[index]?.meta;
+            if (!srcMeta || (!srcMeta.source && !srcMeta.caption)) return [];
+            return [{
+              stagedId: att.id,
+              ...(srcMeta.source ? { source: srcMeta.source } : {}),
+              ...(srcMeta.caption ? { caption: srcMeta.caption } : {}),
+            }];
+          });
+        }
+
+        const remoteRes = await nodeTunnel.requestJson<{
+          detail: { state: { id: string } };
+          copiedPlan: boolean;
+          copiedAttachmentsCount: number;
+          hasSummary: boolean;
+          dispatch?: unknown;
+          dispatchError?: string;
+        }>(
+          scopedTarget.nodeId,
+          "POST",
+          `/api/tasks/import-promoted?project=${encodeURIComponent(scopedTarget.localProjectId)}`,
+          {
+            title: bundle.title,
+            useWorktree: body.useWorktree,
+            planMarkdown: bundle.planMarkdown,
+            compactedSummary: bundle.compactedSummary,
+            handoffMarkdown: bundle.handoffMarkdown,
+            stagedAttachmentIds,
+            ...(attachmentMetadata.length > 0 ? { attachmentMetadata } : {}),
+            systemNotice: bundle.systemNotice,
+            ...(typeof body.initialPrompt === "string" && body.initialPrompt.trim()
+              ? { initialPrompt: body.initialPrompt.trim() }
+              : {}),
+            ...(body.runnerOverride ? { runnerOverride: body.runnerOverride } : {}),
+          },
+        );
+
+        setActiveRemoteProject(targetProjectId);
+        const createdTaskId = remoteRes.detail?.state?.id;
+        if (createdTaskId) {
+          broadcastUi({
+            type: "task.updated",
+            root: remoteProj.root,
+            projectId: targetProjectId,
+            nodeId: scopedTarget.nodeId,
+            taskId: createdTaskId,
+          });
+        }
+        broadcastUi({
+          type: "hub.updated",
+          reason: "task.promoted",
+          nodeId: scopedTarget.nodeId,
+          projectId: targetProjectId,
+          at: Date.now(),
+        });
+        return jsonResponse(
+          {
+            projectId: targetProjectId,
+            projectName: `[${remoteProj.nodeName}] ${remoteProj.name}`,
+            detail: remoteRes.detail,
+            copiedPlan: remoteRes.copiedPlan,
+            copiedAttachmentsCount: remoteRes.copiedAttachmentsCount,
+            hasSummary: remoteRes.hasSummary,
+            dispatch: remoteRes.dispatch ?? null,
+            ...(remoteRes.dispatchError ? { dispatchError: remoteRes.dispatchError } : {}),
+          },
+          201,
         );
       }
       const cfg = readHubConfig();
@@ -1209,13 +1315,32 @@ export function createHubApiHandler(context: HubApiContext) {
     if (projectParam && nodeTunnel) {
       const scoped = parseScopedProjectId(projectParam);
       if (scoped.isRemote) {
-        if (method === "POST" && /^\/api\/tasks\/[^/]+\/preview$/.test(pathname)) {
-          throw new MangosteenError(
-            "capability_unsupported",
-            "远端执行节点暂不支持沙箱预览（将在后续预览代理阶段支持）",
-          );
-        }
         const rewrittenPath = rewriteScopedProjectPath(url, scoped.localProjectId);
+        const remotePreviewMatch = /^\/api\/tasks\/(task-[a-z0-9]{6,24})(?:\/(preview))?$/.exec(pathname);
+        if (remotePreviewProxy && remotePreviewMatch) {
+          const taskId = remotePreviewMatch[1]!;
+          const isPreviewRoute = remotePreviewMatch[2] === "preview";
+          if (isPreviewRoute && method === "DELETE") {
+            remotePreviewProxy.closeForTask(scoped.nodeId, scoped.localProjectId, taskId);
+            return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath);
+          }
+          if ((isPreviewRoute && (method === "GET" || method === "POST")) || (!isPreviewRoute && method === "GET")) {
+            const upstreamRes = await nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath);
+            if (!upstreamRes.ok) return upstreamRes;
+            const parsed = (await upstreamRes.json().catch(() => null)) as Record<string, unknown> | null;
+            if (!parsed || typeof parsed !== "object") return upstreamRes;
+            if (parsed.preview && typeof parsed.preview === "object" && !Array.isArray(parsed.preview)) {
+              parsed.preview = remotePreviewProxy.rewritePreviewInfo(
+                scoped.nodeId,
+                scoped.localProjectId,
+                taskId,
+                parsed.preview as SandboxPreviewInfo,
+                req.headers.get("host"),
+              );
+            }
+            return jsonResponse(parsed, upstreamRes.status);
+          }
+        }
         return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath);
       }
     }

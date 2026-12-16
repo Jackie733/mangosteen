@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import type { ServerWebSocket } from "bun";
 import { MangosteenError } from "../../core/errors.ts";
 import type { PendingElicitationItem } from "../../core/types.ts";
+import { SESSION_COOKIE } from "../../server/auth.ts";
 import { resolveHubDir } from "../registry.ts";
 import {
   getRegisteredNode,
@@ -54,6 +55,49 @@ const HOP_BY_HOP_RESPONSE_HEADERS = new Set([
   "set-cookie",
 ]);
 
+const PREVIEW_HOP_BY_HOP_REQUEST_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "content-length",
+]);
+
+const PREVIEW_HOP_BY_HOP_RESPONSE_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "content-encoding",
+  "content-length",
+]);
+
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
+
+function stripHubSessionCookieHeader(cookieHeader: string): string | null {
+  const target = SESSION_COOKIE.toLowerCase();
+  const kept = cookieHeader
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => {
+      if (!part) return false;
+      const eq = part.indexOf("=");
+      const name = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+      return name !== target;
+    });
+  return kept.length > 0 ? kept.join("; ") : null;
+}
+
+function isHubSessionSetCookie(setCookieValue: string): boolean {
+  const eq = setCookieValue.indexOf("=");
+  const name = (eq === -1 ? setCookieValue : setCookieValue.slice(0, eq)).trim().toLowerCase();
+  return name === SESSION_COOKIE.toLowerCase();
+}
+
 export interface AggregatedProjectSummary extends NodeProjectSnapshot {
   nodeId: string;
   nodeName: string;
@@ -61,12 +105,15 @@ export interface AggregatedProjectSummary extends NodeProjectSnapshot {
 }
 
 export interface TunnelStreamCallbacks {
+  onOpen?: (protocol?: string) => void;
   onMessage: (text: string) => void;
+  onBinary?: (bytes: Uint8Array) => void;
   onClose: (code?: number, reason?: string) => void;
 }
 
 export interface TunnelStreamHandle {
   send(text: string): void;
+  sendBinary?(bytes: Uint8Array): void;
   close(code?: number, reason?: string): void;
 }
 
@@ -75,9 +122,11 @@ interface PendingHttpRequest {
   resolveHead: (res: Response) => void;
   rejectHead: (err: Error) => void;
   headResolved: boolean;
+  uploadAborted: boolean;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
   timer: ReturnType<typeof setTimeout>;
   timeoutMs: number;
+  preserveSetCookie?: boolean;
 }
 
 interface ConnectedNodeSession {
@@ -378,15 +427,27 @@ export class NodeTunnelServer {
       case "http_res_head": {
         const pending = session.pendingHttp.get(frame.reqId);
         if (!pending || pending.headResolved) return;
+        pending.uploadAborted = true;
         this.resetHttpTimer(session, pending);
+        const strippedResHeaders = pending.preserveSetCookie
+          ? PREVIEW_HOP_BY_HOP_RESPONSE_HEADERS
+          : HOP_BY_HOP_RESPONSE_HEADERS;
         const headers = new Headers();
         for (const [k, v] of frame.headers) {
-          if (HOP_BY_HOP_RESPONSE_HEADERS.has(k.toLowerCase())) continue;
+          const lower = k.toLowerCase();
+          if (strippedResHeaders.has(lower)) continue;
+          if (pending.preserveSetCookie && lower === "set-cookie" && isHubSessionSetCookie(v)) continue;
           try {
             headers.append(k, v);
           } catch {
             // Ignore invalid header.
           }
+        }
+        pending.headResolved = true;
+        if (NULL_BODY_STATUSES.has(frame.status)) {
+          pending.controller = null;
+          pending.resolveHead(new Response(null, { status: frame.status, headers }));
+          break;
         }
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
@@ -394,12 +455,12 @@ export class NodeTunnelServer {
           },
           cancel: () => {
             if (session.pendingHttp.delete(frame.reqId)) {
+              pending.uploadAborted = true;
               clearTimeout(pending.timer);
               this.sendFrame(session, { type: "http_req_abort", reqId: frame.reqId });
             }
           },
         });
-        pending.headResolved = true;
         pending.resolveHead(new Response(stream, { status: frame.status, headers }));
         break;
       }
@@ -419,6 +480,7 @@ export class NodeTunnelServer {
       case "http_res_end": {
         const pending = session.pendingHttp.get(frame.reqId);
         if (!pending) return;
+        pending.uploadAborted = true;
         clearTimeout(pending.timer);
         session.pendingHttp.delete(frame.reqId);
         if (!pending.headResolved) {
@@ -444,16 +506,26 @@ export class NodeTunnelServer {
         break;
       }
 
+      case "stream_opened": {
+        const handler = session.streams.get(frame.streamId);
+        handler?.onOpen?.(frame.protocol);
+        break;
+      }
+
       case "stream_data": {
         const handler = session.streams.get(frame.streamId);
         if (!handler) return;
-        const payload =
-          typeof frame.text === "string"
-            ? frame.text
-            : typeof frame.dataBase64 === "string"
-              ? Buffer.from(frame.dataBase64, "base64").toString("utf8")
-              : "";
-        if (payload) handler.onMessage(payload);
+        if (typeof frame.dataBase64 === "string" && handler.onBinary) {
+          handler.onBinary(new Uint8Array(Buffer.from(frame.dataBase64, "base64")));
+          break;
+        }
+        if (typeof frame.text === "string") {
+          handler.onMessage(frame.text);
+          break;
+        }
+        if (typeof frame.dataBase64 === "string") {
+          handler.onMessage(Buffer.from(frame.dataBase64, "base64").toString("utf8"));
+        }
         break;
       }
 
@@ -625,6 +697,59 @@ export class NodeTunnelServer {
     return session.snapshot.terminal?.allowRemote === true;
   }
 
+  private pumpRequestBody(
+    session: ConnectedNodeSession,
+    pending: PendingHttpRequest,
+    body: ReadableStream<Uint8Array>,
+  ): void {
+    const reader = body.getReader();
+    void (async () => {
+      try {
+        while (true) {
+          if (pending.uploadAborted || !session.pendingHttp.has(pending.reqId)) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          const { done, value } = await reader.read();
+          if (pending.uploadAborted || !session.pendingHttp.has(pending.reqId)) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          for (let offset = 0; offset < value.byteLength; offset += CHUNK_SIZE_BYTES) {
+            if (pending.uploadAborted || !session.pendingHttp.has(pending.reqId)) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            const slice = value.subarray(offset, offset + CHUNK_SIZE_BYTES);
+            this.sendFrame(session, {
+              type: "http_req_chunk",
+              reqId: pending.reqId,
+              dataBase64: Buffer.from(slice).toString("base64"),
+            });
+          }
+        }
+        if (!pending.uploadAborted && session.pendingHttp.has(pending.reqId)) {
+          this.sendFrame(session, { type: "http_req_end", reqId: pending.reqId });
+        }
+      } catch (err) {
+        const active = session.pendingHttp.get(pending.reqId);
+        if (active && !active.uploadAborted) {
+          active.uploadAborted = true;
+          clearTimeout(active.timer);
+          session.pendingHttp.delete(pending.reqId);
+          if (!active.headResolved) {
+            active.rejectHead(
+              err instanceof Error ? err : new MangosteenError("node_unreachable", String(err)),
+            );
+          }
+          this.sendFrame(session, { type: "http_req_abort", reqId: pending.reqId });
+        }
+      }
+    })();
+  }
+
   async proxyHttp(
     nodeId: string,
     req: Request,
@@ -647,15 +772,18 @@ export class NodeTunnelServer {
     });
     const hasBody = method !== "GET" && method !== "HEAD" && req.body !== null;
 
+    let pendingRef!: PendingHttpRequest;
     const responsePromise = new Promise<Response>((resolveHead, rejectHead) => {
       const pending: PendingHttpRequest = {
         reqId,
         resolveHead,
         rejectHead,
         headResolved: false,
+        uploadAborted: false,
         controller: null,
         timeoutMs,
         timer: setTimeout(() => {
+          pending.uploadAborted = true;
           session.pendingHttp.delete(reqId);
           this.sendFrame(session, { type: "http_req_abort", reqId });
           const err = new MangosteenError("node_unreachable", `远端节点「${session.name}」请求超时`);
@@ -670,6 +798,7 @@ export class NodeTunnelServer {
           }
         }, timeoutMs),
       };
+      pendingRef = pending;
       session.pendingHttp.set(reqId, pending);
     });
 
@@ -683,33 +812,7 @@ export class NodeTunnelServer {
     });
 
     if (hasBody && req.body) {
-      try {
-        const reader = req.body.getReader();
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.byteLength === 0) continue;
-          for (let offset = 0; offset < value.byteLength; offset += CHUNK_SIZE_BYTES) {
-            const slice = value.subarray(offset, offset + CHUNK_SIZE_BYTES);
-            this.sendFrame(session, {
-              type: "http_req_chunk",
-              reqId,
-              dataBase64: Buffer.from(slice).toString("base64"),
-            });
-          }
-        }
-        this.sendFrame(session, { type: "http_req_end", reqId });
-      } catch (err) {
-        const pending = session.pendingHttp.get(reqId);
-        if (pending) {
-          clearTimeout(pending.timer);
-          session.pendingHttp.delete(reqId);
-          pending.rejectHead(
-            err instanceof Error ? err : new MangosteenError("node_unreachable", String(err)),
-          );
-        }
-        this.sendFrame(session, { type: "http_req_abort", reqId });
-      }
+      this.pumpRequestBody(session, pendingRef, req.body);
     }
 
     return responsePromise;
@@ -744,6 +847,128 @@ export class NodeTunnelServer {
       throw new MangosteenError(code, errObj?.message || `远端节点 HTTP ${res.status}`, errObj?.details);
     }
     return parsed as T;
+  }
+
+  async proxyPreviewHttp(
+    nodeId: string,
+    port: number,
+    req: Request,
+    targetPath: string,
+    options: { timeoutMs?: number; taskId?: string } = {},
+  ): Promise<Response> {
+    const session = this.sessions.get(nodeId);
+    if (!session || !session.handshaked) {
+      const displayName = this.getNodeDisplayName(nodeId);
+      throw new MangosteenError("node_offline", `设备节点「${displayName}」当前离线`);
+    }
+
+    const reqId = randomUUID();
+    const timeoutMs = options.timeoutMs ?? this.defaultHttpTimeoutMs;
+    const method = req.method.toUpperCase();
+    const headers: Array<[string, string]> = [];
+    req.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (PREVIEW_HOP_BY_HOP_REQUEST_HEADERS.has(lower)) return;
+      if (lower === "cookie") {
+        const sanitized = stripHubSessionCookieHeader(value);
+        if (sanitized) headers.push([key, sanitized]);
+        return;
+      }
+      headers.push([key, value]);
+    });
+    const hasBody = method !== "GET" && method !== "HEAD" && req.body !== null;
+
+    let pendingRef!: PendingHttpRequest;
+    const responsePromise = new Promise<Response>((resolveHead, rejectHead) => {
+      const pending: PendingHttpRequest = {
+        reqId,
+        resolveHead,
+        rejectHead,
+        headResolved: false,
+        uploadAborted: false,
+        controller: null,
+        timeoutMs,
+        preserveSetCookie: true,
+        timer: setTimeout(() => {
+          pending.uploadAborted = true;
+          session.pendingHttp.delete(reqId);
+          this.sendFrame(session, { type: "http_req_abort", reqId });
+          const err = new MangosteenError("node_unreachable", `远端节点「${session.name}」预览响应超时`);
+          if (!pending.headResolved) {
+            rejectHead(err);
+          } else {
+            try {
+              pending.controller?.error(err);
+            } catch {
+              // Ignore.
+            }
+          }
+        }, timeoutMs),
+      };
+      pendingRef = pending;
+      session.pendingHttp.set(reqId, pending);
+    });
+
+    this.sendFrame(session, {
+      type: "preview_http_req",
+      reqId,
+      port,
+      ...(options.taskId ? { taskId: options.taskId } : {}),
+      method,
+      path: targetPath,
+      headers,
+      hasBody,
+    });
+
+    if (hasBody && req.body) {
+      this.pumpRequestBody(session, pendingRef, req.body);
+    }
+
+    return responsePromise;
+  }
+
+  openPreviewWsStream(
+    nodeId: string,
+    port: number,
+    targetPath: string,
+    protocols: string[] | undefined,
+    callbacks: TunnelStreamCallbacks,
+    options: { taskId?: string } = {},
+  ): TunnelStreamHandle {
+    const session = this.sessions.get(nodeId);
+    if (!session || !session.handshaked) {
+      throw new MangosteenError("node_offline", `设备节点「${this.getNodeDisplayName(nodeId)}」当前离线`);
+    }
+    const streamId = randomUUID();
+    session.streams.set(streamId, callbacks);
+    this.sendFrame(session, {
+      type: "stream_open",
+      streamId,
+      kind: "preview_ws",
+      port,
+      ...(options.taskId ? { taskId: options.taskId } : {}),
+      path: targetPath,
+      ...(protocols?.length ? { protocols } : {}),
+    });
+
+    return {
+      send: (text: string) => {
+        if (!session.streams.has(streamId)) return;
+        this.sendFrame(session, { type: "stream_data", streamId, text });
+      },
+      sendBinary: (bytes: Uint8Array) => {
+        if (!session.streams.has(streamId)) return;
+        this.sendFrame(session, {
+          type: "stream_data",
+          streamId,
+          dataBase64: Buffer.from(bytes).toString("base64"),
+        });
+      },
+      close: (code?: number, reason?: string) => {
+        if (!session.streams.delete(streamId)) return;
+        this.sendFrame(session, { type: "stream_close", streamId, code, reason });
+      },
+    };
   }
 
   openTerminalStream(
@@ -845,6 +1070,7 @@ export class NodeTunnelServer {
   private resetHttpTimer(session: ConnectedNodeSession, pending: PendingHttpRequest): void {
     clearTimeout(pending.timer);
     pending.timer = setTimeout(() => {
+      pending.uploadAborted = true;
       session.pendingHttp.delete(pending.reqId);
       this.sendFrame(session, { type: "http_req_abort", reqId: pending.reqId });
       const err = new MangosteenError("node_unreachable", `远端节点「${session.name}」响应超时`);
@@ -896,6 +1122,7 @@ export class NodeTunnelServer {
     }
     const err = new MangosteenError("node_offline", `设备节点「${session.name}」已断开连接`);
     for (const pending of session.pendingHttp.values()) {
+      pending.uploadAborted = true;
       clearTimeout(pending.timer);
       if (!pending.headResolved) {
         pending.rejectHead(err);

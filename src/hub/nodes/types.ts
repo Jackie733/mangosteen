@@ -181,6 +181,7 @@ export type NodeToHubFrame =
   | {
       type: "stream_opened";
       streamId: string;
+      protocol?: string;
     }
   | {
       type: "stream_data";
@@ -217,6 +218,16 @@ export type HubToNodeFrame =
       hasBody: boolean;
     }
   | {
+      type: "preview_http_req";
+      reqId: string;
+      port: number;
+      taskId?: string;
+      method: string;
+      path: string;
+      headers: Array<[string, string]>;
+      hasBody: boolean;
+    }
+  | {
       type: "http_req_chunk";
       reqId: string;
       dataBase64: string;
@@ -235,6 +246,15 @@ export type HubToNodeFrame =
       kind: "terminal";
       termId: string;
       cursor?: number;
+    }
+  | {
+      type: "stream_open";
+      streamId: string;
+      kind: "preview_ws";
+      port: number;
+      taskId?: string;
+      path: string;
+      protocols?: string[];
     }
   | {
       type: "stream_data";

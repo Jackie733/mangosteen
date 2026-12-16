@@ -15,6 +15,7 @@ export type NodeClientStatus = "connecting" | "connected" | "reconnecting" | "au
 
 export interface NodeTerminalStreamHandle {
   write(text: string): void;
+  writeBinary?(bytes: Uint8Array): void;
   close(): void;
 }
 
@@ -27,16 +28,31 @@ export interface NodeTunnelClientOptions {
   maxReconnectMs?: number;
   getSnapshot: () => NodeRuntimeSnapshot;
   handleHttp: (req: Request, url: URL) => Promise<Response>;
+  handlePreviewHttp?: (port: number, req: Request, path: string, taskId?: string) => Promise<Response>;
   openTerminal?: (
     termId: string,
     cursor: number | undefined,
     callbacks: { onMessage: (text: string) => void; onClose: (code?: number, reason?: string) => void },
+  ) => NodeTerminalStreamHandle | null;
+  openPreviewWs?: (
+    port: number,
+    path: string,
+    protocols: string[] | undefined,
+    callbacks: {
+      onOpen?: (protocol?: string) => void;
+      onMessage: (text: string) => void;
+      onBinary: (bytes: Uint8Array) => void;
+      onClose: (code?: number, reason?: string) => void;
+    },
+    taskId?: string,
   ) => NodeTerminalStreamHandle | null;
   onStatusChange?: (status: NodeClientStatus, detail?: string) => void;
 }
 
 interface IncomingHttpRequest {
   reqId: string;
+  previewPort?: number;
+  previewTaskId?: string;
   method: string;
   path: string;
   headers: Array<[string, string]>;
@@ -291,6 +307,25 @@ export class NodeTunnelClient {
         break;
       }
 
+      case "preview_http_req": {
+        if (!frame.hasBody) {
+          void this.executeHttp(frame.reqId, frame.method, frame.path, frame.headers, null, frame.port, frame.taskId);
+        } else {
+          this.incomingHttp.set(frame.reqId, {
+            reqId: frame.reqId,
+            previewPort: frame.port,
+            previewTaskId: frame.taskId,
+            method: frame.method,
+            path: frame.path,
+            headers: frame.headers,
+            chunks: [],
+            totalBytes: 0,
+            aborted: false,
+          });
+        }
+        break;
+      }
+
       case "http_req_chunk": {
         const entry = this.incomingHttp.get(frame.reqId);
         if (!entry || entry.aborted) return;
@@ -326,7 +361,7 @@ export class NodeTunnelClient {
         this.incomingHttp.delete(frame.reqId);
         if (entry.aborted) return;
         const body = Buffer.concat(entry.chunks);
-        void this.executeHttp(entry.reqId, entry.method, entry.path, entry.headers, body);
+        void this.executeHttp(entry.reqId, entry.method, entry.path, entry.headers, body, entry.previewPort, entry.previewTaskId);
         break;
       }
 
@@ -337,6 +372,53 @@ export class NodeTunnelClient {
       }
 
       case "stream_open": {
+        if (frame.kind === "preview_ws") {
+          if (!this.options.openPreviewWs) {
+            this.sendFrame({ type: "stream_close", streamId: frame.streamId, code: 1008, reason: "preview ws unsupported" });
+            return;
+          }
+          let openedSent = false;
+          const notifyOpened = (protocol?: string) => {
+            if (openedSent) return;
+            openedSent = true;
+            this.sendFrame({
+              type: "stream_opened",
+              streamId: frame.streamId,
+              ...(protocol ? { protocol } : {}),
+            });
+          };
+          const handle = this.options.openPreviewWs(
+            frame.port,
+            frame.path,
+            frame.protocols,
+            {
+              onOpen: notifyOpened,
+              onMessage: (text) => {
+                notifyOpened();
+                this.sendFrame({ type: "stream_data", streamId: frame.streamId, text });
+              },
+              onBinary: (bytes) => {
+                notifyOpened();
+                this.sendFrame({
+                  type: "stream_data",
+                  streamId: frame.streamId,
+                  dataBase64: Buffer.from(bytes).toString("base64"),
+                });
+              },
+              onClose: (code, reason) => {
+                this.terminalStreams.delete(frame.streamId);
+                this.sendFrame({ type: "stream_close", streamId: frame.streamId, code, reason });
+              },
+            },
+            frame.taskId,
+          );
+          if (!handle) {
+            this.sendFrame({ type: "stream_close", streamId: frame.streamId, code: 1008, reason: "preview not active" });
+            return;
+          }
+          this.terminalStreams.set(frame.streamId, handle);
+          break;
+        }
         if (frame.kind !== "terminal" || !this.options.openTerminal) {
           this.sendFrame({ type: "stream_close", streamId: frame.streamId, code: 1008, reason: "unsupported stream" });
           return;
@@ -362,13 +444,17 @@ export class NodeTunnelClient {
       case "stream_data": {
         const handle = this.terminalStreams.get(frame.streamId);
         if (!handle) return;
-        const text =
-          typeof frame.text === "string"
-            ? frame.text
-            : typeof frame.dataBase64 === "string"
-              ? Buffer.from(frame.dataBase64, "base64").toString("utf8")
-              : "";
-        if (text) handle.write(text);
+        if (typeof frame.dataBase64 === "string" && handle.writeBinary) {
+          handle.writeBinary(new Uint8Array(Buffer.from(frame.dataBase64, "base64")));
+          break;
+        }
+        if (typeof frame.text === "string") {
+          handle.write(frame.text);
+          break;
+        }
+        if (typeof frame.dataBase64 === "string") {
+          handle.write(Buffer.from(frame.dataBase64, "base64").toString("utf8"));
+        }
         break;
       }
 
@@ -388,10 +474,13 @@ export class NodeTunnelClient {
     reqPath: string,
     headers: Array<[string, string]>,
     body: Buffer | null,
+    previewPort?: number,
+    previewTaskId?: string,
   ): Promise<void> {
     if (this.abortedRequests.delete(reqId)) return;
     try {
-      const url = new URL(reqPath.startsWith("/") ? reqPath : `/${reqPath}`, "http://node.internal");
+      const normalizedPath = reqPath.startsWith("/") ? reqPath : `/${reqPath}`;
+      const url = new URL(normalizedPath, "http://node.internal");
       const reqHeaders = new Headers();
       for (const [k, v] of headers) {
         try {
@@ -405,7 +494,11 @@ export class NodeTunnelClient {
         headers: reqHeaders,
         ...(body && method !== "GET" && method !== "HEAD" ? { body: new Uint8Array(body) } : {}),
       });
-      const res = await this.options.handleHttp(req, url);
+      const res = previewPort !== undefined
+        ? this.options.handlePreviewHttp
+          ? await this.options.handlePreviewHttp(previewPort, req, normalizedPath, previewTaskId)
+          : new Response("Preview proxy unsupported", { status: 501 })
+        : await this.options.handleHttp(req, url);
       if (this.abortedRequests.delete(reqId)) return;
 
       const resHeaders: Array<[string, string]> = [];

@@ -1,6 +1,6 @@
 # 用户级部署与访问检查
 
-Mangosteen 是单机多项目 Hub，使用当前用户的源码、Git 仓库、Agent CLI 及认证目录；所有项目操作均在 Hub 所在机器执行，WSL2 或其他机器各自部署独立 Hub。macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`；不安装系统服务、不使用 sudo、不启用 linger、不创建 Windows 计划任务，也不提供原生 Windows Bun 服务。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
+Mangosteen 以单机多项目主控 Hub 为中心，使用当前用户的源码、Git 仓库、Agent CLI 及认证目录；同时支持其他机器（如 Windows WSL2、Linux 开发机或另一台 Mac）以无头执行节点（`mgs node`）通过主动出站 WebSocket 隧道接入同一主控 Hub 统一管理。macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`；不安装系统服务、不使用 sudo、不启用 linger、不创建 Windows 计划任务，也不提供原生 Windows Bun 服务。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
 
 macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完整 deploy 脚本、真实 launchd 安装/状态/幂等安装/启停/重启/崩溃恢复/卸载；卸载保留项目及 Hub 数据。HTTP health/HTML/JS/CSS、WebSocket `/ws`、CLI 冒烟检查均通过，Chromium 实际加载 Web 并添加切换项目。Linux 主机可访问用户级 systemd，但 Bun 下载超时，未完成运行验收；WSL2、Windows 客户端、重新登录及重启恢复未验证，需按文末流程验收。Hub 健康不等于外部模型执行成功。
 
@@ -175,7 +175,29 @@ Gitee 不再使用私人令牌，也没有可写入界面保存的令牌。令�
 
 注意：在终端 `export` 变量不会让已经运行的 Hub 或用户服务自动继承它。前台运行时从同一环境启动；托管服务需要在其实际运行环境中单独提供该变量。Mangosteen 的服务安装不会捕获或写入此令牌，勿将其提交到仓库或写入启动参数、日志。
 
-## 6. Windows / WSL2 边界
+## 6. 多设备执行节点（`mgs node`）
+
+主控 Hub 开启局域网或 Tailscale 访问后，可在其他设备（如 WSL2 / Linux / macOS）以无头节点接入，无需在远端设备开放入站端口：
+
+1. 在主控 Hub Web UI「全局设置 → 设备节点」创建节点（或 CLI 管理），系统生成绑定该节点的独立 Bearer 令牌（以 scrypt 哈希存于主控 `<hubDir>/nodes.json`，权限 `0600`）。
+2. 在远端设备执行接入与服务安装：
+
+```sh
+# 写入节点配置（<hubDir>/node.json，权限 0600），不占用前台终端
+mgs node connect http://<主控地址>:4318 --id wsl --token <令牌> --save-only
+# 如远端 Agent CLI 需要代理，先在当前 shell 导出 http_proxy/https_proxy/all_proxy/no_proxy
+mgs node install
+mgs node status
+```
+
+- **生命周期管理**：支持 `mgs node start / stop / restart / status / uninstall`；macOS 使用独立 LaunchAgent，Linux/WSL2 使用独立 `systemd --user` unit，不监听任何 TCP 端口。重装失败时会自动回滚恢复既有配置与运行状态。
+- **按设备独立配置**：每个节点可在 Web UI「全局设置 → CLI 与模型 / 自定义 ACP」中独立刷新本机 CLI、管理模型可见性与自定义 ACP Agent；飞书渠道也会按设备节点独立记住 `/model` 选择。
+- **远端沙箱预览与跨设备转入**：
+  - 远端节点启动沙箱预览后，主控 Hub 自动分配独立动态端口，通过节点隧道穿透 HTTP（含 Cookie/重定向）与 WebSocket（支持 Vite/Next 等热更新），同时仅放行远端节点 `PreviewManager` 当前活跃端口以防 SSRF。
+  - 通用会话支持跨设备直接转入在线远端节点项目（自动搬运 `plan.md`、`handoff.md`、摘要与附件）。
+- **令牌轮换与吊销**：在主控 Hub 重置令牌或移除节点后，既有在线隧道连接会被自动断开，需使用新令牌重新执行 `mgs node connect ... --save-only` 并 `mgs node restart`。
+
+## 7. Windows / WSL2 边界
 
 Windows 浏览器 HTTP/WebSocket 依赖 WSL2 localhost forwarding 及实际网络配置。在 PowerShell 检查：
 
@@ -185,7 +207,7 @@ Invoke-RestMethod http://localhost:4318/api/health
 
 再打开 `http://localhost:4318`，确认 Web 真实加载和 WebSocket 已连接。连接失败应检查发行版是否启动、用户服务是否 active/healthy、端口及 WSL 网络配置；不要以绑定 `0.0.0.0` 作为故障回退。登录、自动启动或网络测试失败不能标记为“已支持成功”。
 
-## 7. 目标机器验收清单
+## 8. 目标机器验收清单
 
 使用空闲端口（如 14318）、独立临时 hubDir 和临时 Git 项目，所有命令明确传入同一 MANGOSTEEN_HUB_DIR，不操作用户原有服务：
 

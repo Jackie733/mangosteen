@@ -149,7 +149,7 @@ test("parses commands, aliases and plain text", () => {
   expect(parseChannelText("/new 2 修复登录")).toEqual({ type: "new", target: "2", text: "2 修复登录" });
   expect(parseChannelText("/new")).toEqual({ type: "new", target: null, text: "" });
   expect(parseChannelText("/stop")).toEqual({ type: "stop", target: null });
-  expect(parseChannelText("/bogus x")).toEqual({ type: "unknown_command", command: "bogus" });
+  expect(parseChannelText("/bogus x")).toEqual({ type: "unknown_command", command: "bogus", args: "x", rawText: "/bogus x" });
 });
 
 test("consecutive plain messages continue one focused task, and result follows its ack", async () => {
@@ -728,4 +728,344 @@ test("reports focus changes and pushes externally sourced attention alerts", asy
   await f.settle(6);
   expect(f.replies[5]!.text).toContain("🔔 PR #3 CI 失败");
   expect(f.replies[5]!.text).toContain("lint 未通过");
+});
+
+test("forwards core slash commands (/plan /review /check /compact) and matching skills, and supports /diff /close /progress /images /openUrl", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-ch-enh-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, "general");
+  const prevHub = process.env.MANGOSTEEN_HUB_DIR;
+  process.env.MANGOSTEEN_HUB_DIR = dir;
+  ensureGeneralWorkspaceInitializedSync();
+  if (prevHub === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHub;
+
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  const sent: Array<{ id: string; text: string; card?: ChannelCardPayload }> = [];
+  const patched: Array<{ id: string; card?: ChannelCardPayload }> = [];
+  const dispatched: Array<{ taskId: string; text: string; skillName?: string }> = [];
+  let closeCalls = 0;
+  let forceDirtyClose = true;
+
+  const controller = createChannelController({
+    general: { id: "__general__", name: "通用会话", root },
+    projects: () => [],
+    store: createChannelStore(join(dir, "feishu.json")),
+    progressThrottleMs: 0,
+    buildTaskUrl: (projectId, taskId) => `https://mgs.example.com/?project=${encodeURIComponent(projectId)}&task=${taskId}`,
+    async send(message) {
+      const id = `msg-${sent.length + 1}`;
+      sent.push({ id, text: message.text, ...(message.card ? { card: message.card } : {}) });
+      return id;
+    },
+    async updateMessage(messageId, message) {
+      patched.push({ id: messageId, card: message.card });
+      return true;
+    },
+    async uploadImage(_bytes, name) {
+      return `img_key_${name}`;
+    },
+    backend: {
+      async listTasks(ws, opts = {}) {
+        return listTasks(ws.root, opts);
+      },
+      async readTask(ws, taskId) {
+        try {
+          return readTaskState(ws.root, taskId);
+        } catch {
+          return null;
+        }
+      },
+      async createTask(ws, input) {
+        const { createTask } = await import("../../src/core/engine.ts");
+        const t = await createTask(ws.root, { initialPrompt: input.initialPrompt, worktree: { enabled: false } });
+        return { id: t.id };
+      },
+      async dispatchTaskTurn(_ws, taskId, input) {
+        dispatched.push({ taskId, text: input.text, ...(input.skillName ? { skillName: input.skillName } : {}) });
+        return { kind: "dispatched", runId: `run-${dispatched.length}` };
+      },
+      async cancelTaskRun() {
+        return true;
+      },
+      async listPendingElicitations() {
+        return [];
+      },
+      async resolveElicitation() {},
+      async listSkills() {
+        return [{ name: "deploy-check", description: "部署检查", path: "/tmp/SKILL.md", source: "project" }];
+      },
+      async getTaskDiff(_ws, taskId) {
+        return {
+          taskId,
+          codeRoot: root,
+          isWorktree: true,
+          branch: "task/demo",
+          baseBranch: "main",
+          baseHead: "abc",
+          diffStats: { filesChanged: 2, additions: 15, deletions: 3 },
+          observation: {
+            isGitRepo: true,
+            branch: "task/demo",
+            head: "def",
+            diffStatus: "ready",
+            clean: false,
+            stagedCount: 0,
+            unstagedCount: 2,
+            untrackedCount: 0,
+            files: [
+              { path: "src/a.ts", status: "M", additions: 10, deletions: 2 },
+              { path: "src/b.ts", status: "A", additions: 5, deletions: 1 },
+            ],
+            patch: "",
+            truncated: false,
+            stats: { filesChanged: 2, additions: 15, deletions: 3 },
+          } as never,
+          wipCheckpoints: [],
+          remoteProvider: null,
+          remoteRepo: null,
+          suggestedCommitMessage: "",
+          suggestedPrTitle: "",
+        };
+      },
+      async closeTask(_ws, _taskId, opts) {
+        closeCalls++;
+        if (forceDirtyClose && opts?.discardWorktree === undefined) {
+          return { closed: false, needsWorktreeDecision: true, message: "存在未合并代码改动" };
+        }
+        return { closed: true, worktreeCleaned: opts?.discardWorktree === true };
+      },
+      async readAttachment() {
+        return Buffer.from([137, 80, 78, 71]);
+      },
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    },
+    executor: {
+      subscribe: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      dispatchTaskTurn: async () => ({ kind: "dispatched" }),
+      getRuntimeSignalsForRoot: () => new Map(),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    onTaskUpdated() {},
+  });
+
+  // 1. /plan without focus creates a task and dispatches /plan directly + emits progress card with openUrl
+  await controller.accept({ messageId: "e-1", text: "/plan 设计桌面端方案" });
+  expect(dispatched[0]?.text).toBe("/plan 设计桌面端方案");
+  const taskId = dispatched[0]!.taskId;
+  expect(sent[0]?.card?.type).toBe("progress");
+  if (sent[0]?.card?.type === "progress") {
+    expect(sent[0].card.openUrl).toContain(`task=${taskId}`);
+  }
+  const progressRendered = JSON.stringify(renderFeishuCard(sent[0]!.card!));
+  expect(progressRendered).toContain("open_url");
+
+  // 2. Live progress updates on tool.start and finalized on run.ended + result image upload
+  for (const fn of listeners) {
+    fn({
+      type: "run.trace",
+      root,
+      taskId,
+      runId: "run-1",
+      event: { seq: 1, ts: Date.now(), type: "tool.start", turnIndex: 0, callId: "c1", toolName: "read_file", category: "read", summary: "读取 README.md" },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  expect(patched.some((p) => p.card?.type === "progress" && p.card.stageText.includes("读取 README.md"))).toBe(true);
+
+  await appendTaskMessage(root, taskId, {
+    role: "assistant",
+    runId: "run-1",
+    text: "已生成架构图",
+    attachments: [{ id: "ATT-1", name: "arch.png", mimeType: "image/png", size: 4, sha256: "a".repeat(64), addedAt: Date.now(), source: "assistant", caption: "架构图" }],
+  });
+  for (const fn of listeners) {
+    fn({
+      type: "run.ended",
+      root,
+      taskId,
+      run: { id: "run-1", action: "plan", harness: "codex", model: "gpt-5", status: "succeeded", startedAt: Date.now(), endedAt: Date.now() },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 50));
+  const resultMsg = sent.find((m) => m.card?.type === "result");
+  expect(resultMsg).toBeDefined();
+  if (resultMsg?.card?.type === "result") {
+    expect(resultMsg.card.images).toEqual([{ imageKey: "img_key_arch.png", caption: "架构图" }]);
+    expect(resultMsg.card.openUrl).toContain(`task=${taskId}`);
+    const rendered = JSON.stringify(renderFeishuCard(resultMsg.card));
+    expect(rendered).toContain("img_key_arch.png");
+    expect(rendered).toContain("open_url");
+  }
+  expect(patched.some((p) => p.card?.type === "progress" && p.card.phase === "succeeded")).toBe(true);
+
+  // 3. Skill command passthrough (/deploy-check)
+  await controller.accept({ messageId: "e-2", text: "/deploy-check 生产环境" });
+  expect(dispatched.at(-1)).toEqual({ taskId, text: "生产环境", skillName: "deploy-check" });
+
+  // 4. /review passthrough
+  await controller.accept({ messageId: "e-3", text: "/review 检查边界" });
+  expect(dispatched.at(-1)?.text).toBe("/review 检查边界");
+
+  // 5. /diff renders diff card
+  await controller.accept({ messageId: "e-4", text: "/diff" });
+  const diffMsg = sent.at(-1);
+  expect(diffMsg?.card?.type).toBe("diff");
+  const diffJson = JSON.stringify(renderFeishuCard(diffMsg!.card!));
+  expect(diffJson).toContain("src/a.ts");
+  expect(diffJson).toContain("+15");
+
+  // 6. /close with dirty worktree returns confirm card, then card action closes cleanly
+  await controller.accept({ messageId: "e-5", text: "/close" });
+  expect(sent.at(-1)?.card?.type).toBe("close_confirm");
+  const confirmRes = await controller.handleCardAction({ action: "close_task", taskId, projectId: "__general__", discardWorktree: "true" });
+  expect(confirmRes.toast.type).toBe("success");
+  expect(closeCalls).toBe(2);
+
+  controller.stop();
+});
+
+test("guards unresolved quotes on /close, delivers elicitation.pending without top-level root, and serializes progress finalization", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-ch-guard-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const root = join(dir, "general");
+  const prevHub = process.env.MANGOSTEEN_HUB_DIR;
+  process.env.MANGOSTEEN_HUB_DIR = dir;
+  ensureGeneralWorkspaceInitializedSync();
+  if (prevHub === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHub;
+
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  const sent: Array<{ id: string; text: string; card?: ChannelCardPayload }> = [];
+  const patchOrder: string[] = [];
+  let releaseFirstPatch!: () => void;
+  let firstPatchStarted!: () => void;
+  const firstPatchReady = new Promise<void>((r) => (firstPatchStarted = r));
+  let patchCount = 0;
+  let closeCalled = false;
+
+  const controller = createChannelController({
+    general: { id: "__general__", name: "通用会话", root },
+    projects: () => [],
+    store: createChannelStore(join(dir, "feishu.json")),
+    progressThrottleMs: 0,
+    async send(message) {
+      const id = `m-${sent.length + 1}`;
+      sent.push({ id, text: message.text, ...(message.card ? { card: message.card } : {}) });
+      return id;
+    },
+    async updateMessage(_id, message) {
+      patchCount++;
+      const phase = message.card?.type === "progress" ? message.card.phase : "other";
+      if (patchCount === 1) {
+        firstPatchStarted();
+        await new Promise<void>((r) => (releaseFirstPatch = r));
+      }
+      patchOrder.push(phase);
+      return true;
+    },
+    backend: {
+      async listTasks(ws, opts = {}) {
+        return listTasks(ws.root, opts);
+      },
+      async readTask(ws, taskId) {
+        try {
+          return readTaskState(ws.root, taskId);
+        } catch {
+          return null;
+        }
+      },
+      async createTask(ws, input) {
+        const { createTask } = await import("../../src/core/engine.ts");
+        const t = await createTask(ws.root, { initialPrompt: input.initialPrompt, worktree: { enabled: false } });
+        return { id: t.id };
+      },
+      async dispatchTaskTurn() {
+        return { kind: "dispatched", runId: "run-ser-1" };
+      },
+      async cancelTaskRun() {
+        return false;
+      },
+      async listPendingElicitations() {
+        return [];
+      },
+      async resolveElicitation() {},
+      async closeTask() {
+        closeCalled = true;
+        return { closed: true, worktreeCleaned: false };
+      },
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    },
+    executor: {
+      subscribe: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      dispatchTaskTurn: async () => ({ kind: "dispatched" }),
+      getRuntimeSignalsForRoot: () => new Map(),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    onTaskUpdated() {},
+  });
+
+  await controller.accept({ messageId: "g-1", text: "启动长任务" });
+  const taskId = listTasks(root)[0]!.id;
+
+  // 1. Replying /close --force to an unknown quote must NOT close the focused task
+  await controller.accept({ messageId: "g-2", text: "/close --force", parentId: "unknown-msg-id" });
+  expect(closeCalled).toBe(false);
+  expect(sent.at(-1)?.text).toContain("找不到引用对应的任务");
+
+  // 2. elicitation.pending without top-level event.root (real HubExecutor shape) must still push
+  for (const fn of listeners) {
+    fn({
+      type: "elicitation.pending",
+      item: {
+        elicitationId: "ELI-NOROOT",
+        runId: "run-ser-1",
+        root,
+        taskId,
+        action: "turn",
+        harness: "codex",
+        message: "确认继续吗？",
+        fields: [{ key: "ok", kind: "boolean", title: "确认", required: true }],
+        requestedAt: Date.now(),
+      },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  expect(sent.some((m) => m.card?.type === "elicitation" && m.card.item.elicitationId === "ELI-NOROOT")).toBe(true);
+
+  // 3. Serialize progress finalization behind an in-flight running patch
+  for (const fn of listeners) {
+    fn({ type: "run.delta", root, taskId, runId: "run-ser-1", text: "思考中" });
+  }
+  await firstPatchReady;
+  for (const fn of listeners) {
+    fn({
+      type: "run.ended",
+      root,
+      taskId,
+      run: { id: "run-ser-1", action: "turn", harness: "codex", model: "gpt-5", status: "succeeded", startedAt: Date.now(), endedAt: Date.now() },
+    });
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  releaseFirstPatch();
+  await new Promise((r) => setTimeout(r, 40));
+  expect(patchOrder).toEqual(["running", "succeeded"]);
+
+  controller.stop();
 });

@@ -1,10 +1,20 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { attachmentFileName, copyAttachments, taskAttachmentsDir } from "../core/attachments.ts";
+import {
+  attachmentFileName,
+  copyAttachments,
+  normalizeAttachmentCaption,
+  taskAttachmentsDir,
+  validateStagedAttachmentIds,
+} from "../core/attachments.ts";
 import {
   appendTaskMessage,
+  claimTaskAttachments,
+  cleanupTaskWorktree,
   createTask,
   createTaskWorktree,
+  deleteTask,
   initProject,
   isGeneralWorkspace,
   isProjectInitialized,
@@ -20,6 +30,7 @@ import {
   MAX_ATTACHMENTS_PER_ITEM,
   MAX_ATTACHMENT_TOTAL_BYTES,
   type AttachmentMeta,
+  type AttachmentSource,
   type TaskState,
 } from "../core/types.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "./context_brief.ts";
@@ -83,6 +94,226 @@ function collectExistingSourceAttachments(
   return { selected, skippedCount: available.length - selected.length };
 }
 
+export interface PromotedAttachmentPayload {
+  meta: AttachmentMeta;
+  fullPath: string;
+}
+
+export interface GeneralTaskPromoteBundle {
+  sourceTask: TaskState;
+  title: string;
+  planMarkdown: string | null;
+  compactedSummary: string | null;
+  handoffMarkdown: string | null;
+  attachments: PromotedAttachmentPayload[];
+  skippedAttachmentsCount: number;
+  systemNotice: string;
+}
+
+export interface PromotedAttachmentMetadataOverride {
+  stagedId: string;
+  source?: AttachmentSource;
+  caption?: string;
+}
+
+export interface ImportPromotedTaskInput {
+  targetRoot: string;
+  title: string;
+  useWorktree?: boolean;
+  planMarkdown?: string | null;
+  compactedSummary?: string | null;
+  handoffMarkdown?: string | null;
+  stagedAttachmentIds?: string[];
+  attachmentMetadata?: PromotedAttachmentMetadataOverride[];
+  systemNotice?: string;
+}
+
+/**
+ * Reads a source attachment file for cross-node promotion after verifying it is a
+ * regular non-symlink file whose size and SHA-256 digest match the recorded metadata.
+ */
+export function readVerifiedPromotedAttachmentBytes(item: PromotedAttachmentPayload): Buffer {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(item.fullPath);
+  } catch {
+    throw new MangosteenError("not_found", `源附件文件缺失: ${item.meta.name}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new MangosteenError("invalid_input", `源附件不是普通文件: ${item.meta.name}`);
+  }
+  const bytes = fs.readFileSync(item.fullPath);
+  if (bytes.length !== item.meta.size) {
+    throw new MangosteenError("corrupt_record", `源附件大小校验失败: ${item.meta.name}`);
+  }
+  const actualSha = createHash("sha256").update(bytes).digest("hex");
+  if (actualSha !== item.meta.sha256) {
+    throw new MangosteenError("corrupt_record", `源附件完整性校验失败: ${item.meta.name}`);
+  }
+  return bytes;
+}
+
+/**
+ * Extracts plan, compacted summary, handoff archive, and verified attachment paths
+ * from a general conversation so it can be promoted either locally or over a node tunnel.
+ */
+export function prepareGeneralTaskPromoteBundle(input: {
+  sourceRoot: string;
+  sourceTaskId: string;
+  title?: string;
+}): GeneralTaskPromoteBundle {
+  const sourceBase = canonicalRoot(input.sourceRoot);
+  if (!isGeneralWorkspace(sourceBase)) {
+    throw new MangosteenError("invalid_input", "仅支持从通用会话转入项目");
+  }
+  const sourceTask = readTaskState(sourceBase, input.sourceTaskId);
+  const sourcePlan = readTaskPlanMarkdown(sourceBase, input.sourceTaskId);
+  const { selected: sourceAttachments, skippedCount: skippedAttachmentsCount } =
+    collectExistingSourceAttachments(sourceBase, sourceTask);
+  const sourceDir = taskAttachmentsDir(sourceBase, sourceTask.id);
+  const attachments: PromotedAttachmentPayload[] = sourceAttachments.map((meta) => ({
+    meta,
+    fullPath: path.join(sourceDir, attachmentFileName(meta)),
+  }));
+
+  const hasDiscussion = sourceTask.messages.length > 0 || Boolean(sourceTask.compactedSummary?.trim());
+  let compactedSummary: string | null = null;
+  let handoffMarkdown: string | null = null;
+  if (hasDiscussion) {
+    const compacted = buildDeterministicCompaction({
+      projectRoot: sourceBase,
+      task: sourceTask,
+    });
+    compactedSummary = `Inherited from general conversation "${sourceTask.title}" (${sourceTask.id}):\n\n${compacted.summary}`;
+    try {
+      handoffMarkdown = buildLivingHandoffMarkdown({
+        projectRoot: sourceBase,
+        task: sourceTask,
+      });
+    } catch {
+      handoffMarkdown = null;
+    }
+  }
+
+  const copiedPlan = Boolean(sourcePlan && sourcePlan.trim().length > 0);
+  const carryParts: string[] = [];
+  if (copiedPlan) carryParts.push("含方案文档 plan.md");
+  if (attachments.length > 0) carryParts.push(`${attachments.length} 个附件`);
+  if (skippedAttachmentsCount > 0) carryParts.push(`跳过 ${skippedAttachmentsCount} 个超出大小预算的较早附件`);
+  if (compactedSummary) carryParts.push("讨论交接摘要");
+  const detailNote = carryParts.length > 0 ? `（${carryParts.join(" · ")}）` : "";
+  const systemNotice = `已从通用会话「${sourceTask.title}」转入本项目${detailNote}。继续发送消息即可基于前序讨论开始工作。`;
+
+  return {
+    sourceTask,
+    title: input.title?.trim() || sourceTask.title,
+    planMarkdown: copiedPlan ? sourcePlan : null,
+    compactedSummary,
+    handoffMarkdown,
+    attachments,
+    skippedAttachmentsCount,
+    systemNotice,
+  };
+}
+
+/**
+ * Materializes a promoted general-conversation bundle inside a target project root.
+ * Used on remote execution nodes (receiving uploaded stagedAttachmentIds over tunnel).
+ */
+export async function importPromotedTaskIntoProject(
+  input: ImportPromotedTaskInput,
+): Promise<PromoteGeneralTaskResult> {
+  const targetBase = canonicalRoot(input.targetRoot);
+  if (isGeneralWorkspace(targetBase)) {
+    throw new MangosteenError("invalid_input", "目标项目不能是内置通用会话空间");
+  }
+  const stagedIds = input.stagedAttachmentIds ?? [];
+  if (stagedIds.length > 0) {
+    // Validate staged attachments BEFORE initializing or creating any task/worktree.
+    validateStagedAttachmentIds(stagedIds);
+  }
+  if (!isProjectInitialized(targetBase)) {
+    await initProject(targetBase, { privacyMode: "local" });
+  }
+  const useWorktree = input.useWorktree !== false;
+  const created = await createTask(targetBase, {
+    title: input.title.trim() || "转入任务",
+    mode: "auto",
+    worktree: { enabled: useWorktree },
+  });
+
+  try {
+    if (useWorktree) {
+      await createTaskWorktree(targetBase, created.id).catch(() => {});
+    }
+
+    let copiedPlan = false;
+    if (input.planMarkdown && input.planMarkdown.trim().length > 0) {
+      await saveTaskPlan(targetBase, created.id, input.planMarkdown);
+      copiedPlan = true;
+    }
+
+    let claimedAttachments: AttachmentMeta[] = [];
+    if (stagedIds.length > 0) {
+      const rawClaimed = await claimTaskAttachments(targetBase, created.id, stagedIds);
+      const overrideById = new Map<string, PromotedAttachmentMetadataOverride>();
+      for (const meta of input.attachmentMetadata ?? []) {
+        if (meta && typeof meta.stagedId === "string") {
+          overrideById.set(meta.stagedId, meta);
+        }
+      }
+      claimedAttachments = rawClaimed.map((att) => {
+        const override = overrideById.get(att.id);
+        if (!override) return att;
+        const caption = normalizeAttachmentCaption(override.caption);
+        return {
+          ...att,
+          ...(override.source === "user" || override.source === "assistant" ? { source: override.source } : {}),
+          ...(caption ? { caption } : {}),
+        };
+      });
+    }
+
+    if (input.handoffMarkdown && input.handoffMarkdown.trim().length > 0) {
+      try {
+        atomicWriteFile(taskHandoffPath(targetBase, created.id), input.handoffMarkdown);
+      } catch {
+        // Best-effort handoff write.
+      }
+    }
+
+    const seededSummary = input.compactedSummary?.trim() || null;
+    if (seededSummary || claimedAttachments.length > 0) {
+      await mutateTask(targetBase, created.id, undefined, (current) => ({
+        state: {
+          ...current,
+          ...(seededSummary ? { compactedSummary: seededSummary } : {}),
+          ...(claimedAttachments.length > 0 ? { attachments: claimedAttachments } : {}),
+        },
+      }));
+    }
+
+    if (input.systemNotice?.trim()) {
+      await appendTaskMessage(targetBase, created.id, {
+        role: "system",
+        text: input.systemNotice.trim(),
+      });
+    }
+
+    const finalTask = readTaskState(targetBase, created.id);
+    return {
+      task: finalTask,
+      copiedPlan,
+      copiedAttachmentsCount: claimedAttachments.length,
+      hasSummary: Boolean(seededSummary),
+    };
+  } catch (err) {
+    await cleanupTaskWorktree(targetBase, created.id, { force: true, deleteBranch: true }).catch(() => {});
+    await deleteTask(targetBase, created.id).catch(() => {});
+    throw err;
+  }
+}
+
 /**
  * Promotes a general (non-project) conversation into a new task inside a target
  * project, carrying over plan.md, verified attachments, and a compacted handoff
@@ -100,10 +331,11 @@ export async function promoteGeneralTaskToProject(
     throw new MangosteenError("invalid_input", "目标项目不能是内置通用会话空间");
   }
 
-  const sourceTask = readTaskState(sourceBase, input.sourceTaskId);
-  const sourcePlan = readTaskPlanMarkdown(sourceBase, input.sourceTaskId);
-  const { selected: sourceAttachments, skippedCount: skippedAttachmentsCount } =
-    collectExistingSourceAttachments(sourceBase, sourceTask);
+  const bundle = prepareGeneralTaskPromoteBundle({
+    sourceRoot: sourceBase,
+    sourceTaskId: input.sourceTaskId,
+    title: input.title,
+  });
 
   if (!isProjectInitialized(targetBase)) {
     await initProject(targetBase, { privacyMode: "local" });
@@ -111,7 +343,7 @@ export async function promoteGeneralTaskToProject(
 
   const useWorktree = input.useWorktree !== false;
   const created = await createTask(targetBase, {
-    title: input.title?.trim() || sourceTask.title,
+    title: bundle.title,
     mode: "auto",
     worktree: { enabled: useWorktree },
   });
@@ -121,58 +353,41 @@ export async function promoteGeneralTaskToProject(
   }
 
   let copiedPlan = false;
-  if (sourcePlan && sourcePlan.trim().length > 0) {
-    await saveTaskPlan(targetBase, created.id, sourcePlan);
+  if (bundle.planMarkdown) {
+    await saveTaskPlan(targetBase, created.id, bundle.planMarkdown);
     copiedPlan = true;
   }
 
   let copiedAttachments: AttachmentMeta[] = [];
-  if (sourceAttachments.length > 0) {
+  if (bundle.attachments.length > 0) {
     copiedAttachments = copyAttachments(
-      taskAttachmentsDir(sourceBase, sourceTask.id),
-      sourceAttachments,
+      taskAttachmentsDir(sourceBase, bundle.sourceTask.id),
+      bundle.attachments.map((item) => item.meta),
       taskAttachmentsDir(targetBase, created.id),
     );
   }
 
-  const hasDiscussion = sourceTask.messages.length > 0 || Boolean(sourceTask.compactedSummary?.trim());
-  let seededSummary: string | null = null;
-  if (hasDiscussion) {
-    const compacted = buildDeterministicCompaction({
-      projectRoot: sourceBase,
-      task: sourceTask,
-    });
-    seededSummary = `Inherited from general conversation "${sourceTask.title}" (${sourceTask.id}):\n\n${compacted.summary}`;
+  if (bundle.handoffMarkdown) {
     try {
-      const handoffMd = buildLivingHandoffMarkdown({
-        projectRoot: sourceBase,
-        task: sourceTask,
-      });
-      atomicWriteFile(taskHandoffPath(targetBase, created.id), handoffMd);
+      atomicWriteFile(taskHandoffPath(targetBase, created.id), bundle.handoffMarkdown);
     } catch {
       // Handoff write is best-effort.
     }
   }
 
-  if (seededSummary || copiedAttachments.length > 0) {
+  if (bundle.compactedSummary || copiedAttachments.length > 0) {
     await mutateTask(targetBase, created.id, undefined, (current) => ({
       state: {
         ...current,
-        ...(seededSummary ? { compactedSummary: seededSummary } : {}),
+        ...(bundle.compactedSummary ? { compactedSummary: bundle.compactedSummary } : {}),
         ...(copiedAttachments.length > 0 ? { attachments: copiedAttachments } : {}),
       },
     }));
   }
 
-  const carryParts: string[] = [];
-  if (copiedPlan) carryParts.push("含方案文档 plan.md");
-  if (copiedAttachments.length > 0) carryParts.push(`${copiedAttachments.length} 个附件`);
-  if (skippedAttachmentsCount > 0) carryParts.push(`跳过 ${skippedAttachmentsCount} 个超出大小预算的较早附件`);
-  if (seededSummary) carryParts.push("讨论交接摘要");
-  const detailNote = carryParts.length > 0 ? `（${carryParts.join(" · ")}）` : "";
   await appendTaskMessage(targetBase, created.id, {
     role: "system",
-    text: `已从通用会话「${sourceTask.title}」转入本项目${detailNote}。继续发送消息即可基于前序讨论开始工作。`,
+    text: bundle.systemNotice,
   });
 
   const finalTask = readTaskState(targetBase, created.id);
@@ -180,6 +395,6 @@ export async function promoteGeneralTaskToProject(
     task: finalTask,
     copiedPlan,
     copiedAttachmentsCount: copiedAttachments.length,
-    hasSummary: Boolean(seededSummary),
+    hasSummary: Boolean(bundle.compactedSummary),
   };
 }

@@ -229,4 +229,126 @@ describe("Feishu ChannelController multi-node dispatch", () => {
     expect(calls[1]?.method).toBe("POST");
     expect(calls[1]?.path).toBe("/api/tasks/task-abc123/stop?project=demo-11223344");
   });
+
+  test("preserves per-node model overrides independently when switching between local and remote nodes", async () => {
+    const dispatchedOverrides: Array<{ nodeId: string; override?: unknown }> = [];
+    const store = createChannelStore(null);
+    const localWs: ChannelWorkspace = { id: "__general__", name: "通用会话", root: "/tmp/general", nodeId: "local", online: true };
+    const remoteWs: ChannelWorkspace = { id: "wsl::app-1", name: "app", root: "/home/wsl/app", nodeId: "wsl", nodeName: "WSL", online: true };
+
+    const controller = createChannelController({
+      general: localWs,
+      projects: () => [remoteWs],
+      store,
+      executor: {
+        subscribe: () => () => {},
+        dispatchTaskTurn: async () => ({ kind: "dispatched" }) as never,
+        getRuntimeSignalsForRoot: () => new Map(),
+        cancelTaskRun: async () => false,
+        listPendingElicitations: () => [],
+        resolveElicitation: () => ({}) as never,
+      },
+      backend: {
+        async listTasks(ws) {
+          return [{
+            id: ws.nodeId === "wsl" ? "task-wslm1001" : "task-localm01",
+            title: ws.nodeId === "wsl" ? "WSL 远端任务标题" : "本机任务标题",
+            status: "open",
+            derivedStatus: "idle",
+            isRunning: false,
+            updatedAt: Date.now(),
+          } as never];
+        },
+        async readTask(ws, taskId) {
+          return {
+            id: taskId,
+            title: ws.nodeId === "wsl" ? "WSL 远端任务标题" : "本机任务标题",
+            status: "open",
+            mode: "auto",
+            messages: [],
+            queuedTurns: [],
+          } as never;
+        },
+        async createTask(ws) {
+          return { id: ws.nodeId === "wsl" ? "task-wslm1001" : "task-localm01" };
+        },
+        async dispatchTaskTurn(ws, _taskId, input) {
+          dispatchedOverrides.push({ nodeId: ws.nodeId ?? "local", override: input.runnerOverride });
+          return { kind: "dispatched" };
+        },
+        async cancelTaskRun() {
+          return false;
+        },
+        async listPendingElicitations() {
+          return [];
+        },
+        async resolveElicitation() {},
+        listModelsForNode(nodeId) {
+          if (nodeId === "wsl") {
+            return [{ harness: "opencode", harnessLabel: "OpenCode", model: "wsl-only-model", label: "WSL Model" }];
+          }
+          return [{ harness: "codex", harnessLabel: "Codex", model: "local-only-model", label: "Local Model" }];
+        },
+        getNodeDisplayName: (nodeId) => (nodeId === "wsl" ? "WSL" : "本机"),
+        subscribe: () => () => {},
+      },
+      async send() {
+        return `m-${Date.now()}`;
+      },
+      onTaskUpdated() {},
+    });
+
+    // Select local model on local focus
+    await controller.accept({ messageId: "n1", text: "/model local-only-model" });
+    await controller.accept({ messageId: "n2", text: "本机测试" });
+    expect(dispatchedOverrides[0]).toEqual({
+      nodeId: "local",
+      override: { harness: "codex", model: "local-only-model" },
+    });
+
+    // Switch to remote WSL project & select WSL model
+    await controller.accept({ messageId: "n3", text: "/new wsl::app-1 WSL 测试" });
+    expect(store.state.focusTitle).toBe("WSL 远端任务标题");
+    await controller.accept({ messageId: "n4", text: "/model wsl-only-model" });
+    await controller.accept({ messageId: "n5", text: "继续 WSL" });
+    expect(dispatchedOverrides.at(-1)).toEqual({
+      nodeId: "wsl",
+      override: { harness: "opencode", model: "wsl-only-model" },
+    });
+
+    // Switch back to local task — local model override MUST still be preserved!
+    await controller.handleCardAction({ action: "use_task", projectId: "__general__", taskId: "task-localm01", origin: "status" });
+    await controller.accept({ messageId: "n6", text: "回到本机继续" });
+    expect(dispatchedOverrides.at(-1)).toEqual({
+      nodeId: "local",
+      override: { harness: "codex", model: "local-only-model" },
+    });
+
+    // Clicking an old WSL model card while focused on local must only modify WSL, NOT local!
+    const oldWslReset = await controller.handleCardAction({ action: "reset_model", nodeId: "wsl" });
+    expect(oldWslReset.toast.type).toBe("success");
+    expect(store.getRunnerOverride("wsl")).toBeNull();
+    expect(store.getRunnerOverride("local")).toEqual({ harness: "codex", model: "local-only-model" });
+
+    controller.stop();
+  });
+
+  test("migrates legacy runnerOverride to persisted remote focus node rather than local", async () => {
+    const { parseChannelState } = await import("../../src/hub/channels/channel_store.ts");
+    const migrated = parseChannelState({
+      version: 1,
+      focus: { root: "/home/wsl/app", taskId: "task-wslm01", nodeId: "wsl" },
+      focusAt: Date.now(),
+      pendingProjectId: null,
+      runnerOverride: { harness: "opencode", model: "wsl-only-model" },
+      taskList: [],
+      projectList: [],
+      messages: {},
+      seen: {},
+      tracked: {},
+    });
+    expect(migrated.runnerOverridesByNode?.wsl).toEqual({ harness: "opencode", model: "wsl-only-model" });
+    expect(migrated.runnerOverridesByNode?.local).toBeUndefined();
+    expect(migrated.runnerOverride).toBeNull();
+  });
 });

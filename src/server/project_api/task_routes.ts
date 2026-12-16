@@ -36,6 +36,7 @@ import {
 import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteFile } from "../../core/fs.ts";
 import { buildLivingHandoffMarkdown } from "../../hub/context_brief.ts";
+import { importPromotedTaskIntoProject } from "../../hub/promote.ts";
 import type {
   ModelTarget,
   TaskFileMention,
@@ -122,6 +123,72 @@ export async function handleTaskRoutes(
     const detail = getTask(base, created.id, { runtime });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId: created.id });
     return jsonResponse({ detail, dispatch: dispatchResult }, 201);
+  }
+
+  if (method === "POST" && pathname === "/api/tasks/import-promoted") {
+    const body = await readBody<{
+      title?: string;
+      useWorktree?: boolean;
+      planMarkdown?: string | null;
+      compactedSummary?: string | null;
+      handoffMarkdown?: string | null;
+      stagedAttachmentIds?: string[];
+      attachmentMetadata?: Array<{ stagedId: string; source?: "user" | "assistant"; caption?: string }>;
+      systemNotice?: string;
+      initialPrompt?: string;
+      runnerOverride?: ModelTarget;
+    }>(req);
+
+    const attachmentMetadata = Array.isArray(body.attachmentMetadata)
+      ? body.attachmentMetadata.filter(
+          (item): item is { stagedId: string; source?: "user" | "assistant"; caption?: string } =>
+            Boolean(item && typeof item === "object" && typeof item.stagedId === "string"),
+        )
+      : undefined;
+
+    const promoted = await importPromotedTaskIntoProject({
+      targetRoot: base,
+      title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : "转入任务",
+      useWorktree: body.useWorktree,
+      planMarkdown: typeof body.planMarkdown === "string" ? body.planMarkdown : null,
+      compactedSummary: typeof body.compactedSummary === "string" ? body.compactedSummary : null,
+      handoffMarkdown: typeof body.handoffMarkdown === "string" ? body.handoffMarkdown : null,
+      stagedAttachmentIds: readStringArray(body.stagedAttachmentIds, 12),
+      attachmentMetadata,
+      systemNotice: typeof body.systemNotice === "string" ? body.systemNotice : undefined,
+    });
+    ctx.ensureWatcherFor?.(base);
+
+    let dispatchResult = null;
+    let dispatchError: string | null = null;
+    if (typeof body.initialPrompt === "string" && body.initialPrompt.trim()) {
+      try {
+        dispatchResult = await ctx.executor.dispatchTaskTurn(base, promoted.task.id, {
+          text: body.initialPrompt.trim(),
+          mode: "auto",
+          runnerOverride: body.runnerOverride,
+          dispatch: "send",
+        });
+      } catch (err) {
+        dispatchError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const runtime = ctx.executor.getRuntimeSignalsForRoot(base).get(promoted.task.id);
+    const detail = getTask(base, promoted.task.id, { runtime });
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId: promoted.task.id });
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    return jsonResponse(
+      {
+        detail,
+        copiedPlan: promoted.copiedPlan,
+        copiedAttachmentsCount: promoted.copiedAttachmentsCount,
+        hasSummary: promoted.hasSummary,
+        dispatch: dispatchResult,
+        ...(dispatchError ? { dispatchError } : {}),
+      },
+      201,
+    );
   }
 
   // Item routes: /api/tasks/:id[/...]
@@ -369,6 +436,18 @@ export async function handleTaskRoutes(
   // Close / Reopen / Delete with Level 2 clean/dirty Worktree protection
   if (method === "POST" && sub === "close") {
     const body = await readBody<{ discardWorktree?: boolean }>(req);
+    if (body.discardWorktree === undefined) {
+      const check = await cleanupTaskWorktree(base, taskId, { dryRun: true });
+      if (check.hadUnsavedWork) {
+        return jsonResponse(
+          {
+            needsWorktreeDecision: true,
+            message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘",
+          },
+          409,
+        );
+      }
+    }
     await ctx.executor.cancelTaskRun(base, taskId);
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     const cleanup = await cleanupTaskWorktree(base, taskId, {
@@ -378,7 +457,6 @@ export async function handleTaskRoutes(
     if (cleanup.cleaned) {
       ctx.terminalManager?.closeByTask(base, taskId);
     }
-    // If worktree had unsaved changes and user hasn't explicitly chosen discard or keep:
     if (cleanup.hadUnsavedWork && body.discardWorktree === undefined) {
       return jsonResponse(
         {

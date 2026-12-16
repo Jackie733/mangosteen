@@ -2,8 +2,11 @@ import type { ElicitationField } from "../../core/types.ts";
 import type {
   AttentionCardPayload,
   ChannelCardPayload,
+  CloseConfirmCardPayload,
+  DiffCardPayload,
   ElicitationCardPayload,
   ModelsCardPayload,
+  ProgressCardPayload,
   ProjectsCardPayload,
   ResultCardPayload,
   StatusCardPayload,
@@ -50,6 +53,28 @@ function button(
     ...(opts.width ? { width: opts.width } : {}),
     ...(opts.disabled ? { disabled: true } : {}),
     behaviors: [{ type: "callback", value }],
+  };
+}
+
+function linkButton(
+  label: string,
+  url: string,
+  opts: { type?: "default" | "primary"; size?: "small" | "medium" } = {},
+): Record<string, unknown> {
+  return {
+    tag: "button",
+    text: { tag: "plain_text", content: shorten(label, 40) },
+    type: opts.type ?? "default",
+    size: opts.size ?? "small",
+    behaviors: [
+      {
+        type: "open_url",
+        default_url: url,
+        pc_url: url,
+        ios_url: url,
+        android_url: url,
+      },
+    ],
   };
 }
 
@@ -184,7 +209,7 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
       elements.push(splitRow(selected ? `★ ${display}` : display, [
         button(
           selected ? "当前" : "选择",
-          { action: "select_model", harness: item.harness, model: item.model },
+          { action: "select_model", harness: item.harness, model: item.model, ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
           { type: selected ? "default" : "primary", disabled: selected },
         ),
       ]));
@@ -203,7 +228,7 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
       efforts.slice(0, 5).map((effort) =>
         button(
           effort,
-          { action: "select_effort", effort },
+          { action: "select_effort", effort, ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
           { type: activeEffort === effort ? "primary" : "default", disabled: activeEffort === effort },
         ),
       ),
@@ -212,15 +237,16 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
 
   elements.push(hr());
   elements.push(buttonRow([
-    button("恢复自动路由", { action: "reset_model" }, { type: "default", disabled: !current }),
+    button("恢复自动路由", { action: "reset_model", ...(card.nodeId ? { nodeId: card.nodeId } : {}) }, { type: "default", disabled: !current }),
   ]));
 
+  const subtitlePrefix = card.nodeName ? `[${shorten(card.nodeName, 14)}] ` : "";
   return {
     schema: "2.0",
     config: { update_multi: true },
     header: {
       title: { tag: "plain_text", content: "切换模型" },
-      subtitle: { tag: "plain_text", content: `当前：${shorten(currentLabel, 48)}` },
+      subtitle: { tag: "plain_text", content: `${subtitlePrefix}当前：${shorten(currentLabel, 44)}` },
       template: "blue",
     },
     body: { elements },
@@ -247,6 +273,9 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
   }
   actions.push(button("切换模型", { action: "open_models" }, { type: "default" }));
   actions.push(button("刷新", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+  if (card.openUrl) {
+    actions.push(linkButton("在 MGS 打开", card.openUrl));
+  }
   elements.push(hr());
   elements.push(buttonRow(actions));
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
@@ -332,6 +361,7 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
           runId: item.runId,
           elicitationId: item.elicitationId,
         }, { type: "default" }),
+        ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
       ]));
     } else {
       const options = buttonField.options ?? [];
@@ -357,6 +387,7 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
           runId: item.runId,
           elicitationId: item.elicitationId,
         }, { type: "default" }),
+        ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
       ]));
       if (buttonField.customFieldKey) {
         elements.push(markdown("<font color='grey'>如需自定义回答，可直接「引用本卡片」输入文本。</font>"));
@@ -385,6 +416,7 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
         runId: item.runId,
         elicitationId: item.elicitationId,
       }, { type: "default" }),
+      ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
     ]));
   }
 
@@ -404,12 +436,14 @@ function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
   const elements: Record<string, unknown>[] = [];
   if (card.body) elements.push(markdown(truncateBody(card.body, 1500)));
   elements.push(hr());
-  elements.push(buttonRow([
+  const actions: Record<string, unknown>[] = [
     card.isFocus
       ? button("已是当前任务", { action: "noop" }, { type: "default", disabled: true })
       : button("切换到此任务", { action: "use_task", taskId: card.taskId, projectId: card.projectId, origin: "attention" }, { type: "primary" }),
     button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
-  ]));
+  ];
+  if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+  elements.push(buttonRow(actions));
   const template = card.kind === "ready_to_deliver" || card.kind === "pr_ready"
     ? "green"
     : card.kind === "review_block" || card.kind === "pr_failed"
@@ -434,6 +468,23 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
     card.modelLabel ? shorten(card.modelLabel, 24) : null,
   ].filter(Boolean).join(" · ");
   const title = card.status === "succeeded" ? "回复完成" : card.status === "failed" ? "运行失败" : "运行已停止";
+  const elements: Record<string, unknown>[] = [markdown(truncateBody(card.body))];
+  for (const image of card.images ?? []) {
+    elements.push({
+      tag: "img",
+      img_key: image.imageKey,
+      alt: { tag: "plain_text", content: shorten(image.caption || "AI 生成图片", 60) },
+      mode: "fit_horizontal",
+      preview: true,
+    });
+  }
+  const actions: Record<string, unknown>[] = [
+    button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    button("切换模型", { action: "open_models" }, { type: "default" }),
+    button("新会话", { action: "new_chat" }, { type: "default" }),
+  ];
+  if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+  elements.push(hr(), buttonRow(actions));
   return {
     schema: "2.0",
     config: { update_multi: true },
@@ -442,17 +493,107 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
       subtitle: { tag: "plain_text", content: subtitle },
       template,
     },
-    body: {
-      elements: [
-        markdown(truncateBody(card.body)),
-        hr(),
-        buttonRow([
-          button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
-          button("切换模型", { action: "open_models" }, { type: "default" }),
-          button("新会话", { action: "new_chat" }, { type: "default" }),
-        ]),
-      ],
+    body: { elements },
+  };
+}
+
+function buildProgressCard(card: ProgressCardPayload): FeishuCardJson {
+  const isRunning = card.phase === "running";
+  const template = isRunning ? "wathet" : card.phase === "succeeded" ? "green" : card.phase === "failed" ? "red" : "grey";
+  const title = isRunning ? "正在处理" : card.phase === "succeeded" ? "本轮已结束" : card.phase === "failed" ? "运行失败" : "运行已停止";
+  const metaParts = [
+    typeof card.toolCount === "number" && card.toolCount > 0 ? `工具调用 ${card.toolCount} 次` : null,
+    typeof card.elapsedSec === "number" && card.elapsedSec > 0 ? `耗时 ${card.elapsedSec}s` : null,
+    card.modelLabel ? shorten(card.modelLabel, 24) : null,
+  ].filter(Boolean);
+  const lines = [
+    card.note ? `<font color='grey'>${card.note}</font>` : null,
+    card.stageText,
+    metaParts.length > 0 ? `<font color='grey'>${metaParts.join(" · ")}</font>` : null,
+  ].filter(Boolean);
+  const elements: Record<string, unknown>[] = [markdown(lines.join("\n"))];
+  const actions: Record<string, unknown>[] = [];
+  if (isRunning) {
+    actions.push(button("停止运行", { action: "stop_task", taskId: card.taskId, projectId: card.projectId, origin: "status" }, { type: "danger" }));
+  }
+  if (card.openUrl) {
+    actions.push(linkButton("在 MGS 打开", card.openUrl));
+  }
+  if (actions.length > 0) {
+    elements.push(hr(), buttonRow(actions));
+  }
+  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: title },
+      subtitle: { tag: "plain_text", content: subtitle },
+      template,
     },
+    body: { elements },
+  };
+}
+
+function buildDiffCard(card: DiffCardPayload): FeishuCardJson {
+  const summaryLines = [
+    card.branch ? `**分支**：\`${card.branch}\`${card.baseBranch ? ` ← \`${card.baseBranch}\`` : ""}` : null,
+    `**变更统计**：${card.filesChanged} 个文件 · <font color='green'>+${card.additions}</font> <font color='red'>-${card.deletions}</font>`,
+  ].filter(Boolean);
+  const elements: Record<string, unknown>[] = [markdown(summaryLines.join("\n"))];
+  if (card.files.length === 0) {
+    elements.push(markdown("<font color='grey'>当前工作区暂无代码变更。</font>"));
+  } else {
+    const fileLines = card.files.map(
+      (f) => `- \`${f.status || "M"}\` ${shorten(f.path, 52)} <font color='green'>+${f.additions}</font> <font color='red'>-${f.deletions}</font>`,
+    );
+    if (card.truncatedCount && card.truncatedCount > 0) {
+      fileLines.push(`<font color='grey'>… 另有 ${card.truncatedCount} 个变更文件，请在 MGS 查看完整 Diff</font>`);
+    }
+    elements.push(hr(), markdown(fileLines.join("\n")));
+  }
+  const actions: Record<string, unknown>[] = [
+    button("刷新 Diff", { action: "refresh_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+  ];
+  if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+  elements.push(hr(), buttonRow(actions));
+  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: "代码变更摘要" },
+      subtitle: { tag: "plain_text", content: subtitle },
+      template: card.filesChanged > 0 ? "blue" : "grey",
+    },
+    body: { elements },
+  };
+}
+
+function buildCloseConfirmCard(card: CloseConfirmCardPayload): FeishuCardJson {
+  const elements: Record<string, unknown>[] = [markdown(card.message)];
+  if (card.resolvedSummary) {
+    elements.push(hr(), markdown(card.resolvedSummary));
+  } else {
+    const actions: Record<string, unknown>[] = [
+      button("保留 Worktree 并关闭", { action: "close_task", taskId: card.taskId, projectId: card.projectId, discardWorktree: "false" }, { type: "primary" }),
+      button("丢弃改动并关闭", { action: "close_task", taskId: card.taskId, projectId: card.projectId, discardWorktree: "true" }, { type: "danger" }),
+      button("取消", { action: "cancel_close", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    ];
+    if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+    elements.push(hr(), buttonRow(actions));
+  }
+  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: card.resolvedSummary ? "关闭任务" : "确认关闭任务" },
+      subtitle: { tag: "plain_text", content: subtitle },
+      template: card.resolvedSummary ? "grey" : "orange",
+    },
+    body: { elements },
   };
 }
 
@@ -472,5 +613,11 @@ export function renderFeishuCard(card: ChannelCardPayload): FeishuCardJson {
       return buildAttentionCard(card);
     case "result":
       return buildResultCard(card);
+    case "progress":
+      return buildProgressCard(card);
+    case "diff":
+      return buildDiffCard(card);
+    case "close_confirm":
+      return buildCloseConfirmCard(card);
   }
 }

@@ -70,19 +70,20 @@ export function PromoteTaskDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, detail.state.id]);
 
-  // Keep selected project valid on Hub refreshes without resetting user form edits.
+  // Preserve user's explicit selection even if its node disconnects; only initialize or recover when removed.
   useEffect(() => {
     if (!open) return;
     setTargetProjectId((prev) => {
       if (prev && projects.some((p) => p.id === prev)) return prev;
-      return projects[0]?.id ?? "";
+      return (projects.find((p) => p.nodeOnline !== false) ?? projects[0])?.id ?? "";
     });
   }, [open, projects]);
 
   const selectedProject = useMemo(
-    () => projects.find((p) => p.id === targetProjectId) ?? projects[0] ?? null,
+    () => projects.find((p) => p.id === targetProjectId) ?? null,
     [projects, targetProjectId],
   );
+  const selectedOffline = selectedProject?.nodeOnline === false;
 
   useEffect(() => {
     if (!selectedProject) return;
@@ -175,32 +176,49 @@ export function PromoteTaskDialog({
                 <div className="flex max-h-44 flex-col gap-2 overflow-y-auto pr-1">
                   {projects.map((proj) => {
                     const active = selectedProject?.id === proj.id;
+                    const offline = proj.nodeOnline === false;
+                    const isRemote = Boolean(proj.nodeId && proj.nodeId !== "local");
                     const Icon = proj.isGitRepo ? FolderGit2 : Folder;
                     return (
                       <button
                         key={proj.id}
                         type="button"
+                        disabled={offline}
                         data-testid={`promote-project-option-${proj.id}`}
                         onClick={() => setTargetProjectId(proj.id)}
                         className={cn(
-                          "flex w-full cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                          active
-                            ? "border-brand bg-brand-soft text-foreground"
-                            : "border-border bg-background hover:bg-accent",
+                          "flex w-full items-center gap-3 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                          offline
+                            ? "cursor-not-allowed border-border bg-muted/40 opacity-55"
+                            : active
+                              ? "cursor-pointer border-brand bg-brand-soft text-foreground"
+                              : "cursor-pointer border-border bg-background hover:bg-accent",
                         )}
                       >
                         <Icon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium text-foreground">{proj.name}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-foreground">{proj.name}</span>
+                            {isRemote && (
+                              <Badge size="sm" variant={offline ? "outline" : "secondary"} className="shrink-0">
+                                {proj.nodeName || proj.nodeId}{offline ? " · 离线" : ""}
+                              </Badge>
+                            )}
+                          </div>
                           <div className="truncate font-mono text-xs text-muted-foreground" title={proj.root}>
                             {proj.root}
                           </div>
                         </div>
-                        {active && <Check aria-hidden="true" className="size-4 shrink-0 text-brand" />}
+                        {active && !offline && <Check aria-hidden="true" className="size-4 shrink-0 text-brand" />}
                       </button>
                     );
                   })}
                 </div>
+                {selectedOffline && (
+                  <p className="text-xs text-destructive-foreground" data-testid="promote-selected-offline-warning">
+                    所选项目所在设备当前离线，已保留当前选择；请等待重新上线或手动切换至其他在线项目。
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-col gap-2">
@@ -284,7 +302,7 @@ export function PromoteTaskDialog({
             <Button
               type="button"
               size="sm"
-              disabled={!selectedProject || submitting}
+              disabled={!selectedProject || selectedOffline || submitting}
               loading={submitting}
               data-testid="promote-submit-btn"
               onClick={() => void handleSubmit()}

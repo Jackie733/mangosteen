@@ -301,7 +301,7 @@ export interface FeishuChannelHandle {
 
 export async function startFeishuChannel(
   config: FeishuConfig,
-  deps: Omit<ChannelControllerDeps, "send" | "store" | "downloadResource"> & { store?: ChannelStore },
+  deps: Omit<ChannelControllerDeps, "send" | "store" | "downloadResource" | "updateMessage" | "uploadImage"> & { store?: ChannelStore },
   callbacks: FeishuConnectionCallbacks = {},
 ): Promise<FeishuChannelHandle> {
   const { Client, EventDispatcher, WSClient } = await import("@larksuiteoapi/node-sdk");
@@ -362,10 +362,66 @@ export async function startFeishuChannel(
     }
   }
 
+  let patchDisabled = false;
+
+  async function updateMessage(messageId: string, message: ChannelOutboundMessage): Promise<boolean> {
+    if (patchDisabled || !message.card) return false;
+    try {
+      const result = await client.im.v1.message.patch({
+        path: { message_id: messageId },
+        data: { content: JSON.stringify(renderFeishuCard(message.card)) },
+      });
+      if (result.code === 0) return true;
+      // 99991672 indicates missing im:message:update scope (permanent until app scope is updated).
+      if (result.code === 99991672) {
+        patchDisabled = true;
+        console.warn("[mangosteen] 飞书未开通 im:message:update 权限，已自动关闭原位进度卡片更新");
+      }
+      return false;
+    } catch (error) {
+      const code = (error as { response?: { data?: { code?: number } }; code?: number } | null)?.response?.data?.code
+        ?? (error as { code?: number } | null)?.code;
+      if (code === 99991672) {
+        patchDisabled = true;
+        console.warn("[mangosteen] 飞书未开通 im:message:update 权限，已自动关闭原位进度卡片更新");
+      }
+      return false;
+    }
+  }
+
+  let imageUploadDisabled = false;
+
+  async function uploadImage(bytes: Buffer, _name: string): Promise<string | undefined> {
+    if (imageUploadDisabled || bytes.byteLength === 0) return undefined;
+    try {
+      const result = await client.im.v1.image.create({
+        data: {
+          image_type: "message",
+          image: bytes,
+        },
+      });
+      const imageKey = (result as { image_key?: string; data?: { image_key?: string } } | null)?.image_key
+        ?? (result as { data?: { image_key?: string } } | null)?.data?.image_key;
+      return typeof imageKey === "string" && imageKey.trim() ? imageKey.trim() : undefined;
+    } catch (error) {
+      const code = (error as { response?: { data?: { code?: number } }; code?: number } | null)?.response?.data?.code
+        ?? (error as { code?: number } | null)?.code;
+      if (code === 99991672) {
+        imageUploadDisabled = true;
+        console.warn("[mangosteen] 飞书未开通 im:resource 权限，无法回传 AI 生成的图片附件");
+      } else {
+        console.warn("[mangosteen] 飞书图片上传失败");
+      }
+      return undefined;
+    }
+  }
+
   const controller = createChannelController({
     ...deps,
     store: deps.store ?? createChannelStore(feishuChannelStatePath()),
     send,
+    updateMessage,
+    uploadImage,
     downloadResource,
   });
 

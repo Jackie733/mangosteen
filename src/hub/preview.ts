@@ -565,6 +565,17 @@ export class PreviewManager {
     return stopped;
   }
 
+  isActivePort(port: number, taskId?: string): boolean {
+    if (!Number.isInteger(port) || port <= 0) return false;
+    for (const entry of this.entries.values()) {
+      if ((entry.state === "running" || entry.state === "starting") && entry.port === port && isPidAlive(entry.pid)) {
+        if (taskId && entry.taskId !== taskId) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
   stopAll(): void {
     for (const entry of Array.from(this.entries.values())) {
       this.stopPreview(entry.projectRoot, entry.taskId, "shutdown");

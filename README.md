@@ -36,9 +36,10 @@ Repository: [Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
    - **Heterogeneous Code Review**: trigger an independent reviewer model (`/review` or right panel); structured findings appear inline in the conversation stream with one-click fix actions.
    - **One-Click Delivery**: Squash merge to main, create/sync GitHub or Gitee PRs, sync latest main, or rollback to any WIP checkpoint.
 
-6. **Anywhere ADE: Resident Hub, LAN Auth & Precision Notifications**
+6. **Anywhere ADE: Resident Hub, Multi-Device Nodes & Precision Notifications**
    - Runs as a resident user service (`mgs open` / `mgs start`, default `127.0.0.1:4318`) with optional password-protected LAN access (`mgs service install --host 0.0.0.0`).
-   - **Precision Human-Attention Notifications**: background browser desktop notifications + outgoing **Webhooks** (Feishu / DingTalk / WeCom / Slack / Discord / generic JSON) with clickable deep links (`/?project=...&task=...`), firing only when human action is needed (elicitation prompts, exhausted auto-heal/failures, review `block` findings, or checks-green ready to deliver).
+   - **Multi-Device Primary Hub & Outbound Nodes (`mgs node`)**: one resident Primary Hub coordinates multiple remote machines (e.g., Windows WSL2, Linux boxes, secondary Macs) over a single outbound WebSocket tunnel with zero open ports on remote nodes — including per-node model visibility / CLI refresh / custom ACP agents, cross-node promotion from the General workspace, and Hub-side reverse-proxied remote Sandbox Previews (HTTP + WebSocket HMR).
+   - **Precision Human-Attention Notifications & Feishu Bot**: background browser desktop notifications, outgoing **Webhooks** (Feishu / DingTalk / WeCom / Slack / Discord / generic JSON), and a full bidirectional **Feishu private-chat bot** (focus-task model, interactive Card 2.0, `/model` per-node selection, `/diff`, `/close`, `/plan /review /check /compact` & `SKILL.md` passthrough, live in-place progress cards, bidirectional image/file attachments, and clickable task deep links).
 
 ---
 
@@ -72,7 +73,22 @@ bun run dev
 
 `bun run dev` starts the foreground Hub on `127.0.0.1:4318` with live UI asset rebuilds (`MANGOSTEEN_DEV_WEB=1`). Do not start a foreground Hub alongside a managed service Hub for the same installation.
 
-### 3. Typecheck & Tests
+### 3. Connecting Remote Execution Nodes (`mgs node`)
+
+To manage repositories and Agent CLIs on another machine (such as Windows WSL2) from your Primary Hub:
+
+1. Expose the Primary Hub on your LAN or Tailnet (`mgs service install --host 0.0.0.0`).
+2. In Web UI **Global Settings → Device Nodes**, create a node (e.g., `wsl`) and copy the one-time connect command:
+
+```sh
+mgs node connect http://<hub-host>:4318 --id wsl --token <one-time-token> --save-only
+mgs node install
+mgs node status
+```
+
+Remote nodes dial outbound over `/ws/node` (no inbound port required), automatically capture shell proxy variables on `mgs node install`, and support full task execution, PTY terminals, cross-node General-workspace promotion, and reverse-proxied Sandbox Previews. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for details.
+
+### 4. Typecheck & Tests
 
 ```sh
 bun run typecheck          # strict tsc --noEmit
