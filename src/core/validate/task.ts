@@ -75,6 +75,9 @@ export function validateReviewReport(raw: unknown): ReviewReport {
     (raw.reviewedCodeTreeHash !== null &&
       raw.reviewedCodeTreeHash !== undefined &&
       !isSafeText(raw.reviewedCodeTreeHash, 128)) ||
+    (raw.reviewedBaseBranchHead !== null &&
+      raw.reviewedBaseBranchHead !== undefined &&
+      !isSafeText(raw.reviewedBaseBranchHead, 128)) ||
     !isSafeInt(raw.reviewedAt, 0)
   ) {
     throw new MangosteenError("corrupt_record", "reviewReport 字段损坏");
@@ -119,6 +122,7 @@ export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
     !TOKEN_ID_RE.test(raw.id) ||
     !isSafeInt(raw.ranAt, 0) ||
     (raw.codeTreeHash !== null && !isSafeText(raw.codeTreeHash, 128)) ||
+    (raw.baseBranchHead !== undefined && raw.baseBranchHead !== null && !isSafeText(raw.baseBranchHead, 128)) ||
     typeof raw.allPassed !== "boolean" ||
     !Array.isArray(raw.results)
   ) {

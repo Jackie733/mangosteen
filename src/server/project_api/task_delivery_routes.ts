@@ -5,6 +5,7 @@ import {
   createTaskPr,
   getTask,
   getTaskDiff,
+  inspectTaskWorktree,
   isGeneralWorkspace,
   mergeTaskToMain,
   readProjectMeta,
@@ -51,12 +52,27 @@ export async function handleTaskDeliveryRoutes(
 
   if (method === "POST" && sub === "checks") {
     const body = await readBody<{ checkIds?: string[]; postSystemMessage?: boolean }>(req);
-    const snapshot = await runTaskChecks(base, taskId, {
-      checkIds: body.checkIds,
-      postSystemMessage: body.postSystemMessage === true,
-    });
+    const snapshot = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "当前任务正在运行，请等待当前运行结束后再执行检查",
+      () =>
+        runTaskChecks(base, taskId, {
+          checkIds: body.checkIds,
+          postSystemMessage: body.postSystemMessage === true,
+        }),
+    );
+    const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
-    return jsonResponse({ snapshot, detail: getTask(base, taskId) });
+    return jsonResponse({
+      snapshot,
+      detail: getTask(base, taskId, {
+        diffStats: inspection?.diffStats,
+        currentCodeTreeHash: inspection?.codeTreeHash ?? null,
+        behindCommits: inspection?.behindCommits ?? 0,
+        currentBaseBranchHead: inspection?.currentBaseBranchHead ?? null,
+      }),
+    });
   }
 
   const checkLogMatch = /^checks\/([A-Za-z0-9._-]+)\/log$/.exec(sub);
@@ -94,6 +110,16 @@ export async function handleTaskDeliveryRoutes(
       activeTaskIds: activeIds,
     });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    const siblingIdsToRefresh = new Set<string>();
+    for (const item of res.cascadeResults) {
+      if (item.taskId !== taskId) siblingIdsToRefresh.add(item.taskId);
+    }
+    for (const activeId of activeIds) {
+      if (activeId !== taskId) siblingIdsToRefresh.add(activeId);
+    }
+    for (const siblingId of siblingIdsToRefresh) {
+      ctx.broadcastUi({ type: "task.updated", root: base, taskId: siblingId });
+    }
     ctx.broadcastUi({ type: "project.updated", root: base });
     return jsonResponse({ ...res, detail: getTask(base, taskId) });
   }

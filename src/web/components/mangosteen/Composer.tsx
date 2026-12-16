@@ -215,9 +215,10 @@ export function Composer({
     && activeRun.capabilities?.steerMode && activeRun.capabilities.steerMode !== "none"
     // One-shot runs (e.g. delivery summarize) and read-only plan runs cannot
     // receive an auto-mode steer, and explicit slash commands always queue.
-    && activeRun.action === "turn"
+    && (activeRun.action === "turn" || activeRun.action === "heal")
     && !hasCoreSlashCommand(draft.text),
   );
+  const isCancelAndContinueSteer = activeRun?.capabilities?.steerMode === "cancel_and_continue";
 
   const { data: filesData } = useTaskFilesQuery(projectId, taskId, mentionQuery ?? "", mentionQuery !== null && Boolean(taskId));
   const mentionFiles = filesData?.files ?? [];
@@ -1140,11 +1141,17 @@ export function Composer({
                       variant="outline"
                       disabled={submitting || isRestagingAttachments}
                       data-testid="composer-steer-btn"
-                      title={isRestagingAttachments ? "正在恢复附件，请稍候…" : "立即插话引导 (Cmd/Ctrl+Enter)"}
+                      title={
+                        isRestagingAttachments
+                          ? "正在恢复附件，请稍候…"
+                          : isCancelAndContinueSteer
+                            ? "中止当前步骤并发送引导（ACP 引擎可能保留未完成改动，Cmd/Ctrl+Enter）"
+                            : "立即插话引导 (Cmd/Ctrl+Enter)"
+                      }
                       onClick={() => void submitMessage({ dispatch: "steer" })}
                     >
                       <CornerDownRight aria-hidden="true" className="size-3.5" />
-                      <span>插话</span>
+                      <span>{isCancelAndContinueSteer ? "中断并插话" : "插话"}</span>
                     </Button>
                   )}
                   <Button

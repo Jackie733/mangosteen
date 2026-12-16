@@ -47,6 +47,7 @@ import {
   commitTaskWipCheckpoint,
   inspectTaskWorktree,
   listTaskWipCheckpoints,
+  resolveBaseBranchTipAsync,
   resolveTaskCodeRoot,
 } from "./task_worktree.ts";
 import {
@@ -529,9 +530,25 @@ export interface TaskCheckStartInfo {
 
 export interface ReusableCheckResult {
   codeTreeHash: string;
+  /** Base branch tip commit hash captured when the agent ran this check (required for OCC-safe reuse). */
+  baseBranchHead?: string | null;
   durationMs: number;
   output: string;
   ranAt: number;
+}
+
+function canReuseVerifiedCheck(
+  reused: ReusableCheckResult | undefined,
+  currentTreeHash: string | null,
+  currentBaseBranchHead: string | null,
+): boolean {
+  if (!reused || !currentTreeHash || reused.codeTreeHash !== currentTreeHash) {
+    return false;
+  }
+  if (currentBaseBranchHead) {
+    return Boolean(reused.baseBranchHead && reused.baseBranchHead === currentBaseBranchHead);
+  }
+  return true;
 }
 
 export async function runTaskChecks(
@@ -582,144 +599,166 @@ export async function runTaskChecks(
   let commandsToExecute = await evaluateCommands();
   const failFast = projectMeta.checks?.failFast === true;
   const allowReuse = opts.onlyAutoCheck === true && !forceAllSelected && Boolean(opts.reusableResults && opts.reusableResults.size > 0);
-  const preSnap = allowReuse ? await observeGitSnapshot(codeRoot).catch(() => null) : null;
+  const [preSnap, preBaseBranchHead] = allowReuse
+    ? await Promise.all([
+        observeGitSnapshot(codeRoot).catch(() => null),
+        state.worktree.enabled ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch).catch(() => null) : Promise.resolve(null),
+      ])
+    : [null, null];
   const preHash = preSnap?.fingerprint ?? null;
   const hasCommandNeedingExec = commandsToExecute.some((item) => {
     if (item.skip) return false;
-    if (allowReuse && preHash) {
-      const reused = opts.reusableResults?.get(item.cmd.id);
-      if (reused && reused.codeTreeHash === preHash) return false;
+    if (allowReuse && canReuseVerifiedCheck(opts.reusableResults?.get(item.cmd.id), preHash, preBaseBranchHead)) {
+      return false;
     }
     return true;
   });
   let codeTreeHash: string | null = null;
+  let baseBranchHead: string | null = null;
 
-  const runSelectedCommands = async (refreshSnapshot: boolean) => {
-    if (refreshSnapshot) {
-      commandsToExecute = await evaluateCommands();
-    }
-    const gitSnap = await observeGitSnapshot(codeRoot);
-    codeTreeHash = gitSnap?.fingerprint ?? null;
-    let priorFailed = false;
+  const runSelectedCommands = async (refreshSnapshot: boolean) =>
+    withCodeRootLock(codeRoot, "read", { kind: "checks:run", taskId }, async () => {
+      if (refreshSnapshot) {
+        commandsToExecute = await evaluateCommands();
+      }
+      const [gitSnap, capturedBaseHead] = await Promise.all([
+        observeGitSnapshot(codeRoot),
+        state.worktree.enabled ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch) : Promise.resolve(null),
+      ]);
+      codeTreeHash = gitSnap?.fingerprint ?? null;
+      baseBranchHead = capturedBaseHead;
+      let priorFailed = false;
+      let executedAnyCommand = false;
 
-    for (const { cmd, skip } of commandsToExecute) {
-      const resultId = `${snapId}-${cmd.id}`;
-      const logRelPath = `checks/${resultId}.log`;
-      if (opts.signal?.aborted) {
-        const cancelText = "已手动停止检查";
-        atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${cancelText}\n`);
-        results.push({
-          id: resultId,
-          checkId: cmd.id,
-          name: cmd.name,
-          command: cmd.command,
-          passed: false,
-          outcome: "cancelled",
-          cancelled: true,
-          exitCode: null,
-          timedOut: false,
-          durationMs: 0,
-          outputPreview: cancelText,
-          logPath: logRelPath,
-          ranAt: Date.now(),
-        });
-        continue;
-      }
-      if (skip) {
-        const patterns = (cmd.matchPaths ?? []).map((p) => p.trim()).filter(Boolean);
-        const skipReason = "未命中触发路径";
-        const skipText = `已跳过：当前任务变更未涉及匹配路径（${patterns.join(", ")}）`;
-        atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${skipText}\n`);
-        results.push({
-          id: resultId,
-          checkId: cmd.id,
-          name: cmd.name,
-          command: cmd.command,
-          passed: true,
-          outcome: "skipped",
-          skipped: true,
-          skipReason,
-          exitCode: 0,
-          timedOut: false,
-          durationMs: 0,
-          outputPreview: skipText,
-          logPath: logRelPath,
-          ranAt: Date.now(),
-        });
-        continue;
-      }
-      if (failFast && priorFailed) {
-        const skipReason = "前置检查未通过";
-        const skipText = "已跳过：前置检查未通过（failFast 已短路后续检查）";
-        atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${skipText}\n`);
-        results.push({
-          id: resultId,
-          checkId: cmd.id,
-          name: cmd.name,
-          command: cmd.command,
-          passed: true,
-          outcome: "skipped",
-          skipped: true,
-          skipReason,
-          exitCode: 0,
-          timedOut: false,
-          durationMs: 0,
-          outputPreview: skipText,
-          logPath: logRelPath,
-          ranAt: Date.now(),
-        });
-        continue;
-      }
-      const reused = allowReuse && codeTreeHash ? opts.reusableResults?.get(cmd.id) : undefined;
-      if (reused && reused.codeTreeHash === codeTreeHash) {
-        const header = `[mangosteen] 复用本轮执行中在同一代码快照（${codeTreeHash.slice(0, 10)}）上通过的检查结果\n`;
-        const fullLog = reused.output ? `${header}\n${reused.output}` : header;
-        const sanitized = sanitizeOutput(fullLog, MAX_CHECK_LOG_BYTES).text;
+      for (const { cmd, skip } of commandsToExecute) {
+        const resultId = `${snapId}-${cmd.id}`;
+        const logRelPath = `checks/${resultId}.log`;
+        if (opts.signal?.aborted) {
+          const cancelText = "已手动停止检查";
+          atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${cancelText}\n`);
+          results.push({
+            id: resultId,
+            checkId: cmd.id,
+            name: cmd.name,
+            command: cmd.command,
+            passed: false,
+            outcome: "cancelled",
+            cancelled: true,
+            exitCode: null,
+            timedOut: false,
+            durationMs: 0,
+            outputPreview: cancelText,
+            logPath: logRelPath,
+            ranAt: Date.now(),
+          });
+          continue;
+        }
+        if (skip) {
+          const patterns = (cmd.matchPaths ?? []).map((p) => p.trim()).filter(Boolean);
+          const skipReason = "未命中触发路径";
+          const skipText = `已跳过：当前任务变更未涉及匹配路径（${patterns.join(", ")}）`;
+          atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${skipText}\n`);
+          results.push({
+            id: resultId,
+            checkId: cmd.id,
+            name: cmd.name,
+            command: cmd.command,
+            passed: true,
+            outcome: "skipped",
+            skipped: true,
+            skipReason,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 0,
+            outputPreview: skipText,
+            logPath: logRelPath,
+            ranAt: Date.now(),
+          });
+          continue;
+        }
+        if (failFast && priorFailed) {
+          const skipReason = "前置检查未通过";
+          const skipText = "已跳过：前置检查未通过（failFast 已短路后续检查）";
+          atomicWriteFile(path.join(checksDir, `${resultId}.log`), `${skipText}\n`);
+          results.push({
+            id: resultId,
+            checkId: cmd.id,
+            name: cmd.name,
+            command: cmd.command,
+            passed: true,
+            outcome: "skipped",
+            skipped: true,
+            skipReason,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: 0,
+            outputPreview: skipText,
+            logPath: logRelPath,
+            ranAt: Date.now(),
+          });
+          continue;
+        }
+        const reused = allowReuse ? opts.reusableResults?.get(cmd.id) : undefined;
+        if (canReuseVerifiedCheck(reused, codeTreeHash, baseBranchHead)) {
+          const matchedReused = reused!;
+          const header = `[mangosteen] 复用本轮执行中在同一代码快照（${codeTreeHash!.slice(0, 10)}）上通过的检查结果\n`;
+          const fullLog = matchedReused.output ? `${header}\n${matchedReused.output}` : header;
+          const sanitized = sanitizeOutput(fullLog, MAX_CHECK_LOG_BYTES).text;
+          atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
+          const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
+          results.push({
+            id: resultId,
+            checkId: cmd.id,
+            name: cmd.name,
+            command: cmd.command,
+            passed: true,
+            outcome: "passed",
+            reusedFromRun: true,
+            exitCode: 0,
+            timedOut: false,
+            durationMs: matchedReused.durationMs,
+            outputPreview: preview,
+            logPath: logRelPath,
+            ranAt: matchedReused.ranAt,
+          });
+          continue;
+        }
+        opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
+        executedAnyCommand = true;
+        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
+        const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
         atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
         const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
+        const passed = !res.cancelled && !res.timedOut && res.exitCode === 0;
+        if (!passed && !res.cancelled) {
+          priorFailed = true;
+        }
         results.push({
           id: resultId,
           checkId: cmd.id,
           name: cmd.name,
           command: cmd.command,
-          passed: true,
-          outcome: "passed",
-          reusedFromRun: true,
-          exitCode: 0,
-          timedOut: false,
-          durationMs: reused.durationMs,
+          passed,
+          outcome: res.cancelled ? "cancelled" : res.timedOut ? "timed_out" : passed ? "passed" : "failed",
+          ...(res.cancelled ? { cancelled: true } : {}),
+          exitCode: res.exitCode,
+          timedOut: res.timedOut,
+          durationMs: res.durationMs,
           outputPreview: preview,
           logPath: logRelPath,
-          ranAt: reused.ranAt,
+          ranAt: Date.now(),
         });
-        continue;
       }
-      opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
-      const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
-      const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
-      atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
-      const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
-      const passed = !res.cancelled && !res.timedOut && res.exitCode === 0;
-      if (!passed && !res.cancelled) {
-        priorFailed = true;
+
+      // Guard against out-of-band file mutations during check execution: if the working tree
+      // fingerprint drifted while checks were running, never stamp the result as valid for the pre-run hash.
+      if (executedAnyCommand && codeTreeHash) {
+        const afterSnap = await observeGitSnapshot(codeRoot).catch(() => null);
+        if (!afterSnap?.fingerprint || afterSnap.fingerprint !== codeTreeHash) {
+          codeTreeHash = null;
+        }
       }
-      results.push({
-        id: resultId,
-        checkId: cmd.id,
-        name: cmd.name,
-        command: cmd.command,
-        passed,
-        outcome: res.cancelled ? "cancelled" : res.timedOut ? "timed_out" : passed ? "passed" : "failed",
-        ...(res.cancelled ? { cancelled: true } : {}),
-        exitCode: res.exitCode,
-        timedOut: res.timedOut,
-        durationMs: res.durationMs,
-        outputPreview: preview,
-        logPath: logRelPath,
-        ranAt: Date.now(),
-      });
-    }
-  };
+    });
 
   if (hasCommandNeedingExec) {
     const slotRan = await withGlobalCheckSlot(
@@ -758,6 +797,7 @@ export async function runTaskChecks(
     id: snapId,
     ranAt: Date.now(),
     codeTreeHash,
+    ...(baseBranchHead ? { baseBranchHead } : {}),
     allPassed: results.length > 0 ? results.every((r) => r.passed) : true,
     results,
   };

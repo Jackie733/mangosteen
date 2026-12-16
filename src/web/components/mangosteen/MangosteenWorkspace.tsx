@@ -303,13 +303,24 @@ export function MangosteenWorkspace() {
       fingerprint: diffQuery.data.observation.fingerprint ?? deliveryView.currentCodeTreeHash,
       latestChecks: detail.state.latestChecks,
       latestReview: detail.state.latestReview,
+      checksBaseDrifted: deliveryView.checksBaseDrifted,
+      reviewBaseDrifted: deliveryView.reviewBaseDrifted,
     });
     const edited = userEditedFieldsRef.current;
     if (!edited.has("subject")) setDeliverySubject(draft.subject);
     if (!edited.has("body")) setDeliveryBody(draft.body);
     if (!edited.has("prBody")) setDeliveryPrBody(draft.prBody);
     diffAppliedRef.current = true;
-  }, [dialogMode, detail, diffQuery.data, deliveryView.currentCodeTreeHash, suggestDone, suggesting]);
+  }, [
+    dialogMode,
+    detail,
+    diffQuery.data,
+    deliveryView.currentCodeTreeHash,
+    deliveryView.checksBaseDrifted,
+    deliveryView.reviewBaseDrifted,
+    suggestDone,
+    suggesting,
+  ]);
 
   // Move focus to PR link / receipt after sync-pr transitions a PR to merged (replacing the sync button).
   useEffect(() => {
@@ -361,6 +372,8 @@ export function MangosteenWorkspace() {
       fingerprint: diffQuery.data?.observation.fingerprint ?? deliveryView.currentCodeTreeHash,
       latestChecks: detail.state.latestChecks,
       latestReview: detail.state.latestReview,
+      checksBaseDrifted: deliveryView.checksBaseDrifted,
+      reviewBaseDrifted: deliveryView.reviewBaseDrifted,
     });
 
     setDeliverySubject(draft.subject);
@@ -469,7 +482,7 @@ export function MangosteenWorkspace() {
 
   const handleSubmitDialog = async () => {
     if (!detail || !selectedTaskId || !taskKey || !dialogMode) return;
-    if (inFlightTasksRef.current.has(taskKey) || suggesting) return;
+    if (inFlightTasksRef.current.has(taskKey) || suggesting || syncingMain) return;
 
     const originProjectId = activeProjectId;
     const originTaskId = selectedTaskId;
@@ -495,7 +508,17 @@ export function MangosteenWorkspace() {
           setDialogMode(null);
           resetDeliveryForm();
         }
-        showToast("已 Squash 合入本地主干并清理 Worktree", "success");
+        const syncedCount = res.cascadeResults.filter((item) => item.status === "synced").length;
+        const driftedCount = res.cascadeResults.filter((item) => item.status === "drifted").length;
+        const cascadeParts: string[] = [];
+        if (syncedCount > 0) cascadeParts.push(`已自动同步 ${syncedCount} 个空闲任务`);
+        if (driftedCount > 0) cascadeParts.push(`${driftedCount} 个有改动任务落后主干`);
+        showToast(
+          cascadeParts.length > 0
+            ? `已 Squash 合入本地主干并清理 Worktree（${cascadeParts.join("，")}）`
+            : "已 Squash 合入本地主干并清理 Worktree",
+          "success",
+        );
       } else {
         const res = await api.createTaskPr(
           originTaskId,
@@ -531,6 +554,76 @@ export function MangosteenWorkspace() {
         delete next[originTaskKey];
         return next;
       });
+    }
+  };
+
+  const [syncingMain, setSyncingMain] = useState(false);
+
+  const handleSyncMainFromDialog = async () => {
+    if (!selectedTaskId || !taskKey || syncingMain || isSubmitting) return;
+    const originProjectId = activeProjectId;
+    const originTaskId = selectedTaskId;
+    const originTaskKey = taskKey;
+    suggestAbortRef.current?.abort();
+    suggestAbortRef.current = null;
+    setSuggesting(false);
+    setSyncingMain(true);
+    setSubmitError(null);
+    try {
+      const res = await api.syncWorktree(originTaskId, originProjectId);
+      invalidateProjectTasks(originProjectId, originTaskId);
+      const [refreshedTask, refreshedDiff] = await Promise.all([
+        taskQuery.refetch({ cancelRefetch: false }),
+        diffQuery.refetch({ cancelRefetch: false }),
+      ]);
+      if (currentTaskKeyRef.current === originTaskKey && res.synced && !res.conflict) {
+        setSuggestDone(false);
+        suggestEditedFieldsRef.current = new Set();
+        const nextDetail = refreshedTask.data?.detail ?? detail;
+        const nextDiff = refreshedDiff.data;
+        if (nextDetail && nextDiff) {
+          const nextFingerprint = nextDiff.observation.fingerprint ?? nextDetail.currentCodeTreeHash ?? null;
+          const nextChecksBaseDrifted = Boolean(
+            nextDetail.checksBaseDrifted ||
+              (nextDetail.currentBaseBranchHead &&
+                nextDetail.state.latestChecks?.baseBranchHead &&
+                nextDetail.state.latestChecks.baseBranchHead !== nextDetail.currentBaseBranchHead),
+          );
+          const nextReviewBaseDrifted = Boolean(
+            nextDetail.reviewBaseDrifted ||
+              (nextDetail.currentBaseBranchHead &&
+                nextDetail.state.latestReview?.reviewedBaseBranchHead &&
+                nextDetail.state.latestReview.reviewedBaseBranchHead !== nextDetail.currentBaseBranchHead),
+          );
+          const draft = buildDeterministicDeliveryDraft({
+            title: nextDetail.state.title,
+            suggestedCommitMessage: nextDiff.suggestedCommitMessage,
+            files: nextDiff.observation.files,
+            fingerprint: nextFingerprint,
+            latestChecks: nextDetail.state.latestChecks,
+            latestReview: nextDetail.state.latestReview,
+            checksBaseDrifted: nextChecksBaseDrifted,
+            reviewBaseDrifted: nextReviewBaseDrifted,
+          });
+          const edited = userEditedFieldsRef.current;
+          if (!edited.has("subject")) setDeliverySubject(draft.subject);
+          if (!edited.has("body")) setDeliveryBody(draft.body);
+          if (!edited.has("prBody")) setDeliveryPrBody(draft.prBody);
+          diffAppliedRef.current = true;
+        } else {
+          diffAppliedRef.current = false;
+        }
+      }
+      showToast(res.message, res.conflict ? "warning" : "success");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "同步主干失败";
+      if (currentTaskKeyRef.current === originTaskKey) {
+        setSubmitError(message);
+      } else {
+        showToast(message, "error");
+      }
+    } finally {
+      setSyncingMain(false);
     }
   };
 
@@ -815,6 +908,8 @@ export function MangosteenWorkspace() {
         diffFailed={diffQuery.isError}
         diffFetching={diffQuery.isFetching}
         hasDiffData={Boolean(diffQuery.data)}
+        syncingMain={syncingMain}
+        onSyncMain={() => void handleSyncMainFromDialog()}
         onSubjectChange={(value) => {
           markFieldEdited("subject");
           setDeliverySubject(value);

@@ -36,6 +36,8 @@ export interface ReviewReport {
   findings?: ReviewFinding[];
   verifiedChecks?: ReviewVerifiedCheck[];
   reviewedCodeTreeHash: string | null;
+  /** Base branch tip commit hash captured when review started (for OCC baseline drift detection). */
+  reviewedBaseBranchHead?: string | null;
   reviewedCommit?: string;
   reviewerSessionId?: string;
   reviewedAt: number;

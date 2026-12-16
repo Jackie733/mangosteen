@@ -19,6 +19,7 @@ import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteFile, canonicalRoot } from "../../core/fs.ts";
 import type { TaskInteractionMode } from "../../core/types.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "../context_brief.ts";
+import { buildSteerPromptText } from "../prompt.ts";
 import type { RunSupervisor } from "./run_supervisor.ts";
 import {
   makeTaskKey,
@@ -182,14 +183,22 @@ export class TurnDispatcher {
       const wantsSteer = input.dispatch === "steer" && !command;
       const steerableAction =
         activeHandle &&
-        (activeHandle.action === "turn" || activeHandle.action === "plan") &&
+        (activeHandle.action === "turn" || activeHandle.action === "heal" || activeHandle.action === "plan") &&
         (activeHandle.action === "plan") === (effectiveMode === "plan");
       if (wantsSteer && steerableAction && activeHandle?.session?.steer && activeHandle.capabilities?.steerMode !== "none") {
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         // Capture a lock-free read-only snapshot right before steering (active run holds the write lock).
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId, { skipLock: true });
-        const steerRes = await activeHandle.session.steer({
+        const steerText = buildSteerPromptText({
+          projectRoot: base,
+          taskId,
           text: input.text.trim(),
+          mentions: input.mentions,
+          attachments: input.attachments,
+          skillName: input.skillName,
+        });
+        const steerRes = await activeHandle.session.steer({
+          text: steerText,
           steerId: `steer-${Date.now().toString(36)}`,
         });
         if (steerRes.accepted) {

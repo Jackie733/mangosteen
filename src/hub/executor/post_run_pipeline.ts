@@ -22,6 +22,7 @@ import {
   type RunBillingMode,
   type RunFailureCategory,
   type RunHandoffMode,
+  type TaskCheckResult,
   type TaskState,
 } from "../../core/types.ts";
 import { sanitizeOutput } from "../../core/validate.ts";
@@ -57,6 +58,7 @@ export interface AttachCompletionInput {
   handoffMode: RunHandoffMode;
   codeTreeBefore: string | null;
   headBefore: string | null;
+  baseBranchHeadBefore?: string | null;
   gitSyncBefore?: GitSyncBaseline | null;
   workspaceBefore?: WorkspaceSignalSummary;
   preRunImageSnapshot?: PreRunImageSnapshot;
@@ -64,6 +66,22 @@ export interface AttachCompletionInput {
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
   launched: LaunchedRunContext;
+}
+
+const PORT_OR_RESOURCE_CONFLICT_RE = /\bEADDRINUSE\b|address already in use/i;
+
+export function classifyCheckInfraFailure(
+  results: readonly Pick<TaskCheckResult, "passed" | "skipped" | "cancelled" | "timedOut" | "exitCode" | "outputPreview">[],
+): "none" | "infra" | "resource_conflict" {
+  let hasResourceConflict = false;
+  for (const r of results) {
+    if (r.passed || r.skipped || r.cancelled) continue;
+    if (r.timedOut || r.exitCode === 127) return "infra";
+    if (PORT_OR_RESOURCE_CONFLICT_RE.test(r.outputPreview ?? "")) {
+      hasResourceConflict = true;
+    }
+  }
+  return hasResourceConflict ? "resource_conflict" : "none";
 }
 
 /**
@@ -100,6 +118,7 @@ export class PostRunPipeline {
       handoffMode,
       codeTreeBefore,
       headBefore,
+      baseBranchHeadBefore,
       gitSyncBefore,
       workspaceBefore,
       preRunImageSnapshot,
@@ -164,6 +183,8 @@ export class PostRunPipeline {
               diffStats: insp.diffStats,
               changedFiles: insp.changedFiles,
               codeTreeHash: insp.codeTreeHash,
+              behindCommits: insp.behindCommits,
+              currentBaseBranchHead: insp.currentBaseBranchHead,
             };
             codeChanged = Boolean(afterCodeTreeHash && afterCodeTreeHash !== codeTreeBefore);
             // Classify pure Git sync against the post-agent, pre-checkpoint state so the
@@ -391,6 +412,7 @@ export class PostRunPipeline {
               reviewerHarness: target.harness,
               reviewerModel: handle.effectiveModel || target.model,
               reviewedCodeTreeHash: codeTreeBefore,
+              reviewedBaseBranchHead: baseBranchHeadBefore ?? null,
               reviewedCommit: headBefore ?? undefined,
               reviewerSessionId: capturedSessionId,
             });
@@ -557,7 +579,8 @@ export class PostRunPipeline {
                 if (pipelineController.signal.aborted || snap.results.some((r) => r.cancelled)) {
                   pipelineCancelled = true;
                 } else if (!snap.allPassed) {
-                  const isInfraFailure = snap.results.some((r) => !r.passed && (r.timedOut || r.exitCode === 127));
+                  const infraFailureKind = classifyCheckInfraFailure(snap.results);
+                  const isInfraFailure = infraFailureKind !== "none";
                   const nextHealAttempt = (opts.healAttempt ?? 0) + 1;
                   if (!isInfraFailure && automation.autoHeal && nextHealAttempt <= 2 && !pipelineController.signal.aborted) {
                     this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "heal_prepare");
@@ -575,7 +598,12 @@ export class PostRunPipeline {
                     });
                     return;
                   }
-                  const attentionText = isInfraFailure ? "项目检查执行环境异常或超时" : "自动修复已达上限，检查仍未通过";
+                  const attentionText =
+                    infraFailureKind === "resource_conflict"
+                      ? "项目检查遇到端口占用（EADDRINUSE）等外部资源冲突，已跳过自动修复，请人工确认"
+                      : infraFailureKind === "infra"
+                        ? "项目检查执行环境异常或超时"
+                        : "自动修复已达上限，检查仍未通过";
                   await updateTaskMeta(base, opts.taskId, {
                     attentionReason: attentionText,
                   });

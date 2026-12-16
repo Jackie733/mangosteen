@@ -50,6 +50,9 @@ export interface TaskDeliveryViewModel {
   reviewStatus: DeliveryReviewStatus;
   checksFailed: boolean;
   checksStale: boolean;
+  checksBaseDrifted: boolean;
+  reviewBaseDrifted: boolean;
+  behindCommits: number;
   remoteLoadFailed: boolean;
   primaryAction: "pr" | "merge" | "view_pr" | null;
   pr: TaskPrLink | null;
@@ -85,6 +88,9 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       reviewStatus: "none",
       checksFailed: false,
       checksStale: false,
+      checksBaseDrifted: false,
+      reviewBaseDrifted: false,
+      behindCommits: 0,
       remoteLoadFailed: false,
       primaryAction: null,
       pr: null,
@@ -123,13 +129,25 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       ? diffHash
       : (detailHash ?? diffHash);
 
+  const behindCommits = isClosed ? 0 : Math.max(0, detail.behindCommits ?? 0);
+  const currentBaseBranchHead = isClosed ? null : (detail.currentBaseBranchHead ?? null);
   const latestReview = state.latestReview;
   const reviewedHash = latestReview?.reviewedCodeTreeHash ?? null;
+  const reviewBaseDrifted = Boolean(
+    !isClosed &&
+      latestReview &&
+      (detail.reviewBaseDrifted ||
+        Boolean(
+          currentBaseBranchHead &&
+            latestReview.reviewedBaseBranchHead &&
+            latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
+        )),
+  );
   let reviewStatus: DeliveryReviewStatus = "none";
   if (latestReview) {
     const hashMismatch = Boolean(!isClosed && currentCodeTreeHash && reviewedHash && reviewedHash !== currentCodeTreeHash);
     const diffConfirmsCurrentMatch = Boolean(diffIsFresher && diffHash && reviewedHash && diffHash === reviewedHash);
-    const stale = !isClosed && (hashMismatch || (detail.reviewStale && !diffConfirmsCurrentMatch));
+    const stale = !isClosed && (hashMismatch || reviewBaseDrifted || (detail.reviewStale && !diffConfirmsCurrentMatch));
     if (stale) {
       reviewStatus = "stale";
     } else if (!isClosed && (!reviewedHash || !currentCodeTreeHash)) {
@@ -145,10 +163,22 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
 
   const latestChecks = state.latestChecks;
   const checksHash = latestChecks?.codeTreeHash ?? null;
-  const checksHashMismatch = Boolean(!isClosed && latestChecks && currentCodeTreeHash && checksHash && checksHash !== currentCodeTreeHash);
+  const checksHashMismatch = Boolean(!isClosed && latestChecks && currentCodeTreeHash && checksHash !== currentCodeTreeHash);
   const diffConfirmsChecksMatch = Boolean(diffIsFresher && diffHash && checksHash && diffHash === checksHash);
+  const checksBaseDrifted = Boolean(
+    !isClosed &&
+      latestChecks &&
+      (detail.checksBaseDrifted ||
+        Boolean(
+          currentBaseBranchHead &&
+            latestChecks.baseBranchHead &&
+            latestChecks.baseBranchHead !== currentBaseBranchHead,
+        )),
+  );
   const checksStale = Boolean(
-    !isClosed && latestChecks && (checksHashMismatch || (detail.checksStale && !diffConfirmsChecksMatch)),
+    !isClosed &&
+      latestChecks &&
+      (checksHashMismatch || checksBaseDrifted || (detail.checksStale && !diffConfirmsChecksMatch)),
   );
   const checksFailed = Boolean(latestChecks && !latestChecks.allPassed);
 
@@ -222,6 +252,9 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     reviewStatus,
     checksFailed,
     checksStale,
+    checksBaseDrifted,
+    reviewBaseDrifted,
+    behindCommits,
     remoteLoadFailed,
     primaryAction,
     pr,
@@ -236,6 +269,8 @@ export function buildDeterministicDeliveryDraft(input: {
   fingerprint?: string | null;
   latestChecks?: TaskDetail["state"]["latestChecks"];
   latestReview?: TaskDetail["state"]["latestReview"];
+  checksBaseDrifted?: boolean;
+  reviewBaseDrifted?: boolean;
 }): { subject: string; body: string; prBody: string } {
   const subject = input.suggestedCommitMessage || input.title;
   const body = (input.files ?? [])
@@ -248,7 +283,7 @@ export function buildDeterministicDeliveryDraft(input: {
     .join("\n");
   const fingerprint = input.fingerprint ?? null;
   const verificationLines: string[] = [];
-  if (fingerprint && input.latestChecks?.codeTreeHash === fingerprint) {
+  if (fingerprint && input.latestChecks?.codeTreeHash === fingerprint && !input.checksBaseDrifted) {
     for (const check of input.latestChecks.results) {
       const label = check.skipped
         ? `已跳过${check.skipReason ? `（${check.skipReason}）` : ""}`
@@ -262,7 +297,7 @@ export function buildDeterministicDeliveryDraft(input: {
       verificationLines.push(`- ${check.name}：${label}`);
     }
   }
-  if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint) {
+  if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint && !input.reviewBaseDrifted) {
     verificationLines.push(
       `- 代码审查：${input.latestReview.verdict}${input.latestReview.summary ? `（${input.latestReview.summary}）` : ""}`,
     );

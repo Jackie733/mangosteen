@@ -203,6 +203,8 @@ export async function handleTaskRoutes(
     const detail = getTask(base, taskId, {
       diffStats: inspection?.diffStats,
       currentCodeTreeHash: inspection?.codeTreeHash ?? null,
+      behindCommits: inspection?.behindCommits ?? 0,
+      currentBaseBranchHead: inspection?.currentBaseBranchHead ?? null,
       runtime,
     });
     const activeRun = ctx.executor.listActiveRuns(base).find((r) => r.taskId === taskId) ?? null;

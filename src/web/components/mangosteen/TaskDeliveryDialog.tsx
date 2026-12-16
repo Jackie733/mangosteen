@@ -42,6 +42,8 @@ export interface TaskDeliveryDialogProps {
   diffFailed: boolean;
   diffFetching: boolean;
   hasDiffData: boolean;
+  syncingMain?: boolean;
+  onSyncMain?: () => void;
   onSubjectChange: (value: string) => void;
   onBodyChange: (value: string) => void;
   onPrBodyChange: (value: string) => void;
@@ -71,6 +73,8 @@ export function TaskDeliveryDialog({
   diffFailed,
   diffFetching,
   hasDiffData,
+  syncingMain = false,
+  onSyncMain,
   onSubjectChange,
   onBodyChange,
   onPrBodyChange,
@@ -104,7 +108,7 @@ export function TaskDeliveryDialog({
     signalNotices.push({
       key: "checks-stale",
       variant: "warning",
-      text: "Checks 已过期",
+      text: view.checksBaseDrifted ? "Checks 基于旧主干（已过期）" : "Checks 已过期",
     });
   }
 
@@ -120,14 +124,14 @@ export function TaskDeliveryDialog({
     <Dialog
       open={mode !== null}
       onOpenChange={(open) => {
-        if (!open && !submitting) onCancel();
+        if (!open && !submitting && !syncingMain) onCancel();
       }}
     >
       <DialogPopup
         className={mode === "pr" ? "sm:max-w-xl" : undefined}
         data-testid="delivery-dialog"
         finalFocus={() => resolveFinalFocus()}
-        showCloseButton={!submitting}
+        showCloseButton={!submitting && !syncingMain}
       >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -136,7 +140,7 @@ export function TaskDeliveryDialog({
           className="contents"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!submitting && !suggesting) onSubmit();
+            if (!submitting && !suggesting && !syncingMain) onSubmit();
           }}
         >
           <DialogPanel className="flex flex-col gap-4">
@@ -192,6 +196,32 @@ export function TaskDeliveryDialog({
                     <span>重试</span>
                   </Button>
                 </AlertAction>
+              </Alert>
+            )}
+
+            {view.behindCommits > 0 && (
+              <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-behind-main-warning">
+                <AlertTriangle aria-hidden="true" />
+                <AlertDescription className="text-foreground">
+                  主干已新增 {view.behindCommits} 个提交，当前沙箱尚未同步
+                  {view.checksBaseDrifted || view.reviewBaseDrifted ? "，现有检查/审查基于旧主干" : ""}。建议先同步主干再合入，确认无影响也可直接合入。
+                </AlertDescription>
+                {onSyncMain && (
+                  <AlertAction>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={submitting || syncingMain}
+                      loading={syncingMain}
+                      data-testid="delivery-dialog-sync-main-btn"
+                      onClick={onSyncMain}
+                    >
+                      <RefreshCw className="size-3" aria-hidden="true" />
+                      <span>先同步主干</span>
+                    </Button>
+                  </AlertAction>
+                )}
               </Alert>
             )}
 
@@ -268,7 +298,7 @@ export function TaskDeliveryDialog({
                 size="sm"
                 variant="outline"
                 className="shrink-0"
-                disabled={!summarizerTarget || submitting}
+                disabled={!summarizerTarget || submitting || syncingMain}
                 loading={suggesting}
                 data-testid="delivery-generate-btn"
                 onClick={() => onGenerateText(suggestDone)}
@@ -299,12 +329,12 @@ export function TaskDeliveryDialog({
           </DialogPanel>
 
           <DialogFooter>
-            <DialogClose render={<Button type="button" variant="ghost" disabled={submitting} />}>
+            <DialogClose render={<Button type="button" variant="ghost" disabled={submitting || syncingMain} />}>
               取消
             </DialogClose>
             <Button
               type="submit"
-              disabled={submitting || suggesting}
+              disabled={submitting || suggesting || syncingMain}
               loading={submitting}
               data-testid="deliver-confirm-btn"
             >

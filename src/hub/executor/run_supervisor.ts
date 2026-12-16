@@ -6,6 +6,7 @@ import {
   finalizeRunStartCommit,
   generalScratchRoot,
   readTaskState,
+  resolveBaseBranchTipAsync,
   resolveHubBaseDir,
   taskDir,
   taskRunsDir,
@@ -84,6 +85,8 @@ export interface LaunchRunInput {
   quotaPool: string;
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
+  /** Task worktree base branch name (when worktree isolation is enabled), used to anchor reusable checks to OCC base tip. */
+  worktreeBaseBranch?: string | null;
   /** Project `runOnAutoCheck` commands tracked for codeTreeHash-verified result reuse on coding runs. */
   autoCheckCommands?: ProjectCheckCommand[];
 }
@@ -706,7 +709,15 @@ export class RunSupervisor {
         (input.action === "turn" || input.action === "heal") &&
         input.autoCheckCommands &&
         input.autoCheckCommands.length > 0
-          ? new AgentVerifiedCheckTracker(input.codeRoot, input.autoCheckCommands)
+          ? new AgentVerifiedCheckTracker(
+              input.codeRoot,
+              input.autoCheckCommands,
+              undefined,
+              undefined,
+              input.worktreeBaseBranch !== undefined
+                ? () => resolveBaseBranchTipAsync(input.base, input.worktreeBaseBranch)
+                : undefined,
+            )
           : null;
 
       const traceCollector = new RunTraceCollector({
