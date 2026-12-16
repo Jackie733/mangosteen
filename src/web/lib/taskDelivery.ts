@@ -163,7 +163,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
 
   const latestChecks = state.latestChecks;
   const checksHash = latestChecks?.codeTreeHash ?? null;
-  const checksHashMismatch = Boolean(!isClosed && latestChecks && currentCodeTreeHash && checksHash && checksHash !== currentCodeTreeHash);
+  const checksHashMismatch = Boolean(!isClosed && latestChecks && currentCodeTreeHash && checksHash !== currentCodeTreeHash);
   const diffConfirmsChecksMatch = Boolean(diffIsFresher && diffHash && checksHash && diffHash === checksHash);
   const checksBaseDrifted = Boolean(
     !isClosed &&
@@ -269,6 +269,8 @@ export function buildDeterministicDeliveryDraft(input: {
   fingerprint?: string | null;
   latestChecks?: TaskDetail["state"]["latestChecks"];
   latestReview?: TaskDetail["state"]["latestReview"];
+  checksBaseDrifted?: boolean;
+  reviewBaseDrifted?: boolean;
 }): { subject: string; body: string; prBody: string } {
   const subject = input.suggestedCommitMessage || input.title;
   const body = (input.files ?? [])
@@ -281,7 +283,7 @@ export function buildDeterministicDeliveryDraft(input: {
     .join("\n");
   const fingerprint = input.fingerprint ?? null;
   const verificationLines: string[] = [];
-  if (fingerprint && input.latestChecks?.codeTreeHash === fingerprint) {
+  if (fingerprint && input.latestChecks?.codeTreeHash === fingerprint && !input.checksBaseDrifted) {
     for (const check of input.latestChecks.results) {
       const label = check.skipped
         ? `已跳过${check.skipReason ? `（${check.skipReason}）` : ""}`
@@ -295,7 +297,7 @@ export function buildDeterministicDeliveryDraft(input: {
       verificationLines.push(`- ${check.name}：${label}`);
     }
   }
-  if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint) {
+  if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint && !input.reviewBaseDrifted) {
     verificationLines.push(
       `- 代码审查：${input.latestReview.verdict}${input.latestReview.summary ? `（${input.latestReview.summary}）` : ""}`,
     );

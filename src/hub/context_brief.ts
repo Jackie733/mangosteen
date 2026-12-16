@@ -558,7 +558,7 @@ export function formatWorkspaceStatusSection(
   const checks = task.latestChecks;
   if (checks && checks.results.length > 0) {
     const checksTreeStale = Boolean(
-      workspace?.codeTreeHash && checks.codeTreeHash && workspace.codeTreeHash !== checks.codeTreeHash,
+      workspace?.codeTreeHash && checks.codeTreeHash !== workspace.codeTreeHash,
     );
     const checksBaseDrifted = Boolean(
       workspace?.currentBaseBranchHead &&

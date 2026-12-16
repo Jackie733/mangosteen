@@ -305,6 +305,7 @@ export class AgentVerifiedCheckTracker {
     private readonly autoCheckCommands: readonly ProjectCheckCommand[],
     private readonly observeSnapshot: (dir: string) => Promise<{ fingerprint: string } | null> = observeGitSnapshot,
     private readonly captureSyncToken: (dir: string) => string | null = captureQuickTreeTokenSync,
+    private readonly resolveBaseBranchHead?: () => Promise<string | null>,
   ) {}
 
   observeEvent(ev: Pick<RunTraceEvent, "type"> & Record<string, unknown>): void {
@@ -375,8 +376,11 @@ export class AgentVerifiedCheckTracker {
       const output = typeof ev.output === "string" ? ev.output : "";
       const ranAt = Date.now();
 
-      const capture = this.observeSnapshot(this.codeRoot)
-        .then((snap) => {
+      const capture = Promise.all([
+        this.observeSnapshot(this.codeRoot),
+        this.resolveBaseBranchHead ? this.resolveBaseBranchHead().catch(() => null) : Promise.resolve(null),
+      ])
+        .then(([snap, baseBranchHead]) => {
           const hash = snap?.fingerprint;
           if (!hash) return;
           if (this.mutationEpoch !== epochAtEnd || this.activeMutatingCalls.size > 0) return;
@@ -385,6 +389,7 @@ export class AgentVerifiedCheckTracker {
           for (const cmd of pending.commands) {
             this.verifiedByCheckId.set(cmd.id, {
               codeTreeHash: hash,
+              ...(baseBranchHead ? { baseBranchHead } : {}),
               durationMs,
               output,
               ranAt,

@@ -293,7 +293,6 @@ export function computeTaskDetail(
     !isClosed &&
       state.latestChecks &&
       currentCodeTreeHash &&
-      state.latestChecks.codeTreeHash &&
       state.latestChecks.codeTreeHash !== currentCodeTreeHash,
   );
   const checksBaseDrifted = Boolean(

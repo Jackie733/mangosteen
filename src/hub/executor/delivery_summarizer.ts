@@ -4,6 +4,7 @@ import {
   getTaskDiff,
   makeRunId,
   readTaskState,
+  resolveBaseBranchTipAsync,
 } from "../../core/engine.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type { DeliverySuggestResponse, ModelTarget } from "../../core/types.ts";
@@ -62,8 +63,21 @@ export class DeliverySummarizer {
     const diffRes = await getTaskDiff(base, taskId);
     const fingerprint = diffRes.observation.fingerprint;
     const state = readTaskState(base, taskId);
+    const currentBaseBranchHead = state.worktree.enabled
+      ? await resolveBaseBranchTipAsync(base, state.worktree.baseBranch).catch(() => null)
+      : null;
+    const checksBaseDrifted = Boolean(
+      currentBaseBranchHead &&
+        state.latestChecks?.baseBranchHead &&
+        state.latestChecks.baseBranchHead !== currentBaseBranchHead,
+    );
+    const reviewBaseDrifted = Boolean(
+      currentBaseBranchHead &&
+        state.latestReview?.reviewedBaseBranchHead &&
+        state.latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
+    );
     const verification = {
-      ...(fingerprint && state.latestChecks?.codeTreeHash === fingerprint
+      ...(fingerprint && state.latestChecks?.codeTreeHash === fingerprint && !checksBaseDrifted
         ? {
             checks: state.latestChecks.results.map((r) => ({
               name: r.name,
@@ -74,7 +88,7 @@ export class DeliverySummarizer {
             })),
           }
         : {}),
-      ...(fingerprint && state.latestReview?.reviewedCodeTreeHash === fingerprint
+      ...(fingerprint && state.latestReview?.reviewedCodeTreeHash === fingerprint && !reviewBaseDrifted
         ? {
             review: {
               verdict: state.latestReview.verdict,

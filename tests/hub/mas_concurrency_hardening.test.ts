@@ -14,8 +14,10 @@ import {
   mergeTaskToMain,
   readTaskState,
   recordTaskReview,
+  resolveBaseBranchTipAsync,
   runTaskChecks,
   syncTaskWorktreeWithMain,
+  updateTaskMeta,
 } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
@@ -28,7 +30,10 @@ import {
 } from "../../src/hub/prompt.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
-import { deriveTaskDeliveryView } from "../../src/web/lib/taskDelivery.ts";
+import {
+  buildDeterministicDeliveryDraft,
+  deriveTaskDeliveryView,
+} from "../../src/web/lib/taskDelivery.ts";
 
 const tempDirs: string[] = [];
 const servers: MangosteenServerHandle[] = [];
@@ -134,13 +139,204 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
       ).rejects.toThrow(/正被写任务/);
     });
 
-    // 2. If the worktree changes while checks execute, codeTreeHash must be cleared so it cannot appear fresh.
+    // 2. If the worktree changes while checks execute, codeTreeHash must be cleared and marked stale everywhere.
     const dirtySnap = await runTaskChecks(repo, task.id, {
       checkIds: ["mutating"],
       postSystemMessage: false,
     });
     expect(dirtySnap.allPassed).toBe(true);
     expect(dirtySnap.codeTreeHash).toBeNull();
+
+    const postDirtyInsp = await inspectTaskWorktree(repo, task.id, { syncIndex: false });
+    const postDirtyDetail = getTask(repo, task.id, {
+      diffStats: postDirtyInsp.diffStats,
+      currentCodeTreeHash: postDirtyInsp.codeTreeHash,
+      behindCommits: postDirtyInsp.behindCommits,
+      currentBaseBranchHead: postDirtyInsp.currentBaseBranchHead,
+    });
+    expect(postDirtyDetail.checksStale).toBe(true);
+    const postDirtyView = deriveTaskDeliveryView({
+      detail: postDirtyDetail,
+      detailUpdatedAt: 100,
+      diffData: null,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(postDirtyView.checksStale).toBe(true);
+  });
+
+  test("syncTaskWorktreeWithMain syncs the task's declared baseBranch instead of an unrelated main repo HEAD", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo);
+    const task = await createTask(repo, { title: "Declared baseBranch sync test" });
+    const wt = await createTaskWorktree(repo, task.id);
+    expect(readTaskState(repo, task.id).worktree.baseBranch).toBe("main");
+
+    // Advance main by 1 commit.
+    fs.writeFileSync(path.join(repo, "shared.ts"), "export const version = 2;\n", "utf8");
+    execFileSync("git", ["add", "shared.ts"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "main commit v2"], { cwd: repo, stdio: "ignore" });
+    const mainV2 = execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: repo, encoding: "utf8" }).trim();
+
+    // Check out an unrelated branch in the main repository and commit unrelated work there.
+    execFileSync("git", ["checkout", "-b", "unrelated-exp"], { cwd: repo, stdio: "ignore" });
+    fs.writeFileSync(path.join(repo, "unrelated.ts"), "export const nope = true;\n", "utf8");
+    execFileSync("git", ["add", "unrelated.ts"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "unrelated experiment"], { cwd: repo, stdio: "ignore" });
+
+    // Sync must merge refs/heads/main (v2), NOT unrelated-exp HEAD.
+    const syncRes = await syncTaskWorktreeWithMain(repo, task.id);
+    expect(syncRes.synced).toBe(true);
+    expect(readTaskState(repo, task.id).worktree.baseHead).toBe(mainV2);
+    expect(fs.readFileSync(path.join(wt.path!, "shared.ts"), "utf8")).toContain("version = 2");
+    expect(fs.existsSync(path.join(wt.path!, "unrelated.ts"))).toBe(false);
+
+    // If declared baseBranch does not exist, resolveBaseBranchTipAsync returns null and sync throws instead of falling back to HEAD.
+    const latest = readTaskState(repo, task.id);
+    await updateTaskMeta(repo, task.id, {
+      worktree: { ...latest.worktree, baseBranch: "deleted-base-branch" },
+    });
+    expect(await resolveBaseBranchTipAsync(repo, "deleted-base-branch")).toBeNull();
+    await expect(syncTaskWorktreeWithMain(repo, task.id)).rejects.toThrow(/deleted-base-branch/);
+  });
+
+  test("runTaskChecks only reuses verified checks when both codeTreeHash and baseBranchHead match", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, {
+      checks: {
+        commands: [{ id: "echo", name: "Echo", command: "echo fresh-exec", runOnAutoCheck: true }],
+      },
+    });
+    const task = await createTask(repo, { title: "Check reuse OCC baseHead test" });
+    const wt = await createTaskWorktree(repo, task.id);
+    fs.writeFileSync(path.join(wt.path!, "feature.ts"), "export const feature = 'v1';\n", "utf8");
+
+    const inspBefore = await inspectTaskWorktree(repo, task.id, { syncIndex: false });
+    const oldBaseHead = inspBefore.currentBaseBranchHead!;
+
+    // Advance main without changing task worktree's codeTreeHash.
+    fs.writeFileSync(path.join(repo, "shared.ts"), "export const version = 3;\n", "utf8");
+    execFileSync("git", ["add", "shared.ts"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "advance main v3"], { cwd: repo, stdio: "ignore" });
+    const inspAfter = await inspectTaskWorktree(repo, task.id, { syncIndex: false });
+    expect(inspAfter.codeTreeHash).toBe(inspBefore.codeTreeHash);
+    expect(inspAfter.currentBaseBranchHead).not.toBe(oldBaseHead);
+
+    // 1. Stale baseBranchHead must NOT be reused -> command executes fresh.
+    const staleBaseReuse = await runTaskChecks(repo, task.id, {
+      onlyAutoCheck: true,
+      postSystemMessage: false,
+      reusableResults: new Map([
+        [
+          "echo",
+          {
+            codeTreeHash: inspAfter.codeTreeHash!,
+            baseBranchHead: oldBaseHead,
+            durationMs: 12,
+            output: "stale-cached-output",
+            ranAt: Date.now(),
+          },
+        ],
+      ]),
+    });
+    expect(staleBaseReuse.results[0]?.reusedFromRun).not.toBe(true);
+    expect(staleBaseReuse.results[0]?.outputPreview).toContain("fresh-exec");
+
+    // 2. Missing baseBranchHead must NOT be reused when base branch is active.
+    const missingBaseReuse = await runTaskChecks(repo, task.id, {
+      onlyAutoCheck: true,
+      postSystemMessage: false,
+      reusableResults: new Map([
+        [
+          "echo",
+          {
+            codeTreeHash: inspAfter.codeTreeHash!,
+            durationMs: 12,
+            output: "missing-base-output",
+            ranAt: Date.now(),
+          },
+        ],
+      ]),
+    });
+    expect(missingBaseReuse.results[0]?.reusedFromRun).not.toBe(true);
+
+    // 3. Matching codeTreeHash AND matching current baseBranchHead IS reused.
+    const matchingReuse = await runTaskChecks(repo, task.id, {
+      onlyAutoCheck: true,
+      postSystemMessage: false,
+      reusableResults: new Map([
+        [
+          "echo",
+          {
+            codeTreeHash: inspAfter.codeTreeHash!,
+            baseBranchHead: inspAfter.currentBaseBranchHead,
+            durationMs: 12,
+            output: "valid-reused-output",
+            ranAt: Date.now(),
+          },
+        ],
+      ]),
+    });
+    expect(matchingReuse.results[0]?.reusedFromRun).toBe(true);
+    expect(matchingReuse.results[0]?.outputPreview).toContain("valid-reused-output");
+  });
+
+  test("PR verification summaries omit base-drifted checks and review in both deterministic draft and DeliverySummarizer", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, {
+      checks: {
+        commands: [{ id: "ok", name: "Typecheck", command: "true", runOnAutoCheck: true }],
+      },
+    });
+    const taskA = await createTask(repo, { title: "Task A" });
+    const wtA = await createTaskWorktree(repo, taskA.id);
+    const taskB = await createTask(repo, { title: "Task B" });
+    const wtB = await createTaskWorktree(repo, taskB.id);
+    fs.writeFileSync(path.join(wtA.path!, "shared.ts"), "export const version = 10;\n", "utf8");
+    fs.writeFileSync(path.join(wtB.path!, "feature.ts"), "export const feature = 'b-pr';\n", "utf8");
+
+    await runTaskChecks(repo, taskB.id, { postSystemMessage: false });
+    const inspBefore = await inspectTaskWorktree(repo, taskB.id, { syncIndex: false });
+    await recordTaskReview(repo, taskB.id, {
+      id: "rev-pr1",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      verdict: "pass",
+      summary: "LGTM before main moved",
+      markdown: "LGTM",
+      reviewedCodeTreeHash: inspBefore.codeTreeHash,
+      reviewedBaseBranchHead: inspBefore.currentBaseBranchHead,
+      reviewedAt: Date.now(),
+    });
+
+    // Advance main by merging task A.
+    await mergeTaskToMain(repo, taskA.id);
+
+    const stateB = readTaskState(repo, taskB.id);
+    const draft = buildDeterministicDeliveryDraft({
+      title: stateB.title,
+      files: [{ path: "feature.ts", status: "M", staged: false, unstaged: true, additions: 1, deletions: 1 }],
+      fingerprint: inspBefore.codeTreeHash,
+      latestChecks: stateB.latestChecks,
+      latestReview: stateB.latestReview,
+      checksBaseDrifted: true,
+      reviewBaseDrifted: true,
+    });
+    expect(draft.prBody).not.toContain("## 验证");
+    expect(draft.prBody).not.toContain("Typecheck");
+    expect(draft.prBody).not.toContain("LGTM before main moved");
+
+    // DeliverySummarizer fallback path must also omit base-drifted checks/review.
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+    });
+    const suggested = await executor.summarizeDelivery(repo, taskB.id);
+    expect(suggested.prBody).not.toContain("## 验证");
+    expect(suggested.prBody).not.toContain("Typecheck");
+    expect(suggested.prBody).not.toContain("LGTM before main moved");
+    await executor.shutdownAll();
   });
 
   test("OCC baseline binding marks checks & review stale when main advances and injects upstream drift into prompts", async () => {

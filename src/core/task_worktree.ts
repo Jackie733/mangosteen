@@ -583,20 +583,25 @@ async function taskComparisonBaseAsync(codeRoot: string, worktree: TaskWorktreeS
   return worktree.baseHead;
 }
 
-/** Resolve the current tip commit hash of the task's base branch (e.g. local main). */
+/**
+ * Resolve the current tip commit hash of the task's declared base branch (e.g. local main).
+ * When a task explicitly declares `baseBranch`, never silently fall back to an unrelated checked-out
+ * main repo `HEAD` if that branch cannot be resolved.
+ */
 export async function resolveBaseBranchTipAsync(
   projectRoot: string,
   baseBranch?: string | null,
 ): Promise<string | null> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) return null;
-  if (baseBranch) {
+  const trimmedBranch = baseBranch?.trim() || "";
+  if (trimmedBranch) {
     try {
-      const refRes = await execGit(base, ["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`]);
+      const refRes = await execGit(base, ["rev-parse", "--verify", `refs/heads/${trimmedBranch}^{commit}`]);
       const hash = refRes.code === 0 ? refRes.stdout.toString("utf8").trim() : "";
-      if (hash) return hash;
+      return hash || null;
     } catch {
-      // Fall back to main repo HEAD below.
+      return null;
     }
   }
   try {
@@ -1698,7 +1703,16 @@ export async function syncTaskWorktreeWithMain(
     throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");
   }
   const wt = canonicalRoot(state.worktree.path);
-  const mainHead = gitRun(base, ["rev-parse", "HEAD"]);
+  const declaredBaseBranch = state.worktree.baseBranch?.trim() || null;
+  const mainHead = await resolveBaseBranchTipAsync(base, declaredBaseBranch);
+  if (!mainHead) {
+    throw new MangosteenError(
+      "not_found",
+      declaredBaseBranch
+        ? `未找到任务声明的基线分支 ${declaredBaseBranch}，无法同步主干`
+        : "无法解析主仓库基线提交，无法同步主干",
+    );
+  }
   return withCodeRootLock(wt, "write", { kind: "worktree:sync", taskId }, async (lease) => {
     const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
     if (!inspection.hasUnsavedWork) {

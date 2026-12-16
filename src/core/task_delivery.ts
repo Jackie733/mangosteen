@@ -530,9 +530,25 @@ export interface TaskCheckStartInfo {
 
 export interface ReusableCheckResult {
   codeTreeHash: string;
+  /** Base branch tip commit hash captured when the agent ran this check (required for OCC-safe reuse). */
+  baseBranchHead?: string | null;
   durationMs: number;
   output: string;
   ranAt: number;
+}
+
+function canReuseVerifiedCheck(
+  reused: ReusableCheckResult | undefined,
+  currentTreeHash: string | null,
+  currentBaseBranchHead: string | null,
+): boolean {
+  if (!reused || !currentTreeHash || reused.codeTreeHash !== currentTreeHash) {
+    return false;
+  }
+  if (currentBaseBranchHead) {
+    return Boolean(reused.baseBranchHead && reused.baseBranchHead === currentBaseBranchHead);
+  }
+  return true;
 }
 
 export async function runTaskChecks(
@@ -583,13 +599,17 @@ export async function runTaskChecks(
   let commandsToExecute = await evaluateCommands();
   const failFast = projectMeta.checks?.failFast === true;
   const allowReuse = opts.onlyAutoCheck === true && !forceAllSelected && Boolean(opts.reusableResults && opts.reusableResults.size > 0);
-  const preSnap = allowReuse ? await observeGitSnapshot(codeRoot).catch(() => null) : null;
+  const [preSnap, preBaseBranchHead] = allowReuse
+    ? await Promise.all([
+        observeGitSnapshot(codeRoot).catch(() => null),
+        state.worktree.enabled ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch).catch(() => null) : Promise.resolve(null),
+      ])
+    : [null, null];
   const preHash = preSnap?.fingerprint ?? null;
   const hasCommandNeedingExec = commandsToExecute.some((item) => {
     if (item.skip) return false;
-    if (allowReuse && preHash) {
-      const reused = opts.reusableResults?.get(item.cmd.id);
-      if (reused && reused.codeTreeHash === preHash) return false;
+    if (allowReuse && canReuseVerifiedCheck(opts.reusableResults?.get(item.cmd.id), preHash, preBaseBranchHead)) {
+      return false;
     }
     return true;
   });
@@ -678,10 +698,11 @@ export async function runTaskChecks(
           });
           continue;
         }
-        const reused = allowReuse && codeTreeHash ? opts.reusableResults?.get(cmd.id) : undefined;
-        if (reused && reused.codeTreeHash === codeTreeHash) {
-          const header = `[mangosteen] 复用本轮执行中在同一代码快照（${codeTreeHash.slice(0, 10)}）上通过的检查结果\n`;
-          const fullLog = reused.output ? `${header}\n${reused.output}` : header;
+        const reused = allowReuse ? opts.reusableResults?.get(cmd.id) : undefined;
+        if (canReuseVerifiedCheck(reused, codeTreeHash, baseBranchHead)) {
+          const matchedReused = reused!;
+          const header = `[mangosteen] 复用本轮执行中在同一代码快照（${codeTreeHash!.slice(0, 10)}）上通过的检查结果\n`;
+          const fullLog = matchedReused.output ? `${header}\n${matchedReused.output}` : header;
           const sanitized = sanitizeOutput(fullLog, MAX_CHECK_LOG_BYTES).text;
           atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
           const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;
@@ -695,10 +716,10 @@ export async function runTaskChecks(
             reusedFromRun: true,
             exitCode: 0,
             timedOut: false,
-            durationMs: reused.durationMs,
+            durationMs: matchedReused.durationMs,
             outputPreview: preview,
             logPath: logRelPath,
-            ranAt: reused.ranAt,
+            ranAt: matchedReused.ranAt,
           });
           continue;
         }

@@ -124,14 +124,14 @@ export function TaskDeliveryDialog({
     <Dialog
       open={mode !== null}
       onOpenChange={(open) => {
-        if (!open && !submitting) onCancel();
+        if (!open && !submitting && !syncingMain) onCancel();
       }}
     >
       <DialogPopup
         className={mode === "pr" ? "sm:max-w-xl" : undefined}
         data-testid="delivery-dialog"
         finalFocus={() => resolveFinalFocus()}
-        showCloseButton={!submitting}
+        showCloseButton={!submitting && !syncingMain}
       >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
@@ -140,7 +140,7 @@ export function TaskDeliveryDialog({
           className="contents"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!submitting && !suggesting) onSubmit();
+            if (!submitting && !suggesting && !syncingMain) onSubmit();
           }}
         >
           <DialogPanel className="flex flex-col gap-4">
@@ -298,7 +298,7 @@ export function TaskDeliveryDialog({
                 size="sm"
                 variant="outline"
                 className="shrink-0"
-                disabled={!summarizerTarget || submitting}
+                disabled={!summarizerTarget || submitting || syncingMain}
                 loading={suggesting}
                 data-testid="delivery-generate-btn"
                 onClick={() => onGenerateText(suggestDone)}
@@ -329,12 +329,12 @@ export function TaskDeliveryDialog({
           </DialogPanel>
 
           <DialogFooter>
-            <DialogClose render={<Button type="button" variant="ghost" disabled={submitting} />}>
+            <DialogClose render={<Button type="button" variant="ghost" disabled={submitting || syncingMain} />}>
               取消
             </DialogClose>
             <Button
               type="submit"
-              disabled={submitting || suggesting}
+              disabled={submitting || suggesting || syncingMain}
               loading={submitting}
               data-testid="deliver-confirm-btn"
             >

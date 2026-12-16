@@ -816,6 +816,7 @@ export class HubExecutor {
       quotaPool: quotaInfo.quotaPool,
       billingMode: quotaInfo.billingMode,
       modelSpec,
+      ...(task.worktree.enabled ? { worktreeBaseBranch: task.worktree.baseBranch } : {}),
       autoCheckCommands,
     });
 
