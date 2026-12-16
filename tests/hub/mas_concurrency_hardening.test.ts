@@ -1,0 +1,623 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { withCodeRootLock } from "../../src/core/code_lock.ts";
+import {
+  createTask,
+  createTaskWorktree,
+  getTask,
+  initProject,
+  inspectTaskWorktree,
+  listUpstreamChangedFiles,
+  mergeTaskToMain,
+  readTaskState,
+  recordTaskReview,
+  runTaskChecks,
+  syncTaskWorktreeWithMain,
+} from "../../src/core/engine.ts";
+import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
+import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
+import { HubExecutor } from "../../src/hub/executor.ts";
+import { classifyCheckInfraFailure } from "../../src/hub/executor/post_run_pipeline.ts";
+import {
+  buildSteerPromptText,
+  buildTurnPromptWithMetrics,
+  parseReviewReportFromReply,
+} from "../../src/hub/prompt.ts";
+import type { HarnessInfo } from "../../src/hub/types.ts";
+import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
+import { deriveTaskDeliveryView } from "../../src/web/lib/taskDelivery.ts";
+
+const tempDirs: string[] = [];
+const servers: MangosteenServerHandle[] = [];
+const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
+
+function makeTempGitRepo(prefix = "mgs-mas-concurrency-"): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const repoRoot = path.join(root, "repo");
+  const hubDir = path.join(root, "hub");
+  fs.mkdirSync(repoRoot, { recursive: true });
+  fs.mkdirSync(hubDir, { recursive: true });
+  tempDirs.push(root);
+  process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "user.name", "Tester"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["config", "user.email", "tester@example.com"], { cwd: repoRoot, stdio: "ignore" });
+  fs.writeFileSync(path.join(repoRoot, "shared.ts"), "export const version = 1;\n", "utf8");
+  fs.writeFileSync(path.join(repoRoot, "feature.ts"), "export const feature = 'init';\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoRoot, stdio: "ignore" });
+  return repoRoot;
+}
+
+function makeHarnesses(): HarnessInfo[] {
+  return [
+    {
+      id: "codex",
+      label: "Codex",
+      subscription: "test",
+      detectedAt: Date.now(),
+      installed: true,
+      executable: process.execPath,
+      defaultModel: "gpt-6.2-sol",
+      models: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol", tier: "balanced", source: "detected" }],
+    },
+  ];
+}
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const s = servers.pop();
+    if (s) await s.stop();
+  }
+  if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+  else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, and steer", () => {
+  test("syncTaskWorktreeWithMain succeeds on a dirty worktree without self-locking revision_conflict", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo);
+    const task = await createTask(repo, { title: "Dirty sync test" });
+    const wt = await createTaskWorktree(repo, task.id);
+
+    // Dirty uncommitted edit in the task worktree.
+    fs.writeFileSync(path.join(wt.path!, "feature.ts"), "export const feature = 'dirty-local';\n", "utf8");
+
+    // Advance main on a non-conflicting file.
+    fs.writeFileSync(path.join(repo, "shared.ts"), "export const version = 2;\n", "utf8");
+    execFileSync("git", ["add", "shared.ts"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "advance main"], { cwd: repo, stdio: "ignore" });
+
+    const beforeInsp = await inspectTaskWorktree(repo, task.id, { syncIndex: false });
+    expect(beforeInsp.behindCommits).toBe(1);
+
+    const syncRes = await syncTaskWorktreeWithMain(repo, task.id);
+    expect(syncRes.synced).toBe(true);
+    expect(syncRes.conflict).toBe(false);
+
+    const afterInsp = await inspectTaskWorktree(repo, task.id, { syncIndex: false });
+    expect(afterInsp.behindCommits).toBe(0);
+    expect(fs.readFileSync(path.join(wt.path!, "shared.ts"), "utf8")).toContain("version = 2");
+    expect(fs.readFileSync(path.join(wt.path!, "feature.ts"), "utf8")).toContain("dirty-local");
+  });
+
+  test("runTaskChecks enforces code_lock read lock and clears codeTreeHash if files mutate mid-check", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, {
+      checks: {
+        commands: [
+          { id: "ok", name: "Clean check", command: "true", runOnAutoCheck: true },
+          {
+            id: "mutating",
+            name: "Mutating check",
+            command: "echo mutated >> feature.ts",
+            runOnAutoCheck: false,
+          },
+        ],
+      },
+    });
+    const task = await createTask(repo, { title: "Check lock & dirty read test" });
+    const wt = await createTaskWorktree(repo, task.id);
+
+    // 1. Holding a write lock on the worktree must reject concurrent runTaskChecks cleanly.
+    await withCodeRootLock(wt.path!, "write", { kind: "test:writer", taskId: task.id }, async () => {
+      await expect(
+        runTaskChecks(repo, task.id, { checkIds: ["ok"], postSystemMessage: false }),
+      ).rejects.toThrow(/正被写任务/);
+    });
+
+    // 2. If the worktree changes while checks execute, codeTreeHash must be cleared so it cannot appear fresh.
+    const dirtySnap = await runTaskChecks(repo, task.id, {
+      checkIds: ["mutating"],
+      postSystemMessage: false,
+    });
+    expect(dirtySnap.allPassed).toBe(true);
+    expect(dirtySnap.codeTreeHash).toBeNull();
+  });
+
+  test("OCC baseline binding marks checks & review stale when main advances and injects upstream drift into prompts", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, {
+      checks: {
+        commands: [{ id: "ok", name: "Pass", command: "true", runOnAutoCheck: true }],
+      },
+    });
+
+    const taskA = await createTask(repo, { title: "Task A updates shared contract" });
+    const wtA = await createTaskWorktree(repo, taskA.id);
+    const taskB = await createTask(repo, { title: "Task B implements feature" });
+    const wtB = await createTaskWorktree(repo, taskB.id);
+
+    // Both tasks make edits on disjoint files.
+    fs.writeFileSync(path.join(wtA.path!, "shared.ts"), "export const version = 2;\n", "utf8");
+    fs.writeFileSync(path.join(wtB.path!, "feature.ts"), "export const feature = 'b-edit';\n", "utf8");
+
+    // Task B runs checks & gets a passing review against main@v1.
+    const snapB = await runTaskChecks(repo, taskB.id, { postSystemMessage: false });
+    expect(snapB.baseBranchHead).toBeTruthy();
+
+    const inspBefore = await inspectTaskWorktree(repo, taskB.id, { syncIndex: false });
+    await recordTaskReview(repo, taskB.id, {
+      id: "rev-b1",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      verdict: "pass",
+      summary: "LGTM on v1",
+      markdown: "LGTM",
+      reviewedCodeTreeHash: inspBefore.codeTreeHash,
+      reviewedBaseBranchHead: inspBefore.currentBaseBranchHead,
+      reviewedAt: Date.now(),
+    });
+
+    const detailBefore = getTask(repo, taskB.id, {
+      diffStats: inspBefore.diffStats,
+      currentCodeTreeHash: inspBefore.codeTreeHash,
+      behindCommits: inspBefore.behindCommits,
+      currentBaseBranchHead: inspBefore.currentBaseBranchHead,
+    });
+    expect(detailBefore.checksStale).toBe(false);
+    expect(detailBefore.checksBaseDrifted).toBe(false);
+    expect(detailBefore.reviewStale).toBe(false);
+    expect(detailBefore.reviewBaseDrifted).toBe(false);
+    expect(detailBefore.behindCommits).toBe(0);
+
+    // Task A merges into main -> main advances to v2.
+    const mergeRes = await mergeTaskToMain(repo, taskA.id);
+    expect(mergeRes.cascadeResults.find((c) => c.taskId === taskB.id)?.status).toBe("drifted");
+
+    // Task B's own codeTreeHash did NOT change, yet base branch advanced.
+    const inspAfter = await inspectTaskWorktree(repo, taskB.id, { syncIndex: false });
+    expect(inspAfter.codeTreeHash).toBe(inspBefore.codeTreeHash);
+    expect(inspAfter.behindCommits).toBe(1);
+    expect(inspAfter.currentBaseBranchHead).not.toBe(inspBefore.currentBaseBranchHead);
+
+    const upstreamFiles = await listUpstreamChangedFiles(
+      repo,
+      inspAfter.baseHead!,
+      inspAfter.currentBaseBranchHead!,
+    );
+    expect(upstreamFiles).toContain("shared.ts");
+
+    const detailAfter = getTask(repo, taskB.id, {
+      diffStats: inspAfter.diffStats,
+      currentCodeTreeHash: inspAfter.codeTreeHash,
+      behindCommits: inspAfter.behindCommits,
+      currentBaseBranchHead: inspAfter.currentBaseBranchHead,
+    });
+    expect(detailAfter.checksStale).toBe(true);
+    expect(detailAfter.checksBaseDrifted).toBe(true);
+    expect(detailAfter.reviewStale).toBe(true);
+    expect(detailAfter.reviewBaseDrifted).toBe(true);
+    expect(detailAfter.behindCommits).toBe(1);
+
+    // Delivery view model must preserve stale status even when diffData fingerprint matches checksHash.
+    const view = deriveTaskDeliveryView({
+      detail: detailAfter,
+      detailUpdatedAt: 100,
+      diffData: {
+        branch: detailAfter.state.worktree.branch,
+        baseBranch: "main",
+        baseHead: inspAfter.baseHead,
+        head: inspAfter.head,
+        diffStats: inspAfter.diffStats,
+        observation: {
+          head: inspAfter.head,
+          baselineHead: inspAfter.baseHead,
+          fingerprint: inspAfter.codeTreeHash,
+          dirty: true,
+          files: [{ path: "feature.ts", status: "M", additions: 1, deletions: 1 }],
+          diff: "",
+        },
+        remoteProvider: null,
+        remoteRepo: null,
+        checkpoints: [],
+      } as never,
+      diffUpdatedAt: 200,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(view.checksStale).toBe(true);
+    expect(view.checksBaseDrifted).toBe(true);
+    expect(view.reviewStatus).toBe("stale");
+    expect(view.reviewBaseDrifted).toBe(true);
+    expect(view.behindCommits).toBe(1);
+
+    // Next-turn native_resume prompt injects concise upstream base drift State Diff.
+    const stateB = readTaskState(repo, taskB.id);
+    const builtResume = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: wtB.path!,
+      task: stateB,
+      userText: "继续完善功能",
+      mode: "auto",
+      handoffMode: "native_resume",
+      upstreamDrift: {
+        baseBranch: "main",
+        behindCommits: inspAfter.behindCommits,
+        changedFiles: upstreamFiles,
+      },
+    });
+    expect(builtResume.prompt).toContain("[Upstream Base Advanced]");
+    expect(builtResume.prompt).toContain("shared.ts");
+  });
+
+  test("parseReviewReportFromReply avoids negation false-blocks and never silently passes malformed or unstructured output", () => {
+    const valid = parseReviewReportFromReply({
+      replyText: 'Looks clean.\n```mangosteen-review\n{"verdict":"pass","summary":"All good","findings":[]}\n```',
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      reviewedCodeTreeHash: "hash-1",
+      reviewedBaseBranchHead: "main-1",
+    });
+    expect(valid.verdict).toBe("pass");
+    expect(valid.summary).toBe("All good");
+    expect(valid.reviewedBaseBranchHead).toBe("main-1");
+
+    // Negated Chinese prose without JSON block must NOT trigger "block" false positive!
+    const negated = parseReviewReportFromReply({
+      replyText: "本次改动整体清晰，未发现严重缺陷，无阻塞问题。",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      reviewedCodeTreeHash: "hash-1",
+    });
+    expect(negated.verdict).toBe("concern");
+    expect(negated.summary).toContain("未按结构化格式返回");
+
+    // Malformed JSON block must NOT silently default to "pass"!
+    const malformed = parseReviewReportFromReply({
+      replyText: 'Review details.\n```mangosteen-review\n{"verdict": "block", invalid json}\n```',
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      reviewedCodeTreeHash: "hash-1",
+    });
+    expect(malformed.verdict).toBe("concern");
+    expect(malformed.summary).toContain("未按结构化格式返回");
+
+    // Explicit Verdict line without JSON block is respected cleanly.
+    const explicit = parseReviewReportFromReply({
+      replyText: "Verdict: pass\nEverything checked out cleanly.",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      reviewedCodeTreeHash: "hash-1",
+    });
+    expect(explicit.verdict).toBe("pass");
+  });
+
+  test("classifyCheckInfraFailure identifies EADDRINUSE port collisions to avoid blind autoHeal loops", () => {
+    expect(
+      classifyCheckInfraFailure([
+        {
+          passed: false,
+          timedOut: false,
+          exitCode: 1,
+          outputPreview: "Error: listen EADDRINUSE: address already in use 127.0.0.1:4318",
+        },
+      ]),
+    ).toBe("resource_conflict");
+
+    expect(
+      classifyCheckInfraFailure([
+        {
+          passed: false,
+          timedOut: true,
+          exitCode: null,
+          outputPreview: "timed out",
+        },
+      ]),
+    ).toBe("infra");
+
+    expect(
+      classifyCheckInfraFailure([
+        {
+          passed: false,
+          timedOut: false,
+          exitCode: 1,
+          outputPreview: "expect(received).toBe(expected)",
+        },
+      ]),
+    ).toBe("none");
+  });
+
+  test("buildSteerPromptText preserves mentions/attachments and TurnDispatcher allows steering heal runs", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, {
+      automation: { autoCheck: true, autoHeal: true },
+      checks: {
+        commands: [{ id: "fail", name: "Failing check", command: "exit 1", runOnAutoCheck: true }],
+      },
+    });
+    const task = await createTask(repo, { title: "Steer heal + mentions test" });
+    const wt = await createTaskWorktree(repo, task.id);
+
+    const formatted = buildSteerPromptText({
+      projectRoot: repo,
+      taskId: task.id,
+      text: "请先看这个文件",
+      mentions: [{ path: "src/core/types.ts", startLine: 10, endLine: 20 }],
+      attachments: [
+        {
+          id: "att-1",
+          name: "spec.png",
+          mimeType: "image/png",
+          size: 128,
+          sha256: "a".repeat(64),
+          addedAt: Date.now(),
+        },
+      ],
+    });
+    expect(formatted).toContain("### Referenced Files");
+    expect(formatted).toContain("`src/core/types.ts:10-20`");
+    expect(formatted).toContain("### Attached Files");
+    expect(formatted).toContain("spec.png");
+
+    // Verify steering works during an active heal run and delivers mentions into session.steer.
+    const steeredPayloads: string[] = [];
+    let runCounter = 0;
+    let releaseHeal!: () => void;
+    let healStarted!: () => void;
+    const healStartedPromise = new Promise<void>((r) => {
+      healStarted = r;
+    });
+
+    const mockDriver: HarnessRunDriver = {
+      id: "codex_app_server",
+      canHandle: () => true,
+      capabilities: () => ({
+        steerMode: "native_mid_turn",
+        tokenStreaming: true,
+        nativeResume: true,
+        osSandbox: "none",
+      }),
+      resolveSpawn: () => ({
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 50)"],
+        displayCommand: "mock-codex",
+        stdioPipe: false,
+      }),
+      attach: (_child, options) => {
+        runCounter += 1;
+        if (runCounter === 1) {
+          // Mutate a file so autoCheck runs, fails, and launches autoHeal.
+          fs.writeFileSync(path.join(wt.path!, "feature.ts"), "export const feature = 'broken';\n", "utf8");
+          options.onReplyText("wrote edit");
+          return {
+            driverId: "codex_app_server",
+            capabilities: {
+              steerMode: "native_mid_turn",
+              tokenStreaming: true,
+              nativeResume: true,
+              osSandbox: "none",
+            },
+            done: Promise.resolve({ exitCode: 0, sessionId: "sess-1" }),
+            cancel: () => {},
+            flush: () => {},
+            readReplyTail: () => "wrote edit",
+          };
+        }
+
+        // Heal run stays alive until we steer it and release.
+        healStarted();
+        const done = new Promise<{ exitCode: number; sessionId: string }>((resolve) => {
+          releaseHeal = () => {
+            options.onReplyText("healed after steer");
+            resolve({ exitCode: 0, sessionId: "sess-1" });
+          };
+        });
+        return {
+          driverId: "codex_app_server",
+          capabilities: {
+            steerMode: "native_mid_turn",
+            tokenStreaming: true,
+            nativeResume: true,
+            osSandbox: "none",
+          },
+          done,
+          steer: async (input) => {
+            steeredPayloads.push(input.text);
+            return { accepted: true, mode: "native_mid_turn", turnIndex: 1 };
+          },
+          cancel: () => releaseHeal(),
+          flush: () => {},
+          readReplyTail: () => "healed after steer",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnesses(),
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "实现功能",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+
+    // Wait for autoCheck to fail and launch autoHeal.
+    await healStartedPromise;
+
+    const steerResult = await executor.dispatchTaskTurn(repo, task.id, {
+      text: "别改共享文件，只修 feature.ts",
+      dispatch: "steer",
+      mentions: [{ path: "feature.ts", startLine: 1 }],
+    });
+    expect(steerResult.kind).toBe("steered");
+    expect(steeredPayloads.length).toBe(1);
+    expect(steeredPayloads[0]).toContain("别改共享文件");
+    expect(steeredPayloads[0]).toContain("`feature.ts:1`");
+
+    releaseHeal();
+    await executor.shutdownAll();
+  });
+
+  test("POST /api/tasks/:id/checks rejects concurrent execution when task is running and merge broadcasts sibling updates", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, {
+      checks: {
+        commands: [{ id: "ok", name: "Pass", command: "true", runOnAutoCheck: true }],
+      },
+    });
+    const taskA = await createTask(repo, { title: "Task A" });
+    const wtA = await createTaskWorktree(repo, taskA.id);
+    const taskB = await createTask(repo, { title: "Task B" });
+    const wtB = await createTaskWorktree(repo, taskB.id);
+    fs.writeFileSync(path.join(wtA.path!, "shared.ts"), "export const version = 9;\n", "utf8");
+    fs.writeFileSync(path.join(wtB.path!, "feature.ts"), "export const feature = 'b';\n", "utf8");
+
+    let releaseRun!: () => void;
+    let runStarted!: () => void;
+    const runStartedPromise = new Promise<void>((r) => {
+      runStarted = r;
+    });
+
+    const blockingDriver: HarnessRunDriver = {
+      id: "codex_app_server",
+      canHandle: () => true,
+      capabilities: () => ({
+        steerMode: "native_mid_turn",
+        tokenStreaming: true,
+        nativeResume: true,
+        osSandbox: "none",
+      }),
+      resolveSpawn: () => ({
+        command: process.execPath,
+        args: ["-e", "setTimeout(() => {}, 50)"],
+        displayCommand: "mock-codex",
+        stdioPipe: false,
+      }),
+      attach: (_child, options) => {
+        runStarted();
+        const done = new Promise<{ exitCode: number; sessionId: string }>((resolve) => {
+          releaseRun = () => {
+            options.onReplyText("done");
+            resolve({ exitCode: 0, sessionId: "sess-block" });
+          };
+        });
+        return {
+          driverId: "codex_app_server",
+          capabilities: {
+            steerMode: "native_mid_turn",
+            tokenStreaming: true,
+            nativeResume: true,
+            osSandbox: "none",
+          },
+          done,
+          cancel: () => releaseRun(),
+          flush: () => {},
+          readReplyTail: () => "done",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnesses(),
+      driverRegistry: new RunDriverRegistry([blockingDriver]),
+    });
+    const server = await startMangosteenServer({
+      root: repo,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    servers.push(server);
+
+    const wsUrl = server.url.replace(/^http/, "ws") + "/ws";
+    const receivedEvents: Array<Record<string, unknown>> = [];
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => {
+      ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener("error", () => reject(new Error("ws failed")), { once: true });
+    });
+    ws.addEventListener("message", (ev) => {
+      try {
+        receivedEvents.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+      } catch {
+        // Ignore non-JSON frames.
+      }
+    });
+
+    try {
+      const turnRes = await fetch(`${server.url}/api/tasks/${taskB.id}/turns`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "working on B", mode: "auto" }),
+      });
+      expect(turnRes.status).toBe(200);
+      await runStartedPromise;
+
+      // Manual POST /checks while taskB is actively running must be rejected cleanly (409 already_running).
+      const busyChecksRes = await fetch(`${server.url}/api/tasks/${taskB.id}/checks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(busyChecksRes.status).toBe(409);
+
+      releaseRun();
+      // Wait briefly for taskB run to finish cleanly.
+      for (let i = 0; i < 40; i++) {
+        const detailRes = await fetch(`${server.url}/api/tasks/${taskB.id}`);
+        const detailJson = (await detailRes.json()) as { detail: { isRunning: boolean } };
+        if (!detailJson.detail.isRunning) break;
+        await Bun.sleep(25);
+      }
+
+      receivedEvents.length = 0;
+
+      // Merge taskA into main -> must broadcast sibling task.updated for taskB and expose behindCommits === 1.
+      const mergeRes = await fetch(`${server.url}/api/tasks/${taskA.id}/deliver/merge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ commitMessage: "merge A" }),
+      });
+      expect(mergeRes.status).toBe(200);
+
+      for (let i = 0; i < 20; i++) {
+        if (receivedEvents.some((ev) => ev.type === "task.updated" && ev.taskId === taskB.id)) break;
+        await Bun.sleep(20);
+      }
+      expect(receivedEvents.some((ev) => ev.type === "task.updated" && ev.taskId === taskB.id)).toBe(true);
+
+      const taskBDetailRes = await fetch(`${server.url}/api/tasks/${taskB.id}`);
+      expect(taskBDetailRes.status).toBe(200);
+      const taskBDetail = (await taskBDetailRes.json()) as {
+        detail: { behindCommits?: number; currentBaseBranchHead?: string | null };
+      };
+      expect(taskBDetail.detail.behindCommits).toBe(1);
+      expect(taskBDetail.detail.currentBaseBranchHead).toBeTruthy();
+    } finally {
+      ws.close();
+    }
+  });
+});

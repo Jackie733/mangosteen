@@ -92,7 +92,19 @@ export function TaskDeliveryBar({
             data-testid="delivery-bar-checks-stale"
             className="font-medium text-warning-foreground"
           >
-            Checks 已过期
+            {view.checksBaseDrifted ? "Checks 基线已过期" : "Checks 已过期"}
+          </span>
+        </>
+      )}
+      {view.behindCommits > 0 && (
+        <>
+          <SignalDot />
+          <span
+            data-testid="delivery-bar-behind-main"
+            className="font-medium text-warning-foreground"
+            title={`主干已新增 ${view.behindCommits} 个提交，当前沙箱尚未同步`}
+          >
+            落后主干 {view.behindCommits} 提交
           </span>
         </>
       )}

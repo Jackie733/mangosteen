@@ -139,6 +139,8 @@ export interface TaskChecksSnapshot {
   id: string;
   ranAt: number;
   codeTreeHash: string | null;
+  /** Base branch tip commit hash captured when checks executed (for OCC baseline drift detection). */
+  baseBranchHead?: string | null;
   allPassed: boolean;
   results: TaskCheckResult[];
 }
@@ -265,6 +267,14 @@ export interface TaskDetail {
   diffStats: TaskDiffStats;
   checksStale: boolean;
   reviewStale: boolean;
+  /** True when latest checks ran against an older base branch tip than the current base branch head. */
+  checksBaseDrifted?: boolean;
+  /** True when latest review ran against an older base branch tip than the current base branch head. */
+  reviewBaseDrifted?: boolean;
+  /** Number of commits the task worktree is behind its base branch tip (0 when up-to-date or closed). */
+  behindCommits?: number;
+  /** Current tip commit hash of the task's base branch (null when unavailable or closed). */
+  currentBaseBranchHead?: string | null;
   currentCodeTreeHash: string | null;
   isRunning: boolean;
   waitingElicitationCount: number;

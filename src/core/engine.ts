@@ -89,6 +89,8 @@ export {
   parseGitNumstat,
   parseGitNumstatAsync,
   inspectTaskWorktree,
+  resolveBaseBranchTipAsync,
+  listUpstreamChangedFiles,
   listTaskChangedFiles,
   detectWorktreeFileOverlaps,
   commitTaskWipCheckpoint,

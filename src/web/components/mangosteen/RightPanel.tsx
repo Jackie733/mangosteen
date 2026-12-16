@@ -528,7 +528,7 @@ export function RightPanel({
               showToast("已打包 Diff 批注发送给主程修复", "success");
             });
           }}
-          signals={(failedChecks || detail.checksStale || reviewWarning || taskOverlaps.length > 0) && (
+          signals={(failedChecks || detail.checksStale || reviewWarning || (detail.behindCommits ?? 0) > 0 || taskOverlaps.length > 0) && (
             <>
               {failedChecks && (
                 <span className="font-medium text-destructive" title="Checks 有失败项">
@@ -538,8 +538,11 @@ export function RightPanel({
               {detail.checksStale && (
                 <>
                   {failedChecks && <span aria-hidden="true" className="text-muted-foreground/60">·</span>}
-                  <span className="font-medium text-warning-foreground" title="代码有新改动，Checks 已过期">
-                    Checks 已过期
+                  <span
+                    className="font-medium text-warning-foreground"
+                    title={detail.checksBaseDrifted ? "主干已推进，Checks 基于旧基线" : "代码有新改动，Checks 已过期"}
+                  >
+                    {detail.checksBaseDrifted ? "Checks 基线过期" : "Checks 已过期"}
                   </span>
                 </>
               )}
@@ -553,9 +556,33 @@ export function RightPanel({
                   </span>
                 </>
               )}
-              {taskOverlaps.length > 0 && (
+              {(detail.behindCommits ?? 0) > 0 && (
                 <>
                   {(failedChecks || detail.checksStale || reviewWarning) && (
+                    <span aria-hidden="true" className="text-muted-foreground/60">·</span>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="diff-behind-main-warning"
+                    title={`主干已新增 ${detail.behindCommits} 个提交，点击将最新主干同步到当前沙箱`}
+                    disabled={busyAction !== null}
+                    className="inline-flex cursor-pointer items-center gap-1 font-medium text-warning-foreground underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                    onClick={() =>
+                      void runAction("sync", async () => {
+                        const res = await api.syncWorktree(selectedTaskId, activeProjectId);
+                        invalidateProjectTasks(activeProjectId, selectedTaskId);
+                        showToast(res.message, res.conflict ? "warning" : "success");
+                      })
+                    }
+                  >
+                    <RefreshCw aria-hidden="true" className="size-3" />
+                    <span>落后主干 {detail.behindCommits} 提交</span>
+                  </button>
+                </>
+              )}
+              {taskOverlaps.length > 0 && (
+                <>
+                  {(failedChecks || detail.checksStale || reviewWarning || (detail.behindCommits ?? 0) > 0) && (
                     <span aria-hidden="true" className="text-muted-foreground/60">·</span>
                   )}
                   <button
@@ -720,6 +747,7 @@ export function RightPanel({
               modelVisibility={modelVisibility}
               reviewerTarget={reviewerTarget}
               isClosed={isClosed}
+              isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
               busyAction={busyAction}
               onRunChecks={handleRunChecks}
               onRunReview={handleRunReview}

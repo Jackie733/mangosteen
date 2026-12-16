@@ -33,6 +33,7 @@ import {
   sliceMessagesAfterCompaction,
   type BuiltPromptSectionEntry,
   type ExternalCodeChangeReport,
+  type UpstreamBaseDriftReport,
   type WorkspaceSignalSummary,
 } from "./context_brief.ts";
 
@@ -104,6 +105,32 @@ function formatAttachments(projectRoot: string, taskId: string, attachments?: At
   const dir = taskAttachmentsDir(projectRoot, taskId);
   const lines = attachments.map((a) => `- \`${path.join(dir, attachmentFileName(a))}\` (${a.name}, ${a.mimeType})`);
   return `### Attached Files\n${lines.join("\n")}`;
+}
+
+/**
+ * Formats mid-turn steer text so file mentions, attachments, and optional skill instructions
+ * are preserved instead of silently dropped when sent to an active session.
+ */
+export function buildSteerPromptText(input: {
+  projectRoot: string;
+  taskId: string;
+  text: string;
+  mentions?: TaskFileMention[];
+  attachments?: AttachmentMeta[];
+  skillName?: string;
+}): string {
+  const parts: string[] = [input.text.trim()];
+  if (input.skillName) {
+    const skillBody = loadSkillPromptContent(input.projectRoot, input.skillName);
+    if (skillBody?.content.trim()) {
+      parts.push(`### Skill: /${input.skillName}\n${skillBody.content.trim()}`);
+    }
+  }
+  const mentionsSection = formatMentions(input.mentions);
+  if (mentionsSection) parts.push(mentionsSection);
+  const attachmentsSection = formatAttachments(input.projectRoot, input.taskId, input.attachments);
+  if (attachmentsSection) parts.push(attachmentsSection);
+  return parts.filter(Boolean).join("\n\n");
 }
 
 function formatRecentHistoryWithMetrics(
@@ -224,6 +251,8 @@ export function buildTurnPromptWithMetrics(input: {
   workspace?: WorkspaceSignalSummary;
   /** External workspace file changes detected since cursor's last synced codeTreeHash. */
   externalCodeChanges?: ExternalCodeChangeReport;
+  /** Upstream base branch drift summary (Tier 1: behindCommits + changed file list). */
+  upstreamDrift?: UpstreamBaseDriftReport;
   mentions?: TaskFileMention[];
   attachments?: AttachmentMeta[];
   skillName?: string;
@@ -304,6 +333,27 @@ export function buildTurnPromptWithMetrics(input: {
           fileList.length > 0
             ? `[Workspace Modified Externally] Files changed outside your session since your last turn (re-read before editing): ${fileList.join(", ")}`
             : `[Workspace Modified Externally] Files in \`${input.codeRoot}\` changed outside your session since your last turn; re-check modified files before editing.`,
+        ),
+      );
+    }
+
+    // 3b. Upstream base branch drift notice (concise State Diff; never interrupts mid-turn).
+    if (input.upstreamDrift && input.upstreamDrift.behindCommits > 0) {
+      const listed = input.upstreamDrift.changedFiles.slice(0, 12);
+      const filePart =
+        listed.length > 0
+          ? ` Modified upstream files: ${listed.map((f) => `\`${f}\``).join(", ")}${
+              input.upstreamDrift.changedFiles.length > listed.length
+                ? ` (+${input.upstreamDrift.changedFiles.length - listed.length} more)`
+                : ""
+            }.`
+          : "";
+      entries.push(
+        makeSectionEntry(
+          "upstream_base_drift",
+          "上游主干推进提醒",
+          3,
+          `[Upstream Base Advanced] Base branch \`${input.upstreamDrift.baseBranch}\` has ${input.upstreamDrift.behindCommits} new commit(s) not yet synced into this worktree.${filePart}`,
         ),
       );
     }
@@ -624,6 +674,7 @@ export function parseReviewReportFromReply(input: {
   reviewerHarness: string;
   reviewerModel: string;
   reviewedCodeTreeHash: string | null;
+  reviewedBaseBranchHead?: string | null;
   reviewedCommit?: string;
   reviewerSessionId?: string;
 }): ReviewReport {
@@ -631,7 +682,8 @@ export function parseReviewReportFromReply(input: {
   const blockRe = /```mangosteen-review\s*\n([\s\S]*?)```/i;
   const match = blockRe.exec(raw);
 
-  let verdict: ReviewVerdict = "pass";
+  let verdict: ReviewVerdict = "concern";
+  let parsedStructuredVerdict = false;
   let summary = "";
   let findings: ReviewFinding[] | undefined;
   let verifiedChecks: ReviewVerifiedCheck[] | undefined;
@@ -641,6 +693,7 @@ export function parseReviewReportFromReply(input: {
       const parsed = JSON.parse(match[1]) as Record<string, unknown>;
       if (parsed.verdict === "pass" || parsed.verdict === "concern" || parsed.verdict === "block") {
         verdict = parsed.verdict;
+        parsedStructuredVerdict = true;
       }
       if (typeof parsed.summary === "string" && parsed.summary.trim()) {
         summary = sanitizeOutput(parsed.summary.trim(), 2000).text;
@@ -682,18 +735,30 @@ export function parseReviewReportFromReply(input: {
           }));
       }
     } catch {
-      // Fall through to plain markdown fallback.
+      // Malformed JSON falls through to explicit verdict-line extraction or conservative concern fallback.
     }
   }
 
   const markdown = raw.replace(blockRe, "").trim() || raw || "已完成代码审查。";
+  if (!parsedStructuredVerdict) {
+    const explicitVerdictMatch = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:verdict|结论)(?:\*\*)?\s*[:：]\s*(?:\*\*)?(pass|concern|block)(?:\*\*)?\b/im.exec(
+      markdown,
+    );
+    if (explicitVerdictMatch?.[1]) {
+      verdict = explicitVerdictMatch[1].toLowerCase() as ReviewVerdict;
+      parsedStructuredVerdict = true;
+    } else {
+      verdict = "concern";
+    }
+  }
   if (!summary) {
     const firstLine = markdown.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "已完成代码审查";
-    summary = sanitizeOutput(firstLine.replace(/^#+\s*/, "").trim(), 400).text;
-    if (!match) {
-      if (/\bblock\b|严重缺陷|阻塞/i.test(markdown)) verdict = "block";
-      else if (/\bconcern\b|潜在风险|建议修改/i.test(markdown)) verdict = "concern";
-    }
+    const cleanedFirstLine = sanitizeOutput(firstLine.replace(/^#+\s*/, "").trim(), 400).text;
+    summary = parsedStructuredVerdict
+      ? cleanedFirstLine
+      : sanitizeOutput(`审查结果未按结构化格式返回，请人工查看正文：${cleanedFirstLine}`, 400).text;
+  } else if (!parsedStructuredVerdict) {
+    summary = sanitizeOutput(`审查结果未按结构化格式返回，请人工查看正文：${summary}`, 2000).text;
   }
 
   return {
@@ -706,6 +771,7 @@ export function parseReviewReportFromReply(input: {
     ...(findings && findings.length > 0 ? { findings } : {}),
     ...(verifiedChecks && verifiedChecks.length > 0 ? { verifiedChecks } : {}),
     reviewedCodeTreeHash: input.reviewedCodeTreeHash,
+    ...(input.reviewedBaseBranchHead ? { reviewedBaseBranchHead: input.reviewedBaseBranchHead } : {}),
     ...(input.reviewedCommit ? { reviewedCommit: input.reviewedCommit } : {}),
     ...(input.reviewerSessionId ? { reviewerSessionId: input.reviewerSessionId } : {}),
     reviewedAt: Date.now(),

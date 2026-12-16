@@ -40,6 +40,7 @@ export function ChecksTab({
   modelVisibility,
   reviewerTarget,
   isClosed,
+  isRunning = false,
   busyAction,
   onRunChecks,
   onRunReview,
@@ -59,6 +60,7 @@ export function ChecksTab({
   modelVisibility?: HubModelVisibilityConfig | null;
   reviewerTarget: ModelTarget | null;
   isClosed: boolean;
+  isRunning?: boolean;
   busyAction: string | null;
   onRunChecks: () => Promise<void> | void;
   onRunReview: () => Promise<void> | void;
@@ -122,8 +124,9 @@ export function ChecksTab({
             <Button
               size="xs"
               variant="outline"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || isRunning}
               loading={busyAction === "checks"}
+              title={isRunning ? "任务正在运行中，请等待结束后再执行检查" : undefined}
               onClick={() => void onRunChecks()}
             >
               <Play aria-hidden="true" className="size-3" />
@@ -137,7 +140,11 @@ export function ChecksTab({
             {!isClosed && detail.checksStale && (
               <Alert variant="warning" className="py-2 text-xs">
                 <AlertTriangle aria-hidden="true" />
-                <AlertDescription>检查结果已过期</AlertDescription>
+                <AlertDescription>
+                  {detail.checksBaseDrifted
+                    ? "主干已推进，当前检查基于旧基线（建议同步主干后重新运行）"
+                    : "检查结果已过期"}
+                </AlertDescription>
               </Alert>
             )}
             <div className="divide-y divide-border">
@@ -290,7 +297,9 @@ export function ChecksTab({
               </Badge>
             )}
             {!isClosed && state.latestReview && detail.reviewStale && (
-              <Badge size="sm" variant="secondary">已过期</Badge>
+              <Badge size="sm" variant="secondary">
+                {detail.reviewBaseDrifted ? "基线已过期" : "已过期"}
+              </Badge>
             )}
           </div>
           <Button

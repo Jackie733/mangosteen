@@ -52,9 +52,13 @@ export interface TaskWorktreeInspection {
   branch: string | null;
   head: string | null;
   baseHead: string | null;
+  /** Current tip commit hash of the base branch (e.g. local main), null if unavailable. */
+  currentBaseBranchHead: string | null;
   codeTreeHash: string | null;
   dirty: boolean;
   aheadCommits: number;
+  /** Commits the base branch has advanced beyond this worktree's merge-base. */
+  behindCommits: number;
   hasUnsavedWork: boolean;
   diffStats: TaskDiffStats;
   changedFiles?: string[];
@@ -579,6 +583,57 @@ async function taskComparisonBaseAsync(codeRoot: string, worktree: TaskWorktreeS
   return worktree.baseHead;
 }
 
+/** Resolve the current tip commit hash of the task's base branch (e.g. local main). */
+export async function resolveBaseBranchTipAsync(
+  projectRoot: string,
+  baseBranch?: string | null,
+): Promise<string | null> {
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return null;
+  if (baseBranch) {
+    try {
+      const refRes = await execGit(base, ["rev-parse", "--verify", `refs/heads/${baseBranch}^{commit}`]);
+      const hash = refRes.code === 0 ? refRes.stdout.toString("utf8").trim() : "";
+      if (hash) return hash;
+    } catch {
+      // Fall back to main repo HEAD below.
+    }
+  }
+  try {
+    const headRes = await execGit(base, ["rev-parse", "--verify", "HEAD^{commit}"]);
+    const hash = headRes.code === 0 ? headRes.stdout.toString("utf8").trim() : "";
+    return hash || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Lists repository-relative files modified on the base branch between `fromHead` and `toHead`. */
+export async function listUpstreamChangedFiles(
+  projectRoot: string,
+  fromHead: string,
+  toHead: string,
+  maxFiles = 20,
+): Promise<string[]> {
+  if (!fromHead || !toHead || fromHead === toHead) return [];
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return [];
+  try {
+    const res = await execGit(base, ["diff", "--name-only", `${fromHead}..${toHead}`]);
+    if (res.code !== 0) return [];
+    const out: string[] = [];
+    for (const rawLine of res.stdout.toString("utf8").split(/\r?\n/)) {
+      const file = rawLine.trim();
+      if (!file) continue;
+      out.push(file);
+      if (out.length >= maxFiles) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export async function inspectTaskWorktree(
   projectRoot: string,
   taskId: string,
@@ -594,9 +649,11 @@ export async function inspectTaskWorktree(
       branch: null,
       head: null,
       baseHead: null,
+      currentBaseBranchHead: null,
       codeTreeHash: null,
       dirty: false,
       aheadCommits: 0,
+      behindCommits: 0,
       hasUnsavedWork: false,
       diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
       changedFiles: [],
@@ -619,21 +676,29 @@ export async function inspectTaskWorktree(
       branch: wt.branch,
       head: null,
       baseHead: wt.baseHead,
+      currentBaseBranchHead: null,
       codeTreeHash: null,
       dirty: false,
       aheadCommits: 0,
+      behindCommits: 0,
       hasUnsavedWork: false,
       diffStats,
       changedFiles: [],
     };
   }
 
-  const snap = await observeGitSnapshot(codeRoot);
+  const [snap, currentBaseBranchHead] = await Promise.all([
+    observeGitSnapshot(codeRoot),
+    exists ? resolveBaseBranchTipAsync(base, wt.baseBranch) : Promise.resolve(null),
+  ]);
   const head = snap?.head || null;
   const baseHead = exists && head ? await taskComparisonBaseAsync(codeRoot, wt) : wt.baseHead;
-  const [aheadCommits, numstat] = await Promise.all([
+  const [aheadCommits, behindCommits, numstat] = await Promise.all([
     head && baseHead && head !== baseHead
       ? countCommitsBetween(codeRoot, baseHead, head).catch(() => 0)
+      : Promise.resolve(0),
+    exists && baseHead && currentBaseBranchHead && baseHead !== currentBaseBranchHead
+      ? countCommitsBetween(base, baseHead, currentBaseBranchHead).catch(() => 0)
       : Promise.resolve(0),
     parseGitNumstatAsync(codeRoot, baseHead),
   ]);
@@ -652,9 +717,11 @@ export async function inspectTaskWorktree(
     branch: wt.branch,
     head,
     baseHead,
+    currentBaseBranchHead,
     codeTreeHash: snap?.fingerprint ?? null,
     dirty,
     aheadCommits,
+    behindCommits,
     hasUnsavedWork,
     diffStats,
     changedFiles,
@@ -864,6 +931,7 @@ export async function commitTaskWipCheckpoint(
   projectRoot: string,
   taskId: string,
   label = "turn",
+  opts: { parentLeaseId?: string } = {},
 ): Promise<{ committed: boolean; commitHash?: string }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) return { committed: false };
@@ -872,25 +940,31 @@ export async function commitTaskWipCheckpoint(
     return { committed: false };
   }
   const wt = canonicalRoot(state.worktree.path);
-  return withCodeRootLock(wt, "write", { kind: "worktree:wip", taskId }, () => {
-    try {
-      execFileSync("git", ["-C", wt, "add", "-A", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: resolveGitCommitEnv(wt),
-      });
-      const staged = gitRun(wt, ["diff", "--cached", "--name-only"]);
-      if (!staged) return { committed: false };
-      const msg = `wip(${taskId}): ${label}`;
-      execFileSync("git", ["-C", wt, "commit", "-m", msg, "--no-verify"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: resolveGitCommitEnv(wt),
-      });
-      const commitHash = gitRun(wt, ["rev-parse", "HEAD"]);
-      return { committed: true, commitHash };
-    } catch {
-      return { committed: false };
-    }
-  });
+  return withCodeRootLock(
+    wt,
+    "write",
+    { kind: "worktree:wip", taskId },
+    () => {
+      try {
+        execFileSync("git", ["-C", wt, "add", "-A", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: resolveGitCommitEnv(wt),
+        });
+        const staged = gitRun(wt, ["diff", "--cached", "--name-only"]);
+        if (!staged) return { committed: false };
+        const msg = `wip(${taskId}): ${label}`;
+        execFileSync("git", ["-C", wt, "commit", "-m", msg, "--no-verify"], {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: resolveGitCommitEnv(wt),
+        });
+        const commitHash = gitRun(wt, ["rev-parse", "HEAD"]);
+        return { committed: true, commitHash };
+      } catch {
+        return { committed: false };
+      }
+    },
+    opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
+  );
 }
 
 export function listTaskWipCheckpoints(projectRoot: string, taskId: string): CommitInfo[] {
@@ -1625,7 +1699,7 @@ export async function syncTaskWorktreeWithMain(
   }
   const wt = canonicalRoot(state.worktree.path);
   const mainHead = gitRun(base, ["rev-parse", "HEAD"]);
-  return withCodeRootLock(wt, "write", { kind: "worktree:sync", taskId }, async () => {
+  return withCodeRootLock(wt, "write", { kind: "worktree:sync", taskId }, async (lease) => {
     const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
     if (!inspection.hasUnsavedWork) {
       execFileSync("git", ["-C", wt, "reset", "--hard", mainHead], { stdio: "ignore" });
@@ -1633,7 +1707,7 @@ export async function syncTaskWorktreeWithMain(
       return { synced: true, conflict: false, head: mainHead, message: "已快进同步到最新主干" };
     }
     if (inspection.dirty) {
-      await commitTaskWipCheckpoint(base, taskId, "pre-sync");
+      await commitTaskWipCheckpoint(base, taskId, "pre-sync", { parentLeaseId: lease.id });
     }
     try {
       execFileSync("git", ["-C", wt, "merge", "--no-edit", mainHead], {
@@ -1641,6 +1715,8 @@ export async function syncTaskWorktreeWithMain(
         env: resolveGitCommitEnv(wt),
       });
       const head = gitRun(wt, ["rev-parse", "HEAD"]);
+      const latestState = readTaskState(base, taskId);
+      await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: mainHead } });
       return { synced: true, conflict: false, head, message: "已将最新主干变更合入当前沙箱" };
     } catch {
       try {

@@ -495,7 +495,17 @@ export function MangosteenWorkspace() {
           setDialogMode(null);
           resetDeliveryForm();
         }
-        showToast("已 Squash 合入本地主干并清理 Worktree", "success");
+        const syncedCount = res.cascadeResults.filter((item) => item.status === "synced").length;
+        const driftedCount = res.cascadeResults.filter((item) => item.status === "drifted").length;
+        const cascadeParts: string[] = [];
+        if (syncedCount > 0) cascadeParts.push(`已自动同步 ${syncedCount} 个空闲任务`);
+        if (driftedCount > 0) cascadeParts.push(`${driftedCount} 个有改动任务落后主干`);
+        showToast(
+          cascadeParts.length > 0
+            ? `已 Squash 合入本地主干并清理 Worktree（${cascadeParts.join("，")}）`
+            : "已 Squash 合入本地主干并清理 Worktree",
+          "success",
+        );
       } else {
         const res = await api.createTaskPr(
           originTaskId,
@@ -531,6 +541,25 @@ export function MangosteenWorkspace() {
         delete next[originTaskKey];
         return next;
       });
+    }
+  };
+
+  const [syncingMain, setSyncingMain] = useState(false);
+
+  const handleSyncMainFromDialog = async () => {
+    if (!selectedTaskId || syncingMain) return;
+    setSyncingMain(true);
+    setSubmitError(null);
+    try {
+      const res = await api.syncWorktree(selectedTaskId, activeProjectId);
+      invalidateProjectTasks(activeProjectId, selectedTaskId);
+      await retryDiff();
+      showToast(res.message, res.conflict ? "warning" : "success");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "同步主干失败";
+      setSubmitError(message);
+    } finally {
+      setSyncingMain(false);
     }
   };
 
@@ -815,6 +844,8 @@ export function MangosteenWorkspace() {
         diffFailed={diffQuery.isError}
         diffFetching={diffQuery.isFetching}
         hasDiffData={Boolean(diffQuery.data)}
+        syncingMain={syncingMain}
+        onSyncMain={() => void handleSyncMainFromDialog()}
         onSubjectChange={(value) => {
           markFieldEdited("subject");
           setDeliverySubject(value);

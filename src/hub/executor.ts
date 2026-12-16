@@ -7,10 +7,12 @@ import {
   inspectTaskWorktree,
   isGeneralWorkspaceMeta,
   listRecentCommitSubjects,
+  listUpstreamChangedFiles,
   makeRunId,
   readProjectMeta,
   readTaskState,
   recycleIdleCleanWorktrees,
+  resolveBaseBranchTipAsync,
   resolveTaskCodeRoot,
   resolveWorkspaceKind,
   taskHandoffPath,
@@ -41,6 +43,7 @@ import {
   buildLivingHandoffMarkdown,
   detectExternalCodeChanges,
   type ExternalCodeChangeReport,
+  type UpstreamBaseDriftReport,
   type WorkspaceSignalSummary,
 } from "./context_brief.ts";
 import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "./drivers/registry.ts";
@@ -360,6 +363,18 @@ export class HubExecutor {
     });
 
     const insp = isGeneral ? null : await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+    const upstreamChangedFiles =
+      !isGeneral && insp && insp.behindCommits > 0 && insp.baseHead && insp.currentBaseBranchHead
+        ? await listUpstreamChangedFiles(base, insp.baseHead, insp.currentBaseBranchHead, 15).catch(() => [])
+        : [];
+    const upstreamDrift: UpstreamBaseDriftReport | undefined =
+      !isGeneral && insp && insp.behindCommits > 0
+        ? {
+            baseBranch: task.worktree.baseBranch || "main",
+            behindCommits: insp.behindCommits,
+            changedFiles: upstreamChangedFiles,
+          }
+        : undefined;
     const workspace: WorkspaceSignalSummary | undefined = insp
       ? {
           branch: insp.branch,
@@ -367,6 +382,9 @@ export class HubExecutor {
           diffStats: insp.diffStats,
           changedFiles: insp.changedFiles,
           codeTreeHash: insp.codeTreeHash,
+          behindCommits: insp.behindCommits,
+          currentBaseBranchHead: insp.currentBaseBranchHead,
+          upstreamChangedFiles,
         }
       : undefined;
     const externalCodeChanges =
@@ -390,6 +408,7 @@ export class HubExecutor {
       cursor: canResume ? existingCursor : undefined,
       workspace,
       externalCodeChanges,
+      upstreamDrift,
       outputLanguage,
       automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
       checks: projectMeta.checks,
@@ -511,6 +530,7 @@ export class HubExecutor {
     let fallbackFreshPrompt: string | undefined;
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
+    let baseBranchHeadBefore: string | null = null;
     let gitSyncBefore: GitSyncBaseline | null = null;
     let workspaceBefore: WorkspaceSignalSummary | undefined;
 
@@ -539,9 +559,13 @@ export class HubExecutor {
       promptSections = builtDelivery.sections;
       truncatedSections = builtDelivery.truncatedSections;
     } else if (opts.action === "review") {
-      const diffRes = await getTaskDiff(base, opts.taskId);
+      const [diffRes, resolvedBaseTip] = await Promise.all([
+        getTaskDiff(base, opts.taskId),
+        task.worktree.enabled ? resolveBaseBranchTipAsync(base, task.worktree.baseBranch) : Promise.resolve(null),
+      ]);
       codeTreeBefore = diffRes.observation.fingerprint;
       headBefore = diffRes.observation.head ?? null;
+      baseBranchHeadBefore = resolvedBaseTip;
       const builtReview = buildReviewPromptWithMetrics({
         projectRoot: base,
         codeRoot,
@@ -560,12 +584,15 @@ export class HubExecutor {
       const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: false });
       codeTreeBefore = insp.codeTreeHash;
       headBefore = insp.head;
+      baseBranchHeadBefore = insp.currentBaseBranchHead;
       workspaceBefore = {
         branch: insp.branch,
         baseBranch: task.worktree.baseBranch,
         diffStats: insp.diffStats,
         changedFiles: insp.changedFiles,
         codeTreeHash: insp.codeTreeHash,
+        behindCommits: insp.behindCommits,
+        currentBaseBranchHead: insp.currentBaseBranchHead,
       };
       const builtHeal = buildHealPromptWithMetrics({
         projectRoot: base,
@@ -601,7 +628,20 @@ export class HubExecutor {
           ]);
       codeTreeBefore = insp?.codeTreeHash ?? null;
       headBefore = insp?.head ?? null;
+      baseBranchHeadBefore = insp?.currentBaseBranchHead ?? null;
       gitSyncBefore = syncBaseline;
+      const upstreamChangedFiles =
+        !isGeneral && insp && insp.behindCommits > 0 && insp.baseHead && insp.currentBaseBranchHead
+          ? await listUpstreamChangedFiles(base, insp.baseHead, insp.currentBaseBranchHead, 15).catch(() => [])
+          : [];
+      const upstreamDrift: UpstreamBaseDriftReport | undefined =
+        !isGeneral && insp && insp.behindCommits > 0
+          ? {
+              baseBranch: task.worktree.baseBranch || "main",
+              behindCommits: insp.behindCommits,
+              changedFiles: upstreamChangedFiles,
+            }
+          : undefined;
       workspaceBefore = insp
         ? {
             branch: insp.branch,
@@ -609,6 +649,9 @@ export class HubExecutor {
             diffStats: insp.diffStats,
             changedFiles: insp.changedFiles,
             codeTreeHash: insp.codeTreeHash,
+            behindCommits: insp.behindCommits,
+            currentBaseBranchHead: insp.currentBaseBranchHead,
+            upstreamChangedFiles,
           }
         : undefined;
       const externalCodeChanges =
@@ -628,6 +671,7 @@ export class HubExecutor {
         cursor: canResume ? existingCursor : undefined,
         workspace: workspaceBefore,
         externalCodeChanges,
+        upstreamDrift,
         mentions: opts.mentions,
         attachments: opts.attachments,
         skillName: opts.skillName,
@@ -789,6 +833,7 @@ export class HubExecutor {
       handoffMode,
       codeTreeBefore,
       headBefore,
+      baseBranchHeadBefore,
       gitSyncBefore,
       workspaceBefore,
       preRunImageSnapshot,

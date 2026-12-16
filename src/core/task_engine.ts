@@ -278,6 +278,8 @@ export function computeTaskDetail(
   opts: {
     diffStats?: TaskDiffStats;
     currentCodeTreeHash?: string | null;
+    behindCommits?: number;
+    currentBaseBranchHead?: string | null;
     runtime?: RuntimeTaskSignals;
   } = {},
 ): TaskDetail {
@@ -285,20 +287,38 @@ export function computeTaskDetail(
   const diffStats = opts.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 };
   const isClosed = state.status === "closed";
   const currentCodeTreeHash = isClosed ? null : (opts.currentCodeTreeHash ?? null);
-  const checksStale = Boolean(
+  const currentBaseBranchHead = isClosed ? null : (opts.currentBaseBranchHead ?? null);
+  const behindCommits = isClosed ? 0 : Math.max(0, opts.behindCommits ?? 0);
+  const checksTreeStale = Boolean(
     !isClosed &&
       state.latestChecks &&
       currentCodeTreeHash &&
       state.latestChecks.codeTreeHash &&
       state.latestChecks.codeTreeHash !== currentCodeTreeHash,
   );
-  const reviewStale = Boolean(
+  const checksBaseDrifted = Boolean(
+    !isClosed &&
+      state.latestChecks &&
+      currentBaseBranchHead &&
+      state.latestChecks.baseBranchHead &&
+      state.latestChecks.baseBranchHead !== currentBaseBranchHead,
+  );
+  const checksStale = checksTreeStale || checksBaseDrifted;
+  const reviewTreeStale = Boolean(
     !isClosed &&
       state.latestReview &&
       currentCodeTreeHash &&
       state.latestReview.reviewedCodeTreeHash &&
       state.latestReview.reviewedCodeTreeHash !== currentCodeTreeHash,
   );
+  const reviewBaseDrifted = Boolean(
+    !isClosed &&
+      state.latestReview &&
+      currentBaseBranchHead &&
+      state.latestReview.reviewedBaseBranchHead &&
+      state.latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
+  );
+  const reviewStale = reviewTreeStale || reviewBaseDrifted;
   const hasCodeChanges = diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0;
   const derivedStatus = deriveTaskStatus(
     {
@@ -317,6 +337,10 @@ export function computeTaskDetail(
     diffStats,
     checksStale,
     reviewStale,
+    checksBaseDrifted,
+    reviewBaseDrifted,
+    behindCommits,
+    currentBaseBranchHead,
     currentCodeTreeHash,
     isRunning: Boolean(opts.runtime?.isRunning),
     waitingElicitationCount: opts.runtime?.waitingElicitationCount ?? 0,
@@ -355,6 +379,8 @@ export function getTask(
   opts: {
     diffStats?: TaskDiffStats;
     currentCodeTreeHash?: string | null;
+    behindCommits?: number;
+    currentBaseBranchHead?: string | null;
     runtime?: RuntimeTaskSignals;
   } = {},
 ): TaskDetail {

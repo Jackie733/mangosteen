@@ -498,12 +498,21 @@ export function buildDeterministicCompaction(input: {
   };
 }
 
+export interface UpstreamBaseDriftReport {
+  baseBranch: string;
+  behindCommits: number;
+  changedFiles: string[];
+}
+
 export interface WorkspaceSignalSummary {
   branch?: string | null;
   baseBranch?: string | null;
   diffStats?: TaskDiffStats;
   changedFiles?: readonly string[];
   codeTreeHash?: string | null;
+  behindCommits?: number;
+  currentBaseBranchHead?: string | null;
+  upstreamChangedFiles?: readonly string[];
 }
 
 export function formatWorkspaceStatusSection(
@@ -525,6 +534,21 @@ export function formatWorkspaceStatusSection(
     lines.push(`- Branch: \`${branch}\`${baseBranch ? ` -> \`${baseBranch}\`` : ""}${statPart}`);
   }
 
+  if (workspace?.behindCommits && workspace.behindCommits > 0) {
+    const upstreamFiles = (workspace.upstreamChangedFiles ?? []).slice(0, 12);
+    const filePart =
+      upstreamFiles.length > 0
+        ? ` — changed files: ${upstreamFiles.map((f) => `\`${f}\``).join(", ")}${
+            (workspace.upstreamChangedFiles?.length ?? 0) > upstreamFiles.length
+              ? ` (+${(workspace.upstreamChangedFiles?.length ?? 0) - upstreamFiles.length} more)`
+              : ""
+          }`
+        : "";
+    lines.push(
+      `- Upstream base \`${baseBranch || "main"}\` advanced by ${workspace.behindCommits} commit(s) (not yet synced into this worktree)${filePart}`,
+    );
+  }
+
   if (changedFiles.length > 0) {
     const listed = changedFiles.slice(0, MAX_MODIFIED_FILES_LISTED);
     const suffix = changedFiles.length > listed.length ? ` (+${changedFiles.length - listed.length} more)` : "";
@@ -533,9 +557,18 @@ export function formatWorkspaceStatusSection(
 
   const checks = task.latestChecks;
   if (checks && checks.results.length > 0) {
-    const staleTag =
-      workspace?.codeTreeHash && checks.codeTreeHash && workspace.codeTreeHash !== checks.codeTreeHash
-        ? " (stale)"
+    const checksTreeStale = Boolean(
+      workspace?.codeTreeHash && checks.codeTreeHash && workspace.codeTreeHash !== checks.codeTreeHash,
+    );
+    const checksBaseDrifted = Boolean(
+      workspace?.currentBaseBranchHead &&
+        checks.baseBranchHead &&
+        workspace.currentBaseBranchHead !== checks.baseBranchHead,
+    );
+    const staleTag = checksTreeStale
+      ? " (stale)"
+      : checksBaseDrifted
+        ? " (stale: base branch advanced)"
         : "";
     const failed = checks.results.filter((r) => !r.passed && !r.skipped);
     if (failed.length > 0) {
@@ -553,7 +586,10 @@ export function formatWorkspaceStatusSection(
   const review = task.latestReview;
   if (review && (review.verdict === "block" || review.verdict === "concern")) {
     const stale = Boolean(
-      workspace?.codeTreeHash && review.reviewedCodeTreeHash && workspace.codeTreeHash !== review.reviewedCodeTreeHash,
+      (workspace?.codeTreeHash && review.reviewedCodeTreeHash && workspace.codeTreeHash !== review.reviewedCodeTreeHash) ||
+        (workspace?.currentBaseBranchHead &&
+          review.reviewedBaseBranchHead &&
+          workspace.currentBaseBranchHead !== review.reviewedBaseBranchHead),
     );
     if (!stale) {
       const titles = (review.findings ?? []).slice(0, 6).map((f) => `[${f.severity}] ${f.title}`);
@@ -616,9 +652,12 @@ export function buildLivingHandoffMarkdown(input: {
   const review = task.latestReview;
   const reviewStale = Boolean(
     review &&
-      input.workspace?.codeTreeHash &&
-      review.reviewedCodeTreeHash &&
-      input.workspace.codeTreeHash !== review.reviewedCodeTreeHash,
+      ((input.workspace?.codeTreeHash &&
+        review.reviewedCodeTreeHash &&
+        input.workspace.codeTreeHash !== review.reviewedCodeTreeHash) ||
+        (input.workspace?.currentBaseBranchHead &&
+          review.reviewedBaseBranchHead &&
+          input.workspace.currentBaseBranchHead !== review.reviewedBaseBranchHead)),
   );
   if (review && !reviewStale && (review.findings?.length ?? 0) > 0) {
     const details = review.findings!
