@@ -86,10 +86,10 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
       },
       "/home/user%1",
     );
-    expect(def).toContain('WorkingDirectory="/home/user%%1"');
+    expect(def).toContain("WorkingDirectory=/home/user%%1");
     expect(def).toContain('Environment="HOME=/home/user%%1"');
     expect(def).toContain('Environment="PATH=/usr/bin:/opt/100%%bin"');
-    expect(def).toContain('ExecStart="/opt/100%%bun/$$HOME/bun" "/srv/app%%20/$$USER/index.ts" "node" "run"');
+    expect(def).toContain('ExecStart="/opt/100%%bun/$$HOME/bun" "run" "/srv/app%%20/$$USER/index.ts" "node" "run"');
   });
 
   test("failed native node service install rolls back unit file and writes no false record", async () => {

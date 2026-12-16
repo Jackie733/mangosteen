@@ -108,7 +108,7 @@ export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: st
     MANGOSTEEN_HUB_DIR: s.hubDir,
   };
   if (s.manager === "launchd") {
-    const args = [s.bunPath, s.cliPath, "node", "run"];
+    const args = [s.bunPath, "run", s.cliPath, "node", "run"];
     return [
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
@@ -135,9 +135,9 @@ export function renderNodeServiceDefinition(s: NodeServiceInstallation, home: st
     "",
     "[Service]",
     "Type=simple",
-    `WorkingDirectory=${escapeSystemdValue(s.workingDirectory)}`,
+    `WorkingDirectory=${validateText(s.workingDirectory).replace(/%/g, "%%")}`,
     ...Object.entries(envVars).map(([k, v]) => `Environment=${escapeSystemdValue(`${k}=${v}`)}`),
-    `ExecStart=${[s.bunPath, s.cliPath, "node", "run"].map((arg) => escapeSystemdValue(arg, true)).join(" ")}`,
+    `ExecStart=${[s.bunPath, "run", s.cliPath, "node", "run"].map((arg) => escapeSystemdValue(arg, true)).join(" ")}`,
     "Restart=always",
     "RestartSec=2",
     "KillMode=control-group",
@@ -282,6 +282,10 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
             atomicWriteFile(next.definitionPath, prevDef, 0o644);
           } else if (fs.existsSync(next.definitionPath)) {
             fs.unlinkSync(next.definitionPath);
+          }
+          if (kind === "systemd") {
+            await run("systemctl", ["--user", "disable", next.id]).catch(() => {});
+            await run("systemctl", ["--user", "daemon-reload"]).catch(() => {});
           }
         } catch {
           // Best-effort rollback.
