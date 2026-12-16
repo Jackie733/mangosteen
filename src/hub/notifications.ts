@@ -29,17 +29,30 @@ export function isValidWebhookUrl(raw: string): boolean {
   }
 }
 
+export function isValidPublicBaseUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" || u.protocol === "https:" || u.protocol === "mangosteen:";
+  } catch {
+    return false;
+  }
+}
+
 export function buildTaskDeepLink(
   publicBaseUrl: string | undefined,
   projectId: string | null | undefined,
   taskId: string,
 ): string | null {
   const base = publicBaseUrl?.trim().replace(/\/+$/, "");
-  if (!base || !isValidWebhookUrl(base)) return null;
+  if (!base || !isValidPublicBaseUrl(base)) return null;
   const params = new URLSearchParams();
   if (projectId) params.set("project", projectId);
   if (taskId) params.set("task", taskId);
   const qs = params.toString();
+  if (base.startsWith("mangosteen://")) {
+    const normalized = base === "mangosteen://" ? "mangosteen://open" : base;
+    return qs ? `${normalized}?${qs}` : normalized;
+  }
   return qs ? `${base}/?${qs}` : base;
 }
 

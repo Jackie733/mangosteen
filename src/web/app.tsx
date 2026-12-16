@@ -11,9 +11,16 @@ import { Input } from "./components/ui/input.tsx";
 import { AnchoredToastProvider, ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
+import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
 import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/Modals.tsx";
 import { Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
+import {
+  isDesktopApp,
+  openDesktopLauncher,
+  setDesktopBadgeCount,
+  subscribeDesktopNavigate,
+} from "./lib/desktopBridge.ts";
 import {
   focusComposerInput,
   isQuickNewTaskShortcut,
@@ -147,6 +154,16 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
             >
               {busy ? "验证中..." : "登录"}
             </Button>
+            {isDesktopApp() && (
+              <Button
+                type="button"
+                variant="outline"
+                className="w-full"
+                onClick={() => void openDesktopLauncher()}
+              >
+                前往连接管理（钥匙串保存密码）
+              </Button>
+            )}
           </CardPanel>
         </form>
       </Card>
@@ -179,8 +196,34 @@ function MangosteenShell() {
   }, []);
 
   useEffect(() => {
+    if (!isDesktopApp()) return;
+    return subscribeDesktopNavigate((target) => {
+      const ui = useUiStore.getState();
+      ui.selectTask(target.task ?? null, target.project ?? ui.activeProjectId);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktopApp() || !hub) return;
+    const projectAttention = hub.projects.reduce((sum, p) => sum + (p.attentionCount ?? 0), 0);
+    const generalAttention = hub.generalWorkspace?.attentionCount ?? 0;
+    void setDesktopBadgeCount(projectAttention + generalAttention);
+  }, [hub]);
+
+  useEffect(() => {
     if (!authed) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isDesktopApp() && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
+        const lower = event.key.toLowerCase();
+        if (lower === "w") {
+          const ui = useUiStore.getState();
+          if (ui.rightPanelOpen) {
+            event.preventDefault();
+            ui.setRightPanelOpen(false);
+            return;
+          }
+        }
+      }
       if (!isQuickNewTaskShortcut(event)) return;
       const ui = useUiStore.getState();
       if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
@@ -225,13 +268,23 @@ function MangosteenShell() {
   }, [activeProjectId, selectedTaskId, hub, selectTask, setActiveProjectId]);
 
   if (auth?.required && !auth.authenticated) {
-    return <LoginGate onLoggedIn={() => void refetchAuth()} />;
+    return (
+      <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+        <DesktopTitlebar />
+        <div className="min-h-0 flex-1 overflow-auto">
+          <LoginGate onLoggedIn={() => void refetchAuth()} />
+        </div>
+      </div>
+    );
   }
 
   return (
-    <div className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground">
-      <Sidebar />
-      <MangosteenWorkspace />
+    <div className="isolate relative flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
+      <DesktopTitlebar />
+      <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
+        <Sidebar />
+        <MangosteenWorkspace />
+      </div>
       <AddProjectModal />
       <GlobalSettingsModal />
       <ProjectSettingsModal />

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mangosteen Desktop</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="titlebar" id="titlebar" data-tauri-drag-region>
+    <div class="titlebar-left" data-tauri-drag-region>
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span class="brand-name" data-tauri-drag-region>Mangosteen</span>
+      <span class="badge" id="app-version">Desktop</span>
+    </div>
+    <div class="window-controls" id="window-controls">
+      <button type="button" class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
+        <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+      <button type="button" class="win-btn" id="btn-max" title="最大化/还原" aria-label="最大化/还原">
+        <svg width="10" height="10" viewBox="0 0 10 10"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+      <button type="button" class="win-btn win-btn-close" id="btn-close" title="关闭" aria-label="关闭">
+        <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.2"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <h1>连接到 Mangosteen Hub</h1>
+          <p class="muted">管理本机、局域网或 Tailscale 主控 Hub，访问密码安全保存在系统钥匙串中。</p>
+        </div>
+        <button type="button" class="btn btn-primary" id="btn-connect-active">进入当前工作台</button>
+      </div>
+
+      <div class="status-banner" id="status-banner" hidden></div>
+
+      <div class="grid">
+        <div class="col">
+          <div class="section-title">已保存的 Hub</div>
+          <div class="profile-list" id="profile-list"></div>
+          <div class="pref-row">
+            <label class="checkbox-label">
+              <input type="checkbox" id="chk-close-to-tray" checked />
+              <span>关闭主窗口时隐藏到系统托盘（保持后台通知）</span>
+            </label>
+          </div>
+        </div>
+
+        <form class="col form-card" id="profile-form">
+          <div class="section-title" id="form-title">新增 / 编辑 Hub 连接</div>
+          <input type="hidden" id="field-id" />
+          <label class="field">
+            <span>名称</span>
+            <input type="text" id="field-name" placeholder="例如：Linux 主控 / 本机 Hub" required />
+          </label>
+          <label class="field">
+            <span>Hub 地址</span>
+            <input type="text" id="field-url" placeholder="http://192.168.1.116:4318" required />
+          </label>
+          <label class="field">
+            <span id="password-label">访问密码（局域网 Hub 需填写，保存在系统钥匙串）</span>
+            <input type="password" id="field-password" placeholder="本机回环可留空；编辑时留空不修改" autocomplete="new-password" />
+          </label>
+          <div class="form-actions">
+            <button type="button" class="btn" id="btn-test">测试连接</button>
+            <button type="button" class="btn" id="btn-reset">新建</button>
+            <button type="submit" class="btn btn-primary" id="btn-save">保存并连接</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

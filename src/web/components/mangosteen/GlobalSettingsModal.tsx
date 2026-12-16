@@ -463,7 +463,7 @@ export function GlobalSettingsModal() {
                     size="sm"
                     value={publicBaseUrl}
                     onChange={(e) => setPublicBaseUrl(e.target.value)}
-                    placeholder="http://192.168.1.10:4318"
+                    placeholder="http://192.168.1.10:4318 或 mangosteen://open"
                     className="font-mono text-xs"
                   />
                 </div>

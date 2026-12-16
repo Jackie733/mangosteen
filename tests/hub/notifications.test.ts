@@ -22,8 +22,15 @@ describe("hub notifications", () => {
     expect(buildTaskDeepLink("http://192.168.1.10:4318/", "proj-1", "task-abc")).toBe(
       "http://192.168.1.10:4318/?project=proj-1&task=task-abc",
     );
+    expect(buildTaskDeepLink("mangosteen://open", "proj-1", "task-abc")).toBe(
+      "mangosteen://open?project=proj-1&task=task-abc",
+    );
+    expect(buildTaskDeepLink("mangosteen://open/", "proj-1", "task-abc")).toBe(
+      "mangosteen://open?project=proj-1&task=task-abc",
+    );
     expect(buildTaskDeepLink("", "proj-1", "task-abc")).toBeNull();
     expect(buildTaskDeepLink("not-a-url", "proj-1", "task-abc")).toBeNull();
+    expect(buildTaskDeepLink("javascript:alert(1)", "proj-1", "task-abc")).toBeNull();
   });
 
   test("formats provider-specific webhook payloads", () => {

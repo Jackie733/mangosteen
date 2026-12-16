@@ -1,4 +1,5 @@
 import type { AgentAction, PendingElicitationItem } from "../../core/types.ts";
+import { isDesktopApp, sendDesktopNotification } from "./desktopBridge.ts";
 
 export interface DesktopNotificationPayload {
   title: string;
@@ -114,6 +115,13 @@ export function deliverDesktopNotification(
   },
 ): boolean {
   if (typeof document === "undefined" || typeof window === "undefined") return false;
+  if (isDesktopApp()) {
+    if (!options.enabled || !document.hidden) return false;
+    // task.attention is already dispatched natively by the Rust background Hub watcher.
+    if (payload.tag.startsWith("mgs-attention-")) return false;
+    void sendDesktopNotification(payload.title, payload.body);
+    return true;
+  }
   const permission = getBrowserNotificationPermission();
   if (!canDeliverDesktopNotification({ enabled: options.enabled, hidden: document.hidden, permission })) {
     return false;
