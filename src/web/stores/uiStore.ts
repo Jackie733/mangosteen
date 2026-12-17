@@ -6,11 +6,24 @@ import {
   type TaskRouteHistoryMode,
 } from "../lib/taskRoute.ts";
 
+import {
+  applyResolvedThemeToDom,
+  getNextThemeMode,
+  persistTheme,
+  readStoredTheme,
+  resolveTheme,
+  resolveThemeFromStorageEvent,
+  subscribeSystemTheme,
+  type ResolvedTheme,
+  type ThemeMode,
+} from "../lib/theme.ts";
+
+export type { ResolvedTheme, ThemeMode };
+
 export type RightPanelTab = "diff" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
 export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "workspace";
 export type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
 export type TaskListFilter = "open" | "attention" | "closed";
-export type ThemeMode = "light" | "dark";
 
 export type ToastTone = "info" | "success" | "error" | "warning";
 
@@ -27,6 +40,7 @@ export const RIGHT_PANEL_MIN_WIDTH = 360;
 
 interface UiState {
   theme: ThemeMode;
+  resolvedTheme: ResolvedTheme;
   desktopNotifications: boolean;
   sidebarOpen: boolean;
   sidebarWidth: number;
@@ -82,32 +96,20 @@ interface UiState {
   dismissRewindToast: (taskId?: string) => void;
 }
 
-function readStoredTheme(): ThemeMode {
-  if (typeof window === "undefined") return "light";
-  const saved = window.localStorage.getItem("mgs.theme");
-  if (saved === "dark" || saved === "light") return saved;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function applyThemeToDom(theme: ThemeMode): void {
-  if (typeof document !== "undefined") {
-    document.documentElement.setAttribute("data-theme", theme);
-    window.localStorage.setItem("mgs.theme", theme);
-  }
-}
-
 function readStoredDesktopNotifications(): boolean {
   if (typeof window === "undefined") return false;
   return window.localStorage.getItem("mgs.desktopNotifications") === "1";
 }
 
 const initialTheme = readStoredTheme();
-applyThemeToDom(initialTheme);
+const initialResolvedTheme = resolveTheme(initialTheme);
+applyResolvedThemeToDom(initialResolvedTheme, initialTheme);
 const initialRoute = readCurrentTaskRoute();
 const initialSidebarOpen = typeof window !== "undefined" ? window.innerWidth >= 640 : true;
 
 export const useUiStore = create<UiState>((set, get) => ({
   theme: initialTheme,
+  resolvedTheme: initialResolvedTheme,
   desktopNotifications: readStoredDesktopNotifications(),
   sidebarOpen: initialSidebarOpen,
   sidebarWidth: 276,
@@ -129,13 +131,17 @@ export const useUiStore = create<UiState>((set, get) => ({
   activeRewindToast: null,
 
   setTheme: (theme) => {
-    applyThemeToDom(theme);
-    set({ theme });
+    const resolvedTheme = resolveTheme(theme);
+    persistTheme(theme);
+    applyResolvedThemeToDom(resolvedTheme, theme);
+    set({ theme, resolvedTheme });
   },
   toggleTheme: () => {
-    const next = get().theme === "dark" ? "light" : "dark";
-    applyThemeToDom(next);
-    set({ theme: next });
+    const next = getNextThemeMode(get().theme);
+    const resolvedTheme = resolveTheme(next);
+    persistTheme(next);
+    applyResolvedThemeToDom(resolvedTheme, next);
+    set({ theme: next, resolvedTheme });
   },
   setDesktopNotifications: (desktopNotifications) => {
     if (typeof window !== "undefined") {
@@ -245,3 +251,25 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({ activeRewindToast: null });
   },
 }));
+
+subscribeSystemTheme((systemTheme) => {
+  const { theme, resolvedTheme } = useUiStore.getState();
+  if (theme !== "system") return;
+  applyResolvedThemeToDom(systemTheme, "system");
+  if (resolvedTheme !== systemTheme) {
+    useUiStore.setState({ resolvedTheme: systemTheme });
+  }
+});
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (event) => {
+    const nextTheme = resolveThemeFromStorageEvent(event);
+    if (!nextTheme) return;
+    const nextResolved = resolveTheme(nextTheme);
+    applyResolvedThemeToDom(nextResolved, nextTheme);
+    const current = useUiStore.getState();
+    if (current.theme !== nextTheme || current.resolvedTheme !== nextResolved) {
+      useUiStore.setState({ theme: nextTheme, resolvedTheme: nextResolved });
+    }
+  });
+}

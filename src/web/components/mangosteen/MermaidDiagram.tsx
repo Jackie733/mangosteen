@@ -141,7 +141,7 @@ export function MermaidDiagram({
   code: string;
   streaming?: boolean;
 }) {
-  const theme = useUiStore((s) => s.theme);
+  const theme = useUiStore((s) => s.resolvedTheme);
   const uniqueId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const renderCounterRef = useRef(0);
   const lastRenderedKeyRef = useRef<string | null>(null);

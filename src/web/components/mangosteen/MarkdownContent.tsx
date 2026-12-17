@@ -220,7 +220,7 @@ function renderDiffCode(code: string) {
 
 function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const streaming = useContext(StreamingMarkdownContext);
-  const theme = useUiStore((s) => s.theme);
+  const theme = useUiStore((s) => s.resolvedTheme);
   const lowerLang = lang.trim().toLowerCase();
 
   // Route diagram & mindmap fences to interactive visualizers

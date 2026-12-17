@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FolderPlus,
   MessageSquare,
+  Monitor,
   Moon,
   Search,
   Settings,
@@ -69,7 +70,7 @@ interface SearchActionEntry {
   id: string;
   label: string;
   keywords: string;
-  icon: "new" | "add-project" | "settings" | "theme";
+  icon: "new" | "add-project" | "settings" | "theme-light" | "theme-dark" | "theme-system";
   run: () => void;
 }
 
@@ -119,7 +120,7 @@ export function GlobalSearchDialog() {
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const theme = useUiStore((s) => s.theme);
-  const toggleTheme = useUiStore((s) => s.toggleTheme);
+  const setTheme = useUiStore((s) => s.setTheme);
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -252,18 +253,48 @@ export function GlobalSearchDialog() {
         setGlobalSettingsOpen(true);
       },
     });
-    list.push({
-      kind: "action",
-      key: "action:toggle-theme",
-      id: "toggle-theme",
-      label: theme === "dark" ? "切换到浅色主题" : "切换到深色主题",
-      keywords: "theme dark light 主题 浅色 深色 明暗",
-      icon: "theme",
-      run: () => {
-        setOpen(false);
-        toggleTheme();
-      },
-    });
+    if (theme !== "light") {
+      list.push({
+        kind: "action",
+        key: "action:theme-light",
+        id: "theme-light",
+        label: "切换到浅色主题",
+        keywords: "theme light 主题 浅色 亮色 明暗",
+        icon: "theme-light",
+        run: () => {
+          setOpen(false);
+          setTheme("light");
+        },
+      });
+    }
+    if (theme !== "dark") {
+      list.push({
+        kind: "action",
+        key: "action:theme-dark",
+        id: "theme-dark",
+        label: "切换到深色主题",
+        keywords: "theme dark 主题 深色 暗色 明暗",
+        icon: "theme-dark",
+        run: () => {
+          setOpen(false);
+          setTheme("dark");
+        },
+      });
+    }
+    if (theme !== "system") {
+      list.push({
+        kind: "action",
+        key: "action:theme-system",
+        id: "theme-system",
+        label: "主题跟随设备",
+        keywords: "theme system auto device 主题 跟随设备 跟随系统 自动 明暗",
+        icon: "theme-system",
+        run: () => {
+          setOpen(false);
+          setTheme("system");
+        },
+      });
+    }
     return list;
   }, [
     quickTarget.disabled,
@@ -277,7 +308,7 @@ export function GlobalSearchDialog() {
     closeMobileSidebar,
     setAddProjectOpen,
     setGlobalSettingsOpen,
-    toggleTheme,
+    setTheme,
   ]);
 
   const normalizedQuery = query.trim().toLowerCase();
@@ -380,12 +411,12 @@ export function GlobalSearchDialog() {
         return <FolderPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
       case "settings":
         return <Settings aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
-      case "theme":
-        return theme === "dark" ? (
-          <Sun aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        ) : (
-          <Moon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-        );
+      case "theme-light":
+        return <Sun aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "theme-dark":
+        return <Moon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      case "theme-system":
+        return <Monitor aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
     }
   };
 

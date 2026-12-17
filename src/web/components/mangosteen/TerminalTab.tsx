@@ -79,7 +79,7 @@ export default function TerminalTab({
   projectId: string | null;
   taskId: string;
 }) {
-  const theme = useUiStore((s) => s.theme);
+  const theme = useUiStore((s) => s.resolvedTheme);
   const showToast = useUiStore((s) => s.showToast);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -131,7 +131,7 @@ export default function TerminalTab({
       lineHeight: 1.38,
       fontFamily:
         'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
-      theme: buildXtermTheme(useUiStore.getState().theme),
+      theme: buildXtermTheme(useUiStore.getState().resolvedTheme),
       scrollback: 3000,
     });
     const fitAddon = new FitAddon();

@@ -10,6 +10,7 @@ import {
   FolderPlus,
   GitCompareArrows,
   MessageSquare,
+  Monitor,
   Moon,
   MoreHorizontal,
   PanelLeftClose,
@@ -35,6 +36,7 @@ import {
   getQuickNewTaskShortcutHint,
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
+import { getThemeModeLabel } from "../../lib/theme.ts";
 import { cn } from "../../lib/utils.ts";
 import { invalidateProjectTasks, queryClient, qk, useHubStateQuery, useProjectQuery, useTasksQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
 import { useUiStore, type TaskListFilter } from "../../stores/uiStore.ts";
@@ -58,7 +60,7 @@ import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { Input } from "../ui/input.tsx";
-import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
+import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { getGlobalSearchShortcutHint } from "./GlobalSearchDialog.tsx";
@@ -392,7 +394,7 @@ function ProjectTaskRows({
 
 export function Sidebar() {
   const theme = useUiStore((s) => s.theme);
-  const toggleTheme = useUiStore((s) => s.toggleTheme);
+  const setTheme = useUiStore((s) => s.setTheme);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setDesktopNotifications = useUiStore((s) => s.setDesktopNotifications);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
@@ -993,20 +995,57 @@ export function Sidebar() {
               <BellOff aria-hidden="true" className="size-4" />
             )}
           </Button>
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            title="切换明暗主题"
-            aria-label="切换明暗主题"
-            className="text-muted-foreground hover:text-foreground"
-            onClick={toggleTheme}
-          >
-            {theme === "dark" ? (
-              <Sun aria-hidden="true" className="size-4" />
-            ) : (
-              <Moon aria-hidden="true" className="size-4" />
-            )}
-          </Button>
+          <Menu>
+            <MenuTrigger
+              render={
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  title={`界面主题：${getThemeModeLabel(theme)}`}
+                  aria-label={`界面主题：${getThemeModeLabel(theme)}`}
+                  data-testid="sidebar-theme-btn"
+                  className="text-muted-foreground hover:text-foreground"
+                />
+              }
+            >
+              {theme === "system" ? (
+                <Monitor aria-hidden="true" className="size-4" />
+              ) : theme === "dark" ? (
+                <Moon aria-hidden="true" className="size-4" />
+              ) : (
+                <Sun aria-hidden="true" className="size-4" />
+              )}
+            </MenuTrigger>
+            <MenuPopup side="top" align="end">
+              <MenuRadioGroup
+                value={theme}
+                onValueChange={(value) => {
+                  if (value === "light" || value === "dark" || value === "system") {
+                    setTheme(value);
+                  }
+                }}
+              >
+                <MenuRadioItem value="light" closeOnClick data-testid="sidebar-theme-light">
+                  <span className="inline-flex items-center gap-2">
+                    <Sun aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    <span>浅色</span>
+                  </span>
+                </MenuRadioItem>
+                <MenuRadioItem value="dark" closeOnClick data-testid="sidebar-theme-dark">
+                  <span className="inline-flex items-center gap-2">
+                    <Moon aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    <span>深色</span>
+                  </span>
+                </MenuRadioItem>
+                <MenuRadioItem value="system" closeOnClick data-testid="sidebar-theme-system">
+                  <span className="inline-flex items-center gap-2">
+                    <Monitor aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                    <span>跟随设备</span>
+                  </span>
+                </MenuRadioItem>
+              </MenuRadioGroup>
+            </MenuPopup>
+          </Menu>
         </div>
       </div>
 
