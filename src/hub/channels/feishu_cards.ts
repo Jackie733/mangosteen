@@ -34,6 +34,23 @@ function shorten(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
+function shortenFilePath(relPath: string, max = 48): string {
+  const clean = relPath.replace(/\\/g, "/").trim();
+  if (clean.length <= max) return clean;
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length <= 2) return `…${clean.slice(-(max - 1))}`;
+  const tail = parts.slice(-2).join("/");
+  if (tail.length + 2 >= max) return `…/${parts[parts.length - 1]!.slice(-(max - 3))}`;
+  const headBudget = max - tail.length - 2;
+  let head = "";
+  for (let i = 0; i < parts.length - 2; i += 1) {
+    const candidate = head ? `${head}${parts[i]!}/` : `${parts[i]!}/`;
+    if (candidate.length <= headBudget) head = candidate;
+    else break;
+  }
+  return head ? `${head}…/${tail}` : `…/${tail}`;
+}
+
 function markdown(content: string): Record<string, unknown> {
   return { tag: "markdown", content };
 }
@@ -1135,7 +1152,7 @@ function buildDiffCard(card: DiffCardPayload): FeishuCardJson {
     elements.push(markdown("<font color='grey'>当前工作区暂无代码变更。</font>"));
   } else {
     const fileLines = card.files.map(
-      (f) => `- \`${f.status || "M"}\` ${shorten(f.path, 52)} <font color='green'>+${f.additions}</font> <font color='red'>-${f.deletions}</font>`,
+      (f) => `- \`${f.status || "M"}\` ${shortenFilePath(f.path, 48)} <font color='green'>+${f.additions}</font> <font color='red'>-${f.deletions}</font>`,
     );
     if (card.truncatedCount && card.truncatedCount > 0) {
       fileLines.push(`<font color='grey'>… 另有 ${card.truncatedCount} 个变更文件，请在 MGS 查看完整 Diff</font>`);

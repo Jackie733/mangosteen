@@ -684,7 +684,13 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
 
     const task = await createTask(repoRoot, { title: "Harden delivery" });
     const wt = await createTaskWorktree(repoRoot, task.id);
-    fs.writeFileSync(path.join(wt.path!, "secure.ts"), "export const secure = true;\n", "utf8");
+    fs.writeFileSync(path.join(wt.path!, "secure.ts"), "export const secure = true;\nexport const line2 = 2;\n", "utf8");
+
+    // Verify getTaskDiff populates per-file additions/deletions on live worktrees (including untracked files).
+    const liveDiff = await getTaskDiff(repoRoot, task.id);
+    const secureFile = liveDiff.observation.files.find((f) => f.path === "secure.ts");
+    expect(secureFile?.additions).toBe(2);
+    expect(secureFile?.deletions).toBe(0);
 
     // 1. Reject CLI flag injection, URLs, and filesystem paths in remote name BEFORE touching worktree.
     for (const badRemote of ["--force", "--receive-pack=/bin/sh", "/tmp/evil.git", "https://evil.example/r.git", "git@github.com:a/b.git"]) {

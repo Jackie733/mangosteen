@@ -214,11 +214,16 @@ export async function observeGitChanges(
     });
   }
 
-  // Run name-status, unified diff, and commit log in parallel when requested.
-  const [nameRes, diffRes, logRes] = await Promise.all([
+  // Run name-status, numstat, unified diff, and commit log in parallel when requested.
+  const [nameRes, numstatRes, diffRes, logRes] = await Promise.all([
     validBaseRef
       ? execGit(base, ["diff", "--name-status", "-z", validBaseRef, "--", ".", ...EXCLUDE_PATHSPECS])
       : Promise.resolve(null),
+    validBaseRef
+      ? execGit(base, ["diff", "--numstat", "-z", validBaseRef, "--", ".", ...EXCLUDE_PATHSPECS])
+      : snapshot.head
+        ? execGit(base, ["diff", "--numstat", "-z", "HEAD", "--", ".", ...EXCLUDE_PATHSPECS])
+        : execGit(base, ["diff", "--numstat", "-z", "--cached", "--", ".", ...EXCLUDE_PATHSPECS]),
     includeDiff
       ? validBaseRef
         ? execGit(base, ["diff", validBaseRef, "--", ".", ...EXCLUDE_PATHSPECS])
@@ -231,24 +236,75 @@ export async function observeGitChanges(
       : Promise.resolve(null),
   ]);
 
+  const numstat =
+    numstatRes && numstatRes.code === 0
+      ? parseNumstatZ(numstatRes.stdout)
+      : { totals: { additions: 0, deletions: 0 }, perFile: new Map<string, { additions?: number; deletions?: number }>() };
+  const hasUntracked = entries.some((entry) => entry.xy === "??");
+  const gitRootForUntracked = hasUntracked ? await resolveGitToplevel(base) : base;
+
   const files = new Map<string, ChangedFile>();
   if (nameRes && nameRes.code === 0) {
     for (const entry of parseNameStatusZ(nameRes.stdout)) {
-      files.set(entry.path, { path: entry.path, status: entry.status, staged: false, unstaged: false });
+      const counts = numstat.perFile.get(entry.path);
+      files.set(entry.path, {
+        path: entry.path,
+        status: entry.status,
+        staged: false,
+        unstaged: false,
+        ...(counts?.additions !== undefined ? { additions: counts.additions } : {}),
+        ...(counts?.deletions !== undefined ? { deletions: counts.deletions } : {}),
+      });
     }
   }
   for (const entry of entries) {
     const staged = entry.xy[0] !== " " && entry.xy[0] !== "?";
     const unstaged = entry.xy[1] !== " ";
     const existing = files.get(entry.path);
+    const counts = numstat.perFile.get(entry.path);
     if (existing) {
-      files.set(entry.path, { ...existing, staged, unstaged });
+      files.set(entry.path, {
+        ...existing,
+        staged,
+        unstaged,
+        ...(counts?.additions !== undefined ? { additions: counts.additions } : {}),
+        ...(counts?.deletions !== undefined ? { deletions: counts.deletions } : {}),
+      });
     } else {
+      let untrackedAdd: number | undefined;
+      let untrackedDel: number | undefined;
+      if (entry.xy === "??" && !counts) {
+        try {
+          const full = path.join(gitRootForUntracked, entry.path);
+          const st = fs.lstatSync(full);
+          if (st.isFile() && !st.isSymbolicLink() && st.size <= 512 * 1024) {
+            const buf = fs.readFileSync(full);
+            if (!buf.includes(0)) {
+              const lines = buf.toString("utf8").split("\n");
+              if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+              untrackedAdd = lines.length;
+              untrackedDel = 0;
+            }
+          }
+        } catch {
+          // Ignore single untracked file read failure.
+        }
+      }
       files.set(entry.path, {
         path: entry.path,
         status: entry.xy === "??" ? "??" : entry.xy.trim() || "M",
         staged,
         unstaged,
+        ...(counts?.additions !== undefined
+          ? { additions: counts.additions }
+          : untrackedAdd !== undefined
+            ? { additions: untrackedAdd }
+            : {}),
+        ...(counts?.deletions !== undefined
+          ? { deletions: counts.deletions }
+          : untrackedDel !== undefined
+            ? { deletions: untrackedDel }
+            : {}),
       });
     }
   }
@@ -268,12 +324,10 @@ export async function observeGitChanges(
       diffReason = "暂存区 diff 生成失败";
     }
 
-    const hasUntracked = entries.some((entry) => entry.xy === "??");
     if (hasUntracked) {
-      const gitRoot = await resolveGitToplevel(base);
       for (const entry of entries) {
         if (entry.xy === "??") {
-          const patch = formatUntrackedDiff(gitRoot, entry.path);
+          const patch = formatUntrackedDiff(gitRootForUntracked, entry.path);
           if (patch) diffChunks.push(patch);
         }
       }
