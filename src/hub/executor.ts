@@ -490,7 +490,9 @@ export class HubExecutor {
     if (isGeneral && (opts.action === "review" || opts.action === "summarize")) {
       throw new MangosteenError("invalid_input", "通用会话未绑定代码仓库，不支持代码审查或交付总结");
     }
-    const { codeRoot } = await ensureTaskWorktreeMounted(base, opts.taskId);
+    const { codeRoot } = await ensureTaskWorktreeMounted(base, opts.taskId, {
+      activeTaskIds: this.getActiveTaskIdsForRoot(base),
+    });
     opts.summarySignal?.throwIfAborted();
     const task = readTaskState(base, opts.taskId);
 
@@ -561,7 +563,9 @@ export class HubExecutor {
     } else if (opts.action === "review") {
       const [diffRes, resolvedBaseTip] = await Promise.all([
         getTaskDiff(base, opts.taskId),
-        task.worktree.enabled ? resolveBaseBranchTipAsync(base, task.worktree.baseBranch) : Promise.resolve(null),
+        task.worktree.enabled
+          ? resolveBaseBranchTipAsync(base, task.worktree.baseBranch, task.worktree.baseRef)
+          : Promise.resolve(null),
       ]);
       codeTreeBefore = diffRes.observation.fingerprint;
       headBefore = diffRes.observation.head ?? null;

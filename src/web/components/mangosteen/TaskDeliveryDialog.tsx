@@ -4,6 +4,7 @@ import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.t
 import {
   formatDeliveryReviewBadge,
   formatRemoteProviderLabel,
+  formatTargetBranchLabel,
   type TaskDeliveryViewModel,
 } from "../../lib/taskDelivery.ts";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert.tsx";
@@ -26,13 +27,16 @@ import { Textarea } from "../ui/textarea.tsx";
 import { ModelTargetSettings } from "./ReviewerModelSettings.tsx";
 
 export interface TaskDeliveryDialogProps {
-  mode: "merge" | "pr" | null;
+  mode: "merge" | "pr" | "commit" | null;
   view: TaskDeliveryViewModel;
   subject: string;
   body: string;
   prBody: string;
+  prBaseBranch?: string;
+  availableBranches?: string[];
   pushAfterMerge: boolean;
   releaseAfterPr: boolean;
+  releaseAfterCommit?: boolean;
   summarizerTarget: ModelTarget | null;
   harnesses: HarnessInfo[];
   modelVisibility?: HubModelVisibilityConfig | null;
@@ -49,8 +53,10 @@ export interface TaskDeliveryDialogProps {
   onSubjectChange: (value: string) => void;
   onBodyChange: (value: string) => void;
   onPrBodyChange: (value: string) => void;
+  onPrBaseBranchChange?: (value: string) => void;
   onPushAfterMergeChange: (value: boolean) => void;
   onReleaseAfterPrChange: (value: boolean) => void;
+  onReleaseAfterCommitChange?: (value: boolean) => void;
   onSummarizerChange: (target: ModelTarget) => void;
   onGenerateText: (force: boolean) => void;
   onRetryDiff: () => void;
@@ -65,8 +71,11 @@ export function TaskDeliveryDialog({
   subject,
   body,
   prBody,
+  prBaseBranch,
+  availableBranches = [],
   pushAfterMerge,
   releaseAfterPr,
+  releaseAfterCommit = true,
   summarizerTarget,
   harnesses,
   modelVisibility,
@@ -83,8 +92,10 @@ export function TaskDeliveryDialog({
   onSubjectChange,
   onBodyChange,
   onPrBodyChange,
+  onPrBaseBranchChange,
   onPushAfterMergeChange,
   onReleaseAfterPrChange,
+  onReleaseAfterCommitChange,
   onSummarizerChange,
   onGenerateText,
   onRetryDiff,
@@ -94,6 +105,8 @@ export function TaskDeliveryDialog({
 }: TaskDeliveryDialogProps) {
   const isPrUpdate = mode === "pr" && view.isPrUpdate;
   const reviewBadge = formatDeliveryReviewBadge(view.reviewStatus);
+  const targetLabel = formatTargetBranchLabel(view.targetBranch);
+  const effectivePrTarget = prBaseBranch?.trim() || view.targetBranch || "";
 
   const signalNotices: Array<{ key: string; variant: "error" | "warning" | "secondary"; text: string }> = [];
   if (reviewBadge.dialogNotice) {
@@ -114,20 +127,37 @@ export function TaskDeliveryDialog({
     signalNotices.push({
       key: "checks-stale",
       variant: "warning",
-      text: view.checksBaseDrifted ? "Checks 基于旧主干（已过期）" : "Checks 已过期",
+      text: view.checksBaseDrifted ? `Checks 基于旧 ${targetLabel}（已过期）` : "Checks 已过期",
     });
   }
 
-  const title = mode === "merge" ? "合入主干" : isPrUpdate ? `更新 PR #${view.pr?.number ?? ""}` : "创建 PR";
-  const willPushAfterMerge = mode === "merge" && view.hasOriginRemote && pushAfterMerge;
+  const title =
+    mode === "commit"
+      ? `整理提交到 ${view.sourceBranch || "当前分支"}`
+      : mode === "merge"
+        ? view.targetBranch && view.targetBranch !== "main" && view.targetBranch !== "master"
+          ? `合入 ${view.targetBranch}`
+          : "合入主干"
+        : isPrUpdate
+          ? `更新 PR #${view.pr?.number ?? ""}`
+          : "创建 PR";
+  const willPushAfterMerge = (mode === "merge" || mode === "commit") && view.hasOriginRemote && pushAfterMerge;
   const confirmLabel =
-    mode === "merge"
+    mode === "commit"
       ? willPushAfterMerge
-        ? "确认合入并推送"
-        : "确认合入主干"
-      : isPrUpdate
-        ? "确认推送并更新 PR"
-        : "确认推送并创建 PR";
+        ? "确认提交并推送"
+        : releaseAfterCommit
+          ? "确认提交并释放 Worktree"
+          : "确认整理提交"
+      : mode === "merge"
+        ? willPushAfterMerge
+          ? "确认合入并推送"
+          : view.targetBranch && view.targetBranch !== "main" && view.targetBranch !== "master"
+            ? `确认合入 ${view.targetBranch}`
+            : "确认合入主干"
+        : isPrUpdate
+          ? "确认推送并更新 PR"
+          : "确认推送并创建 PR";
 
   return (
     <Dialog
@@ -153,7 +183,7 @@ export function TaskDeliveryDialog({
           }}
         >
           <DialogPanel className="flex flex-col gap-4">
-            {(view.sourceBranch || view.targetBranch || mode === "merge" || (mode === "pr" && view.remoteRepo)) && (
+            {(view.sourceBranch || view.targetBranch || mode === "merge" || mode === "commit" || (mode === "pr" && view.remoteRepo)) && (
               <div
                 data-testid="delivery-context-summary"
                 className="flex flex-wrap items-center gap-x-2 gap-y-2 rounded-lg border border-border bg-muted px-3 py-2 text-xs text-muted-foreground"
@@ -164,17 +194,47 @@ export function TaskDeliveryDialog({
                     {view.sourceBranch && (
                       <span className="truncate font-mono text-foreground">{view.sourceBranch}</span>
                     )}
-                    {view.sourceBranch && view.targetBranch && (
+                    {mode !== "commit" && view.sourceBranch && (mode === "pr" ? effectivePrTarget : view.targetBranch) && (
                       <ArrowRight className="size-3 shrink-0 text-muted-foreground" aria-hidden="true" />
                     )}
-                    {view.targetBranch && (
-                      <span className="truncate font-mono text-foreground">{view.targetBranch}</span>
+                    {mode === "pr" && onPrBaseBranchChange && availableBranches.length > 0 ? (
+                      <select
+                        aria-label="PR 目标分支"
+                        data-testid="delivery-pr-base-branch-select"
+                        disabled={submitting}
+                        value={effectivePrTarget}
+                        onChange={(e) => onPrBaseBranchChange(e.target.value)}
+                        className="h-6 rounded-md border border-border bg-background px-1.5 font-mono text-xs text-foreground"
+                      >
+                        {!availableBranches.includes(effectivePrTarget) && effectivePrTarget && (
+                          <option value={effectivePrTarget}>{effectivePrTarget}</option>
+                        )}
+                        {availableBranches.map((b) => (
+                          <option key={b} value={b}>
+                            {b}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      mode !== "commit" &&
+                      (mode === "pr" ? effectivePrTarget : view.targetBranch) && (
+                        <span className="truncate font-mono text-foreground">
+                          {mode === "pr" ? effectivePrTarget : view.targetBranch}
+                        </span>
+                      )
                     )}
+                  </span>
+                )}
+                {mode === "commit" && (
+                  <span className="ms-auto shrink-0 text-xs text-muted-foreground">
+                    保留历史提交 · 仅整理本任务改动
                   </span>
                 )}
                 {mode === "merge" && (
                   <span className="ms-auto shrink-0 text-xs text-muted-foreground">
-                    Squash 合入 · 自动清理 Worktree
+                    {view.branchMode === "attach"
+                      ? "合入目标分支 · 保留源分支"
+                      : "Squash 合入 · 自动清理 Worktree"}
                   </span>
                 )}
                 {mode === "pr" && view.remoteRepo && (
@@ -208,14 +268,18 @@ export function TaskDeliveryDialog({
               </Alert>
             )}
 
-            {mode === "merge" && view.mainDirty && (
+            {mode === "merge" && view.targetWorktreeDirty && (
               <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-main-dirty-warning">
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">
-                  主仓库工作区存在{view.mainDirtyFilesCount > 0 ? ` ${view.mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干
+                  {view.targetBranchCheckedOutIn === "other_worktree"
+                    ? `目标分支 ${targetLabel} 所在的工作区存在`
+                    : `主仓库当前检出 ${targetLabel} 且存在`}
+                  {view.targetWorktreeDirtyFilesCount > 0 ? ` ${view.targetWorktreeDirtyFilesCount} 个` : ""}
+                  未提交改动，暂无法直接合入 {targetLabel}
                   {view.canCreateOrUpdatePr && view.hasOriginRemote
-                    ? "；可改为创建/更新 PR（在独立 Worktree 执行，不受主仓库影响），或先提交/暂存主仓库改动。"
-                    : "，请先提交或暂存主仓库改动后再合入。"}
+                    ? "；可改为创建/更新 PR（在独立 Worktree 执行，不受影响），或先提交/暂存目标工作区改动。"
+                    : "，请先提交或暂存目标工作区改动后再合入。"}
                 </AlertDescription>
                 {view.canCreateOrUpdatePr && view.hasOriginRemote && onSwitchToPr && (
                   <AlertAction>
@@ -234,12 +298,12 @@ export function TaskDeliveryDialog({
               </Alert>
             )}
 
-            {view.behindCommits > 0 && (
+            {mode !== "commit" && view.behindCommits > 0 && (
               <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-behind-main-warning">
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">
-                  主干已新增 {view.behindCommits} 个提交，当前沙箱尚未同步
-                  {view.checksBaseDrifted || view.reviewBaseDrifted ? "，现有检查/审查基于旧主干" : ""}。建议先同步主干再合入，确认无影响也可直接合入。
+                  {targetLabel} 已新增 {view.behindCommits} 个提交，当前沙箱尚未同步
+                  {view.checksBaseDrifted || view.reviewBaseDrifted ? `，现有检查/审查基于旧 ${targetLabel}` : ""}。建议先同步 {targetLabel} 再合入，确认无影响也可直接合入。
                 </AlertDescription>
                 {onSyncMain && (
                   <AlertAction>
@@ -253,7 +317,7 @@ export function TaskDeliveryDialog({
                       onClick={onSyncMain}
                     >
                       <RefreshCw className="size-3" aria-hidden="true" />
-                      <span>先同步主干</span>
+                      <span>先同步 {targetLabel}</span>
                     </Button>
                   </AlertAction>
                 )}
@@ -343,7 +407,7 @@ export function TaskDeliveryDialog({
               </Button>
             </div>
 
-            {mode === "merge" && view.hasOriginRemote && (
+            {(mode === "merge" || mode === "commit") && view.hasOriginRemote && (
               <Label className="cursor-pointer font-normal text-xs text-muted-foreground">
                 <Checkbox
                   data-testid="delivery-push-after-merge-checkbox"
@@ -351,7 +415,23 @@ export function TaskDeliveryDialog({
                   checked={pushAfterMerge}
                   onCheckedChange={(value) => onPushAfterMergeChange(Boolean(value))}
                 />
-                <span>合入后自动推送到 origin（非强推）</span>
+                <span>
+                  {mode === "commit"
+                    ? `提交后自动推送 ${view.sourceBranch || "当前分支"} 到 origin（非强推）`
+                    : `合入后自动推送 ${targetLabel} 到 origin（非强推）`}
+                </span>
+              </Label>
+            )}
+
+            {mode === "commit" && onReleaseAfterCommitChange && (
+              <Label className="cursor-pointer font-normal text-xs text-muted-foreground">
+                <Checkbox
+                  data-testid="delivery-release-after-commit-checkbox"
+                  disabled={submitting}
+                  checked={releaseAfterCommit}
+                  onCheckedChange={(value) => onReleaseAfterCommitChange(Boolean(value))}
+                />
+                <span>提交后释放本地 Worktree（保留分支供主目录或其他任务检出）</span>
               </Label>
             )}
 

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ExternalLink,
+  GitCommitHorizontal,
   GitMerge,
   GitPullRequest,
   RefreshCw,
@@ -10,19 +11,20 @@ import {
 } from "lucide-react";
 import {
   formatDeliveryReviewBadge,
+  formatTargetBranchLabel,
   type TaskDeliveryViewModel,
 } from "../../lib/taskDelivery.ts";
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 
-export type DeliveryBusyAction = "merge" | "pr" | "sync-pr" | "push" | null;
+export type DeliveryBusyAction = "merge" | "pr" | "commit" | "sync-pr" | "push" | null;
 
 export interface TaskDeliveryBarProps {
   view: TaskDeliveryViewModel;
   busyAction: DeliveryBusyAction;
   diffFetching: boolean;
-  onOpenForm: (mode: "merge" | "pr", triggerEl: HTMLElement | null) => void;
+  onOpenForm: (mode: "merge" | "pr" | "commit", triggerEl: HTMLElement | null) => void;
   onSyncPr: (triggerEl: HTMLElement | null) => void;
   onPushDelivery?: () => void;
   onRetryDiff: () => void;
@@ -75,6 +77,13 @@ export function TaskDeliveryBar({
   const reviewBadge = formatDeliveryReviewBadge(view.reviewStatus);
   const pr = view.pr;
   const delivery = view.delivery;
+  const targetLabel = formatTargetBranchLabel(view.targetBranch);
+  const mergeButtonLabel =
+    view.targetBranch && view.targetBranch !== "main" && view.targetBranch !== "master"
+      ? `合入 ${view.targetBranch}`
+      : view.branchMode === "attach" && view.targetBranch
+        ? `合入 ${view.targetBranch}`
+        : "合入主干";
 
   const renderCheckSignals = () => (
     <>
@@ -106,9 +115,9 @@ export function TaskDeliveryBar({
           <span
             data-testid="delivery-bar-behind-main"
             className="font-medium text-warning-foreground"
-            title={`主干已新增 ${view.behindCommits} 个提交，当前沙箱尚未同步`}
+            title={`${targetLabel} 已新增 ${view.behindCommits} 个提交，当前沙箱尚未同步`}
           >
-            落后主干 {view.behindCommits} 提交
+            落后 {targetLabel} {view.behindCommits} 提交
           </span>
         </>
       )}
@@ -139,6 +148,17 @@ export function TaskDeliveryBar({
     const pushedOk = delivery.pushedToRemote === true;
     const pushFailed = delivery.pushedToRemote === false && Boolean(delivery.pushError);
     const canOfferPush = Boolean(onPushDelivery && !pushedOk && (pushFailed || view.hasOriginRemote));
+    const isBranchCommit = delivery.mode === "branch_commit";
+    const isDefaultTrunk = !delivery.targetBranch || delivery.targetBranch === "main" || delivery.targetBranch === "master";
+    const receiptHeadline = isBranchCommit
+      ? pushedOk
+        ? `已提交并推送至 ${remoteName}`
+        : "已提交到分支"
+      : pushedOk
+        ? `已合入并推送至 ${remoteName}`
+        : isDefaultTrunk
+          ? "已合入本地主干"
+          : "已合入本地分支";
     return (
       <DeliveryBarShell barKind={view.barKind} tone="success">
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
@@ -149,9 +169,7 @@ export function TaskDeliveryBar({
             className="flex min-w-0 flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
           >
             <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
-            <span className="font-medium text-foreground">
-              {pushedOk ? `已合入并推送至 ${remoteName}` : "已合入本地主干"}
-            </span>
+            <span className="font-medium text-foreground">{receiptHeadline}</span>
             {delivery.targetBranch && (
               <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-branch">
                 {delivery.targetBranch}
@@ -404,7 +422,22 @@ export function TaskDeliveryBar({
               <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>同步 PR 状态</span>
             </Button>
-            {view.canDeliverLocal && (
+            {view.canCommitBranch && (
+              <Button
+                key="commit-branch"
+                type="button"
+                size="xs"
+                variant={view.primaryAction === "commit" ? "default" : "outline"}
+                disabled={isSubmitting}
+                loading={busyAction === "commit"}
+                data-testid="delivery-bar-commit-btn"
+                onClick={(event) => onOpenForm("commit", event.currentTarget)}
+              >
+                <GitCommitHorizontal aria-hidden="true" className="size-3.5" />
+                <span>整理提交 / 推送</span>
+              </Button>
+            )}
+            {view.canMergeToTarget && (
               <Button
                 key="merge"
                 type="button"
@@ -416,7 +449,7 @@ export function TaskDeliveryBar({
                 onClick={(event) => onOpenForm("merge", event.currentTarget)}
               >
                 <GitMerge aria-hidden="true" className="size-3.5" />
-                <span>合入主干</span>
+                <span>{mergeButtonLabel}</span>
               </Button>
             )}
             {view.canCreateOrUpdatePr && (
@@ -483,25 +516,42 @@ export function TaskDeliveryBar({
               <span>重试远程检测</span>
             </Button>
           )}
-          <Button
-            key="merge"
-            type="button"
-            size="xs"
-            variant={view.primaryAction === "merge" ? "default" : "outline"}
-            disabled={isSubmitting}
-            loading={busyAction === "merge"}
-            data-testid="delivery-bar-merge-btn"
-            onClick={(event) => onOpenForm("merge", event.currentTarget)}
-          >
-            <GitMerge aria-hidden="true" className="size-3.5" />
-            <span>合入主干</span>
-          </Button>
+          {view.canCommitBranch && (
+            <Button
+              key="commit-branch"
+              type="button"
+              size="xs"
+              variant={view.primaryAction === "commit" ? "default" : "outline"}
+              disabled={isSubmitting}
+              loading={busyAction === "commit"}
+              data-testid="delivery-bar-commit-btn"
+              onClick={(event) => onOpenForm("commit", event.currentTarget)}
+            >
+              <GitCommitHorizontal aria-hidden="true" className="size-3.5" />
+              <span>整理提交 / 推送</span>
+            </Button>
+          )}
+          {view.canMergeToTarget && (
+            <Button
+              key="merge"
+              type="button"
+              size="xs"
+              variant={view.primaryAction === "merge" ? "default" : "outline"}
+              disabled={isSubmitting}
+              loading={busyAction === "merge"}
+              data-testid="delivery-bar-merge-btn"
+              onClick={(event) => onOpenForm("merge", event.currentTarget)}
+            >
+              <GitMerge aria-hidden="true" className="size-3.5" />
+              <span>{mergeButtonLabel}</span>
+            </Button>
+          )}
           {view.canCreateOrUpdatePr && (
             <Button
               key="create-pr"
               type="button"
               size="xs"
-              variant="default"
+              variant={view.primaryAction === "pr" ? "default" : "outline"}
               disabled={isSubmitting}
               loading={busyAction === "pr"}
               data-testid="delivery-bar-pr-btn"

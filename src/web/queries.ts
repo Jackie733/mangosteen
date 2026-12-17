@@ -35,6 +35,7 @@ export const qk = {
   feishu: ["hub", "feishu"] as const,
   hubAttention: ["hubAttention"] as const,
   project: (projectId: string | null) => ["project", projectId ?? "__local__"] as const,
+  projectBranches: (projectId: string | null) => ["projectBranches", projectId ?? "__local__"] as const,
   tasks: (projectId: string | null, scope: string, q: string) => ["tasks", projectId ?? "__local__", scope, q] as const,
   task: (projectId: string | null, taskId: string | null) => ["task", projectId ?? "__local__", taskId ?? "__none__"] as const,
   taskDiff: (projectId: string | null, taskId: string | null) => ["taskDiff", projectId ?? "__local__", taskId ?? "__none__"] as const,
@@ -101,6 +102,15 @@ export function useWorktreeOverlapsQuery(projectId: string | null, enabled = tru
     enabled,
     staleTime: 5_000,
     queryFn: () => api.getWorktreeOverlaps(projectId),
+  });
+}
+
+export function useProjectBranchesQuery(projectId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: qk.projectBranches(projectId),
+    enabled,
+    staleTime: 5_000,
+    queryFn: () => api.listProjectBranches(projectId),
   });
 }
 
@@ -291,9 +301,11 @@ export function invalidateProjectTasks(projectId: string | null, taskId?: string
   if (projectId) {
     void queryClient.invalidateQueries({ queryKey: ["tasks", projectId] });
     void queryClient.invalidateQueries({ queryKey: qk.worktreeOverlaps(projectId) });
+    void queryClient.invalidateQueries({ queryKey: qk.projectBranches(projectId) });
   } else {
     void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     void queryClient.invalidateQueries({ queryKey: ["worktreeOverlaps"] });
+    void queryClient.invalidateQueries({ queryKey: ["projectBranches"] });
   }
   void queryClient.invalidateQueries({ queryKey: qk.hub });
   void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
@@ -569,11 +581,13 @@ export function connectMangosteenWs(): () => void {
           void queryClient.invalidateQueries({ queryKey: qk.hub });
           if (updatedProjectId) {
             void queryClient.invalidateQueries({ queryKey: qk.project(updatedProjectId) });
+            void queryClient.invalidateQueries({ queryKey: qk.projectBranches(updatedProjectId) });
             void queryClient.invalidateQueries({ queryKey: ["tasks", updatedProjectId] });
             void queryClient.invalidateQueries({ queryKey: ["task", updatedProjectId] });
             void queryClient.invalidateQueries({ queryKey: qk.worktreeOverlaps(updatedProjectId) });
           } else {
             void queryClient.invalidateQueries({ queryKey: ["project"] });
+            void queryClient.invalidateQueries({ queryKey: ["projectBranches"] });
             void queryClient.invalidateQueries({ queryKey: ["tasks"] });
             void queryClient.invalidateQueries({ queryKey: ["task"] });
           }

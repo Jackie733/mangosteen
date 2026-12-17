@@ -365,7 +365,13 @@ export function listTasks(
   for (const entry of index.tasks) {
     if (scope === "open" && entry.status !== "open") continue;
     if (scope === "closed" && entry.status !== "closed") continue;
-    if (q && !entry.title.toLowerCase().includes(q) && !entry.id.toLowerCase().includes(q) && !(entry.branch ?? "").toLowerCase().includes(q)) {
+    if (
+      q &&
+      !entry.title.toLowerCase().includes(q) &&
+      !entry.id.toLowerCase().includes(q) &&
+      !(entry.branch ?? "").toLowerCase().includes(q) &&
+      !(entry.baseBranch ?? "").toLowerCase().includes(q)
+    ) {
       continue;
     }
     summaries.push(computeTaskSummary(entry, opts.runtimeByTaskId?.get(entry.id)));
@@ -427,16 +433,22 @@ export async function createTask(
     worktree: isGeneral
       ? {
           enabled: false,
+          branchMode: "main_dir",
+          branchOwned: false,
           path: null,
           branch: null,
           baseBranch: null,
+          baseRef: null,
           baseHead: null,
         }
       : {
           enabled: input.worktree?.enabled ?? true,
+          branchMode: input.worktree?.branchMode ?? ((input.worktree?.enabled ?? true) ? "spawn" : "main_dir"),
+          branchOwned: input.worktree?.branchOwned ?? ((input.worktree?.branchMode ?? ((input.worktree?.enabled ?? true) ? "spawn" : "main_dir")) === "spawn"),
           path: input.worktree?.path ?? null,
           branch: input.worktree?.branch ?? null,
           baseBranch: input.worktree?.baseBranch ?? null,
+          ...(input.worktree?.baseRef !== undefined ? { baseRef: input.worktree.baseRef } : {}),
           baseHead: input.worktree?.baseHead ?? null,
           ...(input.worktree?.setupStatus ? { setupStatus: input.worktree.setupStatus } : {}),
           ...(input.worktree?.setupError ? { setupError: input.worktree.setupError } : {}),
@@ -972,25 +984,31 @@ export async function recordTaskDelivery(
   root: string,
   taskId: string,
   delivery: TaskDeliveryState,
-  opts: { closeTask?: boolean; clearWorktree?: boolean } = {},
+  opts: { closeTask?: boolean; clearWorktree?: boolean; preserveBranch?: boolean } = {},
 ): Promise<TaskState> {
-  return mutateTask(root, taskId, undefined, (current, now) => ({
-    state: {
-      ...current,
-      delivery,
-      ...(opts.closeTask ? { status: "closed" as const, closedAt: now, attentionReason: null } : {}),
-      ...(opts.clearWorktree
-        ? {
-            worktree: {
-              ...current.worktree,
-              path: null,
-              branch: null,
-            },
-          }
-        : {}),
-    },
-    ...(opts.clearWorktree ? { diffStats: { additions: 0, deletions: 0, filesChanged: 0 } } : {}),
-  }));
+  return mutateTask(root, taskId, undefined, (current, now) => {
+    const keepBranch =
+      opts.preserveBranch === true ||
+      (opts.preserveBranch !== false &&
+        (current.worktree.branchMode === "attach" || current.worktree.branchOwned === false));
+    return {
+      state: {
+        ...current,
+        delivery,
+        ...(opts.closeTask ? { status: "closed" as const, closedAt: now, attentionReason: null } : {}),
+        ...(opts.clearWorktree
+          ? {
+              worktree: {
+                ...current.worktree,
+                path: null,
+                branch: keepBranch ? current.worktree.branch : null,
+              },
+            }
+          : {}),
+      },
+      ...(opts.clearWorktree ? { diffStats: { additions: 0, deletions: 0, filesChanged: 0 } } : {}),
+    };
+  });
 }
 
 export async function closeTask(root: string, taskId: string): Promise<TaskState> {

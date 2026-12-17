@@ -20,6 +20,7 @@ import {
   listTasks,
   previewTaskRewind,
   readGeneralTaskScratchFile,
+  readTaskIndex,
   readTaskPlanMarkdown,
   readTaskState,
   removeQueuedTurn,
@@ -35,10 +36,14 @@ import {
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteFile } from "../../core/fs.ts";
+import { checkoutMainWorkspaceBranch, readCurrentGitBranch } from "../../core/git.ts";
+import { revParseCommit } from "../../core/git/commands.ts";
 import { buildLivingHandoffMarkdown } from "../../hub/context_brief.ts";
 import { importPromotedTaskIntoProject } from "../../hub/promote.ts";
 import type {
+  BranchRefSource,
   ModelTarget,
+  TaskBranchMode,
   TaskFileMention,
   TaskInteractionMode,
   TaskPasteBlockHint,
@@ -72,6 +77,10 @@ export async function handleTaskRoutes(
       mode?: TaskInteractionMode;
       tier?: TaskTier;
       useWorktree?: boolean;
+      branchMode?: TaskBranchMode;
+      branch?: string;
+      branchSource?: BranchRefSource;
+      baseBranch?: string;
       stagedAttachmentIds?: string[];
       mentions?: TaskFileMention[];
       pasteBlockHints?: TaskPasteBlockHint[];
@@ -88,18 +97,81 @@ export async function handleTaskRoutes(
     }
 
     const isGeneral = isGeneralWorkspace(base);
-    const useWorktree = !isGeneral && body.useWorktree !== false;
+    const resolvedBranchMode: TaskBranchMode = isGeneral
+      ? "main_dir"
+      : body.branchMode === "spawn" || body.branchMode === "attach" || body.branchMode === "main_dir"
+        ? body.branchMode
+        : body.useWorktree === false
+          ? "main_dir"
+          : "spawn";
+    const useWorktree = !isGeneral && resolvedBranchMode !== "main_dir";
+    const explicitBranch = typeof body.branch === "string" && body.branch.trim() ? body.branch.trim() : undefined;
+    const explicitBaseBranch =
+      typeof body.baseBranch === "string" && body.baseBranch.trim() ? body.baseBranch.trim() : undefined;
+    const branchSource: BranchRefSource | undefined =
+      body.branchSource === "remote" ? "remote" : body.branchSource === "local" ? "local" : undefined;
+
+    let mainDirBranch: string | null = null;
+    let mainDirHead: string | null = null;
+    if (!isGeneral && resolvedBranchMode === "main_dir") {
+      if (explicitBranch) {
+        const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
+        const hasActiveMainDirTask =
+          activeIds.size > 0 &&
+          readTaskIndex(base).tasks.some((t) => activeIds.has(t.id) && !t.worktreePath);
+        const switched = await checkoutMainWorkspaceBranch(base, {
+          branch: explicitBranch,
+          source: branchSource ?? "local",
+          hasActiveMainDirTask,
+        });
+        mainDirBranch = switched.branch;
+        mainDirHead = switched.head;
+        if (switched.switched) {
+          ctx.broadcastUi({ type: "project.updated", root: base });
+        }
+      } else {
+        mainDirBranch = await readCurrentGitBranch(base);
+        mainDirHead = await revParseCommit(base, "HEAD");
+      }
+    }
+
     const created = await createTask(base, {
       title: body.title,
       initialPrompt: body.initialPrompt,
       mode: body.mode,
       tier: body.tier,
-      worktree: { enabled: useWorktree },
+      worktree: useWorktree
+        ? {
+            enabled: true,
+            branchMode: resolvedBranchMode,
+            branchOwned: resolvedBranchMode === "spawn",
+          }
+        : {
+            enabled: false,
+            branchMode: "main_dir",
+            branchOwned: false,
+            branch: mainDirBranch,
+            baseBranch: null,
+            baseHead: mainDirHead,
+          },
     });
 
-    // Direct worktree provisioning on creation (unless explicitly disabled or general workspace).
+    // Direct worktree provisioning on creation (explicit branch selections fail loudly & roll back the empty task).
     if (useWorktree) {
-      await createTaskWorktree(base, created.id).catch(() => {});
+      const strictError = Boolean(explicitBranch || explicitBaseBranch || body.branchMode === "attach");
+      try {
+        await createTaskWorktree(base, created.id, {
+          branchMode: resolvedBranchMode === "attach" ? "attach" : "spawn",
+          branch: explicitBranch,
+          branchSource,
+          baseBranch: explicitBaseBranch,
+        });
+      } catch (err) {
+        if (strictError) {
+          await deleteTask(base, created.id).catch(() => {});
+          throw err;
+        }
+      }
     }
 
     const attachmentIds = readStringArray(body.stagedAttachmentIds, 12);
@@ -129,6 +201,10 @@ export async function handleTaskRoutes(
     const body = await readBody<{
       title?: string;
       useWorktree?: boolean;
+      branchMode?: TaskBranchMode;
+      branch?: string;
+      branchSource?: BranchRefSource;
+      baseBranch?: string;
       planMarkdown?: string | null;
       compactedSummary?: string | null;
       handoffMarkdown?: string | null;
@@ -150,6 +226,10 @@ export async function handleTaskRoutes(
       targetRoot: base,
       title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : "转入任务",
       useWorktree: body.useWorktree,
+      branchMode: body.branchMode,
+      branch: typeof body.branch === "string" ? body.branch.trim() || undefined : undefined,
+      branchSource: body.branchSource === "remote" ? "remote" : body.branchSource === "local" ? "local" : undefined,
+      baseBranch: typeof body.baseBranch === "string" ? body.baseBranch.trim() || undefined : undefined,
       planMarkdown: typeof body.planMarkdown === "string" ? body.planMarkdown : null,
       compactedSummary: typeof body.compactedSummary === "string" ? body.compactedSummary : null,
       handoffMarkdown: typeof body.handoffMarkdown === "string" ? body.handoffMarkdown : null,
@@ -596,8 +676,12 @@ export async function handleTaskRoutes(
       if (state.status === "closed") {
         throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再打开工作区终端");
       }
-      const cwd = state.worktree.enabled
-        ? (await ensureTaskWorktreeMounted(base, taskId)).codeRoot
+      const cwd = !isGeneralWorkspace(base)
+        ? (
+            await ensureTaskWorktreeMounted(base, taskId, {
+              activeTaskIds: ctx.executor.getActiveTaskIdsForRoot(base),
+            })
+          ).codeRoot
         : resolveTaskCodeRoot(base, state.worktree, taskId, { createScratch: true });
       const terminal = ctx.terminalManager.createOrGet({
         projectRoot: base,

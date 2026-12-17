@@ -78,7 +78,7 @@ export interface TaskPrLink extends RemotePrLink {
 
 export interface TaskDeliveryState {
   deliveredAt: number;
-  mode: "local_merge" | "pr";
+  mode: "local_merge" | "pr" | "branch_commit";
   commitHash?: string;
   shortHash?: string;
   commitMessage?: string;
@@ -89,6 +89,41 @@ export interface TaskDeliveryState {
   pushedAt?: number;
   pushError?: string | null;
   pr?: TaskPrLink | null;
+}
+
+export interface ProjectBranchItem {
+  name: string;
+  refName: string;
+  source: "local" | "remote";
+  remoteName?: string | null;
+  /** True for remote branches that have no matching local refs/heads/<name> yet. */
+  remoteOnly?: boolean;
+  /** True for remote branches whose tip OID currently matches local refs/heads/<name>. */
+  sameAsLocal?: boolean;
+  head: string;
+  shortHead: string;
+  subject: string;
+  committedAt: number;
+  isCurrent: boolean;
+  isDefault: boolean;
+  upstream: string | null;
+  aheadRemote: number;
+  behindRemote: number;
+  checkedOutIn: "main" | "worktree" | null;
+  checkedOutPath: string | null;
+  checkedOutTaskId: string | null;
+  checkedOutTaskTitle: string | null;
+}
+
+export interface ProjectBranchesResponse {
+  isGitRepo: boolean;
+  currentBranch: string | null;
+  defaultBranch: string | null;
+  mainDirty: boolean;
+  mainDirtyFilesCount: number;
+  hasOriginRemote: boolean;
+  local: ProjectBranchItem[];
+  remote: ProjectBranchItem[];
 }
 
 export interface DeliverySuggestRequest {

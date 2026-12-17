@@ -6,15 +6,32 @@ import {
   initProject,
   isGeneralWorkspace,
   isGeneralWorkspaceMeta,
+  isProjectInitialized,
+  readTaskIndex,
   recycleIdleCleanWorktrees,
   resolveWorkspaceKind,
   updateProjectConfig,
   type WorktreeFileOverlap,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
-import { readCurrentGitBranch, resolveDefaultBaseBranch } from "../../core/git.ts";
+import {
+  checkoutMainWorkspaceBranch,
+  createLocalBranchFromRef,
+  fetchProjectBranches,
+  listProjectBranches,
+  readCurrentGitBranch,
+  resolveDefaultBaseBranch,
+} from "../../core/git.ts";
 import { normalizeOutputLanguage } from "../../core/language.ts";
-import { type PrivacyMode, type ProjectAutomationConfig, type ProjectChecksConfig, type ProjectGitHubConfig, type ProjectGiteeConfig, type ProjectWorktreeConfig } from "../../core/types.ts";
+import {
+  type BranchRefSource,
+  type PrivacyMode,
+  type ProjectAutomationConfig,
+  type ProjectChecksConfig,
+  type ProjectGitHubConfig,
+  type ProjectGiteeConfig,
+  type ProjectWorktreeConfig,
+} from "../../core/types.ts";
 import { jsonResponse, readBody, type ProjectApiContext } from "./shared.ts";
 
 const OVERLAP_CACHE_TTL_MS = 2_500;
@@ -112,6 +129,62 @@ export async function handleProjectRoutes(
 
   if (method === "GET" && pathname === "/api/skills") {
     return jsonResponse({ skills: discoverProjectSkills(base) });
+  }
+
+  if (method === "GET" && pathname === "/api/project/branches") {
+    const branches = await listProjectBranches(base);
+    return jsonResponse(branches);
+  }
+
+  if (method === "POST" && pathname === "/api/project/branches/fetch") {
+    const body = await readBody<{ remote?: string }>(req);
+    const branches = await fetchProjectBranches(base, body.remote);
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    return jsonResponse(branches);
+  }
+
+  if (method === "POST" && pathname === "/api/project/branches/create") {
+    const body = await readBody<{
+      newBranch?: string;
+      fromBranch?: string;
+      fromSource?: BranchRefSource;
+      remote?: string;
+    }>(req);
+    if (!body.newBranch?.trim() || !body.fromBranch?.trim()) {
+      throw new MangosteenError("invalid_input", "请提供新分支名与起点分支");
+    }
+    const created = await createLocalBranchFromRef(base, {
+      newBranch: body.newBranch.trim(),
+      fromBranch: body.fromBranch.trim(),
+      fromSource: body.fromSource === "remote" ? "remote" : "local",
+      remote: body.remote,
+    });
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    return jsonResponse(created, 201);
+  }
+
+  if (method === "POST" && pathname === "/api/project/branches/checkout") {
+    const body = await readBody<{
+      branch?: string;
+      source?: BranchRefSource;
+      remote?: string;
+    }>(req);
+    if (!body.branch?.trim()) {
+      throw new MangosteenError("invalid_input", "请提供要切换的目标分支名");
+    }
+    const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
+    const hasActiveMainDirTask =
+      activeIds.size > 0 &&
+      isProjectInitialized(base) &&
+      readTaskIndex(base).tasks.some((t) => activeIds.has(t.id) && !t.worktreePath);
+    const switched = await checkoutMainWorkspaceBranch(base, {
+      branch: body.branch.trim(),
+      source: body.source === "remote" ? "remote" : "local",
+      remote: body.remote,
+      hasActiveMainDirTask,
+    });
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    return jsonResponse(switched);
   }
 
   if (method === "GET" && pathname === "/api/worktrees/overlaps") {

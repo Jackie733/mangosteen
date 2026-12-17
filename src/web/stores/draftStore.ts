@@ -4,6 +4,7 @@ import type {
   ModelTarget,
   TaskFileMention,
 } from "../../core/types.ts";
+import type { BranchSelection } from "./lastBranchStore.ts";
 import { validatePlanQuote, type PlanQuoteValidation } from "../lib/planQuotes.ts";
 import type { DiffLineComment } from "../lib/diffComments.ts";
 
@@ -22,6 +23,7 @@ export interface PasteBlockDraft {
 export interface TaskComposerDraft {
   text: string;
   useWorktree: boolean;
+  branchSelection?: BranchSelection | null;
   runnerOverride: ModelTarget | null;
   attachments: AttachmentMeta[];
   mentions: TaskFileMention[];
@@ -36,6 +38,7 @@ export interface TaskComposerDraft {
 export const EMPTY_DRAFT: TaskComposerDraft = {
   text: "",
   useWorktree: true,
+  branchSelection: null,
   runnerOverride: null,
   attachments: [],
   mentions: [],

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   cleanupTaskWorktree,
+  commitTaskAttachedBranch,
   createTaskPr,
   getTask,
   getTaskDiff,
@@ -102,15 +103,23 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "deliver/merge") {
-    const body = await readBody<{ commitMessage?: string; push?: boolean; remote?: string }>(req);
+    const body = await readBody<{
+      commitMessage?: string;
+      targetBranch?: string;
+      deleteSourceBranch?: boolean;
+      push?: boolean;
+      remote?: string;
+    }>(req);
     if (ctx.executor.isTaskBusy(base, taskId)) {
-      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入主干");
+      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入分支");
     }
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     ctx.terminalManager?.closeByTask(base, taskId);
     const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
     const res = await mergeTaskToMain(base, taskId, {
       commitMessage: body.commitMessage,
+      targetBranch: body.targetBranch,
+      deleteSourceBranch: body.deleteSourceBranch === true,
       push: body.push === true,
       remote: body.remote,
       activeTaskIds: activeIds,
@@ -128,6 +137,33 @@ export async function handleTaskDeliveryRoutes(
     }
     ctx.broadcastUi({ type: "project.updated", root: base });
     return jsonResponse({ ...res, detail: getTask(base, taskId) });
+  }
+
+  if (method === "POST" && sub === "deliver/commit") {
+    const body = await readBody<{
+      commitMessage?: string;
+      push?: boolean;
+      remote?: string;
+      releaseLocalWorktree?: boolean;
+    }>(req);
+    if (ctx.executor.isTaskBusy(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再整理提交");
+    }
+    const release = body.releaseLocalWorktree !== false;
+    if (release) {
+      ctx.previewManager.stopPreview(base, taskId, "cleanup");
+      ctx.terminalManager?.closeByTask(base, taskId);
+    }
+    const res = await commitTaskAttachedBranch(base, taskId, {
+      commitMessage: body.commitMessage,
+      push: body.push === true,
+      remote: body.remote,
+      releaseLocalWorktree: release,
+    });
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    const diffStats = readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats;
+    return jsonResponse({ ...res, detail: getTask(base, taskId, { diffStats }) });
   }
 
   if (method === "POST" && sub === "deliver/push") {

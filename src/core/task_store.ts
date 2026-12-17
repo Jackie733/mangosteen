@@ -236,6 +236,8 @@ export function toTaskIndexEntry(
     mode: state.mode,
     tier: state.tier,
     branch: state.worktree.branch,
+    baseBranch: state.worktree.baseBranch,
+    branchMode: state.worktree.branchMode ?? (state.worktree.enabled ? "spawn" : "main_dir"),
     worktreePath: state.worktree.path,
     hasPlan,
     messageCount: state.messages.length,
@@ -317,6 +319,8 @@ function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
     a.mode === b.mode &&
     a.tier === b.tier &&
     a.branch === b.branch &&
+    (a.baseBranch ?? null) === (b.baseBranch ?? null) &&
+    a.branchMode === b.branchMode &&
     a.worktreePath === b.worktreePath &&
     a.hasPlan === b.hasPlan &&
     a.messageCount === b.messageCount &&

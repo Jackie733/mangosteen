@@ -356,11 +356,26 @@ function TaskRowsList({
           );
         }
 
+        const sidebarBranchLabel = !isGeneral
+          ? task.branchMode === "attach" && task.branch
+            ? task.branch
+            : task.baseBranch && task.baseBranch !== "main" && task.baseBranch !== "master"
+              ? task.baseBranch
+              : null
+          : null;
+        const branchTitlePart = !isGeneral
+          ? task.branchMode === "attach" && task.branch
+            ? ` · 续写 ${task.branch}`
+            : task.branch
+              ? ` · ${task.branch}${task.baseBranch ? ` → ${task.baseBranch}` : ""}`
+              : ""
+          : "";
+
         return (
           <div
             key={task.id}
             data-testid={`sidebar-task-${task.id}`}
-            title={`${task.title}${task.pinned ? " · 已置顶" : ""}${task.branch ? ` · ${task.branch}` : ""} · ${formatRelative(task.updatedAt)}`}
+            title={`${task.title}${task.pinned ? " · 已置顶" : ""}${branchTitlePart} · ${formatRelative(task.updatedAt)}`}
             onClick={() => {
               if (projectId && projectId !== activeProjectId) {
                 void api.activateHubProject(projectId).catch(() => {});
@@ -382,6 +397,15 @@ function TaskRowsList({
               title={statusTooltip(task.derivedStatus)}
             />
             <span className="min-w-0 flex-1 truncate">{task.title}</span>
+            {sidebarBranchLabel && (
+              <span
+                data-testid={`sidebar-task-branch-${task.id}`}
+                title={branchTitlePart.replace(/^ · /, "")}
+                className="max-w-[82px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+              >
+                {sidebarBranchLabel}
+              </span>
+            )}
             {task.pinned && (
               <span
                 className="shrink-0 text-brand/75"

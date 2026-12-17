@@ -15,15 +15,18 @@ import {
 } from "./general_workspace.ts";
 import {
   captureWorkingTreeTreeOid,
+  checkoutMainWorkspaceBranch,
   countCommitsBetween,
+  isAncestorCommit,
   isBranchContentLanded,
+  listGitWorktrees,
   observeGitSnapshot,
   observeGitSnapshotWithEntries,
+  readCurrentGitBranch,
   resolveDefaultBaseBranch,
   resolveGitCommitEnv,
-  resolveTargetMainRef,
 } from "./git.ts";
-import { execGit } from "./git/commands.ts";
+import { execGit, revParseCommit } from "./git/commands.ts";
 import {
   readProjectMetaOrNull,
   readTaskIndex,
@@ -32,14 +35,16 @@ import {
 } from "./task_store.ts";
 import { updateTaskMeta } from "./task_engine.ts";
 import type {
+  BranchRefSource,
   CascadeSyncItemResult,
   CommitInfo,
   ProjectMetadata,
+  TaskBranchMode,
   TaskDiffStats,
   TaskRewindAffectedFile,
   TaskWorktreeState,
 } from "./types.ts";
-import { assertTaskId, sanitizeOutput } from "./validate.ts";
+import { assertTaskId, sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "./validate.ts";
 
 const MAX_COPY_FILES = 64;
 const MAX_COPY_FILE_BYTES = 2 * 1024 * 1024;
@@ -268,14 +273,137 @@ export function resolveTaskCodeRoot(
   return base;
 }
 
+export function resolveTaskBranchMode(wt: TaskWorktreeState): TaskBranchMode {
+  if (wt.branchMode === "spawn" || wt.branchMode === "attach" || wt.branchMode === "main_dir") {
+    return wt.branchMode;
+  }
+  return wt.enabled ? "spawn" : "main_dir";
+}
+
+/**
+ * Dual guardrail determining whether a task's Git branch ref is ephemeral and owned exclusively
+ * by this task (safe for `git branch -D` on close/merge/recycle).
+ * Attach and main_dir branches ALWAYS return false so user-owned branches are never auto-deleted.
+ */
+export function isTaskOwnedEphemeralBranch(wt: TaskWorktreeState): boolean {
+  if (!wt.branch) return false;
+  const mode = resolveTaskBranchMode(wt);
+  if (mode === "attach" || mode === "main_dir") return false;
+  if (wt.branchOwned === false) return false;
+  if (wt.branchOwned === true) return true;
+  return /^task\/[A-Za-z0-9._-]+$/.test(wt.branch);
+}
+
+interface ResolvedStrictBaseRef {
+  branchName: string;
+  fullRefName: string | null;
+  oid: string;
+}
+
+async function resolveStrictBaseRefForSpawn(
+  base: string,
+  projectMeta: ProjectMetadata | null,
+  opts: { branch?: string; branchSource?: BranchRefSource; baseBranch?: string; baseRef?: string; remote?: string },
+): Promise<ResolvedStrictBaseRef | null> {
+  const safeRemote = validateGitRemoteName(opts.remote?.trim() || "origin");
+
+  // 1. Exact ref replay (e.g. remounting a recycled worktree with persisted baseRef).
+  if (opts.baseRef?.trim()) {
+    const exactRef = opts.baseRef.trim();
+    const oid = await revParseCommit(base, exactRef);
+    if (oid) {
+      const derivedName =
+        opts.baseBranch?.trim() ||
+        opts.branch?.trim() ||
+        exactRef.replace(/^refs\/heads\//, "").replace(new RegExp(`^refs/remotes/${safeRemote}/`), "");
+      return { branchName: derivedName, fullRefName: exactRef, oid };
+    }
+  }
+
+  // 2. Explicitly requested branch: strictly faithful to local vs remote ref (Strategy A).
+  const explicitBranchRaw = opts.branch?.trim() || opts.baseBranch?.trim() || "";
+  if (explicitBranchRaw) {
+    const safeBranch = validateGitBranchName(explicitBranchRaw);
+    if (opts.branchSource === "remote") {
+      const fullRef = `refs/remotes/${safeRemote}/${safeBranch}`;
+      const oid = await revParseCommit(base, fullRef);
+      if (!oid) {
+        throw new MangosteenError("not_found", `未找到远端分支 ${safeRemote}/${safeBranch}`);
+      }
+      return { branchName: safeBranch, fullRefName: fullRef, oid };
+    }
+    if (opts.branchSource === "local") {
+      const fullRef = `refs/heads/${safeBranch}`;
+      const oid = await revParseCommit(base, fullRef);
+      if (!oid) {
+        throw new MangosteenError("not_found", `未找到本地分支 ${safeBranch}`);
+      }
+      return { branchName: safeBranch, fullRefName: fullRef, oid };
+    }
+    // Back-compat when only baseBranch string was provided without explicit source.
+    const localRef = `refs/heads/${safeBranch}`;
+    const localOid = await revParseCommit(base, localRef);
+    if (localOid) {
+      return { branchName: safeBranch, fullRefName: localRef, oid: localOid };
+    }
+    const remoteRef = `refs/remotes/${safeRemote}/${safeBranch}`;
+    const remoteOid = await revParseCommit(base, remoteRef);
+    if (remoteOid) {
+      return { branchName: safeBranch, fullRefName: remoteRef, oid: remoteOid };
+    }
+    throw new MangosteenError("not_found", `未找到指定的基线分支 ${safeBranch}`);
+  }
+
+  // 3. Implicit default: prefer main checkout's current branch, then configured/default branch, then HEAD.
+  const currentBranch = await readCurrentGitBranch(base);
+  if (currentBranch) {
+    const curRef = `refs/heads/${currentBranch}`;
+    const curOid = await revParseCommit(base, curRef);
+    if (curOid) {
+      return { branchName: currentBranch, fullRefName: curRef, oid: curOid };
+    }
+  }
+
+  const fallbackBranch =
+    projectMeta?.github?.defaultBaseBranch?.trim() ||
+    projectMeta?.gitee?.defaultBaseBranch?.trim() ||
+    (await resolveDefaultBaseBranch(base, safeRemote)) ||
+    "main";
+  const localFallbackRef = `refs/heads/${fallbackBranch}`;
+  const localFallbackOid = await revParseCommit(base, localFallbackRef);
+  if (localFallbackOid) {
+    return { branchName: fallbackBranch, fullRefName: localFallbackRef, oid: localFallbackOid };
+  }
+  const remoteFallbackRef = `refs/remotes/${safeRemote}/${fallbackBranch}`;
+  const remoteFallbackOid = await revParseCommit(base, remoteFallbackRef);
+  if (remoteFallbackOid) {
+    return { branchName: fallbackBranch, fullRefName: remoteFallbackRef, oid: remoteFallbackOid };
+  }
+
+  const headOid = await revParseCommit(base, "HEAD");
+  if (!headOid) return null;
+  return { branchName: fallbackBranch, fullRefName: null, oid: headOid };
+}
+
 /**
  * Provisions a dedicated Git worktree for a task (called directly on task creation,
  * or transparently when remounting an idle-recycled worktree).
+ * Supports both:
+ * - `spawn` (default): creates isolated `task/<shortId>` branch from the exact chosen ref.
+ * - `attach`: checks out an existing user branch directly into an isolated worktree without owning its ref.
  */
 export async function createTaskWorktree(
   projectRoot: string,
   taskId: string,
-  opts: { baseBranch?: string; ignoreSetupFailure?: boolean } = {},
+  opts: {
+    branchMode?: "spawn" | "attach";
+    branch?: string;
+    branchSource?: BranchRefSource;
+    baseBranch?: string;
+    baseRef?: string;
+    remote?: string;
+    ignoreSetupFailure?: boolean;
+  } = {},
 ): Promise<TaskWorktreeState> {
   assertTaskId(taskId);
   const base = canonicalRoot(projectRoot);
@@ -285,57 +413,196 @@ export async function createTaskWorktree(
   if (!worktreeEnabled || !isGitRepoDir(base)) {
     const fallback: TaskWorktreeState = {
       enabled: false,
+      branchMode: "main_dir",
+      branchOwned: false,
       path: null,
       branch: null,
       baseBranch: null,
+      baseRef: null,
       baseHead: null,
     };
     await updateTaskMeta(base, taskId, { worktree: fallback });
     return fallback;
   }
 
+  const mode: "spawn" | "attach" = opts.branchMode === "attach" ? "attach" : "spawn";
+  const safeRemote = validateGitRemoteName(opts.remote?.trim() || "origin");
+
   return withCodeRootLock(base, "write", { kind: "worktree:create", taskId }, async () => {
-    const targetRef = await resolveTargetMainRef(base, opts.baseBranch ?? projectMeta?.github?.defaultBaseBranch ?? projectMeta?.gitee?.defaultBaseBranch);
-    const baseBranch = targetRef?.baseBranch ?? (await resolveDefaultBaseBranch(base)) ?? "main";
-    let baseHead: string | null = null;
-    try {
-      baseHead = gitRun(base, ["rev-parse", "HEAD"]);
-    } catch {
-      baseHead = null;
+    const wtPath = projectWorktreeDir(base, taskId);
+    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+    const canonicalWtPath = path.join(canonicalRoot(path.dirname(wtPath)), path.basename(wtPath));
+
+    const prepareTargetDir = () => {
+      if (fs.existsSync(wtPath)) {
+        try {
+          execFileSync("git", ["-C", base, "worktree", "remove", "--force", wtPath], { stdio: "ignore" });
+        } catch {
+          fs.rmSync(wtPath, { recursive: true, force: true });
+        }
+      }
+      try {
+        execFileSync("git", ["-C", base, "worktree", "prune"], { stdio: "ignore" });
+      } catch {
+        // Ignore prune failures.
+      }
+    };
+
+    if (mode === "attach") {
+      const targetBranchRaw = opts.branch?.trim() || "";
+      if (!targetBranchRaw) {
+        throw new MangosteenError("invalid_input", "续写已有分支模式必须指定目标分支名");
+      }
+      const targetBranch = validateGitBranchName(targetBranchRaw);
+      const source: BranchRefSource = opts.branchSource === "remote" ? "remote" : "local";
+
+      // Check Git single-checkout constraint across main repo and existing active worktrees.
+      const worktrees = await listGitWorktrees(base, { strict: true });
+      const occupant = worktrees.find(
+        (w) => !(w.prunable && w.missing) && w.branch === targetBranch && w.path !== canonicalWtPath,
+      );
+      if (occupant) {
+        if (occupant.isMain) {
+          throw new MangosteenError(
+            "conflict",
+            `分支 ${targetBranch} 当前正在项目主目录中检出，无法同时在独立 Worktree 挂载；建议改用「主目录直跑」或「新建 Worktree」模式`,
+          );
+        }
+        throw new MangosteenError(
+          "conflict",
+          `分支 ${targetBranch} 已被其他 Worktree（${occupant.path}）占用，无法重复挂载；可前往对应任务继续或使用「新建 Worktree」派生子分支`,
+        );
+      }
+
+      const localTip = await revParseCommit(base, `refs/heads/${targetBranch}`);
+      if (source === "remote") {
+        if (localTip) {
+          throw new MangosteenError(
+            "revision_conflict",
+            `本地已存在同名分支 ${targetBranch}，无法直接从 ${safeRemote}/${targetBranch} 创建同名续写分支；请选择本地分支续写，或使用「新建 Worktree」`,
+          );
+        }
+        const remoteRef = `refs/remotes/${safeRemote}/${targetBranch}`;
+        const remoteTip = await revParseCommit(base, remoteRef);
+        if (!remoteTip) {
+          throw new MangosteenError("not_found", `未找到远端分支 ${safeRemote}/${targetBranch}`);
+        }
+        prepareTargetDir();
+        try {
+          execFileSync("git", ["-C", base, "worktree", "add", "--track", "-b", targetBranch, wtPath, remoteRef], {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: resolveGitCommitEnv(base),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new MangosteenError("execution_failed", `挂载远端分支 ${targetBranch} 失败: ${sanitizeOutput(msg, 600).text}`);
+        }
+      } else {
+        if (!localTip) {
+          throw new MangosteenError("not_found", `本地分支 ${targetBranch} 不存在，无法续写`);
+        }
+        prepareTargetDir();
+        try {
+          execFileSync("git", ["-C", base, "worktree", "add", wtPath, targetBranch], {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: resolveGitCommitEnv(base),
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new MangosteenError("execution_failed", `挂载已有分支 ${targetBranch} 失败: ${sanitizeOutput(msg, 600).text}`);
+        }
+      }
+
+      const mountedHead = gitRun(wtPath, ["rev-parse", "HEAD"]);
+      const defaultBranch =
+        projectMeta?.github?.defaultBaseBranch?.trim() ||
+        projectMeta?.gitee?.defaultBaseBranch?.trim() ||
+        (await resolveDefaultBaseBranch(base, safeRemote)) ||
+        null;
+      const upstreamBaseBranch =
+        opts.baseBranch?.trim() && opts.baseBranch.trim() !== targetBranch
+          ? validateGitBranchName(opts.baseBranch.trim())
+          : defaultBranch && defaultBranch !== targetBranch
+            ? defaultBranch
+            : null;
+      let upstreamBaseRef: string | null = null;
+      if (upstreamBaseBranch) {
+        if (await revParseCommit(base, `refs/heads/${upstreamBaseBranch}`)) {
+          upstreamBaseRef = `refs/heads/${upstreamBaseBranch}`;
+        } else if (await revParseCommit(base, `refs/remotes/${safeRemote}/${upstreamBaseBranch}`)) {
+          upstreamBaseRef = `refs/remotes/${safeRemote}/${upstreamBaseBranch}`;
+        }
+      }
+
+      ensureLocalWorktreeExclude(wtPath);
+      const copiedFiles = copyGitIgnoredConfigs(base, wtPath, projectMeta);
+
+      let setupStatus: "ok" | "failed" | "skipped" = "skipped";
+      let setupError: string | undefined;
+      const setupScript = projectMeta?.worktree?.setupScript?.trim();
+      if (setupScript) {
+        const res = await runSetupScript(wtPath, base, setupScript);
+        setupStatus = res.status;
+        setupError = res.error;
+      }
+
+      const existingTask = readTaskState(base, taskId);
+      const effectiveBaseHead =
+        existingTask.worktree.branchMode === "attach" &&
+        existingTask.worktree.branch === targetBranch &&
+        existingTask.worktree.baseHead
+          ? existingTask.worktree.baseHead
+          : mountedHead;
+
+      const wtState: TaskWorktreeState = {
+        enabled: true,
+        branchMode: "attach",
+        branchOwned: false,
+        path: canonicalRoot(wtPath),
+        branch: targetBranch,
+        baseBranch: upstreamBaseBranch,
+        baseRef: upstreamBaseRef,
+        baseHead: effectiveBaseHead,
+        setupStatus,
+        ...(setupError ? { setupError } : {}),
+        ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
+        recycledAt: undefined,
+      };
+      await updateTaskMeta(base, taskId, { worktree: wtState });
+      return wtState;
     }
-    if (!baseHead) {
-      // Unborn repository (no commits yet): fall back to main checkout until initial commit exists.
+
+    // Spawn mode: strictly resolve chosen baseline ref and create isolated `task/<shortId>` branch.
+    const resolved = await resolveStrictBaseRefForSpawn(base, projectMeta, opts);
+    if (!resolved) {
+      const fallbackBranch =
+        opts.branch?.trim() ||
+        opts.baseBranch?.trim() ||
+        (await resolveDefaultBaseBranch(base, safeRemote)) ||
+        "main";
       const fallback: TaskWorktreeState = {
         enabled: false,
+        branchMode: "main_dir",
+        branchOwned: false,
         path: null,
         branch: null,
-        baseBranch,
+        baseBranch: fallbackBranch,
+        baseRef: null,
         baseHead: null,
       };
       await updateTaskMeta(base, taskId, { worktree: fallback });
       return fallback;
     }
 
+    const baseBranch = resolved.branchName;
+    const baseRef = resolved.fullRefName;
+    const baseHead = resolved.oid;
+
     const shortId = taskId.replace(/^task-/, "");
     const branch = `task/${shortId}`;
-    const wtPath = projectWorktreeDir(base, taskId);
-    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
 
-    // Clean any stale worktree metadata at target path.
-    if (fs.existsSync(wtPath)) {
-      try {
-        execFileSync("git", ["-C", base, "worktree", "remove", "--force", wtPath], { stdio: "ignore" });
-      } catch {
-        fs.rmSync(wtPath, { recursive: true, force: true });
-      }
-    }
-    try {
-      execFileSync("git", ["-C", base, "worktree", "prune"], { stdio: "ignore" });
-    } catch {
-      // Ignore prune failures.
-    }
+    prepareTargetDir();
 
-    // Reuse existing branch if present, otherwise create at baseHead.
     let branchExists = false;
     try {
       execFileSync("git", ["-C", base, "rev-parse", "--verify", `refs/heads/${branch}`], { stdio: "ignore" });
@@ -364,7 +631,6 @@ export async function createTaskWorktree(
     ensureLocalWorktreeExclude(wtPath);
     const copiedFiles = copyGitIgnoredConfigs(base, wtPath, projectMeta);
 
-    // Optional setup script (or lightweight node_modules CoW fallback is left to user's setupScript).
     let setupStatus: "ok" | "failed" | "skipped" = "skipped";
     let setupError: string | undefined;
     const setupScript = projectMeta?.worktree?.setupScript?.trim();
@@ -379,9 +645,12 @@ export async function createTaskWorktree(
 
     const wtState: TaskWorktreeState = {
       enabled: true,
+      branchMode: "spawn",
+      branchOwned: true,
       path: canonicalRoot(wtPath),
       branch,
       baseBranch,
+      baseRef,
       baseHead,
       setupStatus,
       ...(setupError ? { setupError } : {}),
@@ -398,7 +667,11 @@ export async function createTaskWorktree(
  * If the worktree was previously recycled because it was idle with zero changes,
  * this transparently remounts a fresh worktree at the latest main HEAD.
  */
-export async function ensureTaskWorktreeMounted(projectRoot: string, taskId: string): Promise<{
+export async function ensureTaskWorktreeMounted(
+  projectRoot: string,
+  taskId: string,
+  opts: { activeTaskIds?: ReadonlySet<string> } = {},
+): Promise<{
   codeRoot: string;
   worktree: TaskWorktreeState;
   remounted: boolean;
@@ -410,6 +683,26 @@ export async function ensureTaskWorktreeMounted(projectRoot: string, taskId: str
     return { codeRoot: scratchDir, worktree: state.worktree, remounted: false };
   }
   if (!state.worktree.enabled) {
+    // Guard main_dir tasks against silent execution on a different branch after another task
+    // or manual action switched the primary checkout.
+    const expectedBranch = state.worktree.branch?.trim() || null;
+    if (expectedBranch && (await isGitRepoDirAsync(base))) {
+      const currentBranch = await readCurrentGitBranch(base);
+      if (currentBranch !== expectedBranch) {
+        const hasOtherActiveMainDirTask = Boolean(
+          opts.activeTaskIds &&
+            opts.activeTaskIds.size > 0 &&
+            readTaskIndex(base).tasks.some(
+              (t) => t.id !== taskId && opts.activeTaskIds!.has(t.id) && !t.worktreePath,
+            ),
+        );
+        await checkoutMainWorkspaceBranch(base, {
+          branch: expectedBranch,
+          source: "local",
+          hasActiveMainDirTask: hasOtherActiveMainDirTask,
+        });
+      }
+    }
     return { codeRoot: base, worktree: state.worktree, remounted: false };
   }
   if (state.worktree.path && fs.existsSync(state.worktree.path)) {
@@ -418,9 +711,23 @@ export async function ensureTaskWorktreeMounted(projectRoot: string, taskId: str
   if (state.status === "closed") {
     throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再挂载 Worktree");
   }
-  const remountedState = await createTaskWorktree(base, taskId, {
-    baseBranch: state.worktree.baseBranch ?? undefined,
-  });
+  const branchMode = resolveTaskBranchMode(state.worktree);
+  const remountedState = await createTaskWorktree(
+    base,
+    taskId,
+    branchMode === "attach"
+      ? {
+          branchMode: "attach",
+          branch: state.worktree.branch ?? undefined,
+          branchSource: "local",
+          baseBranch: state.worktree.baseBranch ?? undefined,
+        }
+      : {
+          branchMode: "spawn",
+          baseBranch: state.worktree.baseBranch ?? undefined,
+          baseRef: state.worktree.baseRef ?? undefined,
+        },
+  );
   return {
     codeRoot: resolveTaskCodeRoot(base, remountedState),
     worktree: remountedState,
@@ -553,17 +860,47 @@ export async function parseGitNumstatAsync(
   };
 }
 
+function matchesDeclaredBaseBranch(baseRef: string, baseBranch: string): boolean {
+  if (baseRef === `refs/heads/${baseBranch}`) return true;
+  if (baseRef.startsWith("refs/remotes/") && baseRef.endsWith(`/${baseBranch}`)) {
+    const rest = baseRef.slice("refs/remotes/".length);
+    const slashIdx = rest.indexOf("/");
+    return slashIdx > 0 && rest.slice(slashIdx + 1) === baseBranch;
+  }
+  return false;
+}
+
+function candidateBaseRefs(worktree: TaskWorktreeState): string[] {
+  const refs: string[] = [];
+  const trimmedRef = worktree.baseRef?.trim() || "";
+  const trimmedBranch = worktree.baseBranch?.trim() || "";
+  if (trimmedRef && (!trimmedBranch || matchesDeclaredBaseBranch(trimmedRef, trimmedBranch))) {
+    refs.push(trimmedRef);
+  }
+  if (trimmedBranch) {
+    const localRef = `refs/heads/${trimmedBranch}`;
+    const remoteRef = `refs/remotes/origin/${trimmedBranch}`;
+    if (!refs.includes(localRef)) refs.push(localRef);
+    if (!refs.includes(remoteRef)) refs.push(remoteRef);
+  }
+  return refs;
+}
+
 /** Compare with incorporated upstream, not the task's creation commit (sync fallback for low-frequency sync callers). */
 function taskComparisonBase(codeRoot: string, worktree: TaskWorktreeState): string | null {
-  if (worktree.baseBranch) {
+  if (resolveTaskBranchMode(worktree) === "attach") {
+    return worktree.baseHead;
+  }
+  for (const ref of candidateBaseRefs(worktree)) {
     try {
-      return execFileSync("git", ["merge-base", "HEAD", `refs/heads/${worktree.baseBranch}`], {
+      const hash = execFileSync("git", ["merge-base", "HEAD", ref], {
         cwd: codeRoot,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
+      if (hash) return hash;
     } catch {
-      // An origin-only base branch might have no corresponding local ref.
+      // Try next fallback ref.
     }
   }
   return worktree.baseHead;
@@ -571,46 +908,53 @@ function taskComparisonBase(codeRoot: string, worktree: TaskWorktreeState): stri
 
 /** Compare with incorporated upstream, not the task's creation commit. */
 async function taskComparisonBaseAsync(codeRoot: string, worktree: TaskWorktreeState): Promise<string | null> {
-  if (worktree.baseBranch) {
+  if (resolveTaskBranchMode(worktree) === "attach") {
+    return worktree.baseHead;
+  }
+  for (const ref of candidateBaseRefs(worktree)) {
     try {
-      const res = await execGit(codeRoot, ["merge-base", "HEAD", `refs/heads/${worktree.baseBranch}`]);
+      const res = await execGit(codeRoot, ["merge-base", "HEAD", ref]);
       const hash = res.code === 0 ? res.stdout.toString("utf8").trim() : "";
       if (hash) return hash;
     } catch {
-      // An origin-only base branch might have no corresponding local ref.
+      // Try next fallback ref.
     }
   }
   return worktree.baseHead;
 }
 
 /**
- * Resolve the current tip commit hash of the task's declared base branch (e.g. local main).
- * When a task explicitly declares `baseBranch`, never silently fall back to an unrelated checked-out
- * main repo `HEAD` if that branch cannot be resolved.
+ * Resolve the current tip commit hash of the task's declared base branch/ref.
+ * When a task explicitly declares `baseBranch` / `baseRef`, never silently fall back to an unrelated
+ * checked-out main repo `HEAD` if that branch cannot be resolved.
  */
 export async function resolveBaseBranchTipAsync(
   projectRoot: string,
   baseBranch?: string | null,
+  baseRef?: string | null,
 ): Promise<string | null> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) return null;
+  const trimmedRef = baseRef?.trim() || "";
   const trimmedBranch = baseBranch?.trim() || "";
-  if (trimmedBranch) {
-    try {
-      const refRes = await execGit(base, ["rev-parse", "--verify", `refs/heads/${trimmedBranch}^{commit}`]);
-      const hash = refRes.code === 0 ? refRes.stdout.toString("utf8").trim() : "";
-      return hash || null;
-    } catch {
-      return null;
+  if (trimmedRef || trimmedBranch) {
+    const candidates: string[] = [];
+    if (trimmedRef && (!trimmedBranch || matchesDeclaredBaseBranch(trimmedRef, trimmedBranch))) {
+      candidates.push(trimmedRef);
     }
-  }
-  try {
-    const headRes = await execGit(base, ["rev-parse", "--verify", "HEAD^{commit}"]);
-    const hash = headRes.code === 0 ? headRes.stdout.toString("utf8").trim() : "";
-    return hash || null;
-  } catch {
+    if (trimmedBranch) {
+      const localRef = `refs/heads/${trimmedBranch}`;
+      const remoteRef = `refs/remotes/origin/${trimmedBranch}`;
+      if (!candidates.includes(localRef)) candidates.push(localRef);
+      if (!candidates.includes(remoteRef)) candidates.push(remoteRef);
+    }
+    for (const ref of candidates) {
+      const oid = await revParseCommit(base, ref);
+      if (oid) return oid;
+    }
     return null;
   }
+  return revParseCommit(base, "HEAD");
 }
 
 /** Lists repository-relative files modified on the base branch between `fromHead` and `toHead`. */
@@ -692,18 +1036,28 @@ export async function inspectTaskWorktree(
     };
   }
 
+  const branchMode = resolveTaskBranchMode(wt);
+  const trackUpstreamTip =
+    exists &&
+    (branchMode !== "attach" || (Boolean(wt.baseBranch) && wt.baseBranch !== wt.branch));
   const [snap, currentBaseBranchHead] = await Promise.all([
     observeGitSnapshot(codeRoot),
-    exists ? resolveBaseBranchTipAsync(base, wt.baseBranch) : Promise.resolve(null),
+    trackUpstreamTip ? resolveBaseBranchTipAsync(base, wt.baseBranch, wt.baseRef) : Promise.resolve(null),
   ]);
   const head = snap?.head || null;
   const baseHead = exists && head ? await taskComparisonBaseAsync(codeRoot, wt) : wt.baseHead;
+  let behindBase = baseHead;
+  if (branchMode === "attach" && exists && head && currentBaseBranchHead) {
+    const mbRes = await execGit(codeRoot, ["merge-base", head, currentBaseBranchHead]).catch(() => null);
+    const mb = mbRes && mbRes.code === 0 ? mbRes.stdout.toString("utf8").trim() : "";
+    behindBase = mb || null;
+  }
   const [aheadCommits, behindCommits, numstat] = await Promise.all([
     head && baseHead && head !== baseHead
       ? countCommitsBetween(codeRoot, baseHead, head).catch(() => 0)
       : Promise.resolve(0),
-    exists && baseHead && currentBaseBranchHead && baseHead !== currentBaseBranchHead
-      ? countCommitsBetween(base, baseHead, currentBaseBranchHead).catch(() => 0)
+    exists && behindBase && currentBaseBranchHead && behindBase !== currentBaseBranchHead
+      ? countCommitsBetween(base, behindBase, currentBaseBranchHead).catch(() => 0)
       : Promise.resolve(0),
     parseGitNumstatAsync(codeRoot, baseHead),
   ]);
@@ -870,7 +1224,13 @@ export async function detectWorktreeFileOverlaps(
   );
   if (candidates.length < 2) return {};
 
-  const inspected: Array<{ id: string; title: string; files: string[] }> = new Array(candidates.length);
+  const defaultBase =
+    readProjectMetaOrNull(base)?.github?.defaultBaseBranch?.trim() ||
+    readProjectMetaOrNull(base)?.gitee?.defaultBaseBranch?.trim() ||
+    (await resolveDefaultBaseBranch(base)) ||
+    "__default__";
+
+  const inspected: Array<{ id: string; title: string; groupKey: string; files: string[] }> = new Array(candidates.length);
   let cursor = 0;
   const maxWorkers = Math.max(1, Math.min(opts.concurrency ?? MAX_OVERLAP_SCAN_CONCURRENCY, candidates.length));
   const worker = async () => {
@@ -879,9 +1239,18 @@ export async function detectWorktreeFileOverlaps(
       const entry = candidates[idx]!;
       try {
         const files = await listTaskOverlapFilesFast(base, entry.id);
-        inspected[idx] = { id: entry.id, title: entry.title, files };
+        let groupKey = entry.baseBranch?.trim() || "";
+        if (!groupKey) {
+          try {
+            const st = readTaskState(base, entry.id);
+            groupKey = st.worktree.baseBranch?.trim() || defaultBase;
+          } catch {
+            groupKey = defaultBase;
+          }
+        }
+        inspected[idx] = { id: entry.id, title: entry.title, groupKey, files };
       } catch {
-        inspected[idx] = { id: entry.id, title: entry.title, files: [] };
+        inspected[idx] = { id: entry.id, title: entry.title, groupKey: defaultBase, files: [] };
       }
     }
   };
@@ -890,15 +1259,18 @@ export async function detectWorktreeFileOverlaps(
   const fileOwners = new Map<string, Array<{ id: string; title: string }>>();
   for (const item of inspected) {
     for (const file of item.files) {
-      const list = fileOwners.get(file);
+      const key = `${item.groupKey}\0${file}`;
+      const list = fileOwners.get(key);
       if (list) list.push({ id: item.id, title: item.title });
-      else fileOwners.set(file, [{ id: item.id, title: item.title }]);
+      else fileOwners.set(key, [{ id: item.id, title: item.title }]);
     }
   }
 
   const perTask = new Map<string, Map<string, { taskTitle: string; files: string[] }>>();
-  for (const [file, owners] of fileOwners.entries()) {
+  for (const [groupFileKey, owners] of fileOwners.entries()) {
     if (owners.length < 2) continue;
+    const sepIdx = groupFileKey.indexOf("\0");
+    const file = sepIdx >= 0 ? groupFileKey.slice(sepIdx + 1) : groupFileKey;
     for (const owner of owners) {
       let peerMap = perTask.get(owner.id);
       if (!peerMap) {
@@ -936,8 +1308,8 @@ export async function commitTaskWipCheckpoint(
   projectRoot: string,
   taskId: string,
   label = "turn",
-  opts: { parentLeaseId?: string } = {},
-): Promise<{ committed: boolean; commitHash?: string }> {
+  opts: { parentLeaseId?: string; throwOnError?: boolean } = {},
+): Promise<{ committed: boolean; commitHash?: string; error?: string }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) return { committed: false };
   const state = readTaskState(base, taskId);
@@ -964,8 +1336,32 @@ export async function commitTaskWipCheckpoint(
         });
         const commitHash = gitRun(wt, ["rev-parse", "HEAD"]);
         return { committed: true, commitHash };
-      } catch {
-        return { committed: false };
+      } catch (err) {
+        const errObj = err as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string } | null;
+        const rawDetail = [
+          typeof errObj?.stderr === "string"
+            ? errObj.stderr
+            : Buffer.isBuffer(errObj?.stderr)
+              ? errObj.stderr.toString("utf8")
+              : "",
+          typeof errObj?.stdout === "string"
+            ? errObj.stdout
+            : Buffer.isBuffer(errObj?.stdout)
+              ? errObj.stdout.toString("utf8")
+              : "",
+          errObj?.message ?? "",
+        ]
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .join("\n");
+        const cleanDetail = sanitizeOutput(rawDetail, 600).text;
+        if (opts.throwOnError) {
+          throw new MangosteenError(
+            "execution_failed",
+            `提交工作区改动失败，已保留 Worktree 以防止改动丢失${cleanDetail ? `：${cleanDetail}` : ""}`,
+          );
+        }
+        return { committed: false, error: cleanDetail || "git commit 失败" };
       }
     },
     opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
@@ -1506,11 +1902,19 @@ export async function restoreTaskWorktreeToCheckpoint(
 /**
  * Safely removes a task's physical worktree directory (and optionally its local branch).
  * Refuses to delete dirty or unmerged work unless `force: true`.
+ * User-owned attached branches (`isTaskOwnedEphemeralBranch(wt) === false`) are NEVER deleted
+ * unless `allowDeleteUnownedBranch: true` is explicitly passed by an intentional user action.
  */
 export async function cleanupTaskWorktree(
   projectRoot: string,
   taskId: string,
-  opts: { force?: boolean; deleteBranch?: boolean; markRecycled?: boolean; dryRun?: boolean } = {},
+  opts: {
+    force?: boolean;
+    deleteBranch?: boolean;
+    allowDeleteUnownedBranch?: boolean;
+    markRecycled?: boolean;
+    dryRun?: boolean;
+  } = {},
 ): Promise<{ cleaned: boolean; hadUnsavedWork: boolean; contentAlreadyLanded?: boolean; reason?: string }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
@@ -1518,15 +1922,23 @@ export async function cleanupTaskWorktree(
   }
   const state = readTaskState(base, taskId);
   const wt = state.worktree;
-  if (!wt.path && !wt.branch) {
+  const isOwnedEphemeral = isTaskOwnedEphemeralBranch(wt);
+  const willDeleteBranch =
+    opts.deleteBranch !== false &&
+    Boolean(wt.branch) &&
+    (isOwnedEphemeral || opts.allowDeleteUnownedBranch === true);
+
+  if (!wt.path && !willDeleteBranch) {
     return { cleaned: false, hadUnsavedWork: false, reason: "no_worktree" };
   }
 
   const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
   let contentAlreadyLanded = false;
-  if (inspection.hasUnsavedWork && !opts.force) {
-    // If working tree is completely clean (no dirty uncommitted edits), check via in-memory
-    // merge-tree whether the branch's content has already landed in baseBranch (e.g. squash merge).
+  // For attached user branches whose ref will NOT be deleted, committed work stays safely on the branch;
+  // only uncommitted working-tree edits (`dirty`) risk being lost when unmounting the worktree.
+  const hasAtRiskWork = isOwnedEphemeral || willDeleteBranch ? inspection.hasUnsavedWork : inspection.dirty;
+
+  if (hasAtRiskWork && !opts.force) {
     if (!inspection.dirty && wt.branch && wt.baseBranch) {
       contentAlreadyLanded = await isBranchContentLanded(base, wt.baseBranch, wt.branch);
     }
@@ -1563,7 +1975,7 @@ export async function cleanupTaskWorktree(
         }
       }
     }
-    if (opts.deleteBranch !== false && wt.branch) {
+    if (willDeleteBranch && wt.branch) {
       try {
         execFileSync("git", ["-C", base, "branch", "-D", wt.branch], { stdio: "ignore" });
       } catch {
@@ -1577,14 +1989,14 @@ export async function cleanupTaskWorktree(
     worktree: {
       ...wt,
       path: null,
-      branch: opts.deleteBranch === false ? wt.branch : null,
+      branch: willDeleteBranch ? null : wt.branch,
       ...(opts.markRecycled ? { recycledAt: Date.now() } : {}),
     },
   });
   await updateTaskIndexDiffStats(base, taskId, { additions: 0, deletions: 0, filesChanged: 0 }).catch(() => {});
   return {
     cleaned: true,
-    hadUnsavedWork: contentAlreadyLanded ? false : inspection.hasUnsavedWork,
+    hadUnsavedWork: contentAlreadyLanded ? false : hasAtRiskWork,
     ...(contentAlreadyLanded ? { contentAlreadyLanded: true } : {}),
   };
 }
@@ -1629,50 +2041,102 @@ export async function recycleIdleCleanWorktrees(
 }
 
 /**
- * After merging a task into main, fast-forward clean sibling worktrees with zero changes
- * so parallel tasks stay aligned with the latest main commit automatically.
+ * After merging a task into `targetBranch`, fast-forward clean sibling spawn worktrees that share
+ * the exact same `baseBranch` so parallel tasks on other branches are never polluted.
  */
 export async function cascadeFastForwardCleanWorktrees(
   projectRoot: string,
-  excludeTaskId?: string,
-  activeTaskIds?: ReadonlySet<string>,
+  excludeOrOpts?:
+    | string
+    | {
+        excludeTaskId?: string;
+        targetBranch?: string;
+        targetRef?: string;
+        targetHead?: string;
+        activeTaskIds?: ReadonlySet<string>;
+      },
+  legacyActiveTaskIds?: ReadonlySet<string>,
 ): Promise<CascadeSyncItemResult[]> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return [];
-  let mainHead: string;
-  try {
-    mainHead = gitRun(base, ["rev-parse", "HEAD"]);
-  } catch {
-    return [];
+
+  const opts =
+    typeof excludeOrOpts === "object" && excludeOrOpts !== null
+      ? excludeOrOpts
+      : { excludeTaskId: excludeOrOpts, activeTaskIds: legacyActiveTaskIds };
+
+  const targetBranch = opts.targetBranch?.trim() || (await readCurrentGitBranch(base)) || null;
+  const effectiveTargetRef = opts.targetRef?.trim() || (targetBranch ? `refs/heads/${targetBranch}` : null);
+  let targetHead = opts.targetHead?.trim() || "";
+  if (!targetHead) {
+    targetHead =
+      (targetBranch ? await resolveBaseBranchTipAsync(base, targetBranch, effectiveTargetRef) : null) ??
+      (await revParseCommit(base, "HEAD")) ??
+      "";
   }
+  if (!targetHead) return [];
 
   const index = readTaskIndex(base);
   const results: CascadeSyncItemResult[] = [];
   for (const entry of index.tasks) {
-    if (entry.status !== "open" || entry.id === excludeTaskId) continue;
+    if (entry.status !== "open" || entry.id === opts.excludeTaskId) continue;
     if (!entry.worktreePath || !fs.existsSync(entry.worktreePath)) continue;
-    if (activeTaskIds?.has(entry.id)) continue;
+    if (opts.activeTaskIds?.has(entry.id)) continue;
 
     try {
+      const state = readTaskState(base, entry.id);
+      // Never fast-forward user-owned attached branches or tasks targeting a different baseBranch/baseRef.
+      if (!isTaskOwnedEphemeralBranch(state.worktree)) continue;
+      if (targetBranch && state.worktree.baseBranch && state.worktree.baseBranch !== targetBranch) {
+        continue;
+      }
+      if (effectiveTargetRef && state.worktree.baseRef && state.worktree.baseRef !== effectiveTargetRef) {
+        continue;
+      }
+
       const inspection = await inspectTaskWorktree(base, entry.id, { syncIndex: false });
-      if (!inspection.head || inspection.head === mainHead) {
+      if (!inspection.head || inspection.head === targetHead) {
         results.push({ taskId: entry.id, status: "up_to_date", behindCount: 0 });
         continue;
       }
       if (inspection.hasUnsavedWork) {
-        const behind = await countCommitsBetween(base, inspection.head, mainHead).catch(() => 1);
+        const behind = await countCommitsBetween(base, inspection.head, targetHead).catch(() => 1);
         results.push({ taskId: entry.id, status: "drifted", behindCount: behind });
         continue;
       }
+
+      let syncedInLock = false;
+      let driftedBehind = 0;
       await withCodeRootLock(inspection.codeRoot, "write", { kind: "worktree:cascade", taskId: entry.id }, async () => {
-        execFileSync("git", ["-C", inspection.codeRoot, "reset", "--hard", mainHead], {
+        const lockedSnap = await observeGitSnapshot(inspection.codeRoot);
+        const lockedHead = lockedSnap?.head || null;
+        if (!lockedHead || lockedSnap?.dirty) {
+          driftedBehind = lockedHead ? await countCommitsBetween(base, lockedHead, targetHead).catch(() => 1) : 1;
+          return;
+        }
+        if (lockedHead === targetHead) {
+          syncedInLock = true;
+          return;
+        }
+        // Strictly verify targetHead is a fast-forward descendant of current worktree HEAD so
+        // diverged refs (e.g. remote-based tasks) can NEVER be hard-reset to an unrelated branch tip.
+        const canFastForward = await isAncestorCommit(inspection.codeRoot, lockedHead, targetHead);
+        if (!canFastForward) {
+          driftedBehind = await countCommitsBetween(base, lockedHead, targetHead).catch(() => 1);
+          return;
+        }
+        execFileSync("git", ["-C", inspection.codeRoot, "reset", "--hard", targetHead], {
           stdio: ["ignore", "pipe", "pipe"],
           env: resolveGitCommitEnv(inspection.codeRoot),
         });
+        syncedInLock = true;
       });
-      const state = readTaskState(base, entry.id);
+      if (!syncedInLock) {
+        results.push({ taskId: entry.id, status: "drifted", behindCount: Math.max(1, driftedBehind) });
+        continue;
+      }
       await updateTaskMeta(base, entry.id, {
-        worktree: { ...state.worktree, baseHead: mainHead },
+        worktree: { ...state.worktree, baseHead: targetHead },
       });
       results.push({ taskId: entry.id, status: "synced", behindCount: 0 });
     } catch (err) {
@@ -1688,7 +2152,7 @@ export async function cascadeFastForwardCleanWorktrees(
 }
 
 /**
- * Rebases/merges latest local main into a task's worktree branch when requested by the user.
+ * Merges latest baseBranch tip into a task's worktree branch when requested by the user.
  */
 export async function syncTaskWorktreeWithMain(
   projectRoot: string,
@@ -1696,29 +2160,33 @@ export async function syncTaskWorktreeWithMain(
 ): Promise<{ synced: boolean; conflict: boolean; head: string; message: string }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
-    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持主干同步操作");
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持基线同步操作");
   }
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");
   }
   const wt = canonicalRoot(state.worktree.path);
+  const branchMode = resolveTaskBranchMode(state.worktree);
   const declaredBaseBranch = state.worktree.baseBranch?.trim() || null;
-  const mainHead = await resolveBaseBranchTipAsync(base, declaredBaseBranch);
+  const targetLabel = declaredBaseBranch || "目标基线";
+  const mainHead = await resolveBaseBranchTipAsync(base, declaredBaseBranch, state.worktree.baseRef);
   if (!mainHead) {
     throw new MangosteenError(
       "not_found",
       declaredBaseBranch
-        ? `未找到任务声明的基线分支 ${declaredBaseBranch}，无法同步主干`
-        : "无法解析主仓库基线提交，无法同步主干",
+        ? `未找到任务声明的基线分支 ${declaredBaseBranch}，无法同步`
+        : "无法解析主仓库基线提交，无法同步",
     );
   }
   return withCodeRootLock(wt, "write", { kind: "worktree:sync", taskId }, async (lease) => {
     const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
-    if (!inspection.hasUnsavedWork) {
+    // Only ephemeral spawn branches with zero edits may fast-forward via reset --hard;
+    // attached user branches MUST preserve their pre-task commit history via merge.
+    if (branchMode === "spawn" && !inspection.hasUnsavedWork) {
       execFileSync("git", ["-C", wt, "reset", "--hard", mainHead], { stdio: "ignore" });
       await updateTaskMeta(base, taskId, { worktree: { ...state.worktree, baseHead: mainHead } });
-      return { synced: true, conflict: false, head: mainHead, message: "已快进同步到最新主干" };
+      return { synced: true, conflict: false, head: mainHead, message: `已快进同步到最新 ${targetLabel}` };
     }
     if (inspection.dirty) {
       await commitTaskWipCheckpoint(base, taskId, "pre-sync", { parentLeaseId: lease.id });
@@ -1757,14 +2225,23 @@ export async function syncTaskWorktreeWithMain(
       }
       if (isConflict) {
         const head = gitRun(wt, ["rev-parse", "HEAD"]);
-        return { synced: false, conflict: true, head, message: "与主干存在冲突，已自动中止合并，可在对话中让 Agent 协助解决" };
+        return {
+          synced: false,
+          conflict: true,
+          head,
+          message: `与 ${targetLabel} 存在冲突，已自动中止合并，可在对话中让 Agent 协助解决`,
+        };
       }
       const detail = stderrText.replace(/\s+/g, " ").trim().slice(0, 240);
-      throw new MangosteenError("execution_failed", detail ? `同步主干失败：${detail}` : "同步主干失败");
+      throw new MangosteenError("execution_failed", detail ? `同步 ${targetLabel} 失败：${detail}` : `同步 ${targetLabel} 失败`);
     }
     const head = gitRun(wt, ["rev-parse", "HEAD"]);
     const latestState = readTaskState(base, taskId);
-    await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: mainHead } });
-    return { synced: true, conflict: false, head, message: "已将最新主干变更合入当前沙箱" };
+    if (branchMode === "spawn") {
+      await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: mainHead } });
+    } else if (!inspection.hasUnsavedWork) {
+      await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: head } });
+    }
+    return { synced: true, conflict: false, head, message: `已将最新 ${targetLabel} 变更合入当前沙箱` };
   });
 }

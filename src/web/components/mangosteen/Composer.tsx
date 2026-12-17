@@ -56,7 +56,15 @@ import {
   isPlanDispatchIntent,
   togglePlanCommandPrefix,
 } from "../../lib/planAutoOpen.ts";
-import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useTaskFilesQuery } from "../../queries.ts";
+import {
+  invalidateProjectTasks,
+  qk,
+  queryClient,
+  useHubStateQuery,
+  useProjectBranchesQuery,
+  useProjectQuery,
+  useTaskFilesQuery,
+} from "../../queries.ts";
 import {
   assembleTextWithPasteBlocks,
   countLines,
@@ -67,6 +75,7 @@ import {
 import { getIncompatibleSlashCommand, serializePlanQuotes } from "../../lib/planQuotes.ts";
 import { computeLatestContextUsage, formatCompactTokens } from "../../lib/runUsage.ts";
 import { EMPTY_DRAFT, useDraftStore, type ClearAfterSendSnapshot } from "../../stores/draftStore.ts";
+import { resolveEffectiveBranchState, useLastBranchStore } from "../../stores/lastBranchStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
@@ -85,6 +94,7 @@ import { ModelVendorIcon } from "../ui/ModelVendorIcon.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
+import { BranchWorkspacePicker } from "./BranchWorkspacePicker.tsx";
 import { ComposerDock } from "./ComposerDock.tsx";
 
 function revealActiveMenuItem(viewport: HTMLElement | null, item: HTMLElement | null) {
@@ -169,11 +179,46 @@ export function Composer({
 
   const rememberedTarget = useLastModelStore((s) => s.targetsByProject[projectKey] ?? null);
   const rememberModel = useLastModelStore((s) => s.rememberModel);
+  const rememberedBranch = useLastBranchStore((s) => s.selectionsByProject[projectKey] ?? null);
+  const rememberBranch = useLastBranchStore((s) => s.rememberBranch);
 
   const { data: hub } = useHubStateQuery();
   const { data: projectData } = useProjectQuery(projectId);
   const skills: DiscoveredSkill[] = projectData?.skills ?? [];
   const isGeneral = projectId === GENERAL_WORKSPACE_ID || projectData?.workspaceKind === "general";
+  const hubProjects = hub?.hubMode ? (hub.projects ?? []) : [];
+  const activeHubProject = hub?.hubMode && projectId && !isGeneral
+    ? hubProjects.find((p) => p.id === projectId) ?? null
+    : null;
+  const isGitProject = isGeneral
+    ? false
+    : activeHubProject
+      ? activeHubProject.isGitRepo
+      : projectData !== undefined
+        ? Boolean(projectData.currentBranch || projectData.defaultBranch)
+        : true;
+  const { data: branchesData, isLoading: branchesLoading } = useProjectBranchesQuery(
+    projectId,
+    !taskId && !isGeneral && isGitProject,
+  );
+  const mainBranchName = isGeneral
+    ? null
+    : (branchesData?.currentBranch ?? projectData?.currentBranch ?? projectData?.defaultBranch ?? null);
+  const effectiveBranchState = useMemo(
+    () =>
+      !taskId && !isGeneral && isGitProject
+        ? resolveEffectiveBranchState({
+            branches: branchesData,
+            draftSelection: draft.branchSelection,
+            remembered: rememberedBranch,
+            legacyUseWorktree: draft.useWorktree,
+            fallbackBranch: mainBranchName,
+          })
+        : { selection: null, error: null, isExplicitDraft: false },
+    [taskId, isGeneral, isGitProject, branchesData, draft.branchSelection, rememberedBranch, draft.useWorktree, mainBranchName],
+  );
+  const effectiveBranchSelection = effectiveBranchState.selection;
+  const branchSelectionError = effectiveBranchState.error;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -354,6 +399,10 @@ export function Composer({
       );
       return;
     }
+    if (!taskId && branchSelectionError) {
+      showToast(branchSelectionError, "error");
+      return;
+    }
     const { text: assembledText, pasteBlockHints } = assembleTextWithPasteBlocks(userText, pasteBlocks);
     const text = serializePlanQuotes(assembledText, planQuotes);
     const planIntent = isPlanDispatchIntent({ mode: "auto", text });
@@ -369,11 +418,21 @@ export function Composer({
     try {
       const stagedAttachmentIds = draft.attachments.map((a) => a.id);
       if (!taskId) {
+        const branchMode = isGeneral
+          ? "main_dir"
+          : (effectiveBranchSelection?.branchMode ?? (draft.useWorktree ? "spawn" : "main_dir"));
         const res = await api.createTask(
           {
             initialPrompt: text,
             mode: "auto",
-            useWorktree: isGeneral ? false : draft.useWorktree,
+            useWorktree: isGeneral ? false : branchMode !== "main_dir",
+            ...(!isGeneral && isGitProject && effectiveBranchSelection
+              ? {
+                  branchMode,
+                  branch: effectiveBranchSelection.branch,
+                  branchSource: effectiveBranchSelection.branchSource,
+                }
+              : {}),
             stagedAttachmentIds,
             mentions: draft.mentions,
             ...(pasteBlockHints.length > 0 ? { pasteBlockHints } : {}),
@@ -389,7 +448,7 @@ export function Composer({
         clearAfterSend(draftKey, clearSnapshot);
         // The blank-canvas draft is reused by later new tasks: drop its one-off override so
         // they follow the project's latest remembered model instead of this task's stale pick.
-        patchDraft(draftKey, { runnerOverride: null });
+        patchDraft(draftKey, { runnerOverride: null, branchSelection: null });
         invalidateProjectTasks(projectId, res.detail.state.id);
         const dispatched = res.dispatch;
         if (
@@ -531,11 +590,7 @@ export function Composer({
     )?.provider,
   });
 
-  const hubProjects = hub?.hubMode ? (hub.projects ?? []) : [];
   const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
-  const activeHubProject = hub?.hubMode && projectId && !isGeneral
-    ? hubProjects.find((p) => p.id === projectId) ?? null
-    : null;
   const projectRoot = isGeneral ? null : (projectData?.root ?? activeHubProject?.root ?? null);
   const dirBasename = projectRoot
     ? (projectRoot.split(/[\\/]/).filter(Boolean).pop() ?? projectRoot)
@@ -543,14 +598,6 @@ export function Composer({
   const projectName = isGeneral
     ? (generalWorkspace?.name ?? GENERAL_WORKSPACE_NAME)
     : (activeHubProject?.name || projectData?.project?.name || dirBasename);
-  const mainBranchName = isGeneral ? null : (projectData?.currentBranch ?? projectData?.defaultBranch ?? null);
-  const isGitProject = isGeneral
-    ? false
-    : activeHubProject
-      ? activeHubProject.isGitRepo
-      : projectData !== undefined
-        ? Boolean(projectData.currentBranch || projectData.defaultBranch)
-        : true;
   const ProjectIcon = isGeneral ? MessageSquare : isGitProject ? FolderGit2 : Folder;
   const canSwitchProject = !taskId && Boolean(hub?.hubMode) && (Boolean(generalWorkspace) || hubProjects.length > 1);
   const projectTooltip = isGeneral
@@ -562,14 +609,6 @@ export function Composer({
       ]
         .filter(Boolean)
         .join("\n");
-  const nonWorktreeLabel = mainBranchName ?? "主目录";
-  const worktreeToggleTitle = draft.useWorktree
-    ? mainBranchName
-      ? `使用独立 Git Worktree 沙箱（基于 ${mainBranchName}）；点击切换为直接在 ${mainBranchName} 分支运行`
-      : "使用独立 Git Worktree 沙箱；点击切换为直接在项目主目录运行"
-    : mainBranchName
-      ? `直接在项目目录的 ${mainBranchName} 分支运行；点击切换为独立 Git Worktree 沙箱`
-      : "直接在项目主目录运行；点击切换为独立 Git Worktree 沙箱";
 
   return (
     <div className="shrink-0 px-4 pb-4 pt-1 sm:px-8">
@@ -940,24 +979,28 @@ export function Composer({
                 )
               )}
 
-              {/* New-task Worktree / Main-Branch Toggle (hidden for general workspace & non-Git directories) */}
+              {/* New-task Branch & Workspace Mode Picker (hidden for general workspace & non-Git directories) */}
               {!taskId && !isGeneral && isGitProject && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  data-testid="composer-worktree-toggle"
-                  title={worktreeToggleTitle}
-                  onClick={() => patchDraft(draftKey, { useWorktree: !draft.useWorktree })}
-                  className={
-                    draft.useWorktree
-                      ? "max-w-[140px] text-brand hover:bg-brand-soft"
-                      : "max-w-[140px] text-muted-foreground"
-                  }
-                >
-                  <GitBranch aria-hidden="true" className="size-3.5 shrink-0" />
-                  <span className="truncate">{draft.useWorktree ? "Worktree" : nonWorktreeLabel}</span>
-                </Button>
+                <BranchWorkspacePicker
+                  projectId={projectId}
+                  branches={branchesData}
+                  loading={branchesLoading}
+                  selection={effectiveBranchSelection}
+                  selectionError={branchSelectionError}
+                  fallbackBranch={mainBranchName}
+                  disabled={submitting || nodeOffline}
+                  onChange={(next) => {
+                    patchDraft(draftKey, {
+                      useWorktree: next.branchMode !== "main_dir",
+                      branchSelection: next,
+                    });
+                    rememberBranch(projectKey, next);
+                  }}
+                  onOpenTask={(occupiedTaskId) => selectTask(occupiedTaskId, projectId)}
+                  onBranchesUpdated={(updated) => {
+                    queryClient.setQueryData(qk.projectBranches(projectId), updated);
+                  }}
+                />
               )}
             </ComposerActionGroup>
 

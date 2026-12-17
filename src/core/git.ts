@@ -36,6 +36,12 @@ export {
   resolveTargetMainRef,
   inspectRemoteBranchDivergence,
   fetchAndFastForwardBranch,
+  listGitWorktrees,
+  listProjectBranches,
+  fetchProjectBranches,
+  createLocalBranchFromRef,
+  checkoutMainWorkspaceBranch,
+  type GitWorktreeEntry,
   type TargetMainRefInfo,
 } from "./git/branches.ts";
 export {
@@ -44,7 +50,9 @@ export {
   inspectMergeTreeConflict,
   extractMergeConflictContext,
   isBranchContentLanded,
+  mergeIntoUncheckedOutBranch,
   type MergeTreeConflictResult,
+  type UncheckedOutBranchMergeResult,
 } from "./git/merge.ts";
 export {
   captureGitSyncBaseline,

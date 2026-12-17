@@ -1,6 +1,7 @@
 import type {
   ChangedFile,
   GitRemoteProvider,
+  TaskBranchMode,
   TaskDeliveryState,
   TaskDetail,
   TaskDiffStats,
@@ -37,9 +38,13 @@ export interface TaskDeliveryViewModel {
   isBusy: boolean;
   busyReason: "running" | "waiting" | null;
   hasWorktree: boolean;
+  branchMode: TaskBranchMode;
+  branchOwned: boolean;
   hasChanges: boolean;
   diffStats: TaskDiffStats;
   canDeliverLocal: boolean;
+  canCommitBranch: boolean;
+  canMergeToTarget: boolean;
   canCreateOrUpdatePr: boolean;
   hasOriginRemote: boolean;
   isPrUpdate: boolean;
@@ -56,10 +61,18 @@ export interface TaskDeliveryViewModel {
   behindCommits: number;
   mainDirty: boolean;
   mainDirtyFilesCount: number;
+  targetBranchCheckedOutIn: "main" | "other_worktree" | "none";
+  targetWorktreeDirty: boolean;
+  targetWorktreeDirtyFilesCount: number;
   remoteLoadFailed: boolean;
-  primaryAction: "pr" | "merge" | "view_pr" | null;
+  primaryAction: "pr" | "merge" | "commit" | "view_pr" | null;
   pr: TaskPrLink | null;
   delivery: TaskDeliveryState | null;
+}
+
+export function formatTargetBranchLabel(targetBranch: string | null | undefined, fallback = "主干"): string {
+  const clean = targetBranch?.trim();
+  return clean ? clean : fallback;
 }
 
 export function hasDiffChanges(stats: TaskDiffStats | null | undefined): boolean {
@@ -78,9 +91,13 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       isBusy: false,
       busyReason: null,
       hasWorktree: false,
+      branchMode: "spawn",
+      branchOwned: true,
       hasChanges: false,
       diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
       canDeliverLocal: false,
+      canCommitBranch: false,
+      canMergeToTarget: false,
       canCreateOrUpdatePr: false,
       hasOriginRemote: false,
       isPrUpdate: false,
@@ -97,6 +114,9 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       behindCommits: 0,
       mainDirty: false,
       mainDirtyFilesCount: 0,
+      targetBranchCheckedOutIn: "none",
+      targetWorktreeDirty: false,
+      targetWorktreeDirtyFilesCount: 0,
       remoteLoadFailed: false,
       primaryAction: null,
       pr: null,
@@ -109,6 +129,15 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
   const delivery = state.delivery ?? null;
   const pr = delivery?.pr ?? null;
   const hasWorktree = Boolean(state.worktree.enabled && state.worktree.path && state.worktree.branch);
+  const branchMode: TaskBranchMode =
+    diffData?.branchMode ??
+    state.worktree.branchMode ??
+    (state.worktree.enabled ? "spawn" : "main_dir");
+  const branchOwned =
+    diffData?.branchOwned ??
+    (state.worktree.branchOwned !== undefined
+      ? state.worktree.branchOwned
+      : branchMode === "spawn");
 
   const effectiveRunning = isRunning || detail.isRunning || detail.derivedStatus === "running";
   const effectiveWaiting =
@@ -138,6 +167,17 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
   const behindCommits = isClosed ? 0 : Math.max(0, detail.behindCommits ?? 0);
   const mainDirty = isClosed ? false : Boolean(diffData?.mainDirty);
   const mainDirtyFilesCount = isClosed ? 0 : Math.max(0, diffData?.mainDirtyFilesCount ?? 0);
+  const targetBranchCheckedOutIn = isClosed ? "none" : (diffData?.targetBranchCheckedOutIn ?? "none");
+  const targetWorktreeDirty = isClosed
+    ? false
+    : diffData?.targetWorktreeDirty !== undefined
+      ? Boolean(diffData.targetWorktreeDirty)
+      : mainDirty;
+  const targetWorktreeDirtyFilesCount = isClosed
+    ? 0
+    : diffData?.targetWorktreeDirtyFilesCount !== undefined
+      ? Math.max(0, diffData.targetWorktreeDirtyFilesCount)
+      : mainDirtyFilesCount;
   const currentBaseBranchHead = isClosed ? null : (detail.currentBaseBranchHead ?? null);
   const latestReview = state.latestReview;
   const reviewedHash = latestReview?.reviewedCodeTreeHash ?? null;
@@ -205,6 +245,9 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     null;
 
   const canDeliverLocal = !isClosed && hasWorktree && hasChanges;
+  const canCommitBranch = canDeliverLocal && branchMode === "attach";
+  const canMergeToTarget =
+    canDeliverLocal && (branchMode !== "attach" || (Boolean(targetBranch) && targetBranch !== sourceBranch));
   const canCreateOrUpdatePr = canDeliverLocal && Boolean(remoteProvider);
   const isPrUpdate = Boolean(pr && pr.state === "open");
 
@@ -217,9 +260,9 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
   const remoteLoadFailed = Boolean(diffFailed && !diffData && canDeliverLocal && !isBusy);
 
   let barKind: TaskDeliveryBarKind = "hidden";
-  let primaryAction: "pr" | "merge" | "view_pr" | null = null;
+  let primaryAction: "pr" | "merge" | "commit" | "view_pr" | null = null;
 
-  if (delivery?.mode === "local_merge") {
+  if (delivery?.mode === "local_merge" || (delivery?.mode === "branch_commit" && (isClosed || !hasChanges))) {
     barKind = "delivered_local";
   } else if (pr?.state === "merged") {
     barKind = "delivered_pr";
@@ -230,7 +273,13 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
   } else if (pr?.state === "closed") {
     barKind = isBusy ? "paused" : "pr_closed";
     if (!isBusy) {
-      primaryAction = canCreateOrUpdatePr ? "pr" : canDeliverLocal ? "merge" : "view_pr";
+      primaryAction = canCreateOrUpdatePr
+        ? "pr"
+        : canCommitBranch
+          ? "commit"
+          : canMergeToTarget
+            ? "merge"
+            : "view_pr";
     } else {
       primaryAction = "view_pr";
     }
@@ -240,7 +289,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     barKind = "hidden";
   } else if (canDeliverLocal) {
     barKind = "ready";
-    primaryAction = canCreateOrUpdatePr ? "pr" : "merge";
+    primaryAction = canCommitBranch ? "commit" : canCreateOrUpdatePr ? "pr" : "merge";
   }
 
   return {
@@ -251,9 +300,13 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     isBusy,
     busyReason,
     hasWorktree,
+    branchMode,
+    branchOwned,
     hasChanges,
     diffStats,
     canDeliverLocal,
+    canCommitBranch,
+    canMergeToTarget,
     canCreateOrUpdatePr,
     hasOriginRemote,
     isPrUpdate,
@@ -270,6 +323,9 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     behindCommits,
     mainDirty,
     mainDirtyFilesCount,
+    targetBranchCheckedOutIn,
+    targetWorktreeDirty,
+    targetWorktreeDirtyFilesCount,
     remoteLoadFailed,
     primaryAction,
     pr,

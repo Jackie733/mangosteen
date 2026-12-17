@@ -890,4 +890,111 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
       await browser.close();
     }
   }, 60_000);
+
+  runTest("supports multi-branch Composer picker, non-intrusive merge on dirty main, and attach-branch commit delivery", async () => {
+    const repoRoot = makeTempGitRepo();
+    execFileSync("git", ["checkout", "-b", "release/2.x"], { cwd: repoRoot, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoRoot, "rel2.ts"), "export const rel = 2;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "release 2 base"], { cwd: repoRoot, stdio: "ignore" });
+
+    execFileSync("git", ["checkout", "-b", "feat/pay", "main"], { cwd: repoRoot, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoRoot, "pay.ts"), "export const pay = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "pay existing history"], { cwd: repoRoot, stdio: "ignore" });
+    const payPriorHead = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
+
+    execFileSync("git", ["checkout", "main"], { cwd: repoRoot, stdio: "ignore" });
+    await initProject(repoRoot, { name: "V7MultiBranch", privacyMode: "local" });
+
+    // Create 1 spawn task on release/2.x and 1 attach task on feat/pay.
+    const relTask = await createTask(repoRoot, { title: "Fix release 2.x" });
+    const relWt = await createTaskWorktree(repoRoot, relTask.id, {
+      branchMode: "spawn",
+      branch: "release/2.x",
+      branchSource: "local",
+    });
+    fs.writeFileSync(path.join(relWt.path!, "rel2-fix.ts"), "export const fixed = true;\n", "utf8");
+
+    const attachTask = await createTask(repoRoot, { title: "Continue feat/pay" });
+    const attachWt = await createTaskWorktree(repoRoot, attachTask.id, {
+      branchMode: "attach",
+      branch: "feat/pay",
+      branchSource: "local",
+    });
+    fs.writeFileSync(path.join(attachWt.path!, "pay.ts"), "export const pay = 2;\n", "utf8");
+
+    // Make main checkout DIRTY to prove non-intrusive merge into release/2.x shows NO dirty warning and succeeds!
+    fs.writeFileSync(path.join(repoRoot, "index.ts"), "export const dirtyMain = true;\n", "utf8");
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    const page: Page = await browser.newPage();
+    try {
+      await page.setViewport({ width: 1360, height: 860 });
+      page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      // 1. Verify Composer branch picker lists release/2.x, shows feat/pay as occupied in attach mode, and allows creating a branch.
+      await page.waitForSelector('[data-testid="composer-worktree-toggle"]', { timeout: 10_000 });
+      await page.click('[data-testid="composer-worktree-toggle"]');
+      await page.waitForSelector('[data-testid="branch-workspace-popover"]', { visible: true, timeout: 5_000 });
+      await page.waitForSelector('[data-testid="branch-option-local-release/2.x"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="branch-option-local-release/2.x"]');
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="composer-worktree-toggle"]')?.getAttribute("data-branch-name") === "release/2.x",
+        { timeout: 5_000 },
+      );
+
+      // 2. Sidebar shows non-default branch badge for release/2.x task and feat/pay attach task.
+      await page.waitForSelector(`[data-testid="sidebar-task-branch-${relTask.id}"]`, { timeout: 10_000 });
+      expect(await page.$eval(`[data-testid="sidebar-task-branch-${relTask.id}"]`, (el) => el.textContent?.trim())).toBe("release/2.x");
+      expect(await page.$eval(`[data-testid="sidebar-task-branch-${attachTask.id}"]`, (el) => el.textContent?.trim())).toBe("feat/pay");
+
+      // 3. Merge release/2.x task while main is dirty: dynamic label "合入 release/2.x", NO main dirty warning, succeeds cleanly.
+      await page.click(`[data-testid="sidebar-task-${relTask.id}"]`);
+      await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 10_000 });
+      expect(await page.$eval('[data-testid="delivery-bar-merge-btn"]', (el) => el.textContent?.trim())).toContain("合入 release/2.x");
+      await page.click('[data-testid="delivery-bar-merge-btn"]');
+      await page.waitForSelector('[data-testid="delivery-dialog"]', { visible: true, timeout: 10_000 });
+      expect(await page.$('[data-testid="delivery-dialog-main-dirty-warning"]')).toBeNull();
+      await page.click('[data-testid="deliver-confirm-btn"]');
+      await page.waitForSelector('[data-testid="task-delivery-bar"][data-delivery-kind="delivered_local"]', { visible: true, timeout: 10_000 });
+      await page.waitForSelector('[data-testid="delivery-dialog"]', { hidden: true, timeout: 10_000 });
+      expect(await page.$eval('[data-testid="delivery-receipt-branch"]', (el) => el.textContent?.trim())).toBe("release/2.x");
+      // Main stayed on main with dirty edit preserved.
+      expect(execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim()).toBe("main");
+      expect(fs.readFileSync(path.join(repoRoot, "index.ts"), "utf8")).toBe("export const dirtyMain = true;\n");
+
+      // 4. Attach task shows "整理提交 / 推送" primary button, commits cleanly preserving prior history, and keeps feat/pay branch ref.
+      await page.click(`[data-testid="sidebar-task-${attachTask.id}"]`);
+      await page.waitForSelector('[data-testid="delivery-bar-commit-btn"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="delivery-bar-commit-btn"]');
+      await page.waitForSelector('[data-testid="delivery-dialog"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="deliver-confirm-btn"]');
+      await page.waitForSelector('[data-testid="task-delivery-bar"][data-delivery-kind="delivered_local"]', { visible: true, timeout: 10_000 });
+      expect(await page.$eval('[data-testid="delivery-bar-receipt"]', (el) => el.textContent ?? "")).toContain("已提交到分支");
+      expect(await page.$eval('[data-testid="delivery-receipt-branch"]', (el) => el.textContent?.trim())).toBe("feat/pay");
+
+      const newPayParent = execFileSync("git", ["rev-parse", "refs/heads/feat/pay^"], { cwd: repoRoot, encoding: "utf8" }).trim();
+      expect(newPayParent).toBe(payPriorHead);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
 });

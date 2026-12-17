@@ -10,6 +10,12 @@ export type TaskStatus = (typeof TASK_STATUSES)[number];
 export const TASK_INTERACTION_MODES = ["auto", "plan"] as const;
 export type TaskInteractionMode = (typeof TASK_INTERACTION_MODES)[number];
 
+export const TASK_BRANCH_MODES = ["spawn", "attach", "main_dir"] as const;
+export type TaskBranchMode = (typeof TASK_BRANCH_MODES)[number];
+
+export const BRANCH_REF_SOURCES = ["local", "remote"] as const;
+export type BranchRefSource = (typeof BRANCH_REF_SOURCES)[number];
+
 export const TASK_TIERS = ["standard", "sota"] as const;
 export type TaskTier = (typeof TASK_TIERS)[number];
 
@@ -182,9 +188,19 @@ export interface QueuedTurn {
 
 export interface TaskWorktreeState {
   enabled: boolean;
+  /** Execution mode: spawn a task/* branch, attach an existing branch in worktree, or run in main_dir. */
+  branchMode?: TaskBranchMode;
+  /**
+   * Whether the branch ref is owned and ephemeral to this task.
+   * - spawn mode (`task/<shortId>`): true
+   * - attach / main_dir mode: false (auto-cleanup/close/recycle must never delete the branch ref).
+   */
+  branchOwned?: boolean;
   path: string | null;
   branch: string | null;
   baseBranch: string | null;
+  /** Exact baseline ref locked on task creation (e.g. `refs/heads/release/2.x` or `refs/remotes/origin/release/2.x`). */
+  baseRef?: string | null;
   baseHead: string | null;
   setupStatus?: "ok" | "failed" | "skipped";
   setupError?: string;
@@ -238,6 +254,8 @@ export interface TaskIndexEntry {
   mode?: TaskInteractionMode;
   tier: TaskTier;
   branch: string | null;
+  baseBranch?: string | null;
+  branchMode?: TaskBranchMode;
   worktreePath: string | null;
   hasPlan: boolean;
   messageCount: number;

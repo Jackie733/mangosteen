@@ -20,6 +20,7 @@ import {
   CHECK_OUTCOMES,
   MAX_PASTE_BLOCKS,
   SLASH_COMMANDS,
+  TASK_BRANCH_MODES,
   TASK_INTERACTION_MODES,
   TASK_STATUSES,
   TASK_TIERS,
@@ -262,6 +263,22 @@ export function validateTaskState(raw: unknown): TaskState {
   ) {
     throw new MangosteenError("corrupt_record", "task.json 字段损坏或缺失");
   }
+  if (
+    raw.worktree.branchMode !== undefined &&
+    !(TASK_BRANCH_MODES as readonly string[]).includes(String(raw.worktree.branchMode))
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json worktree.branchMode 字段损坏");
+  }
+  if (raw.worktree.branchOwned !== undefined && typeof raw.worktree.branchOwned !== "boolean") {
+    throw new MangosteenError("corrupt_record", "task.json worktree.branchOwned 字段损坏");
+  }
+  if (
+    raw.worktree.baseRef !== undefined &&
+    raw.worktree.baseRef !== null &&
+    !isSafeText(raw.worktree.baseRef, 256)
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json worktree.baseRef 字段损坏");
+  }
   raw.messages.forEach(validateTaskMessage);
   raw.queuedTurns.forEach(validateQueuedTurn);
   raw.runs.forEach(validateAgentRunRecord);
@@ -323,7 +340,9 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
       !TASK_ID_RE.test(item.id) ||
       !isSafeText(item.title, 256) ||
       (item.pinned !== undefined && typeof item.pinned !== "boolean") ||
-      (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan")
+      (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan") ||
+      (item.baseBranch !== undefined && item.baseBranch !== null && !isSafeText(item.baseBranch, 256)) ||
+      (item.branchMode !== undefined && !(TASK_BRANCH_MODES as readonly string[]).includes(String(item.branchMode)))
     ) {
       throw new MangosteenError("corrupt_record", "tasks/index.json 条目损坏");
     }

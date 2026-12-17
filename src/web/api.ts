@@ -1,6 +1,7 @@
 import type {
   AgentRunRecord,
   AttachmentMeta,
+  BranchRefSource,
   CascadeSyncItemResult,
   CommitInfo,
   DeliverySuggestResponse,
@@ -14,6 +15,8 @@ import type {
   PendingElicitationItem,
   PrivacyMode,
   ProjectAutomationConfig,
+  ProjectBranchItem,
+  ProjectBranchesResponse,
   ProjectChecksConfig,
   ProjectGitHubConfig,
   ProjectGiteeConfig,
@@ -22,6 +25,7 @@ import type {
   RunContextSnapshot,
   RunHandoffMode,
   RunTraceEvent,
+  TaskBranchMode,
   TaskChecksSnapshot,
   TaskDeliveryState,
   TaskDetail,
@@ -49,7 +53,7 @@ import type {
 import { ApiError } from "./api_error.ts";
 import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
 
-export type { NodeSummary };
+export type { NodeSummary, ProjectBranchItem, ProjectBranchesResponse };
 
 export interface HubProjectSummary {
   id: string;
@@ -195,12 +199,17 @@ export interface TaskDiffResponse {
   taskId: string;
   codeRoot: string;
   isWorktree: boolean;
+  branchMode?: TaskBranchMode;
+  branchOwned?: boolean;
   branch: string | null;
   baseBranch: string | null;
   baseHead: string | null;
   behindCommits?: number;
   mainDirty?: boolean;
   mainDirtyFilesCount?: number;
+  targetBranchCheckedOutIn?: "main" | "other_worktree" | "none";
+  targetWorktreeDirty?: boolean;
+  targetWorktreeDirtyFilesCount?: number;
   observation: GitObservation;
   diffStats: TaskDiffStats;
   wipCheckpoints: CommitInfo[];
@@ -560,6 +569,29 @@ export const api = {
     reqJson<{ overlaps: Record<string, Array<{ taskId: string; taskTitle: string; files: string[] }>> }>(
       projectUrl("/api/worktrees/overlaps", projectId),
     ),
+  listProjectBranches: (projectId?: string | null) =>
+    reqJson<ProjectBranchesResponse>(projectUrl("/api/project/branches", projectId)),
+  fetchProjectBranches: (projectId?: string | null, remote?: string) =>
+    reqJson<ProjectBranchesResponse>(projectUrl("/api/project/branches/fetch", projectId), {
+      method: "POST",
+      body: JSON.stringify(remote ? { remote } : {}),
+    }),
+  createProjectBranch: (
+    input: { newBranch: string; fromBranch: string; fromSource?: BranchRefSource; remote?: string },
+    projectId?: string | null,
+  ) =>
+    reqJson<{ branch: ProjectBranchItem; branches: ProjectBranchesResponse }>(
+      projectUrl("/api/project/branches/create", projectId),
+      { method: "POST", body: JSON.stringify(input) },
+    ),
+  checkoutProjectBranch: (
+    input: { branch: string; source?: BranchRefSource; remote?: string },
+    projectId?: string | null,
+  ) =>
+    reqJson<{ branch: string; head: string | null; switched: boolean; branches: ProjectBranchesResponse }>(
+      projectUrl("/api/project/branches/checkout", projectId),
+      { method: "POST", body: JSON.stringify(input) },
+    ),
 
   // Tasks
   listTasks: (projectId?: string | null, scope: "open" | "closed" | "all" = "open", q = "") => {
@@ -574,6 +606,10 @@ export const api = {
       mode?: TaskInteractionMode;
       tier?: TaskTier;
       useWorktree?: boolean;
+      branchMode?: TaskBranchMode;
+      branch?: string;
+      branchSource?: BranchRefSource;
+      baseBranch?: string;
       stagedAttachmentIds?: string[];
       mentions?: TaskFileMention[];
       pasteBlockHints?: TaskPasteBlockHint[];
@@ -728,7 +764,7 @@ export const api = {
     taskId: string,
     commitMessage?: string,
     projectId?: string | null,
-    opts?: { push?: boolean; remote?: string },
+    opts?: { push?: boolean; remote?: string; targetBranch?: string; deleteSourceBranch?: boolean },
   ) =>
     reqJson<{ delivery: TaskDeliveryState; cascadeResults: CascadeSyncItemResult[]; detail: TaskDetail }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/merge`, projectId),
@@ -736,9 +772,23 @@ export const api = {
         method: "POST",
         body: JSON.stringify({
           commitMessage,
+          ...(opts?.targetBranch ? { targetBranch: opts.targetBranch } : {}),
+          ...(opts?.deleteSourceBranch ? { deleteSourceBranch: true } : {}),
           ...(opts?.push ? { push: true } : {}),
           ...(opts?.remote ? { remote: opts.remote } : {}),
         }),
+      },
+    ),
+  commitAttachedBranch: (
+    taskId: string,
+    opts: { commitMessage?: string; push?: boolean; remote?: string; releaseLocalWorktree?: boolean } = {},
+    projectId?: string | null,
+  ) =>
+    reqJson<{ delivery: TaskDeliveryState; detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/commit`, projectId),
+      {
+        method: "POST",
+        body: JSON.stringify(opts),
       },
     ),
   pushTaskDelivery: (taskId: string, projectId?: string | null, opts?: { remote?: string }) =>

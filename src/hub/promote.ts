@@ -31,8 +31,12 @@ import {
   MAX_ATTACHMENT_TOTAL_BYTES,
   type AttachmentMeta,
   type AttachmentSource,
+  type BranchRefSource,
+  type TaskBranchMode,
   type TaskState,
 } from "../core/types.ts";
+import { checkoutMainWorkspaceBranch, readCurrentGitBranch } from "../core/git.ts";
+import { revParseCommit } from "../core/git/commands.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "./context_brief.ts";
 
 export interface PromoteGeneralTaskInput {
@@ -41,6 +45,10 @@ export interface PromoteGeneralTaskInput {
   targetRoot: string;
   title?: string;
   useWorktree?: boolean;
+  branchMode?: TaskBranchMode;
+  branch?: string;
+  branchSource?: BranchRefSource;
+  baseBranch?: string;
 }
 
 export interface PromoteGeneralTaskResult {
@@ -120,6 +128,10 @@ export interface ImportPromotedTaskInput {
   targetRoot: string;
   title: string;
   useWorktree?: boolean;
+  branchMode?: TaskBranchMode;
+  branch?: string;
+  branchSource?: BranchRefSource;
+  baseBranch?: string;
   planMarkdown?: string | null;
   compactedSummary?: string | null;
   handoffMarkdown?: string | null;
@@ -235,16 +247,49 @@ export async function importPromotedTaskIntoProject(
   if (!isProjectInitialized(targetBase)) {
     await initProject(targetBase, { privacyMode: "local" });
   }
-  const useWorktree = input.useWorktree !== false;
+  const resolvedBranchMode: TaskBranchMode =
+    input.branchMode === "spawn" || input.branchMode === "attach" || input.branchMode === "main_dir"
+      ? input.branchMode
+      : input.useWorktree === false
+        ? "main_dir"
+        : "spawn";
+  const useWorktree = resolvedBranchMode !== "main_dir";
+  let mainDirBranch: string | null = null;
+  let mainDirHead: string | null = null;
+  if (resolvedBranchMode === "main_dir") {
+    if (input.branch?.trim()) {
+      const switched = await checkoutMainWorkspaceBranch(targetBase, {
+        branch: input.branch.trim(),
+        source: input.branchSource ?? "local",
+      });
+      mainDirBranch = switched.branch;
+      mainDirHead = switched.head;
+    } else {
+      mainDirBranch = await readCurrentGitBranch(targetBase);
+      mainDirHead = await revParseCommit(targetBase, "HEAD");
+    }
+  }
   const created = await createTask(targetBase, {
     title: input.title.trim() || "转入任务",
     mode: "auto",
-    worktree: { enabled: useWorktree },
+    worktree: useWorktree
+      ? { enabled: true, branchMode: resolvedBranchMode, branchOwned: resolvedBranchMode === "spawn" }
+      : { enabled: false, branchMode: "main_dir", branchOwned: false, branch: mainDirBranch, baseHead: mainDirHead },
   });
 
   try {
     if (useWorktree) {
-      await createTaskWorktree(targetBase, created.id).catch(() => {});
+      const strictError = Boolean(input.branch || input.baseBranch || resolvedBranchMode === "attach");
+      try {
+        await createTaskWorktree(targetBase, created.id, {
+          branchMode: resolvedBranchMode === "attach" ? "attach" : "spawn",
+          branch: input.branch,
+          branchSource: input.branchSource,
+          baseBranch: input.baseBranch,
+        });
+      } catch (err) {
+        if (strictError) throw err;
+      }
     }
 
     let copiedPlan = false;
@@ -341,15 +386,51 @@ export async function promoteGeneralTaskToProject(
     await initProject(targetBase, { privacyMode: "local" });
   }
 
-  const useWorktree = input.useWorktree !== false;
+  const resolvedBranchMode: TaskBranchMode =
+    input.branchMode === "spawn" || input.branchMode === "attach" || input.branchMode === "main_dir"
+      ? input.branchMode
+      : input.useWorktree === false
+        ? "main_dir"
+        : "spawn";
+  const useWorktree = resolvedBranchMode !== "main_dir";
+  let mainDirBranch: string | null = null;
+  let mainDirHead: string | null = null;
+  if (resolvedBranchMode === "main_dir") {
+    if (input.branch?.trim()) {
+      const switched = await checkoutMainWorkspaceBranch(targetBase, {
+        branch: input.branch.trim(),
+        source: input.branchSource ?? "local",
+      });
+      mainDirBranch = switched.branch;
+      mainDirHead = switched.head;
+    } else {
+      mainDirBranch = await readCurrentGitBranch(targetBase);
+      mainDirHead = await revParseCommit(targetBase, "HEAD");
+    }
+  }
   const created = await createTask(targetBase, {
     title: bundle.title,
     mode: "auto",
-    worktree: { enabled: useWorktree },
+    worktree: useWorktree
+      ? { enabled: true, branchMode: resolvedBranchMode, branchOwned: resolvedBranchMode === "spawn" }
+      : { enabled: false, branchMode: "main_dir", branchOwned: false, branch: mainDirBranch, baseHead: mainDirHead },
   });
 
   if (useWorktree) {
-    await createTaskWorktree(targetBase, created.id).catch(() => {});
+    const strictError = Boolean(input.branch || input.baseBranch || resolvedBranchMode === "attach");
+    try {
+      await createTaskWorktree(targetBase, created.id, {
+        branchMode: resolvedBranchMode === "attach" ? "attach" : "spawn",
+        branch: input.branch,
+        branchSource: input.branchSource,
+        baseBranch: input.baseBranch,
+      });
+    } catch (err) {
+      if (strictError) {
+        await deleteTask(targetBase, created.id).catch(() => {});
+        throw err;
+      }
+    }
   }
 
   let copiedPlan = false;

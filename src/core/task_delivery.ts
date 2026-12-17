@@ -16,8 +16,12 @@ import { isGeneralWorkspace, isGeneralWorkspaceMeta } from "./general_workspace.
 import {
   createEmptyGitObservation,
   getGitRemoteUrl,
+  hasMergeCommitsBetween,
   inspectMergeTreeConflict,
+  isAncestorCommit,
   isBranchContentLanded,
+  listGitWorktrees,
+  mergeIntoUncheckedOutBranch,
   observeCommitChanges,
   observeGitChanges,
   observeGitDirtyStatus,
@@ -28,7 +32,7 @@ import {
   resolveGitCommitEnv,
   squashBranchCommitsToSingleCommit,
 } from "./git.ts";
-import { resolveGitToplevel } from "./git/commands.ts";
+import { execGit, resolveGitToplevel, revParseCommit } from "./git/commands.ts";
 import { createOrUpdateGiteePr, parseGiteeRepoFromRemoteUrl, viewGiteePr, type GiteeApiDeps } from "./gitee.ts";
 import { createOrUpdateGitHubPr, parseGitHubRepoFromRemoteUrl, viewGitHubPr, type GitHubCommandDeps } from "./github.ts";
 import {
@@ -38,6 +42,7 @@ import {
 } from "./task_engine.ts";
 import {
   readProjectMeta,
+  readTaskIndex,
   readTaskState,
   taskChecksDir,
   updateTaskIndexDiffStats,
@@ -47,8 +52,10 @@ import {
   cleanupTaskWorktree,
   commitTaskWipCheckpoint,
   inspectTaskWorktree,
+  isTaskOwnedEphemeralBranch,
   listTaskWipCheckpoints,
   resolveBaseBranchTipAsync,
+  resolveTaskBranchMode,
   resolveTaskCodeRoot,
 } from "./task_worktree.ts";
 import {
@@ -60,13 +67,15 @@ import {
   type GitObservation,
   type GitRemoteProvider,
   type ProjectCheckCommand,
+  type TaskBranchMode,
   type TaskCheckResult,
   type TaskChecksSnapshot,
   type TaskDeliveryState,
   type TaskDiffStats,
   type TaskPrLink,
+  type TaskState,
 } from "./types.ts";
-import { sanitizeOutput, validateGitRemoteName } from "./validate.ts";
+import { sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "./validate.ts";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 5 * 60_000;
 
@@ -165,12 +174,17 @@ export interface TaskDiffResponse {
   taskId: string;
   codeRoot: string;
   isWorktree: boolean;
+  branchMode?: TaskBranchMode;
+  branchOwned?: boolean;
   branch: string | null;
   baseBranch: string | null;
   baseHead: string | null;
   behindCommits?: number;
   mainDirty?: boolean;
   mainDirtyFilesCount?: number;
+  targetBranchCheckedOutIn?: "main" | "other_worktree" | "none";
+  targetWorktreeDirty?: boolean;
+  targetWorktreeDirtyFilesCount?: number;
   observation: GitObservation;
   diffStats: TaskDiffStats;
   wipCheckpoints: CommitInfo[];
@@ -219,11 +233,16 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
       taskId,
       codeRoot: resolveTaskCodeRoot(base, state.worktree, taskId),
       isWorktree: false,
+      branchMode: "main_dir",
+      branchOwned: false,
       branch: null,
       baseBranch: null,
       baseHead: null,
       mainDirty: false,
       mainDirtyFilesCount: 0,
+      targetBranchCheckedOutIn: "none",
+      targetWorktreeDirty: false,
+      targetWorktreeDirtyFilesCount: 0,
       observation: createEmptyGitObservation({
         isGitRepo: false,
         diffStatus: "unavailable",
@@ -297,25 +316,53 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
   }
 
   const wipCheckpoints = listTaskWipCheckpoints(base, taskId);
-  const [remote, originRemoteUrl, mainDirtyStatus] = await Promise.all([
+  const branchMode = resolveTaskBranchMode(state.worktree);
+  const branchOwned = isTaskOwnedEphemeralBranch(state.worktree);
+  const [remote, originRemoteUrl, mainDirtyStatus, gitWorktrees] = await Promise.all([
     detectRemoteProvider(base, projectMeta),
     getGitRemoteUrl(base, "origin").catch(() => null),
     hasActiveWorktree && usesLiveWorkingTree
       ? observeGitDirtyStatus(base).catch(() => null)
       : Promise.resolve(null),
+    hasActiveWorktree && usesLiveWorkingTree
+      ? listGitWorktrees(base).catch(() => [])
+      : Promise.resolve([]),
   ]);
+  let targetBranchCheckedOutIn: "main" | "other_worktree" | "none" = "none";
+  let targetWorktreeDirty = false;
+  let targetWorktreeDirtyFilesCount = 0;
+  if (hasActiveWorktree && usesLiveWorkingTree && baseBranch) {
+    const targetWt = gitWorktrees.find((w) => !(w.prunable && w.missing) && w.branch === baseBranch);
+    if (!targetWt) {
+      targetBranchCheckedOutIn = "none";
+    } else if (targetWt.isMain) {
+      targetBranchCheckedOutIn = "main";
+      targetWorktreeDirty = Boolean(mainDirtyStatus?.dirty);
+      targetWorktreeDirtyFilesCount = mainDirtyStatus?.filesCount ?? 0;
+    } else if (targetWt.path !== inspection.codeRoot) {
+      targetBranchCheckedOutIn = "other_worktree";
+      const otherDirty = await observeGitDirtyStatus(targetWt.path).catch(() => null);
+      targetWorktreeDirty = Boolean(otherDirty?.dirty);
+      targetWorktreeDirtyFilesCount = otherDirty?.filesCount ?? 0;
+    }
+  }
   const suggestedCommitMessage = state.title.trim() || `Update from ${state.id}`;
 
   return {
     taskId,
     codeRoot: inspection.codeRoot,
     isWorktree: hasActiveWorktree,
+    branchMode,
+    branchOwned,
     branch: state.worktree.branch,
     baseBranch,
     baseHead,
     behindCommits: inspection.behindCommits,
     mainDirty: Boolean(mainDirtyStatus?.dirty),
     mainDirtyFilesCount: mainDirtyStatus?.filesCount ?? 0,
+    targetBranchCheckedOutIn,
+    targetWorktreeDirty,
+    targetWorktreeDirtyFilesCount,
     observation,
     diffStats,
     wipCheckpoints,
@@ -620,7 +667,9 @@ export async function runTaskChecks(
   const [preSnap, preBaseBranchHead] = allowReuse
     ? await Promise.all([
         observeGitSnapshot(codeRoot).catch(() => null),
-        state.worktree.enabled ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch).catch(() => null) : Promise.resolve(null),
+        state.worktree.enabled
+          ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch, state.worktree.baseRef).catch(() => null)
+          : Promise.resolve(null),
       ])
     : [null, null];
   const preHash = preSnap?.fingerprint ?? null;
@@ -641,7 +690,9 @@ export async function runTaskChecks(
       }
       const [gitSnap, capturedBaseHead] = await Promise.all([
         observeGitSnapshot(codeRoot),
-        state.worktree.enabled ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch) : Promise.resolve(null),
+        state.worktree.enabled
+          ? resolveBaseBranchTipAsync(base, state.worktree.baseBranch, state.worktree.baseRef)
+          : Promise.resolve(null),
       ]);
       codeTreeHash = gitSnap?.fingerprint ?? null;
       baseBranchHead = capturedBaseHead;
@@ -853,17 +904,93 @@ export async function runTaskChecks(
 }
 
 /**
- * Transparent local merge delivery (zero hard verification/acceptance gates):
- * 1. Commits any remaining working tree edits in the task worktree;
- * 2. Squashes WIP commits into one clean commit;
- * 3. Fast-forwards or merges into local main (aborts cleanly on conflict);
- * 4. Immediately cleans up the worktree & branch, closes the task, and fast-forwards clean siblings.
+ * History-safe commit preparation before delivery:
+ * - Ephemeral `spawn` branches: squashes all task commits since `squashBase` into 1 clean commit.
+ * - User-owned `attach` branches: never rewrites commits predating `state.worktree.baseHead` or
+ *   already pushed to `origin/<branch>`, and never collapses across merge commits.
+ */
+async function squashWorktreeForDelivery(
+  wt: string,
+  taskId: string,
+  state: TaskState,
+  squashBase: string | null,
+  commitMessage: string,
+  remoteName = "origin",
+): Promise<string> {
+  const isOwned = isTaskOwnedEphemeralBranch(state.worktree);
+  return withCodeRootLock(wt, "write", { kind: "delivery:squash", taskId }, async () => {
+    const curHead = await revParseCommit(wt, "HEAD");
+    if (!curHead) {
+      throw new MangosteenError("execution_failed", "无法读取当前 Worktree HEAD");
+    }
+
+    if (isOwned) {
+      if (squashBase && squashBase !== curHead) {
+        await squashBranchCommitsToSingleCommit(wt, squashBase, commitMessage);
+      }
+      return (await revParseCommit(wt, "HEAD")) ?? curHead;
+    }
+
+    // Attach mode: protect pre-task history & commits already published on remote.
+    let floor = state.worktree.baseHead ?? squashBase;
+    const branch = state.worktree.branch;
+    if (branch) {
+      const remoteTip = await revParseCommit(wt, `refs/remotes/${remoteName}/${branch}`);
+      if (remoteTip && (await isAncestorCommit(wt, remoteTip, curHead))) {
+        if (!floor || (await isAncestorCommit(wt, floor, remoteTip))) {
+          floor = remoteTip;
+        }
+      }
+    }
+
+    if (!floor || floor === curHead || !(await isAncestorCommit(wt, floor, curHead))) {
+      return curHead;
+    }
+
+    const hasMerges = await hasMergeCommitsBetween(wt, floor, curHead);
+    if (!hasMerges) {
+      await squashBranchCommitsToSingleCommit(wt, floor, commitMessage);
+      return (await revParseCommit(wt, "HEAD")) ?? curHead;
+    }
+
+    // When merges exist inside `floor..HEAD`, only squash trailing contiguous `wip(taskId):`
+    // checkpoints after the latest merge commit, preserving merge history intact.
+    const latestMergeRes = await execGit(wt, ["rev-list", "--merges", "-n", "1", `${floor}..${curHead}`]);
+    const latestMerge = latestMergeRes.code === 0 ? latestMergeRes.stdout.toString("utf8").trim() : "";
+    if (!latestMerge || latestMerge === curHead) {
+      return curHead;
+    }
+    const afterMergeRes = await execGit(wt, ["log", "--format=%s", `${latestMerge}..${curHead}`]);
+    if (afterMergeRes.code === 0) {
+      const subjects = afterMergeRes.stdout
+        .toString("utf8")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const wipPrefix = `wip(${taskId}):`;
+      if (subjects.length > 0 && subjects.every((s) => s.startsWith(wipPrefix))) {
+        await squashBranchCommitsToSingleCommit(wt, latestMerge, commitMessage);
+      }
+    }
+    return (await revParseCommit(wt, "HEAD")) ?? curHead;
+  });
+}
+
+/**
+ * Transparent local merge delivery (zero hard verification/acceptance gates) with 3-state
+ * topology-aware merge:
+ * - State A (targetBranch unchecked out): atomic object-layer merge (`update-ref` / `merge-tree`
+ *   + `commit-tree`), never switches or blocks on an unrelated dirty main checkout.
+ * - State B (targetBranch checked out in main): merges cleanly in main after dirty check.
+ * - State C (targetBranch checked out in another worktree): merges in that worktree if idle & clean.
  */
 export async function mergeTaskToMain(
   projectRoot: string,
   taskId: string,
   opts: {
     commitMessage?: string;
+    targetBranch?: string;
+    deleteSourceBranch?: boolean;
     push?: boolean;
     remote?: string;
     activeTaskIds?: ReadonlySet<string>;
@@ -874,7 +1001,7 @@ export async function mergeTaskToMain(
 }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
-    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持合入主干操作");
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持合入分支操作");
   }
   const remoteName =
     opts.push || opts.remote !== undefined
@@ -882,56 +1009,100 @@ export async function mergeTaskToMain(
       : "origin";
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
-    throw new MangosteenError("invalid_input", "当前任务没有可合入主干的独立 Worktree 沙箱");
+    throw new MangosteenError("invalid_input", "当前任务没有可合入的独立 Worktree 沙箱");
   }
   const wt = canonicalRoot(state.worktree.path);
   const branch = state.worktree.branch;
+  const isOwned = isTaskOwnedEphemeralBranch(state.worktree);
   const commitMessage = (opts.commitMessage?.trim() || state.title || `Task ${taskId}`).trim();
 
-  // Safety check: ensure main checkout does not have dirty uncommitted edits that would be overwritten.
   const mainSnap = await observeGitSnapshot(base);
   if (!mainSnap) {
     throw new MangosteenError("invalid_input", "项目根目录不是有效的 Git 仓库");
   }
-  if (mainSnap.dirty) {
-    throw new MangosteenError("conflict", "主仓库工作区存在未提交改动，请先清理或暂存主仓库后再合入");
+
+  // Commit any unstaged edits in the worktree first; fail loudly if git commit fails (e.g. GPG signing error).
+  await commitTaskWipCheckpoint(base, taskId, "final", { throwOnError: true });
+  const postWipDirty = await observeGitDirtyStatus(wt);
+  if (postWipDirty?.dirty) {
+    throw new MangosteenError("execution_failed", "工作区仍存在未提交改动，已中止合入以防止数据丢失");
   }
 
-  // Commit any unstaged edits in the worktree first.
-  await commitTaskWipCheckpoint(base, taskId, "final");
-
   let wtInspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
-  if (wtInspection.aheadCommits === 0 && !wtInspection.dirty) {
-    throw new MangosteenError("invalid_input", "当前沙箱相对主干没有代码改动可合入");
+  if (isOwned && wtInspection.aheadCommits === 0 && !wtInspection.dirty) {
+    throw new MangosteenError("invalid_input", "当前沙箱相对目标分支没有代码改动可合入");
   }
 
   let targetBranch = "";
   let landedHash = "";
-  // Serialize conflict pre-check, branch squash, and main merge under the SAME main repo write lock
-  // so concurrent merges can never pass pre-check against an old main commit and squash before failing.
+  // Serialize conflict pre-check, branch squash, and target merge under the main repo write lock.
   await withCodeRootLock(base, "write", { kind: "delivery:merge", taskId }, async () => {
     const lockedMainSnap = await observeGitSnapshot(base);
     if (!lockedMainSnap) {
       throw new MangosteenError("invalid_input", "项目根目录不是有效的 Git 仓库");
     }
-    if (lockedMainSnap.dirty) {
-      throw new MangosteenError("conflict", "主仓库工作区存在未提交改动，请先清理或暂存主仓库后再合入");
-    }
 
-    targetBranch =
-      state.worktree.baseBranch ||
+    const rawTarget =
+      opts.targetBranch?.trim() ||
+      state.worktree.baseBranch?.trim() ||
       (await resolveDefaultBaseBranch(base)) ||
       execFileSync("git", ["-C", base, "rev-parse", "--abbrev-ref", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] })
         .toString("utf8")
         .trim();
+    targetBranch = validateGitBranchName(rawTarget);
+
+    if (targetBranch === branch) {
+      throw new MangosteenError("invalid_input", `目标分支与当前任务分支相同（${branch}），请使用「整理提交 / 推送」或选择其他目标分支`);
+    }
 
     wtInspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
-    if (wtInspection.aheadCommits === 0 && !wtInspection.dirty) {
-      throw new MangosteenError("invalid_input", "当前沙箱相对主干没有代码改动可合入");
+    const targetLocalTip = await revParseCommit(base, `refs/heads/${targetBranch}`);
+    const targetRemoteTip = targetLocalTip ? null : await revParseCommit(base, `refs/remotes/${remoteName}/${targetBranch}`);
+    const targetRefForDiff = targetLocalTip
+      ? `refs/heads/${targetBranch}`
+      : targetRemoteTip
+        ? `refs/remotes/${remoteName}/${targetBranch}`
+        : null;
+    if (!targetRefForDiff) {
+      throw new MangosteenError("not_found", `未找到目标分支 ${targetBranch}`);
+    }
+
+    const taskHeadBeforeSquash = await revParseCommit(wt, "HEAD");
+    if (taskHeadBeforeSquash && (await isAncestorCommit(base, taskHeadBeforeSquash, targetRefForDiff))) {
+      throw new MangosteenError("invalid_input", `当前分支相对 ${targetBranch} 没有新的代码改动可合入`);
+    }
+
+    // Locate where `targetBranch` is currently checked out (State A / B / C); fail closed if topology cannot be read.
+    const worktrees = await listGitWorktrees(base, { strict: true });
+    const targetWt = worktrees.find((w) => !(w.prunable && w.missing) && w.branch === targetBranch) ?? null;
+
+    if (targetWt?.isMain && lockedMainSnap.dirty) {
+      throw new MangosteenError(
+        "conflict",
+        `主仓库当前正检出 ${targetBranch} 且存在未提交改动，请先清理或暂存主仓库后再合入`,
+      );
+    }
+
+    if (targetWt && !targetWt.isMain) {
+      const idx = readTaskIndex(base);
+      const occupantTask = idx.tasks.find((t) => t.worktreePath && canonicalRoot(t.worktreePath) === targetWt.path);
+      if (occupantTask && opts.activeTaskIds?.has(occupantTask.id)) {
+        throw new MangosteenError(
+          "conflict",
+          `目标分支 ${targetBranch} 正在被运行中的任务「${occupantTask.title}」使用，请等待其完成后再合入`,
+        );
+      }
+      const otherDirty = await observeGitDirtyStatus(targetWt.path).catch(() => null);
+      if (otherDirty?.dirty) {
+        throw new MangosteenError(
+          "conflict",
+          `目标分支 ${targetBranch} 所在工作区（${occupantTask ? `任务「${occupantTask.title}」` : targetWt.path}）存在未提交改动，请先清理后再合入`,
+        );
+      }
     }
 
     const preConflict = await inspectMergeTreeConflict(base, {
-      leftRef: targetBranch,
+      leftRef: targetRefForDiff,
       rightRef: branch,
     });
     if (!preConflict.unavailable && !preConflict.clean) {
@@ -943,56 +1114,92 @@ export async function mergeTaskToMain(
           : "";
       throw new MangosteenError(
         "conflict",
-        `合入主干存在冲突${fileHint}，未改写当前任务分支。建议先同步主干并在对话中让 Agent 解决冲突。`,
+        `合入 ${targetBranch} 存在冲突${fileHint}，未改写当前任务分支。建议先同步 ${targetBranch} 并在对话中让 Agent 解决冲突。`,
       );
     }
 
-    // Keep incorporated upstream commits out of the squashed task commit.
-    const squashBase = wtInspection.baseHead;
-    if (squashBase) {
-      await withCodeRootLock(wt, "write", { kind: "delivery:squash", taskId }, async () => {
-        await squashBranchCommitsToSingleCommit(wt, squashBase, commitMessage);
+    const taskHeadOid = await squashWorktreeForDelivery(
+      wt,
+      taskId,
+      state,
+      wtInspection.baseHead,
+      commitMessage,
+      remoteName,
+    );
+
+    if (!targetWt) {
+      // State A: targetBranch is not checked out anywhere — atomic object-layer merge.
+      const merged = await mergeIntoUncheckedOutBranch(base, {
+        targetBranch,
+        taskHeadOid,
+        commitMessage,
+        remote: remoteName,
+        fallbackWorktreePath: wt,
+        taskId,
       });
-    }
-
-    try {
-      const currentMainBranch = execFileSync("git", ["-C", base, "rev-parse", "--abbrev-ref", "HEAD"], {
-        stdio: ["ignore", "pipe", "pipe"],
-      })
-        .toString("utf8")
-        .trim();
-      if (currentMainBranch !== targetBranch && targetBranch && targetBranch !== "HEAD") {
-        execFileSync("git", ["-C", base, "checkout", targetBranch], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(base),
-        });
-      }
-      // Prefer fast-forward; fall back to clean merge commit if main advanced.
+      landedHash = merged.landedHash;
+    } else if (targetWt.isMain) {
+      // State B: targetBranch is checked out in main workspace.
       try {
-        execFileSync("git", ["-C", base, "merge", "--ff-only", branch], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(base),
-        });
-      } catch {
-        execFileSync("git", ["-C", base, "merge", "--no-ff", "-m", commitMessage, branch], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(base),
-        });
+        try {
+          execFileSync("git", ["-C", base, "merge", "--ff-only", branch], {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: resolveGitCommitEnv(base),
+          });
+        } catch {
+          execFileSync("git", ["-C", base, "merge", "--no-ff", "-m", commitMessage, branch], {
+            stdio: ["ignore", "pipe", "pipe"],
+            env: resolveGitCommitEnv(base),
+          });
+        }
+        landedHash = execFileSync("git", ["-C", base, "rev-parse", "HEAD"], { stdio: ["ignore", "pipe", "pipe"] })
+          .toString("utf8")
+          .trim();
+      } catch (err) {
+        try {
+          execFileSync("git", ["-C", base, "merge", "--abort"], { stdio: "ignore" });
+        } catch {
+          // Ignore.
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new MangosteenError(
+          "conflict",
+          `合入 ${targetBranch} 遇到冲突，已自动中止合并。建议先同步 ${targetBranch} 并在对话中让 Agent 解决冲突：${sanitizeOutput(msg, 500).text}`,
+        );
       }
-      landedHash = execFileSync("git", ["-C", base, "rev-parse", "HEAD"], { stdio: ["ignore", "pipe", "pipe"] })
-        .toString("utf8")
-        .trim();
-    } catch (err) {
-      try {
-        execFileSync("git", ["-C", base, "merge", "--abort"], { stdio: "ignore" });
-      } catch {
-        // Ignore.
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new MangosteenError(
-        "conflict",
-        `合入主干遇到冲突，已自动中止合并。建议先同步主干并在对话中让 Agent 解决冲突：${sanitizeOutput(msg, 500).text}`,
-      );
+    } else {
+      // State C: targetBranch is checked out in another clean, idle worktree.
+      await withCodeRootLock(targetWt.path, "write", { kind: "delivery:merge-target-wt", taskId }, () => {
+        try {
+          try {
+            execFileSync("git", ["-C", targetWt.path, "merge", "--ff-only", branch], {
+              stdio: ["ignore", "pipe", "pipe"],
+              env: resolveGitCommitEnv(targetWt.path),
+            });
+          } catch {
+            execFileSync("git", ["-C", targetWt.path, "merge", "--no-ff", "-m", commitMessage, branch], {
+              stdio: ["ignore", "pipe", "pipe"],
+              env: resolveGitCommitEnv(targetWt.path),
+            });
+          }
+          landedHash = execFileSync("git", ["-C", targetWt.path, "rev-parse", "HEAD"], {
+            stdio: ["ignore", "pipe", "pipe"],
+          })
+            .toString("utf8")
+            .trim();
+        } catch (err) {
+          try {
+            execFileSync("git", ["-C", targetWt.path, "merge", "--abort"], { stdio: "ignore" });
+          } catch {
+            // Ignore.
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new MangosteenError(
+            "conflict",
+            `合入 ${targetBranch} 遇到冲突，已自动中止合并。建议先同步 ${targetBranch} 后重试：${sanitizeOutput(msg, 500).text}`,
+          );
+        }
+      });
     }
   });
 
@@ -1006,12 +1213,19 @@ export async function mergeTaskToMain(
     filesCount: wtInspection.diffStats.filesChanged,
   };
 
-  // Level 1 cleanup: immediately remove worktree & branch, mark closed.
-  await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
-  await recordTaskDelivery(base, taskId, delivery, { closeTask: true, clearWorktree: true });
+  // Cleanup: spawn branches are removed automatically; attached user branches are preserved unless explicitly requested.
+  const shouldDeleteSourceBranch = isOwned || opts.deleteSourceBranch === true;
+  await cleanupTaskWorktree(base, taskId, {
+    force: true,
+    deleteBranch: shouldDeleteSourceBranch,
+    allowDeleteUnownedBranch: opts.deleteSourceBranch === true,
+  });
+  await recordTaskDelivery(base, taskId, delivery, {
+    closeTask: true,
+    clearWorktree: true,
+    preserveBranch: !shouldDeleteSourceBranch,
+  });
 
-  // Optional non-force push after local merge has safely landed. A push failure never rolls back
-  // the local merge commit; the failure reason is persisted so the user can retry cleanly.
   if (opts.push && targetBranch) {
     try {
       const remoteUrl = await getGitRemoteUrl(base, remoteName);
@@ -1037,16 +1251,141 @@ export async function mergeTaskToMain(
         pushError: sanitizeOutput(reason, 600).text,
       };
     }
-    await recordTaskDelivery(base, taskId, delivery, { closeTask: true, clearWorktree: true });
+    await recordTaskDelivery(base, taskId, delivery, {
+      closeTask: true,
+      clearWorktree: true,
+      preserveBranch: !shouldDeleteSourceBranch,
+    });
   }
 
-  const cascadeResults = await cascadeFastForwardCleanWorktrees(base, taskId, opts.activeTaskIds);
+  const cascadeResults = await cascadeFastForwardCleanWorktrees(base, {
+    excludeTaskId: taskId,
+    targetBranch,
+    targetRef: `refs/heads/${targetBranch}`,
+    targetHead: landedHash,
+    activeTaskIds: opts.activeTaskIds,
+  });
   return { delivery, cascadeResults };
 }
 
 /**
- * Pushes an already locally-merged task's target branch to the configured Git remote
- * (strictly non-force). Persists push success or failure on `task.delivery`.
+ * Direct commit & optional non-force push delivery for tasks attached to an existing branch:
+ * squashes only this task's unpushed WIP commits on top of the existing branch history,
+ * optionally pushes to origin, and releases the physical worktree while keeping the branch ref intact.
+ */
+export async function commitTaskAttachedBranch(
+  projectRoot: string,
+  taskId: string,
+  opts: {
+    commitMessage?: string;
+    push?: boolean;
+    remote?: string;
+    releaseLocalWorktree?: boolean;
+  } = {},
+): Promise<{ delivery: TaskDeliveryState }> {
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持分支提交操作");
+  }
+  const state = readTaskState(base, taskId);
+  if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
+    throw new MangosteenError("invalid_input", "当前任务没有活跃的 Worktree 沙箱");
+  }
+  const remoteName =
+    opts.push || opts.remote !== undefined
+      ? validateGitRemoteName(opts.remote?.trim() || "origin")
+      : "origin";
+  const wt = canonicalRoot(state.worktree.path);
+  const branch = state.worktree.branch;
+  const commitMessage = (opts.commitMessage?.trim() || state.title || `Task ${taskId}`).trim();
+
+  // Fail loudly if git commit fails (e.g. GPG signing failure) so worktree is NEVER cleaned with dirty edits.
+  await commitTaskWipCheckpoint(base, taskId, "final", { throwOnError: true });
+  const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+  if (inspection.dirty) {
+    throw new MangosteenError("execution_failed", "工作区仍存在未提交改动，已保留 Worktree 以防止改动丢失");
+  }
+  if (inspection.aheadCommits === 0) {
+    throw new MangosteenError("invalid_input", "当前分支工作区没有新的改动可整理提交");
+  }
+
+  const headHash = await squashWorktreeForDelivery(
+    wt,
+    taskId,
+    state,
+    inspection.baseHead,
+    commitMessage,
+    remoteName,
+  );
+
+  // Verify the branch ref actually contains the new commit and the worktree has zero pending edits
+  // before recording delivery or releasing the worktree directory.
+  const [postDirty, branchRefTip] = await Promise.all([
+    observeGitDirtyStatus(wt),
+    revParseCommit(base, `refs/heads/${branch}`),
+  ]);
+  if (postDirty?.dirty) {
+    throw new MangosteenError("execution_failed", "整理提交后工作区仍存在未提交改动，已保留 Worktree 以防止改动丢失");
+  }
+  if (!branchRefTip || branchRefTip !== headHash) {
+    throw new MangosteenError("execution_failed", `目标分支 ${branch} 未包含已整理提交，已中止释放 Worktree`);
+  }
+  if (state.worktree.baseHead && headHash === state.worktree.baseHead) {
+    throw new MangosteenError("execution_failed", "未能生成新的交付提交，已保留 Worktree 以防止改动丢失");
+  }
+
+  let delivery: TaskDeliveryState = {
+    deliveredAt: Date.now(),
+    mode: "branch_commit",
+    commitHash: headHash,
+    shortHash: headHash.slice(0, 8),
+    commitMessage,
+    targetBranch: branch,
+    filesCount: inspection.diffStats.filesChanged,
+  };
+
+  if (opts.push) {
+    try {
+      const remoteUrl = await getGitRemoteUrl(base, remoteName);
+      if (!remoteUrl) {
+        throw new MangosteenError("invalid_input", `未配置远程仓库 ${remoteName}，无法执行推送`);
+      }
+      await withCodeRootLock(wt, "read", { kind: "delivery:push-branch", taskId }, async () => {
+        await pushBranchToRemote(wt, branch, remoteName, { forceWithLease: false });
+      });
+      delivery = {
+        ...delivery,
+        pushedToRemote: true,
+        pushRemote: remoteName,
+        pushedAt: Date.now(),
+        pushError: null,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      delivery = {
+        ...delivery,
+        pushedToRemote: false,
+        pushRemote: remoteName,
+        pushError: sanitizeOutput(reason, 600).text,
+      };
+    }
+  }
+
+  const release = opts.releaseLocalWorktree !== false;
+  if (release) {
+    await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: false });
+  }
+  await recordTaskDelivery(base, taskId, delivery, {
+    closeTask: release,
+    clearWorktree: release,
+    preserveBranch: true,
+  });
+  return { delivery };
+}
+
+/**
+ * Pushes an already locally-merged or branch-committed task's target branch to the configured
+ * Git remote (strictly non-force). Persists push success or failure on `task.delivery`.
  */
 export async function pushTaskDeliveryToRemote(
   projectRoot: string,
@@ -1059,8 +1398,8 @@ export async function pushTaskDeliveryToRemote(
   }
   const state = readTaskState(base, taskId);
   const existing = state.delivery;
-  if (!existing || existing.mode !== "local_merge" || !existing.targetBranch) {
-    throw new MangosteenError("invalid_input", "仅已合入本地主干的任务支持推送主干到远端");
+  if (!existing || (existing.mode !== "local_merge" && existing.mode !== "branch_commit") || !existing.targetBranch) {
+    throw new MangosteenError("invalid_input", "仅已本地合入或已提交分支的任务支持推送到远端");
   }
   const remoteName = validateGitRemoteName(opts.remote?.trim() || existing.pushRemote || "origin");
   const remoteUrl = await getGitRemoteUrl(base, remoteName);
@@ -1131,30 +1470,27 @@ export async function createTaskPr(
   const commitMessage = (opts.commitMessage?.trim() || state.title || `Task ${taskId}`).trim();
   const prTitle = (opts.prTitle?.trim() || commitMessage).trim();
   const explicitPrBody = opts.prBody !== undefined && opts.prBody.trim() ? opts.prBody.trim() : undefined;
+  const isOwned = isTaskOwnedEphemeralBranch(state.worktree);
   const baseBranch =
     opts.baseBranch?.trim() ||
+    state.worktree.baseBranch ||
     projectMeta.github?.defaultBaseBranch ||
     projectMeta.gitee?.defaultBaseBranch ||
-    state.worktree.baseBranch ||
     (await resolveDefaultBaseBranch(base)) ||
     "main";
 
-  await commitTaskWipCheckpoint(base, taskId, "pr");
+  await commitTaskWipCheckpoint(base, taskId, "pr", { throwOnError: true });
+  const prePrDirty = await observeGitDirtyStatus(wt);
+  if (prePrDirty?.dirty) {
+    throw new MangosteenError("execution_failed", "工作区仍存在未提交改动，无法创建/更新 PR");
+  }
   const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
-  if (inspection.aheadCommits === 0 && !inspection.dirty) {
+  if (isOwned && inspection.aheadCommits === 0 && !inspection.dirty) {
     throw new MangosteenError("invalid_input", "当前沙箱没有可推送的代码改动");
   }
 
   const squashBase = inspection.baseHead;
-  if (squashBase) {
-    await withCodeRootLock(wt, "write", { kind: "delivery:squash", taskId }, async () => {
-      await squashBranchCommitsToSingleCommit(wt, squashBase, commitMessage);
-    });
-  }
-
-  const headHash = execFileSync("git", ["-C", wt, "rev-parse", "HEAD"], { stdio: ["ignore", "pipe", "pipe"] })
-    .toString("utf8")
-    .trim();
+  const headHash = await squashWorktreeForDelivery(wt, taskId, state, squashBase, commitMessage, "origin");
 
   let defaultCreateBody = `Created by Mangosteen for ${taskId}.`;
   if (!explicitPrBody) {
@@ -1173,7 +1509,7 @@ export async function createTaskPr(
     }
   }
 
-  await pushBranchToRemote(wt, branch, "origin", { forceWithLease: true });
+  await pushBranchToRemote(wt, branch, "origin", { forceWithLease: isOwned });
 
   let pr: TaskPrLink;
   if (remote.provider === "github") {

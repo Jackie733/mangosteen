@@ -8,6 +8,7 @@ import {
   FileText,
   FolderOpen,
   GitBranch,
+  GitCommitHorizontal,
   GitCompareArrows,
   GitMerge,
   GitPullRequest,
@@ -274,7 +275,14 @@ export function RightPanel({
   const canDeliver = !isClosed && Boolean(state.worktree.path);
   const pr = state.delivery?.pr;
   const checkpoints = !isClosed ? diffData?.wipCheckpoints : undefined;
-  const branchLabel = `${state.worktree.branch || "主工作区"}${diffData?.baseBranch ? ` → ${diffData.baseBranch}` : ""}`;
+  const targetBaseLabel = diffData?.baseBranch || state.worktree.baseBranch || "主干";
+  const branchMode = state.worktree.branchMode ?? (state.worktree.enabled ? "spawn" : "main_dir");
+  const branchLabel =
+    branchMode === "attach" && state.worktree.branch
+      ? `${state.worktree.branch}（续写${diffData?.baseBranch ? ` · 目标 ${diffData.baseBranch}` : ""}）`
+      : branchMode === "main_dir"
+        ? `主目录${state.worktree.branch ? ` · ${state.worktree.branch}` : ""}`
+        : `${state.worktree.branch || "主工作区"}${diffData?.baseBranch ? ` → ${diffData.baseBranch}` : ""}`;
   const failedChecks = state.latestChecks && !state.latestChecks.allPassed;
   const reviewWarning = state.latestReview?.verdict === "block" && !detail.reviewStale;
   const deliveryBusy = busyAction !== null || delivery.isSubmitting;
@@ -564,7 +572,7 @@ export function RightPanel({
                   <button
                     type="button"
                     data-testid="diff-behind-main-warning"
-                    title={`主干已新增 ${detail.behindCommits} 个提交，点击将最新主干同步到当前沙箱`}
+                    title={`${targetBaseLabel} 已新增 ${detail.behindCommits} 个提交，点击将最新 ${targetBaseLabel} 同步到当前沙箱`}
                     disabled={busyAction !== null}
                     className="inline-flex cursor-pointer items-center gap-1 font-medium text-warning-foreground underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                     onClick={() =>
@@ -576,7 +584,7 @@ export function RightPanel({
                     }
                   >
                     <RefreshCw aria-hidden="true" className="size-3" />
-                    <span>落后主干 {detail.behindCommits} 提交</span>
+                    <span>落后 {targetBaseLabel} {detail.behindCommits} 提交</span>
                   </button>
                 </>
               )}
@@ -625,10 +633,29 @@ export function RightPanel({
                   </MenuGroupLabel>
                   {canDeliver && (
                     <>
-                      <MenuItem data-testid="deliver-merge-open-btn" disabled={!hasChanges || deliveryBusy}
-                        onClick={() => delivery.openForm("merge", deliveryTrigger.current)}>
-                        <GitMerge aria-hidden="true" className="size-3.5" /> 合入主干
-                      </MenuItem>
+                      {branchMode === "attach" && (
+                        <MenuItem
+                          data-testid="deliver-commit-open-btn"
+                          disabled={!hasChanges || deliveryBusy}
+                          onClick={() => delivery.openForm("commit", deliveryTrigger.current)}
+                        >
+                          <GitCommitHorizontal aria-hidden="true" className="size-3.5" /> 整理提交 / 推送
+                        </MenuItem>
+                      )}
+                      {(branchMode !== "attach" || (Boolean(diffData?.baseBranch || state.worktree.baseBranch) && (diffData?.baseBranch || state.worktree.baseBranch) !== state.worktree.branch)) && (
+                        <MenuItem
+                          data-testid="deliver-merge-open-btn"
+                          disabled={!hasChanges || deliveryBusy}
+                          onClick={() => delivery.openForm("merge", deliveryTrigger.current)}
+                        >
+                          <GitMerge aria-hidden="true" className="size-3.5" />{" "}
+                          {targetBaseLabel !== "主干" && targetBaseLabel !== "main" && targetBaseLabel !== "master"
+                            ? `合入 ${targetBaseLabel}`
+                            : branchMode === "attach"
+                              ? `合入 ${targetBaseLabel}`
+                              : "合入主干"}
+                        </MenuItem>
+                      )}
                       {diffData?.remoteProvider && (
                         <MenuItem data-testid="deliver-pr-open-btn" disabled={!hasChanges || deliveryBusy}
                           onClick={() => delivery.openForm("pr", deliveryTrigger.current)}>
@@ -658,7 +685,7 @@ export function RightPanel({
                         showToast(res.message, res.conflict ? "error" : "success");
                       })
                     }>
-                      <RefreshCw aria-hidden="true" className="size-3.5" /> 同步最新主干
+                      <RefreshCw aria-hidden="true" className="size-3.5" /> 同步最新 {targetBaseLabel}
                     </MenuItem>
                     {!hasPlan && (
                       <MenuItem onClick={() => {

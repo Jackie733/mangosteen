@@ -132,20 +132,28 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       const worktreeToggleSelector = '[data-testid="composer-worktree-toggle"]';
       await page.waitForSelector(worktreeToggleSelector);
-      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.textContent?.trim() ?? "")).toBe("Worktree");
+      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.textContent?.trim() ?? "")).toContain("Worktree");
+      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.getAttribute("data-branch-mode"))).toBe("spawn");
+
+      // Open Branch & Workspace Mode Picker Popover and test switching between main_dir and spawn modes.
       await page.click(worktreeToggleSelector);
+      await page.waitForSelector('[data-testid="branch-workspace-popover"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="branch-mode-main_dir"]');
       await page.waitForFunction(
-        (sel: string) => (document.querySelector(sel)?.textContent?.trim() ?? "") === "main",
+        (sel: string) => document.querySelector(sel)?.getAttribute("data-branch-mode") === "main_dir",
         {},
         worktreeToggleSelector,
       );
-      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.textContent?.trim() ?? "")).toBe("main");
-      await page.click(worktreeToggleSelector);
+      expect(await page.$eval(worktreeToggleSelector, (el: Element) => el.textContent?.trim() ?? "")).toContain("main");
+
+      // Switch back to spawn (Worktree) mode and close popover.
+      await page.click('[data-testid="branch-mode-spawn"]');
       await page.waitForFunction(
-        (sel: string) => (document.querySelector(sel)?.textContent?.trim() ?? "") === "Worktree",
+        (sel: string) => document.querySelector(sel)?.getAttribute("data-branch-mode") === "spawn",
         {},
         worktreeToggleSelector,
       );
+      await page.keyboard.press("Escape");
 
       // 2. Test slash command autocomplete menu
       await page.click('[data-testid="composer-input"]');

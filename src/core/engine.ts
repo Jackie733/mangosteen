@@ -84,6 +84,8 @@ export { serveWorktreeImage } from "./attachments.ts";
 export {
   taskWorktreesRootDir,
   resolveTaskCodeRoot,
+  resolveTaskBranchMode,
+  isTaskOwnedEphemeralBranch,
   createTaskWorktree,
   ensureTaskWorktreeMounted,
   parseGitNumstat,
@@ -122,6 +124,7 @@ export {
   matchesCheckPathPatterns,
   runTaskChecks,
   mergeTaskToMain,
+  commitTaskAttachedBranch,
   pushTaskDeliveryToRemote,
   createTaskPr,
   syncTaskPrStatus,

@@ -526,12 +526,21 @@ export function formatWorkspaceStatusSection(
   const changedFiles = workspace?.changedFiles ?? [];
   const diffStats = workspace?.diffStats;
 
-  if (branch) {
-    const statPart =
-      diffStats && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0)
-        ? ` (${diffStats.filesChanged} files, +${diffStats.additions} -${diffStats.deletions})`
-        : "";
-    lines.push(`- Branch: \`${branch}\`${baseBranch ? ` -> \`${baseBranch}\`` : ""}${statPart}`);
+  const branchMode = task.worktree.branchMode ?? (task.worktree.enabled ? "spawn" : "main_dir");
+  const statPart =
+    diffStats && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0)
+      ? ` (${diffStats.filesChanged} files, +${diffStats.additions} -${diffStats.deletions})`
+      : "";
+  if (branchMode === "attach" && branch) {
+    lines.push(
+      `- Branch: \`${branch}\` (continuing existing branch in isolated worktree${baseBranch ? `; upstream target: \`${baseBranch}\`` : ""})${statPart} — preserve existing commit history prior to session start`,
+    );
+  } else if (branchMode === "main_dir") {
+    lines.push(
+      `- Workspace: main project directory${branch ? ` on branch \`${branch}\`` : ""} (shared working tree)${statPart}`,
+    );
+  } else if (branch) {
+    lines.push(`- Branch: \`${branch}\`${baseBranch ? ` -> \`${baseBranch}\`` : ""} (isolated worktree)${statPart}`);
   }
 
   if (workspace?.behindCommits && workspace.behindCommits > 0) {

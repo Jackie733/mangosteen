@@ -722,12 +722,34 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               <MessageSquare aria-hidden="true" className="size-3" />
               <span>{GENERAL_WORKSPACE_NAME}</span>
             </span>
-          ) : detail?.state.worktree.branch ? (
-            <span className="hidden shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground md:inline-flex">
-              <GitBranch aria-hidden="true" className="size-3" />
-              <span>{detail.state.worktree.branch}</span>
-            </span>
-          ) : null}
+          ) : detail && (detail.state.worktree.branch || detail.state.worktree.branchMode === "main_dir") ? (() => {
+            const wt = detail.state.worktree;
+            const mode = wt.branchMode ?? (wt.enabled ? "spawn" : "main_dir");
+            const headerBranchText =
+              mode === "attach"
+                ? `${wt.branch}（续写）`
+                : mode === "main_dir"
+                  ? `主目录${wt.branch ? ` · ${wt.branch}` : ""}`
+                  : wt.baseBranch
+                    ? `${wt.branch} → ${wt.baseBranch}`
+                    : wt.branch;
+            return (
+              <span
+                data-testid="header-branch-badge"
+                title={
+                  mode === "attach"
+                    ? `独立 Worktree 续写分支 ${wt.branch}${wt.baseBranch ? `（目标基线 ${wt.baseBranch}）` : ""}`
+                    : mode === "main_dir"
+                      ? `主目录直跑${wt.branch ? `（分支 ${wt.branch}）` : ""}`
+                      : `独立 Worktree ${wt.branch}${wt.baseBranch ? ` → ${wt.baseBranch}` : ""}`
+                }
+                className="hidden shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground md:inline-flex"
+              >
+                <GitBranch aria-hidden="true" className="size-3" />
+                <span>{headerBranchText}</span>
+              </span>
+            );
+          })() : null}
         </div>
 
         {/* Right Header Controls: restrained desktop signal toggles + right panel button + desktop window controls */}
