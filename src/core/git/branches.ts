@@ -1,6 +1,6 @@
 import { MangosteenError, type StructuredMessageRef } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
-import { sanitizeOutput, validateGitBranchName } from "../validate.ts";
+import { sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "../validate.ts";
 import { execGit, revParseCommit } from "./commands.ts";
 import { countCommitsBetween } from "./commits.ts";
 import { isAncestorCommit } from "./merge.ts";
@@ -9,8 +9,9 @@ import { inspectWorkingTreeForDelivery } from "./snapshot.ts";
 /** Reads the configured URL of a Git remote (defaults to origin), or null if unavailable. */
 export async function getGitRemoteUrl(root: string, remote = "origin"): Promise<string | null> {
   const base = canonicalRoot(root);
+  const safeRemote = validateGitRemoteName(remote);
   try {
-    const res = await execGit(base, ["remote", "get-url", remote]);
+    const res = await execGit(base, ["remote", "get-url", "--", safeRemote]);
     if (res.code !== 0) return null;
     const url = res.stdout.toString("utf8").trim();
     return url || null;
@@ -46,14 +47,15 @@ export async function resolveDefaultBaseBranch(
   options: { allowCurrentBranch?: boolean } = {},
 ): Promise<string | null> {
   const base = canonicalRoot(root);
+  const safeRemote = validateGitRemoteName(remote);
   try {
     const [sym, refsRes, cur] = await Promise.all([
-      execGit(base, ["symbolic-ref", `refs/remotes/${remote}/HEAD`]),
+      execGit(base, ["symbolic-ref", `refs/remotes/${safeRemote}/HEAD`]),
       execGit(base, [
         "for-each-ref",
         "--format=%(refname)",
-        `refs/remotes/${remote}/main`,
-        `refs/remotes/${remote}/master`,
+        `refs/remotes/${safeRemote}/main`,
+        `refs/remotes/${safeRemote}/master`,
         "refs/heads/main",
         "refs/heads/master",
       ]),
@@ -63,7 +65,7 @@ export async function resolveDefaultBaseBranch(
     ]);
     if (sym.code === 0) {
       const ref = sym.stdout.toString("utf8").trim();
-      const prefix = `refs/remotes/${remote}/`;
+      const prefix = `refs/remotes/${safeRemote}/`;
       if (ref.startsWith(prefix)) {
         const name = ref.slice(prefix.length).trim();
         if (name) return name;
@@ -72,7 +74,7 @@ export async function resolveDefaultBaseBranch(
     if (refsRes.code === 0) {
       const present = new Set(refsRes.stdout.toString("utf8").split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
       for (const candidate of ["main", "master"]) {
-        if (present.has(`refs/remotes/${remote}/${candidate}`)) return candidate;
+        if (present.has(`refs/remotes/${safeRemote}/${candidate}`)) return candidate;
       }
       for (const candidate of ["main", "master"]) {
         if (present.has(`refs/heads/${candidate}`)) return candidate;
@@ -123,17 +125,22 @@ export async function pushBranchToRemote(
   options: { forceWithLease?: boolean } = {},
 ): Promise<void> {
   const base = canonicalRoot(root);
+  const safeRemote = validateGitRemoteName(remote);
   const safeBranch = validateGitBranchName(branchName);
+  const remoteUrl = await getGitRemoteUrl(base, safeRemote);
+  if (!remoteUrl) {
+    throw new MangosteenError("invalid_input", `未配置远程仓库 ${safeRemote}，无法执行推送`);
+  }
   const args = options.forceWithLease
-    ? ["push", "--force-with-lease", "-u", remote, safeBranch]
-    : ["push", "-u", remote, safeBranch];
+    ? ["push", "--force-with-lease", "-u", "--", safeRemote, safeBranch]
+    : ["push", "-u", "--", safeRemote, safeBranch];
   const res = await execGit(base, args, 60_000);
   if (res.code !== 0) {
     const raw = res.stderr.toString("utf8").trim() || res.stdout.toString("utf8").trim();
     const msg = sanitizeOutput(raw, 800).text;
-    throw new MangosteenError("execution_failed", `推送分支 ${safeBranch} 至 ${remote} 失败: ${msg || "git push 返回非零"}`, {
+    throw new MangosteenError("execution_failed", `推送分支 ${safeBranch} 至 ${safeRemote} 失败: ${msg || "git push 返回非零"}`, {
       messageKey: msg ? "git.errPushFailedDetail" : "git.errPushFailed",
-      messageParams: msg ? { branch: safeBranch, remote, detail: msg } : { branch: safeBranch, remote },
+      messageParams: msg ? { branch: safeBranch, remote: safeRemote, detail: msg } : { branch: safeBranch, remote: safeRemote },
     });
   }
 }
@@ -148,16 +155,17 @@ export async function fetchRemoteBranch(
   timeoutMs = 15_000,
 ): Promise<{ ok: boolean; error?: string }> {
   const base = canonicalRoot(root);
+  const safeRemote = validateGitRemoteName(remote);
   const safeBranch = validateGitBranchName(branchName);
-  const key = `${base}\0${remote}\0${safeBranch}`;
+  const key = `${base}\0${safeRemote}\0${safeBranch}`;
   const existing = inFlightRemoteFetches.get(key);
   if (existing) return existing;
 
   const task = (async () => {
     try {
-      const remoteUrl = await getGitRemoteUrl(base, remote);
+      const remoteUrl = await getGitRemoteUrl(base, safeRemote);
       if (!remoteUrl) return { ok: false, error: "no remote" };
-      const res = await execGit(base, ["fetch", remote, safeBranch], timeoutMs);
+      const res = await execGit(base, ["fetch", "--", safeRemote, safeBranch], timeoutMs);
       if (res.code !== 0) {
         return { ok: false, error: sanitizeOutput(res.stderr.toString("utf8").trim(), 400).text || "git fetch failed" };
       }

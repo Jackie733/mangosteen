@@ -882,6 +882,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           diffFetching={delivery.diffFetching}
           onOpenForm={delivery.openForm}
           onSyncPr={delivery.syncPr}
+          onPushDelivery={delivery.pushDelivery}
           onRetryDiff={delivery.retryDiff}
           receiptRef={delivery.receiptRef}
           prLinkRef={delivery.prLinkRef}

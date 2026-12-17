@@ -406,9 +406,12 @@ export async function startMangosteenServer(options: {
             }))
           : []),
       ],
-      onTaskUpdated: ({ root, id }) => {
+      onTaskUpdated: ({ root, id, projectUpdated }) => {
         ensureWatcherFor(root);
         broadcastUi({ type: "task.updated", root, taskId: id });
+        if (projectUpdated) {
+          broadcastUi({ type: "project.updated", root });
+        }
       },
     },
     onStatusChange: () => broadcastUi({ type: "channel.updated", channel: "feishu", at: Date.now() }),

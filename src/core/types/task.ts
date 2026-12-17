@@ -233,6 +233,7 @@ export interface TaskIndexEntry {
   id: string;
   title: string;
   status: TaskStatus;
+  mode?: TaskInteractionMode;
   tier: TaskTier;
   branch: string | null;
   worktreePath: string | null;

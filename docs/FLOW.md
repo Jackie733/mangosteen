@@ -42,7 +42,7 @@ flowchart TD
 
 新建 Task 时默认直接执行 `git worktree add` 分配隔离目录与 `task/<id>` 分支（支持 `.worktreeinclude`、`copyFiles`、`setupScript`）。
 
-1. **交付完成即刻清理**：一键 Squash 合入本地主干成功 → 立即删除 Worktree 目录与临时分支、关闭任务，并自动快进无改动的干净兄弟 Worktree；后台 PR Watcher 每 3 分钟巡检开启中的 PR，检测到远端合并时采用非强制安全清理（仅当本地 Worktree 无脏改动且 HEAD 仍等于交付提交时自动清理，否则保留工作区并提醒人工确认），并对 GitHub CI 失败按 `prNumber + headRefOid` 去重通知（创建 PR 时也支持可选立即释放本地 Worktree）。
+1. **交付完成即刻清理**：一键 Squash 合入本地主干成功（可选合入后非强推 `git push` 至 `origin`，若推送失败不回滚本地合入并支持一键重试推送）→ 立即删除 Worktree 目录与临时分支、关闭任务，并自动快进无改动的干净兄弟 Worktree；后台 PR Watcher 每 3 分钟巡检开启中的 PR，检测到远端合并时采用非强制安全清理（仅当本地 Worktree 无脏改动且 HEAD 仍等于交付提交时自动清理，否则保留工作区并提醒人工确认），并对 GitHub CI 失败按 `prNumber + headRefOid` 去重通知（创建 PR 时也支持可选立即释放本地 Worktree）。
 2. **关闭 / 删除按「净 / 脏」分流**：零改动（无未提交变更且无独有提交，或通过内存 `git merge-tree --write-tree` 判定分支内容已通过 Squash/Rebase 完整合入主干且工作区干净）静默清理 Worktree 与分支；有未合并改动时明确要求用户选择「保留 Worktree 仅关闭」或「丢弃改动并清理」。
 3. **空闲零改动自动回收 + 续聊无缝重建**：Hub 后台定时扫描超过 `autoCleanupIdleHours`（默认 24h）且零改动的 Worktree 自动回收物理目录；下次继续向该任务发消息时自动重新挂载，对用户完全无感。
 4. **手动兜底与 WIP 安全网**：支持随时同步最新主干、一键回滚至任意 WIP 检查点、以及手动触发空闲 Worktree 清理。

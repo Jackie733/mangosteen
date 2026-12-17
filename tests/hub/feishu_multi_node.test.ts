@@ -9,6 +9,7 @@ import {
   createHubChannelBackend,
   type ChannelWorkspaceBackend,
 } from "../../src/hub/channels/workspace_backend.ts";
+import type { NodeTunnelServer } from "../../src/hub/nodes/node_tunnel_server.ts";
 import type { AgentRunRecord, TaskState, TaskSummary } from "../../src/core/types.ts";
 
 describe("Feishu ChannelController multi-node dispatch", () => {
@@ -350,5 +351,73 @@ describe("Feishu ChannelController multi-node dispatch", () => {
     expect(migrated.runnerOverridesByNode?.wsl).toEqual({ harness: "opencode", model: "wsl-only-model" });
     expect(migrated.runnerOverridesByNode?.local).toBeUndefined();
     expect(migrated.runnerOverride).toBeNull();
+  });
+
+  test("createHubChannelBackend forwards remote plan, mode, delivery merge+push, and strips /plan from remote task title", async () => {
+    const calls: Array<{ nodeId: string; method: string; path: string; body: unknown }> = [];
+    const mockTunnel = {
+      isNodeOnline: (nodeId: string) => nodeId === "wsl",
+      requestJson: async (nodeId: string, method: string, reqPath: string, body?: unknown) => {
+        calls.push({ nodeId, method, path: reqPath, body });
+        if (method === "POST" && reqPath.startsWith("/api/tasks?")) {
+          return { detail: { state: { id: "task-remplan1" } } };
+        }
+        if (method === "GET" && reqPath.includes("/plan?")) {
+          return { planMarkdown: "# Remote Plan\n- Step 1" };
+        }
+        if (method === "POST" && reqPath.includes("/deliver/merge?")) {
+          return {
+            delivery: { deliveredAt: 1, mode: "local_merge", targetBranch: "main", pushedToRemote: true, pushRemote: "origin" },
+            cascadeResults: [],
+          };
+        }
+        if (method === "POST" && reqPath.includes("/deliver/push?")) {
+          return {
+            delivery: { deliveredAt: 1, mode: "local_merge", targetBranch: "main", pushedToRemote: true, pushRemote: "origin" },
+          };
+        }
+        return {};
+      },
+    } as unknown as NodeTunnelServer;
+
+    const backend = createHubChannelBackend({
+      executor: {
+        subscribe: () => () => {},
+        dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "r-1" }),
+        getRuntimeSignalsForRoot: () => new Map(),
+        cancelTaskRun: async () => true,
+        listPendingElicitations: () => [],
+        resolveElicitation: () => ({}) as never,
+        getHarnessesSnapshot: () => [],
+      },
+      nodeTunnel: mockTunnel,
+    });
+
+    const remoteWs = { id: "wsl::app-1", name: "app", root: "/home/wsl/app", nodeId: "wsl", nodeName: "WSL", online: true };
+    const created = await backend.createTask(remoteWs, {
+      initialPrompt: "/plan 规划远端交付流程",
+      useWorktree: true,
+      mode: "plan",
+    });
+    expect(created.id).toBe("task-remplan1");
+    expect(calls[0]!.body).toEqual({
+      title: "规划远端交付流程",
+      mode: "plan",
+      useWorktree: true,
+    });
+
+    const planMd = await backend.readTaskPlan!(remoteWs, "task-remplan1");
+    expect(planMd).toBe("# Remote Plan\n- Step 1");
+
+    await backend.setTaskMode!(remoteWs, "task-remplan1", "auto");
+    expect(calls.some((c) => c.method === "PATCH" && c.path.includes("/api/tasks/task-remplan1?") && (c.body as { mode?: string }).mode === "auto")).toBe(true);
+
+    const merged = await backend.mergeTaskToMain!(remoteWs, "task-remplan1", { commitMessage: "feat: remote", push: true });
+    expect(merged.delivery.pushedToRemote).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.path.includes("/deliver/merge?") && (c.body as { push?: boolean }).push === true)).toBe(true);
+
+    const pushed = await backend.pushTaskDelivery!(remoteWs, "task-remplan1");
+    expect(pushed.delivery.pushedToRemote).toBe(true);
+    expect(calls.some((c) => c.method === "POST" && c.path.includes("/deliver/push?"))).toBe(true);
   });
 });

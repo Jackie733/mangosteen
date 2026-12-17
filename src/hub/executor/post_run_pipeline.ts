@@ -621,6 +621,16 @@ export class PostRunPipeline {
                   });
                 } else {
                   const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+                  const checkLines = snap.results.map((r) => {
+                    const icon = r.skipped ? "⊘" : "✓";
+                    const detail = r.skipped
+                      ? "跳过"
+                      : `${(r.durationMs / 1000).toFixed(1)}s${r.reusedFromRun ? " · 复用" : ""}`;
+                    return `- ${icon} ${r.name} · ${detail}`;
+                  });
+                  const readyBody = checkLines.length > 0
+                    ? `代码改动与项目 Checks 已全部通过：\n${checkLines.join("\n")}\n\n可以查看 Diff、发起审查或直接合并交付。`
+                    : "代码改动与项目 Checks 已全部通过，可以查看 Diff、发起审查或直接合并交付。";
                   this.deps.emit({
                     type: "task.attention",
                     kind: "ready_to_deliver",
@@ -628,7 +638,7 @@ export class PostRunPipeline {
                     taskId: opts.taskId,
                     taskTitle: readyTaskTitle,
                     title: "Mangosteen · 检查已通过，待交付",
-                    body: "代码改动与项目 Checks 已全部通过，可以查看 Diff 或直接合并交付。",
+                    body: readyBody,
                     at: Date.now(),
                   });
                 }

@@ -789,4 +789,105 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
       await browser.close();
     }
   }, 60_000);
+
+  runTest("merges with optional non-force push to origin and retries failed push from the delivery receipt bar", async () => {
+    const repoRoot = makeTempGitRepo();
+    const originBare = path.join(path.dirname(repoRoot), "origin.git");
+    execFileSync("git", ["init", "--bare", originBare], { stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", originBare], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoRoot, stdio: "ignore" });
+
+    await initProject(repoRoot, {
+      name: "DeliveryPushDemo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+
+    const taskPushOk = await createTask(repoRoot, { title: "合并并推送成功" });
+    const wtOk = await createTaskWorktree(repoRoot, taskPushOk.id);
+    fs.writeFileSync(path.join(wtOk.path!, "push-ok.ts"), "export const ok = true;\n", "utf8");
+
+    const taskPushRetry = await createTask(repoRoot, { title: "推送失败后重试" });
+    const wtRetry = await createTaskWorktree(repoRoot, taskPushRetry.id);
+    fs.writeFileSync(path.join(wtRetry.path!, "push-retry.ts"), "export const retried = true;\n", "utf8");
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    const page: Page = await browser.newPage();
+    try {
+      await page.setViewport({ width: 1360, height: 860 });
+      page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector(`[data-testid="sidebar-task-${taskPushOk.id}"]`, { timeout: 10_000 });
+      await page.click(`[data-testid="sidebar-task-${taskPushOk.id}"]`);
+      await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="delivery-bar-merge-btn"]');
+      await page.waitForSelector('[data-testid="delivery-push-after-merge-checkbox"]', { visible: true, timeout: 10_000 });
+
+      // Ensure only one push checkbox renders and toggling updates confirm button label.
+      const checkboxCount = await page.$$eval('[data-testid="delivery-push-after-merge-checkbox"]', (els) => els.length);
+      expect(checkboxCount).toBe(1);
+      await page.click('[data-testid="delivery-push-after-merge-checkbox"]');
+      expect(await page.$eval('[data-testid="deliver-confirm-btn"]', (el) => el.textContent ?? "")).toContain("确认合入并推送");
+
+      await page.click('[data-testid="deliver-confirm-btn"]');
+      await page.waitForSelector('[data-testid="task-delivery-bar"][data-delivery-kind="delivered_local"]', {
+        visible: true,
+        timeout: 10_000,
+      });
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="delivery-bar-receipt"]')?.textContent ?? "").includes("已合入并推送至 origin"),
+        { timeout: 10_000 },
+      );
+      const localHead1 = execFileSync("git", ["rev-parse", "main"], { cwd: repoRoot, encoding: "utf8" }).trim();
+      const remoteHead1 = execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: originBare, encoding: "utf8" }).trim();
+      expect(remoteHead1).toBe(localHead1);
+
+      // 2. Break origin URL so merge succeeds locally while push fails -> shows warning & retry button.
+      execFileSync("git", ["remote", "set-url", "origin", path.join(path.dirname(repoRoot), "missing.git")], {
+        cwd: repoRoot,
+        stdio: "ignore",
+      });
+      await page.click('[data-testid="sidebar-filter-open"]');
+      await page.waitForSelector(`[data-testid="sidebar-task-${taskPushRetry.id}"]`, { timeout: 10_000 });
+      await page.click(`[data-testid="sidebar-task-${taskPushRetry.id}"]`);
+      await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="delivery-bar-merge-btn"]');
+      await page.waitForSelector('[data-testid="delivery-push-after-merge-checkbox"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="delivery-push-after-merge-checkbox"]');
+      await page.click('[data-testid="deliver-confirm-btn"]');
+
+      await page.waitForSelector('[data-testid="delivery-receipt-push-failed"]', { visible: true, timeout: 10_000 });
+      expect(await page.$eval('[data-testid="delivery-bar-push-btn"]', (el) => el.textContent ?? "")).toContain("重试推送");
+      expect(fs.existsSync(path.join(repoRoot, "push-retry.ts"))).toBe(true);
+
+      // Restore valid origin remote and click "重试推送" -> receipt updates to pushed!
+      execFileSync("git", ["remote", "set-url", "origin", originBare], { cwd: repoRoot, stdio: "ignore" });
+      await page.click('[data-testid="delivery-bar-push-btn"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="delivery-bar-receipt"]')?.textContent ?? "").includes("已合入并推送至 origin"),
+        { timeout: 10_000 },
+      );
+      expect(await page.$('[data-testid="delivery-receipt-push-failed"]')).toBeNull();
+      const localHead2 = execFileSync("git", ["rev-parse", "main"], { cwd: repoRoot, encoding: "utf8" }).trim();
+      const remoteHead2 = execFileSync("git", ["rev-parse", "refs/heads/main"], { cwd: originBare, encoding: "utf8" }).trim();
+      expect(remoteHead2).toBe(localHead2);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
 });

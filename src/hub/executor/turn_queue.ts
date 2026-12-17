@@ -202,6 +202,9 @@ export class TurnDispatcher {
           steerId: `steer-${Date.now().toString(36)}`,
         });
         if (steerRes.accepted) {
+          if (command !== "plan" && input.mode === "auto" && state.mode === "plan") {
+            await updateTaskMeta(base, taskId, { mode: "auto" });
+          }
           await appendTaskMessage(base, taskId, {
             id: msgId,
             role: "user",
@@ -284,6 +287,12 @@ export class TurnDispatcher {
         });
       } else {
         // 5. Normal conversational turn or /plan turn.
+        // If a caller (e.g. Web Composer) explicitly dispatches a non-/plan turn in "auto"
+        // mode while persisted task.mode is "plan", sync persisted task.mode back to "auto"
+        // so Web and Feishu stay aligned.
+        if (command !== "plan" && input.mode === "auto" && state.mode === "plan") {
+          await updateTaskMeta(base, taskId, { mode: "auto" });
+        }
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         const { message: userMsg } = await appendTaskMessage(base, taskId, {
@@ -404,6 +413,9 @@ export class TurnDispatcher {
           return;
         }
 
+        if (command !== "plan" && nextTurn.mode === "auto" && peeked.mode === "plan") {
+          await updateTaskMeta(base, taskId, { mode: "auto" });
+        }
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         const { message: userMsg } = await appendTaskMessage(base, taskId, {

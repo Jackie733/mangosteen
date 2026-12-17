@@ -31,6 +31,7 @@ export interface TaskDeliveryDialogProps {
   subject: string;
   body: string;
   prBody: string;
+  pushAfterMerge: boolean;
   releaseAfterPr: boolean;
   summarizerTarget: ModelTarget | null;
   harnesses: HarnessInfo[];
@@ -47,6 +48,7 @@ export interface TaskDeliveryDialogProps {
   onSubjectChange: (value: string) => void;
   onBodyChange: (value: string) => void;
   onPrBodyChange: (value: string) => void;
+  onPushAfterMergeChange: (value: boolean) => void;
   onReleaseAfterPrChange: (value: boolean) => void;
   onSummarizerChange: (target: ModelTarget) => void;
   onGenerateText: (force: boolean) => void;
@@ -62,6 +64,7 @@ export function TaskDeliveryDialog({
   subject,
   body,
   prBody,
+  pushAfterMerge,
   releaseAfterPr,
   summarizerTarget,
   harnesses,
@@ -78,6 +81,7 @@ export function TaskDeliveryDialog({
   onSubjectChange,
   onBodyChange,
   onPrBodyChange,
+  onPushAfterMergeChange,
   onReleaseAfterPrChange,
   onSummarizerChange,
   onGenerateText,
@@ -113,9 +117,12 @@ export function TaskDeliveryDialog({
   }
 
   const title = mode === "merge" ? "合入主干" : isPrUpdate ? `更新 PR #${view.pr?.number ?? ""}` : "创建 PR";
+  const willPushAfterMerge = mode === "merge" && view.hasOriginRemote && pushAfterMerge;
   const confirmLabel =
     mode === "merge"
-      ? "确认合入主干"
+      ? willPushAfterMerge
+        ? "确认合入并推送"
+        : "确认合入主干"
       : isPrUpdate
         ? "确认推送并更新 PR"
         : "确认推送并创建 PR";
@@ -307,6 +314,18 @@ export function TaskDeliveryDialog({
                 <span>{suggestDone ? "重新生成" : "生成提交文本"}</span>
               </Button>
             </div>
+
+            {mode === "merge" && view.hasOriginRemote && (
+              <Label className="cursor-pointer font-normal text-xs text-muted-foreground">
+                <Checkbox
+                  data-testid="delivery-push-after-merge-checkbox"
+                  disabled={submitting}
+                  checked={pushAfterMerge}
+                  onCheckedChange={(value) => onPushAfterMergeChange(Boolean(value))}
+                />
+                <span>合入后自动推送到 origin（非强推）</span>
+              </Label>
+            )}
 
             {mode === "pr" && (
               <Label className="cursor-pointer font-normal text-xs text-muted-foreground">

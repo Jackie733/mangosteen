@@ -8,6 +8,7 @@ import {
   inspectTaskWorktree,
   isGeneralWorkspace,
   mergeTaskToMain,
+  pushTaskDeliveryToRemote,
   readProjectMeta,
   readTaskIndex,
   readTaskState,
@@ -101,12 +102,17 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "deliver/merge") {
-    const body = await readBody<{ commitMessage?: string }>(req);
+    const body = await readBody<{ commitMessage?: string; push?: boolean; remote?: string }>(req);
+    if (ctx.executor.isTaskBusy(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入主干");
+    }
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     ctx.terminalManager?.closeByTask(base, taskId);
     const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
     const res = await mergeTaskToMain(base, taskId, {
       commitMessage: body.commitMessage,
+      push: body.push === true,
+      remote: body.remote,
       activeTaskIds: activeIds,
     });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
@@ -124,6 +130,16 @@ export async function handleTaskDeliveryRoutes(
     return jsonResponse({ ...res, detail: getTask(base, taskId) });
   }
 
+  if (method === "POST" && sub === "deliver/push") {
+    const body = await readBody<{ remote?: string }>(req);
+    const res = await pushTaskDeliveryToRemote(base, taskId, {
+      remote: body.remote,
+    });
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    return jsonResponse({ ...res, detail: getTask(base, taskId) });
+  }
+
   if (method === "POST" && sub === "deliver/pr") {
     const body = await readBody<{
       commitMessage?: string;
@@ -132,6 +148,9 @@ export async function handleTaskDeliveryRoutes(
       baseBranch?: string;
       releaseLocalWorktree?: boolean;
     }>(req);
+    if (ctx.executor.isTaskBusy(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR");
+    }
     if (body.releaseLocalWorktree) {
       ctx.previewManager.stopPreview(base, taskId, "cleanup");
       ctx.terminalManager?.closeByTask(base, taskId);
@@ -168,6 +187,9 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "worktree/sync") {
+    if (ctx.executor.isTaskBusy(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再同步主干");
+    }
     const res = await syncTaskWorktreeWithMain(base, taskId);
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);

@@ -314,7 +314,13 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
   }
   const tasks: TaskIndexEntry[] = [];
   for (const item of raw.tasks) {
-    if (!isRecord(item) || typeof item.id !== "string" || !TASK_ID_RE.test(item.id) || !isSafeText(item.title, 256)) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      !TASK_ID_RE.test(item.id) ||
+      !isSafeText(item.title, 256) ||
+      (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan")
+    ) {
       throw new MangosteenError("corrupt_record", "tasks/index.json 条目损坏");
     }
     tasks.push(item as unknown as TaskIndexEntry);

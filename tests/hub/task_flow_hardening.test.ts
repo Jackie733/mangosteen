@@ -1023,4 +1023,98 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(emittedPhases).not.toContain("checks");
     expect(state.latestChecks).toBeNull();
   });
+
+  test("rejects HTTP deliver/merge while task is busy and syncs persisted task.mode to auto when draining a queued auto turn", async () => {
+    const repo = makeTempGitRepo("mgs-busy-and-mode-");
+    await initProject(repo, {
+      name: "BusyAndQueuedModeDemo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+
+    let releaseFirstRun!: () => void;
+    let firstRunStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((r) => (firstRunStarted = r));
+    const gate = new Promise<void>((r) => (releaseFirstRun = r));
+    let runSeq = 0;
+
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({
+        command: process.execPath,
+        args: ["-e", "process.exit(0)"],
+        displayCommand: "mock",
+        stdioPipe: false,
+      }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
+      attach: (_child, options) => ({
+        driverId: "headless_cli",
+        capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
+        done: (async () => {
+          const idx = ++runSeq;
+          if (idx === 1) {
+            firstRunStarted();
+            await gate;
+            options.onReplyText("Plan drafted.");
+          } else {
+            fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const value = 99;\n", "utf8");
+            options.onReplyText("Auto implemented.");
+          }
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnesses(),
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+    const server = await startMangosteenServer({
+      root: repo,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    servers.push(server);
+
+    const task = await createTask(repo, { title: "Plan then queue auto", mode: "plan" });
+    const wt = await createTaskWorktree(repo, task.id);
+    fs.writeFileSync(path.join(wt.path!, "draft.ts"), "export const draft = 1;\n", "utf8");
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "/plan 梳理方案",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await firstStartedPromise;
+
+    // 1. HTTP POST /deliver/merge MUST reject with 409 while the task is actively running!
+    const mergeWhileBusy = await fetch(`${server.url}/api/tasks/${task.id}/deliver/merge`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ commitMessage: "should reject" }),
+    });
+    expect(mergeWhileBusy.status).toBe(409);
+    expect(fs.existsSync(wt.path!)).toBe(true);
+
+    // 2. Enqueue a Web-style explicit mode: "auto" turn while the plan run is still active.
+    const queuedRes = await executor.dispatchTaskTurn(repo, task.id, {
+      text: "按方案直接实施",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    expect(queuedRes.kind).toBe("queued");
+    expect(getTask(repo, task.id).state.mode).toBe("plan");
+
+    // Release plan run -> drainNextQueuedTurn consumes the queued auto turn and flips persisted task.mode to "auto".
+    releaseFirstRun();
+    await waitForIdle(executor, repo, task.id);
+    const afterDrain = getTask(repo, task.id).state;
+    expect(afterDrain.mode).toBe("auto");
+    expect(afterDrain.runs).toHaveLength(2);
+    expect(afterDrain.runs[1]?.action).toBe("turn");
+  });
 });

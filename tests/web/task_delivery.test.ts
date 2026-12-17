@@ -549,4 +549,40 @@ describe("deriveTaskDeliveryView", () => {
     expect(view.checksStale).toBe(false);
     expect(view.reviewStatus).toBe("passed");
   });
+
+  test("derives hasOriginRemote accurately from diffData with explicit false precedence", () => {
+    const detail = makeDetail();
+    const withOrigin = deriveTaskDeliveryView({
+      detail,
+      detailUpdatedAt: 2000,
+      diffData: makeDiff({ hasOriginRemote: true, remoteProvider: null, remoteRepo: null }),
+      diffUpdatedAt: 3000,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(withOrigin.hasOriginRemote).toBe(true);
+
+    const explicitFalse = deriveTaskDeliveryView({
+      detail,
+      detailUpdatedAt: 2000,
+      diffData: makeDiff({ hasOriginRemote: false, remoteProvider: "github", remoteRepo: "acme/mangosteen" }),
+      diffUpdatedAt: 3000,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(explicitFalse.hasOriginRemote).toBe(false);
+
+    const legacyFallback = deriveTaskDeliveryView({
+      detail,
+      detailUpdatedAt: 2000,
+      diffData: makeDiff({ hasOriginRemote: undefined, remoteProvider: "github" }),
+      diffUpdatedAt: 3000,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(legacyFallback.hasOriginRemote).toBe(true);
+  });
 });

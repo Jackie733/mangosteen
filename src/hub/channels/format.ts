@@ -26,6 +26,233 @@ function shorten(text: string, max: number): string {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
+function shortenPathMiddle(relPath: string, max = 46): string {
+  const clean = relPath.replace(/\\/g, "/").trim();
+  if (clean.length <= max) return clean;
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length <= 2) return `…${clean.slice(-(max - 1))}`;
+  const tail = parts.slice(-2).join("/");
+  if (tail.length + 2 >= max) return `…/${parts[parts.length - 1]!.slice(-(max - 3))}`;
+  const headBudget = max - tail.length - 2; // space for "…/"
+  let head = "";
+  for (let i = 0; i < parts.length - 2; i += 1) {
+    const candidate = head ? `${head}${parts[i]!}/` : `${parts[i]!}/`;
+    if (candidate.length <= headBudget) head = candidate;
+    else break;
+  }
+  return head ? `${head}…/${tail}` : `…/${tail}`;
+}
+
+/** Strips absolute worktree/project prefixes so paths stay concise and readable on mobile. */
+export function stripLocalPathPrefix(rawPath: string, codeRoot?: string | null): string {
+  let clean = rawPath.trim().replace(/^file:\/\//i, "");
+  if (codeRoot) {
+    const normalizedRoot = codeRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (normalizedRoot && clean.replace(/\\/g, "/").startsWith(`${normalizedRoot}/`)) {
+      clean = clean.replace(/\\/g, "/").slice(normalizedRoot.length + 1);
+    }
+  }
+  const wtMatch = /\/worktrees\/[a-f0-9]{6,24}\/task-[a-z0-9]{6,24}\/(.+)$/i.exec(clean.replace(/\\/g, "/"));
+  if (wtMatch?.[1]) return wtMatch[1];
+  return clean.replace(/^\/+/, "");
+}
+
+/**
+ * Rewrites unclickable local `file://` and absolute-filesystem Markdown links
+ * into crisp inline code spans with relative paths, while keeping real http(s)
+ * URLs intact.
+ */
+export function sanitizeMarkdownForFeishu(text: string, codeRoot?: string | null): string {
+  if (!text) return text;
+  return text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, _label: string, rawHref: string) => {
+    const href = rawHref.trim();
+    if (/^(https?:|mailto:|tel:|#)/i.test(href)) return full;
+    const isFileUrl = /^file:\/\//i.test(href);
+    const isAbsPosix = href.startsWith("/") && !href.startsWith("//");
+    const isAbsWin = /^[A-Za-z]:[\\/]/.test(href);
+    if (!isFileUrl && !isAbsPosix && !isAbsWin) return full;
+
+    let pathPart = href;
+    let lineSuffix = "";
+    const hashLine = /#L(\d+(?:-L?\d+)?)$/i.exec(pathPart);
+    if (hashLine) {
+      lineSuffix = `:${hashLine[1]!.replace(/L/gi, "")}`;
+      pathPart = pathPart.slice(0, hashLine.index);
+    } else {
+      const colonLine = /:(\d+(?:-\d+)?)$/.exec(pathPart);
+      if (colonLine) {
+        lineSuffix = `:${colonLine[1]!}`;
+        pathPart = pathPart.slice(0, colonLine.index);
+      }
+    }
+    try {
+      pathPart = decodeURIComponent(pathPart);
+    } catch {
+      // Keep raw path if percent-decoding fails.
+    }
+    const rel = stripLocalPathPrefix(pathPart, codeRoot);
+    return `\`${rel}${lineSuffix}\``;
+  });
+}
+
+function stripShellWrapper(cmd: string): string {
+  const flat = cmd.replace(/\s+/g, " ").trim();
+  const match = /^(?:\/[\w/.-]+\/)?(?:ba|z|da)?sh\s+-[a-z]*c\s+([\s\S]+)$/i.exec(flat);
+  if (!match) return flat;
+  let inner = match[1]!.trim();
+  if (
+    (inner.startsWith("'") && inner.endsWith("'")) ||
+    (inner.startsWith('"') && inner.endsWith('"'))
+  ) {
+    inner = inner.slice(1, -1).trim();
+  }
+  return inner;
+}
+
+/** Formats a run trace tool.start into a clean mobile-friendly Chinese progress line. */
+export function formatToolProgressLabel(
+  trace: { toolName?: string; category?: string; summary?: string; filesTouched?: string[] },
+  codeRoot?: string | null,
+): { label: string; silent?: boolean } {
+  const toolName = (trace.toolName ?? "").trim();
+  const lower = toolName.toLowerCase();
+  if (lower === "update_steps" || lower === "todo_write" || lower === "todowrite") {
+    return { label: "更新执行步骤", silent: true };
+  }
+
+  const rawSummary = (trace.summary ?? "").trim();
+  const primaryFile = trace.filesTouched?.[0]?.trim();
+  const category = trace.category ?? "";
+
+  if (category === "read" || /^(read_file|view_file|read|open_file)$/i.test(lower)) {
+    const target = primaryFile || rawSummary;
+    if (target) {
+      return { label: `读取 ${shortenPathMiddle(stripLocalPathPrefix(target, codeRoot), 42)}` };
+    }
+    return { label: "读取文件" };
+  }
+
+  if (category === "write" || /^(edit_file|write_file|replace_file|file_change|apply_patch)$/i.test(lower)) {
+    const target = primaryFile || rawSummary;
+    if (target) {
+      return { label: `修改 ${shortenPathMiddle(stripLocalPathPrefix(target, codeRoot), 42)}` };
+    }
+    return { label: "修改文件" };
+  }
+
+  if (category === "search" || /^(grep|glob|find_by_name|grep_search|list_dir)$/i.test(lower)) {
+    const target = rawSummary || primaryFile || "";
+    return { label: target ? `搜索 ${shorten(stripLocalPathPrefix(target, codeRoot), 40)}` : "检索代码" };
+  }
+
+  if (category === "bash" || /^(run_command|exec|bash|shell|command_execution)$/i.test(lower)) {
+    const cleanCmd = stripShellWrapper(rawSummary);
+    return { label: cleanCmd ? `执行：${shorten(cleanCmd, 44)}` : "执行命令" };
+  }
+
+  if (category === "web" || /^(search_web|web_search|read_url|fetch)$/i.test(lower)) {
+    return { label: rawSummary ? `联网查询：${shorten(rawSummary, 40)}` : "联网查询" };
+  }
+
+  const fallback = rawSummary ? shorten(stripLocalPathPrefix(rawSummary, codeRoot), 44) : toolName || "工具调用";
+  return { label: `正在执行：${fallback}` };
+}
+
+/** Extracts top-level Markdown headings for long plan outlines. */
+export function extractMarkdownOutline(markdown: string, maxItems = 12): string[] {
+  const headings: string[] = [];
+  let inFence = false;
+  for (const rawLine of markdown.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = /^(#{1,3})\s+(.+)$/.exec(line);
+    if (!match) continue;
+    const level = match[1]!.length;
+    const title = match[2]!.replace(/\s+#+\s*$/, "").trim();
+    if (!title) continue;
+    const indent = level === 1 ? "" : level === 2 ? "  " : "    ";
+    headings.push(`${indent}- ${shorten(title, 56)}`);
+    if (headings.length >= maxItems) break;
+  }
+  return headings;
+}
+
+/** Splits long Markdown text into readable chunks along heading/paragraph boundaries. */
+export function splitMarkdownChunks(markdown: string, maxChunkChars = 5000): string[] {
+  const clean = markdown.trim();
+  if (!clean) return [];
+  if (clean.length <= maxChunkChars) return [clean];
+
+  const blocks = clean.split(/\n{2,}/);
+  const chunks: string[] = [];
+  let current = "";
+
+  const pushCurrent = () => {
+    const trimmed = current.trim();
+    if (trimmed) chunks.push(trimmed);
+    current = "";
+  };
+
+  for (const block of blocks) {
+    if (block.length > maxChunkChars) {
+      pushCurrent();
+      for (let i = 0; i < block.length; i += maxChunkChars) {
+        chunks.push(block.slice(i, i + maxChunkChars).trim());
+      }
+      continue;
+    }
+    const candidate = current ? `${current}\n\n${block}` : block;
+    if (candidate.length > maxChunkChars) {
+      pushCurrent();
+      current = block;
+    } else {
+      current = candidate;
+    }
+  }
+  pushCurrent();
+  return chunks;
+}
+
+/**
+ * Conservative natural-language delivery intent detector for mobile chat.
+ * Only intercepts short, unambiguous standalone delivery requests so normal
+ * coding instructions are never falsely caught.
+ */
+export function detectNaturalDeliveryIntent(text: string): "merge" | "pr" | null {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 36 || trimmed.includes("\n") || trimmed.startsWith("/")) return null;
+  const clean = trimmed.replace(/[。！!？?，,\s]+$/g, "").trim();
+  if (!clean) return null;
+
+  if (
+    /^(?:请|帮我|麻烦)?(?:直接)?(?:创建|新建|发起|提交|提|更新)(?:一个|个)?\s*pr$/i.test(clean) ||
+    /^(?:请|帮我|麻烦)?推送并?(?:创建|发起|提|更新)\s*pr$/i.test(clean)
+  ) {
+    return "pr";
+  }
+
+  if (
+    /^(?:请|帮我|麻烦)?(?:直接|确认)?(?:合并|合入)(?:到|入|进)?(?:本地)?(?:主分支|主干|main|master)(?:(?:分支)?(?:并|且|并?且|然后)?(?:提交|推送|push)(?:到?(?:远端|远程|origin))?)?$/i.test(
+      clean,
+    ) ||
+    /^(?:请|帮我|麻烦)?(?:直接|确认)?(?:合并|合入)(?:到|入|进)?(?:本地)?(?:主分支|主干|main|master)(?:并|且)?(?:提交|推送)(?:并|且)?(?:推送|提交)$/i.test(
+      clean,
+    ) ||
+    /^(?:请|帮我|麻烦)?(?:直接)?(?:合并并?推送|合入并?推送|提交并?推送)(?:到?(?:主分支|主干|远端|远程|origin|main|master))?$/i.test(
+      clean,
+    ) ||
+    /^(?:请|帮我|麻烦)?(?:交付|合并交付|交付当前任务|合入并推送)$/i.test(clean)
+  ) {
+    return "merge";
+  }
+
+  return null;
+}
+
 /** Context header on every task-bound reply, e.g. `【通用 · 飞书接入方案】#3`. */
 export function taskHeader(input: { workspaceName: string; title: string; index?: number }): string {
   const index = input.index ? ` #${input.index}` : "";
@@ -68,8 +295,8 @@ export function formatElicitation(item: PendingElicitationItem): string {
   });
   lines.push("");
   lines.push(multi
-    ? "请「引用本消息」回复，每行依次回答一个问题。回复「取消」放弃回答。"
-    : "请「引用本消息」回复。回复「取消」放弃回答。");
+    ? "可直接回复答案（每行依次回答一题），或引用本消息回复。回复「取消」放弃回答。"
+    : "可直接回复答案，或引用本消息回复。回复「取消」放弃回答。");
   return lines.filter((line, i, all) => !(line === "" && all[i - 1] === "")).join("\n").trim();
 }
 
@@ -130,7 +357,7 @@ export type ElicitationAnswer =
   | { ok: true; response: ElicitationResponsePayload }
   | { ok: false; error: string };
 
-/** Parses a quoted text reply into an elicitation response. */
+/** Parses a quoted or direct text reply into an elicitation response. */
 export function parseElicitationAnswer(fields: ElicitationField[], text: string): ElicitationAnswer {
   const trimmed = text.trim();
   if (/^(取消|\/cancel|cancel)$/i.test(trimmed)) return { ok: true, response: { action: "cancel" } };
@@ -141,6 +368,63 @@ export function parseElicitationAnswer(fields: ElicitationField[], text: string)
     const result = parseField(field, lines[i] ?? "");
     if (!result.ok) return result;
     Object.assign(content, result.values);
+  }
+  return { ok: true, response: { action: "accept", content } };
+}
+
+/** Parses Feishu Card 2.0 `form_value` submission (keyed by `f_0`, `f_1`, `f_0_custom`, ...). */
+export function parseElicitationFormValues(
+  fields: ElicitationField[],
+  formValue: Record<string, unknown>,
+): ElicitationAnswer {
+  const content: Record<string, FieldValue> = {};
+  for (const [i, field] of fields.entries()) {
+    const raw = formValue[`f_${i}`];
+    const customRaw = field.customFieldKey ? formValue[`f_${i}_custom`] : undefined;
+    const customText = typeof customRaw === "string" ? customRaw.trim() : "";
+
+    if (customText && field.customFieldKey) {
+      content[field.customFieldKey] = customText;
+      continue;
+    }
+
+    if (field.kind === "multi_select") {
+      const list = Array.isArray(raw)
+        ? raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : typeof raw === "string" && raw.trim()
+          ? [raw.trim()]
+          : [];
+      if (list.length === 0) {
+        if (field.required) return { ok: false, error: `「${field.title}」需要至少选择一项` };
+        continue;
+      }
+      content[field.key] = [...new Set(list)];
+      continue;
+    }
+
+    if (field.kind === "boolean") {
+      if (typeof raw === "boolean") {
+        content[field.key] = raw;
+        continue;
+      }
+      const res = parseField(field, typeof raw === "string" ? raw : "");
+      if (!res.ok) return res;
+      Object.assign(content, res.values);
+      continue;
+    }
+
+    if (field.kind === "number") {
+      const asStr = typeof raw === "number" ? String(raw) : typeof raw === "string" ? raw : "";
+      const res = parseField(field, asStr);
+      if (!res.ok) return res;
+      Object.assign(content, res.values);
+      continue;
+    }
+
+    const asStr = typeof raw === "string" ? raw : "";
+    const res = parseField(field, asStr);
+    if (!res.ok) return res;
+    Object.assign(content, res.values);
   }
   return { ok: true, response: { action: "accept", content } };
 }

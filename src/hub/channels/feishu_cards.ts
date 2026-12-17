@@ -3,9 +3,11 @@ import type {
   AttentionCardPayload,
   ChannelCardPayload,
   CloseConfirmCardPayload,
+  DeliverCardPayload,
   DiffCardPayload,
   ElicitationCardPayload,
   ModelsCardPayload,
+  PlanCardPayload,
   ProgressCardPayload,
   ProjectsCardPayload,
   ResultCardPayload,
@@ -43,10 +45,19 @@ function hr(): Record<string, unknown> {
 function button(
   label: string,
   value: Record<string, string>,
-  opts: { type?: "default" | "primary" | "danger"; size?: "small" | "medium"; width?: "default" | "fill"; disabled?: boolean } = {},
+  opts: {
+    name?: string;
+    type?: "default" | "primary" | "danger";
+    size?: "small" | "medium";
+    width?: "default" | "fill";
+    disabled?: boolean;
+    actionType?: "form_submit" | "form_reset";
+  } = {},
 ): Record<string, unknown> {
   return {
     tag: "button",
+    ...(opts.name ? { name: opts.name } : {}),
+    ...(opts.actionType ? { action_type: opts.actionType } : {}),
     text: { tag: "plain_text", content: shorten(label, 40) },
     type: opts.type ?? "default",
     size: opts.size ?? "small",
@@ -122,7 +133,8 @@ function buildTasksCard(card: TasksCardPayload): FeishuCardJson {
   } else {
     for (const item of card.items) {
       const prefix = item.isFocus ? "★ " : "";
-      const left = `${prefix}**#${item.index}** [${shorten(item.workspaceName, 12)}] ${shorten(item.title, 26)}\n<font color='grey'>${statusLabel(item.status)}</font>`;
+      const modeTag = item.mode === "plan" ? " · Plan" : "";
+      const left = `${prefix}**#${item.index}** [${shorten(item.workspaceName, 12)}] ${shorten(item.title, 26)}\n<font color='grey'>${statusLabel(item.status)}${modeTag}</font>`;
       const actions: Record<string, unknown>[] = [];
       if (item.isFocus) {
         actions.push(button("当前", { action: "noop" }, { type: "default", disabled: true }));
@@ -186,11 +198,41 @@ function buildProjectsCard(card: ProjectsCardPayload): FeishuCardJson {
 }
 
 function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
+  const scope = card.scope ?? "lead";
+  const isReviewScope = scope === "review";
   const elements: Record<string, unknown>[] = [];
   const current = card.current;
   const currentLabel = current
     ? `${current.harness} / ${current.model}${current.reasoningEffort ? ` (${current.reasoningEffort})` : ""}`
-    : "自动路由（跟随项目与全局默认）";
+    : isReviewScope
+      ? "自动异构推荐（优先不同 CLI）"
+      : "自动路由（跟随项目与全局默认）";
+
+  // Dual-slot scope selector (Lead vs Review)
+  elements.push(
+    buttonRow([
+      button(
+        "主程模型",
+        { action: "switch_model_scope", scope: "lead", ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
+        { type: !isReviewScope ? "primary" : "default", disabled: !isReviewScope },
+      ),
+      button(
+        "审查模型",
+        { action: "switch_model_scope", scope: "review", ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
+        { type: isReviewScope ? "primary" : "default", disabled: isReviewScope },
+      ),
+    ]),
+  );
+  elements.push(
+    markdown(
+      `<font color='grey'>${
+        isReviewScope
+          ? "审查模型仅用于 /review 与「发起审查」，不会影响主程编码对话。"
+          : "主程模型用于日常对话、/plan 与自动修复。"
+      }</font>`,
+    ),
+  );
+  elements.push(hr());
 
   if (card.items.length === 0) {
     elements.push(markdown("当前没有可用的模型，请在 MGS「全局设置 → CLI 与模型」中检查配置。"));
@@ -209,7 +251,13 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
       elements.push(splitRow(selected ? `★ ${display}` : display, [
         button(
           selected ? "当前" : "选择",
-          { action: "select_model", harness: item.harness, model: item.model, ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
+          {
+            action: "select_model",
+            scope,
+            harness: item.harness,
+            model: item.model,
+            ...(card.nodeId ? { nodeId: card.nodeId } : {}),
+          },
           { type: selected ? "default" : "primary", disabled: selected },
         ),
       ]));
@@ -228,7 +276,7 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
       efforts.slice(0, 5).map((effort) =>
         button(
           effort,
-          { action: "select_effort", effort, ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
+          { action: "select_effort", scope, effort, ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
           { type: activeEffort === effort ? "primary" : "default", disabled: activeEffort === effort },
         ),
       ),
@@ -237,7 +285,11 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
 
   elements.push(hr());
   elements.push(buttonRow([
-    button("恢复自动路由", { action: "reset_model", ...(card.nodeId ? { nodeId: card.nodeId } : {}) }, { type: "default", disabled: !current }),
+    button(
+      isReviewScope ? "恢复自动异构" : "恢复自动路由",
+      { action: "reset_model", scope, ...(card.nodeId ? { nodeId: card.nodeId } : {}) },
+      { type: "default", disabled: !current },
+    ),
   ]));
 
   const subtitlePrefix = card.nodeName ? `[${shorten(card.nodeName, 14)}] ` : "";
@@ -245,18 +297,21 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
     schema: "2.0",
     config: { update_multi: true },
     header: {
-      title: { tag: "plain_text", content: "切换模型" },
+      title: { tag: "plain_text", content: isReviewScope ? "切换审查模型" : "切换主程模型" },
       subtitle: { tag: "plain_text", content: `${subtitlePrefix}当前：${shorten(currentLabel, 44)}` },
-      template: "blue",
+      template: isReviewScope ? "indigo" : "blue",
     },
     body: { elements },
   };
 }
 
 function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
+  const modeLine = card.mode === "plan" ? "**模式**：Plan 只读模式（回复将修订方案，/go 开始实施）" : null;
   const lines = [
     `**状态**：${statusLabel(card.status)}`,
-    card.modelLabel ? `**模型**：${card.modelLabel}` : null,
+    modeLine,
+    card.modelLabel ? `**主程模型**：${card.modelLabel}` : null,
+    card.reviewModelLabel ? `**审查模型**：${card.reviewModelLabel}` : null,
     card.queuedCount > 0 ? `**排队**：${card.queuedCount} 条` : null,
     card.pendingElicitations > 0 ? `**等待回答**：${card.pendingElicitations} 个问题` : null,
     card.preview ? `\n**最近回复**\n${card.preview}` : null,
@@ -266,18 +321,27 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
   if (card.isRunning) {
     actions.push(button("停止运行", { action: "stop_task", taskId: card.taskId, projectId: card.projectId, origin: "status" }, { type: "danger" }));
   }
+  if (card.hasPlan) {
+    actions.push(button("查看方案", { action: "open_plan", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+  }
+  if (!card.isGeneral && card.status !== "closed") {
+    actions.push(button("查看 Diff", { action: "open_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+    actions.push(button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+  }
   if (card.isFocus) {
     actions.push(button("解除当前任务", { action: "end_focus", taskId: card.taskId }, { type: "default" }));
   } else if (card.status !== "closed") {
     actions.push(button("设为当前任务", { action: "use_task", taskId: card.taskId, projectId: card.projectId, origin: "status" }, { type: "primary" }));
   }
-  actions.push(button("切换模型", { action: "open_models" }, { type: "default" }));
-  actions.push(button("刷新", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+  actions.push(button("切换模型", { action: "open_models", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }));
+  actions.push(button("刷新", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId, origin: "status" }, { type: "default" }));
   if (card.openUrl) {
     actions.push(linkButton("在 MGS 打开", card.openUrl));
   }
   elements.push(hr());
-  elements.push(buttonRow(actions));
+  for (let i = 0; i < actions.length; i += 4) {
+    elements.push(buttonRow(actions.slice(i, i + 4)));
+  }
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   return {
     schema: "2.0",
@@ -285,7 +349,15 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
     header: {
       title: { tag: "plain_text", content: card.heading ?? "任务状态" },
       subtitle: { tag: "plain_text", content: subtitle },
-      template: card.isRunning ? "wathet" : card.status === "checks_failed" ? "red" : card.status === "ready_to_deliver" ? "green" : "blue",
+      template: card.isRunning
+        ? "wathet"
+        : card.mode === "plan"
+          ? "purple"
+          : card.status === "checks_failed"
+            ? "red"
+            : card.status === "ready_to_deliver"
+              ? "green"
+              : "blue",
     },
     body: { elements },
   };
@@ -299,6 +371,114 @@ function canRenderOptionButtons(fields: ElicitationField[]): ElicitationField | 
     return field;
   }
   return null;
+}
+
+function canRenderFormElicitation(fields: ElicitationField[]): boolean {
+  if (fields.length === 0 || fields.length > 6) return false;
+  return true;
+}
+
+function buildElicitationFormElements(card: ElicitationCardPayload): Record<string, unknown>[] {
+  const { item } = card;
+  const formElements: Record<string, unknown>[] = [];
+  const multi = item.fields.length > 1;
+
+  item.fields.forEach((field, i) => {
+    const label = multi ? `**${i + 1}) ${field.title}**${field.required ? "" : "（可选）"}` : `**${field.title}**`;
+    formElements.push(markdown(label));
+    if (field.description) {
+      formElements.push(markdown(`<font color='grey'>${shorten(field.description, 200)}</font>`));
+    }
+    const fieldName = `f_${i}`;
+    if (field.kind === "boolean") {
+      formElements.push({
+        tag: "select_static",
+        name: fieldName,
+        placeholder: { tag: "plain_text", content: "请选择 是 / 否" },
+        width: "fill",
+        options: [
+          { text: { tag: "plain_text", content: "是" }, value: "true" },
+          { text: { tag: "plain_text", content: "否" }, value: "false" },
+        ],
+      });
+    } else if (field.kind === "single_select" && (field.options?.length ?? 0) > 0) {
+      formElements.push({
+        tag: "select_static",
+        name: fieldName,
+        placeholder: { tag: "plain_text", content: shorten(`选择${field.title}`, 28) },
+        width: "fill",
+        options: (field.options ?? []).map((opt) => ({
+          text: {
+            tag: "plain_text",
+            content: shorten(opt.description ? `${opt.label} — ${opt.description}` : opt.label, 60),
+          },
+          value: opt.value,
+        })),
+      });
+      if (field.customFieldKey) {
+        formElements.push({
+          tag: "input",
+          name: `${fieldName}_custom`,
+          placeholder: { tag: "plain_text", content: "或在此输入自定义答案（可选）" },
+          width: "fill",
+        });
+      }
+    } else if (field.kind === "multi_select" && (field.options?.length ?? 0) > 0) {
+      formElements.push({
+        tag: "multi_select_static",
+        name: fieldName,
+        placeholder: { tag: "plain_text", content: shorten(`可多选：${field.title}`, 28) },
+        width: "fill",
+        options: (field.options ?? []).map((opt) => ({
+          text: {
+            tag: "plain_text",
+            content: shorten(opt.description ? `${opt.label} — ${opt.description}` : opt.label, 60),
+          },
+          value: opt.value,
+        })),
+      });
+      if (field.customFieldKey) {
+        formElements.push({
+          tag: "input",
+          name: `${fieldName}_custom`,
+          placeholder: { tag: "plain_text", content: "或在此输入自定义答案（可选）" },
+          width: "fill",
+        });
+      }
+    } else {
+      formElements.push({
+        tag: "input",
+        name: fieldName,
+        placeholder: {
+          tag: "plain_text",
+          content: field.kind === "number" ? (field.integer ? "请输入整数" : "请输入数字") : "请输入回答",
+        },
+        width: "fill",
+      });
+    }
+  });
+
+  formElements.push(
+    button(
+      "提交回答",
+      {
+        action: "submit_elicitation_form",
+        projectId: card.projectId,
+        taskId: card.taskId,
+        runId: item.runId,
+        elicitationId: item.elicitationId,
+      },
+      { name: "submit_elicitation_btn", type: "primary", width: "fill", actionType: "form_submit" },
+    ),
+  );
+
+  return [
+    {
+      tag: "form",
+      name: "elicitation_form",
+      elements: formElements,
+    },
+  ];
 }
 
 function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
@@ -390,11 +570,25 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
         ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
       ]));
       if (buttonField.customFieldKey) {
-        elements.push(markdown("<font color='grey'>如需自定义回答，可直接「引用本卡片」输入文本。</font>"));
+        elements.push(markdown("<font color='grey'>如需自定义回答，可直接发送文字消息（无需长按引用）。</font>"));
       }
     }
+  } else if (canRenderFormElicitation(item.fields)) {
+    elements.push(hr());
+    elements.push(...buildElicitationFormElements(card));
+    elements.push(buttonRow([
+      button("放弃回答", {
+        action: "cancel_elicitation",
+        projectId: card.projectId,
+        taskId: card.taskId,
+        runId: item.runId,
+        elicitationId: item.elicitationId,
+      }, { type: "default" }),
+      ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
+    ]));
+    elements.push(markdown("<font color='grey'>也可直接发送文字回答（多题按行分隔，无需长按引用）。</font>"));
   } else {
-    // Multi-field / multi-select / text / number: list fields clearly and support quote reply + cancel button.
+    // Fallback for >6 fields: list fields clearly and support direct or quote reply + cancel button.
     const lines: string[] = [];
     const multi = item.fields.length > 1;
     item.fields.forEach((field, i) => {
@@ -405,7 +599,7 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
       }
       lines.push("");
     });
-    lines.push(multi ? "请「引用本卡片」回复，每行依次回答一个问题。" : "请「引用本卡片」直接回复答案。");
+    lines.push(multi ? "请直接回复答案（每行依次回答一题），或引用本卡片回复。" : "请直接回复答案，或引用本卡片回复。");
     elements.push(markdown(lines.join("\n").trim()));
     elements.push(hr());
     elements.push(buttonRow([
@@ -434,16 +628,31 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
 
 function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
   const elements: Record<string, unknown>[] = [];
-  if (card.body) elements.push(markdown(truncateBody(card.body, 1500)));
+  if (card.body) elements.push(markdown(truncateBody(card.body, 1800)));
   elements.push(hr());
-  const actions: Record<string, unknown>[] = [
-    card.isFocus
-      ? button("已是当前任务", { action: "noop" }, { type: "default", disabled: true })
-      : button("切换到此任务", { action: "use_task", taskId: card.taskId, projectId: card.projectId, origin: "attention" }, { type: "primary" }),
-    button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
-  ];
+  const actions: Record<string, unknown>[] = [];
+  if (card.kind === "ready_to_deliver" && !card.isGeneral) {
+    actions.push(
+      button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      button("查看 Diff", { action: "open_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      button("发起审查", { action: "trigger_review", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+    if (!card.isFocus) {
+      actions.push(button("切换到此任务", { action: "use_task", taskId: card.taskId, projectId: card.projectId, origin: "attention" }, { type: "default" }));
+    }
+  } else {
+    actions.push(
+      card.isFocus
+        ? button("已是当前任务", { action: "noop" }, { type: "default", disabled: true })
+        : button("切换到此任务", { action: "use_task", taskId: card.taskId, projectId: card.projectId, origin: "attention" }, { type: "primary" }),
+      button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+  }
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
-  elements.push(buttonRow(actions));
+  elements.push(buttonRow(actions.slice(0, 4)));
+  if (actions.length > 4) {
+    elements.push(buttonRow(actions.slice(4)));
+  }
   const template = card.kind === "ready_to_deliver" || card.kind === "pr_ready"
     ? "green"
     : card.kind === "review_block" || card.kind === "pr_failed"
@@ -462,12 +671,40 @@ function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
 }
 
 function buildResultCard(card: ResultCardPayload): FeishuCardJson {
-  const template = card.status === "succeeded" ? "green" : card.status === "failed" ? "red" : "grey";
+  const isReview = card.action === "review";
+  const isPlan = card.action === "plan" || card.mode === "plan";
+  let template: string;
+  let title: string;
+  if (card.status === "failed") {
+    template = "red";
+    title = isReview ? "代码审查失败" : "运行失败";
+  } else if (card.status === "cancelled") {
+    template = "grey";
+    title = "运行已停止";
+  } else if (isReview) {
+    if (card.reviewVerdict === "pass") {
+      template = "green";
+      title = "代码审查通过";
+    } else if (card.reviewVerdict === "block") {
+      template = "red";
+      title = card.reviewFindingsCount ? `代码审查：阻塞项（${card.reviewFindingsCount} 条）` : "代码审查：发现阻塞项";
+    } else {
+      template = "orange";
+      title = card.reviewFindingsCount ? `代码审查：关注项（${card.reviewFindingsCount} 条）` : "代码审查：发现关注项";
+    }
+  } else if (isPlan) {
+    template = "purple";
+    title = "方案讨论 · Plan 只读模式";
+  } else {
+    template = "green";
+    title = "回复完成";
+  }
+
   const subtitle = [
     `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 24)}${card.index ? ` #${card.index}` : ""}`,
     card.modelLabel ? shorten(card.modelLabel, 24) : null,
   ].filter(Boolean).join(" · ");
-  const title = card.status === "succeeded" ? "回复完成" : card.status === "failed" ? "运行失败" : "运行已停止";
+
   const elements: Record<string, unknown>[] = [markdown(truncateBody(card.body))];
   for (const image of card.images ?? []) {
     elements.push({
@@ -478,13 +715,54 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
       preview: true,
     });
   }
-  const actions: Record<string, unknown>[] = [
-    button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
-    button("切换模型", { action: "open_models" }, { type: "default" }),
-    button("新会话", { action: "new_chat" }, { type: "default" }),
-  ];
+
+  if (isPlan && card.status === "succeeded") {
+    elements.push(markdown("<font color='grey'>当前处于 Plan 只读模式：直接回复继续讨论方案；发送 /go 或点「退出 Plan」可切回编码模式。</font>"));
+  }
+
+  const actions: Record<string, unknown>[] = [];
+  if (isReview && card.status === "succeeded") {
+    if (card.reviewVerdict === "concern" || card.reviewVerdict === "block") {
+      actions.push(
+        button("让主程修复", { action: "fix_review", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+        button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+        button("再次审查", { action: "trigger_review", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+        button("切换审查模型", { action: "open_models", scope: "review", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+      );
+    } else {
+      actions.push(
+        button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+        button("查看 Diff", { action: "open_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+        button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      );
+    }
+  } else if (isPlan && card.status === "succeeded") {
+    actions.push(
+      button("退出 Plan", { action: "exit_plan_mode", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+      button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+  } else if (card.status === "succeeded" && !card.isGeneral && card.hasChanges) {
+    actions.push(
+      button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      button("发起审查", { action: "trigger_review", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      button("查看 Diff", { action: "open_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+    );
+  } else {
+    actions.push(
+      button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+      button("新会话", { action: "new_chat" }, { type: "default" }),
+    );
+  }
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
-  elements.push(hr(), buttonRow(actions));
+
+  elements.push(hr());
+  for (let i = 0; i < actions.length; i += 4) {
+    elements.push(buttonRow(actions.slice(i, i + 4)));
+  }
+
   return {
     schema: "2.0",
     config: { update_multi: true },
@@ -497,10 +775,293 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
   };
 }
 
+function buildPlanCard(card: PlanCardPayload): FeishuCardJson {
+  const isPlanMode = card.mode === "plan";
+  const elements: Record<string, unknown>[] = [];
+  if (card.note?.trim()) {
+    elements.push(markdown(`<font color='grey'>${shorten(card.note.trim(), 400)}</font>`));
+    elements.push(hr());
+  }
+  if (card.outline && card.outline.length > 0 && card.truncated) {
+    elements.push(markdown(`**方案目录**\n${card.outline.join("\n")}`));
+    elements.push(hr());
+  }
+  elements.push(markdown(card.body.trim() || "当前暂无 `plan.md` 方案内容。"));
+  if (card.truncated) {
+    elements.push(
+      markdown(
+        `<font color='grey'>方案全文共约 ${card.totalChars ?? card.body.length} 字，以上为前段预览，可点下方「分段查看全文」阅读完整方案。</font>`,
+      ),
+    );
+  }
+  if (isPlanMode) {
+    elements.push(
+      markdown(
+        "<font color='grey'>当前处于 Plan 只读模式：直接回复修改意见可继续完善方案；确认后点击「批准并开始实施」或发送 /go。</font>",
+      ),
+    );
+  }
+
+  const actions: Record<string, unknown>[] = [];
+  if (!card.isGeneral && card.hasPlan) {
+    actions.push(
+      button("批准并开始实施", { action: "approve_plan", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+    );
+  }
+  if (card.truncated) {
+    actions.push(
+      button("分段查看全文", { action: "read_full_plan", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+  }
+  if (isPlanMode) {
+    actions.push(
+      button("退出 Plan", { action: "exit_plan_mode", taskId: card.taskId, projectId: card.projectId, origin: "plan" }, { type: "default" }),
+    );
+  } else {
+    actions.push(
+      button("进入 Plan", { action: "enter_plan_mode", taskId: card.taskId, projectId: card.projectId, origin: "plan" }, { type: "default" }),
+    );
+  }
+  actions.push(
+    button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+  );
+  if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+
+  elements.push(hr());
+  for (let i = 0; i < actions.length; i += 4) {
+    elements.push(buttonRow(actions.slice(i, i + 4)));
+  }
+
+  const subtitle = [
+    `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 24)}${card.index ? ` #${card.index}` : ""}`,
+    card.modelLabel ? shorten(card.modelLabel, 22) : null,
+  ].filter(Boolean).join(" · ");
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: {
+        tag: "plain_text",
+        content: card.heading ?? (isPlanMode ? "技术方案 · Plan 只读模式" : "当前技术方案"),
+      },
+      subtitle: { tag: "plain_text", content: subtitle },
+      template: isPlanMode ? "purple" : "blue",
+    },
+    body: { elements },
+  };
+}
+
+function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
+  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  const elements: Record<string, unknown>[] = [];
+
+  const summaryLines = [
+    card.branch ? `**分支**：\`${card.branch}\`${card.baseBranch ? ` → \`${card.baseBranch}\`` : ""}` : null,
+    `**变更**：${card.filesChanged} 个文件 · <font color='green'>+${card.additions}</font> <font color='red'>-${card.deletions}</font>`,
+    card.remoteRepo ? `**远端仓库**：${card.remoteProvider === "gitee" ? "Gitee" : "GitHub"} · \`${card.remoteRepo}\`` : null,
+    card.checksSummary ? `**检查**：${card.checksSummary}` : null,
+    card.reviewSummary ? `**审查**：${card.reviewSummary}` : null,
+    (card.behindCommits ?? 0) > 0
+      ? `<font color='orange'>⚠️ 主干已新增 ${card.behindCommits} 个提交，建议先同步主干再合入。</font>`
+      : null,
+  ].filter(Boolean);
+  if (summaryLines.length > 0) {
+    elements.push(markdown(summaryLines.join("\n")));
+  }
+
+  if (card.phase === "confirm") {
+    if (card.naturalIntentHint) {
+      elements.push(markdown(`<font color='grey'>${card.naturalIntentHint}</font>`));
+    }
+    elements.push(hr());
+
+    const submitButtons: Record<string, unknown>[] = [];
+    const preferPr = card.mode === "pr" && Boolean(card.remoteProvider);
+    if (card.hasOriginRemote) {
+      submitButtons.push(
+        button(
+          "合入并推送 origin",
+          { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "true" },
+          { name: "btn_merge_push", type: preferPr ? "default" : "primary", actionType: "form_submit" },
+        ),
+        button(
+          "仅合入主干",
+          { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "false" },
+          { name: "btn_merge_local", type: "default", actionType: "form_submit" },
+        ),
+      );
+    } else {
+      submitButtons.push(
+        button(
+          "确认合入主干",
+          { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "false" },
+          { name: "btn_merge_local", type: preferPr ? "default" : "primary", actionType: "form_submit" },
+        ),
+      );
+    }
+    if (card.remoteProvider) {
+      const prLabel = card.existingPr?.state === "open" ? `更新 PR #${card.existingPr.number}` : "推送并创建 PR";
+      submitButtons.push(
+        button(
+          prLabel,
+          { action: "deliver_pr", taskId: card.taskId, projectId: card.projectId },
+          { name: "btn_pr", type: preferPr ? "primary" : "default", actionType: "form_submit" },
+        ),
+      );
+    }
+
+    elements.push({
+      tag: "form",
+      name: "deliver_form",
+      elements: [
+        markdown(`**提交信息**${card.suggestedByAi ? " <font color='grey'>(AI 已生成)</font>" : ""}`),
+        {
+          tag: "input",
+          name: "commitMessage",
+          default_value: card.commitMessage,
+          placeholder: { tag: "plain_text", content: "输入提交标题（留空则使用默认标题）" },
+          width: "fill",
+        },
+        buttonRow(submitButtons),
+      ],
+    });
+
+    const auxButtons: Record<string, unknown>[] = [
+      button(
+        card.suggestedByAi ? "重新生成提交信息" : "AI 生成提交信息",
+        { action: "deliver_suggest", taskId: card.taskId, projectId: card.projectId, mode: card.mode },
+        { type: "default" },
+      ),
+    ];
+    if ((card.behindCommits ?? 0) > 0) {
+      auxButtons.push(
+        button("先同步主干", { action: "deliver_sync_main", taskId: card.taskId, projectId: card.projectId, mode: card.mode }, { type: "default" }),
+      );
+    }
+    if (card.existingPr) {
+      auxButtons.push(
+        button("同步 PR 状态", { action: "deliver_sync_pr", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+        linkButton(`查看 PR #${card.existingPr.number}`, card.existingPr.url),
+      );
+    }
+    if (card.escapeToken) {
+      auxButtons.push(
+        button("仍作为对话发给 AI", { action: "deliver_escape_chat", taskId: card.taskId, projectId: card.projectId, token: card.escapeToken }, { type: "default" }),
+      );
+    }
+    auxButtons.push(
+      button("取消", { action: "deliver_cancel", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+    if (card.openUrl) auxButtons.push(linkButton("在 MGS 打开", card.openUrl));
+
+    elements.push(hr());
+    for (let i = 0; i < auxButtons.length; i += 4) {
+      elements.push(buttonRow(auxButtons.slice(i, i + 4)));
+    }
+
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: preferPr ? "确认交付 · 创建/更新 PR" : "确认交付任务" },
+        subtitle: { tag: "plain_text", content: subtitle },
+        template: "blue",
+      },
+      body: { elements },
+    };
+  }
+
+  elements.push(hr());
+  elements.push(markdown(card.statusMessage || "交付状态已更新"));
+
+  const postActions: Record<string, unknown>[] = [];
+  if (card.phase === "succeeded") {
+    if (card.canPushAfterMerge) {
+      postActions.push(
+        button("推送到 origin", { action: "deliver_push_retry", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      );
+    }
+    if (card.prUrl) {
+      postActions.push(linkButton("查看 PR", card.prUrl, { type: "primary" }));
+      if (card.canSyncPr !== false) {
+        postActions.push(button("同步 PR 状态", { action: "deliver_sync_pr", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+      }
+    }
+  } else if (card.phase === "partial_push_failed") {
+    postActions.push(
+      button("重试推送 origin", { action: "deliver_push_retry", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+    );
+  } else if (card.phase === "failed") {
+    if (card.conflictDetected) {
+      postActions.push(
+        button("先同步主干", { action: "deliver_sync_main", taskId: card.taskId, projectId: card.projectId, mode: card.mode }, { type: "primary" }),
+        button("让 AI 解决冲突", { action: "deliver_resolve_conflict", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      );
+    }
+    postActions.push(
+      button("重新打开交付卡", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+  }
+  if (card.openUrl && card.phase !== "submitting") {
+    postActions.push(linkButton("在 MGS 打开", card.openUrl));
+  }
+  if (postActions.length > 0) {
+    elements.push(hr(), buttonRow(postActions.slice(0, 4)));
+  }
+
+  const headerMap: Record<DeliverCardPayload["phase"], { title: string; template: string }> = {
+    confirm: { title: "确认交付任务", template: "blue" },
+    submitting: { title: "正在执行交付…", template: "wathet" },
+    succeeded: { title: "交付已完成", template: "green" },
+    partial_push_failed: { title: "已合入本地主干（推送失败）", template: "orange" },
+    failed: { title: "交付未完成", template: "red" },
+    cancelled: { title: "已取消交付", template: "grey" },
+  };
+  const header = headerMap[card.phase];
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: header.title },
+      subtitle: { tag: "plain_text", content: subtitle },
+      template: header.template,
+    },
+    body: { elements },
+  };
+}
+
 function buildProgressCard(card: ProgressCardPayload): FeishuCardJson {
   const isRunning = card.phase === "running";
-  const template = isRunning ? "wathet" : card.phase === "succeeded" ? "green" : card.phase === "failed" ? "red" : "grey";
-  const title = isRunning ? "正在处理" : card.phase === "succeeded" ? "本轮已结束" : card.phase === "failed" ? "运行失败" : "运行已停止";
+  const isChecks = card.kind === "checks";
+  const isPlan = card.mode === "plan";
+  const template = isRunning
+    ? isPlan
+      ? "purple"
+      : "wathet"
+    : card.phase === "succeeded"
+      ? "green"
+      : card.phase === "failed"
+        ? "red"
+        : "grey";
+  const title = isChecks
+    ? isRunning
+      ? "正在自动检查"
+      : card.phase === "succeeded"
+        ? "自动检查已通过"
+        : card.phase === "failed"
+          ? "自动检查未通过"
+          : "自动检查已停止"
+    : isRunning
+      ? isPlan
+        ? "正在规划 · Plan 只读模式"
+        : "正在处理"
+      : card.phase === "succeeded"
+        ? "本轮已结束"
+        : card.phase === "failed"
+          ? "运行失败"
+          : "运行已停止";
   const metaParts = [
     typeof card.toolCount === "number" && card.toolCount > 0 ? `工具调用 ${card.toolCount} 次` : null,
     typeof card.elapsedSec === "number" && card.elapsedSec > 0 ? `耗时 ${card.elapsedSec}s` : null,
@@ -552,12 +1113,22 @@ function buildDiffCard(card: DiffCardPayload): FeishuCardJson {
     }
     elements.push(hr(), markdown(fileLines.join("\n")));
   }
-  const actions: Record<string, unknown>[] = [
+  const actions: Record<string, unknown>[] = [];
+  if (card.filesChanged > 0) {
+    actions.push(
+      button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      button("发起审查", { action: "trigger_review", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+    );
+  }
+  actions.push(
     button("刷新 Diff", { action: "refresh_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
-    button("查看状态", { action: "refresh_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
-  ];
+    button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+  );
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
-  elements.push(hr(), buttonRow(actions));
+  elements.push(hr());
+  for (let i = 0; i < actions.length; i += 4) {
+    elements.push(buttonRow(actions.slice(i, i + 4)));
+  }
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   return {
     schema: "2.0",
@@ -613,6 +1184,10 @@ export function renderFeishuCard(card: ChannelCardPayload): FeishuCardJson {
       return buildAttentionCard(card);
     case "result":
       return buildResultCard(card);
+    case "plan":
+      return buildPlanCard(card);
+    case "deliver":
+      return buildDeliverCard(card);
     case "progress":
       return buildProgressCard(card);
     case "diff":

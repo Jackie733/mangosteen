@@ -1,9 +1,11 @@
 /**
  * Pure parsing of inbound channel text into an intent. No I/O here, so the
- * routing table in docs/feishu design can be unit-tested directly.
+ * routing table can be unit-tested directly.
  */
 
-export type CoreAgentSlashCommand = "plan" | "review" | "check" | "compact";
+export type CoreAgentSlashCommand = "review" | "check" | "compact";
+
+export type ModelSlotScope = "lead" | "review";
 
 export type ChannelIntent =
   | { type: "help" }
@@ -16,8 +18,14 @@ export type ChannelIntent =
   | { type: "use"; target: string }
   | { type: "status"; target: string | null }
   | { type: "stop"; target: string | null }
-  | { type: "model"; target: string | null }
+  | { type: "model"; scope: ModelSlotScope; target: string | null }
   | { type: "diff"; target: string | null }
+  | { type: "deliver"; target: string | null; mode: "merge" | "pr" }
+  | { type: "sync"; target: string | null }
+  | { type: "push"; target: string | null }
+  | { type: "plan"; subcommand: "show" | "prompt"; args: string; rawText: string }
+  | { type: "go"; text: string }
+  | { type: "auto" }
   | { type: "close"; target: string | null; force?: boolean }
   | { type: "agent_slash"; command: CoreAgentSlashCommand; text: string }
   | { type: "unknown_command"; command: string; args: string; rawText: string }
@@ -34,12 +42,16 @@ export const CHANNEL_HELP = [
   "/end · 结束当前任务（不关闭，只解除绑定）",
   "/status [编号] · 任务状态",
   "/diff [编号] · 查看代码变更摘要",
+  "/deliver [编号] · 交付任务（合入主干 / 合入并推送 / 创建 PR）",
+  "/pr [编号] · 创建、更新或查看 PR 状态",
+  "/sync [编号] · 同步最新主干到当前沙箱",
+  "/push [编号] · 将已合入的本地主干推送到远端",
   "/close [编号] · 关闭任务（有未合并改动时弹出确认）",
   "/stop [编号] · 停止运行",
-  "/model [编号|名称|auto] · 查看或切换当前设备节点的模型",
+  "/model [review] [编号|名称|auto] · 查看或切换主程 / 审查模型",
   "/projects · 项目列表（可点按钮选定新建任务的项目）",
   "",
-  "工程指令（直接透传给当前任务）：/plan [需求] · /review · /check · /compact [重点] · /<技能名>",
+  "规划与工程指令：/plan [需求|show] · /go [补充]（批准方案并实施）· /auto（退出 Plan）· /review · /check · /compact · /<技能名>",
 ].join("\n");
 
 export function parseChannelText(input: string): ChannelIntent {
@@ -84,18 +96,44 @@ export function parseChannelText(input: string): ChannelIntent {
       return { type: "stop", target: optionalTarget };
     case "model":
     case "models":
-    case "m":
-      return { type: "model", target: args || null };
+    case "m": {
+      if (/^(review|reviewer|审查)$/i.test(first)) {
+        const rest = dropFirstToken(args);
+        return { type: "model", scope: "review", target: rest || null };
+      }
+      return { type: "model", scope: "lead", target: args || null };
+    }
     case "diff":
     case "d":
       return { type: "diff", target: optionalTarget };
+    case "deliver":
+    case "merge":
+      return { type: "deliver", target: optionalTarget, mode: "merge" };
+    case "pr":
+      return { type: "deliver", target: optionalTarget, mode: "pr" };
+    case "sync":
+      return { type: "sync", target: optionalTarget };
+    case "push":
+      return { type: "push", target: optionalTarget };
+    case "plan": {
+      if (/^(show|view|查看)$/i.test(args)) {
+        return { type: "plan", subcommand: "show", args: "", rawText: text };
+      }
+      return { type: "plan", subcommand: "prompt", args, rawText: text };
+    }
+    case "go":
+    case "exec":
+    case "implement":
+    case "run":
+      return { type: "go", text: args };
+    case "auto":
+      return { type: "auto" };
     case "close": {
       const tokens = args ? args.split(/\s+/).filter(Boolean) : [];
       const force = tokens.some((tok) => /^(--force|-f|force|强制)$/i.test(tok));
       const target = tokens.find((tok) => !/^(--force|-f|force|强制)$/i.test(tok)) ?? null;
       return { type: "close", target, ...(force ? { force: true } : {}) };
     }
-    case "plan":
     case "review":
     case "check":
     case "compact":

@@ -232,6 +232,7 @@ export function toTaskIndexEntry(
     id: state.id,
     title: state.title,
     status: state.status,
+    mode: state.mode,
     tier: state.tier,
     branch: state.worktree.branch,
     worktreePath: state.worktree.path,
@@ -305,6 +306,7 @@ function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
     a.id === b.id &&
     a.title === b.title &&
     a.status === b.status &&
+    a.mode === b.mode &&
     a.tier === b.tier &&
     a.branch === b.branch &&
     a.worktreePath === b.worktreePath &&

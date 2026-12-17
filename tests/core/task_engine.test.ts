@@ -9,6 +9,7 @@ import {
   closeTask,
   commitTaskWipCheckpoint,
   createTask,
+  createTaskPr,
   createTaskWorktree,
   dequeueTurn,
   discoverProjectSkills,
@@ -23,6 +24,7 @@ import {
   listTasks,
   listTaskWipCheckpoints,
   mergeTaskToMain,
+  pushTaskDeliveryToRemote,
   recycleIdleCleanWorktrees,
   recordTaskReview,
   rollbackTaskToWipCheckpoint,
@@ -571,5 +573,166 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     expect(missingDiff.observation.files).toEqual([]);
     expect(missingDiff.observation.diff).toBe("");
     expect(missingDiff.diffStats).toEqual({ additions: 0, deletions: 0, filesChanged: 0 });
+  });
+
+  test("mergeTaskToMain supports optional non-force push and pushTaskDeliveryToRemote retries partial failures", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    const bareRemote = path.join(path.dirname(repoRoot), "origin.git");
+    execFileSync("git", ["init", "--bare", bareRemote], { stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", bareRemote], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoRoot, stdio: "ignore" });
+
+    await initProject(repoRoot, { name: "PushRepo" });
+
+    // 1. Happy path: mergeTaskToMain({ push: true }) lands locally and pushes main to origin.
+    const t1 = await createTask(repoRoot, { title: "Feat push ok" });
+    const wt1 = await createTaskWorktree(repoRoot, t1.id);
+    fs.writeFileSync(path.join(wt1.path!, "pushed.ts"), "export const pushed = true;\n", "utf8");
+
+    const diff1 = await getTaskDiff(repoRoot, t1.id);
+    expect(diff1.hasOriginRemote).toBe(true);
+
+    const merged1 = await mergeTaskToMain(repoRoot, t1.id, { commitMessage: "feat: push ok", push: true });
+    expect(merged1.delivery.pushedToRemote).toBe(true);
+    expect(merged1.delivery.pushRemote).toBe("origin");
+    expect(merged1.delivery.pushError).toBeNull();
+    const remoteHead1 = execFileSync("git", ["--git-dir", bareRemote, "rev-parse", "refs/heads/main"], {
+      encoding: "utf8",
+    }).trim();
+    expect(merged1.delivery.commitHash).toBeTruthy();
+    expect(remoteHead1).toBe(merged1.delivery.commitHash!);
+
+    // 2. Partial failure: remote is temporarily unreachable -> local merge stays landed, retry push succeeds.
+    const t2 = await createTask(repoRoot, { title: "Feat retry push" });
+    const wt2 = await createTaskWorktree(repoRoot, t2.id);
+    fs.writeFileSync(path.join(wt2.path!, "retry.ts"), "export const retry = 1;\n", "utf8");
+
+    const brokenRemote = path.join(path.dirname(repoRoot), "missing-origin.git");
+    execFileSync("git", ["remote", "set-url", "origin", brokenRemote], { cwd: repoRoot, stdio: "ignore" });
+
+    const merged2 = await mergeTaskToMain(repoRoot, t2.id, { commitMessage: "feat: retry push", push: true });
+    expect(merged2.delivery.mode).toBe("local_merge");
+    expect(merged2.delivery.pushedToRemote).toBe(false);
+    expect(Boolean(merged2.delivery.pushError)).toBe(true);
+    // Local main MUST still have the landed commit (never rolled back on push failure).
+    const localHead2 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
+    expect(merged2.delivery.commitHash).toBeTruthy();
+    expect(localHead2).toBe(merged2.delivery.commitHash!);
+    expect(getTask(repoRoot, t2.id).state.status).toBe("closed");
+
+    // Restore remote and retry via pushTaskDeliveryToRemote.
+    execFileSync("git", ["remote", "set-url", "origin", bareRemote], { cwd: repoRoot, stdio: "ignore" });
+    const retried = await pushTaskDeliveryToRemote(repoRoot, t2.id);
+    expect(retried.delivery.pushedToRemote).toBe(true);
+    expect(retried.delivery.pushError).toBeNull();
+    const remoteHead2 = execFileSync("git", ["--git-dir", bareRemote, "rev-parse", "refs/heads/main"], {
+      encoding: "utf8",
+    }).trim();
+    expect(remoteHead2).toBe(merged2.delivery.commitHash!);
+  });
+
+  test("buildReviewPrompt omits previous-findings recheck instruction on first review and includes it on follow-up", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { name: "ReviewPromptRepo" });
+    const task = await createTask(repoRoot, { initialPrompt: "Add theme support" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+
+    const firstPrompt = buildReviewPrompt({
+      projectRoot: repoRoot,
+      codeRoot: wt.path!,
+      task: getTask(repoRoot, task.id).state,
+      diffText: "+const a = 1;",
+      changedFiles: ["a.ts"],
+      baselineHead: wt.baseHead,
+      codeTreeHash: "hash-1",
+    });
+    expect(firstPrompt).not.toContain("Recheck previous findings");
+
+    await recordTaskReview(repoRoot, task.id, {
+      id: "rev-1",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      verdict: "concern",
+      summary: "Found 1 bug",
+      markdown: "Found 1 bug",
+      findings: [{ id: "F-1", severity: "medium", title: "Stale storage sync", detail: "Detail" }],
+      reviewedCodeTreeHash: "hash-1",
+      reviewedAt: Date.now(),
+    });
+
+    const secondPrompt = buildReviewPrompt({
+      projectRoot: repoRoot,
+      codeRoot: wt.path!,
+      task: getTask(repoRoot, task.id).state,
+      diffText: "+const a = 2;",
+      changedFiles: ["a.ts"],
+      baselineHead: wt.baseHead,
+      codeTreeHash: "hash-2",
+    });
+    expect(secondPrompt).toContain("Recheck previous findings");
+    expect(secondPrompt).toContain("Stale storage sync");
+  });
+
+  test("rejects option-injection or URL remote names and preserves existing PR body when prBody is omitted on update", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    const bareRemote = path.join(path.dirname(repoRoot), "origin.git");
+    execFileSync("git", ["init", "--bare", bareRemote], { stdio: "ignore" });
+    execFileSync("git", ["remote", "add", "origin", bareRemote], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["push", "-u", "origin", "main"], { cwd: repoRoot, stdio: "ignore" });
+    await initProject(repoRoot, { name: "HardenedDeliveryRepo" });
+    await updateProjectConfig(repoRoot, { github: { repo: "acme/mangosteen", defaultBaseBranch: "main" } });
+
+    const task = await createTask(repoRoot, { title: "Harden delivery" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+    fs.writeFileSync(path.join(wt.path!, "secure.ts"), "export const secure = true;\n", "utf8");
+
+    // 1. Reject CLI flag injection, URLs, and filesystem paths in remote name BEFORE touching worktree.
+    for (const badRemote of ["--force", "--receive-pack=/bin/sh", "/tmp/evil.git", "https://evil.example/r.git", "git@github.com:a/b.git"]) {
+      await expect(mergeTaskToMain(repoRoot, task.id, { push: true, remote: badRemote })).rejects.toThrow("非法的 Git 远程仓库名称");
+    }
+    expect(getTask(repoRoot, task.id).state.status).toBe("open");
+
+    // 2. createTaskPr generates structured fallback PR body on creation, then omits --body-file on update when prBody is undefined.
+    const ghCalls: Array<{ args: string[]; stdin?: string }> = [];
+    let openPrExists = false;
+    const githubDeps = {
+      resolveGhBin: () => "/usr/bin/gh",
+      runGh: async (_bin: string, args: string[], opts: { cwd: string; stdin?: string }) => {
+        ghCalls.push({ args, stdin: opts.stdin });
+        if (args[0] === "pr" && args[1] === "list") {
+          return {
+            code: 0,
+            stdout: openPrExists
+              ? JSON.stringify([{ number: 42, url: "https://github.com/acme/mangosteen/pull/42", title: "Old Title", state: "OPEN", headRefName: wt.branch, baseRefName: "main" }])
+              : "[]",
+            stderr: "",
+          };
+        }
+        if (args[0] === "pr" && args[1] === "create") {
+          openPrExists = true;
+          return { code: 0, stdout: "https://github.com/acme/mangosteen/pull/42\n", stderr: "" };
+        }
+        if (args[0] === "pr" && args[1] === "edit") {
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    await createTaskPr(repoRoot, task.id, { commitMessage: "feat: initial pr", githubDeps });
+    const createCall = ghCalls.find((c) => c.args[1] === "create")!;
+    expect(createCall.args).toContain("--body-file");
+    expect(createCall.stdin).toContain("## 变更");
+    expect(createCall.stdin).toContain("secure.ts");
+
+    fs.writeFileSync(path.join(wt.path!, "secure.ts"), "export const secure = 'v2';\n", "utf8");
+    await createTaskPr(repoRoot, task.id, { commitMessage: "feat: updated title", githubDeps });
+    const editCall = ghCalls.find((c) => c.args[1] === "edit")!;
+    expect(editCall.args).not.toContain("--body-file");
+    expect(editCall.stdin).toBeUndefined();
+
+    // 3. After merging locally, pushTaskDeliveryToRemote also rejects dangerous remote names.
+    await mergeTaskToMain(repoRoot, task.id, { commitMessage: "feat: landed" });
+    await expect(pushTaskDeliveryToRemote(repoRoot, task.id, { remote: "--mirror" })).rejects.toThrow("非法的 Git 远程仓库名称");
   });
 });

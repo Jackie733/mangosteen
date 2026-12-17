@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   discardStagedAttachments,
   stageUpload,
@@ -8,24 +10,38 @@ import {
   cleanupTaskWorktree,
   closeTask as closeTaskCore,
   createTask,
+  createTaskPr as createTaskPrCore,
+  createTaskWorktree,
   discoverProjectSkills,
   getTaskDiff as getTaskDiffCore,
   listTasks,
+  mergeTaskToMain as mergeTaskToMainCore,
+  pushTaskDeliveryToRemote as pushTaskDeliveryToRemoteCore,
+  readTaskPlanMarkdown,
   readTaskStateOrNull,
   serveTaskAttachment,
+  syncTaskPrStatus as syncTaskPrStatusCore,
+  syncTaskWorktreeWithMain as syncTaskWorktreeWithMainCore,
+  updateTaskMeta,
   type TaskDiffResponse,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import type {
   AttachmentMeta,
+  CascadeSyncItemResult,
+  DeliverySuggestResponse,
   DiscoveredSkill,
   ElicitationResponsePayload,
   ModelTarget,
   PendingElicitationItem,
+  TaskDeliveryState,
   TaskDetail,
+  TaskInteractionMode,
+  TaskPrLink,
   TaskState,
   TaskSummary,
 } from "../../core/types.ts";
+import { deriveTitleFromPrompt } from "../../core/validate.ts";
 import type { HubExecutor } from "../executor.ts";
 import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibility.ts";
 import type { NodeTunnelServer } from "../nodes/node_tunnel_server.ts";
@@ -53,11 +69,20 @@ export interface ChannelCloseTaskResult {
 export interface ChannelWorkspaceBackend {
   listTasks(ws: ChannelWorkspace, opts?: { scope?: "open" | "closed" | "all"; query?: string }): Promise<TaskSummary[]>;
   readTask(ws: ChannelWorkspace, taskId: string): Promise<TaskState | null>;
-  createTask(ws: ChannelWorkspace, input: { initialPrompt: string; useWorktree: boolean }): Promise<{ id: string }>;
+  createTask(
+    ws: ChannelWorkspace,
+    input: { initialPrompt: string; useWorktree: boolean; mode?: TaskInteractionMode },
+  ): Promise<{ id: string }>;
   dispatchTaskTurn(
     ws: ChannelWorkspace,
     taskId: string,
-    input: { text: string; files?: StageUploadInput[]; runnerOverride?: ModelTarget; skillName?: string },
+    input: {
+      text: string;
+      mode?: TaskInteractionMode;
+      files?: StageUploadInput[];
+      runnerOverride?: ModelTarget;
+      skillName?: string;
+    },
   ): Promise<ChannelDispatchResult>;
   cancelTaskRun(ws: ChannelWorkspace, taskId: string): Promise<boolean>;
   listPendingElicitations(ws: ChannelWorkspace): Promise<PendingElicitationItem[]>;
@@ -69,6 +94,48 @@ export interface ChannelWorkspaceBackend {
   ): Promise<void>;
   listSkills?(ws: ChannelWorkspace): Promise<DiscoveredSkill[]>;
   getTaskDiff?(ws: ChannelWorkspace, taskId: string): Promise<TaskDiffResponse>;
+  readTaskPlan?(ws: ChannelWorkspace, taskId: string): Promise<string | null>;
+  setTaskMode?(ws: ChannelWorkspace, taskId: string, mode: TaskInteractionMode): Promise<void>;
+  suggestDelivery?(
+    ws: ChannelWorkspace,
+    taskId: string,
+    opts?: { target?: ModelTarget; force?: boolean },
+  ): Promise<DeliverySuggestResponse>;
+  mergeTaskToMain?(
+    ws: ChannelWorkspace,
+    taskId: string,
+    opts?: { commitMessage?: string; push?: boolean; remote?: string },
+  ): Promise<{ delivery: TaskDeliveryState; cascadeResults: CascadeSyncItemResult[] }>;
+  pushTaskDelivery?(
+    ws: ChannelWorkspace,
+    taskId: string,
+    opts?: { remote?: string },
+  ): Promise<{ delivery: TaskDeliveryState }>;
+  createTaskPr?(
+    ws: ChannelWorkspace,
+    taskId: string,
+    opts?: {
+      commitMessage?: string;
+      prTitle?: string;
+      prBody?: string;
+      baseBranch?: string;
+      releaseLocalWorktree?: boolean;
+    },
+  ): Promise<{ delivery: TaskDeliveryState; pr: TaskPrLink }>;
+  syncTaskPr?(
+    ws: ChannelWorkspace,
+    taskId: string,
+  ): Promise<{
+    pr: TaskPrLink;
+    merged: boolean;
+    cleanedWorktree: boolean;
+    retainedWorktree?: boolean;
+    retainReason?: string;
+  }>;
+  syncWorktreeWithMain?(
+    ws: ChannelWorkspace,
+    taskId: string,
+  ): Promise<{ synced: boolean; conflict: boolean; message: string }>;
   closeTask?(ws: ChannelWorkspace, taskId: string, opts?: { discardWorktree?: boolean }): Promise<ChannelCloseTaskResult>;
   readAttachment?(ws: ChannelWorkspace, taskId: string, attachment: AttachmentMeta): Promise<Buffer | null>;
   listModelsForNode?(nodeId: string): ChannelModelOption[];
@@ -113,7 +180,8 @@ export function createHubChannelBackend(options: {
     | "listPendingElicitations"
     | "resolveElicitation"
     | "getHarnessesSnapshot"
-  >;
+  > &
+    Partial<Pick<HubExecutor, "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy">>;
   nodeTunnel?: NodeTunnelServer;
   previewManager?: Pick<PreviewManager, "stopPreview">;
   terminalManager?: Pick<TerminalManager, "closeByTask">;
@@ -195,8 +263,12 @@ export function createHubChannelBackend(options: {
       if (!isRemote(ws)) {
         const created = await createTask(ws.root, {
           initialPrompt: input.initialPrompt,
+          ...(input.mode ? { mode: input.mode } : {}),
           ...(input.useWorktree ? { worktree: { enabled: true } } : {}),
         });
+        if (input.useWorktree && fs.existsSync(path.join(ws.root, ".git"))) {
+          await createTaskWorktree(ws.root, created.id).catch(() => {});
+        }
         return { id: created.id };
       }
       const nodeId = assertOnline(ws);
@@ -205,7 +277,8 @@ export function createHubChannelBackend(options: {
         "POST",
         `/api/tasks?${remoteProjectQuery(ws)}`,
         {
-          title: input.initialPrompt.slice(0, 60),
+          title: deriveTitleFromPrompt(input.initialPrompt),
+          ...(input.mode ? { mode: input.mode } : {}),
           useWorktree: input.useWorktree,
         },
       );
@@ -225,6 +298,7 @@ export function createHubChannelBackend(options: {
           }
           const result = await executor.dispatchTaskTurn(ws.root, taskId, {
             text: input.text,
+            ...(input.mode ? { mode: input.mode } : {}),
             ...(attachments?.length ? { attachments } : {}),
             ...(input.runnerOverride ? { runnerOverride: input.runnerOverride } : {}),
             ...(input.skillName ? { skillName: input.skillName } : {}),
@@ -269,6 +343,7 @@ export function createHubChannelBackend(options: {
         checksAllPassed?: boolean;
       }>(nodeId, "POST", `/api/tasks/${encodeURIComponent(taskId)}/turns?${remoteProjectQuery(ws)}`, {
         text: input.text,
+        ...(input.mode ? { mode: input.mode } : {}),
         ...(stagedAttachmentIds.length ? { stagedAttachmentIds } : {}),
         ...(input.runnerOverride ? { runnerOverride: input.runnerOverride } : {}),
         ...(input.skillName ? { skillName: input.skillName } : {}),
@@ -369,6 +444,169 @@ export function createHubChannelBackend(options: {
         `/api/tasks/${encodeURIComponent(taskId)}/diff?${remoteProjectQuery(ws)}`,
         undefined,
         { timeoutMs: 10_000 },
+      );
+    },
+
+    async readTaskPlan(ws, taskId) {
+      if (!isRemote(ws)) {
+        try {
+          return readTaskPlanMarkdown(ws.root, taskId);
+        } catch {
+          return null;
+        }
+      }
+      const nodeId = assertOnline(ws);
+      try {
+        const res = await nodeTunnel!.requestJson<{ planMarkdown?: string | null }>(
+          nodeId,
+          "GET",
+          `/api/tasks/${encodeURIComponent(taskId)}/plan?${remoteProjectQuery(ws)}`,
+          undefined,
+          { timeoutMs: 5_000 },
+        );
+        return typeof res.planMarkdown === "string" ? res.planMarkdown : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async setTaskMode(ws, taskId, mode) {
+      if (!isRemote(ws)) {
+        await updateTaskMeta(ws.root, taskId, { mode });
+        return;
+      }
+      const nodeId = assertOnline(ws);
+      await nodeTunnel!.requestJson(
+        nodeId,
+        "PATCH",
+        `/api/tasks/${encodeURIComponent(taskId)}?${remoteProjectQuery(ws)}`,
+        { mode },
+        { timeoutMs: 5_000 },
+      );
+    },
+
+    async suggestDelivery(ws, taskId, opts = {}) {
+      if (!isRemote(ws)) {
+        if (!executor.summarizeDelivery) {
+          throw new MangosteenError("capability_unsupported", "当前执行器不支持 AI 生成提交文本");
+        }
+        return executor.summarizeDelivery(ws.root, taskId, opts);
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<DeliverySuggestResponse>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/deliver/suggest?${remoteProjectQuery(ws)}`,
+        opts,
+        { timeoutMs: 45_000 },
+      );
+    },
+
+    async mergeTaskToMain(ws, taskId, opts = {}) {
+      if (!isRemote(ws)) {
+        if (executor.isTaskBusy?.(ws.root, taskId)) {
+          throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入主干");
+        }
+        previewManager?.stopPreview(ws.root, taskId, "cleanup");
+        terminalManager?.closeByTask(ws.root, taskId);
+        const activeIds = executor.getActiveTaskIdsForRoot?.(ws.root);
+        return mergeTaskToMainCore(ws.root, taskId, {
+          commitMessage: opts.commitMessage,
+          push: opts.push === true,
+          remote: opts.remote,
+          activeTaskIds: activeIds,
+        });
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<{ delivery: TaskDeliveryState; cascadeResults: CascadeSyncItemResult[] }>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/deliver/merge?${remoteProjectQuery(ws)}`,
+        {
+          ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
+          ...(opts.push ? { push: true } : {}),
+          ...(opts.remote ? { remote: opts.remote } : {}),
+        },
+        { timeoutMs: 90_000 },
+      );
+    },
+
+    async pushTaskDelivery(ws, taskId, opts = {}) {
+      if (!isRemote(ws)) {
+        return pushTaskDeliveryToRemoteCore(ws.root, taskId, opts);
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<{ delivery: TaskDeliveryState }>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/deliver/push?${remoteProjectQuery(ws)}`,
+        opts.remote ? { remote: opts.remote } : {},
+        { timeoutMs: 65_000 },
+      );
+    },
+
+    async createTaskPr(ws, taskId, opts = {}) {
+      if (!isRemote(ws)) {
+        if (executor.isTaskBusy?.(ws.root, taskId)) {
+          throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR");
+        }
+        if (opts.releaseLocalWorktree) {
+          previewManager?.stopPreview(ws.root, taskId, "cleanup");
+          terminalManager?.closeByTask(ws.root, taskId);
+        }
+        return createTaskPrCore(ws.root, taskId, opts);
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<{ delivery: TaskDeliveryState; pr: TaskPrLink }>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/deliver/pr?${remoteProjectQuery(ws)}`,
+        opts,
+        { timeoutMs: 90_000 },
+      );
+    },
+
+    async syncTaskPr(ws, taskId) {
+      if (!isRemote(ws)) {
+        const res = await syncTaskPrStatusCore(ws.root, taskId, {
+          isTaskBusy: executor.isTaskBusy?.(ws.root, taskId),
+        });
+        if (res.cleanedWorktree) {
+          previewManager?.stopPreview(ws.root, taskId, "cleanup");
+          terminalManager?.closeByTask(ws.root, taskId);
+        }
+        return res;
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<{
+        pr: TaskPrLink;
+        merged: boolean;
+        cleanedWorktree: boolean;
+        retainedWorktree?: boolean;
+        retainReason?: string;
+      }>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/deliver/sync-pr?${remoteProjectQuery(ws)}`,
+        {},
+        { timeoutMs: 30_000 },
+      );
+    },
+
+    async syncWorktreeWithMain(ws, taskId) {
+      if (!isRemote(ws)) {
+        if (executor.isTaskBusy?.(ws.root, taskId)) {
+          throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再同步主干");
+        }
+        return syncTaskWorktreeWithMainCore(ws.root, taskId);
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<{ synced: boolean; conflict: boolean; message: string }>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/worktree/sync?${remoteProjectQuery(ws)}`,
+        {},
+        { timeoutMs: 30_000 },
       );
     },
 

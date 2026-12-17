@@ -1,4 +1,14 @@
-import type { HarnessId, ModelTarget, PendingElicitationItem, ReasoningEffort, TaskDerivedStatus } from "../../core/types.ts";
+import type {
+  GitRemoteProvider,
+  HarnessId,
+  ModelTarget,
+  PendingElicitationItem,
+  ReasoningEffort,
+  ReviewVerdict,
+  TaskDerivedStatus,
+  TaskInteractionMode,
+} from "../../core/types.ts";
+import type { ModelSlotScope } from "./router.ts";
 
 export interface TasksCardItem {
   index: number;
@@ -7,6 +17,7 @@ export interface TasksCardItem {
   workspaceName: string;
   title: string;
   status: TaskDerivedStatus;
+  mode?: TaskInteractionMode;
   isRunning: boolean;
   isFocus: boolean;
 }
@@ -45,7 +56,10 @@ export interface ModelsCardPayload {
   type: "models";
   nodeId?: string;
   nodeName?: string;
+  scope?: ModelSlotScope;
   current: ModelTarget | null;
+  leadCurrent?: ModelTarget | null;
+  reviewCurrent?: ModelTarget | null;
   items: ModelsCardItem[];
 }
 
@@ -57,11 +71,15 @@ export interface StatusCardPayload {
   title: string;
   index?: number;
   status: TaskDerivedStatus;
+  mode?: TaskInteractionMode;
+  isGeneral?: boolean;
+  hasPlan?: boolean;
   isRunning: boolean;
   queuedCount: number;
   pendingElicitations: number;
   isFocus: boolean;
   modelLabel?: string;
+  reviewModelLabel?: string;
   preview?: string;
   heading?: string;
   openUrl?: string;
@@ -91,6 +109,7 @@ export interface AttentionCardPayload {
   alertTitle: string;
   body?: string;
   isFocus: boolean;
+  isGeneral?: boolean;
   openUrl?: string;
 }
 
@@ -107,9 +126,68 @@ export interface ResultCardPayload {
   title: string;
   index?: number;
   status: "succeeded" | "failed" | "cancelled";
+  action?: "turn" | "plan" | "review";
+  mode?: TaskInteractionMode;
+  isGeneral?: boolean;
+  hasChanges?: boolean;
+  reviewVerdict?: ReviewVerdict;
+  reviewFindingsCount?: number;
   modelLabel?: string;
   body: string;
   images?: ResultCardImage[];
+  openUrl?: string;
+}
+
+export interface PlanCardPayload {
+  type: "plan";
+  projectId: string;
+  workspaceName: string;
+  taskId: string;
+  title: string;
+  index?: number;
+  heading?: string;
+  mode: TaskInteractionMode;
+  isGeneral?: boolean;
+  hasPlan: boolean;
+  modelLabel?: string;
+  note?: string;
+  body: string;
+  outline?: string[];
+  truncated?: boolean;
+  totalChars?: number;
+  openUrl?: string;
+}
+
+export interface DeliverCardPayload {
+  type: "deliver";
+  projectId: string;
+  workspaceName: string;
+  taskId: string;
+  title: string;
+  index?: number;
+  phase: "confirm" | "submitting" | "succeeded" | "partial_push_failed" | "failed" | "cancelled";
+  mode: "merge" | "pr";
+  branch?: string | null;
+  baseBranch?: string | null;
+  filesChanged: number;
+  additions: number;
+  deletions: number;
+  behindCommits?: number;
+  hasOriginRemote?: boolean;
+  remoteProvider?: GitRemoteProvider | null;
+  remoteRepo?: string | null;
+  checksSummary?: string;
+  reviewSummary?: string;
+  commitMessage: string;
+  suggestedByAi?: boolean;
+  existingPr?: { number: number; url: string; state: string; title?: string } | null;
+  naturalIntentHint?: string;
+  escapeToken?: string;
+  statusMessage?: string;
+  canPushAfterMerge?: boolean;
+  canSyncPr?: boolean;
+  conflictDetected?: boolean;
+  prUrl?: string;
   openUrl?: string;
 }
 
@@ -120,6 +198,8 @@ export interface ProgressCardPayload {
   taskId: string;
   title: string;
   index?: number;
+  kind?: "run" | "checks";
+  mode?: TaskInteractionMode;
   phase: "running" | "succeeded" | "failed" | "cancelled";
   stageText: string;
   note?: string;
@@ -173,6 +253,8 @@ export type ChannelCardPayload =
   | ElicitationCardPayload
   | AttentionCardPayload
   | ResultCardPayload
+  | PlanCardPayload
+  | DeliverCardPayload
   | ProgressCardPayload
   | DiffCardPayload
   | CloseConfirmCardPayload;

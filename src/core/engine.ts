@@ -122,6 +122,7 @@ export {
   matchesCheckPathPatterns,
   runTaskChecks,
   mergeTaskToMain,
+  pushTaskDeliveryToRemote,
   createTaskPr,
   syncTaskPrStatus,
   type PrWorktreeRetainReason,
@@ -145,6 +146,8 @@ export {
   readGeneralTaskScratchFile,
   type ScratchFileEntry,
 } from "./general_workspace.ts";
+
+export { formatReviewFixPrompt } from "./review_fix_prompt.ts";
 
 export { discoverProjectSkills, discoverUserSkills, loadSkillPromptContent } from "./skills.ts";
 

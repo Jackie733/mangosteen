@@ -84,6 +84,10 @@ export interface TaskDeliveryState {
   commitMessage?: string;
   targetBranch?: string;
   filesCount?: number;
+  pushedToRemote?: boolean;
+  pushRemote?: string;
+  pushedAt?: number;
+  pushError?: string | null;
   pr?: TaskPrLink | null;
 }
 

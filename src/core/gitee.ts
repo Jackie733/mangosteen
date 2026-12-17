@@ -953,7 +953,8 @@ export async function createOrUpdateGiteePr(
     headBranch: string;
     baseBranch: string;
     title: string;
-    body: string;
+    body?: string;
+    defaultCreateBody?: string;
   },
   deps?: GiteeApiDeps,
 ): Promise<RemotePrLink & { created: boolean }> {
@@ -967,7 +968,8 @@ export async function createOrUpdateGiteePr(
     });
   }
   const cleanTitle = sanitizeOutput(input.title.trim(), 240).text.replace(/[\r\n]+/g, " ").trim();
-  const cleanBody = sanitizeOutput(input.body.trim(), 40_000).text;
+  const hasExplicitBody = input.body !== undefined;
+  const cleanBody = sanitizeOutput((input.body ?? input.defaultCreateBody ?? "").trim(), 40_000).text;
   if (!cleanTitle) {
     throw new MangosteenError("invalid_input", "PR 标题不能为空", {
       messageKey: "gitee.errPrTitleRequired",
@@ -989,7 +991,10 @@ export async function createOrUpdateGiteePr(
     const updated = await transport.request<RawPr>(
       `/${enterprise.id}/projects/${projectId}/pull_requests/${existing.id}`,
       undefined,
-      { method: "PUT", body: { title: cleanTitle, body: cleanBody } },
+      {
+        method: "PUT",
+        body: hasExplicitBody ? { title: cleanTitle, body: cleanBody } : { title: cleanTitle },
+      },
     );
     return { ...mapPr(updated, repo), created: false };
   }

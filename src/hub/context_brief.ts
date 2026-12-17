@@ -555,6 +555,13 @@ export function formatWorkspaceStatusSection(
     lines.push(`- Modified files: ${listed.map((f) => `\`${f}\``).join(", ")}${suffix}`);
   }
 
+  if (task.worktree.enabled && task.worktree.setupStatus === "failed") {
+    const errPreview = task.worktree.setupError?.replace(/\s+/g, " ").trim().slice(0, 200);
+    lines.push(
+      `- Worktree setupScript failed${errPreview ? `: ${errPreview}` : ""} (project dependencies may need manual installation)`,
+    );
+  }
+
   const checks = task.latestChecks;
   if (checks && checks.results.length > 0) {
     const checksTreeStale = Boolean(

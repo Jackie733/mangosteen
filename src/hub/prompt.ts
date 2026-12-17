@@ -544,6 +544,7 @@ export function buildReviewPromptWithMetrics(input: {
     .slice(Math.max(1, userRequests.length - 4))
     .map((m) => clipHeadTailUtf8(m.text, 3000, 2000).text);
   const checks = input.task.latestChecks;
+  const previousFindings = input.task.latestReview?.findings;
 
   const entries: BuiltPromptSectionEntry[] = [
     makeSectionEntry(
@@ -555,7 +556,9 @@ export function buildReviewPromptWithMetrics(input: {
         `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
         `- Focus on real bugs, regressions, security issues, missing edge cases, and test validity. Avoid nitpicks.`,
         `- Trace confirmed issues through related callers and edge cases. A pre-existing issue that this task does not make worse must not affect the verdict.`,
-        `- Recheck previous findings against the current code. For each remaining finding, give a concrete condition and observable impact.`,
+        ...(previousFindings?.length
+          ? [`- Recheck previous findings against the current code. For each remaining finding, give a concrete condition and observable impact.`]
+          : []),
         `- ${languageDirective(input.outputLanguage)}`,
       ].join("\n"),
     ),
@@ -586,7 +589,6 @@ export function buildReviewPromptWithMetrics(input: {
   if (input.userFocus?.trim()) {
     entries.push(makeSectionEntry("user_focus", "指定审查重点", 4, `### Specific Review Request\n${input.userFocus.trim()}`));
   }
-  const previousFindings = input.task.latestReview?.findings;
   if (previousFindings?.length) {
     entries.push(
       makeSectionEntry(

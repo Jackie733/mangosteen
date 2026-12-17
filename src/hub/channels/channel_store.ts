@@ -30,6 +30,8 @@ export interface ChannelState {
   runnerOverride: ModelTarget | null;
   /** Per-node CLI/model override keyed by normalized nodeId ("local" or remote node id). */
   runnerOverridesByNode?: Record<string, ModelTarget>;
+  /** Per-node independent reviewer CLI/model override (used for /review without touching lead model). */
+  reviewOverridesByNode?: Record<string, ModelTarget>;
   /** `/tasks` numbering snapshot, so `/use 2` stays stable between listings. */
   taskList: TaskRef[];
   /** `/projects` numbering snapshot, so `/new 2 需求` resolves the listed project. */
@@ -70,6 +72,7 @@ function emptyState(): ChannelState {
     pendingProjectId: null,
     runnerOverride: null,
     runnerOverridesByNode: {},
+    reviewOverridesByNode: {},
     taskList: [],
     projectList: [],
     messages: {},
@@ -145,6 +148,14 @@ export function parseChannelState(raw: unknown): ChannelState {
     const migrationNode = normalizeTaskRefNodeId(parsedFocus?.nodeId);
     overridesByNode[migrationNode] = cloneModelTarget(legacyOverride);
   }
+  const reviewOverridesByNode: Record<string, ModelTarget> = {};
+  if (obj.reviewOverridesByNode && typeof obj.reviewOverridesByNode === "object" && !Array.isArray(obj.reviewOverridesByNode)) {
+    for (const [nodeId, target] of Object.entries(obj.reviewOverridesByNode as Record<string, unknown>)) {
+      if (nodeId.trim() && isModelTarget(target)) {
+        reviewOverridesByNode[normalizeTaskRefNodeId(nodeId.trim())] = cloneModelTarget(target);
+      }
+    }
+  }
   return {
     version: 1,
     focus: parsedFocus,
@@ -153,6 +164,7 @@ export function parseChannelState(raw: unknown): ChannelState {
     pendingProjectId: typeof obj.pendingProjectId === "string" && obj.pendingProjectId.trim() ? obj.pendingProjectId.trim() : null,
     runnerOverride: overridesByNode.local ? cloneModelTarget(overridesByNode.local) : null,
     runnerOverridesByNode: overridesByNode,
+    reviewOverridesByNode,
     taskList: Array.isArray(obj.taskList) ? obj.taskList.filter(isTaskRef).map(cloneTaskRef).slice(0, 50) : [],
     projectList: Array.isArray(obj.projectList) ? obj.projectList.filter((id): id is string => typeof id === "string").slice(0, 100) : [],
     messages: record(obj.messages, (item): item is MessageRef => isTaskRef(item) && typeof (item as MessageRef).kind === "string"),
@@ -176,6 +188,8 @@ export interface ChannelStore {
   setPendingProject(projectId: string | null): void;
   setRunnerOverride(target: ModelTarget | null, nodeId?: string): void;
   getRunnerOverride(nodeId?: string): ModelTarget | null;
+  setReviewOverride(target: ModelTarget | null, nodeId?: string): void;
+  getReviewOverride(nodeId?: string): ModelTarget | null;
   track(ref: TaskRef, now?: number): void;
   isTracked(ref: TaskRef): boolean;
   recordMessage(messageId: string, ref: MessageRef): void;
@@ -257,6 +271,20 @@ export function createChannelStore(filePath: string | null): ChannelStore {
       if (fromMap) return cloneModelTarget(fromMap);
       if (normNode === "local" && state.runnerOverride) return cloneModelTarget(state.runnerOverride);
       return null;
+    },
+    setReviewOverride(target, nodeId) {
+      const normNode = normalizeTaskRefNodeId(nodeId);
+      const map = (state.reviewOverridesByNode ??= {});
+      if (target) {
+        map[normNode] = cloneModelTarget(target);
+      } else {
+        delete map[normNode];
+      }
+    },
+    getReviewOverride(nodeId) {
+      const normNode = normalizeTaskRefNodeId(nodeId);
+      const fromMap = state.reviewOverridesByNode?.[normNode];
+      return fromMap ? cloneModelTarget(fromMap) : null;
     },
     track(ref, now = Date.now()) {
       const key = taskKey(ref);

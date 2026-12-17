@@ -32,6 +32,7 @@ export interface FeishuCardActionEvent {
   action?: {
     value?: unknown;
     tag?: string;
+    form_value?: Record<string, unknown>;
   };
 }
 
@@ -174,12 +175,31 @@ export function toMenuInboundMessage(event: FeishuBotMenuEvent, ownerOpenId: str
   };
 }
 
-/** Validates a `card.action.trigger` event against the owner open_id and extracts its callback value. */
+/** Validates a `card.action.trigger` event against the owner open_id and extracts its callback value, form values, and card message id. */
 export function extractCardActionValue(event: FeishuCardActionEvent, ownerOpenId: string): Record<string, unknown> | undefined {
   if (event?.operator?.open_id !== ownerOpenId) return;
   const value = event?.action?.value;
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
   return value as Record<string, unknown>;
+}
+
+export function extractCardActionContext(event: FeishuCardActionEvent): {
+  formValue?: Record<string, unknown>;
+  messageId?: string;
+} {
+  const rawForm = event?.action?.form_value;
+  const formValue =
+    rawForm && typeof rawForm === "object" && !Array.isArray(rawForm)
+      ? (rawForm as Record<string, unknown>)
+      : undefined;
+  const messageId =
+    (typeof event?.context?.open_message_id === "string" && event.context.open_message_id.trim()) ||
+    (typeof event?.open_message_id === "string" && event.open_message_id.trim()) ||
+    undefined;
+  return {
+    ...(formValue ? { formValue } : {}),
+    ...(messageId ? { messageId } : {}),
+  };
 }
 
 async function readStreamWithLimit(stream: AsyncIterable<Buffer | Uint8Array>, maxBytes: number): Promise<Buffer> {
@@ -454,8 +474,9 @@ export async function startFeishuChannel(
     "card.action.trigger": async (raw: FeishuCardActionEvent) => {
       const value = extractCardActionValue(raw, config.openId);
       if (!value) return { toast: { type: "error", content: "无权执行该操作" } };
+      const ctx = extractCardActionContext(raw);
       try {
-        const result = await controller.handleCardAction(value);
+        const result = await controller.handleCardAction(value, ctx);
         return {
           toast: result.toast,
           ...(result.card ? { card: { type: "raw", data: renderFeishuCard(result.card) } } : {}),

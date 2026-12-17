@@ -65,7 +65,7 @@ import {
   type TaskDiffStats,
   type TaskPrLink,
 } from "./types.ts";
-import { sanitizeOutput } from "./validate.ts";
+import { sanitizeOutput, validateGitRemoteName } from "./validate.ts";
 
 const DEFAULT_CHECK_TIMEOUT_MS = 5 * 60_000;
 
@@ -167,9 +167,11 @@ export interface TaskDiffResponse {
   branch: string | null;
   baseBranch: string | null;
   baseHead: string | null;
+  behindCommits?: number;
   observation: GitObservation;
   diffStats: TaskDiffStats;
   wipCheckpoints: CommitInfo[];
+  hasOriginRemote?: boolean;
   remoteProvider: GitRemoteProvider | null;
   remoteRepo: string | null;
   suggestedCommitMessage: string;
@@ -224,6 +226,7 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
       }),
       diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
       wipCheckpoints: [],
+      hasOriginRemote: false,
       remoteProvider: null,
       remoteRepo: null,
       suggestedCommitMessage,
@@ -289,7 +292,10 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
   }
 
   const wipCheckpoints = listTaskWipCheckpoints(base, taskId);
-  const remote = await detectRemoteProvider(base, projectMeta);
+  const [remote, originRemoteUrl] = await Promise.all([
+    detectRemoteProvider(base, projectMeta),
+    getGitRemoteUrl(base, "origin").catch(() => null),
+  ]);
   const suggestedCommitMessage = state.title.trim() || `Update from ${state.id}`;
 
   return {
@@ -299,9 +305,11 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
     branch: state.worktree.branch,
     baseBranch,
     baseHead,
+    behindCommits: inspection.behindCommits,
     observation,
     diffStats,
     wipCheckpoints,
+    hasOriginRemote: Boolean(originRemoteUrl),
     remoteProvider: remote.provider,
     remoteRepo: remote.repo,
     suggestedCommitMessage,
@@ -846,6 +854,8 @@ export async function mergeTaskToMain(
   taskId: string,
   opts: {
     commitMessage?: string;
+    push?: boolean;
+    remote?: string;
     activeTaskIds?: ReadonlySet<string>;
   } = {},
 ): Promise<{
@@ -856,6 +866,10 @@ export async function mergeTaskToMain(
   if (isGeneralWorkspace(base)) {
     throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持合入主干操作");
   }
+  const remoteName =
+    opts.push || opts.remote !== undefined
+      ? validateGitRemoteName(opts.remote?.trim() || "origin")
+      : "origin";
   const state = readTaskState(base, taskId);
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path) || !state.worktree.branch) {
     throw new MangosteenError("invalid_input", "当前任务没有可合入主干的独立 Worktree 沙箱");
@@ -972,7 +986,7 @@ export async function mergeTaskToMain(
     }
   });
 
-  const delivery: TaskDeliveryState = {
+  let delivery: TaskDeliveryState = {
     deliveredAt: Date.now(),
     mode: "local_merge",
     commitHash: landedHash,
@@ -986,8 +1000,89 @@ export async function mergeTaskToMain(
   await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
   await recordTaskDelivery(base, taskId, delivery, { closeTask: true, clearWorktree: true });
 
+  // Optional non-force push after local merge has safely landed. A push failure never rolls back
+  // the local merge commit; the failure reason is persisted so the user can retry cleanly.
+  if (opts.push && targetBranch) {
+    try {
+      const remoteUrl = await getGitRemoteUrl(base, remoteName);
+      if (!remoteUrl) {
+        throw new MangosteenError("invalid_input", `未配置远程仓库 ${remoteName}，无法执行推送`);
+      }
+      await withCodeRootLock(base, "read", { kind: "delivery:push", taskId }, async () => {
+        await pushBranchToRemote(base, targetBranch, remoteName, { forceWithLease: false });
+      });
+      delivery = {
+        ...delivery,
+        pushedToRemote: true,
+        pushRemote: remoteName,
+        pushedAt: Date.now(),
+        pushError: null,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      delivery = {
+        ...delivery,
+        pushedToRemote: false,
+        pushRemote: remoteName,
+        pushError: sanitizeOutput(reason, 600).text,
+      };
+    }
+    await recordTaskDelivery(base, taskId, delivery, { closeTask: true, clearWorktree: true });
+  }
+
   const cascadeResults = await cascadeFastForwardCleanWorktrees(base, taskId, opts.activeTaskIds);
   return { delivery, cascadeResults };
+}
+
+/**
+ * Pushes an already locally-merged task's target branch to the configured Git remote
+ * (strictly non-force). Persists push success or failure on `task.delivery`.
+ */
+export async function pushTaskDeliveryToRemote(
+  projectRoot: string,
+  taskId: string,
+  opts: { remote?: string } = {},
+): Promise<{ delivery: TaskDeliveryState }> {
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持推送操作");
+  }
+  const state = readTaskState(base, taskId);
+  const existing = state.delivery;
+  if (!existing || existing.mode !== "local_merge" || !existing.targetBranch) {
+    throw new MangosteenError("invalid_input", "仅已合入本地主干的任务支持推送主干到远端");
+  }
+  const remoteName = validateGitRemoteName(opts.remote?.trim() || existing.pushRemote || "origin");
+  const remoteUrl = await getGitRemoteUrl(base, remoteName);
+  if (!remoteUrl) {
+    throw new MangosteenError("invalid_input", `未配置远程仓库 ${remoteName}，无法执行推送`);
+  }
+  const targetBranch = existing.targetBranch;
+  try {
+    await withCodeRootLock(base, "read", { kind: "delivery:push", taskId }, async () => {
+      await pushBranchToRemote(base, targetBranch, remoteName, { forceWithLease: false });
+    });
+    const updated: TaskDeliveryState = {
+      ...existing,
+      pushedToRemote: true,
+      pushRemote: remoteName,
+      pushedAt: Date.now(),
+      pushError: null,
+    };
+    await recordTaskDelivery(base, taskId, updated, { closeTask: state.status === "closed", clearWorktree: false });
+    return { delivery: updated };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    const failed: TaskDeliveryState = {
+      ...existing,
+      pushedToRemote: false,
+      pushRemote: remoteName,
+      pushError: sanitizeOutput(reason, 600).text,
+    };
+    await recordTaskDelivery(base, taskId, failed, { closeTask: state.status === "closed", clearWorktree: false }).catch(() => {});
+    if (err instanceof MangosteenError) throw err;
+    throw new MangosteenError("execution_failed", `推送 ${targetBranch} 到 ${remoteName} 失败: ${sanitizeOutput(reason, 600).text}`);
+  }
 }
 
 /**
@@ -1025,7 +1120,7 @@ export async function createTaskPr(
   const branch = state.worktree.branch;
   const commitMessage = (opts.commitMessage?.trim() || state.title || `Task ${taskId}`).trim();
   const prTitle = (opts.prTitle?.trim() || commitMessage).trim();
-  const prBody = opts.prBody?.trim() || `Created by Mangosteen for ${taskId}.`;
+  const explicitPrBody = opts.prBody !== undefined && opts.prBody.trim() ? opts.prBody.trim() : undefined;
   const baseBranch =
     opts.baseBranch?.trim() ||
     projectMeta.github?.defaultBaseBranch ||
@@ -1051,6 +1146,23 @@ export async function createTaskPr(
     .toString("utf8")
     .trim();
 
+  let defaultCreateBody = `Created by Mangosteen for ${taskId}.`;
+  if (!explicitPrBody) {
+    const obs = await observeGitChanges(wt, {
+      sinceHead: squashBase,
+      includeDiff: false,
+      includeCommits: false,
+    }).catch(() => null);
+    if (obs) {
+      const fallback = buildFallbackDeliveryText({
+        subject: prTitle,
+        files: obs.files,
+        diffStats: inspection.diffStats,
+      });
+      if (fallback.prBody.trim()) defaultCreateBody = fallback.prBody.trim();
+    }
+  }
+
   await pushBranchToRemote(wt, branch, "origin", { forceWithLease: true });
 
   let pr: TaskPrLink;
@@ -1062,7 +1174,8 @@ export async function createTaskPr(
         headBranch: branch,
         baseBranch,
         title: prTitle,
-        body: prBody,
+        ...(explicitPrBody !== undefined ? { body: explicitPrBody } : {}),
+        defaultCreateBody,
       },
       opts.githubDeps,
     );
@@ -1085,7 +1198,8 @@ export async function createTaskPr(
         headBranch: branch,
         baseBranch,
         title: prTitle,
-        body: prBody,
+        ...(explicitPrBody !== undefined ? { body: explicitPrBody } : {}),
+        defaultCreateBody,
       },
       opts.giteeDeps,
     );

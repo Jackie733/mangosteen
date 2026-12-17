@@ -63,45 +63,66 @@ export interface HarnessStreamAdapter {
   flush(): AdapterLineResult | null;
 }
 
+function clipToolSummary(raw: string, isPath: boolean): string {
+  const flat = raw.replace(/\s+/g, " ").trim();
+  if (flat.length <= 90) return flat;
+  if (isPath) {
+    // Preserve the filename/tail for long absolute paths (e.g. worktree files).
+    return `…${flat.slice(-88)}`;
+  }
+  return flat.slice(0, 90);
+}
+
 export function summarizeToolInput(inp: unknown): string {
-  if (typeof inp === "string") return inp.replace(/\s+/g, " ").trim().slice(0, 90);
+  if (typeof inp === "string") {
+    const trimmed = inp.trim();
+    return clipToolSummary(trimmed, trimmed.startsWith("/") && !trimmed.includes(" "));
+  }
   if (!inp || typeof inp !== "object") return "";
   const rec = inp as Record<string, unknown>;
-  const raw =
+  const cmdRaw =
     typeof rec.command === "string"
       ? rec.command
       : typeof rec.cmd === "string"
         ? rec.cmd
         : typeof rec.CommandLine === "string"
           ? rec.CommandLine
-          : typeof rec.file_path === "string"
-            ? rec.file_path
-            : typeof rec.TargetFile === "string"
-              ? rec.TargetFile
-              : typeof rec.Path === "string"
-                ? rec.Path
-                : typeof rec.AbsolutePath === "string"
-                  ? rec.AbsolutePath
-                  : typeof rec.path === "string"
-                    ? rec.path
-                    : typeof rec.DirectoryPath === "string"
-                      ? rec.DirectoryPath
-                      : typeof rec.SearchPath === "string"
-                        ? rec.SearchPath
-                        : typeof rec.pattern === "string"
-                          ? rec.pattern
-                          : typeof rec.Pattern === "string"
-                            ? rec.Pattern
-                            : typeof rec.query === "string"
-                              ? rec.query
-                              : typeof rec.Query === "string"
-                                ? rec.Query
-                                : typeof rec.url === "string"
-                                  ? rec.url
-                                  : typeof rec.Url === "string"
-                                    ? rec.Url
-                                    : "";
-  return raw.replace(/\s+/g, " ").trim().slice(0, 90);
+          : "";
+  if (cmdRaw) return clipToolSummary(cmdRaw, false);
+
+  const pathRaw =
+    typeof rec.file_path === "string"
+      ? rec.file_path
+      : typeof rec.TargetFile === "string"
+        ? rec.TargetFile
+        : typeof rec.Path === "string"
+          ? rec.Path
+          : typeof rec.AbsolutePath === "string"
+            ? rec.AbsolutePath
+            : typeof rec.path === "string"
+              ? rec.path
+              : typeof rec.DirectoryPath === "string"
+                ? rec.DirectoryPath
+                : typeof rec.SearchPath === "string"
+                  ? rec.SearchPath
+                  : "";
+  if (pathRaw) return clipToolSummary(pathRaw, true);
+
+  const otherRaw =
+    typeof rec.pattern === "string"
+      ? rec.pattern
+      : typeof rec.Pattern === "string"
+        ? rec.Pattern
+        : typeof rec.query === "string"
+          ? rec.query
+          : typeof rec.Query === "string"
+            ? rec.Query
+            : typeof rec.url === "string"
+              ? rec.url
+              : typeof rec.Url === "string"
+                ? rec.Url
+                : "";
+  return clipToolSummary(otherRaw, false);
 }
 
 export function formatToolInputBounded(inp: unknown): { text?: string; truncated?: boolean } {

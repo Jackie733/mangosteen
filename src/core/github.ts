@@ -557,7 +557,8 @@ export async function createOrUpdateGitHubPr(
     headBranch: string;
     baseBranch: string;
     title: string;
-    body: string;
+    body?: string;
+    defaultCreateBody?: string;
   },
   deps?: GitHubCommandDeps,
 ): Promise<RemotePrLink & { created: boolean }> {
@@ -572,7 +573,8 @@ export async function createOrUpdateGitHubPr(
     });
   }
   const cleanTitle = sanitizeOutput(input.title.trim(), 240).text.replace(/[\r\n]+/g, " ").trim();
-  const cleanBody = sanitizeOutput(input.body.trim(), 40_000).text;
+  const hasExplicitBody = input.body !== undefined;
+  const cleanBody = sanitizeOutput((input.body ?? input.defaultCreateBody ?? "").trim(), 40_000).text;
   if (!cleanTitle) {
     throw new MangosteenError("invalid_input", "PR 标题不能为空", {
       messageKey: "gitee.errPrTitleRequired",
@@ -582,10 +584,13 @@ export async function createOrUpdateGitHubPr(
   const { ghBin, runGh } = assertGhBin(deps);
   const existing = await findOpenPrForBranch({ root: base, repo, headBranch }, deps);
   if (existing) {
+    const editArgs = hasExplicitBody
+      ? ["pr", "edit", String(existing.number), "--repo", repo, "--title", cleanTitle, "--body-file", "-"]
+      : ["pr", "edit", String(existing.number), "--repo", repo, "--title", cleanTitle];
     const editRes = await runGh(
       ghBin,
-      ["pr", "edit", String(existing.number), "--repo", repo, "--title", cleanTitle, "--body-file", "-"],
-      { cwd: base, stdin: cleanBody },
+      editArgs,
+      hasExplicitBody ? { cwd: base, stdin: cleanBody } : { cwd: base },
     );
     if (editRes.code !== 0) {
       const msg = sanitizeOutput(editRes.stderr.trim() || editRes.stdout.trim(), 600).text;

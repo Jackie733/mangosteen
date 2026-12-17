@@ -41,6 +41,7 @@ export interface TaskDeliveryViewModel {
   diffStats: TaskDiffStats;
   canDeliverLocal: boolean;
   canCreateOrUpdatePr: boolean;
+  hasOriginRemote: boolean;
   isPrUpdate: boolean;
   remoteProvider: GitRemoteProvider | null;
   remoteRepo: string | null;
@@ -79,6 +80,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
       canDeliverLocal: false,
       canCreateOrUpdatePr: false,
+      hasOriginRemote: false,
       isPrUpdate: false,
       remoteProvider: null,
       remoteRepo: null,
@@ -184,6 +186,10 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
 
   const remoteProvider = diffData?.remoteProvider ?? null;
   const remoteRepo = diffData?.remoteRepo ?? pr?.repo ?? null;
+  const hasOriginRemote =
+    diffData?.hasOriginRemote !== undefined
+      ? Boolean(diffData.hasOriginRemote)
+      : Boolean(remoteProvider);
   const sourceBranch = state.worktree.branch ?? diffData?.branch ?? pr?.headBranch ?? null;
   const targetBranch =
     diffData?.baseBranch ??
@@ -243,6 +249,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     diffStats,
     canDeliverLocal,
     canCreateOrUpdatePr,
+    hasOriginRemote,
     isPrUpdate,
     remoteProvider,
     remoteRepo,

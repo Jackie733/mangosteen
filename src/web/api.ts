@@ -198,9 +198,11 @@ export interface TaskDiffResponse {
   branch: string | null;
   baseBranch: string | null;
   baseHead: string | null;
+  behindCommits?: number;
   observation: GitObservation;
   diffStats: TaskDiffStats;
   wipCheckpoints: CommitInfo[];
+  hasOriginRemote?: boolean;
   remoteProvider: GitRemoteProvider | null;
   remoteRepo: string | null;
   suggestedCommitMessage: string;
@@ -720,10 +722,30 @@ export const api = {
       body: JSON.stringify(input),
       signal,
     }),
-  mergeTask: (taskId: string, commitMessage?: string, projectId?: string | null) =>
+  mergeTask: (
+    taskId: string,
+    commitMessage?: string,
+    projectId?: string | null,
+    opts?: { push?: boolean; remote?: string },
+  ) =>
     reqJson<{ delivery: TaskDeliveryState; cascadeResults: CascadeSyncItemResult[]; detail: TaskDetail }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/merge`, projectId),
-      { method: "POST", body: JSON.stringify({ commitMessage }) },
+      {
+        method: "POST",
+        body: JSON.stringify({
+          commitMessage,
+          ...(opts?.push ? { push: true } : {}),
+          ...(opts?.remote ? { remote: opts.remote } : {}),
+        }),
+      },
+    ),
+  pushTaskDelivery: (taskId: string, projectId?: string | null, opts?: { remote?: string }) =>
+    reqJson<{ delivery: TaskDeliveryState; detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/push`, projectId),
+      {
+        method: "POST",
+        body: JSON.stringify(opts?.remote ? { remote: opts.remote } : {}),
+      },
     ),
   createTaskPr: (
     taskId: string,

@@ -10,6 +10,8 @@ export const GITEE_ISSUE_IDENT_RE = /^[A-Za-z0-9]{4,16}$/;
 
 export const GIT_BRANCH_RE = /^(?![-.])(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]{1,128}(?<!\.lock)(?<![./])$/;
 
+export const GIT_REMOTE_RE = /^(?![-.])(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._-]{1,64}(?<!\.lock)(?<!\.)$/;
+
 export function validateGitHubRepoSlug(repo: string): string {
   const trimmed = repo.trim();
   if (!GITHUB_REPO_RE.test(trimmed)) {
@@ -60,6 +62,17 @@ export function validateGitBranchName(branch: string): string {
     throw new MangosteenError("invalid_input", `非法的 Git 分支名: ${branch}`, {
       messageKey: "git.errInvalidBranch",
       messageParams: { branch },
+    });
+  }
+  return trimmed;
+}
+
+export function validateGitRemoteName(remote: string): string {
+  const trimmed = remote.trim();
+  if (!GIT_REMOTE_RE.test(trimmed) || trimmed === "HEAD") {
+    throw new MangosteenError("invalid_input", `非法的 Git 远程仓库名称: ${remote}`, {
+      messageKey: "git.errInvalidRemote",
+      messageParams: { remote },
     });
   }
   return trimmed;

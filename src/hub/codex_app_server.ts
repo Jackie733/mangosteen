@@ -431,11 +431,19 @@ export function driveCodexAppServerProcess(
       startedAtMs !== undefined && completedAtMs !== undefined && completedAtMs >= startedAtMs
         ? Math.round(completedAtMs - startedAtMs)
         : undefined;
-    const reportedDuration =
+    const rawReportedDuration =
       typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs >= 0
         ? Math.round(item.durationMs)
-        : itemSpanDuration;
-    const durationMs = reportedDuration ?? (startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined);
+        : typeof item.duration_ms === "number" && Number.isFinite(item.duration_ms) && item.duration_ms >= 0
+          ? Math.round(item.duration_ms)
+          : itemSpanDuration;
+    const wallClockDuration = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
+    const durationMs =
+      rawReportedDuration !== undefined && rawReportedDuration > 0
+        ? rawReportedDuration
+        : wallClockDuration !== undefined && wallClockDuration > 0
+          ? wallClockDuration
+          : rawReportedDuration ?? wallClockDuration;
 
     if (itemType === "agentMessage") {
       completedAgentItems.add(callId);

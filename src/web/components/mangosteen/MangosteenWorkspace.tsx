@@ -78,6 +78,7 @@ export interface WorkspaceDeliveryController {
   diffFetching: boolean;
   openForm: (mode: "merge" | "pr", triggerEl: HTMLElement | null) => void;
   syncPr: (triggerEl: HTMLElement | null) => void;
+  pushDelivery: () => void;
   retryDiff: () => void;
   receiptRef: RefObject<HTMLDivElement | null>;
   prLinkRef: RefObject<HTMLAnchorElement | null>;
@@ -155,12 +156,13 @@ export function MangosteenWorkspace() {
   const [deliverySubject, setDeliverySubject] = useState("");
   const [deliveryBody, setDeliveryBody] = useState("");
   const [deliveryPrBody, setDeliveryPrBody] = useState("");
+  const [pushAfterMerge, setPushAfterMerge] = useState(false);
   const [releaseAfterPr, setReleaseAfterPr] = useState(false);
   const [summarizerTarget, setSummarizerTarget] = useState<ModelTarget | null>(null);
   const [suggesting, setSuggesting] = useState(false);
   const [suggestDone, setSuggestDone] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [busyByTask, setBusyByTask] = useState<Record<string, "merge" | "pr" | "sync-pr">>({});
+  const [busyByTask, setBusyByTask] = useState<Record<string, "merge" | "pr" | "sync-pr" | "push">>({});
   const [postSyncFocusToken, setPostSyncFocusToken] = useState(0);
   const [diffTarget, setDiffTarget] = useState<DiffFileTarget | null>(null);
   const [scratchTarget, setScratchTarget] = useState<ScratchFileTarget | null>(null);
@@ -196,10 +198,15 @@ export function MangosteenWorkspace() {
       (hasDiffChanges(detail.diffStats) ||
         Boolean(detail.state.delivery?.pr && detail.state.delivery.pr.state !== "merged")),
   );
+  const needsLocalPushCheck = Boolean(
+    !isGeneralWorkspace &&
+      detail?.state.delivery?.mode === "local_merge" &&
+      detail.state.delivery.pushedToRemote !== true,
+  );
   const diffQueryEnabled =
     !isGeneralWorkspace &&
     Boolean(selectedTaskId) &&
-    (rightPanelOpen || dialogMode !== null || (!isRunning && !waitingForUser && hasDetailDeliveryCandidate));
+    (rightPanelOpen || dialogMode !== null || needsLocalPushCheck || (!isRunning && !waitingForUser && hasDetailDeliveryCandidate));
 
   const diffQuery = useTaskDiffQuery(activeProjectId, selectedTaskId, diffQueryEnabled);
   const metadataEnabled = Boolean(selectedTaskId) && (rightPanelOpen || dialogMode !== null);
@@ -339,6 +346,7 @@ export function MangosteenWorkspace() {
     setDeliverySubject("");
     setDeliveryBody("");
     setDeliveryPrBody("");
+    setPushAfterMerge(false);
     setReleaseAfterPr(false);
     setSuggestDone(false);
     setSubmitError(null);
@@ -500,7 +508,10 @@ export function MangosteenWorkspace() {
 
     try {
       if (action === "merge") {
-        const res = await api.mergeTask(originTaskId, commitMessage, originProjectId);
+        const shouldPush = pushAfterMerge && deliveryView.hasOriginRemote;
+        const res = await api.mergeTask(originTaskId, commitMessage, originProjectId, {
+          push: shouldPush,
+        });
         updateTaskDetailCache(originProjectId, originTaskId, res.detail);
         if (currentTaskKeyRef.current === originTaskKey) {
           closeReasonRef.current = "success";
@@ -513,12 +524,20 @@ export function MangosteenWorkspace() {
         const cascadeParts: string[] = [];
         if (syncedCount > 0) cascadeParts.push(`已自动同步 ${syncedCount} 个空闲任务`);
         if (driftedCount > 0) cascadeParts.push(`${driftedCount} 个有改动任务落后主干`);
-        showToast(
-          cascadeParts.length > 0
-            ? `已 Squash 合入本地主干并清理 Worktree（${cascadeParts.join("，")}）`
-            : "已 Squash 合入本地主干并清理 Worktree",
-          "success",
-        );
+        const cascadeSuffix = cascadeParts.length > 0 ? `（${cascadeParts.join("，")}）` : "";
+        if (shouldPush && res.delivery.pushedToRemote === false) {
+          showToast(
+            `已合入本地主干，但推送远端失败：${res.delivery.pushError || "请稍后在交付栏重试推送"}`,
+            "warning",
+          );
+        } else if (shouldPush && res.delivery.pushedToRemote === true) {
+          showToast(
+            `已 Squash 合入主干并推送至 ${res.delivery.pushRemote || "origin"}${cascadeSuffix}`,
+            "success",
+          );
+        } else {
+          showToast(`已 Squash 合入本地主干并清理 Worktree${cascadeSuffix}`, "success");
+        }
       } else {
         const res = await api.createTaskPr(
           originTaskId,
@@ -624,6 +643,38 @@ export function MangosteenWorkspace() {
       }
     } finally {
       setSyncingMain(false);
+    }
+  };
+
+  const handlePushDelivery = async () => {
+    if (!selectedTaskId || !taskKey) return;
+    if (inFlightTasksRef.current.has(taskKey)) return;
+
+    const originProjectId = activeProjectId;
+    const originTaskId = selectedTaskId;
+    const originTaskKey = taskKey;
+
+    inFlightTasksRef.current.add(originTaskKey);
+    setBusyByTask((prev) => ({ ...prev, [originTaskKey]: "push" }));
+
+    try {
+      const res = await api.pushTaskDelivery(originTaskId, originProjectId);
+      updateTaskDetailCache(originProjectId, originTaskId, res.detail);
+      showToast(
+        `已推送 ${res.delivery.targetBranch || "主干"} 至 ${res.delivery.pushRemote || "origin"}`,
+        "success",
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "推送远端失败", "error");
+      invalidateProjectTasks(originProjectId, originTaskId);
+    } finally {
+      inFlightTasksRef.current.delete(originTaskKey);
+      setBusyByTask((prev) => {
+        if (!(originTaskKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[originTaskKey];
+        return next;
+      });
     }
   };
 
@@ -866,6 +917,9 @@ export function MangosteenWorkspace() {
     syncPr: (triggerEl) => {
       void handleSyncPr(triggerEl);
     },
+    pushDelivery: () => {
+      void handlePushDelivery();
+    },
     retryDiff,
     receiptRef,
     prLinkRef,
@@ -897,6 +951,7 @@ export function MangosteenWorkspace() {
         subject={deliverySubject}
         body={deliveryBody}
         prBody={deliveryPrBody}
+        pushAfterMerge={pushAfterMerge}
         releaseAfterPr={releaseAfterPr}
         summarizerTarget={summarizerTarget}
         harnesses={resolveNodeHarnesses(hubData, activeProjectId)}
@@ -922,6 +977,7 @@ export function MangosteenWorkspace() {
           markFieldEdited("prBody");
           setDeliveryPrBody(value);
         }}
+        onPushAfterMergeChange={setPushAfterMerge}
         onReleaseAfterPrChange={setReleaseAfterPr}
         onSummarizerChange={handleSummarizerChange}
         onGenerateText={(force) => void handleGenerateDeliveryText(force)}

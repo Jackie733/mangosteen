@@ -1,10 +1,12 @@
 import type { ReactNode, RefObject } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   GitMerge,
   GitPullRequest,
   RefreshCw,
+  Upload,
 } from "lucide-react";
 import {
   formatDeliveryReviewBadge,
@@ -14,7 +16,7 @@ import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 
-export type DeliveryBusyAction = "merge" | "pr" | "sync-pr" | null;
+export type DeliveryBusyAction = "merge" | "pr" | "sync-pr" | "push" | null;
 
 export interface TaskDeliveryBarProps {
   view: TaskDeliveryViewModel;
@@ -22,6 +24,7 @@ export interface TaskDeliveryBarProps {
   diffFetching: boolean;
   onOpenForm: (mode: "merge" | "pr", triggerEl: HTMLElement | null) => void;
   onSyncPr: (triggerEl: HTMLElement | null) => void;
+  onPushDelivery?: () => void;
   onRetryDiff: () => void;
   receiptRef: RefObject<HTMLDivElement | null>;
   prLinkRef: RefObject<HTMLAnchorElement | null>;
@@ -61,6 +64,7 @@ export function TaskDeliveryBar({
   diffFetching,
   onOpenForm,
   onSyncPr,
+  onPushDelivery,
   onRetryDiff,
   receiptRef,
   prLinkRef,
@@ -131,25 +135,60 @@ export function TaskDeliveryBar({
 
   if (view.barKind === "delivered_local" && delivery) {
     const shortHash = delivery.shortHash || delivery.commitHash?.slice(0, 8) || null;
+    const remoteName = delivery.pushRemote || "origin";
+    const pushedOk = delivery.pushedToRemote === true;
+    const pushFailed = delivery.pushedToRemote === false && Boolean(delivery.pushError);
+    const canOfferPush = Boolean(onPushDelivery && !pushedOk && (pushFailed || view.hasOriginRemote));
     return (
       <DeliveryBarShell barKind={view.barKind} tone="success">
-        <div
-          ref={receiptRef}
-          tabIndex={-1}
-          data-testid="delivery-bar-receipt"
-          className="flex flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
-          <span className="font-medium text-foreground">已合入本地主干</span>
-          {delivery.targetBranch && (
-            <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-branch">
-              {delivery.targetBranch}
-            </Badge>
-          )}
-          {shortHash && (
-            <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-hash">
-              {shortHash}
-            </Badge>
+        <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
+          <div
+            ref={receiptRef}
+            tabIndex={-1}
+            data-testid="delivery-bar-receipt"
+            className="flex min-w-0 flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <CheckCircle2 className="size-3.5 shrink-0 text-success" aria-hidden="true" />
+            <span className="font-medium text-foreground">
+              {pushedOk ? `已合入并推送至 ${remoteName}` : "已合入本地主干"}
+            </span>
+            {delivery.targetBranch && (
+              <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-branch">
+                {delivery.targetBranch}
+              </Badge>
+            )}
+            {shortHash && (
+              <Badge size="sm" variant="outline" className="font-mono" data-testid="delivery-receipt-hash">
+                {shortHash}
+              </Badge>
+            )}
+            {pushFailed && (
+              <Badge
+                size="sm"
+                variant="warning"
+                data-testid="delivery-receipt-push-failed"
+                title={delivery.pushError ?? undefined}
+              >
+                <AlertTriangle className="size-3" aria-hidden="true" />
+                <span>推送失败</span>
+              </Badge>
+            )}
+          </div>
+          {canOfferPush && (
+            <div className="flex flex-wrap items-center justify-end gap-2 @[540px]:shrink-0">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={isSubmitting}
+                loading={busyAction === "push"}
+                data-testid="delivery-bar-push-btn"
+                onClick={onPushDelivery}
+              >
+                <Upload className="size-3.5" aria-hidden="true" />
+                <span>{pushFailed ? "重试推送" : `推送到 ${remoteName}`}</span>
+              </Button>
+            </div>
           )}
         </div>
       </DeliveryBarShell>
