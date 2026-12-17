@@ -22,6 +22,8 @@ import {
   enableCardFrameDispatch,
   extractCardActionContext,
   extractCardActionValue,
+  FeishuSendError,
+  formatFeishuApiError,
   toInboundMessage,
   toMenuInboundMessage,
   type FeishuBotMenuEvent,
@@ -1378,6 +1380,8 @@ test("elicitation supports direct unquoted reply for single pending item and Car
   expect(formJson).toContain('"tag":"form"');
   expect(formJson).toContain('"tag":"multi_select_static"');
   expect(formJson).toContain("submit_elicitation_form");
+  expect(formJson).toContain('"form_action_type":"submit"');
+  expect(formJson).not.toContain('"action_type"');
 
   // Missing required field returns warning toast and does NOT resolve yet.
   const incomplete = await f.controller.handleCardAction(
@@ -1551,8 +1555,17 @@ test("natural delivery guardrail opens DeliverConfirmCard without calling LLM, s
     expect(deliverMsg.msg.card.phase).toBe("confirm");
     expect(deliverMsg.msg.card.hasOriginRemote).toBe(true);
     const rendered = renderFeishuCard(deliverMsg.msg.card);
-    expect(JSON.stringify(rendered)).toContain("deliver_merge");
-    expect(JSON.stringify(rendered)).toContain("deliver_escape_chat");
+    const renderedJson = JSON.stringify(rendered);
+    expect(renderedJson).toContain("deliver_merge");
+    expect(renderedJson).toContain("deliver_escape_chat");
+    expect(renderedJson).toContain('"form_action_type":"submit"');
+    expect(renderedJson).not.toContain('"action_type"');
+    expect(
+      formatFeishuApiError({ response: { status: 400, data: { code: 230099, msg: "Failed to create card content" } } }),
+    ).toBe("HTTP 400 / 错误码 230099 / Failed to create card content");
+    expect(formatFeishuApiError(new FeishuSendError(200621, "parse card json err"))).toBe(
+      "错误码 200621 / parse card json err",
+    );
   }
 
   // Click deliver_merge (push=true) with edited commitMessage -> immediate submitting card, async partial_push_failed patch.

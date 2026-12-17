@@ -68,13 +68,13 @@ function button(
     size?: "small" | "medium";
     width?: "default" | "fill";
     disabled?: boolean;
-    actionType?: "form_submit" | "form_reset";
+    formActionType?: "submit" | "reset";
   } = {},
 ): Record<string, unknown> {
   return {
     tag: "button",
     ...(opts.name ? { name: opts.name } : {}),
-    ...(opts.actionType ? { action_type: opts.actionType } : {}),
+    ...(opts.formActionType ? { form_action_type: opts.formActionType } : {}),
     text: { tag: "plain_text", content: shorten(label, 40) },
     type: opts.type ?? "default",
     size: opts.size ?? "small",
@@ -526,7 +526,7 @@ function buildElicitationFormElements(card: ElicitationCardPayload): Record<stri
         runId: item.runId,
         elicitationId: item.elicitationId,
       },
-      { name: "submit_elicitation_btn", type: "primary", width: "fill", actionType: "form_submit" },
+      { name: "submit_elicitation_btn", type: "primary", width: "fill", formActionType: "submit" },
     ),
   );
 
@@ -932,12 +932,12 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
         button(
           "合入并推送 origin",
           { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "true" },
-          { name: "btn_merge_push", type: preferPr ? "default" : "primary", actionType: "form_submit" },
+          { name: "btn_merge_push", type: preferPr ? "default" : "primary", formActionType: "submit" },
         ),
         button(
           "仅合入主干",
           { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "false" },
-          { name: "btn_merge_local", type: "default", actionType: "form_submit" },
+          { name: "btn_merge_local", type: "default", formActionType: "submit" },
         ),
       );
     } else {
@@ -945,7 +945,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
         button(
           "确认合入主干",
           { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "false" },
-          { name: "btn_merge_local", type: preferPr ? "default" : "primary", actionType: "form_submit" },
+          { name: "btn_merge_local", type: preferPr ? "default" : "primary", formActionType: "submit" },
         ),
       );
     }
@@ -955,11 +955,12 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
         button(
           prLabel,
           { action: "deliver_pr", taskId: card.taskId, projectId: card.projectId },
-          { name: "btn_pr", type: preferPr ? "primary" : "default", actionType: "form_submit" },
+          { name: "btn_pr", type: preferPr ? "primary" : "default", formActionType: "submit" },
         ),
       );
     }
 
+    const defaultCommitMessage = card.commitMessage.replace(/\r?\n+/g, " ").trim().slice(0, 500);
     elements.push({
       tag: "form",
       name: "deliver_form",
@@ -968,7 +969,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
         {
           tag: "input",
           name: "commitMessage",
-          default_value: card.commitMessage,
+          default_value: defaultCommitMessage,
           placeholder: { tag: "plain_text", content: "输入提交标题（留空则使用默认标题）" },
           width: "fill",
         },

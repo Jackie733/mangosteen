@@ -37,9 +37,41 @@ export interface FeishuCardActionEvent {
 }
 
 export class FeishuSendError extends Error {
-  constructor(readonly code: number | undefined) {
+  constructor(
+    readonly code: number | undefined,
+    readonly feishuMsg?: string,
+  ) {
     super(`Feishu message rejected (${code ?? "unknown"})`);
   }
+}
+
+export function formatFeishuApiError(error: unknown): string {
+  if (error instanceof FeishuSendError) {
+    const parts = [
+      typeof error.code === "number" ? `错误码 ${error.code}` : null,
+      error.feishuMsg ? error.feishuMsg.replace(/\s+/g, " ").trim().slice(0, 240) : null,
+    ].filter(Boolean);
+    return parts.join(" / ");
+  }
+  const errObj = error as {
+    response?: { status?: number; data?: { code?: number; msg?: string } };
+    status?: number;
+    code?: number;
+    message?: string;
+  } | null;
+  const status = errObj?.response?.status ?? errObj?.status;
+  const code = errObj?.response?.data?.code ?? (typeof errObj?.code === "number" ? errObj.code : undefined);
+  const msg = typeof errObj?.response?.data?.msg === "string"
+    ? errObj.response.data.msg
+    : typeof errObj?.message === "string"
+      ? errObj.message
+      : undefined;
+  const parts = [
+    typeof status === "number" ? `HTTP ${status}` : null,
+    typeof code === "number" ? `错误码 ${code}` : null,
+    msg ? msg.replace(/\s+/g, " ").trim().slice(0, 240) : null,
+  ].filter(Boolean);
+  return parts.join(" / ");
 }
 
 export interface FeishuConfig {
@@ -338,8 +370,9 @@ export async function startFeishuChannel(
       data: { receive_id: config.openId, msg_type: msgType, content, ...(uuid ? { uuid } : {}) },
     });
     if (result.code !== 0) {
-      console.warn(`[mangosteen] 飞书发送消息失败（${msgType}），错误码 ${result.code}`);
-      throw new FeishuSendError(result.code);
+      const msg = typeof result.msg === "string" ? result.msg.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+      console.warn(`[mangosteen] 飞书发送消息失败（${msgType}），错误码 ${result.code}${msg ? `：${msg}` : ""}`);
+      throw new FeishuSendError(result.code, msg || undefined);
     }
     return result.data?.message_id;
   }
@@ -348,7 +381,9 @@ export async function startFeishuChannel(
     if (message.card) {
       try {
         return await sendRaw("interactive", JSON.stringify(renderFeishuCard(message.card)), uuid);
-      } catch {
+      } catch (error) {
+        const detail = formatFeishuApiError(error);
+        console.warn(`[mangosteen] 飞书发送交互卡片失败（type=${message.card.type}${detail ? `，${detail}` : ""}），已降级为纯文本`);
         // Fall back to plain text if card rendering or Feishu card validation fails.
         const fallbackUuid = uuid ? `${uuid.slice(0, 32)}-txt` : undefined;
         return sendRaw("text", JSON.stringify({ text: message.text }), fallbackUuid);
@@ -396,6 +431,9 @@ export async function startFeishuChannel(
       if (result.code === 99991672) {
         patchDisabled = true;
         console.warn("[mangosteen] 飞书未开通 im:message:update 权限，已自动关闭原位进度卡片更新");
+      } else {
+        const msg = typeof result.msg === "string" ? result.msg.replace(/\s+/g, " ").trim().slice(0, 240) : "";
+        console.warn(`[mangosteen] 飞书更新交互卡片失败（type=${message.card.type}，错误码 ${result.code}${msg ? ` / ${msg}` : ""}）`);
       }
       return false;
     } catch (error) {
@@ -404,6 +442,9 @@ export async function startFeishuChannel(
       if (code === 99991672) {
         patchDisabled = true;
         console.warn("[mangosteen] 飞书未开通 im:message:update 权限，已自动关闭原位进度卡片更新");
+      } else {
+        const detail = formatFeishuApiError(error);
+        console.warn(`[mangosteen] 飞书更新交互卡片失败（type=${message.card.type}${detail ? `，${detail}` : ""}）`);
       }
       return false;
     }
