@@ -1989,5 +1989,48 @@ test("hardens Feishu delivery receipts, busy guards, explicit false hasOriginRem
     expect(JSON.stringify(renderFeishuCard(mergedPrCard))).not.toContain("deliver_sync_pr");
   }
 
+  // 7. Mobile button rows use flex_mode="flow", budget max width per row (never 4 buttons jammed on 1 non-wrapping line),
+  //    and remote workspace tags avoid ugly double brackets "[[wsl] ...]".
+  const statusRendered = renderFeishuCard({
+    type: "status",
+    projectId: "proj-1",
+    workspaceName: "workbench",
+    taskId: planTaskId,
+    title: "跟随设备选项",
+    status: "review_concern",
+    isRunning: false,
+    isFocus: true,
+    isGeneral: false,
+    queuedCount: 0,
+    pendingElicitations: 0,
+    modelLabel: "agy / gemini-4-neon (high)",
+    reviewModelLabel: "自动异构推荐",
+  });
+  const statusColumnSets = statusRendered.body.elements.filter((el) => el.tag === "column_set");
+  expect(statusColumnSets.length).toBeGreaterThanOrEqual(3);
+  for (const row of statusColumnSets) {
+    expect(row.flex_mode).toBe("flow");
+    expect((row.columns as unknown[]).length).toBeLessThanOrEqual(3);
+  }
+
+  const tasksRendered = renderFeishuCard({
+    type: "tasks",
+    items: [
+      {
+        index: 4,
+        projectId: "wsl::deepmarketing",
+        taskId: "task-remote-1",
+        workspaceName: "[wsl] deepmarketing",
+        title: "拉取最新代码",
+        status: "checks_failed",
+        isRunning: false,
+        isFocus: false,
+      },
+    ],
+  });
+  const tasksJson = JSON.stringify(tasksRendered);
+  expect(tasksJson).toContain("[wsl · deepmarke…]");
+  expect(tasksJson).not.toContain("[[wsl]");
+
   controller.stop();
 });

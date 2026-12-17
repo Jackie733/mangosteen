@@ -92,7 +92,7 @@ function linkButton(
 function buttonRow(buttons: Record<string, unknown>[]): Record<string, unknown> {
   return {
     tag: "column_set",
-    flex_mode: "none",
+    flex_mode: "flow",
     horizontal_spacing: "small",
     columns: buttons.map((btn) => ({
       tag: "column",
@@ -101,6 +101,50 @@ function buttonRow(buttons: Record<string, unknown>[]): Record<string, unknown> 
       elements: [btn],
     })),
   };
+}
+
+function estimateButtonWidthPx(btn: Record<string, unknown>): number {
+  const textObj = btn.text as { content?: string } | undefined;
+  const label = typeof textObj?.content === "string" ? textObj.content : "";
+  let px = 28; // horizontal padding + border
+  for (const ch of label) {
+    px += ch.charCodeAt(0) > 0x7f ? 14 : 8;
+  }
+  return px;
+}
+
+/**
+ * Splits action buttons into mobile-safe rows (~264px inner budget, max 3 buttons/row)
+ * and pairs with `flex_mode: "flow"` so mobile Feishu never truncates button labels.
+ */
+function buttonRows(buttons: Record<string, unknown>[], maxPerRow = 3, maxRowPx = 264): Record<string, unknown>[] {
+  if (buttons.length === 0) return [];
+  const rows: Record<string, unknown>[][] = [];
+  let current: Record<string, unknown>[] = [];
+  let currentPx = 0;
+  for (const btn of buttons) {
+    const w = estimateButtonWidthPx(btn);
+    const gap = current.length > 0 ? 8 : 0;
+    if (current.length > 0 && (current.length >= maxPerRow || currentPx + gap + w > maxRowPx)) {
+      rows.push(current);
+      current = [btn];
+      currentPx = w;
+    } else {
+      current.push(btn);
+      currentPx += gap + w;
+    }
+  }
+  if (current.length > 0) rows.push(current);
+  return rows.map((row) => buttonRow(row));
+}
+
+function formatWorkspaceTag(workspaceName: string): string {
+  const clean = workspaceName.trim();
+  const scoped = /^\[([^\]]+)\]\s*(.+)$/.exec(clean);
+  if (scoped) {
+    return `[${shorten(`${scoped[1]!.trim()} · ${scoped[2]!.trim()}`, 16)}]`;
+  }
+  return `[${shorten(clean, 14)}]`;
 }
 
 function splitRow(leftMarkdown: string, rightButtons: Record<string, unknown>[]): Record<string, unknown> {
@@ -134,7 +178,7 @@ function buildTasksCard(card: TasksCardPayload): FeishuCardJson {
     for (const item of card.items) {
       const prefix = item.isFocus ? "★ " : "";
       const modeTag = item.mode === "plan" ? " · Plan" : "";
-      const left = `${prefix}**#${item.index}** [${shorten(item.workspaceName, 12)}] ${shorten(item.title, 26)}\n<font color='grey'>${statusLabel(item.status)}${modeTag}</font>`;
+      const left = `${prefix}**#${item.index}** ${formatWorkspaceTag(item.workspaceName)} ${shorten(item.title, 26)}\n<font color='grey'>${statusLabel(item.status)}${modeTag}</font>`;
       const actions: Record<string, unknown>[] = [];
       if (item.isFocus) {
         actions.push(button("当前", { action: "noop" }, { type: "default", disabled: true }));
@@ -272,7 +316,7 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
     const activeEffort = current.reasoningEffort ?? selectedItem?.defaultEffort;
     elements.push(hr());
     elements.push(markdown("**思考深度**"));
-    elements.push(buttonRow(
+    elements.push(...buttonRows(
       efforts.slice(0, 5).map((effort) =>
         button(
           effort,
@@ -338,10 +382,7 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
   if (card.openUrl) {
     actions.push(linkButton("在 MGS 打开", card.openUrl));
   }
-  elements.push(hr());
-  for (let i = 0; i < actions.length; i += 4) {
-    elements.push(buttonRow(actions.slice(i, i + 4)));
-  }
+  elements.push(hr(), ...buttonRows(actions));
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   return {
     schema: "2.0",
@@ -511,7 +552,7 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
     if (buttonField.description) elements.push(markdown(`<font color='grey'>${shorten(buttonField.description, 200)}</font>`));
     elements.push(hr());
     if (buttonField.kind === "boolean") {
-      elements.push(buttonRow([
+      elements.push(...buttonRows([
         button("是", {
           action: "answer_elicitation",
           projectId: card.projectId,
@@ -649,10 +690,7 @@ function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
     );
   }
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
-  elements.push(buttonRow(actions.slice(0, 4)));
-  if (actions.length > 4) {
-    elements.push(buttonRow(actions.slice(4)));
-  }
+  elements.push(...buttonRows(actions));
   const template = card.kind === "ready_to_deliver" || card.kind === "pr_ready"
     ? "green"
     : card.kind === "review_block" || card.kind === "pr_failed"
@@ -758,10 +796,7 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
   }
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
 
-  elements.push(hr());
-  for (let i = 0; i < actions.length; i += 4) {
-    elements.push(buttonRow(actions.slice(i, i + 4)));
-  }
+  elements.push(hr(), ...buttonRows(actions));
 
   return {
     schema: "2.0",
@@ -827,10 +862,7 @@ function buildPlanCard(card: PlanCardPayload): FeishuCardJson {
   );
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
 
-  elements.push(hr());
-  for (let i = 0; i < actions.length; i += 4) {
-    elements.push(buttonRow(actions.slice(i, i + 4)));
-  }
+  elements.push(hr(), ...buttonRows(actions));
 
   const subtitle = [
     `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 24)}${card.index ? ` #${card.index}` : ""}`,
@@ -923,7 +955,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
           placeholder: { tag: "plain_text", content: "输入提交标题（留空则使用默认标题）" },
           width: "fill",
         },
-        buttonRow(submitButtons),
+        ...buttonRows(submitButtons),
       ],
     });
 
@@ -955,10 +987,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     );
     if (card.openUrl) auxButtons.push(linkButton("在 MGS 打开", card.openUrl));
 
-    elements.push(hr());
-    for (let i = 0; i < auxButtons.length; i += 4) {
-      elements.push(buttonRow(auxButtons.slice(i, i + 4)));
-    }
+    elements.push(hr(), ...buttonRows(auxButtons));
 
     return {
       schema: "2.0",
@@ -1007,7 +1036,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     postActions.push(linkButton("在 MGS 打开", card.openUrl));
   }
   if (postActions.length > 0) {
-    elements.push(hr(), buttonRow(postActions.slice(0, 4)));
+    elements.push(hr(), ...buttonRows(postActions));
   }
 
   const headerMap: Record<DeliverCardPayload["phase"], { title: string; template: string }> = {
@@ -1081,7 +1110,7 @@ function buildProgressCard(card: ProgressCardPayload): FeishuCardJson {
     actions.push(linkButton("在 MGS 打开", card.openUrl));
   }
   if (actions.length > 0) {
-    elements.push(hr(), buttonRow(actions));
+    elements.push(hr(), ...buttonRows(actions));
   }
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   return {
@@ -1125,10 +1154,7 @@ function buildDiffCard(card: DiffCardPayload): FeishuCardJson {
     button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
   );
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
-  elements.push(hr());
-  for (let i = 0; i < actions.length; i += 4) {
-    elements.push(buttonRow(actions.slice(i, i + 4)));
-  }
+  elements.push(hr(), ...buttonRows(actions));
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   return {
     schema: "2.0",
@@ -1153,7 +1179,7 @@ function buildCloseConfirmCard(card: CloseConfirmCardPayload): FeishuCardJson {
       button("取消", { action: "cancel_close", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
     ];
     if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
-    elements.push(hr(), buttonRow(actions));
+    elements.push(hr(), ...buttonRows(actions));
   }
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   return {
