@@ -291,6 +291,26 @@ export async function observeGitSnapshot(root: string): Promise<BaselineSnapshot
   return observed ? observed.snapshot : null;
 }
 
+/**
+ * Lightweight read-only dirty check using the exact same filtered porcelain status as
+ * `observeGitSnapshot` / `mergeTaskToMain`, without staging files or writing objects to `.git/objects`.
+ */
+export async function observeGitDirtyStatus(root: string): Promise<{ dirty: boolean; filesCount: number } | null> {
+  const base = canonicalRoot(root);
+  let statusRes: ExecResult;
+  try {
+    statusRes = await execGit(base, ["status", "--porcelain=v1", "-z", "-uall", "--", ".", ...EXCLUDE_PATHSPECS]);
+  } catch {
+    return null;
+  }
+  if (statusRes.code !== 0) return null;
+  const entries = parsePorcelainZ(statusRes.stdout);
+  return {
+    dirty: entries.length > 0,
+    filesCount: entries.length,
+  };
+}
+
 /** Reads current branch, HEAD, and uncommitted files (excluding .mangosteen metadata) for delivery wrap-up. */
 export async function inspectWorkingTreeForDelivery(root: string): Promise<{
   isGitRepo: boolean;

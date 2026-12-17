@@ -904,6 +904,7 @@ function buildPlanCard(card: PlanCardPayload): FeishuCardJson {
 function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   const elements: Record<string, unknown>[] = [];
+  const canGuidePr = Boolean(card.remoteProvider) && card.hasOriginRemote !== false;
 
   const summaryLines = [
     card.branch ? `**分支**：\`${card.branch}\`${card.baseBranch ? ` → \`${card.baseBranch}\`` : ""}` : null,
@@ -915,7 +916,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
       ? `<font color='orange'>⚠️ 主干已新增 ${card.behindCommits} 个提交，建议先同步主干再合入。</font>`
       : null,
     card.mainDirty
-      ? `<font color='orange'>⚠️ 主仓库工作区存在${(card.mainDirtyFilesCount ?? 0) > 0 ? ` ${card.mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${card.remoteProvider ? "；建议改走「推送并创建 PR」（在独立 Worktree 执行，不受主仓库影响）" : "，请先提交或暂存主仓库后再合入"}。</font>`
+      ? `<font color='orange'>⚠️ 主仓库工作区存在${(card.mainDirtyFilesCount ?? 0) > 0 ? ` ${card.mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${canGuidePr ? "；建议改走「推送并创建 PR」（在独立 Worktree 执行，不受主仓库影响）" : "，请先提交或暂存主仓库后再合入"}。</font>`
       : null,
   ].filter(Boolean);
   if (summaryLines.length > 0) {
@@ -929,7 +930,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     elements.push(hr());
 
     const submitButtons: Record<string, unknown>[] = [];
-    const preferPr = Boolean(card.remoteProvider) && (card.mode === "pr" || Boolean(card.mainDirty));
+    const preferPr = Boolean(card.remoteProvider) && (card.mode === "pr" || (Boolean(card.mainDirty) && canGuidePr));
     const prButton = card.remoteProvider
       ? button(
           card.existingPr?.state === "open" ? `更新 PR #${card.existingPr.number}` : "推送并创建 PR",
@@ -937,7 +938,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
           { name: "btn_pr", type: preferPr ? "primary" : "default", formActionType: "submit" },
         )
       : null;
-    if (prButton && card.mainDirty) {
+    if (prButton && card.mainDirty && canGuidePr) {
       submitButtons.push(prButton);
     }
     if (card.hasOriginRemote) {
@@ -962,7 +963,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
         ),
       );
     }
-    if (prButton && !card.mainDirty) {
+    if (prButton && !(card.mainDirty && canGuidePr)) {
       submitButtons.push(prButton);
     }
 
@@ -1046,10 +1047,14 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
       button("重试推送 origin", { action: "deliver_push_retry", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
     );
   } else if (card.phase === "failed") {
-    if (card.mainDirtyDetected && card.remoteProvider) {
+    if (card.mainDirtyDetected && canGuidePr) {
       const switchPrLabel = card.existingPr?.state === "open" ? `改为更新 PR #${card.existingPr.number}` : "改为推送并创建 PR";
       postActions.push(
-        button(switchPrLabel, { action: "open_deliver", taskId: card.taskId, projectId: card.projectId, mode: "pr" }, { type: "primary" }),
+        button(
+          switchPrLabel,
+          { action: "open_deliver", taskId: card.taskId, projectId: card.projectId, mode: "pr", preserveCommit: "true" },
+          { type: "primary" },
+        ),
       );
     }
     if (card.conflictDetected) {

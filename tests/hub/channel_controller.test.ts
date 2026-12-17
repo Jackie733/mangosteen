@@ -2161,10 +2161,11 @@ test("warns when main repo is dirty and guides Feishu delivery toward PR on conf
     expect(json.indexOf("推送并创建 PR")).toBeLessThan(json.indexOf("合入并推送 origin"));
   }
 
-  // 2. If user still clicks local merge and it fails due to dirty main, failed card guides directly to PR.
+  // 2. If user still clicks local merge with an edited commit message and it fails due to dirty main,
+  //    failed card guides directly to PR and reopening PR preserves the edited commit message.
   await controller.handleCardAction(
     { action: "deliver_merge", taskId, projectId: "proj-1", push: "false" },
-    { messageId: confirmMsg.id, formValue: { commitMessage: "feat: dirty main guidance" } },
+    { messageId: confirmMsg.id, formValue: { commitMessage: "feat: custom edited commit" } },
   );
   await new Promise((r) => setTimeout(r, 30));
   const failPatch = patches.at(-1)!;
@@ -2173,10 +2174,71 @@ test("warns when main repo is dirty and guides Feishu delivery toward PR on conf
     expect(failPatch.msg.card.phase).toBe("failed");
     expect(failPatch.msg.card.mainDirtyDetected).toBe(true);
     expect(failPatch.msg.card.remoteProvider).toBe("github");
+    expect(failPatch.msg.card.hasOriginRemote).toBe(true);
     const failJson = JSON.stringify(renderFeishuCard(failPatch.msg.card));
     expect(failJson).toContain("改为推送并创建 PR");
     expect(failJson).toContain('"mode":"pr"');
+    expect(failJson).toContain('"preserveCommit":"true"');
   }
+
+  await controller.handleCardAction({
+    action: "open_deliver",
+    taskId,
+    projectId: "proj-1",
+    mode: "pr",
+    preserveCommit: "true",
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const reopenedPrMsg = sent.at(-1)!;
+  expect(reopenedPrMsg.msg.card?.type).toBe("deliver");
+  if (reopenedPrMsg.msg.card?.type === "deliver") {
+    expect(reopenedPrMsg.msg.card.mode).toBe("pr");
+    expect(reopenedPrMsg.msg.card.commitMessage).toBe("feat: custom edited commit");
+  }
+
+  // 3. When origin remote is absent (hasOriginRemote=false), dirty main must NOT recommend PR even if remoteProvider is set.
+  const noOriginConfirm = renderFeishuCard({
+    type: "deliver",
+    projectId: "proj-1",
+    workspaceName: "demo",
+    taskId,
+    title: "实现功能",
+    phase: "confirm",
+    mode: "merge",
+    filesChanged: 1,
+    additions: 5,
+    deletions: 1,
+    mainDirty: true,
+    mainDirtyFilesCount: 2,
+    hasOriginRemote: false,
+    remoteProvider: "github",
+    remoteRepo: "acme/demo",
+    commitMessage: "feat: no origin",
+  });
+  const noOriginConfirmJson = JSON.stringify(noOriginConfirm);
+  expect(noOriginConfirmJson).toContain("请先提交或暂存主仓库后再合入");
+  expect(noOriginConfirmJson).not.toContain("建议改走「推送并创建 PR」");
+  expect(noOriginConfirmJson.indexOf("确认合入主干")).toBeLessThan(noOriginConfirmJson.indexOf("推送并创建 PR"));
+
+  const noOriginFailed = renderFeishuCard({
+    type: "deliver",
+    projectId: "proj-1",
+    workspaceName: "demo",
+    taskId,
+    title: "实现功能",
+    phase: "failed",
+    mode: "merge",
+    filesChanged: 1,
+    additions: 5,
+    deletions: 1,
+    mainDirtyDetected: true,
+    hasOriginRemote: false,
+    remoteProvider: "github",
+    remoteRepo: "acme/demo",
+    commitMessage: "feat: no origin",
+    statusMessage: "❌ 主仓库工作区存在未提交改动",
+  });
+  expect(JSON.stringify(noOriginFailed)).not.toContain("改为推送并创建 PR");
 
   controller.stop();
   rmSync(dir, { recursive: true, force: true });

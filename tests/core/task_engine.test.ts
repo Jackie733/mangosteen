@@ -95,11 +95,16 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     expect(beforeSync.mainDirty).toBe(false);
     expect(beforeSync.mainDirtyFilesCount).toBe(0);
 
-    fs.writeFileSync(path.join(repoRoot, "scratch-main-edit.txt"), "dirty\n");
+    const dirtyFilePath = path.join(repoRoot, "scratch-main-edit.txt");
+    fs.writeFileSync(dirtyFilePath, "dirty-untracked-content-unique-blob\n");
+    const dirtyBlobOid = execFileSync("git", ["hash-object", dirtyFilePath], { cwd: repoRoot, encoding: "utf8" }).trim();
     const whileMainDirty = await getTaskDiff(repoRoot, task.id);
     expect(whileMainDirty.mainDirty).toBe(true);
     expect(whileMainDirty.mainDirtyFilesCount).toBe(1);
-    fs.rmSync(path.join(repoRoot, "scratch-main-edit.txt"));
+    // Read-only porcelain dirty check must NOT write untracked main-checkout blobs into .git/objects.
+    const blobDir = path.join(repoRoot, ".git", "objects", dirtyBlobOid.slice(0, 2), dirtyBlobOid.slice(2));
+    expect(fs.existsSync(blobDir)).toBe(false);
+    fs.rmSync(dirtyFilePath);
 
     const synced = await syncTaskWorktreeWithMain(repoRoot, task.id);
     expect(synced.synced).toBe(true);

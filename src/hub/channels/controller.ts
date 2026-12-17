@@ -366,6 +366,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
   const deliveryEscapeTexts = new Map<string, { ref: TaskRef; text: string }>();
   /** Latest AI-generated delivery draft per task so new PRs retain structured PR descriptions. */
   const latestSuggestedDelivery = new Map<string, { subject: string; prBody: string }>();
+  /** Latest submitted commit message per task when local merge fails so switching to PR preserves user edits. */
+  const failedDeliverCommitMessages = new Map<string, string>();
 
   function resolveHasOriginRemote(diff: { hasOriginRemote?: boolean; remoteProvider?: string | null } | null | undefined): boolean {
     if (!diff) return false;
@@ -1160,9 +1162,10 @@ export function createChannelController(deps: ChannelControllerDeps) {
     const commitMessage = opts.commitMessage?.trim() || fallback.subject || state.title;
     const mainDirty = Boolean(diff.mainDirty);
     const mainDirtyFilesCount = diff.mainDirtyFilesCount ?? 0;
-    const mode = opts.mode ?? (diff.remoteProvider && (existingPr?.state === "open" || mainDirty) ? "pr" : "merge");
     const { checksSummary, reviewSummary } = formatDeliverSignals(state, diff);
     const hasOriginRemote = resolveHasOriginRemote(diff);
+    const canGuidePr = Boolean(diff.remoteProvider && hasOriginRemote);
+    const mode = opts.mode ?? (canGuidePr && (existingPr?.state === "open" || mainDirty) ? "pr" : "merge");
 
     const textLines = [
       header(ref, state),
@@ -1172,7 +1175,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
       checksSummary ? `检查：${checksSummary}` : null,
       reviewSummary ? `审查：${reviewSummary}` : null,
       mainDirty
-        ? `提示：主仓库工作区存在${mainDirtyFilesCount > 0 ? ` ${mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${diff.remoteProvider ? "，建议改为推送并创建 PR" : "，请先提交或暂存主仓库后再合入"}`
+        ? `提示：主仓库工作区存在${mainDirtyFilesCount > 0 ? ` ${mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${canGuidePr ? "，建议改为推送并创建 PR" : "，请先提交或暂存主仓库后再合入"}`
         : null,
       `提交信息：${commitMessage}`,
     ].filter(Boolean);
@@ -2442,7 +2445,12 @@ export function createChannelController(deps: ChannelControllerDeps) {
         if (!ref || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
         const rawMode = str("mode");
         const mode = rawMode === "pr" ? "pr" : rawMode === "merge" ? "merge" : undefined;
-        void buildDeliverView(ref, mode ? { mode } : {})
+        const preservedCommit =
+          str("preserveCommit") === "true" ? failedDeliverCommitMessages.get(taskKey(ref)) : undefined;
+        void buildDeliverView(ref, {
+          ...(mode ? { mode } : {}),
+          ...(preservedCommit ? { commitMessage: preservedCommit } : {}),
+        })
           .then((view) => send(view, `deliver:${ref.taskId}:${Date.now()}`, ref, "info"))
           .catch((err) => {
             const msg = err instanceof MangosteenError ? err.message : "打开交付卡片失败";
@@ -2580,6 +2588,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         void (async () => {
           try {
             const res = await backend.mergeTaskToMain!(ws, ref.taskId, { commitMessage, push });
+            failedDeliverCommitMessages.delete(taskKey(ref));
             if (sameTaskRef(store.state.focus, ref)) focus(null);
             if (normalizeTaskRefNodeId(ws.nodeId) === "local") {
               deps.onTaskUpdated({ root: ref.root, id: ref.taskId, projectUpdated: true });
@@ -2640,12 +2649,21 @@ export function createChannelController(deps: ChannelControllerDeps) {
             const reason = err instanceof MangosteenError ? err.message : "合入主干失败，请在 MGS 查看详情";
             const conflictDetected = /冲突|conflict/i.test(reason);
             const mainDirtyDetected = /主仓库工作区存在未提交改动|主仓库.*未提交/.test(reason);
+            if (commitMessage.trim()) {
+              if (failedDeliverCommitMessages.size >= 64) {
+                const firstKey = failedDeliverCommitMessages.keys().next().value;
+                if (firstKey) failedDeliverCommitMessages.delete(firstKey);
+              }
+              failedDeliverCommitMessages.set(taskKey(ref), commitMessage.trim());
+            }
             const latestDiff = mainDirtyDetected && backend.getTaskDiff
               ? await backend.getTaskDiff(ws, ref.taskId).catch(() => null)
               : null;
             const failRemoteProvider = latestDiff?.remoteProvider ?? state.delivery?.pr?.provider ?? null;
             const failRemoteRepo = latestDiff?.remoteRepo ?? state.delivery?.pr?.repo ?? null;
-            const failStatusMessage = mainDirtyDetected && failRemoteProvider
+            const failHasOriginRemote = resolveHasOriginRemote(latestDiff);
+            const canGuidePr = Boolean(failRemoteProvider && failHasOriginRemote);
+            const failStatusMessage = mainDirtyDetected && canGuidePr
               ? `❌ ${reason}\n\n可改为「推送并创建 PR」（在独立 Worktree 执行，不受主仓库未提交改动影响）。`
               : `❌ ${reason}`;
             const failCard: DeliverCardPayload = {
@@ -2654,6 +2672,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
               statusMessage: failStatusMessage,
               conflictDetected,
               mainDirtyDetected,
+              hasOriginRemote: failHasOriginRemote,
               ...(failRemoteProvider ? { remoteProvider: failRemoteProvider } : {}),
               ...(failRemoteRepo ? { remoteRepo: failRemoteRepo } : {}),
               ...(state.delivery?.pr ? { existingPr: state.delivery.pr } : {}),
@@ -2818,6 +2837,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
               prTitle: commitMessage,
               ...(newPrBody !== undefined ? { prBody: newPrBody } : {}),
             });
+            failedDeliverCommitMessages.delete(taskKey(ref));
             if (normalizeTaskRefNodeId(ws.nodeId) === "local") {
               deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
             }
@@ -2934,6 +2954,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         const ws = ref ? workspaceOfRef(ref) : undefined;
         const state = ref ? await readTask(ref) : null;
         if (!ref || !ws || !state) return { toast: { type: "info", content: "已取消交付" } };
+        failedDeliverCommitMessages.delete(taskKey(ref));
         return {
           toast: { type: "info", content: "已取消交付" },
           card: {

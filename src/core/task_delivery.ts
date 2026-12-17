@@ -20,8 +20,8 @@ import {
   isBranchContentLanded,
   observeCommitChanges,
   observeGitChanges,
+  observeGitDirtyStatus,
   observeGitSnapshot,
-  observeGitSnapshotWithEntries,
   pushBranchToRemote,
   readGitCommitFile,
   resolveDefaultBaseBranch,
@@ -297,11 +297,11 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
   }
 
   const wipCheckpoints = listTaskWipCheckpoints(base, taskId);
-  const [remote, originRemoteUrl, mainObserved] = await Promise.all([
+  const [remote, originRemoteUrl, mainDirtyStatus] = await Promise.all([
     detectRemoteProvider(base, projectMeta),
     getGitRemoteUrl(base, "origin").catch(() => null),
     hasActiveWorktree && usesLiveWorkingTree
-      ? observeGitSnapshotWithEntries(base).catch(() => null)
+      ? observeGitDirtyStatus(base).catch(() => null)
       : Promise.resolve(null),
   ]);
   const suggestedCommitMessage = state.title.trim() || `Update from ${state.id}`;
@@ -314,8 +314,8 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
     baseBranch,
     baseHead,
     behindCommits: inspection.behindCommits,
-    mainDirty: Boolean(mainObserved?.snapshot.dirty),
-    mainDirtyFilesCount: mainObserved?.entries.length ?? 0,
+    mainDirty: Boolean(mainDirtyStatus?.dirty),
+    mainDirtyFilesCount: mainDirtyStatus?.filesCount ?? 0,
     observation,
     diffStats,
     wipCheckpoints,

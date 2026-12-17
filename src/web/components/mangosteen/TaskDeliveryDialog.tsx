@@ -213,11 +213,11 @@ export function TaskDeliveryDialog({
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">
                   主仓库工作区存在{view.mainDirtyFilesCount > 0 ? ` ${view.mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干
-                  {view.canCreateOrUpdatePr
+                  {view.canCreateOrUpdatePr && view.hasOriginRemote
                     ? "；可改为创建/更新 PR（在独立 Worktree 执行，不受主仓库影响），或先提交/暂存主仓库改动。"
                     : "，请先提交或暂存主仓库改动后再合入。"}
                 </AlertDescription>
-                {view.canCreateOrUpdatePr && onSwitchToPr && (
+                {view.canCreateOrUpdatePr && view.hasOriginRemote && onSwitchToPr && (
                   <AlertAction>
                     <Button
                       type="button"

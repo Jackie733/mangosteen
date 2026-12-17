@@ -404,7 +404,7 @@ export function MangosteenWorkspace() {
     );
     setDialogMode(mode);
 
-    if (diffQuery.isError || !diffQuery.data) {
+    if (mode === "merge" || diffQuery.isError || !diffQuery.data) {
       void diffQuery.refetch();
     }
   };
@@ -562,6 +562,9 @@ export function MangosteenWorkspace() {
       const message = err instanceof Error ? err.message : "交付失败";
       if (currentTaskKeyRef.current === originTaskKey) {
         setSubmitError(message);
+        if (action === "merge" && /主仓库工作区存在未提交改动|主仓库.*未提交/.test(message)) {
+          void diffQuery.refetch();
+        }
       } else {
         showToast(message, "error");
       }
