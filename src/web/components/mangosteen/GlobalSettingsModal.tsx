@@ -7,6 +7,7 @@ import {
   FolderPlus,
   Globe,
   MessageCircle,
+  Monitor,
   Moon,
   RefreshCw,
   RotateCcw,
@@ -486,7 +487,9 @@ export function GlobalSettingsModal() {
           {/* Theme */}
           <section className="flex flex-wrap items-center justify-between gap-4 pb-3">
             <div className="flex min-w-0 items-center gap-2">
-              {theme === "dark" ? (
+              {theme === "system" ? (
+                <Monitor aria-hidden="true" className="size-3.5 text-muted-foreground" />
+              ) : theme === "dark" ? (
                 <Moon aria-hidden="true" className="size-3.5 text-muted-foreground" />
               ) : (
                 <Sun aria-hidden="true" className="size-3.5 text-muted-foreground" />
@@ -498,6 +501,7 @@ export function GlobalSettingsModal() {
                 [
                   { id: "light", label: "浅色", icon: Sun },
                   { id: "dark", label: "深色", icon: Moon },
+                  { id: "system", label: "跟随设备", icon: Monitor },
                 ] as Array<{ id: ThemeMode; label: string; icon: typeof Sun }>
               ).map((option) => {
                 const Icon = option.icon;
