@@ -13,6 +13,7 @@ import { readDaemonInfo, resolveHubDir } from "../hub/registry.ts";
 import type { DaemonInfo } from "../hub/types.ts";
 import { ensureAuthCredentials, isLoopbackBind } from "../server/auth.ts";
 import { isDaemonHealthy, lanUrlFor } from "./daemon.ts";
+import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
 
 type Manager = "launchd" | "systemd";
 type Action = "start" | "stop" | "restart" | "status" | "uninstall";
@@ -40,11 +41,13 @@ export interface ServiceStatus {
   lanUrl?: string | null;
   definitionPath: string | null;
   generatedPassword?: string;
+  linger?: LingerStatus;
+  lingerWarning?: string;
 }
 export interface ServiceCommandResult { exitCode: number; stdout: string; stderr: string }
 export interface UserServiceManager {
   readServiceInstallation(): ServiceInstallation | null;
-  installUserService(options?: { port?: number; host?: string }): Promise<ServiceStatus>;
+  installUserService(options?: { port?: number; host?: string; noLinger?: boolean }): Promise<ServiceStatus>;
   controlUserService(action: Action): Promise<ServiceStatus>;
 }
 export interface UserServiceOptions {
@@ -55,6 +58,7 @@ export interface UserServiceOptions {
   execPath?: string;
   cliPath?: string;
   uid?: number;
+  username?: string;
   runCommand?: (command: string, args: string[]) => Promise<ServiceCommandResult>;
 }
 const NOT_INSTALLED: ServiceStatus = { installed: false, manager: null, id: null, active: false, healthy: false, url: null, definitionPath: null };
@@ -127,7 +131,9 @@ function definition(s: ServiceInstallation): string {
 }
 function execute(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<ServiceCommandResult> {
   const { promise, resolve, reject } = Promise.withResolvers<ServiceCommandResult>();
-  execFile(command, args, { env, encoding: "utf8", timeout: 15_000, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+  const execEnv = command === "loginctl" ? { ...env, LC_ALL: "C" } : env;
+  const timeout = command === "loginctl" ? 5_000 : 15_000;
+  execFile(command, args, { env: execEnv, encoding: "utf8", timeout, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
     if (error && (typeof error.code !== "number" || error.killed)) {
       reject(new MangosteenError("execution_failed", `${command} ${args.join(" ")}: ${error.message}${stderr ? `\n${stderr.trim()}` : ""}`));
     } else resolve({ exitCode: error ? Number(error.code) : 0, stdout, stderr });
@@ -207,7 +213,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (platform === "linux" && !wsl) {
       try { wsl = /microsoft|wsl/i.test(fs.readFileSync("/proc/sys/kernel/osrelease", "utf8")); } catch { /* Not WSL. */ }
     }
-    return platform === "darwin" ? "需要当前用户的图形登录会话 (launchctl gui/<uid>)。" : wsl ? "WSL2 需要启用 systemd 并具有可用的 systemctl --user 会话；参见 https://learn.microsoft.com/en-us/windows/wsl/systemd 。安装程序不会修改 /etc/wsl.conf 或启用 linger。" : "需要可用的 systemd --user 会话总线；不会自动启用 linger。可主动使用 mgs serve --port 4318 前台运行。";
+    return platform === "darwin" ? "需要当前用户的图形登录会话 (launchctl gui/<uid>)。" : wsl ? "WSL2 需要启用 systemd 并具有可用的 systemctl --user 会话；参见 https://learn.microsoft.com/en-us/windows/wsl/systemd 。安装程序不会修改 /etc/wsl.conf 或调用 sudo。" : "需要可用的 systemd --user 会话总线；安装程序不会调用 sudo。可主动使用 mgs serve --port 4318 前台运行。";
   }
   async function checked(kind: Manager, args: string[]): Promise<ServiceCommandResult> {
     const result = await command(kind, args);
@@ -237,25 +243,49 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (!options.hubDir) return readDaemonInfo();
     try { return JSON.parse(fs.readFileSync(path.join(hubDir, "daemon.json"), "utf8")) as DaemonInfo; } catch { return null; }
   }
-  async function status(s: ServiceInstallation): Promise<ServiceStatus> {
+  function lingerProbeOptions() {
+    return {
+      env,
+      uid,
+      username: options.username,
+      runCommand: run,
+    };
+  }
+  function withLinger(base: ServiceStatus, lingerRes: LingerResult): ServiceStatus {
+    return {
+      ...base,
+      linger: lingerRes.linger,
+      ...(lingerRes.lingerWarning ? { lingerWarning: lingerRes.lingerWarning } : {}),
+    };
+  }
+  async function status(s: ServiceInstallation, opts: { includeLinger?: boolean } = {}): Promise<ServiceStatus> {
     const state = await nativeState(s);
     const info = daemonInfo();
     const host = s.host ?? "127.0.0.1";
     const url = hubBindUrl(host, s.port);
     const lanUrl = lanUrlFor(host, s.port);
     const healthy = Boolean(state.active && state.pid > 0 && info && info.pid === state.pid && info.port === s.port && info.url === url && await isDaemonHealthy(info, hubDir));
-    return { installed: true, manager: s.manager, id: s.id, active: state.active, healthy, url: healthy ? url : null, ...(lanUrl ? { lanUrl } : {}), definitionPath: s.definitionPath };
+    const base: ServiceStatus = { installed: true, manager: s.manager, id: s.id, active: state.active, healthy, url: healthy ? url : null, ...(lanUrl ? { lanUrl } : {}), definitionPath: s.definitionPath };
+    if (opts.includeLinger !== false && s.manager === "systemd") {
+      return withLinger(base, await probeUserLinger(lingerProbeOptions()));
+    }
+    return base;
   }
-  async function waitHealthy(s: ServiceInstallation): Promise<ServiceStatus> {
+  async function waitHealthy(s: ServiceInstallation, opts: { includeLinger?: boolean } = {}): Promise<ServiceStatus> {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
-      const current = await status(s);
-      if (current.healthy) return current;
+      const current = await status(s, { includeLinger: false });
+      if (current.healthy) {
+        if (opts.includeLinger !== false && s.manager === "systemd") {
+          return withLinger(current, await probeUserLinger(lingerProbeOptions()));
+        }
+        return current;
+      }
       await delay(150);
     }
     fail(`用户服务未在 30 秒内通过健康检查（端口 ${s.port}，不会自动换端口）。检查 ${s.manager === "launchd" ? path.join(hubDir, "service.log") : `journalctl --user -u ${s.id}`}；安装记录已保留，可运行 mgs service status/uninstall。`);
   }
-  async function start(s: ServiceInstallation, restart = false): Promise<ServiceStatus> {
+  async function start(s: ServiceInstallation, restart = false, opts: { includeLinger?: boolean } = {}): Promise<ServiceStatus> {
     // A stale source/Bun location must not trigger executable discovery or detached fallback.
     for (const file of [s.bunPath, s.cliPath]) {
       try { fs.accessSync(file, fs.constants.R_OK); } catch { fail(`服务路径不可读: ${file}；请从固定源码目录重新运行部署安装`); }
@@ -266,7 +296,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       if (state.loaded) await checked(s.manager, ["kickstart", ...(restart ? ["-k"] : []), `${domain}/${s.id}`]);
       else await checked(s.manager, ["bootstrap", domain, s.definitionPath]);
     }
-    return waitHealthy(s);
+    return waitHealthy(s, opts);
   }
   async function stop(s: ServiceInstallation, uninstall = false): Promise<void> {
     const state = await nativeState(s);
@@ -278,8 +308,15 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       await delay(100);
     }
   }
-  async function installUserService(installOptions: { port?: number; host?: string } = {}): Promise<ServiceStatus> {
+  async function installUserService(installOptions: { port?: number; host?: string; noLinger?: boolean } = {}): Promise<ServiceStatus> {
     const kind = manager();
+    const finalizeInstall = async (base: ServiceStatus, generatedPassword?: string): Promise<ServiceStatus> => {
+      const enriched =
+        kind === "systemd"
+          ? withLinger(base, await ensureUserLinger({ ...lingerProbeOptions(), noLinger: installOptions.noLinger }))
+          : base;
+      return generatedPassword ? { ...enriched, generatedPassword } : enriched;
+    };
     const existing = readServiceInstallation();
     const port = installOptions.port ?? existing?.port ?? 4318;
     validPort(port);
@@ -319,8 +356,8 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 mgs stop，避免中断正在运行的任务，再安装用户服务。");
       await assertPortAvailable(port, bindHost);
     } else if (JSON.stringify(existing) === JSON.stringify(next)) {
-      const current = await status(existing);
-      if (current.healthy) return current;
+      const current = await status(existing, { includeLinger: false });
+      if (current.healthy) return finalizeInstall(current);
       const info = daemonInfo();
       if (info && await isDaemonHealthy(info, hubDir)) fail("发现未托管的健康 Hub；请先运行 mgs stop，避免中断正在运行的任务，再安装用户服务。");
       await assertPortAvailable(port, bindHost);
@@ -331,11 +368,11 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       if (kind === "systemd") {
         await checked(kind, ["daemon-reload"]);
         await checked(kind, ["enable", "--now", existing.id]);
-        const healthyStatus = await waitHealthy(existing);
-        return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
+        const healthyStatus = await waitHealthy(existing, { includeLinger: false });
+        return finalizeInstall(healthyStatus, generatedPassword);
       }
-      const healthyStatus = await start(existing);
-      return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
+      const healthyStatus = await start(existing, false, { includeLinger: false });
+      return finalizeInstall(healthyStatus, generatedPassword);
     } else {
       const prevState = await nativeState(existing);
       if (existing.port !== port || !prevState.active) {
@@ -360,11 +397,11 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     if (kind === "systemd") {
       await checked(kind, ["daemon-reload"]);
       await checked(kind, ["enable", "--now", next.id]);
-      const healthyStatus = await waitHealthy(next);
-      return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
+      const healthyStatus = await waitHealthy(next, { includeLinger: false });
+      return finalizeInstall(healthyStatus, generatedPassword);
     }
-    const healthyStatus = await start(next);
-    return generatedPassword ? { ...healthyStatus, generatedPassword } : healthyStatus;
+    const healthyStatus = await start(next, false, { includeLinger: false });
+    return finalizeInstall(healthyStatus, generatedPassword);
   }
   async function controlUserService(action: Action): Promise<ServiceStatus> {
     const s = readServiceInstallation();
@@ -375,7 +412,12 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
     await ensureManager(s.manager);
     if (action === "status") return status(s);
     if (action === "start" || action === "restart") {
-      if (action === "start") { const current = await status(s); if (current.healthy) return current; }
+      if (action === "start") {
+        const current = await status(s, { includeLinger: false });
+        if (current.healthy) {
+          return s.manager === "systemd" ? withLinger(current, await probeUserLinger(lingerProbeOptions())) : current;
+        }
+      }
       return start(s, action === "restart");
     }
     await stop(s, action === "uninstall");
@@ -400,5 +442,5 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
   return { readServiceInstallation, installUserService, controlUserService };
 }
 export function readServiceInstallation(): ServiceInstallation | null { return createUserServiceManager().readServiceInstallation(); }
-export function installUserService(options: { port?: number; host?: string } = {}): Promise<ServiceStatus> { return createUserServiceManager().installUserService(options); }
+export function installUserService(options: { port?: number; host?: string; noLinger?: boolean } = {}): Promise<ServiceStatus> { return createUserServiceManager().installUserService(options); }
 export function controlUserService(action: Action): Promise<ServiceStatus> { return createUserServiceManager().controlUserService(action); }

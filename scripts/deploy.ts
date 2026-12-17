@@ -12,6 +12,7 @@ interface DeployOptions {
   port?: number;
   host?: string;
   refreshEnv: boolean;
+  noLinger: boolean;
   installMode: "auto" | "production" | "with-dev";
 }
 
@@ -21,6 +22,7 @@ function parseArgs(args: string[]): DeployOptions {
   let portSupplied = false;
   let hostSupplied = false;
   let refreshEnv = false;
+  let noLinger = false;
   let installMode: "auto" | "production" | "with-dev" = "auto";
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -41,17 +43,19 @@ function parseArgs(args: string[]): DeployOptions {
       hostSupplied = true;
     } else if (arg === "--refresh-env" && !refreshEnv) {
       refreshEnv = true;
+    } else if (arg === "--no-linger" && !noLinger) {
+      noLinger = true;
     } else if (arg === "--production" && installMode === "auto") {
       installMode = "production";
     } else if (arg === "--with-dev" && installMode === "auto") {
       installMode = "with-dev";
     } else {
       throw new Error(
-        `Unknown or repeated argument: ${arg}. Usage: bun run deploy [--port 4318] [--host 127.0.0.1] [--refresh-env] [--production|--with-dev]`,
+        `Unknown or repeated argument: ${arg}. Usage: bun run deploy [--port 4318] [--host 127.0.0.1] [--refresh-env] [--no-linger] [--production|--with-dev]`,
       );
     }
   }
-  return { port, host, refreshEnv, installMode };
+  return { port, host, refreshEnv, noLinger, installMode };
 }
 
 async function runBun(bunPath: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<void> {
@@ -123,7 +127,14 @@ async function deployLocked(requested: DeployOptions, signal: AbortSignal): Prom
   console.log(`Platform: ${process.platform}/${process.arch}${process.env.WSL_DISTRO_NAME ? ` (WSL: ${process.env.WSL_DISTRO_NAME})` : ""}`);
   console.log(`Source: ${SOURCE_ROOT}`);
   console.log(`Scope: install this checkout's dependencies, link mgs for this user, and install/start a user service on ${bindHost}:${port}.`);
-  console.log("No Git pull, system upgrades, CLI authentication changes, data deletion, sudo, or linger configuration.");
+  console.log("No Git pull, system upgrades, CLI authentication changes, data deletion, or sudo.");
+  if (process.platform === "linux") {
+    console.log(
+      requested.noLinger
+        ? "Linger: skipped (--no-linger); existing user linger state will not be modified."
+        : "Linger: will attempt passwordless loginctl enable-linger (pass --no-linger to skip).",
+    );
+  }
   console.log("Keep this source directory and Bun executable in place. Deployment stops an existing Hub before refreshing its dependencies.");
 
   if (typeof Bun === "undefined") throw new Error("Run this script with Bun (current stable recommended).");
@@ -183,12 +194,18 @@ async function deployLocked(requested: DeployOptions, signal: AbortSignal): Prom
   };
   const startHub = async () => {
     signal.throwIfAborted();
-    const status = await service.installUserService({ port, host });
+    const status = await service.installUserService({
+      port,
+      host,
+      ...(requested.noLinger ? { noLinger: true } : {}),
+    });
     if (!status.installed || !status.active || !status.healthy) {
       throw new Error("Hub user service is not installed, active and healthy. Inspect mgs status.");
     }
     console.log(`\nHub ready: ${status.url}`);
     if (status.lanUrl) console.log(`LAN URL: ${status.lanUrl}`);
+    if (status.linger) console.log(`Linger: ${status.linger}`);
+    if (status.lingerWarning) console.log(`Warning: ${status.lingerWarning}`);
     if (status.generatedPassword) {
       console.log(`Generated LAN access password: ${status.generatedPassword}`);
     }

@@ -1,6 +1,6 @@
 # 用户级部署与访问检查
 
-Mangosteen 以单机多项目主控 Hub 为中心，使用当前用户的源码、Git 仓库、Agent CLI 及认证目录；同时支持其他机器（如 Windows WSL2、Linux 开发机或另一台 Mac）以无头执行节点（`mgs node`）通过主动出站 WebSocket 隧道接入同一主控 Hub 统一管理。macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`；不安装系统服务、不使用 sudo、不启用 linger、不创建 Windows 计划任务，也不提供原生 Windows Bun 服务。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
+Mangosteen 以单机多项目主控 Hub 为中心，使用当前用户的源码、Git 仓库、Agent CLI 及认证目录；同时支持其他机器（如 Windows WSL2、Linux 开发机或另一台 Mac）以无头执行节点（`mgs node`）通过主动出站 WebSocket 隧道接入同一主控 Hub 统一管理。macOS 使用 LaunchAgent，Linux 和 WSL2 使用 `systemd --user`；Linux / WSL2 下执行 `mgs service install` 与 `mgs node install` 时默认尝试无 `sudo` 启用当前用户的 `loginctl enable-linger`（可用 `--no-linger` 跳过，权限拒绝或不可用时自动降级并给出手动命令）。不安装系统服务、不调用 `sudo`、不修改 `/etc/wsl.conf`、不自动写入 Windows `.wslconfig` 或计划任务，也不提供原生 Windows Bun 服务。Hub 默认只监听 `127.0.0.1:4318`；显式以 `mgs service install --host 0.0.0.0` 安装才启用局域网访问，并以访问密码保护（见 §3）。
 
 macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完整 deploy 脚本、真实 launchd 安装/状态/幂等安装/启停/重启/崩溃恢复/卸载；卸载保留项目及 Hub 数据。HTTP health/HTML/JS/CSS、WebSocket `/ws`、CLI 冒烟检查均通过，Chromium 实际加载 Web 并添加切换项目。Linux 主机可访问用户级 systemd，但 Bun 下载超时，未完成运行验收；WSL2、Windows 客户端、重新登录及重启恢复未验证，需按文末流程验收。Hub 健康不等于外部模型执行成功。
 
@@ -25,7 +25,21 @@ macOS 已用 Bun 1.4.4 完成隔离部署验收：生产依赖冻结安装、完
 systemctl --user show-environment
 ```
 
-失败时先修复用户会话；脚本不会创建总线或启用 linger。unit 位于 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mangosteen-hub-<hash>.service`；如设置 XDG_CONFIG_HOME，必须使用绝对路径。用户服务随用户会话启动，不承诺注销后或无人登录时运行。
+失败时先修复用户会话；安装程序不会创建总线或调用 `sudo`。unit 位于 `${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/mangosteen-hub-<hash>.service`；如设置 XDG_CONFIG_HOME，必须使用绝对路径。
+
+**会话断开保活（linger）**：
+
+- 执行 `mgs service install`、`mgs node install` 或 `bun run deploy` 时，在服务启动并通过检查后，默认先探测当前用户的 linger 状态：若已启用则幂等跳过；若未启用则自动尝试无 `sudo` 执行 `loginctl --no-ask-password enable-linger <user>`。
+- 若希望显式跳过自动启用，可传入 `--no-linger`（例如 `mgs service install --no-linger`、`mgs node install --no-linger` 或 `bun run deploy --no-linger`）；`--no-linger` 仅跳过本次启用，**不会**关闭已启用的 linger。
+- 若系统 polkit 策略拒绝无密码授权、缺少 `loginctl` 或处于无 `systemd-logind` 的容器环境，安装程序**绝不调用 `sudo`、不阻塞安装完成**，而是降级输出原因与可手动执行的命令：
+
+```sh
+sudo loginctl enable-linger "$USER"
+```
+
+- 即便使用 `root` 通过 SSH 登录，由于服务依然托管在 `systemd --user`（`user@0.service`）下，断开 SSH 或机器重启后的自动保活同样依赖 linger（`root` 为 UID 0，安装时通常可直接无 `sudo` 启用成功）。
+- `mgs service status`、`mgs node status` 与 `mgs status`（含 `--json`）会实时返回 `linger` 字段（`enabled` / `disabled` / `unavailable`）；非 `enabled` 时会明确提示「断开会话或注销后不保活」。
+- 卸载服务（`uninstall`）**不会**执行 `loginctl disable-linger`，避免影响同一用户下同时托管的另一服务（Hub / Node）或其他用户级 systemd 单元。
 
 ### WSL2
 
@@ -38,7 +52,21 @@ systemd=true
 
 保存所有发行版中的工作后，在 Windows 运行 `wsl --shutdown`，再进入发行版。该命令会停止所有发行版。检查 `systemctl --user show-environment` 可达后再部署；仅看到 PID 1 是 systemd 不足以证明用户会话可用。安装脚本不修改 `/etc/wsl.conf`。
 
-systemd 服务本身不保证 WSL 实例持续存活。Windows 重启后仍需启动目标发行版及用户会话；不承诺 Windows 开机即自动可用。
+**WSL2 空闲保活边界与配置**：
+
+WSL2 保活分为两层：发行版内部由 `systemd --user` 与 `linger` 负责（安装时同样默认尝试无 `sudo` 启用，可用 `--no-linger` 跳过）；但 Windows 宿主机在关闭全部 WSL 终端窗口后仍会按空闲超时回收发行版实例与 WSL2 虚拟机。如需在关闭所有终端后保持 WSL2 内的 Hub 或 `mgs node` 持续在线，请按 [Microsoft：WSL 高级设置配置（`.wslconfig`）](https://learn.microsoft.com/en-us/windows/wsl/wsl-config) 由用户手动编辑 Windows 侧 `%UserProfile%\.wslconfig`：
+
+```ini
+[general]
+# 发行版在无前台会话/用户进程后的空闲超时（毫秒，默认 15000）；-1 表示禁用自动关闭
+instanceIdleTimeout=-1
+
+[wsl2]
+# WSL2 虚拟机在所有发行版停止后的空闲超时（毫秒，默认 60000，仅 Windows 11 支持）；负值如 -1 表示不自动关闭 VM
+vmIdleTimeout=-1
+```
+
+保存所有发行版中的工作后，在 Windows PowerShell 执行 `wsl --shutdown` 再重新进入目标发行版使 `.wslconfig` 生效。Mangosteen **不会**自动修改 `%UserProfile%\.wslconfig` 或创建 Windows 计划任务；Windows 重启后仍需先启动一次目标发行版及用户会话，不承诺 Windows 开机即自动可用。
 
 ## 2. 安装 → 检查 → Web
 
@@ -99,7 +127,7 @@ mgs restart
 mgs status
 ```
 
-安装后，既有 start/open/stop/restart 由服务管理器处理，不再另起 detached Hub 或直接给托管 PID 发停止信号。open 仅在健康后打开浏览器；start/open 保留当前项目注册语义。显式传入不同端口或非 loopback host 会报错，需重新安装配置。`mgs status` 保留 Hub 信息并增加 service 状态；`mgs service status` 的 installed、active（管理器状态）、healthy（运行时探针）是不同事实，查询不会启动服务。需要机器可读结果可加全局 `--json`。
+安装后，既有 start/open/stop/restart 由服务管理器处理，不再另起 detached Hub 或直接给托管 PID 发停止信号。open 仅在健康后打开浏览器；start/open 保留当前项目注册语义。显式传入不同端口或非 loopback host 会报错，需重新安装配置。`mgs status` 保留 Hub 信息并增加 service 状态；`mgs service status` 的 installed、active（管理器状态）、healthy（运行时探针）是不同事实，查询不会启动服务；Linux / WSL2 下还会实时返回 `linger`（`enabled` / `disabled` / `unavailable`），未启用时明确提示断开会话或注销后不保活。需要机器可读结果可加全局 `--json`。
 
 macOS stop 使用 bootout，避免 KeepAlive 立即拉回；保留 plist，下次登录仍会自动加载。Linux stop 不取消 enable，下次用户会话仍可启动。缺失或损坏的安装配置、丢失定义、管理器不可达均应诊断为错误，不回退到伪装的后台部署。
 
@@ -186,11 +214,12 @@ Gitee 不再使用私人令牌，也没有可写入界面保存的令牌。令�
 # 写入节点配置（<hubDir>/node.json，权限 0600），不占用前台终端
 mgs node connect http://<主控地址>:4318 --id wsl --token <令牌> --save-only
 # 如远端 Agent CLI 需要代理，先在当前 shell 导出 http_proxy/https_proxy/all_proxy/no_proxy
+# Linux / WSL2 默认尝试无 sudo 启用 linger（可加 --no-linger 跳过）
 mgs node install
 mgs node status
 ```
 
-- **生命周期管理**：支持 `mgs node start / stop / restart / status / uninstall`；macOS 使用独立 LaunchAgent，Linux/WSL2 使用独立 `systemd --user` unit，不监听任何 TCP 端口。重装失败时会自动回滚恢复既有配置与运行状态。
+- **生命周期管理**：支持 `mgs node start / stop / restart / status / uninstall`；macOS 使用独立 LaunchAgent，Linux/WSL2 使用独立 `systemd --user` unit，不监听任何 TCP 端口。重装失败时会自动回滚恢复既有配置与运行状态。Linux / WSL2 下 `mgs node status`（含 `--json`）同步报告 `linger` 状态与未启用保活提示；WSL2 节点如需在关闭全部终端后继续保持在线，请按 §1 WSL2 配置 `%UserProfile%\.wslconfig`。
 - **按设备独立配置**：每个节点可在 Web UI「全局设置 → CLI 与模型 / 自定义 ACP」中独立刷新本机 CLI、管理模型可见性与自定义 ACP Agent；飞书渠道也会按设备节点独立记住 `/model` 选择。
 - **远端沙箱预览与跨设备转入**：
   - 远端节点启动沙箱预览后，主控 Hub 自动分配独立动态端口，通过节点隧道穿透 HTTP（含 Cookie/重定向）与 WebSocket（支持 Vite/Next 等热更新），同时仅放行远端节点 `PreviewManager` 当前活跃端口以防 SSRF。
@@ -215,8 +244,14 @@ Invoke-RestMethod http://localhost:4318/api/health
 2. 浏览器确认实际 Web 而非 fallback，能添加/切换项目且 WebSocket 已连接；不必触发付费 Agent 任务。
 3. `mgs stop` 后至少等 6 秒，确认端口仍不可达；`mgs open` 通过管理器恢复且只有一个 Hub；restart 后恢复健康。
 4. 重复 install，确认健康 PID 不变。仅对专用测试 Hub 注入崩溃，确认管理器自动恢复；不要对真实任务进程操作。
-5. macOS/Linux 重新登录后检查恢复；WSL 在 Windows 重启并重新进入该用户会话后检查。WSL 还需从 Windows 跑 HTTP 探针和浏览器验收。
-6. uninstall 后确认管理器不再注册且端口关闭，项目和 Hub 数据仍在，再清理自己创建的临时资源。
+5. **Linux / Ubuntu 断开 SSH 保活验收**（同时覆盖 `mgs service` 与 `mgs node`）：
+   - 在 SSH 会话中执行 `mgs service install`（或 `mgs node install`），检查 `mgs service status --json` / `mgs node status --json` 中的 `linger` 字段。若目标机允许无 `sudo` 启用，应直接为 `enabled`；若受 polkit 限制降级为 `disabled`，确认安装仍成功且输出可复制的 `sudo loginctl enable-linger <user>`，手动执行该命令后再次检查 `status --json` 变为 `enabled`。
+   - 记录当前 Hub PID（`mgs status --json`）或节点进程 PID（`systemctl --user show <id> -p MainPID`），断开该用户的**全部** SSH / 登录会话，等待至少 30 秒（超过 `systemd-logind` 会话回收延迟）；期间可从另一台设备探测 Hub `/api/health` 或在主控 Hub 查看节点在线状态。重新 SSH 登录后核对 PID 未变化且服务保持健康/在线。
+   - 验证 `--no-linger`：在未启用 linger 的测试用户上执行 `mgs service install --no-linger` / `mgs node install --no-linger`，确认 `status` 诚实展示 `linger: "disabled"` 并提示「断开会话或注销后不保活」；在已启用 linger 的用户上执行 `--no-linger`，确认不会关闭已有 linger（仍为 `enabled`）。
+6. **macOS / WSL2 重新登录与空闲保活验收**：
+   - macOS 重新登录后检查服务恢复。
+   - WSL2 在按 §1 配置 `%UserProfile%\.wslconfig`（`instanceIdleTimeout=-1`、`vmIdleTimeout=-1`）并执行 `wsl --shutdown` 重启后，启动发行版并确认服务健康，关闭全部 WSL 终端窗口等待至少 60 秒，从 Windows PowerShell 运行 `wsl --list --running` 与 `Invoke-RestMethod http://localhost:<port>/api/health` 确认发行版与服务持续在线，再做浏览器验收；Windows 重启后重新进入该用户会话检查恢复。
+7. uninstall 后确认管理器不再注册且端口关闭（Linux 下确认不关闭已有 linger），项目和 Hub 数据仍在，再清理自己创建的临时资源。
 
 必须分别记录 macOS、真实 Linux systemd user 会话及真实 WSL2 的结果。无 systemd 容器或注入的管理器测试不能替代实机验收；不可达环境应标记“未验证”，不能宣称跨平台运行已证实。
 

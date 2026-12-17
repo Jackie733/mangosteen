@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseCliArgs } from "../../src/cli/args.ts";
-import { createNodeServiceManager, renderNodeServiceDefinition } from "../../src/cli/node_service.ts";
+import { createNodeServiceManager, nodeCommandTimeoutMs, renderNodeServiceDefinition } from "../../src/cli/node_service.ts";
 import { runCli } from "../../src/cli/index.ts";
 import { writeNodeClientConfig } from "../../src/hub/nodes/node_registry.ts";
 import { writeDaemonInfo } from "../../src/hub/registry.ts";
@@ -38,6 +38,17 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
     expect(serveParsed.command).toBe("serve");
     expect(serveParsed.flags.get("hub")).toBe(true);
     expect(serveParsed.flags.get("port")).toBe("4318");
+
+    const noLingerBeforeSubcmd = parseCliArgs(["node", "--no-linger", "install"]);
+    expect(noLingerBeforeSubcmd.command).toBe("node");
+    expect(noLingerBeforeSubcmd.positionals).toEqual(["install"]);
+    expect(noLingerBeforeSubcmd.flags.get("no-linger")).toBe(true);
+
+    const serviceNoLinger = parseCliArgs(["service", "install", "--no-linger", "--port", "4318"]);
+    expect(serviceNoLinger.command).toBe("service");
+    expect(serviceNoLinger.positionals).toEqual(["install"]);
+    expect(serviceNoLinger.flags.get("no-linger")).toBe(true);
+    expect(serviceNoLinger.flags.get("port")).toBe("4318");
   });
 
   test("mgs nodes add avoids advertising a loopback address and emits guidance warning", async () => {
@@ -393,5 +404,254 @@ describe("Node CLI args, enrollment warnings, and node user-service lifecycle", 
 
     expect(fs.readFileSync(installed.definitionPath, "utf8")).toBe(prevPlist);
     expect(loaded).toBe(true);
+  });
+
+  test("Linux node service auto-enables linger, honors --no-linger, degrades without rollback, and keeps macOS untouched", async () => {
+    const home = makeTempDir("mgs-node-linger-linux-");
+    const hubDir = path.join(home, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "linux-box", token: "mgsn_test" }, hubDir);
+
+    let active = false;
+    let linger = false;
+    let denyLinger = false;
+    let unavailableLinger = false;
+    const calls: string[][] = [];
+
+    const mgr = createNodeServiceManager({
+      home,
+      hubDir,
+      platform: "linux",
+      username: "bob",
+      env: { HOME: home, USER: "bob", PATH: "/usr/bin:/bin" },
+      runCommand: async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        if (cmd === "loginctl") {
+          if (unavailableLinger) return { exitCode: 127, stdout: "", stderr: "loginctl: command not found" };
+          if (args.includes("show-user")) {
+            return { exitCode: 0, stdout: `Linger=${linger ? "yes" : "no"}\n`, stderr: "" };
+          }
+          if (args.includes("enable-linger")) {
+            if (denyLinger) {
+              return { exitCode: 1, stdout: "", stderr: "Access denied" };
+            }
+            linger = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[1] === "is-active") {
+          return active
+            ? { exitCode: 0, stdout: "active\n", stderr: "" }
+            : { exitCode: 3, stdout: "inactive\n", stderr: "" };
+        }
+        if (args[1] === "enable" || args[1] === "restart") active = true;
+        if (args[1] === "disable" || args[1] === "stop") active = false;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    // 1. --no-linger skips enable-linger and surfaces honest disabled status + warning.
+    const skipped = await mgr.control("install", { noLinger: true });
+    expect(skipped.installed).toBe(true);
+    expect(skipped.active).toBe(true);
+    expect(skipped.linger).toBe("disabled");
+    expect(skipped.lingerWarning).toContain("--no-linger");
+    expect(skipped.lingerWarning).toContain("断开会话或注销后不保活");
+    expect(skipped.lingerWarning).toContain("sudo loginctl enable-linger bob");
+    expect(calls.some((c) => c[0] === "loginctl" && c.includes("enable-linger"))).toBe(false);
+
+    // 2. Polkit denial degrades without rolling back the installed unit or calling sudo.
+    calls.length = 0;
+    denyLinger = true;
+    const denied = await mgr.control("install");
+    expect(denied.installed).toBe(true);
+    expect(denied.active).toBe(true);
+    expect(denied.linger).toBe("disabled");
+    expect(denied.lingerWarning).toContain("Access denied");
+    expect(denied.lingerWarning).toContain("sudo loginctl enable-linger bob");
+    expect(calls.some((c) => c[0] === "sudo")).toBe(false);
+    expect(mgr.readInstallation()).not.toBeNull();
+
+    // 3. Default install succeeds when allowed, and repeat install is idempotent.
+    calls.length = 0;
+    denyLinger = false;
+    const enabled = await mgr.control("install");
+    expect(enabled.linger).toBe("enabled");
+    expect(enabled.lingerWarning).toBeUndefined();
+    expect(calls.some((c) => c[0] === "loginctl" && c.includes("--no-ask-password") && c.includes("enable-linger"))).toBe(true);
+
+    calls.length = 0;
+    const repeat = await mgr.control("install");
+    expect(repeat.linger).toBe("enabled");
+    expect(calls.some((c) => c[0] === "loginctl" && c.includes("enable-linger"))).toBe(false);
+
+    // 4. --no-linger never disables already-enabled linger.
+    calls.length = 0;
+    const keepEnabled = await mgr.control("install", { noLinger: true });
+    expect(keepEnabled.linger).toBe("enabled");
+    expect(calls.some((c) => c[0] === "loginctl" && c.includes("disable-linger"))).toBe(false);
+
+    // 5. Missing loginctl reports unavailable in status.
+    unavailableLinger = true;
+    const unavailableStatus = await mgr.control("status");
+    expect(unavailableStatus.linger).toBe("unavailable");
+    expect(unavailableStatus.lingerWarning).toContain("未找到 loginctl");
+    expect(unavailableStatus.lingerWarning).toContain("断开会话或注销后不保活");
+
+    // 6. uninstall never invokes disable-linger and omits linger field when uninstalled.
+    calls.length = 0;
+    unavailableLinger = false;
+    const removed = await mgr.control("uninstall");
+    expect(removed.installed).toBe(false);
+    expect("linger" in removed).toBe(false);
+    expect(calls.some((c) => c[0] === "loginctl" && c.includes("disable-linger"))).toBe(false);
+
+    // 7. macOS launchd branch never calls loginctl and omits linger fields.
+    const macHome = makeTempDir("mgs-node-linger-mac-");
+    const macHub = path.join(macHome, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "mac-box", token: "mgsn_test" }, macHub);
+    const macCalls: string[][] = [];
+    const macMgr = createNodeServiceManager({
+      home: macHome,
+      hubDir: macHub,
+      platform: "darwin",
+      uid: 501,
+      runCommand: async (cmd, args) => {
+        macCalls.push([cmd, ...args]);
+        if (args[0] === "print") return { exitCode: 0, stdout: "state = running\n", stderr: "" };
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    const macInstalled = await macMgr.control("install", { noLinger: true });
+    expect(macInstalled.installed).toBe(true);
+    expect("linger" in macInstalled).toBe(false);
+    expect("lingerWarning" in macInstalled).toBe(false);
+    expect(macCalls.some((c) => c[0] === "loginctl")).toBe(false);
+
+    // 8. F-2 regression: short timeout applies only to loginctl, never truncating systemd/launchd lifecycle jobs.
+    expect(nodeCommandTimeoutMs("loginctl")).toBe(5_000);
+    expect(nodeCommandTimeoutMs("systemctl")).toBeUndefined();
+    expect(nodeCommandTimeoutMs("launchctl")).toBeUndefined();
+
+    // 9. F-1 regression: mismatched USER/LOGNAME env still targets the actual process UID's account.
+    const mismatchHome = makeTempDir("mgs-node-linger-uid-");
+    const mismatchHub = path.join(mismatchHome, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "uid-check", token: "mgsn_test" }, mismatchHub);
+    const mismatchCalls: string[][] = [];
+    const expectedProcessUser = (() => {
+      try {
+        return os.userInfo().username;
+      } catch {
+        return typeof process.getuid === "function" ? String(process.getuid()) : "nobody";
+      }
+    })();
+    const mismatchMgr = createNodeServiceManager({
+      home: mismatchHome,
+      hubDir: mismatchHub,
+      platform: "linux",
+      env: { HOME: mismatchHome, USER: "nobody", LOGNAME: "nobody", PATH: "/usr/bin:/bin" },
+      runCommand: async (cmd, args) => {
+        mismatchCalls.push([cmd, ...args]);
+        if (cmd === "loginctl" && args.includes("show-user")) {
+          return { exitCode: 0, stdout: "Linger=yes\n", stderr: "" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+    await mismatchMgr.control("install");
+    const mismatchLoginctl = mismatchCalls.filter((c) => c[0] === "loginctl");
+    expect(mismatchLoginctl.length).toBeGreaterThan(0);
+    expect(mismatchLoginctl.every((c) => c[c.length - 1] === expectedProcessUser)).toBe(true);
+    expect(mismatchLoginctl.some((c) => c.includes("nobody"))).toBe(false);
+  });
+
+  test("CLI mgs node commands wire --no-linger validation and linger output (JSON and human)", async () => {
+    const home = makeTempDir("mgs-node-cli-linger-");
+    const hubDir = path.join(home, ".mangosteen-hub");
+    writeNodeClientConfig({ hubUrl: "http://192.168.1.10:4318", nodeId: "linux-node", token: "mgsn_test" }, hubDir);
+
+    let active = false;
+    let linger = false;
+    const nodeMgr = createNodeServiceManager({
+      home,
+      hubDir,
+      platform: "linux",
+      username: "bob",
+      env: { HOME: home, USER: "bob", PATH: "/usr/bin:/bin" },
+      runCommand: async (cmd, args) => {
+        if (cmd === "loginctl") {
+          if (args.includes("show-user")) return { exitCode: 0, stdout: `Linger=${linger ? "yes" : "no"}\n`, stderr: "" };
+          if (args.includes("enable-linger")) {
+            linger = true;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+        }
+        if (args[1] === "is-active") {
+          return active
+            ? { exitCode: 0, stdout: "active\n", stderr: "" }
+            : { exitCode: 3, stdout: "inactive\n", stderr: "" };
+        }
+        if (args[1] === "enable" || args[1] === "restart") active = true;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    const stubServices = {
+      readServiceInstallation: () => null,
+      installUserService: async () => {
+        throw new Error("unused");
+      },
+      controlUserService: async () => {
+        throw new Error("unused");
+      },
+      nodeService: nodeMgr,
+    };
+
+    const runCapture = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const origOut = process.stdout.write.bind(process.stdout);
+      const origErr = process.stderr.write.bind(process.stderr);
+      process.stdout.write = ((chunk: string | Uint8Array) => {
+        out.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stdout.write;
+      process.stderr.write = ((chunk: string | Uint8Array) => {
+        err.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stderr.write;
+      try {
+        const code = await runCli(argv, stubServices);
+        return { code, stdout: out.join(""), stderr: err.join("") };
+      } finally {
+        process.stdout.write = origOut;
+        process.stderr.write = origErr;
+      }
+    };
+
+    const installSkipped = await runCapture(["node", "install", "--no-linger"]);
+    expect(installSkipped.code).toBe(0);
+    expect(installSkipped.stdout).toContain("断开会话或注销后不保活");
+    expect(installSkipped.stdout).toContain("sudo loginctl enable-linger bob");
+
+    const statusJson = await runCapture(["node", "status", "--json"]);
+    expect(statusJson.code).toBe(0);
+    const statusPayload = JSON.parse(statusJson.stdout) as { linger?: string; lingerWarning?: string };
+    expect(statusPayload.linger).toBe("disabled");
+    expect(statusPayload.lingerWarning).toContain("sudo loginctl enable-linger bob");
+
+    const badStatusFlag = await runCapture(["node", "status", "--no-linger"]);
+    expect(badStatusFlag.code).toBe(1);
+    expect(badStatusFlag.stderr).toContain("未知节点服务参数: --no-linger");
+
+    const badValFlag = await runCapture(["node", "install", "--no-linger=1"]);
+    expect(badValFlag.code).toBe(1);
+    expect(badValFlag.stderr).toContain("--no-linger 不接受参数值");
+
+    const installEnabled = await runCapture(["node", "install", "--json"]);
+    expect(installEnabled.code).toBe(0);
+    const enabledPayload = JSON.parse(installEnabled.stdout) as { linger?: string; lingerWarning?: string };
+    expect(enabledPayload.linger).toBe("enabled");
+    expect(enabledPayload.lingerWarning).toBeUndefined();
   });
 });

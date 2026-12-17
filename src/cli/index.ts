@@ -2,13 +2,13 @@
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import { parseCliArgs } from "./args.ts";
-import { executeCliCommand } from "./commands.ts";
+import { executeCliCommand, type CliServices } from "./commands.ts";
 import { helpText, resolveDefaultRoot } from "./helpers.ts";
 import * as userService from "./service.ts";
 
 export { DEFAULT_FOREGROUND_SERVE_PORT, resolveForegroundServePort } from "./args.ts";
 
-export async function runCli(argv: string[], services: Pick<typeof userService, "readServiceInstallation" | "installUserService" | "controlUserService"> = userService): Promise<number> {
+export async function runCli(argv: string[], services: CliServices = userService): Promise<number> {
   const parsed = parseCliArgs(argv);
   const asJson = parsed.flags.get("json") === true;
 

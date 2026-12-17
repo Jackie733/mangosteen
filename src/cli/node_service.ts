@@ -9,6 +9,7 @@ import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
 import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
 import { resolveHubDir } from "../hub/registry.ts";
+import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
 
 type Manager = "launchd" | "systemd";
 export type NodeServiceAction = "install" | "start" | "stop" | "restart" | "status" | "uninstall";
@@ -34,6 +35,12 @@ export interface NodeServiceStatus {
   definitionPath: string | null;
   hubUrl: string | null;
   nodeId: string | null;
+  linger?: LingerStatus;
+  lingerWarning?: string;
+}
+
+export interface NodeServiceControlOptions {
+  noLinger?: boolean;
 }
 
 export interface NodeServiceCommandResult {
@@ -49,6 +56,7 @@ export interface NodeServiceOptions {
   cliPath?: string;
   execPath?: string;
   uid?: number;
+  username?: string;
   env?: NodeJS.ProcessEnv;
   runCommand?: (command: string, args: string[]) => Promise<NodeServiceCommandResult>;
 }
@@ -126,17 +134,36 @@ export function escapeSystemdValue(value: string, executableArgument = false): s
   return `"${escaped}"`;
 }
 
+export function nodeCommandTimeoutMs(cmd: string): number | undefined {
+  // Only bound auxiliary loginctl probes/enable calls. Lifecycle systemctl/launchctl operations
+  // (e.g. restart/stop of a control-group unit) must respect the service manager's own stop timeout
+  // rather than aborting the client early and triggering rollback while systemd is still running a job.
+  return cmd === "loginctl" ? 5_000 : undefined;
+}
+
 function execCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv): Promise<NodeServiceCommandResult> {
+  const execEnv = cmd === "loginctl" ? { ...env, LC_ALL: "C" } : env;
+  const timeout = nodeCommandTimeoutMs(cmd);
   return new Promise((resolve) => {
-    execFile(cmd, args, { env, encoding: "utf8", maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (!err) return resolve({ exitCode: 0, stdout, stderr });
-      const code = (err as NodeJS.ErrnoException).code;
-      resolve({
-        exitCode: typeof code === "number" ? code : 1,
-        stdout,
-        stderr: stderr || err.message,
-      });
-    });
+    execFile(
+      cmd,
+      args,
+      {
+        env: execEnv,
+        encoding: "utf8",
+        ...(timeout !== undefined ? { timeout } : {}),
+        maxBuffer: 2 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => {
+        if (!err) return resolve({ exitCode: 0, stdout, stderr });
+        const code = (err as NodeJS.ErrnoException).code;
+        resolve({
+          exitCode: err.killed ? 1 : typeof code === "number" ? code : 1,
+          stdout,
+          stderr: stderr || err.message,
+        });
+      },
+    );
   });
 }
 
@@ -254,7 +281,17 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
     };
   };
 
-  const getStatus = async (s: NodeServiceInstallation | null = readInstallation()): Promise<NodeServiceStatus> => {
+  const lingerProbeOptions = () => ({
+    env,
+    uid: options.uid ?? (typeof process.getuid === "function" ? process.getuid() : undefined),
+    username: options.username,
+    runCommand: run,
+  });
+
+  const getStatus = async (
+    s: NodeServiceInstallation | null = readInstallation(),
+    lingerOverride?: LingerResult,
+  ): Promise<NodeServiceStatus> => {
     const clientCfg = readNodeClientConfig(hubDir);
     if (!s) {
       return {
@@ -264,6 +301,10 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
       };
     }
     const state = await nativeState(s);
+    const lingerRes =
+      s.manager === "systemd"
+        ? (lingerOverride ?? (await probeUserLinger(lingerProbeOptions())))
+        : undefined;
     return {
       installed: true,
       manager: s.manager,
@@ -272,10 +313,19 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
       definitionPath: s.definitionPath,
       hubUrl: clientCfg?.hubUrl ?? null,
       nodeId: clientCfg?.nodeId ?? null,
+      ...(lingerRes
+        ? {
+            linger: lingerRes.linger,
+            ...(lingerRes.lingerWarning ? { lingerWarning: lingerRes.lingerWarning } : {}),
+          }
+        : {}),
     };
   };
 
-  const control = async (action: NodeServiceAction): Promise<NodeServiceStatus> => {
+  const control = async (
+    action: NodeServiceAction,
+    controlOptions: NodeServiceControlOptions = {},
+  ): Promise<NodeServiceStatus> => {
     if (action === "install") {
       const clientCfg = readNodeClientConfig(hubDir);
       if (!clientCfg) {
@@ -370,8 +420,12 @@ export function createNodeServiceManager(options: NodeServiceOptions = {}) {
       }
       // Persist installation record only AFTER native service registration succeeds.
       atomicWriteJson(configPath, next, 0o600);
+      const lingerRes =
+        kind === "systemd"
+          ? await ensureUserLinger({ ...lingerProbeOptions(), noLinger: controlOptions.noLinger })
+          : undefined;
       await delay(options.runCommand ? 0 : 300);
-      return getStatus(next);
+      return getStatus(next, lingerRes);
     }
 
     const existing = readInstallation();

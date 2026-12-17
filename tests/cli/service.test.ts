@@ -17,6 +17,10 @@ interface Fixture {
   setSessionFailure(value: boolean): void;
   setPid(value: number): void;
   setActive(value: boolean): void;
+  setLingerEnabled(value: boolean): void;
+  setLingerEnableError(value: string | null): void;
+  setLingerUnavailable(value: string | null): void;
+  setLingerThrowEnoent(value: boolean): void;
   dispose(): void;
 }
 const fixtures: Fixture[] = [];
@@ -44,10 +48,31 @@ function fixture(platform: "darwin" | "linux" = "darwin", extra: Partial<UserSer
   let failSession = false;
   let pid = process.pid;
   let actualPort = 0;
-  const env = { HOME: home, PATH: "/usr/bin:/bin:relative::/usr/bin", API_KEY: "must-not-be-persisted", MANGOSTEEN_ROOT: "/must-not-be-used" };
+  let lingerEnabled = false;
+  let lingerEnableError: string | null = null;
+  let lingerUnavailable: string | null = null;
+  let lingerThrowEnoent = false;
+  const env = { HOME: home, USER: "alice", PATH: "/usr/bin:/bin:relative::/usr/bin", API_KEY: "must-not-be-persisted", MANGOSTEEN_ROOT: "/must-not-be-used" };
   const runCommand = async (command: string, args: string[]): Promise<ServiceCommandResult> => {
     calls.push({ command, args: [...args] });
     if (command === "git") return { ...ok, stdout: "git version test" };
+    if (command === "loginctl") {
+      if (lingerThrowEnoent) throw new Error("spawn loginctl ENOENT");
+      if (lingerUnavailable !== null) return { ...ok, exitCode: 1, stderr: lingerUnavailable };
+      if (args.includes("show-user")) {
+        return { ...ok, stdout: `Linger=${lingerEnabled ? "yes" : "no"}\n` };
+      }
+      if (args.includes("enable-linger")) {
+        if (lingerEnableError !== null) return { ...ok, exitCode: 1, stderr: lingerEnableError };
+        lingerEnabled = true;
+        return ok;
+      }
+      if (args.includes("disable-linger")) {
+        lingerEnabled = false;
+        return ok;
+      }
+      return ok;
+    }
     const action = command === "systemctl" ? args[1] : args[0];
     const session = (command === "launchctl" && action === "print" && args.length === 2 && !args[1]!.includes("com.mangosteen")) || action === "show-environment";
     if (session) return failSession ? { ...ok, exitCode: 1, stderr: "session bus unavailable" } : ok;
@@ -72,13 +97,17 @@ function fixture(platform: "darwin" | "linux" = "darwin", extra: Partial<UserSer
     }
     return ok;
   };
-  const manager = createUserServiceManager({ platform, home, hubDir, env, cliPath, uid: 501, runCommand, ...extra });
+  const manager = createUserServiceManager({ platform, home, hubDir, env, cliPath, uid: 501, username: "alice", runCommand, ...extra });
   const f = {
     root, home, hubDir, env, calls, manager,
     setFailure(action: string | null) { failAction = action; },
     setSessionFailure(value: boolean) { failSession = value; },
     setPid(value: number) { pid = value; },
     setActive(value: boolean) { active = value; },
+    setLingerEnabled(value: boolean) { lingerEnabled = value; },
+    setLingerEnableError(value: string | null) { lingerEnableError = value; },
+    setLingerUnavailable(value: string | null) { lingerUnavailable = value; },
+    setLingerThrowEnoent(value: boolean) { lingerThrowEnoent = value; },
     dispose() { server?.stop(true); },
   };
   fixtures.push(f);
@@ -114,8 +143,25 @@ describe("native user service ownership and lifecycle", () => {
       expect(fs.readFileSync(installation.definitionPath, "utf8")).not.toContain("API_KEY");
       expect(fs.readFileSync(installation.definitionPath, "utf8")).not.toContain("/must-not-be-used");
       const status = await f.manager.controlUserService("status");
-      expect(status).toEqual({ installed: true, manager: installation.manager, id: installation.id, active: false, healthy: false, url: null, definitionPath: installation.definitionPath });
-      expect(f.calls.every((call) => call.command === "git" || call.command === (platform === "darwin" ? "launchctl" : "systemctl"))).toBe(true);
+      if (platform === "darwin") {
+        expect(status).toEqual({ installed: true, manager: installation.manager, id: installation.id, active: false, healthy: false, url: null, definitionPath: installation.definitionPath });
+        expect(f.calls.every((call) => call.command === "git" || call.command === "launchctl")).toBe(true);
+      } else {
+        expect(status).toEqual({
+          installed: true,
+          manager: installation.manager,
+          id: installation.id,
+          active: false,
+          healthy: false,
+          url: null,
+          definitionPath: installation.definitionPath,
+          linger: "disabled",
+          lingerWarning: expect.stringContaining("sudo loginctl enable-linger alice"),
+        });
+        expect(f.calls.every((call) => ["git", "systemctl", "loginctl"].includes(call.command))).toBe(true);
+        // Failed install must never attempt enable-linger.
+        expect(f.calls.some((call) => call.command === "loginctl" && call.args.includes("enable-linger"))).toBe(false);
+      }
     });
 
     test(`${platform}: healthy repeat install is idempotent; stop and uninstall retain user data`, async () => {
@@ -125,9 +171,16 @@ describe("native user service ownership and lifecycle", () => {
       const first = await f.manager.installUserService({ port });
       expect(first.active).toBe(true);
       expect(first.healthy).toBe(true);
+      if (platform === "darwin") {
+        expect("linger" in first).toBe(false);
+        expect(f.calls.some((call) => call.command === "loginctl")).toBe(false);
+      } else {
+        expect(first.linger).toBe("enabled");
+        expect(first.lingerWarning).toBeUndefined();
+      }
       const before = f.calls.length;
       expect(await f.manager.installUserService({ port })).toEqual(first);
-      expect(f.calls.slice(before).some((call) => call.args.some((arg) => ["bootstrap", "kickstart", "enable", "start", "restart", "stop", "bootout"].includes(arg)))).toBe(false);
+      expect(f.calls.slice(before).some((call) => call.args.some((arg) => ["bootstrap", "kickstart", "enable", "start", "restart", "stop", "bootout", "enable-linger"].includes(arg)))).toBe(false);
       const installation = f.manager.readServiceInstallation()!;
       fs.writeFileSync(path.join(f.hubDir, "hub.json"), "user projects");
       fs.writeFileSync(path.join(f.hubDir, "service.log"), "retained log");
@@ -144,6 +197,8 @@ describe("native user service ownership and lifecycle", () => {
       if (platform === "darwin") expect(f.calls.some((call) => call.args.includes("kickstart") && call.args.includes("-k"))).toBe(true);
       const removed = await f.manager.controlUserService("uninstall");
       expect(removed.installed).toBe(false);
+      expect("linger" in removed).toBe(false);
+      expect(f.calls.some((call) => call.command === "loginctl" && call.args.includes("disable-linger"))).toBe(false);
       expect(fs.existsSync(installation.definitionPath)).toBe(false);
       expect(f.manager.readServiceInstallation()).toBeNull();
       expect(fs.readFileSync(path.join(f.hubDir, "hub.json"), "utf8")).toBe("user projects");
@@ -624,5 +679,206 @@ describe("service-aware CLI routing in isolated child environments", () => {
     expect(reverted.healthy).toBe(true);
     expect(reverted.url).toBe(`http://127.0.0.1:${port}`);
     expect(f.manager.readServiceInstallation()!.host).toBeUndefined();
+  });
+
+  test("Linux install auto-enables linger, supports --no-linger without disabling existing linger, and degrades gracefully on denial/unavailable", async () => {
+    // 1. --no-linger skips enable-linger when disabled, then default re-install enables linger without restarting healthy Hub.
+    const f = fixture("linux");
+    f.setFailure(null);
+    const port = await unusedPort();
+    const skipped = await f.manager.installUserService({ port, noLinger: true });
+    expect(skipped.healthy).toBe(true);
+    expect(skipped.linger).toBe("disabled");
+    expect(skipped.lingerWarning).toContain("--no-linger");
+    expect(skipped.lingerWarning).toContain("断开会话或注销后不保活");
+    expect(skipped.lingerWarning).toContain("sudo loginctl enable-linger alice");
+    expect(f.calls.some((c) => c.command === "loginctl" && c.args.includes("enable-linger"))).toBe(false);
+
+    // Default repeat install on healthy service enables linger without restarting systemctl.
+    const beforeRepair = f.calls.length;
+    const repaired = await f.manager.installUserService({ port });
+    expect(repaired.healthy).toBe(true);
+    expect(repaired.linger).toBe("enabled");
+    expect(repaired.lingerWarning).toBeUndefined();
+    const repairCalls = f.calls.slice(beforeRepair);
+    expect(repairCalls.some((c) => c.command === "loginctl" && c.args.includes("--no-ask-password") && c.args.includes("enable-linger"))).toBe(true);
+    expect(repairCalls.some((c) => c.command === "systemctl" && ["stop", "restart", "enable"].includes(c.args[1] ?? ""))).toBe(false);
+    expect(repairCalls.some((c) => c.command === "sudo")).toBe(false);
+
+    // --no-linger when already enabled preserves linger and never calls disable-linger.
+    const beforeSkipAgain = f.calls.length;
+    const stillEnabled = await f.manager.installUserService({ port, noLinger: true });
+    expect(stillEnabled.linger).toBe("enabled");
+    expect(stillEnabled.lingerWarning).toBeUndefined();
+    expect(f.calls.slice(beforeSkipAgain).some((c) => c.command === "loginctl" && (c.args.includes("enable-linger") || c.args.includes("disable-linger")))).toBe(false);
+
+    // 2. Polkit denial degrades without failing install or calling sudo.
+    const denied = fixture("linux");
+    denied.setFailure(null);
+    denied.setLingerEnableError("Could not enable linger: Interactive authentication required.");
+    const deniedRes = await denied.manager.installUserService({ port: await unusedPort() });
+    expect(deniedRes.installed).toBe(true);
+    expect(deniedRes.healthy).toBe(true);
+    expect(deniedRes.linger).toBe("disabled");
+    expect(deniedRes.lingerWarning).toContain("Interactive authentication required");
+    expect(deniedRes.lingerWarning).toContain("sudo loginctl enable-linger alice");
+    expect(denied.calls.some((c) => c.command === "sudo")).toBe(false);
+
+    // 3. Missing loginctl (ENOENT) / container degrades to unavailable without failing install.
+    const missing = fixture("linux");
+    missing.setFailure(null);
+    missing.setLingerThrowEnoent(true);
+    const missingRes = await missing.manager.installUserService({ port: await unusedPort() });
+    expect(missingRes.installed).toBe(true);
+    expect(missingRes.healthy).toBe(true);
+    expect(missingRes.linger).toBe("unavailable");
+    expect(missingRes.lingerWarning).toContain("未找到 loginctl");
+    expect(missingRes.lingerWarning).toContain("断开会话或注销后不保活");
+    expect(missing.calls.filter((c) => c.command === "loginctl")).toHaveLength(1);
+
+    // 4. macOS is completely unaffected even if --no-linger is passed.
+    const mac = fixture("darwin");
+    mac.setFailure(null);
+    const macRes = await mac.manager.installUserService({ port: await unusedPort(), noLinger: true });
+    expect(macRes.healthy).toBe(true);
+    expect("linger" in macRes).toBe(false);
+    expect("lingerWarning" in macRes).toBe(false);
+    expect(mac.calls.some((c) => c.command === "loginctl")).toBe(false);
+
+    // 5. F-1 regression: deploy-style env copy with mismatched USER/LOGNAME still targets the actual process UID's account.
+    const deployRoot = tempDirectory();
+    const deployHome = path.join(deployRoot, "home");
+    const deployHub = path.join(deployRoot, "hub");
+    fs.mkdirSync(deployHome, { recursive: true });
+    fs.mkdirSync(deployHub, { recursive: true });
+    const deployCalls: Array<{ command: string; args: string[] }> = [];
+    const deployState: { server: Server<undefined> | null; active: boolean; linger: boolean } = {
+      server: null,
+      active: false,
+      linger: false,
+    };
+    const expectedProcessUser = (() => {
+      try {
+        return os.userInfo().username;
+      } catch {
+        return typeof process.getuid === "function" ? String(process.getuid()) : "nobody";
+      }
+    })();
+    const deployMgr = createUserServiceManager({
+      platform: "linux",
+      home: deployHome,
+      hubDir: deployHub,
+      env: { ...process.env, HOME: deployHome, PATH: "/usr/bin:/bin", USER: "nobody", LOGNAME: "nobody" },
+      execPath: process.execPath,
+      cliPath,
+      runCommand: async (command, args) => {
+        deployCalls.push({ command, args: [...args] });
+        if (command === "git") return { ...ok, stdout: "git version test" };
+        if (command === "loginctl") {
+          if (args.includes("show-user")) return { ...ok, stdout: `Linger=${deployState.linger ? "yes" : "no"}\n` };
+          if (args.includes("enable-linger")) {
+            deployState.linger = true;
+            return ok;
+          }
+          return ok;
+        }
+        const action = args[1];
+        if (action === "show-environment") return ok;
+        if (action === "show") {
+          return { ...ok, stdout: `LoadState=${deployState.active ? "loaded" : "not-found"}\nActiveState=${deployState.active ? "active" : "inactive"}\nMainPID=${deployState.active ? process.pid : 0}\n` };
+        }
+        if (action === "enable") {
+          const inst = JSON.parse(fs.readFileSync(path.join(deployHub, "service.json"), "utf8"));
+          deployState.server = Bun.serve({ hostname: "127.0.0.1", port: inst.port, fetch: () => Response.json({ ok: true, hubMode: true, serverPid: process.pid }) });
+          deployState.active = true;
+          fs.writeFileSync(path.join(deployHub, "daemon.json"), JSON.stringify({ pid: process.pid, port: deployState.server.port, hostname: "127.0.0.1", url: `http://127.0.0.1:${deployState.server.port}`, root: deployHome }));
+        }
+        return ok;
+      },
+    });
+    try {
+      const deployStatus = await deployMgr.installUserService({ port: await unusedPort() });
+      expect(deployStatus.healthy).toBe(true);
+      expect(deployStatus.linger).toBe("enabled");
+      const loginctlCalls = deployCalls.filter((c) => c.command === "loginctl");
+      expect(loginctlCalls.length).toBeGreaterThanOrEqual(2);
+      expect(loginctlCalls.every((c) => c.args[c.args.length - 1] === expectedProcessUser)).toBe(true);
+      expect(loginctlCalls.some((c) => c.args.includes("nobody"))).toBe(false);
+    } finally {
+      deployState.server?.stop(true);
+    }
+  });
+
+  test("CLI service commands wire --no-linger validation and Linux linger status output (JSON and human)", async () => {
+    const root = tempDirectory();
+    const home = path.join(root, "home");
+    const hub = path.join(root, "hub");
+    fs.mkdirSync(home);
+    fs.mkdirSync(hub);
+    const port = await unusedPort();
+    const script = `
+      import * as fs from "node:fs";
+      import { createUserServiceManager } from ${JSON.stringify(serviceModule)};
+      import { runCli } from ${JSON.stringify(cliPath)};
+      const calls = [];
+      let active = false, loaded = false, linger = false, server;
+      const manager = createUserServiceManager({
+        platform: "linux",
+        home: process.env.HOME,
+        hubDir: process.env.MANGOSTEEN_HUB_DIR,
+        env: { HOME: process.env.HOME, USER: "alice", PATH: "/usr/bin:/bin" },
+        uid: 1000,
+        username: "alice",
+        runCommand: async (command, args) => {
+          calls.push([command, ...args]);
+          const ok = { exitCode: 0, stdout: "", stderr: "" };
+          if (command === "git") return { ...ok, stdout: "git version test" };
+          if (command === "loginctl") {
+            if (args.includes("show-user")) return { ...ok, stdout: "Linger=" + (linger ? "yes" : "no") + "\\n" };
+            if (args.includes("enable-linger")) { linger = true; return ok; }
+            return ok;
+          }
+          const action = args[1];
+          if (action === "show-environment") return ok;
+          if (action === "show") return { ...ok, stdout: "LoadState=" + (loaded ? "loaded" : "not-found") + "\\nActiveState=" + (active ? "active" : "inactive") + "\\nMainPID=" + (active ? process.pid : 0) + "\\n" };
+          if (["enable", "start", "restart"].includes(action)) {
+            server?.stop(true);
+            server = Bun.serve({ hostname: "127.0.0.1", port: ${port}, fetch: () => Response.json({ ok: true, hubMode: true, serverPid: process.pid }) });
+            active = loaded = true;
+            fs.writeFileSync(process.env.MANGOSTEEN_HUB_DIR + "/daemon.json", JSON.stringify({ pid: process.pid, port: ${port}, url: "http://127.0.0.1:${port}", root: process.env.HOME }));
+          }
+          if (["stop", "disable"].includes(action)) { server?.stop(true); server = null; active = false; }
+          return ok;
+        },
+      });
+      const r1 = await runCli(["service", "install", "--port", "${port}", "--no-linger"], manager);
+      const r2 = await runCli(["service", "status", "--json"], manager);
+      const r3 = await runCli(["status"], manager);
+      const r4 = await runCli(["service", "status", "--no-linger"], manager);
+      const r5 = await runCli(["service", "install", "--no-linger=yes"], manager);
+      const r6 = await runCli(["service", "install", "--port", "${port}", "--json"], manager);
+      server?.stop(true);
+      process.stdout.write("RESULT=" + JSON.stringify({ results: [r1, r2, r3, r4, r5, r6], calls }) + "\\n");
+    `;
+    const proc = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: root,
+      env: { ...process.env, HOME: home, MANGOSTEEN_HUB_DIR: hub },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exit] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    expect(exit).toBe(0);
+    const line = stdout.split("\n").find((value) => value.startsWith("RESULT="));
+    expect(line).toBeDefined();
+    const parsed = JSON.parse(line!.slice(7)) as { results: number[]; calls: string[][] };
+    expect(parsed.results).toEqual([0, 0, 0, 1, 1, 0]);
+    expect(stdout).toContain("断开会话或注销后不保活");
+    expect(stdout).toContain("sudo loginctl enable-linger alice");
+    expect(stdout).toContain('"linger": "disabled"');
+    expect(stdout).toContain('"linger": "enabled"');
+    expect(stdout).toContain("linger=disabled");
+    expect(stderr).toContain("未知服务参数: --no-linger");
+    expect(stderr).toContain("--no-linger 不接受参数值");
+    expect(parsed.calls.some((c) => c[0] === "loginctl" && c.includes("enable-linger"))).toBe(true);
   });
 });

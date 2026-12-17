@@ -20,8 +20,13 @@ import { runDeploymentCheck } from "./check.ts";
 import { getDaemonStatus, isDaemonHealthy, lanUrlFor, openUrlInBrowser, startDaemon, stopDaemon } from "./daemon.ts";
 import { printJson } from "./helpers.ts";
 import { requestLocalHubJson } from "./hub_http.ts";
+import { formatLingerStatusLines } from "./linger.ts";
 import { createNodeServiceManager, type NodeServiceAction } from "./node_service.ts";
 import type * as userService from "./service.ts";
+
+export type CliServices = Pick<typeof userService, "readServiceInstallation" | "installUserService" | "controlUserService"> & {
+  nodeService?: Pick<ReturnType<typeof createNodeServiceManager>, "control">;
+};
 
 function localBrowserUrl(url: string): string {
   return url.replace("://0.0.0.0:", "://127.0.0.1:").replace("://[::]:", "://[::1]:");
@@ -49,6 +54,7 @@ function formatServiceStatusLines(action: string, result: userService.ServiceSta
   if (result.manager && result.id) lines.push(`  服务标识：${result.id} (${result.manager})`);
   if (result.url) lines.push(`  本机地址：${localBrowserUrl(result.url)}`);
   if (result.lanUrl) lines.push(`  局域网地址：${result.lanUrl}`);
+  lines.push(...formatLingerStatusLines(result.linger, result.lingerWarning));
   if (result.generatedPassword) {
     lines.push("");
     lines.push(`  已生成局域网访问密码：${result.generatedPassword}`);
@@ -61,7 +67,7 @@ export async function executeCliCommand(
   parsed: ParsedArgs,
   root: string,
   asJson: boolean,
-  services: Pick<typeof userService, "readServiceInstallation" | "installUserService" | "controlUserService">,
+  services: CliServices,
 ): Promise<number> {
   const { command, positionals, flags } = parsed;
 
@@ -109,10 +115,10 @@ export async function executeCliCommand(
     case "service": {
       const action = positionals[0];
       if (!action || !["install", "uninstall", "start", "stop", "restart", "status", "password"].includes(action) || positionals.length !== 1) {
-        throw new MangosteenError("invalid_input", "用法: mgs service install [--port <1..65535>] [--host <addr>] | start | stop | restart | status | password | uninstall");
+        throw new MangosteenError("invalid_input", "用法: mgs service install [--port <1..65535>] [--host <addr>] [--no-linger] | start | stop | restart | status | password | uninstall");
       }
       for (const flag of flags.keys()) {
-        if (flag !== "json" && flag !== "root" && !(action === "install" && (flag === "port" || flag === "host"))) {
+        if (flag !== "json" && flag !== "root" && !(action === "install" && (flag === "port" || flag === "host" || flag === "no-linger"))) {
           throw new MangosteenError("invalid_input", `未知服务参数: --${flag}`);
         }
       }
@@ -133,10 +139,15 @@ export async function executeCliCommand(
       if (hostFlag !== undefined && (typeof hostFlag !== "string" || !hostFlag.trim())) {
         throw new MangosteenError("invalid_input", `无效监听地址: ${String(hostFlag)}`);
       }
+      const noLingerFlag = flags.get("no-linger");
+      if (noLingerFlag !== undefined && noLingerFlag !== true) {
+        throw new MangosteenError("invalid_input", "--no-linger 不接受参数值");
+      }
       const result = action === "install"
         ? await services.installUserService({
             ...(typeof portFlag === "string" ? { port: Number(portFlag) } : {}),
             ...(typeof hostFlag === "string" ? { host: hostFlag.trim() } : {}),
+            ...(noLingerFlag === true ? { noLinger: true } : {}),
           })
         : await services.controlUserService(action as "start" | "stop" | "restart" | "status" | "uninstall");
       if (asJson) printJson(result);
@@ -276,9 +287,13 @@ export async function executeCliCommand(
           if (lan) lines.push(`局域网地址：${lan}`);
         }
         if (service?.installed) {
+          const lingerSuffix = service.linger ? ` · linger=${service.linger}` : "";
           lines.push(
-            `系统服务：${service.id} (${service.manager}) · active=${service.active} · healthy=${service.healthy}`,
+            `系统服务：${service.id} (${service.manager}) · active=${service.active} · healthy=${service.healthy}${lingerSuffix}`,
           );
+          if (service.lingerWarning) {
+            lines.push(`  提示：${service.lingerWarning}`);
+          }
         } else {
           lines.push("系统服务：未安装（可运行 bun run deploy 或 mgs service install）");
         }
@@ -623,7 +638,7 @@ export async function executeCliCommand(
       if (!action) {
         throw new MangosteenError(
           "invalid_input",
-          "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install | start | stop | restart | uninstall",
+          "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install [--no-linger] | start | stop | restart | uninstall",
         );
       }
 
@@ -691,8 +706,26 @@ export async function executeCliCommand(
       }
 
       if (["install", "start", "stop", "restart", "status", "uninstall"].includes(action)) {
-        const nodeSvc = createNodeServiceManager();
-        const res = await nodeSvc.control(action as NodeServiceAction);
+        if (positionals.length !== 1) {
+          throw new MangosteenError(
+            "invalid_input",
+            "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install [--no-linger] | start | stop | restart | uninstall",
+          );
+        }
+        for (const flag of flags.keys()) {
+          if (flag !== "json" && flag !== "root" && !(action === "install" && flag === "no-linger")) {
+            throw new MangosteenError("invalid_input", `未知节点服务参数: --${flag}`);
+          }
+        }
+        const noLingerFlag = flags.get("no-linger");
+        if (noLingerFlag !== undefined && noLingerFlag !== true) {
+          throw new MangosteenError("invalid_input", "--no-linger 不接受参数值");
+        }
+        const nodeSvc = services.nodeService ?? createNodeServiceManager();
+        const res = await nodeSvc.control(
+          action as NodeServiceAction,
+          action === "install" && noLingerFlag === true ? { noLinger: true } : undefined,
+        );
         if (asJson) {
           printJson(res);
         } else if (!res.installed) {
@@ -706,6 +739,7 @@ export async function executeCliCommand(
             [
               `Mangosteen 节点服务状态：${res.active ? "运行中" : "已停止"} (${res.id}, ${res.manager})`,
               ...(res.nodeId && res.hubUrl ? [`  节点标识：${res.nodeId} → ${res.hubUrl}`] : []),
+              ...formatLingerStatusLines(res.linger, res.lingerWarning),
             ].join("\n") + "\n",
           );
         }
@@ -714,7 +748,7 @@ export async function executeCliCommand(
 
       throw new MangosteenError(
         "invalid_input",
-        "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install | start | stop | restart | uninstall",
+        "用法: mgs node connect <hubUrl> --id <id> --token <token> [--save-only] | run | status | install [--no-linger] | start | stop | restart | uninstall",
       );
     }
 
