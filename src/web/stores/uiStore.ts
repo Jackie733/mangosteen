@@ -63,6 +63,8 @@ interface UiState {
   settingsProjectId: string | null;
   settingsSection: ProjectSettingsSection;
   addProjectOpen: boolean;
+  addProjectNodeId: string | null;
+  sidebarCollapsed: Record<string, boolean>;
   activeRewindToast: { id: string; taskId: string } | null;
 
   setTheme: (theme: ThemeMode) => void;
@@ -89,11 +91,41 @@ interface UiState {
   setGlobalSettingsSection: (section: GlobalSettingsSection) => void;
   setSettingsOpen: (open: boolean, projectId?: string | null, section?: ProjectSettingsSection) => void;
   setSettingsSection: (section: ProjectSettingsSection) => void;
-  setAddProjectOpen: (open: boolean) => void;
+  setAddProjectOpen: (open: boolean, nodeId?: string | null) => void;
+  setSidebarSectionCollapsed: (key: string, collapsed: boolean) => void;
+  expandSidebarSections: (keys: string[]) => void;
   showToast: (text: string, tone?: ToastTone, opts?: ToastOptions) => string;
   dismissToast: (id: string) => void;
   setActiveRewindToast: (taskId: string, toastId: string) => void;
   dismissRewindToast: (taskId?: string) => void;
+}
+
+const SIDEBAR_COLLAPSED_STORAGE_KEY = "mgs.sidebarCollapsed.v1";
+
+function readStoredSidebarCollapsed(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const result: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof val === "boolean") result[key] = val;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function persistSidebarCollapsed(state: Record<string, boolean>): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
 }
 
 function readStoredDesktopNotifications(): boolean {
@@ -128,6 +160,8 @@ export const useUiStore = create<UiState>((set, get) => ({
   settingsProjectId: null,
   settingsSection: "automation",
   addProjectOpen: false,
+  addProjectNodeId: null,
+  sidebarCollapsed: readStoredSidebarCollapsed(),
   activeRewindToast: null,
 
   setTheme: (theme) => {
@@ -217,7 +251,32 @@ export const useUiStore = create<UiState>((set, get) => ({
       ...(settingsOpen ? { settingsSection: section ?? "automation" } : {}),
     })),
   setSettingsSection: (settingsSection) => set({ settingsSection }),
-  setAddProjectOpen: (addProjectOpen) => set({ addProjectOpen }),
+  setAddProjectOpen: (addProjectOpen, nodeId) =>
+    set({
+      addProjectOpen,
+      addProjectNodeId: addProjectOpen ? (nodeId ?? null) : null,
+    }),
+  setSidebarSectionCollapsed: (key, collapsed) =>
+    set((prev) => {
+      if (prev.sidebarCollapsed[key] === collapsed) return prev;
+      const next = { ...prev.sidebarCollapsed, [key]: collapsed };
+      persistSidebarCollapsed(next);
+      return { sidebarCollapsed: next };
+    }),
+  expandSidebarSections: (keys) =>
+    set((prev) => {
+      let changed = false;
+      const next = { ...prev.sidebarCollapsed };
+      for (const key of keys) {
+        if (next[key] === true) {
+          next[key] = false;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      persistSidebarCollapsed(next);
+      return { sidebarCollapsed: next };
+    }),
   showToast: (text, tone = "info", opts) =>
     toastManager.add({
       title: text,

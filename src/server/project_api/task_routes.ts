@@ -215,15 +215,20 @@ export async function handleTaskRoutes(
   if (method === "PATCH" && sub === "") {
     const body = await readBody<{
       title?: string;
+      pinned?: boolean;
       mode?: TaskInteractionMode;
       tier?: TaskTier;
       expectedRevision?: number;
     }>(req);
+    if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
+      throw new MangosteenError("invalid_input", "pinned 必须是布尔值");
+    }
     await updateTaskMeta(
       base,
       taskId,
       {
         ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.pinned !== undefined ? { pinned: body.pinned } : {}),
         ...(body.mode !== undefined ? { mode: body.mode } : {}),
         ...(body.tier !== undefined ? { tier: body.tier } : {}),
       },

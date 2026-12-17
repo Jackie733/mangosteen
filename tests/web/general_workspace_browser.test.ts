@@ -5,8 +5,10 @@ import * as path from "node:path";
 import type { Page } from "puppeteer-core";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../src/core/types.ts";
 import {
+  createTask,
   ensureGeneralWorkspaceInitializedSync,
   generalTaskScratchDirPath,
+  initProject,
   taskPlanPath,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
@@ -638,4 +640,196 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await browser.close();
     }
   }, 30_000);
+
+  runTest("folds overflowing general conversations into a scrollable expanded view and supports pinning projects and tasks", async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-browser-sidebar-opt-"));
+    const repoA = makeTempGitRepo();
+    const repoB = makeTempGitRepo();
+    const hubDir = path.join(tempRoot, "hub");
+    fs.mkdirSync(hubDir, { recursive: true });
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+    await initProject(repoA, { name: "AlphaRepo", automation: { autoCheck: false, autoHeal: false } });
+    await initProject(repoB, { name: "BetaRepo", automation: { autoCheck: false, autoHeal: false } });
+    const regA = registerHubProject(repoA, { name: "AlphaRepo", activate: true });
+    const regB = registerHubProject(repoB, { name: "BetaRepo", activate: false });
+
+    const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+    const generalTasks: Array<{ id: string; title: string }> = [];
+    for (let i = 1; i <= 10; i++) {
+      const created = await createTask(generalRoot, { title: `通用会话-${i}` });
+      generalTasks.push({ id: created.id, title: created.title });
+      await new Promise((resolve) => setTimeout(resolve, 4));
+    }
+
+    const alphaOlder = await createTask(repoA, { title: "旧需求-A" });
+    await new Promise((resolve) => setTimeout(resolve, 8));
+    const alphaNewer = await createTask(repoA, { title: "新需求-B" });
+
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    const server = await startMangosteenServer({
+      root: repoA,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    const failedApiStatuses: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      page.on("response", (res) => {
+        if (res.url().includes("/api/") && res.status() >= 400) {
+          failedApiStatuses.push(`${res.status()} ${res.url()}`);
+        }
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="sidebar-general-section"]');
+      await page.waitForSelector('[data-testid="general-expand-more-btn"]');
+
+      // 1. General workspace folds to first 5 items by default.
+      const collapsedGeneralCount = await page.$$eval(
+        '[data-testid="sidebar-general-section"] [data-testid^="sidebar-task-"]',
+        (els) => els.length,
+      );
+      expect(collapsedGeneralCount).toBe(5);
+      const expandLabel = await page.$eval('[data-testid="general-expand-more-btn"]', (el) => el.textContent ?? "");
+      expect(expandLabel).toContain("展开其余 5 条");
+
+      // 2. Expanding general conversations renders all 10 inside a bounded scrollable viewport.
+      await page.click('[data-testid="general-expand-more-btn"]');
+      await page.waitForSelector('[data-testid="general-scroll-viewport"]');
+      await page.waitForSelector('[data-testid="general-collapse-more-btn"]');
+      const expandedScrollMetrics = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="general-scroll-viewport"]');
+        const rows = document.querySelectorAll('[data-testid="sidebar-general-section"] [data-testid^="sidebar-task-"]');
+        return {
+          rowCount: rows.length,
+          clientHeight: vp?.clientHeight ?? 0,
+          scrollHeight: vp?.scrollHeight ?? 0,
+        };
+      });
+      expect(expandedScrollMetrics.rowCount).toBe(10);
+      expect(expandedScrollMetrics.clientHeight).toBeLessThanOrEqual(245);
+      expect(expandedScrollMetrics.scrollHeight).toBeGreaterThan(expandedScrollMetrics.clientHeight);
+
+      // Collapsing returns to 5 items.
+      await page.click('[data-testid="general-collapse-more-btn"]');
+      await page.waitForSelector('[data-testid="general-expand-more-btn"]');
+
+      // 2b. Selecting a conversation beyond the preview tail expands it, and clicking "收起" afterwards must stick.
+      await page.click('[data-testid="general-expand-more-btn"]');
+      await page.waitForSelector('[data-testid="general-collapse-more-btn"]');
+      const tailGeneralTask = generalTasks[0]!; // oldest -> 10th item in desc order
+      await page.click(`[data-testid="sidebar-task-${tailGeneralTask.id}"]`);
+      await page.click('[data-testid="general-collapse-more-btn"]');
+      await page.waitForSelector('[data-testid="general-expand-more-btn"]');
+      const rowsAfterExplicitCollapse = await page.$$eval(
+        '[data-testid="sidebar-general-section"] [data-testid^="sidebar-task-"]',
+        (els) => els.length,
+      );
+      expect(rowsAfterExplicitCollapse).toBe(5);
+
+      // 3. Pin older task in AlphaRepo -> moves to top, shows pin icon, persists across reload.
+      await page.waitForSelector(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
+      const initialAlphaOrder = await page.evaluate((ids) => {
+        return ids
+          .map((id) => ({ id, top: document.querySelector(`[data-testid="sidebar-task-${id}"]`)?.getBoundingClientRect().top ?? 0 }))
+          .sort((a, b) => a.top - b.top)
+          .map((x) => x.id);
+      }, [alphaOlder.id, alphaNewer.id]);
+      expect(initialAlphaOrder).toEqual([alphaNewer.id, alphaOlder.id]);
+
+      await page.hover(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
+      await page.click(`[data-testid="task-menu-btn-${alphaOlder.id}"]`);
+      await page.waitForSelector(`[data-testid="task-pin-item-${alphaOlder.id}"]`, { visible: true });
+      await page.click(`[data-testid="task-pin-item-${alphaOlder.id}"]`);
+      await page.waitForSelector(`[data-testid="task-pinned-icon-${alphaOlder.id}"]`);
+
+      const pinnedAlphaOrder = await page.evaluate((ids) => {
+        return ids
+          .map((id) => ({ id, top: document.querySelector(`[data-testid="sidebar-task-${id}"]`)?.getBoundingClientRect().top ?? 0 }))
+          .sort((a, b) => a.top - b.top)
+          .map((x) => x.id);
+      }, [alphaOlder.id, alphaNewer.id]);
+      expect(pinnedAlphaOrder).toEqual([alphaOlder.id, alphaNewer.id]);
+
+      // 3b. Clicking a project header with zero matches under "已关闭" filter must NOT clear the selected task.
+      await page.click(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
+      await page.waitForFunction(
+        (taskId) => new URL(window.location.href).searchParams.get("task") === taskId,
+        { timeout: 5_000 },
+        alphaOlder.id,
+      );
+      await page.click('[data-testid="sidebar-filter-closed"]');
+      await page.waitForSelector(`[data-testid="project-toggle-${regA.project.id}"][data-empty-state="filter-empty"]`);
+      await page.click(`[data-testid="project-toggle-${regA.project.id}"]`);
+      expect(new URL(page.url()).searchParams.get("task")).toBe(alphaOlder.id);
+      await page.click('[data-testid="sidebar-filter-open"]');
+      await page.waitForSelector(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
+
+      // 3c. Collapsing the active project must stay collapsed after subsequent Hub snapshots (e.g. pinning another project).
+      await page.click(`[data-testid="project-toggle-${regA.project.id}"]`);
+      await page.waitForSelector(`[data-testid="sidebar-task-${alphaOlder.id}"]`, { hidden: true });
+      await page.hover(`[data-testid="project-toggle-${regB.project.id}"]`);
+      await page.click(`[data-testid="project-menu-btn-${regB.project.id}"]`);
+      await page.waitForSelector(`[data-testid="project-menu-pin-${regB.project.id}"]`, { visible: true });
+      await page.click(`[data-testid="project-menu-pin-${regB.project.id}"]`);
+      await page.waitForSelector(`[data-testid="project-pinned-icon-${regB.project.id}"]`);
+      // AlphaRepo must still be collapsed after the Hub snapshot update.
+      expect(await page.$(`[data-testid="sidebar-task-${alphaOlder.id}"]`)).toBeNull();
+      // Unpin BetaRepo and re-expand AlphaRepo to continue testing AlphaRepo pinning below.
+      await page.hover(`[data-testid="project-toggle-${regB.project.id}"]`);
+      await page.click(`[data-testid="project-menu-btn-${regB.project.id}"]`);
+      await page.waitForSelector(`[data-testid="project-menu-pin-${regB.project.id}"]`, { visible: true });
+      await page.click(`[data-testid="project-menu-pin-${regB.project.id}"]`);
+      await page.waitForSelector(`[data-testid="project-pinned-icon-${regB.project.id}"]`, { hidden: true });
+      await page.click(`[data-testid="project-toggle-${regA.project.id}"]`);
+      await page.waitForSelector(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
+
+      // 4. Pin AlphaRepo (originally below BetaRepo since BetaRepo was registered later) -> moves above BetaRepo.
+      const initialProjectOrder = await page.evaluate(([idA, idB]) => {
+        const topA = document.querySelector(`[data-testid="project-toggle-${idA}"]`)?.getBoundingClientRect().top ?? 0;
+        const topB = document.querySelector(`[data-testid="project-toggle-${idB}"]`)?.getBoundingClientRect().top ?? 0;
+        return topA < topB ? [idA, idB] : [idB, idA];
+      }, [regA.project.id, regB.project.id]);
+      expect(initialProjectOrder).toEqual([regB.project.id, regA.project.id]);
+
+      await page.hover(`[data-testid="project-toggle-${regA.project.id}"]`);
+      await page.click(`[data-testid="project-menu-btn-${regA.project.id}"]`);
+      await page.waitForSelector(`[data-testid="project-menu-pin-${regA.project.id}"]`, { visible: true });
+      await page.click(`[data-testid="project-menu-pin-${regA.project.id}"]`);
+      await page.waitForSelector(`[data-testid="project-pinned-icon-${regA.project.id}"]`);
+
+      const pinnedProjectOrder = await page.evaluate(([idA, idB]) => {
+        const topA = document.querySelector(`[data-testid="project-toggle-${idA}"]`)?.getBoundingClientRect().top ?? 0;
+        const topB = document.querySelector(`[data-testid="project-toggle-${idB}"]`)?.getBoundingClientRect().top ?? 0;
+        return topA < topB ? [idA, idB] : [idB, idA];
+      }, [regA.project.id, regB.project.id]);
+      expect(pinnedProjectOrder).toEqual([regA.project.id, regB.project.id]);
+
+      // Reload and confirm both task pin and project pin persisted.
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector(`[data-testid="task-pinned-icon-${alphaOlder.id}"]`);
+      await page.waitForSelector(`[data-testid="project-pinned-icon-${regA.project.id}"]`);
+
+      expect(pageErrors).toEqual([]);
+      expect(failedApiStatuses).toEqual([]);
+    } finally {
+      await browser.close();
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

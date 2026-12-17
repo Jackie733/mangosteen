@@ -267,6 +267,9 @@ export function validateTaskState(raw: unknown): TaskState {
   raw.runs.forEach(validateAgentRunRecord);
   raw.attachments.forEach(validateAttachmentMeta);
   validateProviderSessions(raw.providerSessions ?? {});
+  if (raw.pinned !== undefined && typeof raw.pinned !== "boolean") {
+    throw new MangosteenError("corrupt_record", "task.json pinned 字段损坏");
+  }
   if (raw.nextDispatchSeq !== undefined && !isSafeInt(raw.nextDispatchSeq, 0)) {
     throw new MangosteenError("corrupt_record", "task.json nextDispatchSeq 字段损坏");
   }
@@ -319,6 +322,7 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
       typeof item.id !== "string" ||
       !TASK_ID_RE.test(item.id) ||
       !isSafeText(item.title, 256) ||
+      (item.pinned !== undefined && typeof item.pinned !== "boolean") ||
       (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan")
     ) {
       throw new MangosteenError("corrupt_record", "tasks/index.json 条目损坏");

@@ -232,6 +232,7 @@ export function toTaskIndexEntry(
     id: state.id,
     title: state.title,
     status: state.status,
+    ...(state.pinned ? { pinned: true } : {}),
     mode: state.mode,
     tier: state.tier,
     branch: state.worktree.branch,
@@ -265,6 +266,12 @@ export function readTaskStateOrNull(root: string, taskId: string): TaskState | n
   }
 }
 
+export function compareTaskIndexEntries(a: Pick<TaskIndexEntry, "pinned" | "updatedAt">, b: Pick<TaskIndexEntry, "pinned" | "updatedAt">): number {
+  const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+  if (pinDiff !== 0) return pinDiff;
+  return b.updatedAt - a.updatedAt;
+}
+
 export function rebuildTaskIndex(root: string, existingDiffStats?: Map<string, TaskDiffStats>): TaskIndexFile {
   const dir = tasksRootDir(root);
   const entries: TaskIndexEntry[] = [];
@@ -280,7 +287,7 @@ export function rebuildTaskIndex(root: string, existingDiffStats?: Map<string, T
       }
     }
   }
-  entries.sort((a, b) => b.updatedAt - a.updatedAt);
+  entries.sort(compareTaskIndexEntries);
   const indexFile: TaskIndexFile = { schemaVersion: SCHEMA_VERSION, tasks: entries };
   if (fs.existsSync(mangosteenDir(root))) {
     atomicWriteJson(tasksIndexPath(root), indexFile);
@@ -306,6 +313,7 @@ function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
     a.id === b.id &&
     a.title === b.title &&
     a.status === b.status &&
+    Boolean(a.pinned) === Boolean(b.pinned) &&
     a.mode === b.mode &&
     a.tier === b.tier &&
     a.branch === b.branch &&
@@ -334,7 +342,7 @@ function upsertIndexEntryUnlocked(root: string, state: TaskState, diffStats?: Ta
     return;
   }
   const nextTasks = [nextEntry, ...current.tasks.filter((item) => item.id !== state.id)].sort(
-    (a, b) => b.updatedAt - a.updatedAt,
+    compareTaskIndexEntries,
   );
   atomicWriteJson(tasksIndexPath(root), { schemaVersion: SCHEMA_VERSION, tasks: nextTasks } satisfies TaskIndexFile);
 }

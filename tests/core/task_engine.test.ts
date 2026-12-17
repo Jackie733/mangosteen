@@ -34,7 +34,7 @@ import {
   updateProjectConfig,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
-import { mutateTask } from "../../src/core/task_store.ts";
+import { mutateTask, rebuildTaskIndex } from "../../src/core/task_store.ts";
 import { MAX_TASK_MESSAGES } from "../../src/core/types.ts";
 import { buildReviewPrompt, buildTurnPrompt } from "../../src/hub/prompt.ts";
 
@@ -753,5 +753,31 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     // 3. After merging locally, pushTaskDeliveryToRemote also rejects dangerous remote names.
     await mergeTaskToMain(repoRoot, task.id, { commitMessage: "feat: landed" });
     await expect(pushTaskDeliveryToRemote(repoRoot, task.id, { remote: "--mirror" })).rejects.toThrow("非法的 Git 远程仓库名称");
+  });
+
+  test("persists task pinned flag, sorts pinned tasks first, and preserves updatedAt when toggling pin", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const first = await createTask(repoRoot, { title: "Older Task" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = await createTask(repoRoot, { title: "Newer Task" });
+
+    expect(listTasks(repoRoot).map((t) => t.id)).toEqual([second.id, first.id]);
+
+    const pinnedState = await updateTaskMeta(repoRoot, first.id, { pinned: true });
+    expect(pinnedState.pinned).toBe(true);
+    expect(pinnedState.updatedAt).toBe(first.updatedAt);
+    expect(listTasks(repoRoot).map((t) => t.id)).toEqual([first.id, second.id]);
+
+    // Rebuilding the index must preserve pinned-first ordering.
+    const rebuilt = rebuildTaskIndex(repoRoot);
+    expect(rebuilt.tasks.map((t) => t.id)).toEqual([first.id, second.id]);
+    expect(rebuilt.tasks[0]?.pinned).toBe(true);
+
+    // Unpinning restores original chronological ordering without bumping updatedAt.
+    const unpinnedState = await updateTaskMeta(repoRoot, first.id, { pinned: false });
+    expect(unpinnedState.pinned).toBeUndefined();
+    expect(unpinnedState.updatedAt).toBe(first.updatedAt);
+    expect(listTasks(repoRoot).map((t) => t.id)).toEqual([second.id, first.id]);
   });
 });

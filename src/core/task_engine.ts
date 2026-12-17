@@ -57,6 +57,7 @@ import {
   type TaskWorktreeState,
 } from "./types.ts";
 import {
+  compareTaskIndexEntries,
   createTaskRecord,
   deleteTaskRecord,
   ensureGitLocalExclude,
@@ -369,6 +370,7 @@ export function listTasks(
     }
     summaries.push(computeTaskSummary(entry, opts.runtimeByTaskId?.get(entry.id)));
   }
+  summaries.sort(compareTaskIndexEntries);
   return summaries;
 }
 
@@ -461,6 +463,7 @@ export async function updateTaskMeta(
   taskId: string,
   patch: {
     title?: string;
+    pinned?: boolean;
     mode?: TaskInteractionMode;
     tier?: TaskTier;
     worktree?: Partial<TaskWorktreeState>;
@@ -469,8 +472,16 @@ export async function updateTaskMeta(
   },
   expectedRevision?: number,
 ): Promise<TaskState> {
-  return mutateTask(root, taskId, expectedRevision, (current) => ({
-    state: {
+  const preserveUpdatedAt =
+    patch.pinned !== undefined &&
+    patch.title === undefined &&
+    patch.mode === undefined &&
+    patch.tier === undefined &&
+    patch.worktree === undefined &&
+    patch.attentionReason === undefined &&
+    patch.compactedSummary === undefined;
+  return mutateTask(root, taskId, expectedRevision, (current) => {
+    const nextState: TaskState = {
       ...current,
       ...(patch.title !== undefined ? { title: normalizeTitle(patch.title) } : {}),
       ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
@@ -478,8 +489,16 @@ export async function updateTaskMeta(
       ...(patch.worktree !== undefined ? { worktree: { ...current.worktree, ...patch.worktree } } : {}),
       ...(patch.attentionReason !== undefined ? { attentionReason: patch.attentionReason } : {}),
       ...(patch.compactedSummary !== undefined ? { compactedSummary: patch.compactedSummary } : {}),
-    },
-  }));
+    };
+    if (patch.pinned !== undefined) {
+      if (patch.pinned) {
+        nextState.pinned = true;
+      } else {
+        delete nextState.pinned;
+      }
+    }
+    return { state: nextState, preserveUpdatedAt };
+  });
 }
 
 const PASTE_SHA256_RE = /^[a-f0-9]{64}$/i;

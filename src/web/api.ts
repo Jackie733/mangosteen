@@ -590,7 +590,7 @@ export const api = {
     reqJson<TaskDetailResponse>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}`, projectId)),
   updateTask: (
     taskId: string,
-    patch: { title?: string; mode?: TaskInteractionMode; tier?: TaskTier; expectedRevision?: number },
+    patch: { title?: string; pinned?: boolean; mode?: TaskInteractionMode; tier?: TaskTier; expectedRevision?: number },
     projectId?: string | null,
   ) =>
     reqJson<{ detail: TaskDetail }>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}`, projectId), {

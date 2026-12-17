@@ -78,6 +78,7 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
 
       // Close modal to inspect sidebar.
       await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { hidden: true });
 
       // 3. Connect simulated WSL node over real WS tunnel.
       const remoteSnapshot: NodeRuntimeSnapshot = {
@@ -154,6 +155,51 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
       await page.waitForFunction(
         () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WSL 前端联调任务"),
         { timeout: 10_000 },
+      );
+
+      // Wait for local empty project to render and finish loading before asserting absence of placeholder text.
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="sidebar-node-group-local"]')?.textContent ?? "").includes("UbuntuLocal") &&
+          Boolean(document.querySelector('[data-testid="sidebar-node-group-local"] [data-empty-state="empty"]')),
+        { timeout: 10_000 },
+      );
+
+      // Online nodes omit redundant "在线" label, and empty projects omit "暂无" placeholder rows.
+      const onlineSidebarCheck = await page.evaluate(() => {
+        const localText = document.querySelector('[data-testid="sidebar-node-group-local"]')?.textContent ?? "";
+        const wslText = document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "";
+        return {
+          localHasProject: localText.includes("UbuntuLocal"),
+          localHasEmptyPlaceholder: localText.includes("暂无"),
+          wslHasRedundantOnline: wslText.includes("在线"),
+        };
+      });
+      expect(onlineSidebarCheck).toEqual({
+        localHasProject: true,
+        localHasEmptyPlaceholder: false,
+        wslHasRedundantOnline: false,
+      });
+
+      // Collapse WSL device node -> hides its projects and persists across reload.
+      await page.click('[data-testid="sidebar-node-toggle-wsl"]');
+      await page.waitForFunction(
+        () => !(document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WslRepo"),
+        { timeout: 5_000 },
+      );
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="sidebar-node-group-wsl"]');
+      const stillCollapsedAfterReload = await page.$eval(
+        '[data-testid="sidebar-node-group-wsl"]',
+        (el) => !(el.textContent ?? "").includes("WslRepo"),
+      );
+      expect(stillCollapsedAfterReload).toBe(true);
+
+      // Re-expand WSL device node -> shows its projects again.
+      await page.click('[data-testid="sidebar-node-toggle-wsl"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WslRepo"),
+        { timeout: 5_000 },
       );
 
       // 4. Disconnect WSL node -> sidebar shows offline state without console/page errors.

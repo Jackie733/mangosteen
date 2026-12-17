@@ -202,6 +202,7 @@ export interface TaskState {
   id: string;
   title: string;
   status: TaskStatus;
+  pinned?: boolean;
   revision: number;
   mode: TaskInteractionMode;
   tier: TaskTier;
@@ -233,6 +234,7 @@ export interface TaskIndexEntry {
   id: string;
   title: string;
   status: TaskStatus;
+  pinned?: boolean;
   mode?: TaskInteractionMode;
   tier: TaskTier;
   branch: string | null;

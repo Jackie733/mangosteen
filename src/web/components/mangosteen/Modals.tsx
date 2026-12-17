@@ -45,6 +45,7 @@ import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLay
 
 export function AddProjectModal() {
   const open = useUiStore((s) => s.addProjectOpen);
+  const initialNodeId = useUiStore((s) => s.addProjectNodeId);
   const setOpen = useUiStore((s) => s.setAddProjectOpen);
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
@@ -106,16 +107,17 @@ export function AddProjectModal() {
 
   useEffect(() => {
     if (open) {
-      setTargetNodeId(LOCAL_NODE_ID);
+      const nextNode = initialNodeId || LOCAL_NODE_ID;
+      setTargetNodeId(nextNode);
       setLoadedNodeId(null);
       setDirData(null);
       setPathInput("");
       setNameInput("");
       setPrivacyMode("local");
       setBrowseError(null);
-      void browse(undefined, LOCAL_NODE_ID);
+      void browse(undefined, nextNode);
     }
-  }, [open]);
+  }, [open, initialNodeId]);
 
   const canSubmitForNode = loadedNodeId === targetNodeId && !loadingDir && !busy && Boolean(pathInput.trim());
 
@@ -147,7 +149,7 @@ export function AddProjectModal() {
     <Dialog open={open} onOpenChange={(next) => setOpen(next)}>
       <DialogPopup className="max-w-xl" data-testid="add-project-modal">
         <DialogHeader>
-          <DialogTitle>添加本地项目</DialogTitle>
+          <DialogTitle>{targetNodeId !== LOCAL_NODE_ID ? "添加远端项目" : "添加本地项目"}</DialogTitle>
         </DialogHeader>
 
         <form
