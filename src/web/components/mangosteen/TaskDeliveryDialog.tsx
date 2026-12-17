@@ -45,6 +45,7 @@ export interface TaskDeliveryDialogProps {
   hasDiffData: boolean;
   syncingMain?: boolean;
   onSyncMain?: () => void;
+  onSwitchToPr?: () => void;
   onSubjectChange: (value: string) => void;
   onBodyChange: (value: string) => void;
   onPrBodyChange: (value: string) => void;
@@ -78,6 +79,7 @@ export function TaskDeliveryDialog({
   hasDiffData,
   syncingMain = false,
   onSyncMain,
+  onSwitchToPr,
   onSubjectChange,
   onBodyChange,
   onPrBodyChange,
@@ -203,6 +205,32 @@ export function TaskDeliveryDialog({
                     <span>重试</span>
                   </Button>
                 </AlertAction>
+              </Alert>
+            )}
+
+            {mode === "merge" && view.mainDirty && (
+              <Alert variant="warning" className="text-xs" data-testid="delivery-dialog-main-dirty-warning">
+                <AlertTriangle aria-hidden="true" />
+                <AlertDescription className="text-foreground">
+                  主仓库工作区存在{view.mainDirtyFilesCount > 0 ? ` ${view.mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干
+                  {view.canCreateOrUpdatePr
+                    ? "；可改为创建/更新 PR（在独立 Worktree 执行，不受主仓库影响），或先提交/暂存主仓库改动。"
+                    : "，请先提交或暂存主仓库改动后再合入。"}
+                </AlertDescription>
+                {view.canCreateOrUpdatePr && onSwitchToPr && (
+                  <AlertAction>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={submitting}
+                      data-testid="delivery-dialog-switch-pr-btn"
+                      onClick={onSwitchToPr}
+                    >
+                      <span>{view.isPrUpdate ? `改为更新 PR #${view.pr?.number ?? ""}` : "改为创建 PR"}</span>
+                    </Button>
+                  </AlertAction>
+                )}
               </Alert>
             )}
 

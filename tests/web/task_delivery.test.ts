@@ -585,4 +585,30 @@ describe("deriveTaskDeliveryView", () => {
     });
     expect(legacyFallback.hasOriginRemote).toBe(true);
   });
+
+  test("derives mainDirty and mainDirtyFilesCount for open tasks and resets them when closed", () => {
+    const openView = deriveTaskDeliveryView({
+      detail: makeDetail(),
+      detailUpdatedAt: 2000,
+      diffData: makeDiff({ mainDirty: true, mainDirtyFilesCount: 4 }),
+      diffUpdatedAt: 3000,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(openView.mainDirty).toBe(true);
+    expect(openView.mainDirtyFilesCount).toBe(4);
+
+    const closedView = deriveTaskDeliveryView({
+      detail: makeDetail({ state: { status: "closed" } }),
+      detailUpdatedAt: 2000,
+      diffData: makeDiff({ mainDirty: true, mainDirtyFilesCount: 4 }),
+      diffUpdatedAt: 3000,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(closedView.mainDirty).toBe(false);
+    expect(closedView.mainDirtyFilesCount).toBe(0);
+  });
 });

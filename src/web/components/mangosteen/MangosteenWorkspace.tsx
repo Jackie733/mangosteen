@@ -965,6 +965,10 @@ export function MangosteenWorkspace() {
         hasDiffData={Boolean(diffQuery.data)}
         syncingMain={syncingMain}
         onSyncMain={() => void handleSyncMainFromDialog()}
+        onSwitchToPr={() => {
+          setSubmitError(null);
+          setDialogMode("pr");
+        }}
         onSubjectChange={(value) => {
           markFieldEdited("subject");
           setDeliverySubject(value);

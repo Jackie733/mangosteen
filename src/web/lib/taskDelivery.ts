@@ -54,6 +54,8 @@ export interface TaskDeliveryViewModel {
   checksBaseDrifted: boolean;
   reviewBaseDrifted: boolean;
   behindCommits: number;
+  mainDirty: boolean;
+  mainDirtyFilesCount: number;
   remoteLoadFailed: boolean;
   primaryAction: "pr" | "merge" | "view_pr" | null;
   pr: TaskPrLink | null;
@@ -93,6 +95,8 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       checksBaseDrifted: false,
       reviewBaseDrifted: false,
       behindCommits: 0,
+      mainDirty: false,
+      mainDirtyFilesCount: 0,
       remoteLoadFailed: false,
       primaryAction: null,
       pr: null,
@@ -132,6 +136,8 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       : (detailHash ?? diffHash);
 
   const behindCommits = isClosed ? 0 : Math.max(0, detail.behindCommits ?? 0);
+  const mainDirty = isClosed ? false : Boolean(diffData?.mainDirty);
+  const mainDirtyFilesCount = isClosed ? 0 : Math.max(0, diffData?.mainDirtyFilesCount ?? 0);
   const currentBaseBranchHead = isClosed ? null : (detail.currentBaseBranchHead ?? null);
   const latestReview = state.latestReview;
   const reviewedHash = latestReview?.reviewedCodeTreeHash ?? null;
@@ -262,6 +268,8 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     checksBaseDrifted,
     reviewBaseDrifted,
     behindCommits,
+    mainDirty,
+    mainDirtyFilesCount,
     remoteLoadFailed,
     primaryAction,
     pr,

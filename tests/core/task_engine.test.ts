@@ -92,6 +92,14 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     execFileSync("git", ["commit", "-m", "change upstream"], { cwd: repoRoot, stdio: "ignore" });
     const beforeSync = await getTaskDiff(repoRoot, task.id);
     expect(beforeSync.observation.files.map((file) => file.path)).toEqual(["src.ts"]);
+    expect(beforeSync.mainDirty).toBe(false);
+    expect(beforeSync.mainDirtyFilesCount).toBe(0);
+
+    fs.writeFileSync(path.join(repoRoot, "scratch-main-edit.txt"), "dirty\n");
+    const whileMainDirty = await getTaskDiff(repoRoot, task.id);
+    expect(whileMainDirty.mainDirty).toBe(true);
+    expect(whileMainDirty.mainDirtyFilesCount).toBe(1);
+    fs.rmSync(path.join(repoRoot, "scratch-main-edit.txt"));
 
     const synced = await syncTaskWorktreeWithMain(repoRoot, task.id);
     expect(synced.synced).toBe(true);

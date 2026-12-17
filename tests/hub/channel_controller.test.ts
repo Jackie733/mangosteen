@@ -14,6 +14,7 @@ import {
   saveTaskPlan,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
+import { MangosteenError } from "../../src/core/errors.ts";
 import type { AttachmentMeta, ElicitationResponsePayload, ModelTarget, PendingElicitationItem } from "../../src/core/types.ts";
 import type { ChannelCardPayload, ChannelOutboundMessage } from "../../src/hub/channels/cards.ts";
 import { createChannelStore } from "../../src/hub/channels/channel_store.ts";
@@ -2046,4 +2047,137 @@ test("hardens Feishu delivery receipts, busy guards, explicit false hasOriginRem
   expect(tasksJson).not.toContain("[[wsl]");
 
   controller.stop();
+});
+
+test("warns when main repo is dirty and guides Feishu delivery toward PR on confirm and failed merge", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-ch-dirty-main-"));
+  const generalRoot = join(dir, "general");
+  const projectRoot = join(dir, "repo");
+  mkdirSync(generalRoot, { recursive: true });
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot);
+  const store = createChannelStore(null);
+  const sent: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const patches: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  let seq = 0;
+
+  const controller = createChannelController({
+    general: { id: "__general__", name: "通用", root: generalRoot },
+    projects: () => [{ id: "proj-1", name: "demo", root: projectRoot }],
+    defaultWorkspace: () => ({ id: "proj-1", name: "demo", root: projectRoot }),
+    store,
+    send: async (msg) => {
+      const id = `om_dm_${++seq}`;
+      sent.push({ id, msg });
+      return id;
+    },
+    updateMessage: async (id, msg) => {
+      patches.push({ id, msg });
+      return true;
+    },
+    executor: {
+      subscribe: () => () => {},
+      dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "run-1" }),
+      getRuntimeSignalsForRoot: () => new Map(),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    backend: {
+      listTasks: async (ws, opts) => listTasks(ws.root, opts),
+      readTask: async (ws, taskId) => readTaskState(ws.root, taskId),
+      createTask: async (ws, input) => {
+        const created = await (await import("../../src/core/engine.ts")).createTask(ws.root, {
+          initialPrompt: input.initialPrompt,
+          worktree: { enabled: input.useWorktree },
+        });
+        return { id: created.id };
+      },
+      dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "run-1" }),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: async () => [],
+      resolveElicitation: async () => {},
+      getTaskDiff: async (_ws, taskId) => ({
+        taskId,
+        codeRoot: projectRoot,
+        isWorktree: true,
+        branch: "task/dirty-main",
+        baseBranch: "main",
+        baseHead: "abc123",
+        behindCommits: 0,
+        mainDirty: true,
+        mainDirtyFilesCount: 3,
+        hasOriginRemote: true,
+        observation: {
+          isGitRepo: true,
+          head: "def456",
+          fingerprint: "fp-dirty",
+          dirty: false,
+          files: [{ path: "src/a.ts", status: "M", staged: false, unstaged: false, additions: 5, deletions: 1 }],
+          filesScope: "baseline-relative",
+          diff: "+const a = 1;",
+          diffBytes: 13,
+          diffTruncated: false,
+          diffStatus: "captured",
+          diffReason: null,
+          binaryFiles: [],
+          omittedFiles: [],
+          baselineRequested: "abc123",
+          baselineHead: "abc123",
+          baselineAvailable: true,
+          commits: [],
+          capturedAt: Date.now(),
+        },
+        diffStats: { additions: 5, deletions: 1, filesChanged: 1 },
+        wipCheckpoints: [],
+        remoteProvider: "github",
+        remoteRepo: "acme/demo",
+        suggestedCommitMessage: "feat: dirty main guidance",
+        suggestedPrTitle: "feat: dirty main guidance",
+      }),
+      mergeTaskToMain: async () => {
+        throw new MangosteenError("conflict", "主仓库工作区存在未提交改动，请先清理或暂存主仓库后再合入");
+      },
+    },
+    onTaskUpdated() {},
+  });
+
+  await controller.accept({ messageId: "dm-1", text: "实现功能" });
+  const taskId = listTasks(projectRoot)[0]!.id;
+
+  // 1. Clicking "去交付" (open_deliver without explicit mode) auto-promotes PR and shows dirty-main warning.
+  await controller.handleCardAction({ action: "open_deliver", taskId, projectId: "proj-1" });
+  await new Promise((r) => setTimeout(r, 30));
+  const confirmMsg = sent.at(-1)!;
+  expect(confirmMsg.msg.card?.type).toBe("deliver");
+  if (confirmMsg.msg.card?.type === "deliver") {
+    expect(confirmMsg.msg.card.mode).toBe("pr");
+    expect(confirmMsg.msg.card.mainDirty).toBe(true);
+    expect(confirmMsg.msg.card.mainDirtyFilesCount).toBe(3);
+    const rendered = renderFeishuCard(confirmMsg.msg.card);
+    const json = JSON.stringify(rendered);
+    expect(json).toContain("主仓库工作区存在 3 个未提交改动");
+    expect(json).toContain("推送并创建 PR");
+    expect(json.indexOf("推送并创建 PR")).toBeLessThan(json.indexOf("合入并推送 origin"));
+  }
+
+  // 2. If user still clicks local merge and it fails due to dirty main, failed card guides directly to PR.
+  await controller.handleCardAction(
+    { action: "deliver_merge", taskId, projectId: "proj-1", push: "false" },
+    { messageId: confirmMsg.id, formValue: { commitMessage: "feat: dirty main guidance" } },
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  const failPatch = patches.at(-1)!;
+  expect(failPatch.msg.card?.type).toBe("deliver");
+  if (failPatch.msg.card?.type === "deliver") {
+    expect(failPatch.msg.card.phase).toBe("failed");
+    expect(failPatch.msg.card.mainDirtyDetected).toBe(true);
+    expect(failPatch.msg.card.remoteProvider).toBe("github");
+    const failJson = JSON.stringify(renderFeishuCard(failPatch.msg.card));
+    expect(failJson).toContain("改为推送并创建 PR");
+    expect(failJson).toContain('"mode":"pr"');
+  }
+
+  controller.stop();
+  rmSync(dir, { recursive: true, force: true });
 });

@@ -173,6 +173,8 @@ export interface DeliverCardPayload {
   additions: number;
   deletions: number;
   behindCommits?: number;
+  mainDirty?: boolean;
+  mainDirtyFilesCount?: number;
   hasOriginRemote?: boolean;
   remoteProvider?: GitRemoteProvider | null;
   remoteRepo?: string | null;
@@ -187,6 +189,7 @@ export interface DeliverCardPayload {
   canPushAfterMerge?: boolean;
   canSyncPr?: boolean;
   conflictDetected?: boolean;
+  mainDirtyDetected?: boolean;
   prUrl?: string;
   openUrl?: string;
 }

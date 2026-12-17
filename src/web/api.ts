@@ -199,6 +199,8 @@ export interface TaskDiffResponse {
   baseBranch: string | null;
   baseHead: string | null;
   behindCommits?: number;
+  mainDirty?: boolean;
+  mainDirtyFilesCount?: number;
   observation: GitObservation;
   diffStats: TaskDiffStats;
   wipCheckpoints: CommitInfo[];

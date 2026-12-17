@@ -1158,7 +1158,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
       diffStats: diff.diffStats,
     });
     const commitMessage = opts.commitMessage?.trim() || fallback.subject || state.title;
-    const mode = opts.mode ?? (diff.remoteProvider && existingPr?.state === "open" ? "pr" : "merge");
+    const mainDirty = Boolean(diff.mainDirty);
+    const mainDirtyFilesCount = diff.mainDirtyFilesCount ?? 0;
+    const mode = opts.mode ?? (diff.remoteProvider && (existingPr?.state === "open" || mainDirty) ? "pr" : "merge");
     const { checksSummary, reviewSummary } = formatDeliverSignals(state, diff);
     const hasOriginRemote = resolveHasOriginRemote(diff);
 
@@ -1169,6 +1171,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
       `变更：${diff.diffStats.filesChanged} 个文件 (+${diff.diffStats.additions} -${diff.diffStats.deletions})`,
       checksSummary ? `检查：${checksSummary}` : null,
       reviewSummary ? `审查：${reviewSummary}` : null,
+      mainDirty
+        ? `提示：主仓库工作区存在${mainDirtyFilesCount > 0 ? ` ${mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${diff.remoteProvider ? "，建议改为推送并创建 PR" : "，请先提交或暂存主仓库后再合入"}`
+        : null,
       `提交信息：${commitMessage}`,
     ].filter(Boolean);
 
@@ -1189,6 +1194,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         additions: diff.diffStats.additions,
         deletions: diff.diffStats.deletions,
         behindCommits: diff.behindCommits ?? 0,
+        ...(mainDirty ? { mainDirty: true, mainDirtyFilesCount } : {}),
         hasOriginRemote,
         remoteProvider: diff.remoteProvider,
         remoteRepo: diff.remoteRepo,
@@ -2434,8 +2440,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
       case "open_deliver": {
         const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
         if (!ref || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
-        const mode = str("mode") === "pr" ? "pr" : "merge";
-        void buildDeliverView(ref, { mode })
+        const rawMode = str("mode");
+        const mode = rawMode === "pr" ? "pr" : rawMode === "merge" ? "merge" : undefined;
+        void buildDeliverView(ref, mode ? { mode } : {})
           .then((view) => send(view, `deliver:${ref.taskId}:${Date.now()}`, ref, "info"))
           .catch((err) => {
             const msg = err instanceof MangosteenError ? err.message : "打开交付卡片失败";
@@ -2632,15 +2639,28 @@ export function createChannelController(deps: ChannelControllerDeps) {
           } catch (err) {
             const reason = err instanceof MangosteenError ? err.message : "合入主干失败，请在 MGS 查看详情";
             const conflictDetected = /冲突|conflict/i.test(reason);
+            const mainDirtyDetected = /主仓库工作区存在未提交改动|主仓库.*未提交/.test(reason);
+            const latestDiff = mainDirtyDetected && backend.getTaskDiff
+              ? await backend.getTaskDiff(ws, ref.taskId).catch(() => null)
+              : null;
+            const failRemoteProvider = latestDiff?.remoteProvider ?? state.delivery?.pr?.provider ?? null;
+            const failRemoteRepo = latestDiff?.remoteRepo ?? state.delivery?.pr?.repo ?? null;
+            const failStatusMessage = mainDirtyDetected && failRemoteProvider
+              ? `❌ ${reason}\n\n可改为「推送并创建 PR」（在独立 Worktree 执行，不受主仓库未提交改动影响）。`
+              : `❌ ${reason}`;
             const failCard: DeliverCardPayload = {
               ...submittingCard,
               phase: "failed",
-              statusMessage: `❌ ${reason}`,
+              statusMessage: failStatusMessage,
               conflictDetected,
+              mainDirtyDetected,
+              ...(failRemoteProvider ? { remoteProvider: failRemoteProvider } : {}),
+              ...(failRemoteRepo ? { remoteRepo: failRemoteRepo } : {}),
+              ...(state.delivery?.pr ? { existingPr: state.delivery.pr } : {}),
             };
             await patchOrSend(
               ctx.messageId,
-              { text: `${header(ref, state)}\n❌ ${reason}`, card: failCard },
+              { text: `${header(ref, state)}\n${failStatusMessage}`, card: failCard },
               `deliver-merge-fail:${ref.taskId}:${Date.now()}`,
               ref,
             );
