@@ -2243,3 +2243,170 @@ test("warns when main repo is dirty and guides Feishu delivery toward PR on conf
   controller.stop();
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("returns immediate loading cards for deliver_suggest and deliver_sync_main and recovers cleanly on error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-ch-deliver-loading-"));
+  const generalRoot = join(dir, "general");
+  const projectRoot = join(dir, "repo");
+  mkdirSync(generalRoot, { recursive: true });
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot);
+  const store = createChannelStore(null);
+  const sent: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const patches: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  let seq = 0;
+  let failSuggest = false;
+
+  const controller = createChannelController({
+    general: { id: "__general__", name: "通用", root: generalRoot },
+    projects: () => [{ id: "proj-1", name: "demo", root: projectRoot }],
+    defaultWorkspace: () => ({ id: "proj-1", name: "demo", root: projectRoot }),
+    store,
+    send: async (msg) => {
+      const id = `om_dl_${++seq}`;
+      sent.push({ id, msg });
+      return id;
+    },
+    updateMessage: async (id, msg) => {
+      patches.push({ id, msg });
+      return true;
+    },
+    executor: {
+      subscribe: () => () => {},
+      dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "run-1" }),
+      getRuntimeSignalsForRoot: () => new Map(),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    backend: {
+      listTasks: async (ws, opts) => listTasks(ws.root, opts),
+      readTask: async (ws, taskId) => readTaskState(ws.root, taskId),
+      createTask: async (ws, input) => {
+        const created = await (await import("../../src/core/engine.ts")).createTask(ws.root, {
+          initialPrompt: input.initialPrompt,
+          worktree: { enabled: input.useWorktree },
+        });
+        return { id: created.id };
+      },
+      dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "run-1" }),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: async () => [],
+      resolveElicitation: async () => {},
+      getTaskDiff: async (_ws, taskId) => ({
+        taskId,
+        codeRoot: projectRoot,
+        isWorktree: true,
+        branch: "task/loading",
+        baseBranch: "main",
+        baseHead: "abc123",
+        behindCommits: 2,
+        mainDirty: false,
+        mainDirtyFilesCount: 0,
+        hasOriginRemote: true,
+        observation: {
+          isGitRepo: true,
+          head: "def456",
+          fingerprint: "fp-loading",
+          dirty: false,
+          files: [{ path: "src/a.ts", status: "M", staged: false, unstaged: false, additions: 3, deletions: 1 }],
+          filesScope: "baseline-relative",
+          diff: "+const a = 1;",
+          diffBytes: 13,
+          diffTruncated: false,
+          diffStatus: "captured",
+          diffReason: null,
+          binaryFiles: [],
+          omittedFiles: [],
+          baselineRequested: "abc123",
+          baselineHead: "abc123",
+          baselineAvailable: true,
+          commits: [],
+          capturedAt: Date.now(),
+        },
+        diffStats: { additions: 3, deletions: 1, filesChanged: 1 },
+        wipCheckpoints: [],
+        remoteProvider: "github",
+        remoteRepo: "acme/demo",
+        suggestedCommitMessage: "feat: fallback title",
+        suggestedPrTitle: "feat: fallback title",
+      }),
+      suggestDelivery: async () => {
+        if (failSuggest) throw new MangosteenError("execution_failed", "模型超时");
+        return {
+          subject: "feat: ai generated title",
+          body: "",
+          prBody: "## 变更\n- src/a.ts",
+          source: "model",
+          fingerprint: "fp-loading",
+        };
+      },
+      syncWorktreeWithMain: async () => {
+        throw new MangosteenError("execution_failed", "同步主干失败：模拟 git 错误");
+      },
+    },
+    onTaskUpdated() {},
+  });
+
+  await controller.accept({ messageId: "dl-1", text: "测试 loading" });
+  const taskId = listTasks(projectRoot)[0]!.id;
+
+  // 1. deliver_suggest immediately returns a loading card with submittingTitle and no misleading "0 个文件".
+  const suggestRes = await controller.handleCardAction(
+    { action: "deliver_suggest", taskId, projectId: "proj-1", mode: "pr" },
+    { messageId: "om_card_1" },
+  );
+  expect(suggestRes.card?.type).toBe("deliver");
+  if (suggestRes.card?.type === "deliver") {
+    expect(suggestRes.card.phase).toBe("submitting");
+    expect(suggestRes.card.submittingTitle).toBe("正在生成提交信息…");
+    const loadingJson = JSON.stringify(renderFeishuCard(suggestRes.card));
+    expect(loadingJson).toContain("正在生成提交信息…");
+    expect(loadingJson).not.toContain("0 个文件");
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const suggestDonePatch = patches.at(-1)!;
+  expect(suggestDonePatch.id).toBe("om_card_1");
+  expect(suggestDonePatch.msg.card?.type).toBe("deliver");
+  if (suggestDonePatch.msg.card?.type === "deliver") {
+    expect(suggestDonePatch.msg.card.phase).toBe("confirm");
+    expect(suggestDonePatch.msg.card.commitMessage).toBe("feat: ai generated title");
+    expect(suggestDonePatch.msg.card.suggestedByAi).toBe(true);
+  }
+
+  // 2. deliver_suggest failure restores the confirm card with warning hint instead of staying stuck.
+  failSuggest = true;
+  await controller.handleCardAction(
+    { action: "deliver_suggest", taskId, projectId: "proj-1", mode: "pr" },
+    { messageId: "om_card_1" },
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  const suggestErrPatch = patches.at(-1)!;
+  expect(suggestErrPatch.msg.card?.type).toBe("deliver");
+  if (suggestErrPatch.msg.card?.type === "deliver") {
+    expect(suggestErrPatch.msg.card.phase).toBe("confirm");
+    expect(suggestErrPatch.msg.card.naturalIntentHint).toContain("模型超时");
+  }
+
+  // 3. deliver_sync_main immediately returns a syncing loading card and patches to failed on error.
+  const syncRes = await controller.handleCardAction(
+    { action: "deliver_sync_main", taskId, projectId: "proj-1", mode: "merge" },
+    { messageId: "om_card_2" },
+  );
+  expect(syncRes.card?.type).toBe("deliver");
+  if (syncRes.card?.type === "deliver") {
+    expect(syncRes.card.phase).toBe("submitting");
+    expect(syncRes.card.submittingTitle).toBe("正在同步最新主干…");
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const syncErrPatch = patches.at(-1)!;
+  expect(syncErrPatch.id).toBe("om_card_2");
+  expect(syncErrPatch.msg.card?.type).toBe("deliver");
+  if (syncErrPatch.msg.card?.type === "deliver") {
+    expect(syncErrPatch.msg.card.phase).toBe("failed");
+    expect(syncErrPatch.msg.card.statusMessage).toContain("模拟 git 错误");
+  }
+
+  controller.stop();
+  rmSync(dir, { recursive: true, force: true });
+});

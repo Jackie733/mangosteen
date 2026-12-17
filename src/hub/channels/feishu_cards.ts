@@ -906,9 +906,12 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
   const elements: Record<string, unknown>[] = [];
   const canGuidePr = Boolean(card.remoteProvider) && card.hasOriginRemote !== false;
 
+  const showDiffStats = card.phase === "confirm" || card.filesChanged > 0 || card.additions > 0 || card.deletions > 0;
   const summaryLines = [
     card.branch ? `**分支**：\`${card.branch}\`${card.baseBranch ? ` → \`${card.baseBranch}\`` : ""}` : null,
-    `**变更**：${card.filesChanged} 个文件 · <font color='green'>+${card.additions}</font> <font color='red'>-${card.deletions}</font>`,
+    showDiffStats
+      ? `**变更**：${card.filesChanged} 个文件 · <font color='green'>+${card.additions}</font> <font color='red'>-${card.deletions}</font>`
+      : null,
     card.remoteRepo ? `**远端仓库**：${card.remoteProvider === "gitee" ? "Gitee" : "GitHub"} · \`${card.remoteRepo}\`` : null,
     card.checksSummary ? `**检查**：${card.checksSummary}` : null,
     card.reviewSummary ? `**审查**：${card.reviewSummary}` : null,
@@ -1076,7 +1079,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
 
   const headerMap: Record<DeliverCardPayload["phase"], { title: string; template: string }> = {
     confirm: { title: "确认交付任务", template: "blue" },
-    submitting: { title: "正在执行交付…", template: "wathet" },
+    submitting: { title: card.submittingTitle || "正在执行交付…", template: "wathet" },
     succeeded: { title: "交付已完成", template: "green" },
     partial_push_failed: { title: "已合入本地主干（推送失败）", template: "orange" },
     failed: { title: "交付未完成", template: "red" },

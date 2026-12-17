@@ -185,6 +185,7 @@ export interface DeliverCardPayload {
   existingPr?: { number: number; url: string; state: string; title?: string } | null;
   naturalIntentHint?: string;
   escapeToken?: string;
+  submittingTitle?: string;
   statusMessage?: string;
   canPushAfterMerge?: boolean;
   canSyncPr?: boolean;

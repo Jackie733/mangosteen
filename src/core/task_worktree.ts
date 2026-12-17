@@ -1723,23 +1723,48 @@ export async function syncTaskWorktreeWithMain(
     if (inspection.dirty) {
       await commitTaskWipCheckpoint(base, taskId, "pre-sync", { parentLeaseId: lease.id });
     }
+    let mergeErr: unknown = null;
     try {
       execFileSync("git", ["-C", wt, "merge", "--no-edit", mainHead], {
         stdio: ["ignore", "pipe", "pipe"],
         env: resolveGitCommitEnv(wt),
       });
-      const head = gitRun(wt, ["rev-parse", "HEAD"]);
-      const latestState = readTaskState(base, taskId);
-      await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: mainHead } });
-      return { synced: true, conflict: false, head, message: "已将最新主干变更合入当前沙箱" };
-    } catch {
+    } catch (err) {
+      mergeErr = err;
+    }
+    if (mergeErr) {
+      const errObj = mergeErr as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string } | null;
+      const stderrText = [
+        typeof errObj?.stderr === "string" ? errObj.stderr : Buffer.isBuffer(errObj?.stderr) ? errObj.stderr.toString("utf8") : "",
+        typeof errObj?.stdout === "string" ? errObj.stdout : Buffer.isBuffer(errObj?.stdout) ? errObj.stdout.toString("utf8") : "",
+      ].join("\n");
+      let isConflict = /CONFLICT|Automatic merge failed/i.test(stderrText);
+      if (!isConflict) {
+        try {
+          const unmerged = execFileSync("git", ["-C", wt, "diff", "--name-only", "--diff-filter=U"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "ignore"],
+          }).trim();
+          isConflict = unmerged.length > 0;
+        } catch {
+          // Ignore probe errors.
+        }
+      }
       try {
         execFileSync("git", ["-C", wt, "merge", "--abort"], { stdio: "ignore" });
       } catch {
         // Ignore abort errors.
       }
-      const head = gitRun(wt, ["rev-parse", "HEAD"]);
-      return { synced: false, conflict: true, head, message: "与主干存在冲突，已自动中止合并，可在对话中让 Agent 协助解决" };
+      if (isConflict) {
+        const head = gitRun(wt, ["rev-parse", "HEAD"]);
+        return { synced: false, conflict: true, head, message: "与主干存在冲突，已自动中止合并，可在对话中让 Agent 协助解决" };
+      }
+      const detail = stderrText.replace(/\s+/g, " ").trim().slice(0, 240);
+      throw new MangosteenError("execution_failed", detail ? `同步主干失败：${detail}` : "同步主干失败");
     }
+    const head = gitRun(wt, ["rev-parse", "HEAD"]);
+    const latestState = readTaskState(base, taskId);
+    await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: mainHead } });
+    return { synced: true, conflict: false, head, message: "已将最新主干变更合入当前沙箱" };
   });
 }

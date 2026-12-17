@@ -2461,7 +2461,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
       case "deliver_suggest": {
         const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
         const ws = ref ? workspaceOfRef(ref) : undefined;
-        if (!ref || !ws || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
+        const state = ref ? await readTask(ref) : null;
+        if (!ref || !ws || !state) return { toast: { type: "error", content: "找不到该任务" } };
         if (ws.online === false) return { toast: { type: "warning", content: offlineMessage(ws) } };
         if (!backend.suggestDelivery) return { toast: { type: "warning", content: "当前后端不支持 AI 生成提交信息" } };
         const runningSuggest =
@@ -2469,6 +2470,26 @@ export function createChannelController(deps: ChannelControllerDeps) {
           Boolean((await summaryOf(ref))?.isRunning);
         if (runningSuggest) return { toast: { type: "warning", content: "任务正在运行中，请等待当前轮结束后再操作" } };
         const mode = str("mode") === "pr" ? "pr" : "merge";
+        const openUrl = taskOpenUrl(ws, ref.taskId);
+        const loadingCard: DeliverCardPayload = {
+          type: "deliver",
+          projectId: ws.id,
+          workspaceName: workspaceLabel(ws),
+          taskId: ref.taskId,
+          title: state.title,
+          index: taskIndexOf(ref),
+          phase: "submitting",
+          mode,
+          branch: state.worktree.branch,
+          baseBranch: state.worktree.baseBranch,
+          filesChanged: 0,
+          additions: 0,
+          deletions: 0,
+          commitMessage: state.title,
+          submittingTitle: "正在生成提交信息…",
+          statusMessage: "⏳ 正在分析当前改动并让 AI 生成提交信息，完成后将自动更新此卡片…",
+          ...(openUrl ? { openUrl } : {}),
+        };
         void (async () => {
           try {
             const suggested = await backend.suggestDelivery!(ws, ref.taskId, { force: true });
@@ -2488,10 +2509,29 @@ export function createChannelController(deps: ChannelControllerDeps) {
             await patchOrSend(ctx.messageId, view, `deliver-suggest:${ref.taskId}:${Date.now()}`, ref);
           } catch (err) {
             const msg = err instanceof MangosteenError ? err.message : "AI 生成提交信息失败";
-            await send(`${header(ref)}\n${msg}`, `deliver-suggest-err:${ref.taskId}:${Date.now()}`, ref, "info").catch(() => {});
+            console.warn(`[mangosteen] 飞书 AI 生成提交信息失败（task=${ref.taskId}）：${err instanceof Error ? err.message : String(err)}`);
+            try {
+              const restored = await buildDeliverView(ref, { mode, naturalIntentHint: `⚠️ ${msg}` });
+              await patchOrSend(ctx.messageId, restored, `deliver-suggest-err:${ref.taskId}:${Date.now()}`, ref);
+            } catch {
+              const failCard: DeliverCardPayload = {
+                ...loadingCard,
+                phase: "failed",
+                statusMessage: `❌ ${msg}`,
+              };
+              await patchOrSend(
+                ctx.messageId,
+                { text: `${header(ref, state)}\n❌ ${msg}`, card: failCard },
+                `deliver-suggest-err:${ref.taskId}:${Date.now()}`,
+                ref,
+              );
+            }
           }
         })();
-        return { toast: { type: "info", content: "正在生成提交信息，完成后自动更新卡片…" } };
+        return {
+          toast: { type: "info", content: "正在生成提交信息，完成后自动更新卡片…" },
+          card: loadingCard,
+        };
       }
       case "deliver_sync_main": {
         const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
@@ -2506,6 +2546,26 @@ export function createChannelController(deps: ChannelControllerDeps) {
           Boolean((await summaryOf(ref))?.isRunning);
         if (runningSyncMain) return { toast: { type: "warning", content: "任务正在运行中，请等待当前轮结束后再操作" } };
         const mode = str("mode") === "pr" ? "pr" : "merge";
+        const openUrl = taskOpenUrl(ws, ref.taskId);
+        const syncingCard: DeliverCardPayload = {
+          type: "deliver",
+          projectId: ws.id,
+          workspaceName: workspaceLabel(ws),
+          taskId: ref.taskId,
+          title: state.title,
+          index: taskIndexOf(ref),
+          phase: "submitting",
+          mode,
+          branch: state.worktree.branch,
+          baseBranch: state.worktree.baseBranch,
+          filesChanged: 0,
+          additions: 0,
+          deletions: 0,
+          commitMessage: state.title,
+          submittingTitle: "正在同步最新主干…",
+          statusMessage: "⏳ 正在将最新主干变更合入当前沙箱，完成后将自动刷新此卡片…",
+          ...(openUrl ? { openUrl } : {}),
+        };
         void (async () => {
           try {
             const res = await backend.syncWorktreeWithMain!(ws, ref.taskId);
@@ -2513,23 +2573,11 @@ export function createChannelController(deps: ChannelControllerDeps) {
               deps.onTaskUpdated({ root: ref.root, id: ref.taskId });
             }
             if (res.conflict) {
-              const openUrl = taskOpenUrl(ws, ref.taskId);
               const failCard: DeliverCardPayload = {
-                type: "deliver",
-                projectId: ws.id,
-                workspaceName: workspaceLabel(ws),
-                taskId: ref.taskId,
-                title: state.title,
-                index: taskIndexOf(ref),
+                ...syncingCard,
                 phase: "failed",
-                mode,
-                filesChanged: 0,
-                additions: 0,
-                deletions: 0,
-                commitMessage: state.title,
                 statusMessage: `⚠️ ${res.message}`,
                 conflictDetected: true,
-                ...(openUrl ? { openUrl } : {}),
               };
               await patchOrSend(
                 ctx.messageId,
@@ -2543,10 +2591,24 @@ export function createChannelController(deps: ChannelControllerDeps) {
             await patchOrSend(ctx.messageId, refreshed, `deliver-sync-ok:${ref.taskId}:${Date.now()}`, ref);
           } catch (err) {
             const msg = err instanceof MangosteenError ? err.message : "同步主干失败";
-            await send(`${header(ref, state)}\n❌ ${msg}`, `deliver-sync-err:${ref.taskId}:${Date.now()}`, ref, "info").catch(() => {});
+            console.warn(`[mangosteen] 飞书同步主干失败（task=${ref.taskId}）：${err instanceof Error ? err.message : String(err)}`);
+            const failCard: DeliverCardPayload = {
+              ...syncingCard,
+              phase: "failed",
+              statusMessage: `❌ ${msg}`,
+            };
+            await patchOrSend(
+              ctx.messageId,
+              { text: `${header(ref, state)}\n❌ ${msg}`, card: failCard },
+              `deliver-sync-err:${ref.taskId}:${Date.now()}`,
+              ref,
+            );
           }
         })();
-        return { toast: { type: "info", content: "正在同步最新主干…" } };
+        return {
+          toast: { type: "info", content: "正在同步最新主干…" },
+          card: syncingCard,
+        };
       }
       case "deliver_merge": {
         const ref = await resolveTask(str("taskId"), str("projectId") || undefined);

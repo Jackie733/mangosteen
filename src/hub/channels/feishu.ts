@@ -522,7 +522,11 @@ export async function startFeishuChannel(
           toast: result.toast,
           ...(result.card ? { card: { type: "raw", data: renderFeishuCard(result.card) } } : {}),
         };
-      } catch {
+      } catch (error) {
+        const actionName = typeof value.action === "string" ? value.action : "";
+        console.warn(
+          `[mangosteen] 飞书卡片交互处理异常（action=${actionName}）：${error instanceof Error ? error.message : String(error)}`,
+        );
         return { toast: { type: "error", content: "操作失败，请在 MGS 查看详情" } };
       }
     },
