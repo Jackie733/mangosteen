@@ -386,6 +386,8 @@ export async function startMangosteenServer(options: {
         nodeTunnel,
         previewManager,
         terminalManager,
+        ensureWatcherFor,
+        broadcastUi,
         subscribeHubEvents: (listener) => {
           hubEventListeners.add(listener);
           return () => hubEventListeners.delete(listener);

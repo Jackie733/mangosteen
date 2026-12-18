@@ -25,22 +25,24 @@ import {
   syncTaskWorktreeWithMain as syncTaskWorktreeWithMainCore,
   updateTaskMeta,
   type TaskDiffResponse,
+  type TaskPromotionCloseSkippedReason,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
-import type {
-  AttachmentMeta,
-  CascadeSyncItemResult,
-  DeliverySuggestResponse,
-  DiscoveredSkill,
-  ElicitationResponsePayload,
-  ModelTarget,
-  PendingElicitationItem,
-  TaskDeliveryState,
-  TaskDetail,
-  TaskInteractionMode,
-  TaskPrLink,
-  TaskState,
-  TaskSummary,
+import {
+  GENERAL_WORKSPACE_ID,
+  type AttachmentMeta,
+  type CascadeSyncItemResult,
+  type DeliverySuggestResponse,
+  type DiscoveredSkill,
+  type ElicitationResponsePayload,
+  type ModelTarget,
+  type PendingElicitationItem,
+  type TaskDeliveryState,
+  type TaskDetail,
+  type TaskInteractionMode,
+  type TaskPrLink,
+  type TaskState,
+  type TaskSummary,
 } from "../../core/types.ts";
 import { deriveTitleFromPrompt } from "../../core/validate.ts";
 import type { HubExecutor } from "../executor.ts";
@@ -48,6 +50,7 @@ import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibili
 import type { NodeTunnelServer } from "../nodes/node_tunnel_server.ts";
 import { LOCAL_NODE_ID, parseScopedProjectId } from "../nodes/types.ts";
 import type { PreviewManager } from "../preview.ts";
+import { orchestratePromoteGeneralTask } from "../promote.ts";
 import { readHubConfig } from "../registry.ts";
 import type { TerminalManager } from "../terminal.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../types.ts";
@@ -65,6 +68,21 @@ export interface ChannelCloseTaskResult {
   needsWorktreeDecision?: boolean;
   message?: string;
   worktreeCleaned?: boolean;
+}
+
+export interface ChannelPromoteTaskResult {
+  projectId: string;
+  projectName: string;
+  targetRoot: string;
+  nodeId?: string;
+  taskId: string;
+  taskTitle: string;
+  copiedPlan: boolean;
+  copiedAttachmentsCount: number;
+  hasSummary: boolean;
+  sourceClosed: boolean;
+  sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+  sourceUpdateError?: string;
 }
 
 export interface ChannelWorkspaceBackend {
@@ -143,6 +161,12 @@ export interface ChannelWorkspaceBackend {
     taskId: string,
   ): Promise<{ synced: boolean; conflict: boolean; message: string }>;
   closeTask?(ws: ChannelWorkspace, taskId: string, opts?: { discardWorktree?: boolean }): Promise<ChannelCloseTaskResult>;
+  promoteGeneralTask?(
+    sourceWs: ChannelWorkspace,
+    sourceTaskId: string,
+    targetWs: ChannelWorkspace,
+    opts?: { title?: string; closeSource?: boolean },
+  ): Promise<ChannelPromoteTaskResult>;
   readAttachment?(ws: ChannelWorkspace, taskId: string, attachment: AttachmentMeta): Promise<Buffer | null>;
   listModelsForNode?(nodeId: string): ChannelModelOption[];
   getNodeDisplayName?(nodeId: string): string | undefined;
@@ -191,9 +215,11 @@ export function createHubChannelBackend(options: {
   nodeTunnel?: NodeTunnelServer;
   previewManager?: Pick<PreviewManager, "stopPreview">;
   terminalManager?: Pick<TerminalManager, "closeByTask">;
+  ensureWatcherFor?: (root: string) => void;
+  broadcastUi?: (event: Record<string, unknown>) => void;
   subscribeHubEvents?: (listener: (event: Record<string, unknown>) => void) => () => void;
 }): ChannelWorkspaceBackend {
-  const { executor, nodeTunnel, previewManager, terminalManager, subscribeHubEvents } = options;
+  const { executor, nodeTunnel, previewManager, terminalManager, ensureWatcherFor, broadcastUi, subscribeHubEvents } = options;
 
   const isRemote = (ws: ChannelWorkspace): boolean => Boolean(ws.nodeId && ws.nodeId !== LOCAL_NODE_ID);
 
@@ -744,6 +770,65 @@ export function createHubChannelBackend(options: {
         );
       }
       return { closed: true, worktreeCleaned: Boolean(body?.worktreeCleaned) };
+    },
+
+    async promoteGeneralTask(sourceWs, sourceTaskId, targetWs, opts = {}) {
+      const result = await orchestratePromoteGeneralTask(
+        {
+          sourceRoot: sourceWs.root,
+          sourceTaskId,
+          targetProjectId: targetWs.id,
+          title: opts.title,
+          closeSource: opts.closeSource,
+        },
+        {
+          executor,
+          nodeTunnel,
+          resolveLocalProject: (projectId) =>
+            projectId === targetWs.id && !isRemote(targetWs)
+              ? { id: targetWs.id, name: targetWs.name, root: targetWs.root }
+              : readHubConfig().projects.find((p) => p.id === projectId),
+          onSourceUpdated: ({ sourceRoot, sourceTaskId: srcId }) => {
+            broadcastUi?.({
+              type: "task.updated",
+              root: sourceRoot,
+              projectId: GENERAL_WORKSPACE_ID,
+              taskId: srcId,
+            });
+          },
+          onTargetCreated: ({ targetProjectId, targetRoot, nodeId, taskId, isRemote: remote }) => {
+            if (!remote) ensureWatcherFor?.(targetRoot);
+            broadcastUi?.({
+              type: "task.updated",
+              root: targetRoot,
+              projectId: targetProjectId,
+              ...(nodeId ? { nodeId } : {}),
+              taskId,
+            });
+            broadcastUi?.({
+              type: "hub.updated",
+              reason: "task.promoted",
+              ...(nodeId ? { nodeId } : {}),
+              projectId: targetProjectId,
+              at: Date.now(),
+            });
+          },
+        },
+      );
+      return {
+        projectId: result.projectId,
+        projectName: result.projectName,
+        targetRoot: result.targetRoot,
+        ...(result.nodeId ? { nodeId: result.nodeId } : {}),
+        taskId: result.taskId,
+        taskTitle: result.taskTitle,
+        copiedPlan: result.copiedPlan,
+        copiedAttachmentsCount: result.copiedAttachmentsCount,
+        hasSummary: result.hasSummary,
+        sourceClosed: result.sourceClosed,
+        ...(result.sourceCloseSkippedReason ? { sourceCloseSkippedReason: result.sourceCloseSkippedReason } : {}),
+        ...(result.sourceUpdateError ? { sourceUpdateError: result.sourceUpdateError } : {}),
+      };
     },
 
     async readAttachment(ws, taskId, attachment) {

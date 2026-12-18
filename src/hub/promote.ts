@@ -15,29 +15,38 @@ import {
   createTask,
   createTaskWorktree,
   deleteTask,
+  getTask,
   initProject,
   isGeneralWorkspace,
   isProjectInitialized,
   mutateTask,
   readTaskPlanMarkdown,
   readTaskState,
+  recordTaskPromotion,
   saveTaskPlan,
   taskHandoffPath,
+  type TaskPromotionCloseSkippedReason,
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, canonicalRoot } from "../core/fs.ts";
 import {
+  GENERAL_WORKSPACE_ID,
   MAX_ATTACHMENTS_PER_ITEM,
   MAX_ATTACHMENT_TOTAL_BYTES,
   type AttachmentMeta,
   type AttachmentSource,
   type BranchRefSource,
+  type ModelTarget,
   type TaskBranchMode,
+  type TaskDetail,
   type TaskState,
 } from "../core/types.ts";
 import { checkoutMainWorkspaceBranch, readCurrentGitBranch } from "../core/git.ts";
 import { revParseCommit } from "../core/git/commands.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "./context_brief.ts";
+import { parseScopedProjectId } from "./nodes/types.ts";
+import type { HubExecutor } from "./executor.ts";
+import type { NodeTunnelServer } from "./nodes/node_tunnel_server.ts";
 
 export interface PromoteGeneralTaskInput {
   sourceRoot: string;
@@ -477,5 +486,335 @@ export async function promoteGeneralTaskToProject(
     copiedPlan,
     copiedAttachmentsCount: copiedAttachments.length,
     hasSummary: Boolean(bundle.compactedSummary),
+  };
+}
+
+export interface PromoteLocalProjectTarget {
+  id: string;
+  name: string;
+  root: string;
+}
+
+export interface OrchestratePromoteGeneralTaskInput {
+  sourceRoot: string;
+  sourceTaskId: string;
+  targetProjectId: string;
+  title?: string;
+  useWorktree?: boolean;
+  closeSource?: boolean;
+  initialPrompt?: string;
+  runnerOverride?: ModelTarget;
+}
+
+export interface OrchestratePromoteGeneralTaskDeps {
+  executor: Pick<HubExecutor, "dispatchTaskTurn" | "getRuntimeSignalsForRoot"> &
+    Partial<Pick<HubExecutor, "withExclusiveTaskLock" | "isTaskBusy">>;
+  nodeTunnel?: Pick<NodeTunnelServer, "isNodeOnline" | "listRemoteProjects" | "proxyHttp" | "requestJson">;
+  resolveLocalProject(projectId: string): PromoteLocalProjectTarget | undefined;
+  onSourceUpdated?(info: { sourceRoot: string; sourceTaskId: string }): void;
+  onTargetCreated?(info: {
+    targetProjectId: string;
+    targetRoot: string;
+    nodeId?: string;
+    taskId: string;
+    isRemote: boolean;
+  }): void;
+}
+
+export interface OrchestratePromoteGeneralTaskResult {
+  projectId: string;
+  projectName: string;
+  targetRoot: string;
+  nodeId?: string;
+  taskId: string;
+  taskTitle: string;
+  detail: TaskDetail | { state: { id: string; title?: string } };
+  copiedPlan: boolean;
+  copiedAttachmentsCount: number;
+  hasSummary: boolean;
+  sourceClosed: boolean;
+  sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+  sourceUpdateError?: string;
+  dispatch: unknown;
+  dispatchError?: string;
+}
+
+/**
+ * End-to-end promotion orchestrator shared by the Hub HTTP API and channel
+ * controllers (e.g. Feishu): promotes a general conversation into either a local
+ * or remote-node project, records/archives the source conversation best-effort,
+ * optionally dispatches an initial turn, and triggers UI/watcher callbacks.
+ */
+export async function orchestratePromoteGeneralTask(
+  input: OrchestratePromoteGeneralTaskInput,
+  deps: OrchestratePromoteGeneralTaskDeps,
+): Promise<OrchestratePromoteGeneralTaskResult> {
+  const sourceRoot = canonicalRoot(input.sourceRoot);
+  if (!isGeneralWorkspace(sourceRoot)) {
+    throw new MangosteenError("invalid_input", "仅支持从通用会话转入项目");
+  }
+  const targetProjectId = input.targetProjectId.trim();
+  if (!targetProjectId || targetProjectId === GENERAL_WORKSPACE_ID) {
+    throw new MangosteenError("invalid_input", "请选择有效的目标项目");
+  }
+  const wantCloseSource = input.closeSource !== false;
+  const trimmedPrompt = typeof input.initialPrompt === "string" ? input.initialPrompt.trim() : "";
+
+  const finalizeSourcePromotionBestEffort = async (opts: {
+    projectId: string;
+    projectName: string;
+    targetTaskId: string;
+    targetTaskTitle: string;
+  }): Promise<{
+    sourceClosed: boolean;
+    sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+    sourceUpdateError?: string;
+  }> => {
+    try {
+      let recorded: Awaited<ReturnType<typeof recordTaskPromotion>>;
+      let closeSkippedReason: TaskPromotionCloseSkippedReason | undefined;
+      if (wantCloseSource) {
+        try {
+          if (deps.executor.withExclusiveTaskLock) {
+            recorded = await deps.executor.withExclusiveTaskLock(
+              sourceRoot,
+              input.sourceTaskId,
+              "源通用会话正在运行，转入后将保持打开",
+              async () =>
+                recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+                  projectId: opts.projectId,
+                  projectName: opts.projectName,
+                  targetTaskId: opts.targetTaskId,
+                  targetTaskTitle: opts.targetTaskTitle,
+                  closeSource: true,
+                }),
+            );
+          } else if (deps.executor.isTaskBusy?.(sourceRoot, input.sourceTaskId)) {
+            throw new MangosteenError("already_running", "源通用会话正在运行，转入后将保持打开");
+          } else {
+            recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+              projectId: opts.projectId,
+              projectName: opts.projectName,
+              targetTaskId: opts.targetTaskId,
+              targetTaskTitle: opts.targetTaskTitle,
+              closeSource: true,
+            });
+          }
+          closeSkippedReason = recorded.closeSkippedReason;
+        } catch (err) {
+          if (err instanceof MangosteenError && err.code === "already_running") {
+            closeSkippedReason = "running";
+            recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+              projectId: opts.projectId,
+              projectName: opts.projectName,
+              targetTaskId: opts.targetTaskId,
+              targetTaskTitle: opts.targetTaskTitle,
+              closeSource: false,
+            });
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        recorded = await recordTaskPromotion(sourceRoot, input.sourceTaskId, {
+          projectId: opts.projectId,
+          projectName: opts.projectName,
+          targetTaskId: opts.targetTaskId,
+          targetTaskTitle: opts.targetTaskTitle,
+          closeSource: false,
+        });
+        closeSkippedReason = recorded.closeSkippedReason;
+      }
+      deps.onSourceUpdated?.({ sourceRoot, sourceTaskId: input.sourceTaskId });
+      return {
+        sourceClosed: recorded.state.status === "closed",
+        ...(closeSkippedReason ? { sourceCloseSkippedReason: closeSkippedReason } : {}),
+      };
+    } catch (err) {
+      // Target task is already persisted; degrade cleanly instead of dropping targetTaskId.
+      return {
+        sourceClosed: false,
+        sourceUpdateError: err instanceof Error ? err.message : String(err),
+      };
+    }
+  };
+
+  const scopedTarget = parseScopedProjectId(targetProjectId);
+  if (scopedTarget.isRemote) {
+    if (!deps.nodeTunnel || !deps.nodeTunnel.isNodeOnline(scopedTarget.nodeId)) {
+      throw new MangosteenError("node_offline", "目标远端节点当前离线，请待节点上线后再转入");
+    }
+    const remoteProj = deps.nodeTunnel.listRemoteProjects().find((p) => p.id === targetProjectId);
+    if (!remoteProj) {
+      throw new MangosteenError("not_found", `未找到目标远端项目: ${targetProjectId}`);
+    }
+    const bundle = prepareGeneralTaskPromoteBundle({
+      sourceRoot,
+      sourceTaskId: input.sourceTaskId,
+      title: input.title,
+    });
+
+    let stagedAttachmentIds: string[] = [];
+    let attachmentMetadata: Array<{ stagedId: string; source?: "user" | "assistant"; caption?: string }> = [];
+    if (bundle.attachments.length > 0) {
+      const form = new FormData();
+      for (const item of bundle.attachments) {
+        const bytes = readVerifiedPromotedAttachmentBytes(item);
+        form.append("files", new Blob([new Uint8Array(bytes)], { type: item.meta.mimeType }), item.meta.name);
+      }
+      const uploadReq = new Request("http://hub.internal/api/uploads", { method: "POST", body: form });
+      const uploadRes = await deps.nodeTunnel.proxyHttp(scopedTarget.nodeId, uploadReq, "/api/uploads");
+      const uploadJson = (await uploadRes.json().catch(() => null)) as {
+        attachments?: Array<{ id: string }>;
+        error?: { message?: string };
+      } | null;
+      if (!uploadRes.ok || !uploadJson?.attachments) {
+        throw new MangosteenError("execution_failed", uploadJson?.error?.message || "跨设备转入时附件上传失败");
+      }
+      stagedAttachmentIds = uploadJson.attachments.map((att) => att.id);
+      attachmentMetadata = uploadJson.attachments.flatMap((att, index) => {
+        const srcMeta = bundle.attachments[index]?.meta;
+        if (!srcMeta || (!srcMeta.source && !srcMeta.caption)) return [];
+        return [{
+          stagedId: att.id,
+          ...(srcMeta.source ? { source: srcMeta.source } : {}),
+          ...(srcMeta.caption ? { caption: srcMeta.caption } : {}),
+        }];
+      });
+    }
+
+    const effectiveUseWorktree = input.useWorktree ?? remoteProj.isGitRepo;
+    const remoteRes = await deps.nodeTunnel.requestJson<{
+      detail: { state: { id: string; title?: string } };
+      copiedPlan: boolean;
+      copiedAttachmentsCount: number;
+      hasSummary: boolean;
+      dispatch?: unknown;
+      dispatchError?: string;
+    }>(
+      scopedTarget.nodeId,
+      "POST",
+      `/api/tasks/import-promoted?project=${encodeURIComponent(scopedTarget.localProjectId)}`,
+      {
+        title: bundle.title,
+        useWorktree: effectiveUseWorktree,
+        planMarkdown: bundle.planMarkdown,
+        compactedSummary: bundle.compactedSummary,
+        handoffMarkdown: bundle.handoffMarkdown,
+        stagedAttachmentIds,
+        ...(attachmentMetadata.length > 0 ? { attachmentMetadata } : {}),
+        systemNotice: bundle.systemNotice,
+        ...(trimmedPrompt ? { initialPrompt: trimmedPrompt } : {}),
+        ...(input.runnerOverride ? { runnerOverride: input.runnerOverride } : {}),
+      },
+    );
+
+    const createdTaskId = remoteRes.detail?.state?.id ?? "";
+    const createdTaskTitle = remoteRes.detail?.state?.title || bundle.title;
+    const remoteProjectName = `[${remoteProj.nodeName}] ${remoteProj.name}`;
+    let sourceStatus: {
+      sourceClosed: boolean;
+      sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+      sourceUpdateError?: string;
+    } = { sourceClosed: false };
+    if (createdTaskId) {
+      sourceStatus = await finalizeSourcePromotionBestEffort({
+        projectId: targetProjectId,
+        projectName: remoteProjectName,
+        targetTaskId: createdTaskId,
+        targetTaskTitle: createdTaskTitle,
+      });
+      deps.onTargetCreated?.({
+        targetProjectId,
+        targetRoot: remoteProj.root,
+        nodeId: scopedTarget.nodeId,
+        taskId: createdTaskId,
+        isRemote: true,
+      });
+    }
+
+    return {
+      projectId: targetProjectId,
+      projectName: remoteProjectName,
+      targetRoot: remoteProj.root,
+      nodeId: scopedTarget.nodeId,
+      taskId: createdTaskId,
+      taskTitle: createdTaskTitle,
+      detail: remoteRes.detail,
+      copiedPlan: remoteRes.copiedPlan,
+      copiedAttachmentsCount: remoteRes.copiedAttachmentsCount,
+      hasSummary: remoteRes.hasSummary,
+      sourceClosed: sourceStatus.sourceClosed,
+      ...(sourceStatus.sourceCloseSkippedReason
+        ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
+        : {}),
+      ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
+      dispatch: remoteRes.dispatch ?? null,
+      ...(remoteRes.dispatchError ? { dispatchError: remoteRes.dispatchError } : {}),
+    };
+  }
+
+  const targetProject = deps.resolveLocalProject(targetProjectId);
+  if (!targetProject) {
+    throw new MangosteenError("not_found", `未找到目标项目: ${targetProjectId}`);
+  }
+  const effectiveUseWorktree = input.useWorktree ?? fs.existsSync(path.join(targetProject.root, ".git"));
+  const promoted = await promoteGeneralTaskToProject({
+    sourceRoot,
+    sourceTaskId: input.sourceTaskId,
+    targetRoot: targetProject.root,
+    title: input.title,
+    useWorktree: effectiveUseWorktree,
+  });
+
+  const sourceStatus = await finalizeSourcePromotionBestEffort({
+    projectId: targetProject.id,
+    projectName: targetProject.name,
+    targetTaskId: promoted.task.id,
+    targetTaskTitle: promoted.task.title,
+  });
+
+  deps.onTargetCreated?.({
+    targetProjectId: targetProject.id,
+    targetRoot: targetProject.root,
+    taskId: promoted.task.id,
+    isRemote: false,
+  });
+
+  let dispatchResult: unknown = null;
+  let dispatchError: string | undefined;
+  if (trimmedPrompt) {
+    try {
+      dispatchResult = await deps.executor.dispatchTaskTurn(targetProject.root, promoted.task.id, {
+        text: trimmedPrompt,
+        mode: "auto",
+        runnerOverride: input.runnerOverride,
+        dispatch: "send",
+      });
+    } catch (err) {
+      dispatchError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const runtime = deps.executor.getRuntimeSignalsForRoot(targetProject.root).get(promoted.task.id);
+  const detail = getTask(targetProject.root, promoted.task.id, { runtime });
+
+  return {
+    projectId: targetProject.id,
+    projectName: targetProject.name,
+    targetRoot: targetProject.root,
+    taskId: promoted.task.id,
+    taskTitle: promoted.task.title,
+    detail,
+    copiedPlan: promoted.copiedPlan,
+    copiedAttachmentsCount: promoted.copiedAttachmentsCount,
+    hasSummary: promoted.hasSummary,
+    sourceClosed: sourceStatus.sourceClosed,
+    ...(sourceStatus.sourceCloseSkippedReason
+      ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
+      : {}),
+    ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
+    dispatch: dispatchResult,
+    ...(dispatchError ? { dispatchError } : {}),
   };
 }
