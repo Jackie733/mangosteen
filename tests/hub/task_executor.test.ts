@@ -244,7 +244,16 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "thread/start" || method === "thread/resume") {
     send({ id, result: { thread: { id: "fixture-rpc-thread" } } });
   } else if (method === "turn/start") {
-    if (params.sandboxPolicy.type !== "externalSandbox" || params.approvalPolicy !== "never") {
+    const noNativeCommandApprovals =
+      params.approvalPolicy === "never" ||
+      (params.approvalPolicy &&
+        typeof params.approvalPolicy === "object" &&
+        params.approvalPolicy.granular &&
+        params.approvalPolicy.granular.sandbox_approval === false &&
+        params.approvalPolicy.granular.rules === false &&
+        params.approvalPolicy.granular.skill_approval === false &&
+        params.approvalPolicy.granular.request_permissions === false);
+    if (params.sandboxPolicy.type !== "externalSandbox" || !noNativeCommandApprovals) {
       throw new Error("Plan should use only the external sandbox");
     }
     savePlan(params.cwd);

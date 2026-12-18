@@ -1778,7 +1778,16 @@ export function createChannelController(deps: ChannelControllerDeps) {
     if (!ws) return send("找不到引用对应的项目。", `${sourceId}:answer`);
     if (ws.online === false) return send(`${header(ref)}\n${offlineMessage(ws)}`, `${sourceId}:answer`, ref, "info");
     const state = await readTask(ref);
-    const parsed = parseElicitationAnswer(item.fields, text);
+    const parsed =
+      item.mode === "url"
+        ? /^(取消|\/cancel|cancel|放弃)$/i.test(text.trim())
+          ? { ok: true as const, response: { action: "cancel" as const } }
+          : /^(拒绝|\/decline|decline)$/i.test(text.trim())
+            ? { ok: true as const, response: { action: "decline" as const } }
+            : /^(确认|完成|已完成|继续|ok|yes|done)$/i.test(text.trim())
+              ? { ok: true as const, response: { action: "accept" as const } }
+              : { ok: false as const, error: "请先完成页面授权，再点击「已完成授权并继续」或回复「已完成」" }
+        : parseElicitationAnswer(item.fields, text);
     if (!parsed.ok) {
       if (opts.directReply) {
         return send(
@@ -3384,6 +3393,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
         };
       }
       case "answer_elicitation":
+      case "accept_url_elicitation":
+      case "accept_empty_elicitation":
+      case "decline_elicitation":
       case "submit_elicitation_form":
       case "cancel_elicitation": {
         const elicitationId = str("elicitationId");
@@ -3431,13 +3443,26 @@ export function createChannelController(deps: ChannelControllerDeps) {
           response = { action: "cancel" };
           summary = "已放弃回答";
           resolvedStatus = "cancelled";
+        } else if (action === "decline_elicitation") {
+          response = { action: "decline" };
+          summary = "已拒绝确认";
+          resolvedStatus = "cancelled";
+        } else if (action === "accept_url_elicitation") {
+          response = { action: "accept" };
+          summary = "已确认授权，任务继续运行";
+          resolvedStatus = "accepted";
+        } else if (action === "accept_empty_elicitation") {
+          response = { action: "accept", content: {} };
+          summary = "已确认，任务继续运行";
+          resolvedStatus = "accepted";
         } else if (action === "submit_elicitation_form") {
           const parsed = parseElicitationFormValues(item.fields, ctx.formValue ?? {});
           if (!parsed.ok) {
             return { toast: { type: "warning", content: parsed.error } };
           }
           response = parsed.response;
-          summary = "已提交全部回答（任务继续运行）";
+          const hasSecret = item.fields.some((f) => f.secret);
+          summary = hasSecret ? "已提交全部回答（敏感内容已隐藏，任务继续运行）" : "已提交全部回答（任务继续运行）";
           resolvedStatus = "accepted";
         } else {
           const fieldKey = str("fieldKey");
@@ -3445,9 +3470,12 @@ export function createChannelController(deps: ChannelControllerDeps) {
           const valueType = str("valueType");
           const label = str("label") || rawValue;
           if (!fieldKey) return { toast: { type: "error", content: "缺少字段标识" } };
+          const targetField = item.fields.find((f) => f.key === fieldKey);
           const typedValue = valueType === "boolean" ? rawValue === "true" : rawValue;
           response = { action: "accept", content: { [fieldKey]: typedValue } };
-          summary = `已选择：${label}（任务继续运行）`;
+          summary = targetField?.secret
+            ? "已提交回答（敏感内容已隐藏，任务继续运行）"
+            : `已选择：${label}（任务继续运行）`;
           resolvedStatus = "accepted";
         }
 

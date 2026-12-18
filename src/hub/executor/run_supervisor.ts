@@ -22,6 +22,7 @@ import {
   type AgentAction,
   type AgentRunRecord,
   type DriverCapabilities,
+  type ElicitationField,
   type HarnessId,
   type ModelTarget,
   type ProjectCheckCommand,
@@ -105,6 +106,7 @@ export interface LaunchedRunContext {
     capturedSessionId: string | undefined;
     replyParts: string[];
     capturedMedia: CapturedGeneratedMedia[];
+    structuredQuestions: ElicitationField[];
     authoritativeUsage: RunTokenUsage | undefined;
     authoritativeTurnsCount: number | undefined;
     spawnErrorMsg: string | undefined;
@@ -772,6 +774,7 @@ export class RunSupervisor {
       let capturedSessionId: string | undefined = input.canResume ? input.existingCursor?.sessionId : undefined;
       const replyParts: string[] = [];
       const capturedMedia: CapturedGeneratedMedia[] = [];
+      let structuredQuestions: ElicitationField[] = [];
       let authoritativeUsage: RunTokenUsage | undefined;
       let authoritativeTurnsCount: number | undefined;
       let spawnErrorMsg: string | undefined;
@@ -875,6 +878,12 @@ export class RunSupervisor {
         onElicitationRequest: async (req) => {
           return this.deps.elicitationBroker.request(input.runId, req);
         },
+        onCancelElicitation: (elicitationId, source) => {
+          this.deps.elicitationBroker.cancel(elicitationId, source);
+        },
+        onStructuredQuestions: (fields) => {
+          structuredQuestions = fields;
+        },
       });
       handle.session = session;
 
@@ -906,6 +915,7 @@ export class RunSupervisor {
           capturedSessionId,
           replyParts,
           capturedMedia,
+          structuredQuestions,
           authoritativeUsage,
           authoritativeTurnsCount,
           spawnErrorMsg,

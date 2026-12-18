@@ -71,5 +71,8 @@ function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOpti
     onDisplayText: options.onDisplayText,
     onWarning: options.onWarning,
     onApprovalRequest: options.onApprovalRequest,
+    ...(options.onElicitationRequest ? { onElicitationRequest: options.onElicitationRequest } : {}),
+    ...(options.onCancelElicitation ? { onCancelElicitation: options.onCancelElicitation } : {}),
+    ...(options.onStructuredQuestions ? { onStructuredQuestions: options.onStructuredQuestions } : {}),
   };
 }

@@ -36,6 +36,8 @@ export type {
   ApprovalRiskLevel,
   ApprovalResolutionStatus,
   ElicitationAction,
+  ElicitationMode,
+  ElicitationSource,
   ElicitationFieldKind,
   ElicitationOption,
   ElicitationField,

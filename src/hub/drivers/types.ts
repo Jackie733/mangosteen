@@ -2,13 +2,14 @@ import type { ChildProcess } from "node:child_process";
 import type {
   AgentAction,
   DriverCapabilities,
+  ElicitationField,
   ElicitationResponsePayload,
   HarnessId,
   RunTokenUsage,
   SteerMode,
 } from "../../core/types.ts";
 import type { RunApprovalHandler } from "../approval_policy.ts";
-import type { ElicitationRequestInput } from "../elicitation_broker.ts";
+import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
 import type { BuiltCommand } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { PartialTraceEvent } from "../stream_adapters.ts";
@@ -113,6 +114,12 @@ export interface DriverAttachOptions {
   onEffectiveModel?(update: { model?: string; fallback?: boolean }): void;
   onApprovalRequest: RunApprovalHandler;
   onElicitationRequest?: (req: ElicitationRequestInput) => Promise<ElicitationResponsePayload>;
+  onCancelElicitation?: (
+    elicitationId: string,
+    source?: Exclude<ElicitationResolveSource, "human">,
+  ) => void;
+  /** Structured follow-up questions emitted on non-blocking turns (e.g. Codex async `agentMessage.questions`). */
+  onStructuredQuestions?: (fields: ElicitationField[]) => void;
 }
 
 export interface DriverRunResult {

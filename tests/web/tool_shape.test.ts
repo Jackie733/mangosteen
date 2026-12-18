@@ -120,6 +120,77 @@ describe("inferToolShape", () => {
     });
   });
 
+  test("parses interactive question tools (AGY ask_question & Codex request_user_input)", () => {
+    const agyShape = inferToolShape({
+      kind: "tool",
+      category: "other",
+      toolName: "Run ask_question",
+      title: "Run ask_question",
+      status: "done",
+      detail: JSON.stringify({
+        questions: [
+          {
+            is_multi_select: false,
+            question: "归档按钮放在哪里？",
+            options: ["(Recommended) 顶部按钮旁", "底部工具栏"],
+          },
+          {
+            is_multi_select: true,
+            question: "顺手做哪些清理？",
+            options: ["隐藏空项目", "保留快捷键"],
+          },
+        ],
+      }),
+      output: "1. 归档按钮放在哪里？：顶部按钮旁",
+    });
+    expect(agyShape).toEqual({
+      kind: "question",
+      questions: [
+        {
+          question: "归档按钮放在哪里？",
+          options: [
+            { label: "顶部按钮旁", recommended: true },
+            { label: "底部工具栏" },
+          ],
+        },
+        {
+          question: "顺手做哪些清理？",
+          multiSelect: true,
+          options: [{ label: "隐藏空项目" }, { label: "保留快捷键" }],
+        },
+      ],
+      answerSummary: "1. 归档按钮放在哪里？：顶部按钮旁",
+    });
+
+    const codexShape = inferToolShape({
+      kind: "tool",
+      category: "other",
+      toolName: "request_user_input",
+      title: "request_user_input",
+      status: "running",
+      detail: JSON.stringify({
+        questions: [
+          {
+            id: "db",
+            header: "数据库",
+            question: "选择存储引擎",
+            options: [{ label: "(Recommended) SQLite", description: "零配置本地文件" }],
+          },
+        ],
+      }),
+    });
+    expect(codexShape).toEqual({
+      kind: "question",
+      questions: [
+        {
+          header: "数据库",
+          question: "选择存储引擎",
+          options: [{ label: "SQLite", description: "零配置本地文件", recommended: true }],
+        },
+      ],
+    });
+  });
+
   test("falls back to other for read/search/thinking steps", () => {
     expect(
       inferToolShape({

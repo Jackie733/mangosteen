@@ -1,7 +1,7 @@
 import type { RunTraceEvent } from "./types.ts";
 
 const USER_INTERACTION_TOOL_RE =
-  /^(?:question|ask_user|ask_user_question|askuserquestion|request_user_input|elicitation)(?:$|\b|[_-])/i;
+  /^(?:run\s+)?(?:question|ask_question|ask_user|ask_user_question|askuserquestion|request_user_input|elicitation)(?:$|\b|[_-])/i;
 
 const MARKDOWN_BLOCK_RE =
   /(?:^|\n)[ \t]*(?:#{1,6}\s+|```|~~~|>\s+|(?:[-*+]|\d+\.)\s+|\|.+\|)/;

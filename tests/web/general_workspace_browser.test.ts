@@ -408,12 +408,13 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await page.waitForSelector('[data-testid="attention-queue-dialog"] [data-testid^="elicitation-card-"]', {
         timeout: 10_000,
       });
-      // Click the primary confirm button inside the attention queue's elicitation card.
+      // Select an option first (no silent pre-selection), then click the primary confirm button inside the attention queue's elicitation card.
+      await page.click('[data-testid="attention-queue-dialog"] [data-option-value="yes"]');
       const clickedConfirm = await page.evaluate(() => {
         const dialog = document.querySelector('[data-testid="attention-queue-dialog"]');
         const btns = Array.from(dialog?.querySelectorAll("button") ?? []);
         const target = btns.find((b) => (b.textContent ?? "").includes("确认并继续"));
-        if (!target) return false;
+        if (!target || target.disabled) return false;
         target.click();
         return true;
       });

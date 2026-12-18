@@ -34,17 +34,29 @@ export type ApprovalResolutionStatus =
 
 export type ElicitationAction = "accept" | "decline" | "cancel";
 
+export type ElicitationMode = "form" | "url";
+
+export type ElicitationSource =
+  | "acp_elicitation"
+  | "acp_tool_question"
+  | "codex_user_input"
+  | "codex_mcp_elicitation";
+
 export type ElicitationFieldKind = "single_select" | "multi_select" | "text" | "number" | "boolean";
 
 export interface ElicitationOption {
   value: string;
   label: string;
   description?: string;
+  /** True when the agent/model marked this option as "(Recommended)". */
+  recommended?: boolean;
 }
 
 export interface ElicitationField {
   key: string;
   kind: ElicitationFieldKind;
+  /** Short tab label for multi-question stepped UI (e.g. Codex `header`). */
+  header?: string;
   title: string;
   description?: string;
   required: boolean;
@@ -52,6 +64,20 @@ export interface ElicitationField {
   defaultValue?: string | number | boolean | string[];
   customFieldKey?: string;
   customPlaceholder?: string;
+  /**
+   * True when entering `customFieldKey` may replace a required select answer (AGY ask_question,
+   * Codex requestUserInput `isOther`, Codex async questions, optional OpenCode `_custom`).
+   * Set to `false` when `customFieldKey` is strictly supplementary and cannot satisfy `required` on `key`.
+   */
+  customReplacesSelection?: boolean;
+  /** Masks input as password and redacts answers in logs/summaries (Codex `isSecret`). */
+  secret?: boolean;
+  /** Optional JSON Schema string format hint (email/uri/date/date-time). */
+  format?: string;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
   minimum?: number;
   maximum?: number;
   integer?: boolean;
@@ -66,6 +92,12 @@ export interface PendingElicitationItem {
   action: AgentAction;
   harness: string;
   toolCallId?: string;
+  mode?: ElicitationMode;
+  source?: ElicitationSource;
+  /** Validated http(s) URL when `mode === "url"` (e.g. MCP OAuth elicitation). */
+  url?: string;
+  /** Optional MCP server name for context display. */
+  serverName?: string;
   message: string;
   fields: ElicitationField[];
   requestedAt: number;

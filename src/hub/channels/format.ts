@@ -1,3 +1,7 @@
+import {
+  fieldAllowsCustomReplacement,
+  validateElicitationResponseContent,
+} from "../../core/elicitation.ts";
 import type {
   ElicitationField,
   ElicitationResponsePayload,
@@ -286,6 +290,11 @@ function fieldHint(field: ElicitationField): string {
 export function formatElicitation(item: PendingElicitationItem): string {
   const lines = [`🟡 AI 需要你确认：${item.message}`];
   const multi = item.fields.length > 1;
+  if (item.fields.length === 0) {
+    lines.push("");
+    lines.push("回复「确认」继续，或回复「拒绝」/「取消」放弃。");
+    return lines.join("\n").trim();
+  }
   item.fields.forEach((field, i) => {
     lines.push("");
     lines.push(multi ? `${i + 1}) ${field.title}${field.required ? "" : "（可选）"}` : field.title !== item.message ? field.title : "");
@@ -322,14 +331,18 @@ function parseField(field: ElicitationField, raw: string): FieldResult {
     case "single_select": {
       const value = pick(answer);
       if (value !== undefined) return { ok: true, values: { [field.key]: value } };
-      if (field.customFieldKey) return { ok: true, values: { [field.customFieldKey]: answer } };
+      if (fieldAllowsCustomReplacement(field) && field.customFieldKey) {
+        return { ok: true, values: { [field.customFieldKey]: answer } };
+      }
       return { ok: false, error: `「${field.title}」请回复 1-${options.length} 之间的编号` };
     }
     case "multi_select": {
       const tokens = answer.split(/[\s,，、]+/).filter(Boolean);
       const values = tokens.map(pick);
       if (values.every((v): v is string => v !== undefined)) return { ok: true, values: { [field.key]: [...new Set(values)] } };
-      if (field.customFieldKey) return { ok: true, values: { [field.customFieldKey]: answer } };
+      if (fieldAllowsCustomReplacement(field) && field.customFieldKey) {
+        return { ok: true, values: { [field.customFieldKey]: answer } };
+      }
       return { ok: false, error: `「${field.title}」请回复 1-${options.length} 之间的编号` };
     }
     case "boolean": {
@@ -362,6 +375,16 @@ export function parseElicitationAnswer(fields: ElicitationField[], text: string)
   const trimmed = text.trim();
   if (/^(取消|\/cancel|cancel)$/i.test(trimmed)) return { ok: true, response: { action: "cancel" } };
   if (/^(拒绝|\/decline|decline)$/i.test(trimmed)) return { ok: true, response: { action: "decline" } };
+  if (fields.length === 0) {
+    const lower = trimmed.toLowerCase();
+    if (YES.has(lower) || lower === "继续" || lower === "accept") {
+      return { ok: true, response: { action: "accept", content: {} } };
+    }
+    if (NO.has(lower)) {
+      return { ok: true, response: { action: "decline" } };
+    }
+    return { ok: false, error: "请回复「确认」继续，或回复「拒绝」/「取消」放弃" };
+  }
   const lines = fields.length > 1 ? trimmed.split(/\n+/).map((line) => line.replace(/^\s*\d+[)）]\s*/, "")) : [trimmed];
   const content: Record<string, FieldValue> = {};
   for (const [i, field] of fields.entries()) {
@@ -369,6 +392,8 @@ export function parseElicitationAnswer(fields: ElicitationField[], text: string)
     if (!result.ok) return result;
     Object.assign(content, result.values);
   }
+  const validation = validateElicitationResponseContent(fields, content);
+  if (!validation.ok) return { ok: false, error: validation.error ?? "回答不符合要求" };
   return { ok: true, response: { action: "accept", content } };
 }
 
@@ -383,23 +408,31 @@ export function parseElicitationFormValues(
     const customRaw = field.customFieldKey ? formValue[`f_${i}_custom`] : undefined;
     const customText = typeof customRaw === "string" ? customRaw.trim() : "";
 
-    if (customText && field.customFieldKey) {
-      content[field.customFieldKey] = customText;
-      continue;
-    }
-
     if (field.kind === "multi_select") {
       const list = Array.isArray(raw)
         ? raw.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
         : typeof raw === "string" && raw.trim()
           ? [raw.trim()]
           : [];
-      if (list.length === 0) {
+      const selected = [...new Set(list)];
+      if (selected.length > 0) {
+        content[field.key] = selected;
+      }
+      if (customText && field.customFieldKey) {
+        content[field.customFieldKey] = customText;
+      }
+      const hasCustomSatisfy = Boolean(customText && fieldAllowsCustomReplacement(field));
+      if (selected.length === 0 && !hasCustomSatisfy) {
         if (field.required) return { ok: false, error: `「${field.title}」需要至少选择一项` };
+      }
+      continue;
+    }
+
+    if (customText && field.customFieldKey) {
+      content[field.customFieldKey] = customText;
+      if (field.kind === "single_select" && fieldAllowsCustomReplacement(field)) {
         continue;
       }
-      content[field.key] = [...new Set(list)];
-      continue;
     }
 
     if (field.kind === "boolean") {
@@ -426,5 +459,7 @@ export function parseElicitationFormValues(
     if (!res.ok) return res;
     Object.assign(content, res.values);
   }
+  const validation = validateElicitationResponseContent(fields, content);
+  if (!validation.ok) return { ok: false, error: validation.error ?? "表单回答不符合要求" };
   return { ok: true, response: { action: "accept", content } };
 }

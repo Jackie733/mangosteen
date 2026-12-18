@@ -8,6 +8,7 @@ import {
   FilePenLine,
   FileText,
   Globe,
+  HelpCircle,
   Image as ImageIcon,
   Layers,
   Search,
@@ -16,7 +17,7 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { isBriefPreToolCommentary } from "../../../core/reply_segments.ts";
+import { isBriefPreToolCommentary, isUserInteractionTool } from "../../../core/reply_segments.ts";
 import {
   GENERAL_WORKSPACE_ID,
   type RunToolCategory,
@@ -34,6 +35,7 @@ import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { useFileLinkHandler } from "./FileLinkContext.tsx";
+import { dispatchFocusElicitationCard } from "./ElicitationCard.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 
 export interface ExecutionStepItem {
@@ -156,7 +158,7 @@ export function getStepCategoryLabel(step: ExecutionStepItem): string {
     case "media":
       return "图像";
     default:
-      return "工具";
+      return isUserInteractionTool(step.toolName) ? "提问" : "工具";
   }
 }
 
@@ -594,6 +596,9 @@ function StepIcon({ step }: { step: ExecutionStepItem }) {
   if (step.kind === "thinking") {
     return <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-brand/85" />;
   }
+  if (isUserInteractionTool(step.toolName)) {
+    return <HelpCircle aria-hidden="true" className="size-3.5 shrink-0 text-brand" />;
+  }
   switch (step.category) {
     case "read":
       return <FileText aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
@@ -794,10 +799,23 @@ function StepRow({
       step.output?.trim() ||
       shape.kind === "patch" ||
       shape.kind === "plan" ||
+      (shape.kind === "question" && (shape.questions.length > 0 || Boolean(shape.answerSummary))) ||
       (shape.kind === "write" && (shape.filePath || shape.preview)),
   );
   const categoryLabel = getStepCategoryLabel(step);
   const durationLabel = formatDurationMs(step.durationMs);
+  const displayTitle =
+    shape.kind === "question"
+      ? step.status === "running"
+        ? shape.questions.length > 0
+          ? `等待你的回答（${shape.questions.length} 个问题）`
+          : "等待你的回答"
+        : shape.questions.length === 1
+          ? shape.questions[0]!.question
+          : shape.questions.length > 1
+            ? `已确认 ${shape.questions.length} 个问题`
+            : step.title
+      : step.title;
 
   const rowContent = (
     <>
@@ -807,12 +825,13 @@ function StepRow({
       </span>
       <span
         className={cn(
-          "min-w-0 flex-1 truncate font-mono text-xs text-foreground",
+          "min-w-0 flex-1 truncate text-xs text-foreground",
+          shape.kind !== "question" && "font-mono",
           step.status === "error" && "text-destructive-foreground",
         )}
-        title={step.title}
+        title={displayTitle}
       >
-        {step.title}
+        {displayTitle}
       </span>
       <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
         {shape.kind === "patch" && (shape.additions > 0 || shape.deletions > 0) && (
@@ -830,7 +849,30 @@ function StepRow({
             exit {shape.exitCode}
           </Badge>
         )}
-        {step.status === "running" && <span className="text-brand">进行中</span>}
+        {shape.kind === "question" && step.status === "running" ? (
+          <span
+            role="button"
+            tabIndex={0}
+            data-testid={`execution-step-focus-question-${step.id}`}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              dispatchFocusElicitationCard({ toolCallId: step.id });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                e.stopPropagation();
+                dispatchFocusElicitationCard({ toolCallId: step.id });
+              }
+            }}
+            className="cursor-pointer rounded bg-brand-soft px-1.5 py-0.5 text-[11px] font-medium text-brand hover:bg-brand-soft/80"
+          >
+            去回答
+          </span>
+        ) : step.status === "running" ? (
+          <span className="text-brand">进行中</span>
+        ) : null}
         {step.status === "error" && shape.kind !== "command" && (
           <span className="text-destructive-foreground">失败</span>
         )}
@@ -1018,6 +1060,56 @@ function StepRow({
                     <pre className="max-h-48 overflow-auto p-3 font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
                       {shape.preview || step.output?.trim()}
                     </pre>
+                  )}
+                </div>
+              ) : shape.kind === "question" ? (
+                <div className="divide-y divide-border text-xs">
+                  {shape.questions.length > 0 && (
+                    <div className="flex flex-col gap-2 p-3">
+                      {shape.questions.map((q, idx) => (
+                        <div key={idx} className="flex flex-col gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                            {q.header && (
+                              <Badge size="sm" variant="secondary">
+                                {q.header}
+                              </Badge>
+                            )}
+                            <span>
+                              {shape.questions.length > 1 ? `${idx + 1}. ` : ""}
+                              {q.question}
+                            </span>
+                            {q.multiSelect && (
+                              <span className="text-[11px] font-normal text-muted-foreground">（多选）</span>
+                            )}
+                          </div>
+                          {q.options && q.options.length > 0 && (
+                            <ul className="ms-4 flex flex-col gap-0.5 text-muted-foreground">
+                              {q.options.map((opt, oi) => (
+                                <li key={oi} className="list-disc">
+                                  <span>{opt.label}</span>
+                                  {opt.recommended && (
+                                    <Badge size="sm" variant="brand" className="ms-1.5">
+                                      推荐
+                                    </Badge>
+                                  )}
+                                  {opt.description && (
+                                    <span className="text-muted-foreground/80"> — {opt.description}</span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {shape.answerSummary && (
+                    <div className="bg-muted/35 p-3">
+                      <div className="mb-1 text-[11px] font-medium text-muted-foreground">回答摘要</div>
+                      <div className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
+                        {shape.answerSummary}
+                      </div>
+                    </div>
                   )}
                 </div>
               ) : shape.kind === "plan" ? (

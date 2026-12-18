@@ -1,4 +1,9 @@
-import { isBriefPreToolCommentary, partitionTraceAssistantMessages } from "../../core/reply_segments.ts";
+import { parseRecommendedLabel } from "../../core/elicitation.ts";
+import {
+  isBriefPreToolCommentary,
+  isUserInteractionTool,
+  partitionTraceAssistantMessages,
+} from "../../core/reply_segments.ts";
 import type { RunToolCategory, RunTraceEvent } from "../../core/types.ts";
 
 export interface ToolShapeInput {
@@ -21,6 +26,19 @@ export interface DiffPreviewLine {
 export interface PlanChecklistItem {
   label: string;
   status: "done" | "in_progress" | "pending" | "cancelled";
+}
+
+export interface QuestionStepOption {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface QuestionStepItem {
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options?: QuestionStepOption[];
 }
 
 export type ToolShape =
@@ -49,6 +67,11 @@ export type ToolShape =
   | {
       kind: "plan";
       items: PlanChecklistItem[];
+    }
+  | {
+      kind: "question";
+      questions: QuestionStepItem[];
+      answerSummary?: string;
     }
   | {
       kind: "other";
@@ -277,10 +300,85 @@ function parsePlanItems(step: ToolShapeInput, jsonDetail: Record<string, unknown
   return checklist.length > 0 ? checklist : null;
 }
 
+function parseQuestionStepItems(jsonDetail: Record<string, unknown> | null): QuestionStepItem[] {
+  if (!jsonDetail) return [];
+  let rawQuestions = jsonDetail.questions;
+  if (typeof rawQuestions === "string") {
+    try {
+      rawQuestions = JSON.parse(rawQuestions);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(rawQuestions)) return [];
+  const items: QuestionStepItem[] = [];
+  for (const raw of rawQuestions) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    const question =
+      typeof rec.question === "string" && rec.question.trim()
+        ? rec.question.trim()
+        : typeof rec.title === "string" && rec.title.trim()
+          ? rec.title.trim()
+          : "";
+    if (!question) continue;
+    const header = typeof rec.header === "string" && rec.header.trim() ? rec.header.trim() : undefined;
+    const multiSelect = rec.is_multi_select === true || rec.isMultiSelect === true;
+    const options: QuestionStepOption[] = [];
+    if (Array.isArray(rec.options)) {
+      for (const rawOpt of rec.options) {
+        if (typeof rawOpt === "string" && rawOpt.trim()) {
+          const parsed = parseRecommendedLabel(rawOpt);
+          options.push({
+            label: parsed.label || rawOpt.trim(),
+            ...(parsed.recommended ? { recommended: true } : {}),
+          });
+        } else if (rawOpt && typeof rawOpt === "object" && !Array.isArray(rawOpt)) {
+          const oRec = rawOpt as Record<string, unknown>;
+          const rawLabel =
+            typeof oRec.label === "string"
+              ? oRec.label
+              : typeof oRec.title === "string"
+                ? oRec.title
+                : typeof oRec.value === "string"
+                  ? oRec.value
+                  : "";
+          if (!rawLabel.trim()) continue;
+          const parsed = parseRecommendedLabel(rawLabel);
+          const description =
+            typeof oRec.description === "string" && oRec.description.trim() ? oRec.description.trim() : undefined;
+          options.push({
+            label: parsed.label || rawLabel.trim(),
+            ...(description ? { description } : {}),
+            ...(parsed.recommended ? { recommended: true } : {}),
+          });
+        }
+      }
+    }
+    items.push({
+      ...(header ? { header } : {}),
+      question,
+      ...(multiSelect ? { multiSelect: true } : {}),
+      ...(options.length > 0 ? { options } : {}),
+    });
+  }
+  return items;
+}
+
 export function inferToolShape(step: ToolShapeInput): ToolShape {
   if (step.kind !== "tool") return { kind: "other" };
   const toolName = step.toolName ?? "";
   const jsonDetail = tryParseJsonObject(step.detail);
+
+  // 0. Interactive question / elicitation tools (AGY ask_question, Codex request_user_input, OpenCode question)
+  if (isUserInteractionTool(toolName)) {
+    const questions = parseQuestionStepItems(jsonDetail);
+    return {
+      kind: "question",
+      questions,
+      ...(step.output?.trim() ? { answerSummary: step.output.trim() } : {}),
+    };
+  }
 
   // 1. Plan / todo checklist tools
   if (PLAN_TOOL_RE.test(toolName)) {

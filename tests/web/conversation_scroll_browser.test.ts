@@ -315,14 +315,10 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         return trigger?.getAttribute("aria-expanded") === "true";
       });
 
-      const choose = await page.waitForFunction((selector: string) =>
-        Array.from(document.querySelectorAll<HTMLButtonElement>(`${selector} button`))
-          .find((button) => button.textContent === "sidebarClosed"), {}, questionCard);
-      await choose.asElement()!.click();
-      const confirm = await page.waitForFunction((selector: string) =>
-        Array.from(document.querySelectorAll<HTMLButtonElement>(`${selector} button`))
-          .find((button) => button.textContent === "确认并继续"), {}, questionCard);
-      await confirm.asElement()!.click();
+      const choose = await page.waitForSelector(`${questionCard} [data-option-value="sidebarClosed"]`);
+      await choose!.click();
+      const confirm = await page.waitForSelector(`${questionCard} [data-testid="elicitation-submit-btn"]`);
+      await confirm!.click();
       await page.waitForSelector(questionCard, { hidden: true });
 
       await page.waitForFunction(

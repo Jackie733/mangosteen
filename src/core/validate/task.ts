@@ -208,7 +208,64 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
   }
   if (raw.reviewReport !== undefined) validateReviewReport(raw.reviewReport);
   if (raw.checksSnapshot !== undefined) validateTaskChecksSnapshot(raw.checksSnapshot);
+  if (raw.questions !== undefined) validateMessageQuestions(raw.questions, "taskMessage.questions");
   return raw as unknown as TaskMessage;
+}
+
+const ELICITATION_FIELD_KINDS = new Set(["single_select", "multi_select", "text", "number", "boolean"]);
+
+function validateMessageQuestions(raw: unknown, label: string): void {
+  if (!Array.isArray(raw) || raw.length > 24) {
+    throw new MangosteenError("corrupt_record", `${label} 必须是长度不超过 24 的数组`);
+  }
+  for (const field of raw) {
+    if (!isRecord(field)) {
+      throw new MangosteenError("corrupt_record", `${label} 项必须是对象`);
+    }
+    assertSafeExtensionKeys(field, label);
+    if (
+      !isSafeText(field.key, 128) ||
+      typeof field.kind !== "string" ||
+      !ELICITATION_FIELD_KINDS.has(field.kind) ||
+      !isSafeText(field.title, 4096) ||
+      typeof field.required !== "boolean" ||
+      (field.header !== undefined && !isSafeText(field.header, 256, true)) ||
+      (field.description !== undefined && !isSafeText(field.description, 4096, true)) ||
+      (field.customFieldKey !== undefined && !isSafeText(field.customFieldKey, 160)) ||
+      (field.customPlaceholder !== undefined && !isSafeText(field.customPlaceholder, 512, true)) ||
+      (field.customReplacesSelection !== undefined && typeof field.customReplacesSelection !== "boolean") ||
+      (field.secret !== undefined && typeof field.secret !== "boolean") ||
+      (field.format !== undefined && !isSafeText(field.format, 64)) ||
+      (field.minLength !== undefined && !isSafeInt(field.minLength, 0)) ||
+      (field.maxLength !== undefined && !isSafeInt(field.maxLength, 0)) ||
+      (field.minItems !== undefined && !isSafeInt(field.minItems, 0)) ||
+      (field.maxItems !== undefined && !isSafeInt(field.maxItems, 0)) ||
+      (field.minimum !== undefined && (typeof field.minimum !== "number" || !Number.isFinite(field.minimum))) ||
+      (field.maximum !== undefined && (typeof field.maximum !== "number" || !Number.isFinite(field.maximum))) ||
+      (field.integer !== undefined && typeof field.integer !== "boolean")
+    ) {
+      throw new MangosteenError("corrupt_record", `${label} 字段损坏`);
+    }
+    if (field.options !== undefined) {
+      if (!Array.isArray(field.options) || field.options.length > 64) {
+        throw new MangosteenError("corrupt_record", `${label}.options 损坏`);
+      }
+      for (const opt of field.options) {
+        if (!isRecord(opt)) {
+          throw new MangosteenError("corrupt_record", `${label}.options 项必须是对象`);
+        }
+        assertSafeExtensionKeys(opt, `${label}.options`);
+        if (
+          !isSafeText(opt.value, 2048) ||
+          !isSafeText(opt.label, 2048) ||
+          (opt.description !== undefined && !isSafeText(opt.description, 4096, true)) ||
+          (opt.recommended !== undefined && typeof opt.recommended !== "boolean")
+        ) {
+          throw new MangosteenError("corrupt_record", `${label}.options 项字段损坏`);
+        }
+      }
+    }
+  }
 }
 
 export function validateQueuedTurn(raw: unknown): QueuedTurn {
@@ -345,7 +402,8 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
       (item.pinned !== undefined && typeof item.pinned !== "boolean") ||
       (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan") ||
       (item.baseBranch !== undefined && item.baseBranch !== null && !isSafeText(item.baseBranch, 256)) ||
-      (item.branchMode !== undefined && !(TASK_BRANCH_MODES as readonly string[]).includes(String(item.branchMode)))
+      (item.branchMode !== undefined && !(TASK_BRANCH_MODES as readonly string[]).includes(String(item.branchMode))) ||
+      (item.hasPendingQuestions !== undefined && typeof item.hasPendingQuestions !== "boolean")
     ) {
       throw new MangosteenError("corrupt_record", "tasks/index.json 条目损坏");
     }

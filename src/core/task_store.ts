@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { findPendingAsyncQuestionMessage } from "./elicitation.ts";
 import { MangosteenError } from "./errors.ts";
 import {
   atomicWriteFile,
@@ -228,6 +229,8 @@ export function toTaskIndexEntry(
   diffStats: TaskDiffStats = { additions: 0, deletions: 0, filesChanged: 0 },
 ): TaskIndexEntry {
   const hasPlan = fs.existsSync(taskPlanPath(root, state.id));
+  const hasPendingQuestions =
+    state.status === "open" && findPendingAsyncQuestionMessage(state.messages) !== null;
   return {
     id: state.id,
     title: state.title,
@@ -246,6 +249,7 @@ export function toTaskIndexEntry(
     reviewVerdict: state.latestReview ? state.latestReview.verdict : null,
     hasDelivery: Boolean(state.delivery),
     attentionReason: state.attentionReason ?? null,
+    ...(hasPendingQuestions ? { hasPendingQuestions: true } : {}),
     diffStats,
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
@@ -329,6 +333,7 @@ function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
     a.reviewVerdict === b.reviewVerdict &&
     a.hasDelivery === b.hasDelivery &&
     a.attentionReason === b.attentionReason &&
+    Boolean(a.hasPendingQuestions) === Boolean(b.hasPendingQuestions) &&
     a.diffStats.additions === b.diffStats.additions &&
     a.diffStats.deletions === b.diffStats.deletions &&
     a.diffStats.filesChanged === b.diffStats.filesChanged &&

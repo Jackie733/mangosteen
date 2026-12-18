@@ -1407,6 +1407,61 @@ test("elicitation supports direct unquoted reply for single pending item and Car
     elicitationId: "ELI-FORM",
     response: { action: "accept", content: { targets: ["web", "feishu"], autoPush: true } },
   });
+
+  // 3. URL mode elicitation renders link + accept_url_elicitation button and resolves with { action: "accept" }.
+  const urlItem: PendingElicitationItem = {
+    elicitationId: "ELI-URL",
+    runId: "run-3",
+    root: f.projectRoot,
+    taskId,
+    action: "turn",
+    harness: "codex",
+    mode: "url",
+    url: "https://dash.cloudflare.com/oauth",
+    serverName: "cloudflare",
+    message: "请在浏览器中完成授权",
+    fields: [],
+    requestedAt: Date.now(),
+  };
+  f.pending.push(urlItem);
+  f.emit({ type: "elicitation.pending", root: f.projectRoot, item: urlItem });
+  await f.settle(6);
+  const urlCard = renderFeishuCard(f.replies.at(-1)!.card!);
+  const urlJson = JSON.stringify(urlCard);
+  expect(urlJson).toContain("dash.cloudflare.com");
+  expect(urlJson).toContain("accept_url_elicitation");
+  const urlAccepted = await f.controller.handleCardAction({
+    action: "accept_url_elicitation",
+    projectId: "project-1",
+    taskId,
+    runId: "run-3",
+    elicitationId: "ELI-URL",
+  });
+  expect(urlAccepted.toast.type).toBe("success");
+  expect(f.resolved.at(-1)).toEqual({
+    elicitationId: "ELI-URL",
+    response: { action: "accept" },
+  });
+
+  // 4. Secret field submission redacts value in card summary.
+  const secretItem: PendingElicitationItem = {
+    elicitationId: "ELI-SECRET",
+    runId: "run-4",
+    root: f.projectRoot,
+    taskId,
+    action: "turn",
+    harness: "codex",
+    message: "输入部署密钥",
+    fields: [{ key: "token", kind: "text", title: "API Token", required: true, secret: true }],
+    requestedAt: Date.now(),
+  };
+  f.pending.push(secretItem);
+  const secretRes = await f.controller.handleCardAction(
+    { action: "submit_elicitation_form", projectId: "project-1", taskId, runId: "run-4", elicitationId: "ELI-SECRET" },
+    { formValue: { f_0: "my-top-secret-token" } },
+  );
+  expect(secretRes.toast.type).toBe("success");
+  expect(JSON.stringify(secretRes.card)).not.toContain("my-top-secret-token");
 });
 
 test("natural delivery guardrail opens DeliverConfirmCard without calling LLM, supports escape, async merge+push, and partial push retry", async () => {
@@ -1641,7 +1696,7 @@ test("formats worktree paths, shell wrappers, Feishu links, pipeline.phase AutoC
   expect(detectNaturalDeliveryIntent("帮我提 PR")).toBe("pr");
   expect(detectNaturalDeliveryIntent("合并这两个组件并重构样式逻辑")).toBeNull();
 
-  // 5. parseElicitationFormValues handles customFieldKey fallback cleanly.
+  // 5. parseElicitationFormValues handles customFieldKey fallback cleanly and preserves multi-select selections + custom text.
   const customParsed = parseElicitationFormValues(
     [{
       key: "choice",
@@ -1654,6 +1709,27 @@ test("formats worktree paths, shell wrappers, Feishu links, pipeline.phase AutoC
     { f_0: "a", f_0_custom: "自定义方案" },
   );
   expect(customParsed).toEqual({ ok: true, response: { action: "accept", content: { choice_custom: "自定义方案" } } });
+
+  const multiCustomParsed = parseElicitationFormValues(
+    [{
+      key: "opts",
+      kind: "multi_select",
+      title: "优化项",
+      required: true,
+      options: [{ value: "a", label: "A" }, { value: "b", label: "B" }],
+      customFieldKey: "opts_custom",
+      customReplacesSelection: true,
+    }],
+    { f_0: ["a", "b"], f_0_custom: "顺便加快捷键" },
+  );
+  expect(multiCustomParsed).toEqual({
+    ok: true,
+    response: { action: "accept", content: { opts: ["a", "b"], opts_custom: "顺便加快捷键" } },
+  });
+
+  // Empty MCP confirmation form supports text accept/decline cleanly.
+  expect(parseElicitationAnswer([], "确认")).toEqual({ ok: true, response: { action: "accept", content: {} } });
+  expect(parseElicitationAnswer([], "否")).toEqual({ ok: true, response: { action: "decline" } });
 
   // 6. pipeline.phase events drive a dedicated AutoCheck progress card and finalize with check details.
   const dir = mkdtempSync(join(tmpdir(), "mgs-checks-phase-"));

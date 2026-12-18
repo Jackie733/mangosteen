@@ -18,6 +18,7 @@ import {
   Sparkles,
   Square,
 } from "lucide-react";
+import { findPendingAsyncQuestionMessage } from "../../../core/elicitation.ts";
 import {
   GENERAL_WORKSPACE_ID,
   GENERAL_WORKSPACE_NAME,
@@ -228,6 +229,7 @@ export function Composer({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [dismissedAsyncMsgIds, setDismissedAsyncMsgIds] = useState<ReadonlySet<string>>(new Set());
   const slashMenuViewportRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuViewportRef = useRef<HTMLDivElement | null>(null);
 
@@ -255,6 +257,14 @@ export function Composer({
   const isRunning = Boolean(activeRun && activeRun.status === "running");
   const isBusy = isRunning || taskBusy;
   const isRestagingAttachments = Boolean(draft.restagingAttachmentsToken);
+  const activeAsyncQuestions = useMemo(() => {
+    if (!taskId || taskClosed || isBusy || pendingElicitations.length > 0) return null;
+    const pendingMsg = findPendingAsyncQuestionMessage(taskMessages);
+    if (!pendingMsg || !pendingMsg.questions || dismissedAsyncMsgIds.has(pendingMsg.id)) {
+      return null;
+    }
+    return { messageId: pendingMsg.id, fields: pendingMsg.questions };
+  }, [taskId, taskClosed, isBusy, pendingElicitations.length, taskMessages, dismissedAsyncMsgIds]);
   const canSteer = Boolean(
     activeRun && isRunning
     && activeRun.capabilities?.steerMode && activeRun.capabilities.steerMode !== "none"
@@ -520,6 +530,29 @@ export function Composer({
     }
   };
 
+  const handleSubmitAsyncQuestions = async (formattedPrompt: string) => {
+    if (!taskId || submitting || taskClosed || nodeOffline) return;
+    setSubmitting(true);
+    try {
+      await api.dispatchTurn(
+        taskId,
+        {
+          text: formattedPrompt,
+          mode: "auto",
+          runnerOverride: draft.runnerOverride ?? (isRemoteProject ? activeTarget : undefined),
+          dispatch: "send",
+        },
+        projectId,
+      );
+      useUiStore.getState().dismissRewindToast(taskId);
+      invalidateProjectTasks(projectId, taskId);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "发送回答失败", "error");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleStop = async () => {
     if (!taskId) return;
     try {
@@ -707,6 +740,16 @@ export function Composer({
             taskId={taskId}
             activeRunAction={isRunning ? activeRun?.action ?? null : null}
             pendingElicitations={pendingElicitations}
+            asyncQuestions={activeAsyncQuestions}
+            onSubmitAsyncQuestions={handleSubmitAsyncQuestions}
+            onDismissAsyncQuestions={() => {
+              if (!activeAsyncQuestions) return;
+              setDismissedAsyncMsgIds((prev) => {
+                const next = new Set(prev);
+                next.add(activeAsyncQuestions.messageId);
+                return next;
+              });
+            }}
             queuedTurns={queuedTurns}
             attachments={draft.attachments}
             mentions={draft.mentions}
@@ -732,15 +775,21 @@ export function Composer({
                 ? isGeneral
                   ? "会话已关闭"
                   : "任务已关闭"
-                : isRunning
+                : pendingElicitations.length > 0
                   ? canSteer
-                    ? "排队或插话…"
-                    : "加入待发队列…"
-                  : isBusy
-                    ? "加入待发队列…"
-                    : isGeneral
-                      ? "输入消息…"
-                      : "描述需求…"
+                    ? "完成上方确认，或直接输入自由回复并插话…"
+                    : "请先完成上方问题确认…"
+                  : activeAsyncQuestions
+                    ? "在上方选择回答，或直接输入自由回复…"
+                    : isRunning
+                      ? canSteer
+                        ? "排队或插话…"
+                        : "加入待发队列…"
+                      : isBusy
+                        ? "加入待发队列…"
+                        : isGeneral
+                          ? "输入消息…"
+                          : "描述需求…"
             }
             className="text-base leading-6"
             onPaste={(e) => {

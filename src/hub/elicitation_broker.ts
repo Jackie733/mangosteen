@@ -1,12 +1,19 @@
 import { randomUUID } from "node:crypto";
+import {
+  parseRecommendedLabel,
+  parseSafeHttpUrl,
+  validateElicitationResponseContent,
+} from "../core/elicitation.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import type {
   AgentAction,
   ElicitationAction,
   ElicitationField,
+  ElicitationMode,
   ElicitationOption,
   ElicitationResponsePayload,
+  ElicitationSource,
   PendingElicitationItem,
 } from "../core/types.ts";
 
@@ -20,9 +27,24 @@ export interface ElicitationRunContext {
 
 export interface ElicitationRequestInput {
   toolCallId?: string;
+  mode?: ElicitationMode;
+  source?: ElicitationSource;
+  url?: string;
+  serverName?: string;
   message: string;
-  requestedSchema: Record<string, unknown>;
+  /** Pre-parsed structured fields (lossless path for AGY ask_question & Codex requestUserInput). */
+  fields?: ElicitationField[];
+  /** Standard JSON Schema payload (ACP `elicitation/create` / MCP form elicitation). */
+  requestedSchema?: Record<string, unknown>;
+  /** Synchronously invoked with the allocated elicitationId once registered as pending. */
+  onCreated?: (elicitationId: string) => void;
 }
+
+export type ElicitationResolveSource =
+  | "human"
+  | "run_cleanup"
+  | "server_resolved"
+  | "superseded_by_steer";
 
 export interface ElicitationResolvedPayload {
   elicitationId: string;
@@ -30,7 +52,7 @@ export interface ElicitationResolvedPayload {
   root: string;
   taskId: string;
   action: ElicitationAction;
-  source: "human" | "run_cleanup";
+  source: ElicitationResolveSource;
   waitingCount: number;
   resolvedAt: number;
 }
@@ -42,16 +64,25 @@ export interface ElicitationBrokerCallbacks {
 }
 
 interface PendingEntry {
+  seq: number;
   item: PendingElicitationItem;
   resolve: (result: ElicitationResponsePayload) => void;
 }
 
-function parseOptionList(rawList: unknown): ElicitationOption[] {
+function parseOptionList(rawList: unknown, enumNames?: unknown): ElicitationOption[] {
   if (!Array.isArray(rawList)) return [];
+  const namesArr = Array.isArray(enumNames) ? enumNames : undefined;
   const options: ElicitationOption[] = [];
-  for (const raw of rawList) {
+  for (let i = 0; i < rawList.length; i++) {
+    const raw = rawList[i];
     if (typeof raw === "string") {
-      options.push({ value: raw, label: raw });
+      const named = typeof namesArr?.[i] === "string" && namesArr[i].trim() ? namesArr[i].trim() : raw;
+      const parsed = parseRecommendedLabel(named);
+      options.push({
+        value: raw,
+        label: parsed.label || raw,
+        ...(parsed.recommended ? { recommended: true } : {}),
+      });
       continue;
     }
     if (!raw || typeof raw !== "object") continue;
@@ -65,27 +96,43 @@ function parseOptionList(rawList: unknown): ElicitationOption[] {
             ? String(rec.const)
             : "";
     if (!value) continue;
-    const label =
+    const rawLabel =
       typeof rec.title === "string" && rec.title.trim()
         ? rec.title.trim()
         : typeof rec.label === "string" && rec.label.trim()
           ? rec.label.trim()
           : value;
+    const parsed = parseRecommendedLabel(rawLabel);
     const description =
       typeof rec.description === "string" && rec.description.trim() ? rec.description.trim() : undefined;
     options.push({
       value,
-      label,
+      label: parsed.label || value,
       ...(description ? { description } : {}),
+      ...(parsed.recommended ? { recommended: true } : {}),
     });
   }
   return options;
 }
 
+function parseNonNegInt(raw: unknown): number | undefined {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 ? raw : undefined;
+}
+
+function isValidEmptyFormSchema(schema?: Record<string, unknown>): boolean {
+  if (!schema) return false;
+  if (schema.type !== undefined && schema.type !== "object") return false;
+  if (schema.properties === undefined) return true;
+  if (typeof schema.properties !== "object" || schema.properties === null || Array.isArray(schema.properties)) {
+    return false;
+  }
+  return Object.keys(schema.properties as Record<string, unknown>).length === 0;
+}
+
 /**
- * 将 ACP `elicitation/create` 的 JSON Schema（`requestedSchema`）解析为统一的交互字段列表。
- * 兼容 OpenCode ACP 约定：若存在 `${key}_custom` 字符串字段，则自动折叠为父选项字段的内联自定义输入，
- * 避免在界面中拆成两个割裂的表单项。
+ * 将 ACP `elicitation/create` / MCP 表单的 JSON Schema（`requestedSchema`）解析为统一的交互字段列表。
+ * 兼容 OpenCode ACP 约定：仅当父选项字段本身不是必填（`!required`）且伴随 `${key}_custom` 为无额外约束的
+ * 可选纯字符串字段时，自动折叠为内联自定义输入；必填原生 select 字段绝不折叠，避免可选 `_custom` 绕过 schema 必填要求。
  */
 export function parseElicitationSchema(schema: Record<string, unknown>): ElicitationField[] {
   const rawProps = schema.properties;
@@ -99,8 +146,9 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
   const fields: ElicitationField[] = [];
   const keys = Object.keys(props);
 
-  // 预先识别会被父选项字段吸收的 `${key}_custom` 伴随字段
+  // 预先识别会被父选项字段吸收的 `${key}_custom` 伴随字段（仅允许非必填父字段）
   for (const key of keys) {
+    if (requiredSet.has(key)) continue;
     const rawProp = props[key];
     if (!rawProp || typeof rawProp !== "object" || Array.isArray(rawProp)) continue;
     const prop = rawProp as Record<string, unknown>;
@@ -119,10 +167,19 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
       customRaw &&
       typeof customRaw === "object" &&
       !Array.isArray(customRaw) &&
-      (customRaw as Record<string, unknown>).type === "string" &&
       !requiredSet.has(customKey)
     ) {
-      consumedCustomKeys.add(customKey);
+      const customObj = customRaw as Record<string, unknown>;
+      const isPlainCustomString =
+        customObj.type === "string" &&
+        !Array.isArray(customObj.enum) &&
+        !Array.isArray(customObj.oneOf) &&
+        customObj.format === undefined &&
+        customObj.minLength === undefined &&
+        customObj.maxLength === undefined;
+      if (isPlainCustomString) {
+        consumedCustomKeys.add(customKey);
+      }
     }
   }
 
@@ -135,6 +192,8 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
       typeof prop.title === "string" && prop.title.trim() ? prop.title.trim() : key;
     const description =
       typeof prop.description === "string" && prop.description.trim() ? prop.description.trim() : undefined;
+    const header =
+      typeof prop["x-header"] === "string" && prop["x-header"].trim() ? prop["x-header"].trim() : undefined;
     const required = requiredSet.has(key);
 
     const customKey = `${key}_custom`;
@@ -150,27 +209,37 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
       const options = Array.isArray(prop.oneOf)
         ? parseOptionList(prop.oneOf)
         : Array.isArray(prop.enum)
-          ? parseOptionList(prop.enum)
+          ? parseOptionList(prop.enum, prop.enumNames)
           : [];
+      const secret = prop.writeOnly === true || prop["x-secret"] === true;
+      const format = typeof prop.format === "string" && prop.format.trim() ? prop.format.trim() : undefined;
+      const minLength = parseNonNegInt(prop.minLength);
+      const maxLength = parseNonNegInt(prop.maxLength);
       if (options.length > 0) {
         fields.push({
           key,
           kind: "single_select",
+          ...(header ? { header } : {}),
           title,
           ...(description ? { description } : {}),
           required,
           options,
           ...(typeof prop.default === "string" ? { defaultValue: prop.default } : {}),
-          ...(customProp ? { customFieldKey: customKey } : {}),
+          ...(customProp ? { customFieldKey: customKey, customReplacesSelection: true } : {}),
           ...(customPlaceholder ? { customPlaceholder } : {}),
         });
       } else {
         fields.push({
           key,
           kind: "text",
+          ...(header ? { header } : {}),
           title,
           ...(description ? { description } : {}),
           required,
+          ...(secret ? { secret: true } : {}),
+          ...(format ? { format } : {}),
+          ...(minLength !== undefined ? { minLength } : {}),
+          ...(maxLength !== undefined ? { maxLength } : {}),
           ...(typeof prop.default === "string" ? { defaultValue: prop.default } : {}),
         });
       }
@@ -190,15 +259,20 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
         const defaultArr = Array.isArray(prop.default)
           ? prop.default.filter((v): v is string => typeof v === "string")
           : undefined;
+        const minItems = parseNonNegInt(prop.minItems);
+        const maxItems = parseNonNegInt(prop.maxItems);
         fields.push({
           key,
           kind: "multi_select",
+          ...(header ? { header } : {}),
           title,
           ...(description ? { description } : {}),
           required,
           options,
           ...(defaultArr ? { defaultValue: defaultArr } : {}),
-          ...(customProp ? { customFieldKey: customKey } : {}),
+          ...(minItems !== undefined ? { minItems } : {}),
+          ...(maxItems !== undefined ? { maxItems } : {}),
+          ...(customProp ? { customFieldKey: customKey, customReplacesSelection: true } : {}),
           ...(customPlaceholder ? { customPlaceholder } : {}),
         });
         continue;
@@ -209,6 +283,7 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
       fields.push({
         key,
         kind: "number",
+        ...(header ? { header } : {}),
         title,
         ...(description ? { description } : {}),
         required,
@@ -224,6 +299,7 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
       fields.push({
         key,
         kind: "boolean",
+        ...(header ? { header } : {}),
         title,
         ...(description ? { description } : {}),
         required,
@@ -244,6 +320,7 @@ export class ElicitationBroker {
   private readonly runContexts = new Map<string, ElicitationRunContext>();
   private readonly pendingById = new Map<string, PendingEntry>();
   private readonly pendingCountByRun = new Map<string, number>();
+  private nextSeq = 0;
 
   constructor(callbacks: ElicitationBrokerCallbacks = {}) {
     this.callbacks = callbacks;
@@ -262,14 +339,14 @@ export class ElicitationBroker {
 
   listPending(filter?: { root?: string; runId?: string }): PendingElicitationItem[] {
     const normalizedRoot = filter?.root ? canonicalRoot(filter.root) : undefined;
-    const out: PendingElicitationItem[] = [];
+    const entries: PendingEntry[] = [];
     for (const entry of this.pendingById.values()) {
       if (normalizedRoot && entry.item.root !== normalizedRoot) continue;
       if (filter?.runId && entry.item.runId !== filter.runId) continue;
-      out.push(entry.item);
+      entries.push(entry);
     }
-    out.sort((a, b) => a.requestedAt - b.requestedAt || a.elicitationId.localeCompare(b.elicitationId));
-    return out;
+    entries.sort((a, b) => a.seq - b.seq);
+    return entries.map((e) => e.item);
   }
 
   request(runId: string, input: ElicitationRequestInput): Promise<ElicitationResponsePayload> {
@@ -277,13 +354,39 @@ export class ElicitationBroker {
     if (!ctx) {
       return Promise.resolve({ action: "cancel" });
     }
-    const fields = parseElicitationSchema(input.requestedSchema);
-    if (fields.length === 0) {
+    const mode: ElicitationMode = input.mode === "url" ? "url" : "form";
+    const safeUrl = mode === "url" ? parseSafeHttpUrl(input.url) : null;
+    const trimmedMessage = input.message.trim();
+    const hasExplicitFields = Array.isArray(input.fields);
+    const fields =
+      mode === "url"
+        ? []
+        : hasExplicitFields
+          ? input.fields!
+          : input.requestedSchema
+            ? parseElicitationSchema(input.requestedSchema)
+            : [];
+
+    if (mode === "url" && !safeUrl) {
       return Promise.resolve({ action: "cancel" });
+    }
+    if (mode === "form" && fields.length === 0) {
+      const validEmptyConfirmation =
+        trimmedMessage.length > 0 &&
+        (hasExplicitFields || isValidEmptyFormSchema(input.requestedSchema));
+      if (!validEmptyConfirmation) {
+        return Promise.resolve({ action: "cancel" });
+      }
     }
 
     const elicitationId = `ELI-${Date.now()}-${randomUUID().slice(0, 6)}`;
     const requestedAt = Date.now();
+    const fallbackMessage =
+      mode === "url"
+        ? input.serverName
+          ? `${input.serverName} 需要你完成网页授权`
+          : "需要你完成网页授权"
+        : fields[0]?.title ?? "请确认是否继续";
     const item: PendingElicitationItem = {
       elicitationId,
       runId,
@@ -292,7 +395,11 @@ export class ElicitationBroker {
       action: ctx.action,
       harness: ctx.harness,
       ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
-      message: input.message.trim() || fields[0]!.title,
+      mode,
+      ...(input.source ? { source: input.source } : {}),
+      ...(safeUrl ? { url: safeUrl } : {}),
+      ...(input.serverName ? { serverName: input.serverName } : {}),
+      message: trimmedMessage || fallbackMessage,
       fields,
       requestedAt,
     };
@@ -301,11 +408,44 @@ export class ElicitationBroker {
     const nextCount = prevCount + 1;
     this.pendingCountByRun.set(runId, nextCount);
 
+    const seq = ++this.nextSeq;
     return new Promise<ElicitationResponsePayload>((resolve) => {
-      this.pendingById.set(elicitationId, { item, resolve });
+      this.pendingById.set(elicitationId, { seq, item, resolve });
+      input.onCreated?.(elicitationId);
       this.callbacks.onPendingCountChanged?.(runId, nextCount, prevCount);
       this.callbacks.onRequested?.(item, nextCount);
     });
+  }
+
+  cancel(
+    elicitationId: string,
+    source: Exclude<ElicitationResolveSource, "human"> = "run_cleanup",
+  ): boolean {
+    const entry = this.pendingById.get(elicitationId);
+    if (!entry) return false;
+
+    this.pendingById.delete(elicitationId);
+    const prevCount = this.pendingCountByRun.get(entry.item.runId) ?? 1;
+    const nextCount = Math.max(0, prevCount - 1);
+    if (nextCount === 0) {
+      this.pendingCountByRun.delete(entry.item.runId);
+    } else {
+      this.pendingCountByRun.set(entry.item.runId, nextCount);
+    }
+
+    entry.resolve({ action: "cancel" });
+    this.callbacks.onPendingCountChanged?.(entry.item.runId, nextCount, prevCount);
+    this.callbacks.onResolved?.({
+      elicitationId: entry.item.elicitationId,
+      runId: entry.item.runId,
+      root: entry.item.root,
+      taskId: entry.item.taskId,
+      action: "cancel",
+      source,
+      waitingCount: nextCount,
+      resolvedAt: Date.now(),
+    });
+    return true;
   }
 
   resolve(input: {
@@ -322,6 +462,20 @@ export class ElicitationBroker {
       throw new MangosteenError("invalid_input", "项目路径不匹配，无法提交该交互提问");
     }
 
+    const sanitizedResponse: ElicitationResponsePayload =
+      input.response.action === "accept"
+        ? entry.item.mode === "url"
+          ? { action: "accept" }
+          : { action: "accept", content: input.response.content ?? {} }
+        : { action: input.response.action };
+
+    if (sanitizedResponse.action === "accept" && entry.item.mode !== "url") {
+      const validation = validateElicitationResponseContent(entry.item.fields, sanitizedResponse.content);
+      if (!validation.ok) {
+        throw new MangosteenError("invalid_input", validation.error ?? "表单回答不符合要求");
+      }
+    }
+
     this.pendingById.delete(input.elicitationId);
     const prevCount = this.pendingCountByRun.get(entry.item.runId) ?? 1;
     const nextCount = Math.max(0, prevCount - 1);
@@ -330,11 +484,6 @@ export class ElicitationBroker {
     } else {
       this.pendingCountByRun.set(entry.item.runId, nextCount);
     }
-
-    const sanitizedResponse: ElicitationResponsePayload =
-      input.response.action === "accept"
-        ? { action: "accept", content: input.response.content ?? {} }
-        : { action: input.response.action };
 
     entry.resolve(sanitizedResponse);
     this.callbacks.onPendingCountChanged?.(entry.item.runId, nextCount, prevCount);

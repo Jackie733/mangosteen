@@ -1,3 +1,4 @@
+import { extractUrlHost, parseSafeHttpUrl } from "../../core/elicitation.ts";
 import type { ElicitationField } from "../../core/types.ts";
 import type {
   AttentionCardPayload,
@@ -468,7 +469,10 @@ function buildElicitationFormElements(card: ElicitationCardPayload): Record<stri
         options: (field.options ?? []).map((opt) => ({
           text: {
             tag: "plain_text",
-            content: shorten(opt.description ? `${opt.label} — ${opt.description}` : opt.label, 60),
+            content: shorten(
+              `${opt.recommended ? "[推荐] " : ""}${opt.description ? `${opt.label} — ${opt.description}` : opt.label}`,
+              60,
+            ),
           },
           value: opt.value,
         })),
@@ -490,7 +494,10 @@ function buildElicitationFormElements(card: ElicitationCardPayload): Record<stri
         options: (field.options ?? []).map((opt) => ({
           text: {
             tag: "plain_text",
-            content: shorten(opt.description ? `${opt.label} — ${opt.description}` : opt.label, 60),
+            content: shorten(
+              `${opt.recommended ? "[推荐] " : ""}${opt.description ? `${opt.label} — ${opt.description}` : opt.label}`,
+              60,
+            ),
           },
           value: opt.value,
         })),
@@ -509,7 +516,11 @@ function buildElicitationFormElements(card: ElicitationCardPayload): Record<stri
         name: fieldName,
         placeholder: {
           tag: "plain_text",
-          content: field.kind === "number" ? (field.integer ? "请输入整数" : "请输入数字") : "请输入回答",
+          content: field.secret
+            ? "敏感信息（建议在 MGS 本地页面输入）"
+            : field.kind === "number"
+              ? (field.integer ? "请输入整数" : "请输入数字")
+              : "请输入回答",
         },
         width: "fill",
       });
@@ -560,6 +571,108 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
     };
   }
 
+  if (item.mode === "url") {
+    const safeUrl = parseSafeHttpUrl(item.url);
+    const host = extractUrlHost(item.url);
+    if (host) {
+      elements.push(markdown(`<font color='grey'>目标站点：\`${host}\`</font>`));
+    }
+    elements.push(hr());
+    elements.push(
+      ...buttonRows([
+        ...(safeUrl ? [linkButton("打开授权页面", safeUrl)] : []),
+        button(
+          "已完成授权并继续",
+          {
+            action: "accept_url_elicitation",
+            projectId: card.projectId,
+            taskId: card.taskId,
+            runId: item.runId,
+            elicitationId: item.elicitationId,
+          },
+          { type: "primary" },
+        ),
+        button(
+          "放弃回答",
+          {
+            action: "cancel_elicitation",
+            projectId: card.projectId,
+            taskId: card.taskId,
+            runId: item.runId,
+            elicitationId: item.elicitationId,
+          },
+          { type: "default" },
+        ),
+        ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
+      ]),
+    );
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: "AI 需要你完成网页授权" },
+        subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
+        template: "orange",
+      },
+      body: { elements },
+    };
+  }
+
+  if (item.fields.length === 0) {
+    if (item.serverName) {
+      elements.push(markdown(`<font color='grey'>服务：${item.serverName}</font>`));
+    }
+    elements.push(hr());
+    elements.push(
+      ...buttonRows([
+        button(
+          "确认并继续",
+          {
+            action: "accept_empty_elicitation",
+            projectId: card.projectId,
+            taskId: card.taskId,
+            runId: item.runId,
+            elicitationId: item.elicitationId,
+          },
+          { type: "primary" },
+        ),
+        button(
+          "拒绝",
+          {
+            action: "decline_elicitation",
+            projectId: card.projectId,
+            taskId: card.taskId,
+            runId: item.runId,
+            elicitationId: item.elicitationId,
+          },
+          { type: "default" },
+        ),
+        button(
+          "放弃回答",
+          {
+            action: "cancel_elicitation",
+            projectId: card.projectId,
+            taskId: card.taskId,
+            runId: item.runId,
+            elicitationId: item.elicitationId,
+          },
+          { type: "default" },
+        ),
+        ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
+      ]),
+    );
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: "AI 需要你确认" },
+        subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
+        template: "orange",
+      },
+      body: { elements },
+    };
+  }
+
   const buttonField = canRenderOptionButtons(item.fields);
   if (buttonField) {
     const fieldTitle = buttonField.title.trim();
@@ -603,9 +716,11 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
       ]));
     } else {
       const options = buttonField.options ?? [];
+      const hasRecommended = options.some((opt) => opt.recommended);
       for (const [i, opt] of options.entries()) {
+        const recTag = opt.recommended ? " [推荐]" : "";
         const desc = opt.description ? ` — ${shorten(opt.description, 40)}` : "";
-        elements.push(button(`${i + 1}. ${opt.label}${desc}`, {
+        elements.push(button(`${i + 1}. ${opt.label}${recTag}${desc}`, {
           action: "answer_elicitation",
           projectId: card.projectId,
           taskId: card.taskId,
@@ -615,7 +730,7 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
           valueType: "string",
           value: opt.value,
           label: opt.label,
-        }, { type: i === 0 ? "primary" : "default", width: "fill" }));
+        }, { type: (hasRecommended ? opt.recommended : i === 0) ? "primary" : "default", width: "fill" }));
       }
       elements.push(buttonRow([
         button("放弃回答", {

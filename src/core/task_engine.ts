@@ -9,6 +9,7 @@ import {
   taskAttachmentsDir,
   type ServedAttachment,
 } from "./attachments.ts";
+import { findPendingAsyncQuestionMessage, normalizePersistedQuestions } from "./elicitation.ts";
 import { MangosteenError } from "./errors.ts";
 import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
 import { deleteGitRefsWithPrefixSync } from "./git/commands.ts";
@@ -234,6 +235,7 @@ export function deriveTaskStatus(
   input: {
     status: TaskStatus;
     attentionReason?: string | null;
+    hasPendingQuestions?: boolean;
     checksAllPassed: boolean | null;
     reviewVerdict: "pass" | "concern" | "block" | null;
     hasCodeChanges: boolean;
@@ -243,7 +245,8 @@ export function deriveTaskStatus(
   if (input.status === "closed") return "closed";
   if (
     (runtime.waitingElicitationCount ?? 0) > 0 ||
-    Boolean(input.attentionReason)
+    Boolean(input.attentionReason) ||
+    (!runtime.isRunning && Boolean(input.hasPendingQuestions))
   ) {
     return "needs_attention";
   }
@@ -262,6 +265,7 @@ export function computeTaskSummary(entry: TaskIndexEntry, runtime: RuntimeTaskSi
       {
         status: entry.status,
         attentionReason: entry.attentionReason,
+        hasPendingQuestions: entry.hasPendingQuestions,
         checksAllPassed: entry.checksAllPassed,
         reviewVerdict: entry.reviewVerdict,
         hasCodeChanges,
@@ -320,10 +324,13 @@ export function computeTaskDetail(
   );
   const reviewStale = reviewTreeStale || reviewBaseDrifted;
   const hasCodeChanges = diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0;
+  const hasPendingQuestions =
+    state.status === "open" && findPendingAsyncQuestionMessage(state.messages) !== null;
   const derivedStatus = deriveTaskStatus(
     {
       status: state.status,
       attentionReason: state.attentionReason,
+      hasPendingQuestions,
       checksAllPassed: state.latestChecks && !checksStale ? state.latestChecks.allPassed : null,
       reviewVerdict: state.latestReview && !reviewStale ? state.latestReview.verdict : null,
       hasCodeChanges,
@@ -624,6 +631,8 @@ export async function appendTaskMessage(
       : input.pasteBlockHints && input.pasteBlockHints.length > 0
         ? resolvePasteBlocksFromHints(input.text, input.pasteBlockHints)
         : [];
+  const normalizedQuestions =
+    input.questions && input.questions.length > 0 ? normalizePersistedQuestions(input.questions) : [];
   const state = await mutateTask(root, taskId, undefined, (current, now) => {
     createdMessage = {
       id: input.id ?? `msg-${randomBytes(5).toString("hex")}`,
@@ -645,6 +654,7 @@ export async function appendTaskMessage(
       ...(input.checkpoint ? { checkpoint: input.checkpoint } : {}),
       ...(input.reviewReport ? { reviewReport: input.reviewReport } : {}),
       ...(input.checksSnapshot ? { checksSnapshot: input.checksSnapshot } : {}),
+      ...(normalizedQuestions.length > 0 ? { questions: normalizedQuestions } : {}),
     };
     const nextMessages = [...current.messages, createdMessage];
     if (nextMessages.length > MAX_TASK_MESSAGES) {

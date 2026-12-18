@@ -1,0 +1,1240 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  HelpCircle,
+  Lock,
+  Sparkles,
+} from "lucide-react";
+import {
+  buildRecommendedContent,
+  canApplyAllRecommended,
+  extractUrlHost,
+  fieldAllowsCustomReplacement,
+  formatElicitationAnswerPrompt,
+  parseSafeHttpUrl,
+  validateElicitationResponseContent,
+} from "../../../core/elicitation.ts";
+import type {
+  ElicitationField,
+  ElicitationResponsePayload,
+  PendingElicitationItem,
+} from "../../../core/types.ts";
+import { api } from "../../api.ts";
+import { cn } from "../../lib/utils.ts";
+import { pruneResolvedElicitationFromCache, qk, queryClient } from "../../queries.ts";
+import { useStreamStore } from "../../stores/streamStore.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
+import { Badge } from "../ui/badge.tsx";
+import { Button } from "../ui/button.tsx";
+import { Checkbox } from "../ui/checkbox.tsx";
+import { Input } from "../ui/input.tsx";
+import { Kbd } from "../ui/kbd.tsx";
+import { Label } from "../ui/label.tsx";
+import { ScrollArea } from "../ui/scroll-area.tsx";
+import { Tabs, TabsList, TabsPanel, TabsTab } from "../ui/tabs.tsx";
+
+export const FOCUS_ELICITATION_EVENT = "mgs:focus-elicitation";
+
+export interface FocusElicitationDetail {
+  targetId?: string;
+  toolCallId?: string;
+}
+
+export function dispatchFocusElicitationCard(target?: string | FocusElicitationDetail): void {
+  if (typeof window === "undefined") return;
+  const detail: FocusElicitationDetail =
+    typeof target === "string" ? { targetId: target } : (target ?? {});
+  window.dispatchEvent(new CustomEvent<FocusElicitationDetail>(FOCUS_ELICITATION_EVENT, { detail }));
+}
+
+interface FieldDraft {
+  value: string | number | boolean | string[] | undefined;
+  customText: string;
+}
+
+interface CachedCardDraft {
+  drafts: Record<string, FieldDraft>;
+  activeKey: string;
+  collapsed: boolean;
+}
+
+/**
+ * In-memory-only draft store keyed by cardId so paging between pending elicitations
+ * preserves in-progress answers and active tab without persisting sensitive inputs to disk.
+ */
+const cardDraftCache = new Map<string, CachedCardDraft>();
+
+export function clearElicitationCardDraft(cardId: string): void {
+  cardDraftCache.delete(cardId);
+}
+
+export function pruneElicitationCardDrafts(activeElicitationIds: ReadonlySet<string>): void {
+  for (const key of cardDraftCache.keys()) {
+    if (!key.startsWith("async-") && !activeElicitationIds.has(key)) {
+      cardDraftCache.delete(key);
+    }
+  }
+}
+
+function buildInitialDrafts(fields: readonly ElicitationField[]): Record<string, FieldDraft> {
+  const drafts: Record<string, FieldDraft> = {};
+  for (const field of fields) {
+    let value = field.defaultValue;
+    if (value === undefined && field.kind === "multi_select") {
+      value = [];
+    }
+    drafts[field.key] = { value, customText: "" };
+  }
+  return drafts;
+}
+
+function restoreCachedCardState(
+  cardId: string,
+  fields: readonly ElicitationField[],
+): CachedCardDraft {
+  const initial = buildInitialDrafts(fields);
+  const cached = cardDraftCache.get(cardId);
+  if (!cached) {
+    return { drafts: initial, activeKey: fields[0]?.key ?? "", collapsed: false };
+  }
+  const mergedDrafts: Record<string, FieldDraft> = { ...initial };
+  for (const field of fields) {
+    const prev = cached.drafts[field.key];
+    if (prev) mergedDrafts[field.key] = prev;
+  }
+  const hasCachedActive = fields.some((f) => f.key === cached.activeKey);
+  return {
+    drafts: mergedDrafts,
+    activeKey: hasCachedActive ? cached.activeKey : (fields[0]?.key ?? ""),
+    collapsed: cached.collapsed,
+  };
+}
+
+function isFieldAnswered(field: ElicitationField, draft: FieldDraft | undefined): boolean {
+  if (!draft) return false;
+  const custom = draft.customText.trim();
+  const allowCustomReplace = fieldAllowsCustomReplacement(field);
+  switch (field.kind) {
+    case "single_select":
+      return (typeof draft.value === "string" && draft.value.length > 0) || (allowCustomReplace && custom.length > 0);
+    case "multi_select": {
+      const selected = Array.isArray(draft.value) ? draft.value : [];
+      if (selected.length > 0) {
+        if (field.minItems !== undefined && selected.length < field.minItems) return false;
+        if (field.maxItems !== undefined && selected.length > field.maxItems) return false;
+        return true;
+      }
+      return allowCustomReplace && custom.length > 0;
+    }
+    case "text": {
+      if (typeof draft.value !== "string") return false;
+      const trimmed = draft.value.trim();
+      if (trimmed.length === 0) return false;
+      const charCount = [...trimmed].length;
+      if (field.minLength !== undefined && charCount < field.minLength) return false;
+      if (field.maxLength !== undefined && charCount > field.maxLength) return false;
+      return true;
+    }
+    case "number": {
+      if (typeof draft.value !== "number" || !Number.isFinite(draft.value)) return false;
+      if (field.integer && !Number.isInteger(draft.value)) return false;
+      if (field.minimum !== undefined && draft.value < field.minimum) return false;
+      if (field.maximum !== undefined && draft.value > field.maximum) return false;
+      return true;
+    }
+    case "boolean":
+      return typeof draft.value === "boolean";
+  }
+}
+
+function buildResponseContent(
+  fields: readonly ElicitationField[],
+  drafts: Record<string, FieldDraft>,
+): Record<string, string | number | boolean | string[]> {
+  const content: Record<string, string | number | boolean | string[]> = {};
+  for (const field of fields) {
+    const draft = drafts[field.key];
+    if (!draft) continue;
+    const custom = draft.customText.trim();
+    const allowCustomReplace = fieldAllowsCustomReplacement(field);
+    if (field.kind === "single_select") {
+      if (field.customFieldKey && custom) {
+        content[field.customFieldKey] = custom;
+        if (!allowCustomReplace && typeof draft.value === "string" && draft.value) {
+          content[field.key] = draft.value;
+        }
+      } else if (typeof draft.value === "string" && draft.value) {
+        content[field.key] = draft.value;
+      }
+    } else if (field.kind === "multi_select") {
+      const selected = Array.isArray(draft.value) ? draft.value : [];
+      if (selected.length > 0) content[field.key] = selected;
+      if (field.customFieldKey && custom) content[field.customFieldKey] = custom;
+    } else if (field.kind === "text") {
+      if (typeof draft.value === "string" && draft.value.trim()) {
+        content[field.key] = draft.value.trim();
+      }
+    } else if (field.kind === "number") {
+      if (typeof draft.value === "number" && Number.isFinite(draft.value)) {
+        content[field.key] = draft.value;
+      }
+    } else if (field.kind === "boolean") {
+      if (typeof draft.value === "boolean") {
+        content[field.key] = draft.value;
+      }
+    }
+  }
+  return content;
+}
+
+function mapFormatToInputType(format?: string): string {
+  switch (format) {
+    case "email":
+      return "email";
+    case "uri":
+      return "url";
+    case "date":
+      return "date";
+    case "date-time":
+      return "datetime-local";
+    default:
+      return "text";
+  }
+}
+
+export interface ElicitationPagerProps {
+  index: number;
+  total: number;
+  onPrev: () => void;
+  onNext: () => void;
+}
+
+interface QuestionCardCoreProps {
+  cardId: string;
+  toolCallId?: string;
+  mode: "form" | "url";
+  isAsync?: boolean;
+  message: string;
+  url?: string;
+  serverName?: string;
+  fields: readonly ElicitationField[];
+  pager?: ElicitationPagerProps;
+  primaryLabel: string;
+  skipLabel: string;
+  onAccept: (content?: Record<string, string | number | boolean | string[]>) => Promise<void>;
+  onDecline: () => Promise<void>;
+}
+
+function QuestionCardCore({
+  cardId,
+  toolCallId,
+  mode,
+  isAsync = false,
+  message,
+  url,
+  serverName,
+  fields,
+  pager,
+  primaryLabel,
+  skipLabel,
+  onAccept,
+  onDecline,
+}: QuestionCardCoreProps) {
+  const idPrefix = useId();
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const autoAdvanceTimerRef = useRef<number | null>(null);
+
+  const initialRestored = useMemo(() => restoreCachedCardState(cardId, fields), [cardId]);
+  const [drafts, setDrafts] = useState<Record<string, FieldDraft>>(() => initialRestored.drafts);
+  const [activeKey, setActiveKey] = useState<string>(() => initialRestored.activeKey);
+  const [collapsed, setCollapsed] = useState(() => initialRestored.collapsed);
+  const [revealedSecretKeys, setRevealedSecretKeys] = useState<ReadonlySet<string>>(new Set());
+  const [busyAction, setBusyAction] = useState<"accept" | "recommended" | "decline" | null>(null);
+
+  const fieldsRef = useRef(fields);
+  fieldsRef.current = fields;
+  const stateRef = useRef({ drafts, activeKey, collapsed });
+  stateRef.current = { drafts, activeKey, collapsed };
+
+  const setActiveKeyAndCache = (nextKey: string) => {
+    setActiveKey(nextKey);
+    cardDraftCache.set(cardId, {
+      drafts: stateRef.current.drafts,
+      activeKey: nextKey,
+      collapsed: stateRef.current.collapsed,
+    });
+  };
+
+  const setCollapsedAndCache = (next: boolean | ((prev: boolean) => boolean)) => {
+    setCollapsed((prev) => {
+      const resolved = typeof next === "function" ? next(prev) : next;
+      cardDraftCache.set(cardId, {
+        drafts: stateRef.current.drafts,
+        activeKey: stateRef.current.activeKey,
+        collapsed: resolved,
+      });
+      return resolved;
+    });
+  };
+
+  // Restore or initialize form state only when switching to a genuinely different cardId
+  // (never on background WS snapshots that deliver a fresh `fields` array reference for the same cardId).
+  useEffect(() => {
+    const restored = restoreCachedCardState(cardId, fieldsRef.current);
+    setDrafts(restored.drafts);
+    setActiveKey(restored.activeKey);
+    setCollapsed(restored.collapsed);
+    setRevealedSecretKeys(new Set());
+    setBusyAction(null);
+    return () => {
+      if (autoAdvanceTimerRef.current !== null) {
+        window.clearTimeout(autoAdvanceTimerRef.current);
+        autoAdvanceTimerRef.current = null;
+      }
+    };
+  }, [cardId]);
+
+  // Allow ExecutionSteps "去回答" button to expand and focus the matching card.
+  useEffect(() => {
+    const onFocusReq = (ev: Event) => {
+      const detail = (ev as CustomEvent<FocusElicitationDetail | undefined>).detail;
+      if (detail?.targetId && detail.targetId !== cardId) return;
+      if (!detail?.targetId && detail?.toolCallId && toolCallId && detail.toolCallId !== toolCallId) {
+        return;
+      }
+      setCollapsedAndCache(false);
+      window.requestAnimationFrame(() => {
+        cardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        cardRef.current?.focus();
+      });
+    };
+    window.addEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);
+    return () => window.removeEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);
+  }, [cardId, toolCallId]);
+
+  const cancelAutoAdvance = () => {
+    if (autoAdvanceTimerRef.current !== null) {
+      window.clearTimeout(autoAdvanceTimerRef.current);
+      autoAdvanceTimerRef.current = null;
+    }
+  };
+
+  const resolvedActiveIndex = useMemo(() => {
+    if (fields.length === 0) return 0;
+    const idx = fields.findIndex((f) => f.key === activeKey);
+    return idx >= 0 ? idx : 0;
+  }, [fields, activeKey]);
+
+  const activeField = fields[resolvedActiveIndex];
+  const isEmptyConfirmation = mode === "form" && fields.length === 0;
+  const isMultiQuestion = mode === "form" && fields.length > 1;
+  const builtContent = useMemo(() => buildResponseContent(fields, drafts), [fields, drafts]);
+  const validation = useMemo(
+    () => (mode === "url" ? { ok: true } : validateElicitationResponseContent(fields, builtContent)),
+    [mode, fields, builtContent],
+  );
+  const answeredCount = useMemo(
+    () => fields.filter((f) => isFieldAnswered(f, drafts[f.key])).length,
+    [fields, drafts],
+  );
+  const invalidFieldCount = useMemo(
+    () => (validation.fieldErrors ? Object.keys(validation.fieldErrors).length : 0),
+    [validation],
+  );
+  const canSubmit = mode === "url" ? true : validation.ok;
+  const showAcceptRecommended = mode === "form" && canApplyAllRecommended(fields);
+  const safeUrl = mode === "url" ? parseSafeHttpUrl(url) : null;
+  const urlHost = mode === "url" ? extractUrlHost(url) : null;
+
+  const findNextUnansweredKey = (
+    fromIndex: number,
+    nextDrafts: Record<string, FieldDraft>,
+  ): string | null => {
+    for (let i = fromIndex + 1; i < fields.length; i++) {
+      if (!isFieldAnswered(fields[i]!, nextDrafts[fields[i]!.key])) {
+        return fields[i]!.key;
+      }
+    }
+    for (let i = 0; i < fromIndex; i++) {
+      if (!isFieldAnswered(fields[i]!, nextDrafts[fields[i]!.key])) {
+        return fields[i]!.key;
+      }
+    }
+    return null;
+  };
+
+  const updateField = (
+    field: ElicitationField,
+    updater: (prev: FieldDraft) => FieldDraft,
+    opts?: { autoAdvanceIfNewlyAnswered?: boolean },
+  ) => {
+    cancelAutoAdvance();
+    const fieldIndex = fields.findIndex((f) => f.key === field.key);
+    setDrafts((prev) => {
+      const cur = prev[field.key] ?? { value: undefined, customText: "" };
+      const wasAnswered = isFieldAnswered(field, cur);
+      const nextFieldDraft = updater(cur);
+      const nextDrafts = { ...prev, [field.key]: nextFieldDraft };
+      cardDraftCache.set(cardId, {
+        drafts: nextDrafts,
+        activeKey: stateRef.current.activeKey,
+        collapsed: stateRef.current.collapsed,
+      });
+
+      if (
+        opts?.autoAdvanceIfNewlyAnswered &&
+        isMultiQuestion &&
+        !wasAnswered &&
+        isFieldAnswered(field, nextFieldDraft)
+      ) {
+        const nextKey = findNextUnansweredKey(fieldIndex, nextDrafts);
+        if (nextKey) {
+          autoAdvanceTimerRef.current = window.setTimeout(() => {
+            autoAdvanceTimerRef.current = null;
+            setActiveKeyAndCache(nextKey);
+          }, 140);
+        }
+      }
+      return nextDrafts;
+    });
+  };
+
+  const handleSubmit = async (kind: "accept" | "recommended" | "decline") => {
+    if (busyAction !== null) return;
+    if (kind === "accept" && !canSubmit) return;
+    cancelAutoAdvance();
+    setBusyAction(kind);
+    try {
+      if (kind === "decline") {
+        await onDecline();
+      } else if (kind === "recommended") {
+        await onAccept(buildRecommendedContent(fields));
+      } else if (mode === "url") {
+        await onAccept(undefined);
+      } else {
+        await onAccept(builtContent);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    const target = e.target as HTMLElement | null;
+    const insideInput = Boolean(
+      target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable),
+    );
+
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      if (canSubmit && busyAction === null) {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleSubmit("accept");
+      }
+      return;
+    }
+
+    if (insideInput) return;
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      setCollapsedAndCache((c) => !c);
+      return;
+    }
+
+    if (isMultiQuestion && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelAutoAdvance();
+      const delta = e.key === "ArrowRight" ? 1 : -1;
+      const nextIdx = (resolvedActiveIndex + delta + fields.length) % fields.length;
+      setActiveKeyAndCache(fields[nextIdx]!.key);
+      return;
+    }
+
+    if (mode === "form" && activeField && /^[1-9]$/.test(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const idx = Number(e.key) - 1;
+      if (activeField.kind === "single_select" && activeField.options?.[idx]) {
+        e.preventDefault();
+        e.stopPropagation();
+        const opt = activeField.options[idx]!;
+        updateField(
+          activeField,
+          () => ({ value: opt.value, customText: "" }),
+          { autoAdvanceIfNewlyAnswered: true },
+        );
+      } else if (activeField.kind === "multi_select" && activeField.options?.[idx]) {
+        e.preventDefault();
+        e.stopPropagation();
+        const opt = activeField.options[idx]!;
+        updateField(activeField, (prev) => {
+          const arr = Array.isArray(prev.value) ? prev.value : [];
+          const exists = arr.includes(opt.value);
+          return {
+            ...prev,
+            value: exists ? arr.filter((v) => v !== opt.value) : [...arr, opt.value],
+          };
+        });
+      } else if (activeField.kind === "boolean" && (idx === 0 || idx === 1)) {
+        e.preventDefault();
+        e.stopPropagation();
+        updateField(
+          activeField,
+          (prev) => ({ ...prev, value: idx === 0 }),
+          { autoAdvanceIfNewlyAnswered: true },
+        );
+      }
+    }
+  };
+
+  const renderFieldBody = (field: ElicitationField) => {
+    const draft = drafts[field.key] ?? { value: undefined, customText: "" };
+    const inputId = `${idPrefix}-${field.key}`;
+    const customInputId = `${idPrefix}-${field.key}-custom`;
+    const allowCustomReplace = fieldAllowsCustomReplacement(field);
+    const fieldError = validation.fieldErrors?.[field.key];
+    const showFieldTitle =
+      isMultiQuestion ||
+      field.title.trim().toLowerCase() !== message.trim().toLowerCase();
+    const multiCountHint =
+      field.minItems !== undefined && field.maxItems !== undefined
+        ? `选 ${field.minItems}～${field.maxItems} 项`
+        : field.minItems !== undefined
+          ? `至少选 ${field.minItems} 项`
+          : field.maxItems !== undefined
+            ? `最多选 ${field.maxItems} 项`
+            : "可多选";
+    const textLengthHint =
+      field.minLength !== undefined && field.maxLength !== undefined
+        ? `长度：${field.minLength} ～ ${field.maxLength} 个字符`
+        : field.minLength !== undefined
+          ? `至少 ${field.minLength} 个字符`
+          : field.maxLength !== undefined
+            ? `最多 ${field.maxLength} 个字符`
+            : null;
+    const selectedMultiCount = Array.isArray(draft.value) ? draft.value.length : 0;
+    const textTyped = typeof draft.value === "string" && draft.value.trim().length > 0;
+
+    return (
+      <div
+        key={field.key}
+        data-testid={`elicitation-field-${field.key}`}
+        className="flex min-w-0 flex-col gap-2"
+      >
+        {showFieldTitle && (
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <Label
+              htmlFor={field.options?.length ? undefined : inputId}
+              className="break-words text-sm font-medium leading-snug text-foreground"
+            >
+              <span>{field.title}</span>
+              {field.required && (
+                <span className="ms-1 text-destructive-foreground" aria-hidden="true">
+                  *
+                </span>
+              )}
+            </Label>
+            {field.kind === "multi_select" && (
+              <span className="shrink-0 text-xs text-muted-foreground">
+                {multiCountHint}
+                {selectedMultiCount > 0 ? ` · 已选 ${selectedMultiCount} 项` : ""}
+              </span>
+            )}
+          </div>
+        )}
+
+        {field.description && (
+          <p className="break-words text-xs leading-relaxed text-muted-foreground">
+            {field.description}
+          </p>
+        )}
+
+        {field.kind === "single_select" && field.options && field.options.length > 0 && (
+          <div role="radiogroup" aria-label={field.title} className="flex flex-col gap-1.5">
+            {field.options.map((opt, optIdx) => {
+              const selected = !(allowCustomReplace && draft.customText.trim()) && draft.value === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={busyAction !== null}
+                  data-testid={`elicitation-option-${field.key}-${optIdx}`}
+                  data-option-value={opt.value}
+                  onClick={() =>
+                    updateField(
+                      field,
+                      (prev) => ({ value: opt.value, customText: allowCustomReplace ? "" : prev.customText }),
+                      { autoAdvanceIfNewlyAnswered: true },
+                    )
+                  }
+                  className={cn(
+                    "group flex w-full cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+                    selected
+                      ? "border-brand bg-brand-soft/60 text-foreground"
+                      : "border-border bg-background text-foreground hover:border-foreground/20 hover:bg-accent/50",
+                  )}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={cn(
+                      "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                      selected
+                        ? "border-brand bg-brand text-primary-foreground"
+                        : "border-input bg-background group-hover:border-foreground/40",
+                    )}
+                  >
+                    {selected && <span className="size-1.5 rounded-full bg-current" />}
+                  </span>
+                  {optIdx < 9 && (
+                    <Kbd className="mt-0.5 hidden shrink-0 sm:inline-flex" aria-hidden="true">
+                      {optIdx + 1}
+                    </Kbd>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="block whitespace-normal break-words text-xs font-medium leading-relaxed text-foreground">
+                      {opt.label}
+                    </span>
+                    {opt.description && (
+                      <span className="mt-0.5 block whitespace-normal break-words text-xs leading-relaxed text-muted-foreground">
+                        {opt.description}
+                      </span>
+                    )}
+                  </span>
+                  {opt.recommended && (
+                    <Badge variant="brand" size="sm" className="mt-0.5 shrink-0">
+                      推荐
+                    </Badge>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {field.kind === "multi_select" && field.options && field.options.length > 0 && (
+          <div role="group" aria-label={field.title} className="flex flex-col gap-1.5">
+            {field.options.map((opt, optIdx) => {
+              const arr = Array.isArray(draft.value) ? draft.value : [];
+              const checked = arr.includes(opt.value);
+              return (
+                <label
+                  key={opt.value}
+                  data-testid={`elicitation-option-${field.key}-${optIdx}`}
+                  data-option-value={opt.value}
+                  className={cn(
+                    "flex w-full cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                    checked
+                      ? "border-brand bg-brand-soft/60 text-foreground"
+                      : "border-border bg-background text-foreground hover:border-foreground/20 hover:bg-accent/50",
+                    busyAction !== null && "pointer-events-none opacity-50",
+                  )}
+                >
+                  <Checkbox
+                    checked={checked}
+                    disabled={busyAction !== null}
+                    className="mt-0.5"
+                    onCheckedChange={(nextChecked) => {
+                      updateField(field, (prev) => {
+                        const prevArr = Array.isArray(prev.value) ? prev.value : [];
+                        const nextArr = nextChecked
+                          ? prevArr.includes(opt.value)
+                            ? prevArr
+                            : [...prevArr, opt.value]
+                          : prevArr.filter((v) => v !== opt.value);
+                        return { ...prev, value: nextArr };
+                      });
+                    }}
+                  />
+                  {optIdx < 9 && (
+                    <Kbd className="mt-0.5 hidden shrink-0 sm:inline-flex" aria-hidden="true">
+                      {optIdx + 1}
+                    </Kbd>
+                  )}
+                  <span className="min-w-0 flex-1">
+                    <span className="block whitespace-normal break-words text-xs font-medium leading-relaxed text-foreground">
+                      {opt.label}
+                    </span>
+                    {opt.description && (
+                      <span className="mt-0.5 block whitespace-normal break-words text-xs leading-relaxed text-muted-foreground">
+                        {opt.description}
+                      </span>
+                    )}
+                  </span>
+                  {opt.recommended && (
+                    <Badge variant="brand" size="sm" className="mt-0.5 shrink-0">
+                      推荐
+                    </Badge>
+                  )}
+                </label>
+              );
+            })}
+          </div>
+        )}
+
+        {field.kind === "multi_select" && selectedMultiCount > 0 && fieldError && (
+          <p className="text-[11px] text-destructive-foreground" role="alert">
+            {fieldError}
+          </p>
+        )}
+
+        {(field.kind === "single_select" || field.kind === "multi_select") && field.customFieldKey && (
+          <div className="flex items-center gap-2 pt-0.5">
+            <Input
+              id={customInputId}
+              size="sm"
+              type={field.secret && !revealedSecretKeys.has(field.key) ? "password" : "text"}
+              value={draft.customText}
+              disabled={busyAction !== null}
+              data-testid={`elicitation-custom-${field.key}`}
+              placeholder={field.customPlaceholder || "其他（输入自定义回答）…"}
+              onChange={(e) => {
+                const nextCustom = e.target.value;
+                updateField(field, (prev) => ({
+                  value:
+                    field.kind === "single_select" && allowCustomReplace && nextCustom.trim()
+                      ? undefined
+                      : prev.value,
+                  customText: nextCustom,
+                }));
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (isMultiQuestion) {
+                    const nextKey = findNextUnansweredKey(resolvedActiveIndex, drafts);
+                    if (nextKey) {
+                      setActiveKeyAndCache(nextKey);
+                      return;
+                    }
+                  }
+                  if (canSubmit) void handleSubmit("accept");
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {field.kind === "boolean" && (
+          <div role="radiogroup" aria-label={field.title} className="grid grid-cols-2 gap-2">
+            {(
+              [
+                [true, "是", 1],
+                [false, "否", 2],
+              ] as const
+            ).map(([val, label, num]) => {
+              const selected = draft.value === val;
+              return (
+                <button
+                  key={String(val)}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={busyAction !== null}
+                  data-testid={`elicitation-option-${field.key}-${String(val)}`}
+                  data-option-value={String(val)}
+                  onClick={() =>
+                    updateField(
+                      field,
+                      (prev) => ({ ...prev, value: val }),
+                      { autoAdvanceIfNewlyAnswered: true },
+                    )
+                  }
+                  className={cn(
+                    "flex cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+                    selected
+                      ? "border-brand bg-brand-soft/60 text-foreground"
+                      : "border-border bg-background text-foreground hover:bg-accent/50",
+                  )}
+                >
+                  <Kbd className="hidden sm:inline-flex" aria-hidden="true">
+                    {num}
+                  </Kbd>
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {field.kind === "text" && (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-1.5">
+              <Input
+                id={inputId}
+                size="sm"
+                type={
+                  field.secret && !revealedSecretKeys.has(field.key)
+                    ? "password"
+                    : mapFormatToInputType(field.format)
+                }
+                value={typeof draft.value === "string" ? draft.value : ""}
+                disabled={busyAction !== null}
+                data-testid={`elicitation-input-${field.key}`}
+                placeholder={field.secret ? "请输入敏感内容（已开启掩码保护）…" : "请输入回答…"}
+                onChange={(e) => updateField(field, (prev) => ({ ...prev, value: e.target.value }))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (isMultiQuestion) {
+                      const nextKey = findNextUnansweredKey(resolvedActiveIndex, drafts);
+                      if (nextKey) {
+                        setActiveKeyAndCache(nextKey);
+                        return;
+                      }
+                    }
+                    if (canSubmit) void handleSubmit("accept");
+                  }
+                }}
+              />
+              {field.secret && (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  title={revealedSecretKeys.has(field.key) ? "隐藏内容" : "显示内容"}
+                  aria-label={revealedSecretKeys.has(field.key) ? "隐藏内容" : "显示内容"}
+                  onClick={() => {
+                    setRevealedSecretKeys((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(field.key)) next.delete(field.key);
+                      else next.add(field.key);
+                      return next;
+                    });
+                  }}
+                >
+                  {revealedSecretKeys.has(field.key) ? (
+                    <EyeOff aria-hidden="true" className="size-3.5" />
+                  ) : (
+                    <Eye aria-hidden="true" className="size-3.5" />
+                  )}
+                </Button>
+              )}
+            </div>
+            {textLengthHint && (
+              <p className="text-[11px] text-muted-foreground">{textLengthHint}</p>
+            )}
+            {textTyped && fieldError && (
+              <p className="text-[11px] text-destructive-foreground" role="alert">
+                {fieldError}
+              </p>
+            )}
+            {field.secret && (
+              <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                <Lock aria-hidden="true" className="size-3 shrink-0" />
+                <span>敏感输入不会以明文记录到执行摘要中</span>
+              </p>
+            )}
+          </div>
+        )}
+
+        {field.kind === "number" && (
+          <div className="flex flex-col gap-1">
+            <Input
+              id={inputId}
+              size="sm"
+              type="number"
+              min={field.minimum}
+              max={field.maximum}
+              step={field.integer ? 1 : "any"}
+              value={typeof draft.value === "number" ? String(draft.value) : ""}
+              disabled={busyAction !== null}
+              data-testid={`elicitation-input-${field.key}`}
+              placeholder={field.integer ? "请输入整数…" : "请输入数字…"}
+              onChange={(e) => {
+                const raw = e.target.value.trim();
+                const num = raw === "" ? undefined : Number(raw);
+                updateField(field, (prev) => ({
+                  ...prev,
+                  value: num !== undefined && Number.isFinite(num) ? num : undefined,
+                }));
+              }}
+            />
+            {(field.minimum !== undefined || field.maximum !== undefined) && (
+              <p className="text-[11px] text-muted-foreground">
+                范围：{field.minimum ?? "-∞"} ～ {field.maximum ?? "+∞"}
+                {field.integer ? "（整数）" : ""}
+              </p>
+            )}
+            {draft.value !== undefined && fieldError && (
+              <p className="text-[11px] text-destructive-foreground" role="alert">
+                {fieldError}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const trimmedMessage = message.trim();
+  const headerTitle =
+    mode === "url"
+      ? serverName
+        ? `${serverName} 需要网页授权`
+        : "需要网页授权"
+      : isEmptyConfirmation
+        ? serverName
+          ? `${serverName} 需要你确认`
+          : "需要你确认"
+        : isMultiQuestion
+          ? serverName
+            ? `${serverName} · 等待你确认`
+            : "等待你确认"
+          : trimmedMessage || fields[0]?.title || "等待你确认";
+
+  return (
+    <div
+      ref={cardRef}
+      tabIndex={-1}
+      onKeyDown={handleCardKeyDown}
+      data-testid={`elicitation-card-${cardId}`}
+      data-elicitation-mode={mode}
+      data-elicitation-async={isAsync ? "true" : undefined}
+      className="min-w-0 overflow-hidden rounded-xl border border-brand/35 bg-card text-xs shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      {/* Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-brand-soft/35 px-3 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <HelpCircle aria-hidden="true" className="size-4 shrink-0 text-brand" />
+          <span className="min-w-0 truncate text-xs font-semibold text-foreground" title={headerTitle}>
+            {headerTitle}
+          </span>
+          {isMultiQuestion && (
+            <Badge variant="outline" size="sm" className="shrink-0 tabular-nums text-muted-foreground">
+              已答 {answeredCount}/{fields.length}
+            </Badge>
+          )}
+          {isAsync && (
+            <Badge variant="secondary" size="sm" className="shrink-0">
+              待回复
+            </Badge>
+          )}
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1">
+          {pager && pager.total > 1 && (
+            <div className="me-1 flex items-center gap-0.5 rounded-md border border-border bg-background/80 px-1 py-0.5">
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                disabled={pager.index <= 0}
+                aria-label="上一条提问"
+                onClick={pager.onPrev}
+              >
+                <ChevronLeft aria-hidden="true" className="size-3" />
+              </Button>
+              <span className="px-1 text-[11px] tabular-nums text-muted-foreground">
+                {pager.index + 1}/{pager.total}
+              </span>
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                disabled={pager.index >= pager.total - 1}
+                aria-label="下一条提问"
+                onClick={pager.onNext}
+              >
+                <ChevronRight aria-hidden="true" className="size-3" />
+              </Button>
+            </div>
+          )}
+
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            data-testid="elicitation-collapse-btn"
+            title={collapsed ? "展开问题" : "折叠问题"}
+            aria-label={collapsed ? "展开问题" : "折叠问题"}
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsedAndCache((c) => !c)}
+          >
+            <ChevronDown
+              aria-hidden="true"
+              className={cn("size-3.5 transition-transform duration-150", !collapsed && "rotate-180")}
+            />
+          </Button>
+        </div>
+      </div>
+
+      {/* Body + Footer */}
+      {!collapsed && (
+        <div className="flex flex-col gap-3 p-3">
+          {mode === "url" ? (
+            <div className="flex flex-col gap-2.5">
+              <p className="break-words text-xs leading-relaxed text-foreground">{message}</p>
+              {urlHost && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-[11px] text-muted-foreground">即将访问目标站点</div>
+                    <div className="truncate font-mono text-xs font-medium text-foreground">{urlHost}</div>
+                  </div>
+                  {safeUrl && (
+                    <a
+                      href={safeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-testid="elicitation-url-link"
+                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                    >
+                      <span>打开授权页面</span>
+                      <ExternalLink aria-hidden="true" className="size-3" />
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : isEmptyConfirmation ? (
+            <div data-testid="elicitation-empty-confirmation" className="flex flex-col gap-1.5">
+              <p
+                data-testid="elicitation-instructions"
+                className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground"
+              >
+                {trimmedMessage || "请确认是否继续"}
+              </p>
+            </div>
+          ) : isMultiQuestion ? (
+            <div className="flex flex-col gap-2.5">
+              {trimmedMessage && trimmedMessage !== headerTitle && (
+                <p
+                  data-testid="elicitation-instructions"
+                  className="whitespace-pre-wrap break-words rounded-lg bg-muted/45 px-2.5 py-2 text-xs leading-relaxed text-foreground/90"
+                >
+                  {trimmedMessage}
+                </p>
+              )}
+              <Tabs
+                value={activeField?.key ?? fields[0]!.key}
+                onValueChange={(nextVal) => {
+                  cancelAutoAdvance();
+                  setActiveKeyAndCache(String(nextVal));
+                }}
+                className="gap-2.5"
+              >
+                <TabsList
+                  size="sm"
+                  className="w-full justify-start overflow-x-auto bg-muted/60"
+                  data-testid="elicitation-tabs-list"
+                >
+                  {fields.map((field, idx) => {
+                    const answered = isFieldAnswered(field, drafts[field.key]);
+                    const tabLabel = field.header?.trim() || `问题 ${idx + 1}`;
+                    return (
+                      <TabsTab
+                        key={field.key}
+                        value={field.key}
+                        data-testid={`elicitation-tab-${idx}`}
+                        className="grow-0 gap-1.5 px-2.5 text-xs"
+                      >
+                        {answered ? (
+                          <Check aria-hidden="true" className="size-3 shrink-0 text-success-foreground" />
+                        ) : field.required ? (
+                          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-brand/70" />
+                        ) : null}
+                        <span className="max-w-[140px] truncate">{tabLabel}</span>
+                      </TabsTab>
+                    );
+                  })}
+                </TabsList>
+
+                <ScrollArea className="h-auto" overscrollContain viewportProps={{ className: "max-h-[260px] pe-1" }}>
+                  {fields.map((field) => (
+                    <TabsPanel key={field.key} value={field.key} className="pt-0.5">
+                      {renderFieldBody(field)}
+                    </TabsPanel>
+                  ))}
+                </ScrollArea>
+              </Tabs>
+            </div>
+          ) : (
+            <ScrollArea className="h-auto" overscrollContain viewportProps={{ className: "max-h-[260px] pe-1" }}>
+              {activeField ? renderFieldBody(activeField) : null}
+            </ScrollArea>
+          )}
+
+          {/* Footer */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
+            <div className="flex items-center gap-1.5">
+              {isMultiQuestion && (
+                <>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={resolvedActiveIndex <= 0 || busyAction !== null}
+                    data-testid="elicitation-prev-question-btn"
+                    onClick={() => {
+                      cancelAutoAdvance();
+                      setActiveKeyAndCache(fields[Math.max(0, resolvedActiveIndex - 1)]!.key);
+                    }}
+                  >
+                    <ChevronLeft aria-hidden="true" className="size-3" />
+                    <span>上一题</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={resolvedActiveIndex >= fields.length - 1 || busyAction !== null}
+                    data-testid="elicitation-next-question-btn"
+                    onClick={() => {
+                      cancelAutoAdvance();
+                      setActiveKeyAndCache(fields[Math.min(fields.length - 1, resolvedActiveIndex + 1)]!.key);
+                    }}
+                  >
+                    <span>下一题</span>
+                    <ChevronRight aria-hidden="true" className="size-3" />
+                  </Button>
+                </>
+              )}
+              {invalidFieldCount > 0 && mode === "form" && (
+                <span className="text-[11px] text-muted-foreground">
+                  还有 {invalidFieldCount} 项待完善
+                </span>
+              )}
+            </div>
+
+            <div className="ms-auto flex flex-wrap items-center gap-1.5">
+              {showAcceptRecommended && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="elicitation-accept-recommended-btn"
+                  disabled={busyAction !== null}
+                  loading={busyAction === "recommended"}
+                  onClick={() => void handleSubmit("recommended")}
+                >
+                  <Sparkles aria-hidden="true" className="size-3 text-brand" />
+                  <span>全部按推荐</span>
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                data-testid="elicitation-skip-btn"
+                disabled={busyAction !== null}
+                loading={busyAction === "decline"}
+                onClick={() => void handleSubmit("decline")}
+              >
+                {skipLabel}
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                data-testid="elicitation-submit-btn"
+                disabled={busyAction !== null || !canSubmit}
+                loading={busyAction === "accept"}
+                onClick={() => void handleSubmit("accept")}
+              >
+                {primaryLabel}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ElicitationCard({
+  item,
+  projectId,
+  pager,
+}: {
+  item: PendingElicitationItem;
+  projectId: string | null;
+  pager?: ElicitationPagerProps;
+}) {
+  const showToast = useUiStore((s) => s.showToast);
+
+  const submitPayload = async (payload: ElicitationResponsePayload) => {
+    try {
+      await api.resolveElicitation(item.runId, item.elicitationId, payload, projectId);
+      clearElicitationCardDraft(item.elicitationId);
+      useStreamStore.getState().handleElicitationResolved(item.elicitationId);
+      pruneResolvedElicitationFromCache(item.elicitationId);
+      void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "提交回复失败", "error");
+    }
+  };
+
+  return (
+    <QuestionCardCore
+      cardId={item.elicitationId}
+      toolCallId={item.toolCallId}
+      mode={item.mode === "url" ? "url" : "form"}
+      message={item.message || "需要确认"}
+      url={item.url}
+      serverName={item.serverName}
+      fields={item.fields}
+      pager={pager}
+      primaryLabel={item.mode === "url" ? "已完成授权并继续" : "确认并继续"}
+      skipLabel={item.mode === "url" ? "取消" : item.fields.length === 0 ? "拒绝" : "跳过"}
+      onAccept={(content) =>
+        submitPayload(content ? { action: "accept", content } : { action: "accept" })
+      }
+      onDecline={() => submitPayload({ action: "decline" })}
+    />
+  );
+}
+
+export function AsyncQuestionsCard({
+  messageId,
+  fields,
+  onSubmitAnswer,
+  onDismiss,
+}: {
+  messageId: string;
+  fields: readonly ElicitationField[];
+  onSubmitAnswer: (formattedPrompt: string) => Promise<void>;
+  onDismiss: () => void;
+}) {
+  const cardId = `async-${messageId}`;
+  const message =
+    fields.length === 1 ? fields[0]!.title : `模型有 ${fields.length} 个问题等待你回复`;
+
+  return (
+    <QuestionCardCore
+      cardId={cardId}
+      mode="form"
+      isAsync
+      message={message}
+      fields={fields}
+      primaryLabel="确认并发送"
+      skipLabel="暂不回答"
+      onAccept={async (content) => {
+        const prompt = formatElicitationAnswerPrompt(fields, {
+          action: "accept",
+          content: content ?? {},
+        });
+        await onSubmitAnswer(prompt);
+        clearElicitationCardDraft(cardId);
+      }}
+      onDecline={async () => {
+        clearElicitationCardDraft(cardId);
+        onDismiss();
+      }}
+    />
+  );
+}

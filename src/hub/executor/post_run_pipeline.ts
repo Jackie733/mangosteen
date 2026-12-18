@@ -10,6 +10,7 @@ import {
   updateTaskMeta,
   upsertTaskRun,
 } from "../../core/engine.ts";
+import { normalizePersistedQuestions } from "../../core/elicitation.ts";
 import { atomicWriteFile } from "../../core/fs.ts";
 import { isPureGitSyncAfterTurn, type GitSyncBaseline } from "../../core/git.ts";
 import {
@@ -142,8 +143,15 @@ export class PostRunPipeline {
         this.deps.elicitationBroker.clearRun(runId);
         handle.lockLease?.release();
 
-        const { capturedSessionId, replyParts, capturedMedia, authoritativeUsage, authoritativeTurnsCount, spawnErrorMsg } =
-          readRuntimeOutputs();
+        const {
+          capturedSessionId,
+          replyParts,
+          capturedMedia,
+          structuredQuestions,
+          authoritativeUsage,
+          authoritativeTurnsCount,
+          spawnErrorMsg,
+        } = readRuntimeOutputs();
         const endedAt = Date.now();
         const durationMs = Math.max(0, endedAt - startedAt);
         const exitCode = driverResult.exitCode;
@@ -471,6 +479,8 @@ export class PostRunPipeline {
             } catch {
               // Best-effort media ingestion must never block persisting the assistant reply.
             }
+            const normalizedQuestions = succeeded ? normalizePersistedQuestions(structuredQuestions) : [];
+            const persistedQuestions = normalizedQuestions.length > 0 ? normalizedQuestions : undefined;
             const { message } = await appendTaskMessage(base, opts.taskId, {
               role: "assistant",
               text: persistedReplyText,
@@ -481,9 +491,26 @@ export class PostRunPipeline {
               effectiveModel: handle.effectiveModel,
               modelFallback: handle.modelFallback,
               ...(persistedAttachments ? { attachments: persistedAttachments } : {}),
+              ...(persistedQuestions ? { questions: persistedQuestions } : {}),
               stepsSummary,
             });
             latestMessageId = message.id;
+            if (persistedQuestions) {
+              const qTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+              this.deps.emit({
+                type: "task.attention",
+                kind: "attention",
+                root: base,
+                taskId: opts.taskId,
+                taskTitle: qTaskTitle,
+                title: "Mangosteen · 模型提出了问题等待回复",
+                body:
+                  persistedQuestions.length === 1
+                    ? persistedQuestions[0]!.title
+                    : `共 ${persistedQuestions.length} 个问题：${persistedQuestions[0]!.title}`,
+                at: Date.now(),
+              });
+            }
           }
 
           // Persist provider session cursor with persisted monotonic dispatchSeq.

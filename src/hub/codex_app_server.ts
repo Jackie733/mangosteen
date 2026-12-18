@@ -1,10 +1,22 @@
 import * as fs from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import type { RunTokenUsage } from "../core/types.ts";
+import {
+  formatElicitationAnswerSummary,
+  normalizePersistedQuestions,
+  parseRecommendedLabel,
+  parseSafeHttpUrl,
+} from "../core/elicitation.ts";
+import type {
+  ElicitationField,
+  ElicitationOption,
+  ElicitationResponsePayload,
+  RunTokenUsage,
+} from "../core/types.ts";
 import { createReplySegmentTracker } from "../core/reply_segments.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import type { RunApprovalHandler } from "./approval_policy.ts";
+import type { ElicitationRequestInput, ElicitationResolveSource } from "./elicitation_broker.ts";
 import type { RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
 import type { CapturedGeneratedMedia } from "./media_ingest.ts";
 import {
@@ -43,6 +55,13 @@ export interface CodexAppServerOptions {
   onDisplayText?: (text: string) => void;
   onWarning?: (line: string) => void;
   onApprovalRequest: RunApprovalHandler;
+  onElicitationRequest?: (req: ElicitationRequestInput) => Promise<ElicitationResponsePayload>;
+  onCancelElicitation?: (
+    elicitationId: string,
+    source?: Exclude<ElicitationResolveSource, "human">,
+  ) => void;
+  /** Structured follow-up questions emitted on non-blocking `agentMessage.questions` (Codex 0.178+). */
+  onStructuredQuestions?: (fields: ElicitationField[]) => void;
 }
 
 export interface CodexAppServerHandle {
@@ -64,6 +83,17 @@ const COMMAND_APPROVAL_METHODS = new Set([
 const FILE_CHANGE_APPROVAL_METHODS = new Set(["item/fileChange/requestApproval", "applyPatchApproval"]);
 
 export type CodexNativeSandboxMode = "read-only" | "danger-full-access";
+export type CodexNativeApprovalPolicy =
+  | "never"
+  | {
+      granular: {
+        sandbox_approval: boolean;
+        rules: boolean;
+        skill_approval: boolean;
+        request_permissions: boolean;
+        mcp_elicitations: boolean;
+      };
+    };
 export type CodexNativeSandboxPolicy =
   | { type: "dangerFullAccess" }
   | { type: "readOnly"; networkAccess: boolean }
@@ -72,11 +102,23 @@ export type CodexNativeSandboxPolicy =
 export function resolveCodexNativePolicies(
   policy: RunPermissionPolicy,
   externalSandboxActive = false,
+  allowMcpElicitations = false,
 ): {
   sandbox: CodexNativeSandboxMode;
-  approvalPolicy: "never";
+  approvalPolicy: CodexNativeApprovalPolicy;
   sandboxPolicy: CodexNativeSandboxPolicy;
 } {
+  const approvalPolicy: CodexNativeApprovalPolicy = allowMcpElicitations
+    ? {
+        granular: {
+          sandbox_approval: false,
+          rules: false,
+          skill_approval: false,
+          request_permissions: false,
+          mcp_elicitations: true,
+        },
+      }
+    : "never";
   if (policy === "active_review") {
     return {
       sandbox: "read-only",
@@ -86,10 +128,157 @@ export function resolveCodexNativePolicies(
   }
   return {
     sandbox: "danger-full-access",
-    approvalPolicy: "never",
+    approvalPolicy,
     // Thread start/resume only accepts legacy modes; turn/start can delegate to the Hub sandbox.
     sandboxPolicy: externalSandboxActive ? { type: "externalSandbox", networkAccess: "enabled" } : { type: "dangerFullAccess" },
   };
+}
+
+function isGranularApprovalRejected(err: unknown): boolean {
+  const rpcCode =
+    err && typeof err === "object" && "rpcCode" in err ? (err as { rpcCode?: unknown }).rpcCode : undefined;
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return rpcCode === -32602 || /granular|approvalPolicy|approval_policy|unknown variant|invalid params/i.test(msg);
+}
+
+/**
+ * 解析 Codex `item/tool/requestUserInput` 的 `questions` 列表为标准 `ElicitationField[]`。
+ */
+export function parseCodexUserInputQuestions(rawQuestions: unknown): ElicitationField[] {
+  if (!Array.isArray(rawQuestions)) return [];
+  const fields: ElicitationField[] = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const raw = rawQuestions[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `q_${i + 1}`;
+    const question = typeof rec.question === "string" ? rec.question.trim() : "";
+    if (!question) continue;
+    const header = typeof rec.header === "string" && rec.header.trim() ? rec.header.trim() : undefined;
+    const isOther = rec.isOther !== false;
+    const isSecret = rec.isSecret === true;
+    const rawOpts = Array.isArray(rec.options) ? rec.options : null;
+    const options: ElicitationOption[] = [];
+    if (rawOpts) {
+      for (const rawOpt of rawOpts) {
+        if (!rawOpt || typeof rawOpt !== "object" || Array.isArray(rawOpt)) continue;
+        const oRec = rawOpt as Record<string, unknown>;
+        const rawLabel = typeof oRec.label === "string" ? oRec.label.trim() : "";
+        if (!rawLabel) continue;
+        const parsed = parseRecommendedLabel(rawLabel);
+        const description =
+          typeof oRec.description === "string" && oRec.description.trim() ? oRec.description.trim() : undefined;
+        options.push({
+          value: rawLabel,
+          label: parsed.label || rawLabel,
+          ...(description ? { description } : {}),
+          ...(parsed.recommended ? { recommended: true } : {}),
+        });
+      }
+    }
+    if (options.length > 0) {
+      fields.push({
+        key: id,
+        kind: "single_select",
+        ...(header ? { header } : {}),
+        title: question,
+        required: true,
+        options,
+        ...(isOther
+          ? {
+              customFieldKey: `${id}_custom`,
+              customPlaceholder: "输入其他自定义回答…",
+              customReplacesSelection: true,
+            }
+          : {}),
+        ...(isSecret ? { secret: true } : {}),
+      });
+    } else {
+      fields.push({
+        key: id,
+        kind: "text",
+        ...(header ? { header } : {}),
+        title: question,
+        required: true,
+        ...(isSecret ? { secret: true } : {}),
+      });
+    }
+  }
+  return fields;
+}
+
+/**
+ * 解析 Codex 0.178+ 非阻塞异步提问 `agentMessage.questions`（`AsyncUserInputQuestion[]`）。
+ */
+export function parseCodexAsyncQuestions(rawQuestions: unknown): ElicitationField[] {
+  if (!Array.isArray(rawQuestions)) return [];
+  const fields: ElicitationField[] = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const raw = rawQuestions[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const rec = raw as Record<string, unknown>;
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    if (!title) continue;
+    const key = `q_${fields.length + 1}`;
+    const rawOpts = Array.isArray(rec.options) ? rec.options : null;
+    const options: ElicitationOption[] = [];
+    if (rawOpts) {
+      for (const rawOpt of rawOpts) {
+        if (typeof rawOpt !== "string" || !rawOpt.trim()) continue;
+        const parsed = parseRecommendedLabel(rawOpt);
+        options.push({
+          value: rawOpt,
+          label: parsed.label || rawOpt.trim(),
+          ...(parsed.recommended ? { recommended: true } : {}),
+        });
+      }
+    }
+    if (options.length > 0) {
+      fields.push({
+        key,
+        kind: "single_select",
+        title,
+        required: true,
+        options,
+        customFieldKey: `${key}_custom`,
+        customPlaceholder: "输入其他自定义回答…",
+        customReplacesSelection: true,
+      });
+    } else {
+      fields.push({
+        key,
+        kind: "text",
+        title,
+        required: true,
+      });
+    }
+  }
+  return normalizePersistedQuestions(fields);
+}
+
+function buildCodexUserInputAnswers(
+  fields: readonly ElicitationField[],
+  response: ElicitationResponsePayload,
+): Record<string, { answers: string[] }> {
+  if (response.action !== "accept") return {};
+  const content = response.content ?? {};
+  const answers: Record<string, { answers: string[] }> = {};
+  for (const field of fields) {
+    const customRaw = field.customFieldKey ? content[field.customFieldKey] : undefined;
+    const customText = typeof customRaw === "string" ? customRaw.trim() : "";
+    const val = content[field.key];
+    if (customText) {
+      answers[field.key] = { answers: [customText] };
+    } else if (typeof val === "string" && val.trim()) {
+      answers[field.key] = { answers: [val] };
+    } else if (Array.isArray(val)) {
+      const list = val.filter((v): v is string => typeof v === "string" && v.trim().length > 0);
+      if (list.length > 0) answers[field.key] = { answers: list };
+    } else if (typeof val === "number" || typeof val === "boolean") {
+      answers[field.key] = { answers: [String(val)] };
+    }
+  }
+  return answers;
 }
 
 function extractCodexCommand(
@@ -242,6 +431,7 @@ export function driveCodexAppServerProcess(
   let latestUsage: RunTokenUsage | undefined;
   let latestContextTokens: number | undefined;
   const pending = new Map<number, PendingRpc>();
+  const activeServerElicitations = new Map<string, string>();
   const startedToolItems = new Map<string, number>();
   const startedItemsById = new Map<string, Record<string, unknown>>();
   const agentMessageDeltas = new Map<string, string>();
@@ -308,6 +498,155 @@ export function driveCodexAppServerProcess(
       writeJsonLine({ jsonrpc: "2.0", id, result: { decision: allowed ? "accept" : "decline" } });
       return;
     }
+    if (method === "item/tool/requestUserInput") {
+      const fields = parseCodexUserInputQuestions(params.questions);
+      if (fields.length === 0 || !options.onElicitationRequest) {
+        writeJsonLine({ jsonrpc: "2.0", id, result: { answers: {} } });
+        return;
+      }
+      const itemId =
+        typeof params.itemId === "string" && params.itemId.trim()
+          ? params.itemId.trim()
+          : `codex-question-${turnIndex}-${Date.now()}`;
+      const turn = Math.max(1, turnIndex);
+      const startedAt = Date.now();
+      replyTracker.onToolCall("request_user_input");
+      const inp = formatToolInputBounded({ questions: params.questions });
+      options.onTraceEvent?.({
+        type: "tool.start",
+        turnIndex: turn,
+        callId: itemId,
+        toolName: "request_user_input",
+        category: "other",
+        summary: fields.length === 1 ? fields[0]!.title.slice(0, 90) : `${fields.length} 个问题`,
+        ...(inp.text !== undefined ? { inputText: inp.text } : {}),
+        ...(inp.truncated ? { inputTruncated: true } : {}),
+      });
+
+      const reqKey = String(id);
+      const message =
+        fields.length === 1 ? fields[0]!.title : `模型有 ${fields.length} 个问题需要你确认`;
+      let response: ElicitationResponsePayload;
+      try {
+        response = await options.onElicitationRequest({
+          toolCallId: itemId,
+          mode: "form",
+          source: "codex_user_input",
+          message,
+          fields,
+          onCreated: (eid) => {
+            activeServerElicitations.set(reqKey, eid);
+          },
+        });
+      } catch {
+        response = { action: "cancel" };
+      } finally {
+        activeServerElicitations.delete(reqKey);
+      }
+
+      if (closed || cancelled) return;
+      const answers = buildCodexUserInputAnswers(fields, response);
+      writeJsonLine({ jsonrpc: "2.0", id, result: { answers } });
+      const summary = formatElicitationAnswerSummary(fields, response);
+      options.onTraceEvent?.({
+        type: "tool.end",
+        turnIndex: turn,
+        callId: itemId,
+        toolName: "request_user_input",
+        category: "other",
+        summary: fields.length === 1 ? fields[0]!.title.slice(0, 90) : `${fields.length} 个问题`,
+        output: summary,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      });
+      return;
+    }
+
+    if (method === "mcpServer/elicitation/request") {
+      if (!options.onElicitationRequest) {
+        writeJsonLine({ jsonrpc: "2.0", id, result: { action: "decline", content: null, _meta: null } });
+        return;
+      }
+      const mode = typeof params.mode === "string" ? params.mode : "";
+      const serverName =
+        typeof params.serverName === "string" && params.serverName.trim() ? params.serverName.trim() : undefined;
+      const message = typeof params.message === "string" ? params.message : "";
+      const reqKey = String(id);
+
+      if (mode === "url") {
+        const safeUrl = parseSafeHttpUrl(params.url);
+        if (!safeUrl) {
+          writeJsonLine({ jsonrpc: "2.0", id, result: { action: "cancel", content: null, _meta: null } });
+          return;
+        }
+        let response: ElicitationResponsePayload;
+        try {
+          response = await options.onElicitationRequest({
+            mode: "url",
+            source: "codex_mcp_elicitation",
+            url: safeUrl,
+            ...(serverName ? { serverName } : {}),
+            message: message || (serverName ? `${serverName} 需要你完成网页授权` : "需要你完成网页授权"),
+            onCreated: (eid) => {
+              activeServerElicitations.set(reqKey, eid);
+            },
+          });
+        } catch {
+          response = { action: "cancel" };
+        } finally {
+          activeServerElicitations.delete(reqKey);
+        }
+        if (closed || cancelled) return;
+        writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          result: { action: response.action, content: null, _meta: null },
+        });
+        return;
+      }
+
+      const requestedSchema =
+        params.requestedSchema && typeof params.requestedSchema === "object" && !Array.isArray(params.requestedSchema)
+          ? (params.requestedSchema as Record<string, unknown>)
+          : null;
+      if (
+        (mode !== "form" && mode !== "openai/form" && mode !== "openaiForm") ||
+        !requestedSchema
+      ) {
+        writeJsonLine({ jsonrpc: "2.0", id, result: { action: "cancel", content: null, _meta: null } });
+        return;
+      }
+
+      let response: ElicitationResponsePayload;
+      try {
+        response = await options.onElicitationRequest({
+          mode: "form",
+          source: "codex_mcp_elicitation",
+          ...(serverName ? { serverName } : {}),
+          message: message || (serverName ? `${serverName} 请求补充信息` : "需要你补充表单信息"),
+          requestedSchema,
+          onCreated: (eid) => {
+            activeServerElicitations.set(reqKey, eid);
+          },
+        });
+      } catch {
+        response = { action: "cancel" };
+      } finally {
+        activeServerElicitations.delete(reqKey);
+      }
+
+      if (closed || cancelled) return;
+      writeJsonLine({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          action: response.action,
+          content: response.action === "accept" ? (response.content ?? {}) : null,
+          _meta: null,
+        },
+      });
+      return;
+    }
+
     writeJsonLine({
       jsonrpc: "2.0",
       id,
@@ -447,9 +786,17 @@ export function driveCodexAppServerProcess(
 
     if (itemType === "agentMessage") {
       completedAgentItems.add(callId);
+      const asyncQuestions = parseCodexAsyncQuestions(item.questions);
       const rawText = typeof item.text === "string" ? item.text : agentMessageDeltas.get(callId) ?? "";
       agentMessageDeltas.delete(callId);
       const clean = rawText.trim();
+      if (asyncQuestions.length > 0) {
+        options.onStructuredQuestions?.(asyncQuestions);
+      } else if (clean.length > 0) {
+        // 后续有实质文本且未附带问题的助手消息应覆盖清除先前问题；
+        // 但保留 Codex 0.178+ 在 turn/completed 前附带的空文本占位 agentMessage 之前已捕获的问题。
+        options.onStructuredQuestions?.([]);
+      }
       if (!clean) return;
       const bounded = formatTraceTextBounded(clean);
       options.onTraceEvent?.({
@@ -809,6 +1156,18 @@ export function driveCodexAppServerProcess(
       return;
     }
 
+    if (method === "serverRequest/resolved") {
+      if (params.requestId !== undefined && params.requestId !== null) {
+        const reqKey = String(params.requestId);
+        const eid = activeServerElicitations.get(reqKey);
+        if (eid) {
+          activeServerElicitations.delete(reqKey);
+          options.onCancelElicitation?.(eid, "server_resolved");
+        }
+      }
+      return;
+    }
+
     if (method === "turn/completed") {
       turnCompleted = true;
       turnActive = false;
@@ -860,7 +1219,9 @@ export function driveCodexAppServerProcess(
       if (msg.error && typeof msg.error === "object") {
         const errRec = msg.error as Record<string, unknown>;
         const errMsg = typeof errRec.message === "string" ? errRec.message : JSON.stringify(msg.error);
-        req.reject(new Error(`${req.method}: ${errMsg}`));
+        const rpcErr = new Error(`${req.method}: ${errMsg}`) as Error & { rpcCode?: unknown };
+        if (typeof errRec.code === "number") rpcErr.rpcCode = errRec.code;
+        req.reject(rpcErr);
       } else {
         req.resolve(msg.result);
       }
@@ -962,20 +1323,40 @@ export function driveCodexAppServerProcess(
       const resolvedModel = options.model && options.model !== "default" ? options.model : undefined;
       const {
         sandbox: sandboxMode,
-        approvalPolicy,
+        approvalPolicy: initialApprovalPolicy,
         sandboxPolicy,
-      } = resolveCodexNativePolicies(options.permissionPolicy, options.externalSandboxActive);
+      } = resolveCodexNativePolicies(
+        options.permissionPolicy,
+        options.externalSandboxActive,
+        Boolean(options.onElicitationRequest),
+      );
+      let effectiveApprovalPolicy: CodexNativeApprovalPolicy = initialApprovalPolicy;
+
+      const sendWithApprovalFallback = async <T>(
+        method: string,
+        buildParams: (policy: CodexNativeApprovalPolicy) => Record<string, unknown>,
+      ): Promise<T> => {
+        try {
+          return await sendRequest<T>(method, buildParams(effectiveApprovalPolicy));
+        } catch (err) {
+          if (effectiveApprovalPolicy !== "never" && !closed && isGranularApprovalRejected(err)) {
+            effectiveApprovalPolicy = "never";
+            return await sendRequest<T>(method, buildParams("never"));
+          }
+          throw err;
+        }
+      };
 
       let threadResult: Record<string, unknown> | null = null;
       if (options.resumedSessionId) {
         try {
-          const resumed = await sendRequest<Record<string, unknown>>("thread/resume", {
+          const resumed = await sendWithApprovalFallback<Record<string, unknown>>("thread/resume", (policy) => ({
             threadId: options.resumedSessionId,
             cwd: options.cwd,
-            approvalPolicy,
+            approvalPolicy: policy,
             sandbox: sandboxMode,
             ...(resolvedModel ? { model: resolvedModel } : {}),
-          });
+          }));
           if (resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string") {
             threadResult = resumed;
             actuallyResumed = true;
@@ -992,12 +1373,12 @@ export function driveCodexAppServerProcess(
           actuallyResumed = false;
           options.onWarning?.("[mangosteen] ⚠️ Codex 原生会话已失效，已自动切换为完整交接上下文重建会话\n");
         }
-        threadResult = await sendRequest<Record<string, unknown>>("thread/start", {
+        threadResult = await sendWithApprovalFallback<Record<string, unknown>>("thread/start", (policy) => ({
           cwd: options.cwd,
-          approvalPolicy,
+          approvalPolicy: policy,
           sandbox: sandboxMode,
           ...(resolvedModel ? { model: resolvedModel } : {}),
-        });
+        }));
       }
 
       const threadObj = (threadResult?.thread && typeof threadResult.thread === "object"
@@ -1010,8 +1391,10 @@ export function driveCodexAppServerProcess(
       threadId = resolvedThreadId;
       options.onSessionId?.(threadId);
 
+      const approvalDisplay =
+        typeof effectiveApprovalPolicy === "string" ? effectiveApprovalPolicy : "granular(mcp_elicitations)";
       options.onDisplayText?.(
-        `⚡ Codex App-Server 引擎已就绪 (model: ${resolvedModel ?? "default"}, thread: ${threadId}, sandbox: ${sandboxPolicy.type === "externalSandbox" ? "mangosteen" : sandboxMode}, approval: ${approvalPolicy})\n`,
+        `⚡ Codex App-Server 引擎已就绪 (model: ${resolvedModel ?? "default"}, thread: ${threadId}, sandbox: ${sandboxPolicy.type === "externalSandbox" ? "mangosteen" : sandboxMode}, approval: ${approvalDisplay})\n`,
       );
 
       turnDispatched = true;
@@ -1024,15 +1407,15 @@ export function driveCodexAppServerProcess(
         if (!imgPath || !fs.existsSync(imgPath)) continue;
         turnInput.push({ type: "localImage", path: imgPath });
       }
-      const turnRes = await sendRequest<Record<string, unknown>>("turn/start", {
+      const turnRes = await sendWithApprovalFallback<Record<string, unknown>>("turn/start", (policy) => ({
         threadId,
         cwd: options.cwd,
-        approvalPolicy,
+        approvalPolicy: policy,
         sandboxPolicy,
         ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
         input: turnInput,
-      });
+      }));
       const startedTurnObj = (turnRes?.turn && typeof turnRes.turn === "object"
         ? turnRes.turn
         : {}) as Record<string, unknown>;

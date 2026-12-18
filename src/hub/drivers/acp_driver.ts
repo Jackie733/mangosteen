@@ -3,11 +3,18 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import {
+  formatElicitationAnswerPrompt,
+  formatElicitationAnswerSummary,
+  parseRecommendedLabel,
+} from "../../core/elicitation.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   REASONING_EFFORTS,
   type ApprovalKind,
+  type ElicitationField,
+  type ElicitationOption,
   type ElicitationResponsePayload,
   type ReasoningEffort,
   type RunTokenUsage,
@@ -20,7 +27,7 @@ import {
   type CustomAcpAgentConfig,
 } from "../acp_config.ts";
 import type { RunApprovalHandler } from "../approval_policy.ts";
-import type { ElicitationRequestInput } from "../elicitation_broker.ts";
+import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
 import { buildHarnessIsolationArgs } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import {
@@ -73,6 +80,10 @@ export interface AcpSessionOptions {
   onWarning?: (line: string) => void;
   onApprovalRequest: RunApprovalHandler;
   onElicitationRequest?: (req: ElicitationRequestInput) => Promise<ElicitationResponsePayload>;
+  onCancelElicitation?: (
+    elicitationId: string,
+    source?: Exclude<ElicitationResolveSource, "human">,
+  ) => void;
 }
 
 export interface AcpHandle {
@@ -90,6 +101,7 @@ interface PendingRpc {
 interface ActiveToolState {
   callId: string;
   toolName: string;
+  rawName?: string;
   category: ReturnType<typeof classifyToolName>;
   summary: string;
   startedAt: number;
@@ -98,6 +110,103 @@ interface ActiveToolState {
   command?: string;
   mgsCommand?: string;
   ended: boolean;
+  answeredSynthetically?: boolean;
+  syntheticAnswerSummary?: string;
+}
+
+const AGY_ASK_QUESTION_DEBOUNCE_MS = 200;
+const AGY_ASK_QUESTION_NAME_RE = /^(?:run\s+)?ask_question$/i;
+
+function isAgyAskQuestionTool(rawName: string | undefined, title: string): boolean {
+  const n = (rawName ?? "").trim();
+  const t = title.trim();
+  return AGY_ASK_QUESTION_NAME_RE.test(n) || AGY_ASK_QUESTION_NAME_RE.test(t);
+}
+
+/**
+ * 将 AGY `ask_question` 工具入参（`{ questions: [{ question, options, is_multi_select }] }`）
+ * 解析为标准 `ElicitationField[]`，自动提取 `(Recommended)` 推荐标记并附带内联自定义回答字段。
+ */
+export function parseAgyAskQuestionFields(rawInput: unknown): ElicitationField[] | null {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
+  const rec = rawInput as Record<string, unknown>;
+  let rawQuestions = rec.questions;
+  if (typeof rawQuestions === "string") {
+    try {
+      rawQuestions = JSON.parse(rawQuestions);
+    } catch {
+      return null;
+    }
+  }
+  if (!Array.isArray(rawQuestions) || rawQuestions.length === 0) return null;
+
+  const fields: ElicitationField[] = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const item = rawQuestions[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const qRec = item as Record<string, unknown>;
+    const questionText = typeof qRec.question === "string" ? qRec.question.trim() : "";
+    if (!questionText) continue;
+    const header = typeof qRec.header === "string" && qRec.header.trim() ? qRec.header.trim() : undefined;
+    const isMulti = qRec.is_multi_select === true || qRec.isMultiSelect === true;
+    const key = `q_${fields.length + 1}`;
+    const customFieldKey = `${key}_custom`;
+    const rawOpts = Array.isArray(qRec.options) ? qRec.options : [];
+    const options: ElicitationOption[] = [];
+    for (const rawOpt of rawOpts) {
+      if (typeof rawOpt === "string" && rawOpt.trim()) {
+        const parsed = parseRecommendedLabel(rawOpt);
+        options.push({
+          value: rawOpt,
+          label: parsed.label || rawOpt.trim(),
+          ...(parsed.recommended ? { recommended: true } : {}),
+        });
+      } else if (rawOpt && typeof rawOpt === "object" && !Array.isArray(rawOpt)) {
+        const oRec = rawOpt as Record<string, unknown>;
+        const rawVal =
+          typeof oRec.value === "string"
+            ? oRec.value
+            : typeof oRec.label === "string"
+              ? oRec.label
+              : "";
+        if (!rawVal.trim()) continue;
+        const rawLabel = typeof oRec.label === "string" && oRec.label.trim() ? oRec.label.trim() : rawVal;
+        const parsed = parseRecommendedLabel(rawLabel);
+        const description =
+          typeof oRec.description === "string" && oRec.description.trim() ? oRec.description.trim() : undefined;
+        options.push({
+          value: rawVal,
+          label: parsed.label || rawVal.trim(),
+          ...(description ? { description } : {}),
+          ...(parsed.recommended ? { recommended: true } : {}),
+        });
+      }
+    }
+
+    if (options.length > 0) {
+      fields.push({
+        key,
+        kind: isMulti ? "multi_select" : "single_select",
+        ...(header ? { header } : {}),
+        title: questionText,
+        required: true,
+        options,
+        customFieldKey,
+        customPlaceholder: "输入其他自定义回答…",
+        customReplacesSelection: true,
+      });
+    } else {
+      fields.push({
+        key,
+        kind: "text",
+        ...(header ? { header } : {}),
+        title: questionText,
+        required: true,
+      });
+    }
+  }
+
+  return fields.length > 0 ? fields : null;
 }
 
 type ToolPermissionClass = "write" | "execute" | "other";
@@ -375,6 +484,160 @@ export function driveAcpProcess(
   const pending = new Map<number, PendingRpc>();
   const activeTools = new Map<string, ActiveToolState>();
   const emittedImageDigests = new Set<string>();
+  interface SyntheticTimerEntry {
+    timer: ReturnType<typeof setTimeout>;
+    message: string;
+    fieldTitles: string[];
+  }
+  interface ActiveSyntheticQuestionState {
+    callId: string;
+    message: string;
+    fieldTitles: string[];
+    elicitationId?: string;
+    invalidated: boolean;
+    invalidateReason?: "server_resolved" | "superseded_by_steer" | "run_cleanup";
+  }
+  const syntheticTimers = new Map<string, SyntheticTimerEntry>();
+  const triggeredSyntheticCallIds = new Set<string>();
+  const nativeElicitationCallIds = new Set<string>();
+  const activeSyntheticQuestions = new Map<string, ActiveSyntheticQuestionState>();
+
+  const clearSyntheticTimers = (targetCallId?: string) => {
+    if (targetCallId) {
+      const entry = syntheticTimers.get(targetCallId);
+      if (entry) {
+        clearTimeout(entry.timer);
+        syntheticTimers.delete(targetCallId);
+      }
+      return;
+    }
+    for (const entry of syntheticTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    syntheticTimers.clear();
+  };
+
+  const invalidateSyntheticQuestion = (
+    callId: string,
+    reason: "server_resolved" | "superseded_by_steer" | "run_cleanup",
+  ) => {
+    const state = activeSyntheticQuestions.get(callId);
+    if (!state) return;
+    state.invalidated = true;
+    state.invalidateReason = reason;
+    activeSyntheticQuestions.delete(callId);
+    if (state.elicitationId) {
+      options.onCancelElicitation?.(state.elicitationId, reason);
+    }
+  };
+
+  const invalidateAllSyntheticQuestions = (
+    reason: "server_resolved" | "superseded_by_steer" | "run_cleanup",
+  ) => {
+    for (const callId of [...activeSyntheticQuestions.keys()]) {
+      invalidateSyntheticQuestion(callId, reason);
+    }
+  };
+
+  const scheduleSyntheticAskQuestion = (callId: string, rawInput: unknown) => {
+    if (
+      closed ||
+      cancelled ||
+      runFinished ||
+      steerCancelInFlight ||
+      !options.onElicitationRequest ||
+      nativeElicitationCallIds.has(callId) ||
+      triggeredSyntheticCallIds.has(callId) ||
+      syntheticTimers.has(callId)
+    ) {
+      return;
+    }
+    const fields = parseAgyAskQuestionFields(rawInput);
+    if (!fields) return;
+    const message =
+      fields.length === 1 ? fields[0]!.title : `模型有 ${fields.length} 个问题需要你确认`;
+    const fieldTitles = fields.map((f) => f.title.trim().toLowerCase()).filter(Boolean);
+
+    const timer = setTimeout(() => {
+      syntheticTimers.delete(callId);
+      if (
+        closed ||
+        cancelled ||
+        runFinished ||
+        steerCancelInFlight ||
+        nativeElicitationCallIds.has(callId) ||
+        triggeredSyntheticCallIds.has(callId)
+      ) {
+        return;
+      }
+      const tool = activeTools.get(callId);
+      if (tool?.ended) return;
+
+      triggeredSyntheticCallIds.add(callId);
+      const state: ActiveSyntheticQuestionState = {
+        callId,
+        message,
+        fieldTitles,
+        invalidated: false,
+      };
+      activeSyntheticQuestions.set(callId, state);
+      flushBuffers();
+
+      void options
+        .onElicitationRequest!({
+          toolCallId: callId,
+          mode: "form",
+          source: "acp_tool_question",
+          message,
+          fields,
+          onCreated: (eid) => {
+            state.elicitationId = eid;
+            if (state.invalidated) {
+              options.onCancelElicitation?.(eid, state.invalidateReason ?? "server_resolved");
+            }
+          },
+        })
+        .then((response) => {
+          if (activeSyntheticQuestions.get(callId) === state) {
+            activeSyntheticQuestions.delete(callId);
+          }
+          const currentTool = activeTools.get(callId);
+          if (
+            closed ||
+            cancelled ||
+            runFinished ||
+            state.invalidated ||
+            currentTool?.ended ||
+            nativeElicitationCallIds.has(callId)
+          ) {
+            return;
+          }
+
+          const summary = formatElicitationAnswerSummary(fields, response);
+          if (currentTool) {
+            currentTool.answeredSynthetically = true;
+            currentTool.syntheticAnswerSummary = summary;
+          }
+          const promptText = formatElicitationAnswerPrompt(fields, response);
+          pendingSteers.push({ steerId: `elicitation-${callId}`, text: promptText });
+          if (!steerCancelInFlight && promptActive && sessionId) {
+            steerCancelInFlight = true;
+            writeJsonLine({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId },
+            });
+          }
+        })
+        .catch(() => {
+          if (activeSyntheticQuestions.get(callId) === state) {
+            activeSyntheticQuestions.delete(callId);
+          }
+        });
+    }, AGY_ASK_QUESTION_DEBOUNCE_MS);
+    timer.unref?.();
+    syntheticTimers.set(callId, { timer, message, fieldTitles });
+  };
 
   const emitContentImages = (content: unknown) => {
     const images = extractAcpContentImages(content);
@@ -510,11 +773,58 @@ export function driveAcpProcess(
       return;
     }
 
+    // 原生 ACP `elicitation/create` 优先级最高：精准取代匹配的 synthetic 计时器或已注册提问，
+    // 保留其他无关工具调用的计时器与状态不受影响。
+    if (toolCallId) {
+      nativeElicitationCallIds.add(toolCallId);
+      clearSyntheticTimers(toolCallId);
+      invalidateSyntheticQuestion(toolCallId, "server_resolved");
+    } else {
+      const normalizedMsg = message.trim().toLowerCase();
+      const candidateTitles = new Set<string>();
+      const rawProps = requestedSchema.properties;
+      if (rawProps && typeof rawProps === "object" && !Array.isArray(rawProps)) {
+        for (const prop of Object.values(rawProps as Record<string, unknown>)) {
+          if (prop && typeof prop === "object" && !Array.isArray(prop)) {
+            const title = (prop as Record<string, unknown>).title;
+            if (typeof title === "string" && title.trim()) {
+              candidateTitles.add(title.trim().toLowerCase());
+            }
+          }
+        }
+      }
+      const matchesMeta = (meta: { message: string; fieldTitles: string[] }) => {
+        if (normalizedMsg && meta.message.trim().toLowerCase() === normalizedMsg) return true;
+        return meta.fieldTitles.some((t) => candidateTitles.has(t) || (normalizedMsg && t === normalizedMsg));
+      };
+      const matchedIds = new Set<string>();
+      for (const [cid, entry] of syntheticTimers.entries()) {
+        if (matchesMeta(entry)) matchedIds.add(cid);
+      }
+      for (const [cid, state] of activeSyntheticQuestions.entries()) {
+        if (matchesMeta(state)) matchedIds.add(cid);
+      }
+      // 若协议未携带 toolCallId 且文案未精确匹配，仅在当前恰好只有 1 个未结束的 synthetic 提问时取代它。
+      if (matchedIds.size === 0) {
+        const allIds = new Set<string>([...syntheticTimers.keys(), ...activeSyntheticQuestions.keys()]);
+        if (allIds.size === 1) {
+          for (const cid of allIds) matchedIds.add(cid);
+        }
+      }
+      for (const cid of matchedIds) {
+        nativeElicitationCallIds.add(cid);
+        clearSyntheticTimers(cid);
+        invalidateSyntheticQuestion(cid, "server_resolved");
+      }
+    }
+
     flushBuffers();
     let response: ElicitationResponsePayload;
     try {
       response = await options.onElicitationRequest({
         ...(toolCallId ? { toolCallId } : {}),
+        mode: "form",
+        source: "acp_elicitation",
         message,
         requestedSchema,
       });
@@ -578,13 +888,14 @@ export function driveAcpProcess(
           : `acp-tool-${turnIndex}-${activeTools.size + 1}`;
       if (activeTools.has(callId)) return;
       const rawTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : "";
+      const rawName = typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined;
       const toolKind = typeof update.kind === "string" ? update.kind : "";
-      const toolName = rawTitle || toolKind || "tool";
+      const toolName = rawTitle || rawName || toolKind || "tool";
       // 仅过滤工具前简短过渡旁白；实质性正文与交互提问工具前的输出保留在正式答复中。
-      replyTracker.onToolCall(toolName);
-      const rawInput = update.rawInput;
-      const summary = summarizeToolInput(rawInput) || rawTitle;
-      const category = classifyToolName(toolKind || toolName, rawInput);
+      replyTracker.onToolCall(rawName || toolName);
+      const rawInput = update.rawInput !== undefined ? update.rawInput : update.args;
+      const summary = summarizeToolInput(rawInput) || rawTitle || rawName || "";
+      const category = classifyToolName(toolKind || rawName || toolName, rawInput);
       const mgsCommand = extractMgsCommand(toolName, rawInput);
       const files = Array.from(
         new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
@@ -594,6 +905,7 @@ export function driveAcpProcess(
       activeTools.set(callId, {
         callId,
         toolName,
+        ...(rawName ? { rawName } : {}),
         category,
         summary,
         startedAt: Date.now(),
@@ -616,6 +928,10 @@ export function driveAcpProcess(
         ...(files.length > 0 ? { filesTouched: files } : {}),
         ...(mgsCommand ? { mgsCommand } : {}),
       });
+      const initialStatus = typeof update.status === "string" ? update.status.toLowerCase() : "";
+      if (initialStatus === "pending" && isAgyAskQuestionTool(rawName, toolName)) {
+        scheduleSyntheticAskQuestion(callId, rawInput);
+      }
       return;
     }
 
@@ -629,12 +945,13 @@ export function driveAcpProcess(
       if (!existing && callId) {
         flushBuffers();
         const rawTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : "";
+        const rawName = typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined;
         const toolKind = typeof update.kind === "string" ? update.kind : "";
-        const toolName = rawTitle || toolKind || "tool";
-        replyTracker.onToolCall(toolName);
-        const rawInput = update.rawInput;
-        const summary = summarizeToolInput(rawInput) || rawTitle;
-        const category = classifyToolName(toolKind || toolName, rawInput);
+        const toolName = rawTitle || rawName || toolKind || "tool";
+        replyTracker.onToolCall(rawName || toolName);
+        const rawInput = update.rawInput !== undefined ? update.rawInput : update.args;
+        const summary = summarizeToolInput(rawInput) || rawTitle || rawName || "";
+        const category = classifyToolName(toolKind || rawName || toolName, rawInput);
         const mgsCommand = extractMgsCommand(toolName, rawInput);
         const files = Array.from(
           new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
@@ -644,6 +961,7 @@ export function driveAcpProcess(
         const created: ActiveToolState = {
           callId,
           toolName,
+          ...(rawName ? { rawName } : {}),
           category,
           summary,
           startedAt: Date.now(),
@@ -669,20 +987,39 @@ export function driveAcpProcess(
       }
 
       const targetTool = callId ? activeTools.get(callId) : undefined;
+      if (targetTool && !targetTool.ended) {
+        const rawName =
+          (typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined) ??
+          targetTool.rawName;
+        if (rawName && !targetTool.rawName) targetTool.rawName = rawName;
+        const effectiveRawInput =
+          update.rawInput !== undefined ? update.rawInput : update.args !== undefined ? update.args : targetTool.rawInput;
+        if (effectiveRawInput !== undefined && targetTool.rawInput === undefined) {
+          targetTool.rawInput = effectiveRawInput;
+        }
+        if (status === "pending" && isAgyAskQuestionTool(rawName, targetTool.toolName)) {
+          scheduleSyntheticAskQuestion(callId, effectiveRawInput);
+        }
+      }
       if (isTerminal && targetTool && !targetTool.ended) {
+        clearSyntheticTimers(callId);
+        invalidateSyntheticQuestion(callId, "server_resolved");
         targetTool.ended = true;
         const rawOut =
-          update.rawOutput !== undefined
-            ? update.rawOutput
-            : Array.isArray(update.content) && update.content.length > 0
-              ? extractAcpContentText(update.content)
-              : undefined;
+          targetTool.answeredSynthetically && targetTool.syntheticAnswerSummary
+            ? targetTool.syntheticAnswerSummary
+            : update.rawOutput !== undefined
+              ? update.rawOutput
+              : Array.isArray(update.content) && update.content.length > 0
+                ? extractAcpContentText(update.content)
+                : undefined;
         const boundedOut = formatToolOutputBounded(rawOut);
         const parsedExitCode = targetTool.category === "bash" ? parseAcpCommandExitCode(rawOut) : undefined;
-        const isError =
-          status === "failed" ||
-          status === "cancelled" ||
-          (parsedExitCode !== undefined && parsedExitCode !== 0);
+        const isError = targetTool.answeredSynthetically
+          ? false
+          : status === "failed" ||
+            status === "cancelled" ||
+            (parsedExitCode !== undefined && parsedExitCode !== 0);
         const files = Array.from(
           new Set([...targetTool.files, ...extractLocations(update.locations)]),
         ).slice(0, 24);
@@ -858,6 +1195,8 @@ export function driveAcpProcess(
   child.once("error", onChildError);
 
   const cleanupChild = () => {
+    clearSyntheticTimers();
+    invalidateAllSyntheticQuestions("run_cleanup");
     closed = true;
     runFinished = true;
     promptActive = false;
@@ -1215,8 +1554,10 @@ export function driveAcpProcess(
               toolName: tool.toolName,
               category: tool.category,
               summary: tool.summary,
-              output: "cancelled_for_steer",
-              isError: true,
+              output: tool.answeredSynthetically && tool.syntheticAnswerSummary
+                ? tool.syntheticAnswerSummary
+                : "cancelled_for_steer",
+              ...(tool.answeredSynthetically ? {} : { isError: true }),
               durationMs: Math.max(0, nowTs - tool.startedAt),
               ...(tool.files.length > 0 ? { filesTouched: tool.files } : {}),
               ...(tool.mgsCommand ? { mgsCommand: tool.mgsCommand } : {}),
@@ -1274,6 +1615,8 @@ export function driveAcpProcess(
         if (currentRoundReply) {
           completedRoundReplies.push(currentRoundReply);
         }
+        clearSyntheticTimers();
+        invalidateAllSyntheticQuestions("server_resolved");
         runFinished = true;
         break;
       }
@@ -1320,6 +1663,15 @@ export function driveAcpProcess(
     if (!promptActive && !steerCancelInFlight) {
       return { accepted: false, mode: "cancel_and_continue", reason: "turn_completed" };
     }
+    clearSyntheticTimers();
+    for (const [cid, superseded] of [...activeSyntheticQuestions.entries()]) {
+      const tool = activeTools.get(cid);
+      if (tool && !tool.ended) {
+        tool.answeredSynthetically = true;
+        tool.syntheticAnswerSummary = `已通过直接输入回复：${input.text.trim().slice(0, 200)}`;
+      }
+      invalidateSyntheticQuestion(superseded.callId, "superseded_by_steer");
+    }
     pendingSteers.push({ steerId: input.steerId, text: input.text });
     if (!steerCancelInFlight && promptActive) {
       steerCancelInFlight = true;
@@ -1340,6 +1692,8 @@ export function driveAcpProcess(
     done: runProtocol(),
     steer,
     cancel: () => {
+      clearSyntheticTimers();
+      invalidateAllSyntheticQuestions("run_cleanup");
       cancelled = true;
       runFinished = true;
       promptActive = false;
@@ -1526,5 +1880,6 @@ function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOptions {
     onWarning: options.onWarning,
     onApprovalRequest: options.onApprovalRequest,
     ...(options.onElicitationRequest ? { onElicitationRequest: options.onElicitationRequest } : {}),
+    ...(options.onCancelElicitation ? { onCancelElicitation: options.onCancelElicitation } : {}),
   };
 }

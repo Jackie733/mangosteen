@@ -26,7 +26,7 @@ import {
   DialogTitle,
 } from "../ui/dialog.tsx";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
-import { ElicitationCard } from "./ComposerDock.tsx";
+import { ElicitationCard } from "./ElicitationCard.tsx";
 
 export type AttentionQueueTaskInput = TaskSummary & {
   projectId?: string | null;
@@ -104,7 +104,7 @@ export function buildAttentionQueueItems(
         projectName: task.projectName,
         workspaceKind: task.workspaceKind,
         title: task.title,
-        subtitle: task.attentionReason ?? "",
+        subtitle: task.attentionReason ?? (task.hasPendingQuestions ? "模型有待回答的问题" : ""),
         task,
       });
     } else if (task.derivedStatus === "checks_failed") {

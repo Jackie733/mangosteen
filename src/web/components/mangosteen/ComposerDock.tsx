@@ -1,10 +1,9 @@
-import { useId, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   ClipboardType,
   CornerDownRight,
   FileCode2,
-  HelpCircle,
   ListPlus,
   Quote,
   Sparkles,
@@ -13,24 +12,32 @@ import {
 } from "lucide-react";
 import type {
   AttachmentMeta,
+  ElicitationField,
   PendingElicitationItem,
   QueuedTurn,
   TaskFileMention,
 } from "../../../core/types.ts";
 import { api, stagedAttachmentUrl } from "../../api.ts";
 import { cn } from "../../lib/utils.ts";
-import { invalidateProjectTasks, pruneResolvedElicitationFromCache, qk, queryClient } from "../../queries.ts";
+import { invalidateProjectTasks } from "../../queries.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { ComposerHeader } from "../ui/composer.tsx";
-import { Input } from "../ui/input.tsx";
-import { Label } from "../ui/label.tsx";
 import type { PasteBlockDraft, PlanQuoteDraft } from "../../stores/draftStore.ts";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
+import {
+  AsyncQuestionsCard,
+  dispatchFocusElicitationCard,
+  ElicitationCard,
+  FOCUS_ELICITATION_EVENT,
+  pruneElicitationCardDrafts,
+  type FocusElicitationDetail,
+} from "./ElicitationCard.tsx";
+
+export { ElicitationCard };
 
 function PasteBlockCard({
   block,
@@ -169,113 +176,14 @@ function PlanQuoteCard({
   );
 }
 
-export function ElicitationCard({
-  item,
-  projectId,
-}: {
-  item: PendingElicitationItem;
-  projectId: string | null;
-}) {
-  const idPrefix = useId();
-  const showToast = useUiStore((s) => s.showToast);
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const init: Record<string, string> = {};
-    for (const f of item.fields) {
-      if (f.defaultValue !== undefined) init[f.key] = String(f.defaultValue);
-      else if (f.options?.[0]) init[f.key] = f.options[0].value;
-      else init[f.key] = "";
-    }
-    return init;
-  });
-  const [busyAction, setBusyAction] = useState<"accept" | "decline" | null>(null);
-
-  const submit = async (action: "accept" | "decline") => {
-    setBusyAction(action);
-    try {
-      await api.resolveElicitation(
-        item.runId,
-        item.elicitationId,
-        action === "accept" ? { action: "accept", content: values } : { action: "decline" },
-        projectId,
-      );
-      useStreamStore.getState().handleElicitationResolved(item.elicitationId);
-      pruneResolvedElicitationFromCache(item.elicitationId);
-      void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
-      void queryClient.invalidateQueries({ queryKey: qk.hub });
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "提交回复失败", "error");
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  return (
-    <Alert variant="info" data-testid={`elicitation-card-${item.elicitationId}`} className="min-w-0 overflow-hidden text-xs">
-      <HelpCircle aria-hidden="true" />
-      <AlertTitle className="break-words">{item.message || "需要确认"}</AlertTitle>
-      <AlertDescription className="min-w-0 gap-3 text-foreground">
-        {item.fields.map((field) => {
-          const inputId = `${idPrefix}-${field.key}`;
-          return (
-            <div key={field.key} className="flex min-w-0 flex-col gap-1">
-              <Label htmlFor={field.options?.length ? undefined : inputId} className="break-words text-xs text-foreground">
-                {field.title}
-              </Label>
-              {field.options && field.options.length > 0 ? (
-                <div className="flex flex-wrap gap-2">
-                  {field.options.map((opt) => (
-                    <Button
-                      key={opt.value}
-                      type="button"
-                      size="xs"
-                      aria-pressed={values[field.key] === opt.value}
-                      variant={values[field.key] === opt.value ? "default" : "outline"}
-                      onClick={() => setValues((prev) => ({ ...prev, [field.key]: opt.value }))}
-                    >
-                      {opt.label}
-                    </Button>
-                  ))}
-                </div>
-              ) : (
-                <Input
-                  id={inputId}
-                  size="sm"
-                  value={values[field.key] ?? ""}
-                  onChange={(e) => setValues((prev) => ({ ...prev, [field.key]: e.target.value }))}
-                />
-              )}
-            </div>
-          );
-        })}
-        <div className="flex gap-2">
-          <Button
-            size="xs"
-            disabled={busyAction !== null}
-            loading={busyAction === "accept"}
-            onClick={() => void submit("accept")}
-          >
-            确认并继续
-          </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            disabled={busyAction !== null}
-            loading={busyAction === "decline"}
-            onClick={() => void submit("decline")}
-          >
-            跳过
-          </Button>
-        </div>
-      </AlertDescription>
-    </Alert>
-  );
-}
-
 export function ComposerDock({
   projectId,
   taskId,
   activeRunAction = null,
   pendingElicitations,
+  asyncQuestions = null,
+  onSubmitAsyncQuestions,
+  onDismissAsyncQuestions,
   queuedTurns,
   attachments,
   mentions,
@@ -292,6 +200,9 @@ export function ComposerDock({
   taskId: string | null;
   activeRunAction?: string | null;
   pendingElicitations: PendingElicitationItem[];
+  asyncQuestions?: { messageId: string; fields: ElicitationField[] } | null;
+  onSubmitAsyncQuestions?: (formattedPrompt: string) => Promise<void>;
+  onDismissAsyncQuestions?: () => void;
   queuedTurns: QueuedTurn[];
   attachments: AttachmentMeta[];
   mentions: TaskFileMention[];
@@ -305,11 +216,74 @@ export function ComposerDock({
   onRemovePasteBlock?: (id: string) => void;
 }) {
   const showToast = useUiStore((s) => s.showToast);
+  const allStreamElicitations = useStreamStore((s) => s.pendingElicitations);
   const [expandedQuoteIds, setExpandedQuoteIds] = useState<ReadonlySet<string>>(new Set());
   const [expandedPasteIds, setExpandedPasteIds] = useState<ReadonlySet<string>>(new Set());
+  const [activeElicitationId, setActiveElicitationId] = useState<string | null>(null);
+  const pendingFocusCardIdRef = useRef<string | null>(null);
+
+  const resolvedElicitationIdx = (() => {
+    if (pendingElicitations.length === 0) return 0;
+    if (activeElicitationId) {
+      const idx = pendingElicitations.findIndex((item) => item.elicitationId === activeElicitationId);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  })();
+
+  useEffect(() => {
+    if (pendingElicitations.length === 0) {
+      if (activeElicitationId !== null) setActiveElicitationId(null);
+      return;
+    }
+    if (!activeElicitationId || !pendingElicitations.some((item) => item.elicitationId === activeElicitationId)) {
+      setActiveElicitationId(pendingElicitations[0]!.elicitationId);
+    }
+  }, [activeElicitationId, pendingElicitations]);
+
+  useEffect(() => {
+    const activeIds = new Set<string>([
+      ...pendingElicitations.map((item) => item.elicitationId),
+      ...allStreamElicitations.map((item) => item.elicitationId),
+    ]);
+    pruneElicitationCardDrafts(activeIds);
+  }, [pendingElicitations, allStreamElicitations]);
+
+  const activeElicitation =
+    pendingElicitations.length > 0 ? pendingElicitations[resolvedElicitationIdx]! : null;
+
+  useEffect(() => {
+    const onFocusReq = (ev: Event) => {
+      const detail = (ev as CustomEvent<FocusElicitationDetail | undefined>).detail;
+      if (!detail || pendingElicitations.length === 0) return;
+      let matchedIdx = -1;
+      if (detail.targetId) {
+        matchedIdx = pendingElicitations.findIndex((item) => item.elicitationId === detail.targetId);
+      } else if (detail.toolCallId) {
+        matchedIdx = pendingElicitations.findIndex((item) => item.toolCallId === detail.toolCallId);
+      }
+      if (matchedIdx < 0) return;
+      const matched = pendingElicitations[matchedIdx]!;
+      if (matched.elicitationId !== activeElicitation?.elicitationId) {
+        pendingFocusCardIdRef.current = matched.elicitationId;
+        setActiveElicitationId(matched.elicitationId);
+      }
+    };
+    window.addEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);
+    return () => window.removeEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);
+  }, [pendingElicitations, activeElicitation?.elicitationId]);
+
+  useEffect(() => {
+    const targetId = pendingFocusCardIdRef.current;
+    if (targetId && activeElicitation?.elicitationId === targetId) {
+      pendingFocusCardIdRef.current = null;
+      dispatchFocusElicitationCard({ targetId });
+    }
+  }, [activeElicitation?.elicitationId]);
 
   const hasContent =
-    pendingElicitations.length > 0 ||
+    Boolean(activeElicitation) ||
+    Boolean(asyncQuestions && onSubmitAsyncQuestions) ||
     queuedTurns.length > 0 ||
     attachments.length > 0 ||
     mentions.length > 0 ||
@@ -341,9 +315,37 @@ export function ComposerDock({
 
   return (
     <ComposerHeader data-testid="composer-dock" className="gap-2">
-      {pendingElicitations.map((item) => (
-        <ElicitationCard key={item.elicitationId} item={item} projectId={projectId} />
-      ))}
+      {activeElicitation ? (
+        <ElicitationCard
+          key={activeElicitation.elicitationId}
+          item={activeElicitation}
+          projectId={projectId}
+          pager={
+            pendingElicitations.length > 1
+              ? {
+                  index: resolvedElicitationIdx,
+                  total: pendingElicitations.length,
+                  onPrev: () => {
+                    const prevIdx = Math.max(0, resolvedElicitationIdx - 1);
+                    setActiveElicitationId(pendingElicitations[prevIdx]!.elicitationId);
+                  },
+                  onNext: () => {
+                    const nextIdx = Math.min(pendingElicitations.length - 1, resolvedElicitationIdx + 1);
+                    setActiveElicitationId(pendingElicitations[nextIdx]!.elicitationId);
+                  },
+                }
+              : undefined
+          }
+        />
+      ) : asyncQuestions && onSubmitAsyncQuestions ? (
+        <AsyncQuestionsCard
+          key={asyncQuestions.messageId}
+          messageId={asyncQuestions.messageId}
+          fields={asyncQuestions.fields}
+          onSubmitAnswer={onSubmitAsyncQuestions}
+          onDismiss={() => onDismissAsyncQuestions?.()}
+        />
+      ) : null}
 
       {queuedTurns.length > 0 && (
         <div

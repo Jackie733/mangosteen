@@ -1,7 +1,7 @@
 import type { TaskDeliveryState, TaskDiffStats } from "./git.ts";
 import type { ModelTarget } from "./project.ts";
 import type { ReviewReport } from "./review.ts";
-import type { AgentRunRecord, ProviderSessionCursor } from "./runs.ts";
+import type { AgentRunRecord, ElicitationField, ProviderSessionCursor } from "./runs.ts";
 import type { AttachmentMeta, SCHEMA_VERSION } from "./shared.ts";
 
 export const TASK_STATUSES = ["open", "closed"] as const;
@@ -175,6 +175,8 @@ export interface TaskMessage {
   checkpoint?: TaskMessageCheckpoint;
   reviewReport?: ReviewReport;
   checksSnapshot?: TaskChecksSnapshot;
+  /** Persisted structured follow-up questions emitted by non-blocking turns (e.g. Codex async `agentMessage.questions`). */
+  questions?: ElicitationField[];
 }
 
 export interface QueuedTurn {
@@ -268,6 +270,8 @@ export interface TaskIndexEntry {
   reviewVerdict: "pass" | "concern" | "block" | null;
   hasDelivery: boolean;
   attentionReason: string | null;
+  /** True when the open task's latest assistant message carries unanswered structured questions. */
+  hasPendingQuestions?: boolean;
   diffStats: TaskDiffStats;
   createdAt: number;
   updatedAt: number;

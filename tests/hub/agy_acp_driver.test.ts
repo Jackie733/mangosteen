@@ -68,6 +68,9 @@ const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n")
 let buf = "";
 let nextReqId = 1000;
 let pendingPerm: ((res: unknown) => void) | null = null;
+let pendingElicit: ((res: unknown) => void) | null = null;
+let activeCancelPrompt: { id: unknown; sid: string; callId: string } | null = null;
+let promptCallCount = 0;
 let currentModel = "gemini-4-neon";
 let currentEffort = "high";
 let currentMode = "default";
@@ -165,9 +168,43 @@ async function handleMessage(msg: Record<string, unknown>) {
     fn(msg.result);
     return;
   }
+  if (msg.id !== undefined && !msg.method && pendingElicit) {
+    const fn = pendingElicit;
+    pendingElicit = null;
+    fn(msg.result);
+    return;
+  }
 
   const method = String(msg.method || "");
   const params = (msg.params || {}) as Record<string, unknown>;
+  if (method === "session/cancel") {
+    record({ event: "session/cancel", sessionId: params.sessionId });
+    if (activeCancelPrompt) {
+      const { id, sid, callId } = activeCancelPrompt;
+      activeCancelPrompt = null;
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: callId,
+            name: "ask_question",
+            status: "failed",
+            kind: "other",
+            title: "Run ask_question",
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { stopReason: "cancelled" },
+      });
+    }
+    return;
+  }
   if (method === "initialize") {
     record({ event: "initialize" });
     send({
@@ -309,6 +346,284 @@ async function handleMessage(msg: Record<string, unknown>) {
       model: currentModel,
       effort: currentEffort,
     });
+
+    if (mode === "ask_question_bridge" || mode === "ask_question_steer") {
+      promptCallCount += 1;
+      if (promptCallCount === 1) {
+        const questions = [
+          {
+            is_multi_select: false,
+            question: "归档入口放哪里？",
+            options: ["(Recommended) 顶部按钮旁", "底部工具栏"],
+          },
+          {
+            is_multi_select: true,
+            question: "还要附带哪些优化？",
+            options: ["(Recommended) 隐藏空项目", "显示返回活跃按钮"],
+          },
+        ];
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "tc-ask-1",
+              name: "ask_question",
+              status: "in_progress",
+              kind: "other",
+              title: "Run ask_question",
+              rawInput: { questions },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "tc-ask-1",
+              name: "ask_question",
+              status: "pending",
+              kind: "other",
+              title: "Run ask_question",
+              rawInput: { questions },
+            },
+          },
+        });
+        activeCancelPrompt = { id: msg.id, sid, callId: "tc-ask-1" };
+        return;
+      }
+      record({ event: "ask_question_followup", promptText });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "FOLLOWUP_OK: " + promptText },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (mode === "ask_question_native") {
+      const questions = [
+        { is_multi_select: false, question: "选择协议？", options: ["(Recommended) ACP", "REST"] },
+      ];
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ask-native",
+            name: "ask_question",
+            status: "pending",
+            kind: "other",
+            title: "Run ask_question",
+            rawInput: { questions },
+          },
+        },
+      });
+      const elicitRes = await new Promise((resolve) => {
+        pendingElicit = resolve;
+        send({
+          jsonrpc: "2.0",
+          id: nextReqId++,
+          method: "elicitation/create",
+          params: {
+            toolCallId: "tc-ask-native",
+            mode: "form",
+            message: "选择协议？",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                proto: { type: "string", title: "选择协议？", enum: ["(Recommended) ACP", "REST"] },
+              },
+              required: ["proto"],
+            },
+          },
+        });
+      });
+      record({ event: "native_elicitation_result", elicitRes });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ask-native",
+            status: "completed",
+            rawOutput: JSON.stringify(elicitRes),
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "NATIVE_OK" },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (mode === "ask_question_late_native") {
+      // Tool 1 goes pending -> wait past 200ms debounce so synthetic fires -> Tool 2 starts pending ->
+      // late native elicitation/create arrives for Tool 1 -> must supersede Tool 1 synthetic WITHOUT clearing Tool 2 timer!
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ask-late-1",
+            name: "ask_question",
+            status: "pending",
+            kind: "other",
+            title: "Run ask_question",
+            rawInput: {
+              questions: [
+                { is_multi_select: false, question: "第一题协议？", options: ["ACP", "REST"] },
+              ],
+            },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 270));
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ask-other-2",
+            name: "ask_question",
+            status: "pending",
+            kind: "other",
+            title: "Run ask_question",
+            rawInput: {
+              questions: [
+                { is_multi_select: false, question: "第二题端口？", options: ["4318", "8080"] },
+              ],
+            },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const elicitRes = await new Promise((resolve) => {
+        pendingElicit = resolve;
+        send({
+          jsonrpc: "2.0",
+          id: nextReqId++,
+          method: "elicitation/create",
+          params: {
+            toolCallId: "tc-ask-late-1",
+            mode: "form",
+            message: "第一题原生确认？",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                proto: { type: "string", title: "第一题原生确认？", enum: ["ACP", "REST"] },
+              },
+              required: ["proto"],
+            },
+          },
+        });
+      });
+      record({ event: "late_native_result", elicitRes });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call_update", toolCallId: "tc-ask-late-1", status: "completed", rawOutput: "done" },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "tool_call_update", toolCallId: "tc-ask-other-2", status: "completed", rawOutput: "done" },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "LATE_NATIVE_OK" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (mode === "ask_question_tool_ended") {
+      // Tool goes pending -> synthetic card registers after 200ms -> tool completes on its own while prompt continues.
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ask-end-1",
+            name: "ask_question",
+            status: "pending",
+            kind: "other",
+            title: "Run ask_question",
+            rawInput: {
+              questions: [
+                { is_multi_select: false, question: "会自动结束的提问？", options: ["是", "否"] },
+              ],
+            },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 280));
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc-ask-end-1",
+            status: "completed",
+            rawOutput: "auto_completed_by_server",
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 200));
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: sid,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ENDED_TOOL_OK" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
 
     if (mode === "test_permissions") {
       const okPerm = await askPermission(sid, "perm-1", "bun test");
@@ -867,4 +1182,191 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       await executor.shutdownAll();
     }
   }, 20_000);
+
+  test("bridges AGY ask_question pending tool into ElicitationBroker with native-first debounce and steer supersede", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-agy-askq-");
+    const mockBin = path.join(binDir, "mock-agy");
+    const traceFile = path.join(binDir, "trace.jsonl");
+    writeMockAgyBinary(mockBin, traceFile);
+
+    await initProject(repo, {
+      name: "AgyAskQuestionRepo",
+      automation: { autoCheck: false, autoHeal: false },
+      checks: { commands: [] },
+    });
+
+    const executor = new HubExecutor({ initialHarnesses: [makeAgyHarness(mockBin)] });
+    try {
+      // Case 1: AGY v1.6.0 ask_question pending without elicitation/create -> bridged to ElicitationBroker -> cancel+continue on same session.
+      const task1 = await createTask(repo, { title: "AGY ask_question bridge" });
+      await createTaskWorktree(repo, task1.id);
+      process.env.MOCK_AGY_MODE = "ask_question_bridge";
+      await executor.dispatchTaskTurn(repo, task1.id, {
+        text: "refactor sidebar",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+
+      const deadline1 = Date.now() + 8_000;
+      let pendingItem = executor.listPendingElicitations(repo)[0];
+      while (!pendingItem && Date.now() < deadline1) {
+        await new Promise((r) => setTimeout(r, 40));
+        pendingItem = executor.listPendingElicitations(repo)[0];
+      }
+      expect(pendingItem).toBeDefined();
+      expect(pendingItem!.source).toBe("acp_tool_question");
+      expect(pendingItem!.fields).toHaveLength(2);
+      expect(pendingItem!.fields[0]!.kind).toBe("single_select");
+      expect(pendingItem!.fields[0]!.options?.[0]).toEqual({
+        value: "(Recommended) 顶部按钮旁",
+        label: "顶部按钮旁",
+        recommended: true,
+      });
+      expect(pendingItem!.fields[1]!.kind).toBe("multi_select");
+
+      executor.resolveElicitation(pendingItem!.runId, pendingItem!.elicitationId, {
+        action: "accept",
+        content: {
+          q_1: "(Recommended) 顶部按钮旁",
+          q_2: ["(Recommended) 隐藏空项目", "显示返回活跃按钮"],
+          q_2_custom: "顺便加快捷键提示",
+        },
+      });
+      await waitForIdle(executor, repo, task1.id);
+
+      const state1 = getTask(repo, task1.id).state;
+      expect(state1.runs[0]?.status).toBe("succeeded");
+      const reply1 = state1.messages.find((m) => m.role === "assistant")?.text ?? "";
+      expect(reply1).toContain("FOLLOWUP_OK:");
+      expect(reply1).toContain("顶部按钮旁");
+      expect(reply1).toContain("顺便加快捷键提示");
+
+      // The cancelled ask_question tool step must be recorded as done (not error) with Q&A summary.
+      const trace1 = executor.readRunTrace(repo, task1.id, state1.runs[0]!.id);
+      const askEnd = trace1.events.find((e) => e.type === "tool.end" && e.callId === "tc-ask-1");
+      expect(askEnd?.type).toBe("tool.end");
+      if (askEnd?.type === "tool.end") {
+        expect(askEnd.isError).toBeUndefined();
+        expect(askEnd.output).toContain("顶部按钮旁");
+      }
+
+      // Case 2: Native elicitation/create arriving within debounce supersedes synthetic bridge (exactly 1 elicitation).
+      const task2 = await createTask(repo, { title: "AGY native elicitation first" });
+      await createTaskWorktree(repo, task2.id);
+      process.env.MOCK_AGY_MODE = "ask_question_native";
+      await executor.dispatchTaskTurn(repo, task2.id, {
+        text: "pick protocol",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+
+      const deadline2 = Date.now() + 8_000;
+      let nativeItem = executor.listPendingElicitations(repo)[0];
+      while (!nativeItem && Date.now() < deadline2) {
+        await new Promise((r) => setTimeout(r, 30));
+        nativeItem = executor.listPendingElicitations(repo)[0];
+      }
+      // Wait beyond 200ms debounce to confirm synthetic bridge did NOT fire a duplicate.
+      await new Promise((r) => setTimeout(r, 280));
+      expect(executor.listPendingElicitations(repo)).toHaveLength(1);
+      expect(nativeItem!.source).toBe("acp_elicitation");
+      expect(nativeItem!.fields[0]!.options?.[0]?.recommended).toBe(true);
+      executor.resolveElicitation(nativeItem!.runId, nativeItem!.elicitationId, {
+        action: "accept",
+        content: { proto: "(Recommended) ACP" },
+      });
+      await waitForIdle(executor, repo, task2.id);
+      expect(getTask(repo, task2.id).state.messages.find((m) => m.role === "assistant")?.text).toContain("NATIVE_OK");
+
+      // Case 3: Direct user steer while synthetic ask_question is pending cancels the card cleanly.
+      const task3 = await createTask(repo, { title: "AGY ask_question steer override" });
+      await createTaskWorktree(repo, task3.id);
+      process.env.MOCK_AGY_MODE = "ask_question_steer";
+      await executor.dispatchTaskTurn(repo, task3.id, {
+        text: "ask then steer",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      const deadline3 = Date.now() + 8_000;
+      while (executor.listPendingElicitations(repo).length === 0 && Date.now() < deadline3) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      expect(executor.listPendingElicitations(repo)).toHaveLength(1);
+      const steerRes = await executor.dispatchTaskTurn(repo, task3.id, {
+        text: "直接按底部工具栏实现",
+        dispatch: "steer",
+      });
+      expect(steerRes.kind).toBe("steered");
+      expect(executor.listPendingElicitations(repo)).toHaveLength(0);
+      await waitForIdle(executor, repo, task3.id);
+      const reply3 = getTask(repo, task3.id).state.messages.find((m) => m.role === "assistant")?.text ?? "";
+      expect(reply3).toContain("直接按底部工具栏实现");
+
+      // Case 4 (P1-2): Late native elicitation/create arriving AFTER 200ms debounce supersedes the matching
+      // synthetic question without leaving a duplicate or clearing timers for unrelated tool calls.
+      const task4 = await createTask(repo, { title: "AGY late native supersedes synthetic" });
+      await createTaskWorktree(repo, task4.id);
+      process.env.MOCK_AGY_MODE = "ask_question_late_native";
+      await executor.dispatchTaskTurn(repo, task4.id, {
+        text: "late native test",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      const deadline4 = Date.now() + 8_000;
+      let sawNativeAndUnrelated = false;
+      let nativeForLate: ReturnType<typeof executor.listPendingElicitations>[number] | undefined;
+      while (Date.now() < deadline4) {
+        const pendingList = executor.listPendingElicitations(repo);
+        const tool1Items = pendingList.filter((e) => e.toolCallId === "tc-ask-late-1");
+        const tool2Items = pendingList.filter((e) => e.toolCallId === "tc-ask-other-2");
+        if (tool1Items.length === 1 && tool1Items[0]!.source === "acp_elicitation" && tool2Items.length === 1) {
+          sawNativeAndUnrelated = true;
+          nativeForLate = tool1Items[0]!;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      expect(sawNativeAndUnrelated).toBe(true);
+      expect(nativeForLate).toBeDefined();
+      // Confirm no duplicate synthetic request remains for tc-ask-late-1.
+      expect(executor.listPendingElicitations(repo).filter((e) => e.toolCallId === "tc-ask-late-1")).toHaveLength(1);
+      executor.resolveElicitation(nativeForLate!.runId, nativeForLate!.elicitationId, {
+        action: "accept",
+        content: { proto: "ACP" },
+      });
+      await waitForIdle(executor, repo, task4.id);
+      expect(getTask(repo, task4.id).state.messages.find((m) => m.role === "assistant")?.text).toContain("LATE_NATIVE_OK");
+      expect(executor.listPendingElicitations(repo)).toHaveLength(0);
+
+      // Case 5 (P1-3): An ended ACP ask_question tool invalidates its already-registered synthetic broker item
+      // so the stale card disappears and cannot cancel/steer the active prompt.
+      const task5 = await createTask(repo, { title: "AGY ended tool invalidates synthetic" });
+      await createTaskWorktree(repo, task5.id);
+      process.env.MOCK_AGY_MODE = "ask_question_tool_ended";
+      await executor.dispatchTaskTurn(repo, task5.id, {
+        text: "ended tool test",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      const deadline5 = Date.now() + 8_000;
+      let staleItem: ReturnType<typeof executor.listPendingElicitations>[number] | undefined;
+      while (!staleItem && Date.now() < deadline5) {
+        staleItem = executor.listPendingElicitations(repo).find((e) => e.toolCallId === "tc-ask-end-1");
+        if (!staleItem) await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(staleItem).toBeDefined();
+      // Wait for server to end tc-ask-end-1; pending broker item must be invalidated immediately while run is still active.
+      const endDeadline5 = Date.now() + 8_000;
+      while (executor.listPendingElicitations(repo).length > 0 && Date.now() < endDeadline5) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(executor.listPendingElicitations(repo)).toHaveLength(0);
+      expect(() =>
+        executor.resolveElicitation(staleItem!.runId, staleItem!.elicitationId, {
+          action: "accept",
+          content: { q_1: "是" },
+        }),
+      ).toThrow();
+      await waitForIdle(executor, repo, task5.id);
+      expect(getTask(repo, task5.id).state.messages.find((m) => m.role === "assistant")?.text).toContain("ENDED_TOOL_OK");
+    } finally {
+      await executor.shutdownAll();
+    }
+  }, 25_000);
 });
