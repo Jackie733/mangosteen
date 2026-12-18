@@ -524,8 +524,9 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="mgs-sidebar"]');
-      // Verify coss primitives mounted (SegmentedControl + Composer)
-      expect(await page.$('[data-slot="segmented-control"]')).not.toBeNull();
+      // Verify minimal sidebar (no top segmented filter, bottom closed archive toggle + Composer mounted)
+      expect(await page.$('[data-testid="mgs-sidebar"] [data-slot="segmented-control"]')).toBeNull();
+      expect(await page.$('[data-testid="sidebar-filter-closed"]')).not.toBeNull();
       expect(await page.$('[data-slot="composer"]')).not.toBeNull();
 
       // 1. Click Add Local Project button -> opens coss Dialog & loads /api/fs/browse cleanly

@@ -2,6 +2,7 @@ import { useQueries } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FolderPlus,
+  Loader2,
   MessageSquare,
   Monitor,
   Moon,
@@ -17,6 +18,11 @@ import {
   focusComposerInput,
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
+import {
+  makeTaskUnreadKey,
+  resolveTaskIndicator,
+  taskIndicatorDotClass,
+} from "../../lib/taskStatusIndicator.ts";
 import { cn } from "../../lib/utils.ts";
 import { qk, useHubStateQuery, useProjectQuery } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -76,22 +82,6 @@ interface SearchActionEntry {
 
 type SearchResultEntry = SearchTaskEntry | SearchActionEntry;
 
-function statusDotClass(status: TaskDerivedStatus): string {
-  switch (status) {
-    case "running":
-      return "bg-brand animate-pulse";
-    case "needs_attention":
-    case "checks_failed":
-      return "bg-destructive";
-    case "review_concern":
-      return "bg-warning";
-    case "ready_to_deliver":
-      return "bg-success";
-    default:
-      return "bg-muted-foreground/45";
-  }
-}
-
 function statusLabel(status: TaskDerivedStatus): string {
   switch (status) {
     case "running":
@@ -115,6 +105,7 @@ export function GlobalSearchDialog() {
   const open = useUiStore((s) => s.searchDialogOpen);
   const setOpen = useUiStore((s) => s.setSearchDialogOpen);
   const activeProjectId = useUiStore((s) => s.activeProjectId);
+  const unreadTasks = useUiStore((s) => s.taskUnread.unread);
   const selectTask = useUiStore((s) => s.selectTask);
   const setAddProjectOpen = useUiStore((s) => s.setAddProjectOpen);
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
@@ -500,6 +491,9 @@ export function GlobalSearchDialog() {
                     </div>
                     {filteredTasks.map((entry, idx) => {
                       const isActive = idx === activeIndex;
+                      const indicator = resolveTaskIndicator(entry.task, {
+                        isUnread: Boolean(unreadTasks[makeTaskUnreadKey(entry.projectId, entry.task.id)]),
+                      });
                       return (
                         <button
                           key={entry.key}
@@ -524,8 +518,15 @@ export function GlobalSearchDialog() {
                             ) : (
                               <span
                                 aria-hidden="true"
-                                className={cn("size-2 shrink-0 rounded-full", statusDotClass(entry.task.derivedStatus))}
-                              />
+                                title={indicator.label}
+                                className="flex size-3 shrink-0 items-center justify-center"
+                              >
+                                {indicator.tone === "running" ? (
+                                  <Loader2 className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none" />
+                                ) : (
+                                  <span className={cn("size-2 rounded-full", taskIndicatorDotClass(indicator.tone))} />
+                                )}
+                              </span>
                             )}
                             <span className="min-w-0 truncate font-medium">
                               {entry.task.title}

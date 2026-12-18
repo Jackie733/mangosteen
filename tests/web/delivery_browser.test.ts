@@ -861,7 +861,6 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
         cwd: repoRoot,
         stdio: "ignore",
       });
-      await page.click('[data-testid="sidebar-filter-open"]');
       await page.waitForSelector(`[data-testid="sidebar-task-${taskPushRetry.id}"]`, { timeout: 10_000 });
       await page.click(`[data-testid="sidebar-task-${taskPushRetry.id}"]`);
       await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 10_000 });

@@ -110,30 +110,54 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
         getSnapshot: () => remoteSnapshot,
         handleHttp: async (_req, url) => {
           if (url.pathname === "/api/tasks") {
+            const isClosedScope = url.searchParams.get("scope") === "closed";
             return new Response(
               JSON.stringify({
                 items: [
-                  {
-                    id: "task-wslui1",
-                    title: "WSL 前端联调任务",
-                    status: "open",
-                    tier: "standard",
-                    branch: null,
-                    worktreePath: null,
-                    hasPlan: false,
-                    messageCount: 1,
-                    queuedCount: 0,
-                    checksAllPassed: null,
-                    reviewVerdict: null,
-                    hasDelivery: false,
-                    attentionReason: null,
-                    derivedStatus: "idle",
-                    isRunning: false,
-                    waitingElicitationCount: 0,
-                    createdAt: Date.now(),
-                    updatedAt: Date.now(),
-                    diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
-                  },
+                  isClosedScope
+                    ? {
+                        id: "task-wslclosed1",
+                        title: "WSL 历史归档任务",
+                        status: "closed",
+                        tier: "standard",
+                        branch: null,
+                        worktreePath: null,
+                        hasPlan: false,
+                        messageCount: 2,
+                        queuedCount: 0,
+                        checksAllPassed: null,
+                        reviewVerdict: null,
+                        hasDelivery: false,
+                        attentionReason: null,
+                        derivedStatus: "closed",
+                        isRunning: false,
+                        waitingElicitationCount: 0,
+                        createdAt: Date.now() - 10_000,
+                        updatedAt: Date.now() - 5_000,
+                        closedAt: Date.now() - 5_000,
+                        diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+                      }
+                    : {
+                        id: "task-wslui1",
+                        title: "WSL 前端联调任务",
+                        status: "open",
+                        tier: "standard",
+                        branch: null,
+                        worktreePath: null,
+                        hasPlan: false,
+                        messageCount: 1,
+                        queuedCount: 0,
+                        checksAllPassed: null,
+                        reviewVerdict: null,
+                        hasDelivery: false,
+                        attentionReason: null,
+                        derivedStatus: "idle",
+                        isRunning: false,
+                        waitingElicitationCount: 0,
+                        createdAt: Date.now(),
+                        updatedAt: Date.now(),
+                        diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+                      },
                 ],
               }),
               { status: 200, headers: { "Content-Type": "application/json" } },
@@ -195,11 +219,25 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
       );
       expect(stillCollapsedAfterReload).toBe(true);
 
-      // Re-expand WSL device node -> shows its projects again.
+      // Entering closed archive while WSL node is collapsed keeps the node visible and expandable,
+      // while hiding the local node that has zero closed tasks.
+      await page.click('[data-testid="sidebar-filter-closed"]');
+      await page.waitForSelector('[data-testid="sidebar-closed-banner"]', { visible: true });
+      await page.waitForFunction(
+        () =>
+          document.querySelector('[data-testid="sidebar-node-group-local"]') === null &&
+          document.querySelector('[data-testid="sidebar-node-group-wsl"]') !== null,
+        { timeout: 10_000 },
+      );
       await page.click('[data-testid="sidebar-node-toggle-wsl"]');
       await page.waitForFunction(
-        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WslRepo"),
-        { timeout: 5_000 },
+        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WSL 历史归档任务"),
+        { timeout: 10_000 },
+      );
+      await page.click('[data-testid="sidebar-filter-open"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="sidebar-node-group-wsl"]')?.textContent ?? "").includes("WSL 前端联调任务"),
+        { timeout: 10_000 },
       );
 
       // 4. Disconnect WSL node -> sidebar shows offline state without console/page errors.

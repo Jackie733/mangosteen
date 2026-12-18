@@ -1,3 +1,4 @@
+import { useQueries } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
@@ -12,6 +13,7 @@ import {
   FolderPlus,
   GitCompareArrows,
   Laptop,
+  Loader2,
   MessageSquare,
   Monitor,
   Moon,
@@ -42,6 +44,11 @@ import {
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
 import { getThemeModeLabel } from "../../lib/theme.ts";
+import {
+  makeTaskUnreadKey,
+  resolveTaskIndicator,
+  taskIndicatorDotClass,
+} from "../../lib/taskStatusIndicator.ts";
 import { cn } from "../../lib/utils.ts";
 import {
   invalidateProjectTasks,
@@ -75,7 +82,6 @@ import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/
 import { Input } from "../ui/input.tsx";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
-import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { getGlobalSearchShortcutHint } from "./GlobalSearchDialog.tsx";
 import { TaskListErrorState, TaskListSkeleton } from "./LoadingStates.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
@@ -111,41 +117,6 @@ function sortProjectsForSidebar<T extends { pinned?: boolean }>(items: T[]): T[]
       return a.idx - b.idx;
     })
     .map((x) => x.item);
-}
-
-function statusDotClass(status: TaskDerivedStatus): string {
-  switch (status) {
-    case "running":
-      return "bg-brand animate-pulse";
-    case "needs_attention":
-    case "checks_failed":
-      return "bg-destructive";
-    case "review_concern":
-      return "bg-warning";
-    case "ready_to_deliver":
-      return "bg-success";
-    default:
-      return "bg-muted-foreground/45";
-  }
-}
-
-function statusTooltip(status: TaskDerivedStatus): string {
-  switch (status) {
-    case "running":
-      return "后台运行中";
-    case "needs_attention":
-      return "需要你处理或审批";
-    case "checks_failed":
-      return "项目检查未通过";
-    case "review_concern":
-      return "有异构审查建议";
-    case "ready_to_deliver":
-      return "有改动待交付";
-    case "closed":
-      return "已关闭/已合并";
-    default:
-      return "空闲";
-  }
 }
 
 function formatRelative(ts: number): string {
@@ -205,7 +176,9 @@ function TaskRowsList({
 }) {
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const activeProjectId = useUiStore((s) => s.activeProjectId);
+  const unreadTasks = useUiStore((s) => s.taskUnread.unread);
   const selectTask = useUiStore((s) => s.selectTask);
+  const markTaskRead = useUiStore((s) => s.markTaskRead);
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -246,6 +219,7 @@ function TaskRowsList({
   const handleClose = async (task: TaskSummary) => {
     try {
       const res = await api.closeTask(task.id, {}, projectId);
+      markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
       if (selectedTaskId === task.id) selectTask(null, projectId);
       showToast(
@@ -274,6 +248,7 @@ function TaskRowsList({
   const handleDelete = async (task: TaskSummary) => {
     try {
       await api.deleteTask(task.id, false, projectId);
+      markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
       if (selectedTaskId === task.id) selectTask(null, projectId, { history: "replace" });
       showToast(isGeneral ? "已删除会话" : "已删除任务", "success");
@@ -371,6 +346,10 @@ function TaskRowsList({
               : ""
           : "";
 
+        const indicator = resolveTaskIndicator(task, {
+          isUnread: Boolean(unreadTasks[makeTaskUnreadKey(projectId, task.id)]),
+        });
+
         return (
           <div
             key={task.id}
@@ -380,6 +359,7 @@ function TaskRowsList({
               if (projectId && projectId !== activeProjectId) {
                 void api.activateHubProject(projectId).catch(() => {});
               }
+              markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
               selectTask(task.id, projectId);
               if (typeof window !== "undefined" && window.innerWidth < 640) {
                 setSidebarOpen(false);
@@ -389,13 +369,26 @@ function TaskRowsList({
               "group relative flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[13px] transition-colors",
               isSelected
                 ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1 before:start-0 before:w-0.5 before:rounded-full before:bg-brand"
-                : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
+                : indicator.tone === "unread"
+                  ? "text-foreground hover:bg-accent/70"
+                  : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
             )}
           >
             <span
-              className={cn("size-1.5 shrink-0 rounded-full", statusDotClass(task.derivedStatus))}
-              title={statusTooltip(task.derivedStatus)}
-            />
+              data-testid={`task-status-indicator-${task.id}`}
+              data-status-tone={indicator.tone}
+              className="flex size-3 shrink-0 items-center justify-center"
+              title={indicator.label}
+            >
+              {indicator.tone === "running" ? (
+                <Loader2
+                  aria-hidden="true"
+                  className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none"
+                />
+              ) : (
+                <span className={cn("size-1.5 rounded-full", taskIndicatorDotClass(indicator.tone))} />
+              )}
+            </span>
             <span className="min-w-0 flex-1 truncate">{task.title}</span>
             {sidebarBranchLabel && (
               <span
@@ -519,6 +512,7 @@ function SidebarGeneralSection({
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const taskSelectionVersion = useUiStore((s) => s.taskSelectionVersion);
   const selectTask = useUiStore((s) => s.selectTask);
+  const syncTaskListUnread = useUiStore((s) => s.syncTaskListUnread);
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const isCollapsed = useUiStore((s) => Boolean(s.sidebarCollapsed[GENERAL_WORKSPACE_ID]));
   const setSidebarSectionCollapsed = useUiStore((s) => s.setSidebarSectionCollapsed);
@@ -529,11 +523,13 @@ function SidebarGeneralSection({
   const apiScope = filter === "closed" ? "closed" : "open";
   const { data, isLoading, isError, error, refetch } = useTasksQuery(GENERAL_WORKSPACE_ID, apiScope, "", true);
 
-  const items = useMemo(() => {
-    const rawItems = data?.items ?? [];
-    const filtered = filter === "attention" ? rawItems.filter((t) => isAttentionStatus(t.derivedStatus)) : rawItems;
-    return sortTasksForSidebar(filtered);
-  }, [data?.items, filter]);
+  useEffect(() => {
+    if (data?.items) {
+      syncTaskListUnread(GENERAL_WORKSPACE_ID, data.items);
+    }
+  }, [data?.items, syncTaskListUnread]);
+
+  const items = useMemo(() => sortTasksForSidebar(data?.items ?? []), [data?.items]);
 
   const hasOverflow = items.length > GENERAL_PREVIEW_LIMIT;
   const visibleItems = hasOverflow && !expandedMore ? items.slice(0, GENERAL_PREVIEW_LIMIT) : items;
@@ -553,12 +549,16 @@ function SidebarGeneralSection({
 
   const attentionCount = data ? items.filter((t) => isAttentionStatus(t.derivedStatus)).length : generalWorkspace.attentionCount;
   const hasContent = isLoading || isError || items.length > 0;
+  if (filter === "closed" && Boolean(data) && !isLoading && !isError && items.length === 0) {
+    return null;
+  }
 
   return (
     <Collapsible
       open={!isCollapsed}
       onOpenChange={(open) => setSidebarSectionCollapsed(GENERAL_WORKSPACE_ID, !open)}
       data-testid="sidebar-general-section"
+      data-closed-visible={filter === "closed" ? "true" : undefined}
       className="mb-2 border-b border-border pb-2"
     >
       <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
@@ -705,6 +705,7 @@ function SidebarProjectItem({
 }) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectTask = useUiStore((s) => s.selectTask);
+  const syncTaskListUnread = useUiStore((s) => s.syncTaskListUnread);
   const setSettingsOpen = useUiStore((s) => s.setSettingsOpen);
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const showToast = useUiStore((s) => s.showToast);
@@ -725,19 +726,24 @@ function SidebarProjectItem({
   );
   const overlapsByTask = overlapData?.overlaps ?? {};
 
-  const items = useMemo(() => {
-    const rawItems = data?.items ?? [];
-    const filtered = filter === "attention" ? rawItems.filter((t) => isAttentionStatus(t.derivedStatus)) : rawItems;
-    return sortTasksForSidebar(filtered);
-  }, [data?.items, filter]);
+  useEffect(() => {
+    if (data?.items) {
+      syncTaskListUnread(proj.id, data.items);
+    }
+  }, [data?.items, proj.id, syncTaskListUnread]);
+
+  const items = useMemo(() => sortTasksForSidebar(data?.items ?? []), [data?.items]);
 
   const liveAttentionCount = data
     ? items.filter((t) => isAttentionStatus(t.derivedStatus)).length
     : proj.attentionCount;
   const hasNoVisibleItems = proj.nodeOnline && Boolean(data) && !isLoading && !isError && items.length === 0;
   const isTrulyEmptyOpenProject = filter === "open" && hasNoVisibleItems;
-  const isFilterEmpty = hasNoVisibleItems && !isTrulyEmptyOpenProject;
   const hasCollapsibleBody = !proj.nodeOnline || isLoading || isError || items.length > 0;
+
+  if (filter === "closed" && (!proj.nodeOnline || hasNoVisibleItems)) {
+    return null;
+  }
 
   const handleOpenNewTask = async () => {
     if (!proj.nodeOnline) return;
@@ -764,8 +770,7 @@ function SidebarProjectItem({
   };
 
   const projectHeaderButtonClass = cn(
-    "flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-    isFilterEmpty ? "cursor-default" : "cursor-pointer",
+    "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
     !proj.nodeOnline
       ? "text-muted-foreground/60"
       : isActiveProject
@@ -828,6 +833,7 @@ function SidebarProjectItem({
     <Collapsible
       open={!isCollapsed}
       onOpenChange={(open) => setSidebarSectionCollapsed(collapseStorageKey, !open)}
+      data-closed-visible={filter === "closed" ? "true" : undefined}
       className="mb-0.5"
     >
       <div
@@ -843,23 +849,6 @@ function SidebarProjectItem({
             data-empty-state="empty"
             title={proj.nodeOnline ? `在 ${proj.name} 新建任务` : proj.name}
             onClick={() => void handleOpenNewTask()}
-            className={projectHeaderButtonClass}
-          >
-            {headerInner}
-          </button>
-        ) : isFilterEmpty ? (
-          <button
-            type="button"
-            data-testid={`project-toggle-${key}`}
-            data-empty-state="filter-empty"
-            aria-disabled="true"
-            title={
-              filter === "attention"
-                ? `${proj.name}（暂无待处理任务）`
-                : filter === "closed"
-                  ? `${proj.name}（暂无已关闭任务）`
-                  : proj.name
-            }
             className={projectHeaderButtonClass}
           >
             {headerInner}
@@ -1021,11 +1010,31 @@ function SidebarNodeGroup({
   const runningCount = sortedProjects.reduce((sum, p) => sum + p.runningCount, 0);
   const attentionCount = sortedProjects.reduce((sum, p) => sum + p.attentionCount, 0);
 
+  const closedQueries = useQueries({
+    queries:
+      filter === "closed" && node.online
+        ? sortedProjects.map((proj) => ({
+            queryKey: qk.tasks(proj.id, "closed", ""),
+            queryFn: () => api.listTasks(proj.id, "closed", ""),
+          }))
+        : [],
+  });
+  const closedHasPendingOrError = closedQueries.some((q) => (q.isLoading && !q.data) || (q.isError && !q.data));
+  const closedTaskCount = closedQueries.reduce((sum, q) => sum + (q.data?.items.length ?? 0), 0);
+
+  if (
+    filter === "closed" &&
+    (!node.online || sortedProjects.length === 0 || (!closedHasPendingOrError && closedTaskCount === 0))
+  ) {
+    return null;
+  }
+
   return (
     <Collapsible
       open={!isCollapsed}
       onOpenChange={(open) => setSidebarSectionCollapsed(storageKey, !open)}
       data-testid={`sidebar-node-group-${node.id}`}
+      data-closed-visible={filter === "closed" ? "true" : undefined}
       className="mb-2"
     >
       <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
@@ -1076,32 +1085,42 @@ function SidebarNodeGroup({
         </CollapsibleTrigger>
 
         <div className="flex shrink-0 items-center gap-1">
-          {isCollapsed && node.online && runningCount > 0 && (
-            <Badge size="sm" variant="brand" className="tabular-nums">
-              {runningCount}
-            </Badge>
-          )}
-          {isCollapsed && node.online && attentionCount > 0 && (
-            <AttentionCountPill count={attentionCount} />
-          )}
-          {isCollapsed && node.online && runningCount === 0 && attentionCount === 0 && sortedProjects.length > 0 && (
-            <span className="text-[10px] tabular-nums text-muted-foreground/65">
-              {sortedProjects.length}
-            </span>
-          )}
-          {node.online && (
-            <Button
-              type="button"
-              size="icon-xs"
-              variant="ghost"
-              title={node.isLocal ? "添加本地项目" : `在 ${node.name} 添加项目`}
-              aria-label={node.isLocal ? "添加本地项目" : `在 ${node.name} 添加项目`}
-              data-testid={node.isLocal ? "sidebar-add-project-btn" : `sidebar-add-project-btn-${node.id}`}
-              className="size-6 text-muted-foreground/80 hover:text-foreground"
-              onClick={() => onAddProjectForNode(node.id)}
-            >
-              <FolderPlus aria-hidden="true" className="size-3.5" />
-            </Button>
+          {filter === "closed" ? (
+            isCollapsed && closedTaskCount > 0 && (
+              <span className="text-[10px] tabular-nums text-muted-foreground/65">
+                {closedTaskCount}
+              </span>
+            )
+          ) : (
+            <>
+              {isCollapsed && node.online && runningCount > 0 && (
+                <Badge size="sm" variant="brand" className="tabular-nums">
+                  {runningCount}
+                </Badge>
+              )}
+              {isCollapsed && node.online && attentionCount > 0 && (
+                <AttentionCountPill count={attentionCount} />
+              )}
+              {isCollapsed && node.online && runningCount === 0 && attentionCount === 0 && sortedProjects.length > 0 && (
+                <span className="text-[10px] tabular-nums text-muted-foreground/65">
+                  {sortedProjects.length}
+                </span>
+              )}
+              {node.online && (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  title={node.isLocal ? "添加本地项目" : `在 ${node.name} 添加项目`}
+                  aria-label={node.isLocal ? "添加本地项目" : `在 ${node.name} 添加项目`}
+                  data-testid={node.isLocal ? "sidebar-add-project-btn" : `sidebar-add-project-btn-${node.id}`}
+                  className="size-6 text-muted-foreground/80 hover:text-foreground"
+                  onClick={() => onAddProjectForNode(node.id)}
+                >
+                  <FolderPlus aria-hidden="true" className="size-3.5" />
+                </Button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -1250,6 +1269,7 @@ export function Sidebar() {
     setDirtyCloseTarget(null);
     try {
       await api.closeTask(task.id, { discardWorktree }, projectId);
+      useUiStore.getState().markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
       if (useUiStore.getState().selectedTaskId === task.id) selectTask(null, projectId);
       showToast(discardWorktree ? "已关闭任务并清理沙箱" : "已关闭任务（保留沙箱）", "success");
@@ -1264,6 +1284,7 @@ export function Sidebar() {
     setForceDeleteTarget(null);
     try {
       await api.deleteTask(task.id, true, projectId);
+      useUiStore.getState().markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
       if (useUiStore.getState().selectedTaskId === task.id) selectTask(null, projectId, { history: "replace" });
       showToast("已强制删除任务及沙箱", "success");
@@ -1349,7 +1370,7 @@ export function Sidebar() {
           </Button>
         </div>
 
-        {/* Quick New Task & Filter */}
+        {/* Quick New Task (+ Closed Archive Banner when active) */}
         <div className="flex flex-col gap-2 px-3 py-3">
           <Button
             size="sm"
@@ -1374,37 +1395,30 @@ export function Sidebar() {
             <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
           </Button>
 
-          <SegmentedControl
-            size="sm"
-            className="w-full border border-border bg-background"
-            role="radiogroup"
-            aria-label="任务筛选"
-          >
-            {(
-              [
-                ["open", "活跃"],
-                ["attention", "待处理"],
-                ["closed", "已关闭"],
-              ] as const
-            ).map(([val, label]) => (
-              <SegmentedControlItem
-                key={val}
-                role="radio"
-                aria-checked={taskFilter === val}
-                data-testid={`sidebar-filter-${val}`}
-                data-checked={taskFilter === val ? "" : undefined}
-                onClick={() => setTaskFilter(val)}
-                className="grow text-xs"
+          {taskFilter === "closed" && (
+            <div
+              data-testid="sidebar-closed-banner"
+              className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-surface px-2.5 py-1.5 text-xs"
+            >
+              <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                <Archive aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="truncate">已关闭任务</span>
+              </span>
+              <button
+                type="button"
+                data-testid="sidebar-filter-open"
+                onClick={() => setTaskFilter("open")}
+                className="shrink-0 cursor-pointer text-[11px] font-medium text-brand hover:underline"
               >
-                {label}
-              </SegmentedControlItem>
-            ))}
-          </SegmentedControl>
+                返回活跃
+              </button>
+            </div>
+          )}
         </div>
 
         {/* General Conversations + Device -> Project -> Task Tree */}
         <ScrollArea className="min-h-0 flex-1">
-          <div className="pb-4">
+          <div className="group/closed-list pb-4">
             {generalWorkspace && (
               <SidebarGeneralSection
                 generalWorkspace={generalWorkspace}
@@ -1414,7 +1428,7 @@ export function Sidebar() {
               />
             )}
 
-            {hub?.hubMode && !multiNode && (
+            {hub?.hubMode && !multiNode && taskFilter === "open" && (
               <div className="flex items-center justify-between gap-2 px-3 py-1">
                 <span className="text-[11px] font-medium text-muted-foreground">项目</span>
                 <Button
@@ -1436,24 +1450,26 @@ export function Sidebar() {
             )}
 
             {projects.length === 0 && !multiNode ? (
-              <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-8"}>
-                <EmptyHeader>
-                  <EmptyMedia variant="icon">
-                    <FolderGit2 aria-hidden="true" />
-                  </EmptyMedia>
-                  <EmptyTitle className="text-sm">尚未纳管项目</EmptyTitle>
-                </EmptyHeader>
-                <EmptyContent>
-                  <Button
-                    size="sm"
-                    variant={generalWorkspace ? "outline" : "default"}
-                    onClick={() => setAddProjectOpen(true, LOCAL_NODE_ID)}
-                  >
-                    <FolderPlus aria-hidden="true" className="size-3.5" />
-                    <span>添加本地项目</span>
-                  </Button>
-                </EmptyContent>
-              </Empty>
+              taskFilter === "open" ? (
+                <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-8"}>
+                  <EmptyHeader>
+                    <EmptyMedia variant="icon">
+                      <FolderGit2 aria-hidden="true" />
+                    </EmptyMedia>
+                    <EmptyTitle className="text-sm">尚未纳管项目</EmptyTitle>
+                  </EmptyHeader>
+                  <EmptyContent>
+                    <Button
+                      size="sm"
+                      variant={generalWorkspace ? "outline" : "default"}
+                      onClick={() => setAddProjectOpen(true, LOCAL_NODE_ID)}
+                    >
+                      <FolderPlus aria-hidden="true" className="size-3.5" />
+                      <span>添加本地项目</span>
+                    </Button>
+                  </EmptyContent>
+                </Empty>
+              ) : null
             ) : !multiNode ? (
               sortedSingleNodeProjects.map((proj) => (
                 <SidebarProjectItem
@@ -1485,10 +1501,18 @@ export function Sidebar() {
                 />
               ))
             )}
+            {taskFilter === "closed" && (
+              <div
+                data-testid="sidebar-closed-empty"
+                className="block px-4 py-8 text-center text-xs text-muted-foreground group-has-[[data-closed-visible]]/closed-list:hidden"
+              >
+                暂无已关闭任务
+              </div>
+            )}
           </div>
         </ScrollArea>
 
-        {/* Bottom Bar: Global Settings, Search, Notifications & Theme */}
+        {/* Bottom Bar: Global Settings, Search, Closed Archive, Notifications & Theme */}
         <div className="flex shrink-0 items-center justify-between border-t border-border px-3 py-2">
           <div className="flex items-center gap-1">
             <Button
@@ -1518,6 +1542,22 @@ export function Sidebar() {
               }}
             >
               <Search aria-hidden="true" className="size-4" />
+            </Button>
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              title={taskFilter === "closed" ? "返回活跃任务" : "已关闭任务（归档历史）"}
+              aria-label={taskFilter === "closed" ? "返回活跃任务" : "已关闭任务（归档历史）"}
+              aria-pressed={taskFilter === "closed"}
+              data-testid="sidebar-filter-closed"
+              data-active={taskFilter === "closed" ? "true" : undefined}
+              className={cn(
+                "text-muted-foreground hover:text-foreground",
+                taskFilter === "closed" && "bg-brand-soft text-brand hover:bg-brand-soft hover:text-brand",
+              )}
+              onClick={() => setTaskFilter(taskFilter === "closed" ? "open" : "closed")}
+            >
+              <Archive aria-hidden="true" className="size-4" />
             </Button>
           </div>
           <div className="flex items-center gap-1">

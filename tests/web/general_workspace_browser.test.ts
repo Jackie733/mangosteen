@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { Page } from "puppeteer-core";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../src/core/types.ts";
 import {
+  appendTaskMessage,
   createTask,
   ensureGeneralWorkspaceInitializedSync,
   generalTaskScratchDirPath,
@@ -798,7 +799,8 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       }, [alphaOlder.id, alphaNewer.id]);
       expect(pinnedAlphaOrder).toEqual([alphaOlder.id, alphaNewer.id]);
 
-      // 3b. Clicking a project header with zero matches under "已关闭" filter must NOT clear the selected task.
+      // 3b. Switching to bottom "已关闭" archive hides empty projects, shows empty archive hint,
+      // preserves the selected task, and returns to active view via the banner button.
       await page.click(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
       await page.waitForFunction(
         (taskId) => new URL(window.location.href).searchParams.get("task") === taskId,
@@ -806,11 +808,26 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
         alphaOlder.id,
       );
       await page.click('[data-testid="sidebar-filter-closed"]');
-      await page.waitForSelector(`[data-testid="project-toggle-${regA.project.id}"][data-empty-state="filter-empty"]`);
-      await page.click(`[data-testid="project-toggle-${regA.project.id}"]`);
+      await page.waitForSelector('[data-testid="sidebar-closed-banner"]', { visible: true });
+      await page.waitForSelector('[data-testid="sidebar-closed-empty"]', { visible: true });
+      expect(await page.$(`[data-testid="project-toggle-${regA.project.id}"]`)).toBeNull();
       expect(new URL(page.url()).searchParams.get("task")).toBe(alphaOlder.id);
       await page.click('[data-testid="sidebar-filter-open"]');
       await page.waitForSelector(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
+      expect(await page.$('[data-testid="sidebar-closed-banner"]')).toBeNull();
+
+      // 3b2. Sidebar status indicator tones: error (red), decision (amber), and unread (solid brand) clearing on click.
+      await updateTaskMeta(repoA, alphaNewer.id, { attentionReason: "测试报错" });
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector(`[data-testid="task-status-indicator-${alphaNewer.id}"][data-status-tone="error"]`);
+      await updateTaskMeta(repoA, alphaNewer.id, { attentionReason: null });
+      // Add an assistant message to an unselected task to verify unread brand dot appears and clears when opened.
+      await appendTaskMessage(repoA, alphaNewer.id, { role: "assistant", text: "后台新回复" });
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector(`[data-testid="task-status-indicator-${alphaNewer.id}"][data-status-tone="unread"]`);
+      await page.click(`[data-testid="sidebar-task-${alphaNewer.id}"]`);
+      await page.waitForSelector(`[data-testid="task-status-indicator-${alphaNewer.id}"][data-status-tone="idle"]`);
+      await page.click(`[data-testid="sidebar-task-${alphaOlder.id}"]`);
 
       // 3c. Collapsing the active project must stay collapsed after subsequent Hub snapshots (e.g. pinning another project).
       await page.click(`[data-testid="project-toggle-${regA.project.id}"]`);

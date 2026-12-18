@@ -103,6 +103,7 @@ export function MangosteenWorkspace() {
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
+  const markTaskRead = useUiStore((s) => s.markTaskRead);
   const showToast = useUiStore((s) => s.showToast);
 
   const taskKey = makeTaskKey(activeProjectId, selectedTaskId);
@@ -119,6 +120,21 @@ export function MangosteenWorkspace() {
 
   const taskQuery = useTaskDetailQuery(activeProjectId, selectedTaskId, Boolean(selectedTaskId));
   const detail = taskQuery.data?.detail ?? null;
+  const detailMessageCount = detail?.state.messages.length;
+  const detailUpdatedAt = detail?.state.updatedAt;
+
+  useEffect(() => {
+    if (!selectedTaskId) return;
+    const clearIfVisible = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        markTaskRead(activeProjectId, selectedTaskId, detailMessageCount, detailUpdatedAt);
+      }
+    };
+    clearIfVisible();
+    if (typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", clearIfVisible);
+    return () => document.removeEventListener("visibilitychange", clearIfVisible);
+  }, [activeProjectId, selectedTaskId, detailMessageCount, detailUpdatedAt, markTaskRead]);
 
   const phaseKey = selectedTaskId ? pipelinePhaseKey(activeProjectId, selectedTaskId) : null;
   const pipelinePhase = phaseKey ? (phasesByTask[phaseKey] ?? null) : null;

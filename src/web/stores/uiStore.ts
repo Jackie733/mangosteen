@@ -18,12 +18,23 @@ import {
   type ThemeMode,
 } from "../lib/theme.ts";
 
+import {
+  applyTaskRead,
+  applyTaskUnread,
+  makeTaskUnreadKey,
+  persistTaskUnreadSnapshot,
+  readTaskUnreadSnapshot,
+  reconcileTaskListUnread,
+  type TaskUnreadSnapshot,
+} from "../lib/taskStatusIndicator.ts";
+import type { TaskSummary } from "../../core/types.ts";
+
 export type { ResolvedTheme, ThemeMode };
 
 export type RightPanelTab = "diff" | "file" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
 export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "workspace";
 export type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
-export type TaskListFilter = "open" | "attention" | "closed";
+export type TaskListFilter = "open" | "closed";
 
 export type ToastTone = "info" | "success" | "error" | "warning";
 
@@ -65,6 +76,7 @@ interface UiState {
   addProjectOpen: boolean;
   addProjectNodeId: string | null;
   sidebarCollapsed: Record<string, boolean>;
+  taskUnread: TaskUnreadSnapshot;
   activeRewindToast: { id: string; taskId: string } | null;
 
   setTheme: (theme: ThemeMode) => void;
@@ -94,6 +106,12 @@ interface UiState {
   setAddProjectOpen: (open: boolean, nodeId?: string | null) => void;
   setSidebarSectionCollapsed: (key: string, collapsed: boolean) => void;
   expandSidebarSections: (keys: string[]) => void;
+  markTaskUnread: (projectId: string | null, taskId: string) => void;
+  markTaskRead: (projectId: string | null, taskId: string, seenMessageCount?: number, seenUpdatedAt?: number) => void;
+  syncTaskListUnread: (
+    projectId: string | null,
+    tasks: Array<Pick<TaskSummary, "id" | "status" | "messageCount" | "updatedAt">>,
+  ) => void;
   showToast: (text: string, tone?: ToastTone, opts?: ToastOptions) => string;
   dismissToast: (id: string) => void;
   setActiveRewindToast: (taskId: string, toastId: string) => void;
@@ -162,6 +180,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   addProjectOpen: false,
   addProjectNodeId: null,
   sidebarCollapsed: readStoredSidebarCollapsed(),
+  taskUnread: readTaskUnreadSnapshot(),
   activeRewindToast: null,
 
   setTheme: (theme) => {
@@ -220,10 +239,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     const prev = get();
     const activeProjectId = projectId === undefined ? prev.activeProjectId : projectId;
     const selectionChanged = selectedTaskId !== prev.selectedTaskId || activeProjectId !== prev.activeProjectId;
+    const isVisible = typeof document === "undefined" || document.visibilityState === "visible";
+    const nextUnread =
+      selectedTaskId && isVisible
+        ? applyTaskRead(prev.taskUnread, makeTaskUnreadKey(activeProjectId, selectedTaskId))
+        : prev.taskUnread;
+    if (nextUnread !== prev.taskUnread) {
+      persistTaskUnreadSnapshot(nextUnread);
+    }
     set({
       selectedTaskId,
       activeProjectId,
       taskSelectionVersion: prev.taskSelectionVersion + (selectionChanged ? 1 : 0),
+      ...(nextUnread !== prev.taskUnread ? { taskUnread: nextUnread } : {}),
       // Keep right panel closed on brand-new task canvas.
       ...(selectedTaskId === null ? { rightPanelOpen: false } : {}),
     });
@@ -276,6 +304,36 @@ export const useUiStore = create<UiState>((set, get) => ({
       if (!changed) return prev;
       persistSidebarCollapsed(next);
       return { sidebarCollapsed: next };
+    }),
+  markTaskUnread: (projectId, taskId) =>
+    set((prev) => {
+      const key = makeTaskUnreadKey(projectId, taskId);
+      const next = applyTaskUnread(prev.taskUnread, key);
+      if (next === prev.taskUnread) return prev;
+      persistTaskUnreadSnapshot(next);
+      return { taskUnread: next };
+    }),
+  markTaskRead: (projectId, taskId, seenMessageCount, seenUpdatedAt) =>
+    set((prev) => {
+      const key = makeTaskUnreadKey(projectId, taskId);
+      const next = applyTaskRead(prev.taskUnread, key, seenMessageCount, seenUpdatedAt);
+      if (next === prev.taskUnread) return prev;
+      persistTaskUnreadSnapshot(next);
+      return { taskUnread: next };
+    }),
+  syncTaskListUnread: (projectId, tasks) =>
+    set((prev) => {
+      const activeTaskKey = prev.selectedTaskId ? makeTaskUnreadKey(prev.activeProjectId, prev.selectedTaskId) : null;
+      const isDocumentVisible = typeof document === "undefined" || document.visibilityState === "visible";
+      const next = reconcileTaskListUnread(prev.taskUnread, {
+        projectId,
+        tasks,
+        activeTaskKey,
+        isDocumentVisible,
+      });
+      if (next === prev.taskUnread) return prev;
+      persistTaskUnreadSnapshot(next);
+      return { taskUnread: next };
     }),
   showToast: (text, tone = "info", opts) =>
     toastManager.add({

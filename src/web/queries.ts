@@ -7,6 +7,7 @@ import {
   buildRunEndedNotification,
   deliverDesktopNotification,
 } from "./lib/desktopNotifications.ts";
+import { shouldMarkRunEndedUnread } from "./lib/taskStatusIndicator.ts";
 import { useStreamStore } from "./stores/streamStore.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 import {
@@ -409,6 +410,35 @@ export function createTaskInvalidationCoalescer(
   };
 }
 
+export function handleRunEndedUnreadEvent(input: {
+  projectId: string | null;
+  taskId: string;
+  action?: AgentAction;
+  status?: string;
+  ephemeral?: boolean;
+  isDocumentVisible?: boolean;
+}): boolean {
+  const ui = useUiStore.getState();
+  const isVisible =
+    input.isDocumentVisible ?? (typeof document === "undefined" || document.visibilityState === "visible");
+  const isActivelyViewing =
+    isVisible &&
+    ui.selectedTaskId === input.taskId &&
+    (ui.activeProjectId ?? null) === (input.projectId ?? null);
+  if (
+    !shouldMarkRunEndedUnread({
+      action: input.action,
+      status: input.status,
+      ephemeral: input.ephemeral,
+      isActivelyViewing,
+    })
+  ) {
+    return false;
+  }
+  ui.markTaskUnread(input.projectId, input.taskId);
+  return true;
+}
+
 export function connectMangosteenWs(): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
@@ -475,6 +505,14 @@ export function connectMangosteenWs(): () => void {
               ephemeral: msg.ephemeral === true,
             });
             if (endedTaskId) {
+              const ui = useUiStore.getState();
+              handleRunEndedUnreadEvent({
+                projectId: endedProjectId,
+                taskId: endedTaskId,
+                action: runObj.action,
+                status: runObj.status,
+                ephemeral: msg.ephemeral === true,
+              });
               const cachedDetail = queryClient.getQueryData<TaskDetailResponse>(qk.task(endedProjectId, endedTaskId));
               const notice = buildRunEndedNotification({
                 projectId: endedProjectId,
@@ -486,7 +524,6 @@ export function connectMangosteenWs(): () => void {
                 error: runObj.error,
               });
               if (notice) {
-                const ui = useUiStore.getState();
                 deliverDesktopNotification(notice, {
                   enabled: ui.desktopNotifications,
                   onSelectTask: (tid, pid) => ui.selectTask(tid, pid),
