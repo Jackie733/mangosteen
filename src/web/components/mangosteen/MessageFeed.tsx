@@ -28,6 +28,7 @@ import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
 import { resolveLiveReplyText } from "../../lib/toolShape.ts";
+import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useStreamStore, type LiveDeltaState, type PipelinePhaseInfo, type SettledRunSnapshot } from "../../stores/streamStore.ts";
@@ -40,6 +41,7 @@ import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
 import { ChatTypingIndicator } from "./ChatTypingIndicator.tsx";
+import { ConversationTurnRail } from "./ConversationTurnRail.tsx";
 import { ExecutionSteps } from "./ExecutionSteps.tsx";
 import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
@@ -620,8 +622,55 @@ export function MessageFeed({
     contentRef,
     showScrollToBottom,
     onScroll: handleViewportScroll,
-    scrollToBottom: handleScrollToBottomClick,
+    scrollToBottom,
+    scrollToElement,
   } = useChatScroll({ resetKey: taskId, active: hasFeed });
+
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const turnElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [highlightedTurn, setHighlightedTurn] = useState<{ id: string; seq: number } | null>(null);
+  const [scrollToBottomSignal, setScrollToBottomSignal] = useState(0);
+
+  const handleScrollToBottomClick = useCallback(() => {
+    setScrollToBottomSignal((n) => n + 1);
+    scrollToBottom();
+  }, [scrollToBottom]);
+
+  const turnRailItems = useMemo(
+    () => buildTurnRailItems(messages, runs, activeRun),
+    [messages, runs, activeRun],
+  );
+
+  useEffect(() => {
+    setHighlightedTurn(null);
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [taskId]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
+
+  const handleSelectTurn = useCallback(
+    (turnId: string): boolean => {
+      const targetEl = turnElementsRef.current.get(turnId);
+      if (!targetEl) return false;
+      const moved = scrollToElement(targetEl, { offset: 20 });
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      setHighlightedTurn((prev) => ({ id: turnId, seq: (prev?.seq ?? 0) + 1 }));
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedTurn((prev) => (prev?.id === turnId ? null : prev));
+      }, 1150);
+      return moved;
+    },
+    [scrollToElement],
+  );
 
   const feedItems = useMemo(() => {
     const items: Array<
@@ -643,7 +692,7 @@ export function MessageFeed({
   }
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col">
+    <div ref={shellRef} className="message-feed-shell relative flex min-h-0 flex-1 flex-col">
       <ScrollArea
         className="min-h-0 flex-1"
         data-testid="message-feed"
@@ -703,18 +752,35 @@ export function MessageFeed({
             const hasBadges = Boolean(msg.slashCommand || msg.skillName || msg.mode === "plan");
             const hasMentions = Boolean(msg.mentions && msg.mentions.length > 0);
             const hasBubbleContent = Boolean(hasBadges || msg.text || hasMentions || fileAttachments.length > 0);
+            const isHighlighted = highlightedTurn?.id === msg.id;
             return (
-              <div key={msg.id} className="group/msg flex justify-end" data-testid={`msg-user-${msg.id}`}>
+              <div
+                key={msg.id}
+                ref={(node) => {
+                  if (node) turnElementsRef.current.set(msg.id, node);
+                  else turnElementsRef.current.delete(msg.id);
+                }}
+                className="group/msg flex justify-end"
+                data-testid={`msg-user-${msg.id}`}
+                data-turn-highlighted={isHighlighted ? "true" : undefined}
+              >
                 <div className="flex max-w-[85%] flex-col items-end gap-2">
                   {imageAttachments.length > 0 && (
-                    <AttachmentPreview
-                      attachments={imageAttachments}
-                      urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
-                      align="end"
-                    />
+                    <div className={cn(!hasBubbleContent && isHighlighted && "turn-jump-target rounded-xl")}>
+                      <AttachmentPreview
+                        attachments={imageAttachments}
+                        urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
+                        align="end"
+                      />
+                    </div>
                   )}
                   {hasBubbleContent && (
-                    <div className="rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground">
+                    <div
+                      className={cn(
+                        "rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground",
+                        isHighlighted && "turn-jump-target",
+                      )}
+                    >
                       {hasBadges && (
                         <div className="mb-2 flex flex-wrap items-center gap-2">
                           {msg.slashCommand && (
@@ -962,6 +1028,17 @@ export function MessageFeed({
         )}
         </div>
       </ScrollArea>
+
+      <ConversationTurnRail
+        taskId={taskId}
+        turns={turnRailItems}
+        shellRef={shellRef}
+        viewportRef={viewportRef}
+        contentRef={contentRef}
+        turnElementsRef={turnElementsRef}
+        scrollToBottomSignal={scrollToBottomSignal}
+        onSelectTurn={handleSelectTurn}
+      />
 
       {showScrollToBottom && (
         <div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center">

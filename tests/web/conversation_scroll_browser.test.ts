@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { HTTPRequest } from "puppeteer-core";
-import { createTask, createTaskWorktree, getTask, initProject, updateProjectConfig } from "../../src/core/engine.ts";
+import { appendTaskMessage, createTask, createTaskWorktree, getTask, initProject, updateProjectConfig } from "../../src/core/engine.ts";
 import { withProjectWriteLock } from "../../src/core/fs.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
@@ -1617,6 +1617,409 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       expect(spawnedTargets.at(-1)).toEqual({ harness: "codex", model: "gpt-6.2-sol", reasoningEffort: "medium" });
       expect(pageErrors).toEqual([]);
     } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  runTest("navigates multi-turn conversations with the turn rail, previews turn info, and hides on single-turn or narrow panes", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "TurnRailDemo",
+      automation: { autoCheck: false, autoHeal: false },
+      checks: { commands: [] },
+    });
+
+    const singleTurnTask = await createTask(repoRoot, { title: "单轮会话" });
+    await appendTaskMessage(repoRoot, singleTurnTask.id, {
+      role: "user",
+      text: "只有一轮提问",
+    });
+    await appendTaskMessage(repoRoot, singleTurnTask.id, {
+      role: "assistant",
+      text: "单轮回复内容。",
+    });
+
+    const multiTurnTask = await createTask(repoRoot, { title: "多轮指引测试" });
+    const userMsgIds: string[] = [];
+    for (let i = 1; i <= 12; i++) {
+      const { message: userMsg } = await appendTaskMessage(repoRoot, multiTurnTask.id, {
+        role: "user",
+        text: `第 ${i} 轮用户需求：调整会话轮次导航细节 ${i}`,
+      });
+      userMsgIds.push(userMsg.id);
+      await appendTaskMessage(repoRoot, multiTurnTask.id, {
+        role: "assistant",
+        text: `第 ${i} 轮助手回复。\n\n${"这里是用于拉高每轮对话高度的详细设计说明段落。".repeat(8)}`,
+      });
+    }
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      await page.setViewport({ width: 1400, height: 860 });
+      page.on("pageerror", (err: Error) => pageErrors.push(err.message));
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      // Single-turn conversation hides the turn rail.
+      await page.waitForSelector(`[data-testid="sidebar-task-${singleTurnTask.id}"]`);
+      await page.click(`[data-testid="sidebar-task-${singleTurnTask.id}"]`);
+      await page.waitForSelector(`[data-testid="message-feed"]`);
+      expect(await page.$('[data-testid="turn-rail"]')).toBeNull();
+
+      // Switch to 12-turn conversation: rail renders 12 dots with the latest active.
+      await page.click(`[data-testid="sidebar-task-${multiTurnTask.id}"]`);
+      await page.waitForSelector('[data-testid="turn-rail"]');
+      await waitForFeedBottom(page);
+
+      const dotCount = await page.$$eval(
+        '[data-testid="turn-rail"] button[data-turn-index]',
+        (els: Element[]) => els.length,
+      );
+      expect(dotCount).toBe(12);
+
+      const lastTurnId = userMsgIds[11]!;
+      await page.waitForFunction(
+        (id: string) =>
+          document.querySelector(`[data-testid="turn-rail-dot-${id}"]`)?.getAttribute("data-active") === "true",
+        { timeout: 3000 },
+        lastTurnId,
+      );
+
+      // Hovering dot #4 shows the preview card with snippet, "4 / 12", and HH:mm timestamp within bounds.
+      const fourthTurnId = userMsgIds[3]!;
+      await page.hover(`[data-testid="turn-rail-dot-${fourthTurnId}"]`);
+      await page.waitForSelector('[data-testid="turn-rail-preview"]');
+
+      const previewInfo = await page.evaluate(() => {
+        const card = document.querySelector<HTMLElement>('[data-testid="turn-rail-preview"]')!;
+        const shell = document.querySelector<HTMLElement>(".message-feed-shell")!;
+        const cardRect = card.getBoundingClientRect();
+        const shellRect = shell.getBoundingClientRect();
+        return {
+          turnId: card.getAttribute("data-turn-id"),
+          text: card.textContent ?? "",
+          withinVerticalBounds:
+            cardRect.top >= shellRect.top && cardRect.bottom <= shellRect.bottom,
+        };
+      });
+      expect(previewInfo.turnId).toBe(fourthTurnId);
+      expect(previewInfo.text).toContain("第 4 轮用户需求：调整会话轮次导航细节 4");
+      expect(previewInfo.text).toContain("4 / 12");
+      expect(previewInfo.text).toMatch(/\d{2}:\d{2}/);
+      expect(previewInfo.withinVerticalBounds).toBe(true);
+
+      // Clicking dot #4 jumps smoothly to turn #4, activates dot #4, highlights the message, and shows jump-to-bottom.
+      await page.click(`[data-testid="turn-rail-dot-${fourthTurnId}"]`);
+      await page.waitForFunction(
+        (id: string) => {
+          const msg = document.querySelector<HTMLElement>(`[data-testid="msg-user-${id}"]`);
+          const viewport = document.querySelector<HTMLElement>(
+            '[data-testid="message-feed"] [data-slot="scroll-area-viewport"]',
+          );
+          if (!msg || !viewport) return false;
+          const delta = Math.abs(msg.getBoundingClientRect().top - viewport.getBoundingClientRect().top - 20);
+          return delta < 28;
+        },
+        { timeout: 5000 },
+        fourthTurnId,
+      );
+
+      const activeAfterJump = await page.$eval(
+        `[data-testid="turn-rail-dot-${fourthTurnId}"]`,
+        (el: Element) => el.getAttribute("data-active"),
+      );
+      expect(activeAfterJump).toBe("true");
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]');
+
+      // Moving pointer away from the rail dismisses the preview card.
+      await page.mouse.move(700, 200);
+      await page.waitForFunction(() => !document.querySelector('[data-testid="turn-rail-preview"]'), {
+        timeout: 3000,
+      });
+
+      // Returning to bottom restores active state to the latest turn (#12).
+      await page.click('[data-testid="scroll-to-bottom-btn"]');
+      await waitForFeedBottom(page);
+      await page.waitForFunction(
+        (id: string) =>
+          document.querySelector(`[data-testid="turn-rail-dot-${id}"]`)?.getAttribute("data-active") === "true",
+        { timeout: 5000 },
+        lastTurnId,
+      );
+
+      // Narrow feed container (< 560px) hides the turn rail cleanly.
+      await page.setViewport({ width: 480, height: 860 });
+      await page.waitForFunction(() => {
+        const rail = document.querySelector<HTMLElement>('[data-testid="turn-rail"]');
+        return Boolean(rail && getComputedStyle(rail).display === "none");
+      });
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
+
+  runTest("keeps pinned turn active on non-scrollable or bottom-clamped jumps, stays paused on growth, and recenters active dot when widening a 40-turn rail", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "TurnRailEdgeCases",
+      automation: { autoCheck: false, autoHeal: false },
+      checks: { commands: [] },
+    });
+
+    // 1) Short non-scrollable 3-turn task (F-1 non-scrollable case).
+    const shortTask = await createTask(repoRoot, { title: "短会话无滚动" });
+    const shortUserIds: string[] = [];
+    for (let i = 1; i <= 3; i++) {
+      const { message } = await appendTaskMessage(repoRoot, shortTask.id, {
+        role: "user",
+        text: `短对话第 ${i} 轮`,
+      });
+      shortUserIds.push(message.id);
+      await appendTaskMessage(repoRoot, shortTask.id, {
+        role: "assistant",
+        text: `简短回复 ${i}`,
+      });
+    }
+
+    // 2) Long task with short trailing turns so jumping downward to the penultimate turn clamps at bottom (F-1 + F-2).
+    const clampTask = await createTask(repoRoot, { title: "底端跳转不恢复跟随" });
+    const clampUserIds: string[] = [];
+    for (let i = 1; i <= 8; i++) {
+      const { message } = await appendTaskMessage(repoRoot, clampTask.id, {
+        role: "user",
+        text: `长对话第 ${i} 轮问题`,
+      });
+      clampUserIds.push(message.id);
+      await appendTaskMessage(repoRoot, clampTask.id, {
+        role: "assistant",
+        text:
+          i <= 6
+            ? `第 ${i} 轮长回复。\n\n${"撑高历史对话区域的正文段落内容。".repeat(12)}`
+            : `第 ${i} 轮简短回复。`,
+      });
+    }
+
+    // 3) 40-turn long conversation for narrow-to-wide rail recentering (F-3).
+    const fortyTurnTask = await createTask(repoRoot, { title: "40轮超长会话" });
+    const fortyUserIds: string[] = [];
+    for (let i = 1; i <= 40; i++) {
+      const { message } = await appendTaskMessage(repoRoot, fortyTurnTask.id, {
+        role: "user",
+        text: `超长会话第 ${i} 轮`,
+      });
+      fortyUserIds.push(message.id);
+      await appendTaskMessage(repoRoot, fortyTurnTask.id, {
+        role: "assistant",
+        text: `回复 ${i}`,
+      });
+    }
+
+    const stream = Promise.withResolvers<(text: string) => void>();
+    const finish = Promise.withResolvers<void>();
+    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => capabilities,
+      attach: (_child, options) => {
+        stream.resolve((text) => options.onDelta("text", text));
+        return {
+          driverId: "headless_cli",
+          capabilities,
+          done: finish.promise.then(() => {
+            options.onReplyText("流式完成");
+            return { exitCode: 0 };
+          }),
+          cancel: finish.resolve,
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: new HubExecutor({
+        initialHarnesses: [
+          {
+            id: "codex",
+            label: "Codex",
+            subscription: "none",
+            installed: true,
+            executable: "codex",
+            defaultModel: "gpt-6.2-sol",
+            detectedAt: Date.now(),
+            models: [{ id: "gpt-6.2-sol", label: "GPT-6.2-Sol", tier: "sota", source: "detected" }],
+          },
+        ],
+        driverRegistry: new RunDriverRegistry([mockDriver]),
+      }),
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      await page.setViewport({ width: 1400, height: 860 });
+      page.on("pageerror", (err: Error) => pageErrors.push(err.message));
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      // --- F-1 (non-scrollable): selecting an earlier turn keeps its dot active ---
+      await page.waitForSelector(`[data-testid="sidebar-task-${shortTask.id}"]`);
+      await page.click(`[data-testid="sidebar-task-${shortTask.id}"]`);
+      await page.waitForSelector('[data-testid="turn-rail"]');
+
+      const isNonScrollable = await page.$eval(FEED_VIEWPORT, (el: Element) => {
+        const vp = el as HTMLElement;
+        return vp.scrollHeight <= vp.clientHeight;
+      });
+      expect(isNonScrollable).toBe(true);
+
+      await page.click(`[data-testid="turn-rail-dot-${shortUserIds[0]!}"]`);
+      await new Promise((r) => setTimeout(r, 700));
+      const shortActiveAfterWait = await page.$eval(
+        `[data-testid="turn-rail-dot-${shortUserIds[0]!}"]`,
+        (el: Element) => el.getAttribute("data-active"),
+      );
+      expect(shortActiveAfterWait).toBe("true");
+
+      // --- F-1 + F-2: jumping downward to a near-bottom turn stays pinned and does NOT re-enable follow-bottom ---
+      await page.click(`[data-testid="sidebar-task-${clampTask.id}"]`);
+      await page.waitForSelector(`[data-testid="turn-rail-dot-${clampUserIds[7]!}"]`);
+      await waitForFeedBottom(page);
+
+      // Start a streaming 9th turn so we can grow content at the bottom right after landing on turn 8.
+      await page.type('[data-testid="composer-input"]', "第 9 轮流式输出");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="live-run-stream"]');
+      const emit = await stream.promise;
+      emit("第 9 轮初始短回复");
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("第 9 轮初始短回复"),
+      );
+      await waitForFeedBottom(page);
+
+      // Jump up to turn #1 so we are far in history (followBottom = false).
+      await page.click(`[data-testid="turn-rail-dot-${clampUserIds[0]!}"]`);
+      await page.waitForFunction(
+        (selector: string) => {
+          const vp = document.querySelector<HTMLElement>(selector);
+          return Boolean(vp && vp.scrollTop < 60);
+        },
+        { timeout: 5000 },
+        FEED_VIEWPORT,
+      );
+
+      // Now click the penultimate turn (#8) — jumping downward clamps scrollTop to the bottom.
+      const penultimateId = clampUserIds[7]!;
+      await page.click(`[data-testid="turn-rail-dot-${penultimateId}"]`);
+      await waitForFeedBottom(page);
+      // Wait long enough for any jump lock or scrollend handler to settle.
+      await new Promise((r) => setTimeout(r, 700));
+
+      // Penultimate dot (#8) must stay active instead of flipping to turn #9.
+      expect(
+        await page.$eval(`[data-testid="turn-rail-dot-${penultimateId}"]`, (el: Element) =>
+          el.getAttribute("data-active"),
+        ),
+      ).toBe("true");
+
+      const landedTop = await readFeedScrollTop(page);
+
+      // Stream a tall block on turn #9: viewport must NOT be dragged away from turn #8!
+      emit("\n\n" + "后续追加的流式内容段落用于撑高视口底部。\n\n".repeat(12) + "TAIL-GROWTH-END");
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("TAIL-GROWTH-END"),
+      );
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+
+      expect(await readFeedDistance(page)).toBeGreaterThan(80);
+      expect(await readFeedScrollTop(page)).toBeCloseTo(landedTop, 0);
+      expect(
+        await page.$eval(`[data-testid="turn-rail-dot-${penultimateId}"]`, (el: Element) =>
+          el.getAttribute("data-active"),
+        ),
+      ).toBe("true");
+
+      // Explicitly clicking scroll-to-bottom releases the pin and highlights the latest turn (#9).
+      await page.click('[data-testid="scroll-to-bottom-btn"]');
+      await waitForFeedBottom(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('[data-testid="turn-rail"] button[data-turn-index="9"]')?.getAttribute("data-active") ===
+          "true",
+        { timeout: 5000 },
+      );
+
+      finish.resolve();
+      await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true });
+
+      // --- F-3: 40-turn conversation opened in narrow viewport then expanded keeps dot #40 visible in rail ---
+      await page.setViewport({ width: 480, height: 860 });
+      await page.click('[data-testid="sidebar-expand-btn"]').catch(() => {});
+      await page.waitForSelector(`[data-testid="sidebar-task-${fortyTurnTask.id}"]`);
+      await page.click(`[data-testid="sidebar-task-${fortyTurnTask.id}"]`);
+      await page.waitForSelector(`[data-testid="turn-rail-dot-${fortyUserIds[39]!}"]`);
+
+      // Confirm rail is hidden while narrow.
+      const hiddenWhileNarrow = await page.evaluate(() => {
+        const rail = document.querySelector<HTMLElement>('[data-testid="turn-rail"]');
+        return Boolean(rail && getComputedStyle(rail).display === "none");
+      });
+      expect(hiddenWhileNarrow).toBe(true);
+
+      // Expand to desktop width: active dot #40 must automatically scroll into view inside the rail track.
+      await page.setViewport({ width: 1400, height: 860 });
+      await page.waitForFunction(
+        (dotId: string) => {
+          const track = document.querySelector<HTMLElement>(".turn-rail-track");
+          const dot = document.querySelector<HTMLElement>(`[data-testid="turn-rail-dot-${dotId}"]`);
+          if (!track || !dot) return false;
+          const trackRect = track.getBoundingClientRect();
+          const dotRect = dot.getBoundingClientRect();
+          return (
+            trackRect.height > 0 &&
+            dot.getAttribute("data-active") === "true" &&
+            dotRect.top >= trackRect.top - 1 &&
+            dotRect.bottom <= trackRect.bottom + 1
+          );
+        },
+        { timeout: 5000 },
+        fortyUserIds[39]!,
+      );
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      finish.resolve();
       await browser.close();
     }
   }, 60_000);
