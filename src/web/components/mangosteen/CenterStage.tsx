@@ -1,5 +1,6 @@
 import { Component, createRef, useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  ArrowUpRight,
   CheckCircle2,
   FileDiff,
   FileText,
@@ -51,6 +52,7 @@ import {
   handleDesktopHeaderDoubleClick,
   useDesktopRuntimeInfo,
 } from "./DesktopTitlebar.tsx";
+import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
@@ -848,13 +850,13 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 </>
               )}
 
-              {isGeneral && hub?.hubMode && detail.state.status !== "closed" && (
+              {isGeneral && hub?.hubMode && (
                 <Button
                   type="button"
                   size="xs"
                   variant="outline"
                   data-testid="header-promote-btn"
-                  title="将当前通用会话转入本地项目任务"
+                  title="将当前通用会话转入项目任务"
                   onClick={() => setPromoteOpen(true)}
                 >
                   <FolderInput aria-hidden="true" className="size-3.5" />
@@ -912,6 +914,50 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       )}
 
       <QueryRefreshNotice projectId={activeProjectId} taskId={selectedTaskId} />
+
+      {detail && isGeneral && (detail.state.promotedTo?.length ?? 0) > 0 && (
+        <div className="shrink-0 px-3 pt-2 sm:px-4">
+          <Alert variant="info" data-testid="general-promoted-banner" className="text-xs">
+            <FolderInput aria-hidden="true" />
+            <AlertDescription className="flex flex-row flex-wrap items-center gap-2 text-foreground">
+              <span className="text-muted-foreground">
+                {detail.state.promotedTo!.length > 1
+                  ? `已转入 ${detail.state.promotedTo!.length} 个项目任务`
+                  : "已转入项目任务"}
+              </span>
+              {detail.state.promotedTo!.map((record) => {
+                const targetProj = hub?.projects?.find((p) => p.id === record.projectId) ?? null;
+                const targetOffline = targetProj?.nodeOnline === false;
+                const targetMissing = Boolean(hub?.hubMode && !targetProj);
+                const disabled = targetMissing || targetOffline;
+                const tooltip = targetMissing
+                  ? `项目「${record.projectName}」已从工作台移除`
+                  : targetOffline
+                    ? `项目「${record.projectName}」所在设备当前离线`
+                    : `跳转到「${record.projectName}」的任务「${record.taskTitle}」`;
+                return (
+                  <Button
+                    key={`${record.projectId}:${record.taskId}`}
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={disabled}
+                    title={tooltip}
+                    data-testid={`promoted-target-${record.taskId}`}
+                    className="max-w-full"
+                    onClick={() => selectTask(record.taskId, record.projectId)}
+                  >
+                    <span className="max-w-60 truncate">
+                      {record.projectName} · {record.taskTitle}
+                    </span>
+                    <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+                  </Button>
+                );
+              })}
+            </AlertDescription>
+          </Alert>
+        </div>
+      )}
 
       {detail && (
         <TaskRecoveryBanner
@@ -984,6 +1030,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           onOpenChange={setPromoteOpen}
           projectId={activeProjectId}
           detail={detail}
+          sourceBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
         />
       )}
 

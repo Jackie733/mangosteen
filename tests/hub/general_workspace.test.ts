@@ -11,6 +11,7 @@ import {
   createTaskWorktree,
   deleteTask,
   detectWorktreeFileOverlaps,
+  enqueueTurn,
   ensureGeneralWorkspaceInitializedSync,
   ensureTaskWorktreeMounted,
   generalTaskScratchDirPath,
@@ -24,18 +25,25 @@ import {
   readGeneralTaskScratchFile,
   readProjectMeta,
   readTaskPlanMarkdown,
+  readTaskState,
+  recordTaskPromotion,
+  reopenTask,
   resolveTaskCodeRoot,
   rollbackTaskToWipCheckpoint,
   runTaskChecks,
   saveTaskPlan,
   syncTaskWorktreeWithMain,
   taskHandoffPath,
+  taskJsonPath,
+  updateTaskMeta,
 } from "../../src/core/engine.ts";
+import { MAX_TASK_BYTES } from "../../src/core/types.ts";
 import { stageUpload } from "../../src/core/attachments.ts";
+import { validateTaskState } from "../../src/core/validate.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
-import { promoteGeneralTaskToProject } from "../../src/hub/promote.ts";
+import { prepareGeneralTaskPromoteBundle, promoteGeneralTaskToProject } from "../../src/hub/promote.ts";
 import { buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 import { registerHubProject, updateHubProject } from "../../src/hub/registry.ts";
 import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
@@ -510,5 +518,163 @@ describe("General Workspace (Non-Project Conversations)", () => {
         targetRoot: targetRepo,
       }),
     ).rejects.toThrow(/通用会话/);
+  });
+
+  test("recordTaskPromotion records target lineage, optionally closes source, preserves scratch, and validates schema", async () => {
+    setupIsolatedHub();
+    const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+    const source = await createTask(generalRoot, { title: "多项目拆解讨论" });
+    const scratchDir = generalTaskScratchDirPath(source.id);
+    fs.mkdirSync(scratchDir, { recursive: true });
+    fs.writeFileSync(path.join(scratchDir, "notes.md"), "保留临时草稿\n", "utf8");
+
+    // 1. Keep open when closeSource=false.
+    const first = await recordTaskPromotion(generalRoot, source.id, {
+      projectId: "proj-frontend",
+      projectName: "Frontend",
+      targetTaskId: "task-fe000001",
+      targetTaskTitle: "前端交互实现",
+      closeSource: false,
+    });
+    expect(first.closedNow).toBe(false);
+    expect(first.state.status).toBe("open");
+    expect(first.state.promotedTo).toHaveLength(1);
+    expect(first.state.promotedTo?.[0]).toMatchObject({
+      projectId: "proj-frontend",
+      projectName: "Frontend",
+      taskId: "task-fe000001",
+      taskTitle: "前端交互实现",
+    });
+    expect(first.state.messages.at(-1)?.text).toContain("已转入项目「Frontend」的任务「前端交互实现」");
+
+    // 2. Close when closeSource=true and append second project target without removing scratch files.
+    const second = await recordTaskPromotion(generalRoot, source.id, {
+      projectId: "proj-backend",
+      projectName: "Backend",
+      targetTaskId: "task-be000002",
+      targetTaskTitle: "后端接口实现",
+      closeSource: true,
+    });
+    expect(second.closedNow).toBe(true);
+    expect(second.state.status).toBe("closed");
+    expect(second.state.closedAt).toBeGreaterThan(0);
+    expect(second.state.promotedTo).toHaveLength(2);
+    expect(second.state.messages.at(-1)?.text).toContain("已关闭归档");
+    expect(fs.existsSync(path.join(scratchDir, "notes.md"))).toBe(true);
+
+    // Persisted task.json passes strict schema validation, and corrupt promotedTo is rejected.
+    const persisted = readTaskState(generalRoot, source.id);
+    expect(persisted.promotedTo).toHaveLength(2);
+    expect(() =>
+      validateTaskState({
+        ...persisted,
+        promotedTo: [{ projectId: "p", projectName: "P", taskId: "bad-id", taskTitle: "t", promotedAt: 1 }],
+      }),
+    ).toThrow(/promotedTo/);
+  });
+
+  test("F-1: recordTaskPromotion keeps source open and preserves queuedTurns and attentionReason when queue is non-empty", async () => {
+    setupIsolatedHub();
+    const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+    const source = await createTask(generalRoot, { title: "含待重试排队指令的会话" });
+    await enqueueTurn(generalRoot, source.id, { text: "继续分析边界条件", mode: "plan" });
+    await updateTaskMeta(generalRoot, source.id, { attentionReason: "排队消息启动失败（已保留在队列中）：timeout" });
+
+    const res = await recordTaskPromotion(generalRoot, source.id, {
+      projectId: "proj-queue",
+      projectName: "QueueRepo",
+      targetTaskId: "task-q0000001",
+      targetTaskTitle: "排队转入任务",
+      closeSource: true,
+    });
+    expect(res.closedNow).toBe(false);
+    expect(res.closeSkippedReason).toBe("queued_turns");
+    expect(res.state.status).toBe("open");
+    expect(res.state.queuedTurns).toHaveLength(1);
+    expect(res.state.queuedTurns[0]?.text).toBe("继续分析边界条件");
+    expect(res.state.attentionReason).toBe("排队消息启动失败（已保留在队列中）：timeout");
+    expect(res.state.promotedTo).toHaveLength(1);
+
+    const reread = readTaskState(generalRoot, source.id);
+    expect(reread.status).toBe("open");
+    expect(reread.queuedTurns).toHaveLength(1);
+    expect(reread.attentionReason).toContain("排队消息启动失败");
+    expect(reread.promotedTo?.[0]?.taskId).toBe("task-q0000001");
+  });
+
+  test("F-2: recordTaskPromotion keeps near-2MiB task.json readable via bounded serialization and size_limit fallback", async () => {
+    setupIsolatedHub();
+    const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+
+    // Case A: Pretty-printed task.json just below MAX_TASK_BYTES falls back to compact JSON and stays readable.
+    const nearPretty = await createTask(generalRoot, { title: "接近 2MiB 的格式化会话" });
+    const chunkText = "A".repeat(240_000);
+    for (let i = 0; i < 8; i++) {
+      await appendTaskMessage(generalRoot, nearPretty.id, { role: "assistant", text: chunkText });
+    }
+    const baseBytes = fs.statSync(taskJsonPath(generalRoot, nearPretty.id)).size;
+    const padBytes = MAX_TASK_BYTES - baseBytes - 180;
+    expect(padBytes).toBeGreaterThan(0);
+    await appendTaskMessage(generalRoot, nearPretty.id, { role: "user", text: "P".repeat(padBytes) });
+    const prettySizeBefore = fs.statSync(taskJsonPath(generalRoot, nearPretty.id)).size;
+    expect(prettySizeBefore).toBeLessThanOrEqual(MAX_TASK_BYTES);
+    expect(prettySizeBefore).toBeGreaterThan(MAX_TASK_BYTES - 1024);
+
+    const resA = await recordTaskPromotion(generalRoot, nearPretty.id, {
+      projectId: "proj-large",
+      projectName: "LargeRepo",
+      targetTaskId: "task-big00001",
+      targetTaskTitle: "大容量转入任务",
+      closeSource: true,
+    });
+    expect(resA.closedNow).toBe(true);
+    expect(fs.statSync(taskJsonPath(generalRoot, nearPretty.id)).size).toBeLessThanOrEqual(MAX_TASK_BYTES);
+    const rereadA = readTaskState(generalRoot, nearPretty.id);
+    expect(rereadA.status).toBe("closed");
+    expect(rereadA.promotedTo?.[0]?.taskId).toBe("task-big00001");
+    const reopenedA = await reopenTask(generalRoot, nearPretty.id);
+    expect(reopenedA.status).toBe("open");
+    expect(reopenedA.messages.length).toBeGreaterThanOrEqual(9);
+
+    // Case B: Already-compact task.json right below MAX_TASK_BYTES must never write an oversize task.json.
+    const nearCompact = await createTask(generalRoot, { title: "接近 2MiB 的紧凑会话" });
+    const rawCompactState = readTaskState(generalRoot, nearCompact.id);
+    const compactMsgs = [];
+    for (let i = 0; i < 8; i++) {
+      compactMsgs.push({
+        id: `msg-c00000000${i}`,
+        at: rawCompactState.createdAt + i + 1,
+        role: "assistant" as const,
+        text: "B".repeat(250_000),
+      });
+    }
+    const baseCompact = { ...rawCompactState, messages: compactMsgs };
+    const baseCompactBytes = Buffer.byteLength(`${JSON.stringify(baseCompact)}\n`, "utf8");
+    const fillerLen = MAX_TASK_BYTES - baseCompactBytes - 120;
+    expect(fillerLen).toBeGreaterThan(0);
+    compactMsgs.push({
+      id: "msg-c000000099",
+      at: rawCompactState.createdAt + 99,
+      role: "user" as const,
+      text: "C".repeat(fillerLen),
+    });
+    const compactJson = `${JSON.stringify({ ...rawCompactState, messages: compactMsgs })}\n`;
+    expect(Buffer.byteLength(compactJson, "utf8")).toBeLessThanOrEqual(MAX_TASK_BYTES);
+    expect(Buffer.byteLength(compactJson, "utf8")).toBeGreaterThan(MAX_TASK_BYTES - 160);
+    fs.writeFileSync(taskJsonPath(generalRoot, nearCompact.id), compactJson, "utf8");
+
+    const resB = await recordTaskPromotion(generalRoot, nearCompact.id, {
+      projectId: "proj-compact",
+      projectName: "CompactRepo",
+      targetTaskId: "task-cmp00002",
+      targetTaskTitle: "紧凑上限转入",
+      closeSource: true,
+    });
+    expect(fs.statSync(taskJsonPath(generalRoot, nearCompact.id)).size).toBeLessThanOrEqual(MAX_TASK_BYTES);
+    const rereadB = readTaskState(generalRoot, nearCompact.id);
+    expect(rereadB.messages).toHaveLength(9);
+    expect(resB.closedNow).toBe(false);
+    expect(resB.closeSkippedReason).toBe("size_limit");
+    expect(rereadB.status).toBe("open");
   });
 });

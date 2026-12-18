@@ -9,6 +9,8 @@ import {
   ensureGeneralWorkspaceInitializedSync,
   generalTaskScratchDirPath,
   initProject,
+  readTaskState,
+  reopenTask,
   taskPlanPath,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
@@ -323,9 +325,13 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       const generalTaskId = new URL(page.url()).searchParams.get("task")!;
       expect(generalTaskId).toMatch(/^task-/);
 
-      // Promote to PromoUI; verify a background Hub refresh does not wipe user edits in the dialog.
+      // Promote to PromoUI; verify closeSource switch defaults to ON and a background Hub refresh does not wipe edits.
       await page.click('[data-testid="header-promote-btn"]');
       await page.waitForSelector('[data-testid="promote-task-dialog"]');
+      await page.waitForSelector('[data-testid="promote-close-source-toggle"]');
+      expect(
+        await page.$eval('[data-testid="promote-close-source-toggle"]', (el) => el.getAttribute("aria-checked")),
+      ).toBe("true");
       await page.waitForSelector('[data-testid="promote-task-title-input"]');
       await page.click('[data-testid="promote-task-title-input"]', { count: 3 });
       await page.type('[data-testid="promote-task-title-input"]', "自定义缓存任务标题");
@@ -365,8 +371,33 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
         () => (document.body.textContent ?? "").includes("已从通用会话"),
         { timeout: 10_000 },
       );
+      const promotedTaskId = new URL(page.url()).searchParams.get("task")!;
+      expect(promotedTaskId).toMatch(/^task-/);
 
-      // Mark the original general conversation as needing attention, then open Mod+Shift+J while in PromoUI.
+      // Navigate back to the original general conversation: verify it was auto-closed, shows the promotion jump banner,
+      // keeps the Promote button available for multi-project splitting, and clicking the target jumps back to PromoUI.
+      await page.goto(
+        `${server.url}/?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}&task=${encodeURIComponent(generalTaskId)}`,
+        { waitUntil: "networkidle0" },
+      );
+      await page.waitForSelector('[data-testid="general-promoted-banner"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="header-promote-btn"]');
+      const bannerText = await page.$eval('[data-testid="general-promoted-banner"]', (el) => el.textContent ?? "");
+      expect(bannerText).toContain("PromoUI");
+      expect(bannerText).toContain("自定义缓存任务标题");
+      await page.click(`[data-testid="promoted-target-${promotedTaskId}"]`);
+      await page.waitForFunction(
+        (targetProjId: string, expectedTaskId: string) => {
+          const params = new URLSearchParams(window.location.search);
+          return params.get("project") === targetProjId && params.get("task") === expectedTaskId;
+        },
+        { timeout: 10_000 },
+        project.id,
+        promotedTaskId,
+      );
+
+      // Reopen the general conversation and mark it as needing attention, then open Mod+Shift+J while in PromoUI.
+      await reopenTask(generalRootRef.root, generalTaskId);
       await updateTaskMeta(generalRootRef.root, generalTaskId, { attentionReason: "通用会话待确认" });
       await page.keyboard.down("Control");
       await page.keyboard.down("Shift");

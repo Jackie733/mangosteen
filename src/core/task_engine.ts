@@ -51,6 +51,7 @@ import {
   type TaskMessage,
   type TaskPasteBlock,
   type TaskPasteBlockHint,
+  type TaskPromotionRecord,
   type TaskState,
   type TaskStatus,
   type TaskSummary,
@@ -1046,6 +1047,136 @@ export async function closeTask(root: string, taskId: string): Promise<TaskState
       queuedTurns: [],
     },
   }));
+}
+
+function sanitizePromotionField(raw: string, fallback: string, maxBytes = 200): string {
+  const cleaned = raw
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const base = cleaned || fallback;
+  if (Buffer.byteLength(base, "utf8") <= maxBytes) return base;
+  let out = "";
+  for (const ch of base) {
+    if (Buffer.byteLength(`${out}${ch}...`, "utf8") > maxBytes) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}...`;
+}
+
+export type TaskPromotionCloseSkippedReason = "running" | "queued_turns" | "size_limit";
+
+export async function recordTaskPromotion(
+  root: string,
+  taskId: string,
+  input: {
+    projectId: string;
+    projectName: string;
+    targetTaskId: string;
+    targetTaskTitle: string;
+    closeSource?: boolean;
+  },
+): Promise<{
+  state: TaskState;
+  record: TaskPromotionRecord;
+  closedNow: boolean;
+  closeSkippedReason?: Exclude<TaskPromotionCloseSkippedReason, "running">;
+}> {
+  assertTaskId(input.targetTaskId);
+  const projectId = sanitizePromotionField(input.projectId, "project", 256);
+  const projectName = sanitizePromotionField(input.projectName, projectId, 200);
+  const taskTitle = sanitizePromotionField(input.targetTaskTitle, "转入任务", 200);
+
+  let createdRecord!: TaskPromotionRecord;
+  let closedNow = false;
+  let closeSkippedReason: Exclude<TaskPromotionCloseSkippedReason, "running"> | undefined;
+
+  const attemptWrite = async (includeNotice: boolean): Promise<TaskState> =>
+    mutateTask(root, taskId, undefined, (current, now) => {
+      const existing = current.promotedTo ?? [];
+      const existingMatch = existing.find((item) => item.projectId === projectId && item.taskId === input.targetTaskId);
+      createdRecord = {
+        projectId,
+        projectName,
+        taskId: input.targetTaskId,
+        taskTitle,
+        promotedAt: existingMatch?.promotedAt ?? now,
+      };
+      const promotedTo = [
+        ...existing.filter((item) => !(item.projectId === projectId && item.taskId === input.targetTaskId)),
+        createdRecord,
+      ]
+        .sort((a, b) => a.promotedAt - b.promotedAt)
+        .slice(-50);
+
+      const canClose = input.closeSource === true && current.status !== "closed";
+      const hasQueuedTurns = canClose && current.queuedTurns.length > 0;
+      const shouldClose = canClose && !hasQueuedTurns;
+      closedNow = shouldClose;
+      closeSkippedReason = hasQueuedTurns ? "queued_turns" : undefined;
+
+      let nextMessages = current.messages;
+      if (includeNotice) {
+        const noticeText = shouldClose
+          ? `已转入项目「${projectName}」的任务「${taskTitle}」，当前通用会话已关闭归档。`
+          : hasQueuedTurns
+            ? `已转入项目「${projectName}」的任务「${taskTitle}」（当前存在待执行指令，原会话保持打开）。`
+            : `已转入项目「${projectName}」的任务「${taskTitle}」。`;
+        const noticeMessage: TaskMessage = {
+          id: `msg-${randomBytes(5).toString("hex")}`,
+          at: now,
+          role: "system",
+          text: noticeText,
+        };
+        nextMessages = [...current.messages, noticeMessage];
+        if (nextMessages.length > MAX_TASK_MESSAGES) {
+          const oldest = nextMessages[0]!;
+          const preserve = oldest.role === "user" && (!oldest.slashCommand || oldest.slashCommand === "plan");
+          nextMessages.splice(preserve ? 1 : 0, nextMessages.length - MAX_TASK_MESSAGES);
+        }
+      }
+
+      return {
+        state: {
+          ...current,
+          promotedTo,
+          messages: nextMessages,
+          ...(shouldClose
+            ? {
+                status: "closed" as const,
+                closedAt: now,
+                attentionReason: null,
+                queuedTurns: [],
+              }
+            : {}),
+        },
+      };
+    });
+
+  try {
+    const state = await attemptWrite(true);
+    return { state, record: createdRecord, closedNow, ...(closeSkippedReason ? { closeSkippedReason } : {}) };
+  } catch (err) {
+    if (!(err instanceof MangosteenError) || err.code !== "payload_too_large") throw err;
+  }
+
+  // Fallback when task.json is near the 2 MiB ceiling: omit optional system notice first;
+  // if even promotedTo + close still exceeds MAX_TASK_BYTES, keep the original record readable intact.
+  try {
+    const state = await attemptWrite(false);
+    return { state, record: createdRecord, closedNow, ...(closeSkippedReason ? { closeSkippedReason } : {}) };
+  } catch (err) {
+    if (!(err instanceof MangosteenError) || err.code !== "payload_too_large") throw err;
+    const current = readTaskState(root, taskId);
+    const now = Date.now();
+    return {
+      state: current,
+      record: createdRecord ?? { projectId, projectName, taskId: input.targetTaskId, taskTitle, promotedAt: now },
+      closedNow: false,
+      closeSkippedReason: "size_limit",
+    };
+  }
 }
 
 export async function reopenTask(root: string, taskId: string): Promise<TaskState> {

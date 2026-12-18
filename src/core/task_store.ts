@@ -362,6 +362,29 @@ function removeIndexEntryUnlocked(root: string, taskId: string): void {
   atomicWriteJson(tasksIndexPath(root), { schemaVersion: SCHEMA_VERSION, tasks: nextTasks } satisfies TaskIndexFile);
 }
 
+function serializeTaskStateWithinLimit(state: TaskState): string | null {
+  const pretty = `${JSON.stringify(state, null, 2)}\n`;
+  if (Buffer.byteLength(pretty, "utf8") <= MAX_TASK_BYTES) {
+    return pretty;
+  }
+  const compact = `${JSON.stringify(state)}\n`;
+  if (Buffer.byteLength(compact, "utf8") <= MAX_TASK_BYTES) {
+    return compact;
+  }
+  return null;
+}
+
+function serializeTaskStateOrThrow(state: TaskState): string {
+  const serialized = serializeTaskStateWithinLimit(state);
+  if (serialized === null) {
+    throw new MangosteenError(
+      "payload_too_large",
+      `task.json 序列化后超过上限（${MAX_TASK_BYTES} 字节），已拒绝写入以保留原记录可读`,
+    );
+  }
+  return serialized;
+}
+
 export async function createTaskRecord(
   root: string,
   state: TaskState,
@@ -370,8 +393,9 @@ export async function createTaskRecord(
   const base = canonicalRoot(root);
   return withProjectWriteLock(base, () => {
     const validated = validateTaskState(state);
+    const serialized = serializeTaskStateOrThrow(validated);
     fs.mkdirSync(taskDir(base, validated.id), { recursive: true });
-    atomicWriteJson(taskJsonPath(base, validated.id), validated);
+    atomicWriteFile(taskJsonPath(base, validated.id), serialized);
     if (initialPlanMarkdown !== undefined && initialPlanMarkdown !== null) {
       writeTaskPlanMarkdown(base, validated.id, initialPlanMarkdown);
     }
@@ -408,7 +432,8 @@ export async function mutateTask(
       revision: current.revision + 1,
       updatedAt: res.preserveUpdatedAt ? current.updatedAt : Math.max(now, res.state.updatedAt ?? now),
     });
-    atomicWriteJson(taskJsonPath(base, taskId), next);
+    const serialized = serializeTaskStateOrThrow(next);
+    atomicWriteFile(taskJsonPath(base, taskId), serialized);
     if (res.planMarkdown === null) {
       deleteTaskPlanMarkdown(base, taskId);
     } else if (typeof res.planMarkdown === "string") {

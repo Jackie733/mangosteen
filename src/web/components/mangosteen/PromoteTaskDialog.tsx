@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  Archive,
   Check,
   FileText,
   Folder,
@@ -10,7 +11,7 @@ import {
   Paperclip,
   Sparkles,
 } from "lucide-react";
-import type { TaskDetail } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, type TaskDetail } from "../../../core/types.ts";
 import { api, type HubProjectSummary } from "../../api.ts";
 import { cn } from "../../lib/utils.ts";
 import { invalidateProjectTasks, queryClient, qk, useHubStateQuery } from "../../queries.ts";
@@ -38,11 +39,13 @@ export function PromoteTaskDialog({
   onOpenChange,
   projectId,
   detail,
+  sourceBusy = false,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projectId: string | null;
   detail: TaskDetail;
+  sourceBusy?: boolean;
 }) {
   const selectTask = useUiStore((s) => s.selectTask);
   const setAddProjectOpen = useUiStore((s) => s.setAddProjectOpen);
@@ -58,13 +61,24 @@ export function PromoteTaskDialog({
   const [targetProjectId, setTargetProjectId] = useState<string>("");
   const [title, setTitle] = useState("");
   const [useWorktree, setUseWorktree] = useState(true);
+  const [closeSource, setCloseSource] = useState(true);
   const [initialPrompt, setInitialPrompt] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  const isSourceClosed = detail.state.status === "closed";
+  const isSourceRunning = Boolean(detail.isRunning || sourceBusy);
+  const hasSourceQueuedTurns = detail.state.queuedTurns.length > 0;
+  const closeBlockedReason: "running" | "queued_turns" | null = isSourceRunning
+    ? "running"
+    : hasSourceQueuedTurns
+      ? "queued_turns"
+      : null;
 
   // Initialize editable fields only when opening the dialog or switching source task.
   useEffect(() => {
     if (!open) return;
     setTitle(detail.state.title);
+    setCloseSource(!isSourceClosed && !closeBlockedReason);
     setInitialPrompt("");
     setSubmitting(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -107,25 +121,42 @@ export function PromoteTaskDialog({
     setSubmitting(true);
     try {
       const trimmedPrompt = initialPrompt.trim();
+      const effectiveCloseSource = !isSourceClosed && !closeBlockedReason && closeSource;
       const res = await api.promoteTask(
         detail.state.id,
         {
           targetProjectId: selectedProject.id,
           title: title.trim() || detail.state.title,
           useWorktree: selectedProject.isGitRepo ? useWorktree : false,
+          closeSource: effectiveCloseSource,
           ...(trimmedPrompt ? { initialPrompt: trimmedPrompt } : {}),
         },
         projectId,
       );
       await queryClient.invalidateQueries({ queryKey: qk.hub });
       invalidateProjectTasks(res.projectId, res.detail.state.id);
+      invalidateProjectTasks(projectId ?? GENERAL_WORKSPACE_ID, detail.state.id);
       if (res.dispatchError && trimmedPrompt) {
         patchDraft(res.detail.state.id, { text: trimmedPrompt });
       }
       onOpenChange(false);
       selectTask(res.detail.state.id, res.projectId);
-      if (res.dispatchError) {
+      if (res.sourceUpdateError) {
+        const extra = res.dispatchError ? `；且首条消息发送失败：${res.dispatchError}` : "";
+        showToast(
+          `已转入项目「${res.projectName}」，但原会话未能自动更新/关闭（${res.sourceUpdateError}），可稍后手动关闭${extra}`,
+          "warning",
+        );
+      } else if (res.dispatchError) {
         showToast(`已转入项目「${res.projectName}」，但首条消息发送失败：${res.dispatchError}`, "warning");
+      } else if (res.sourceCloseSkippedReason === "running") {
+        showToast(`已转入项目「${res.projectName}」（原会话仍在运行，已保持打开）`, "success");
+      } else if (res.sourceCloseSkippedReason === "queued_turns") {
+        showToast(`已转入项目「${res.projectName}」（原会话存在待执行指令，已保持打开）`, "success");
+      } else if (res.sourceCloseSkippedReason === "size_limit") {
+        showToast(`已转入项目「${res.projectName}」（原会话记录接近容量上限，已保留原样）`, "success");
+      } else if (res.sourceClosed && !isSourceClosed) {
+        showToast(`已转入项目「${res.projectName}」，原通用会话已关闭归档`, "success");
       } else {
         showToast(`已转入项目「${res.projectName}」`, "success");
       }
@@ -250,6 +281,41 @@ export function PromoteTaskDialog({
                     data-testid="promote-worktree-toggle"
                     checked={useWorktree}
                     onCheckedChange={(v) => setUseWorktree(Boolean(v))}
+                  />
+                </div>
+              )}
+
+              {!isSourceClosed && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted px-3 py-2">
+                  <div className="min-w-0">
+                    <Label
+                      htmlFor="promote-close-source-switch"
+                      className={cn(
+                        "flex items-center gap-2 text-xs font-medium text-foreground",
+                        closeBlockedReason ? "cursor-not-allowed opacity-70" : "cursor-pointer",
+                      )}
+                    >
+                      <Archive aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                      <span>转入后关闭原会话</span>
+                    </Label>
+                    {closeBlockedReason === "running" && (
+                      <p className="mt-0.5 text-[11px] text-muted-foreground" data-testid="promote-close-source-running-hint">
+                        当前会话仍在运行，转入后将保持打开
+                      </p>
+                    )}
+                    {closeBlockedReason === "queued_turns" && (
+                      <p className="mt-0.5 text-[11px] text-muted-foreground" data-testid="promote-close-source-queued-hint">
+                        当前会话存在待执行指令，转入后将保持打开
+                      </p>
+                    )}
+                  </div>
+                  <Switch
+                    id="promote-close-source-switch"
+                    size="sm"
+                    data-testid="promote-close-source-toggle"
+                    disabled={Boolean(closeBlockedReason)}
+                    checked={!closeBlockedReason && closeSource}
+                    onCheckedChange={(v) => setCloseSource(Boolean(v))}
                   />
                 </div>
               )}

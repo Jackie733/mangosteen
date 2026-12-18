@@ -4,12 +4,17 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+  enqueueTurn,
   ensureGeneralWorkspaceInitializedSync,
   ensureTaskWorktreeMounted,
   generalWorkspaceRoot,
+  readTaskState,
+  reopenTask,
   saveTaskPlan,
+  taskJsonPath,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
+import { withProjectWriteLock } from "../../src/core/fs.ts";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../src/core/types.ts";
 import { runCli } from "../../src/cli/index.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
@@ -311,7 +316,7 @@ describe("Mangosteen Server General Workspace API", () => {
     );
     expect(escapeRes.status).toBe(400);
 
-    // 2. Promote general chat to PromoRepo with initialPrompt.
+    // 2. Promote general chat to PromoRepo with initialPrompt (defaults to closing source general chat).
     const promoteRes = await fetch(
       `${server.url}/api/tasks/${genTaskId}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
       {
@@ -328,12 +333,31 @@ describe("Mangosteen Server General Workspace API", () => {
     const promoted = await promoteRes.json() as {
       projectId: string;
       copiedPlan: boolean;
-      detail: { state: { id: string; worktree: { enabled: boolean } }; planMarkdown: string | null };
+      sourceClosed?: boolean;
+      detail: { state: { id: string; title: string; worktree: { enabled: boolean } }; planMarkdown: string | null };
     };
     expect(promoted.projectId).toBe(project.id);
     expect(promoted.copiedPlan).toBe(true);
+    expect(promoted.sourceClosed).toBe(true);
     expect(promoted.detail.state.worktree.enabled).toBe(true);
     expect(promoted.detail.planMarkdown).toContain("实施计划");
+
+    // Source general conversation is closed, records promotion target & system notice, and preserves scratch files.
+    const sourceAfterFirstPromote = readTaskState(genRoot, genTaskId);
+    expect(sourceAfterFirstPromote.status).toBe("closed");
+    expect(sourceAfterFirstPromote.promotedTo).toHaveLength(1);
+    expect(sourceAfterFirstPromote.promotedTo?.[0]).toMatchObject({
+      projectId: project.id,
+      projectName: project.name,
+      taskId: promoted.detail.state.id,
+      taskTitle: promoted.detail.state.title,
+    });
+    expect(sourceAfterFirstPromote.messages.at(-1)?.role).toBe("system");
+    expect(sourceAfterFirstPromote.messages.at(-1)?.text).toContain("已关闭归档");
+    const scratchAfterClose = await fetch(
+      `${server.url}/api/tasks/${genTaskId}/scratch-files?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+    ).then((r) => r.json()) as { files: Array<{ path: string }> };
+    expect(scratchAfterClose.files.some((f) => f.path === "summary.csv")).toBe(true);
 
     // Wait for promoted run to finish.
     const deadline = Date.now() + 5_000;
@@ -341,7 +365,8 @@ describe("Mangosteen Server General Workspace API", () => {
       await new Promise((r) => setTimeout(r, 25));
     }
 
-    // 3. Cross-workspace attention queue returns items from BOTH general workspace and PromoRepo.
+    // 3. Reopen general conversation, then verify cross-workspace attention queue returns items from BOTH spaces.
+    await reopenTask(genRoot, genTaskId);
     await updateTaskMeta(genRoot, genTaskId, { attentionReason: "通用会话待处理" });
     await updateTaskMeta(repoRoot, promoted.detail.state.id, { attentionReason: "项目任务待处理" });
     const attention = await fetch(`${server.url}/api/hub/attention`).then((r) => r.json()) as {
@@ -350,7 +375,7 @@ describe("Mangosteen Server General Workspace API", () => {
     expect(attention.tasks.some((t) => t.id === genTaskId && t.projectId === GENERAL_WORKSPACE_ID && t.workspaceKind === "general")).toBe(true);
     expect(attention.tasks.some((t) => t.id === promoted.detail.state.id && t.projectId === project.id && t.workspaceKind === "project")).toBe(true);
 
-    // 4. Promote still returns 201 + created task ID and reports dispatchError when initialPrompt dispatch fails.
+    // 4. Promote with closeSource=false keeps source open and still appends the second promotedTo record even if dispatch fails.
     const partialPromoteRes = await fetch(
       `${server.url}/api/tasks/${genTaskId}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
       {
@@ -359,6 +384,7 @@ describe("Mangosteen Server General Workspace API", () => {
         body: JSON.stringify({
           targetProjectId: project.id,
           title: "首条派发失败的转入任务",
+          closeSource: false,
           initialPrompt: "请使用不存在的 runner 执行",
           runnerOverride: { harness: "invalid-harness", model: "none" },
         }),
@@ -367,16 +393,23 @@ describe("Mangosteen Server General Workspace API", () => {
     expect(partialPromoteRes.status).toBe(201);
     const partialPromoted = await partialPromoteRes.json() as {
       projectId: string;
+      sourceClosed?: boolean;
       detail: { state: { id: string; title: string } };
       dispatch: unknown;
       dispatchError?: string;
     };
     expect(partialPromoted.projectId).toBe(project.id);
+    expect(partialPromoted.sourceClosed).toBe(false);
     expect(partialPromoted.detail.state.id).toMatch(/^task-/);
     expect(partialPromoted.detail.state.title).toBe("首条派发失败的转入任务");
     expect(partialPromoted.dispatch).toBeNull();
     expect(typeof partialPromoted.dispatchError).toBe("string");
     expect(partialPromoted.dispatchError!.length).toBeGreaterThan(0);
+
+    const sourceAfterSecondPromote = readTaskState(genRoot, genTaskId);
+    expect(sourceAfterSecondPromote.status).toBe("open");
+    expect(sourceAfterSecondPromote.promotedTo).toHaveLength(2);
+    expect(sourceAfterSecondPromote.promotedTo?.[1]?.taskId).toBe(partialPromoted.detail.state.id);
 
     // 5. CLI `mgs tasks --general --json` lists general conversations.
     let cliOut = "";
@@ -394,5 +427,306 @@ describe("Mangosteen Server General Workspace API", () => {
     const parsedCli = JSON.parse(cliOut) as { projectId: string; items: Array<{ id: string }> };
     expect(parsedCli.projectId).toBe(GENERAL_WORKSPACE_ID);
     expect(parsedCli.items.some((t) => t.id === genTaskId)).toBe(true);
+  });
+
+  test("skips closing the source general conversation when a run is still active", async () => {
+    const { plainDir } = makeNonGitWorkspace();
+    const repoRoot = makeGitRepo(path.dirname(plainDir), "running-promo-repo");
+    const { project } = registerHubProject(repoRoot, { name: "RunningPromoRepo", activate: false });
+    const { root: genRoot } = ensureGeneralWorkspaceInitializedSync();
+
+    let releaseRun!: () => void;
+    const runGate = new Promise<void>((resolve) => {
+      releaseRun = resolve;
+    });
+    const blockingDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-blocking", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          await runGate;
+          options.onReplyText("运行结束");
+          return { exitCode: 0 };
+        })();
+        return {
+          driverId: "headless_cli",
+          capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
+          done,
+          cancel: () => {
+            releaseRun();
+          },
+          steer: async () => ({ accepted: false, mode: "none" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([blockingDriver]),
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const createRes = await fetch(
+      `${server.url}/api/tasks?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "运行中的通用会话" }),
+      },
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { detail: { state: { id: string } } };
+    const genTaskId = created.detail.state.id;
+
+    const turnRes = await fetch(
+      `${server.url}/api/tasks/${genTaskId}/turns?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "保持运行中", mode: "plan" }),
+      },
+    );
+    expect(turnRes.status).toBe(200);
+
+    // Wait until the run is visibly active on the executor.
+    const startDeadline = Date.now() + 3_000;
+    while (!executor.getRuntimeSignalsForRoot(genRoot).get(genTaskId)?.isRunning && Date.now() < startDeadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(executor.getRuntimeSignalsForRoot(genRoot).get(genTaskId)?.isRunning).toBe(true);
+
+    try {
+      const promoteRes = await fetch(
+        `${server.url}/api/tasks/${genTaskId}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            targetProjectId: project.id,
+            closeSource: true,
+          }),
+        },
+      );
+      expect(promoteRes.status).toBe(201);
+      const promoted = (await promoteRes.json()) as {
+        sourceClosed?: boolean;
+        sourceCloseSkippedReason?: string;
+        detail: { state: { id: string } };
+      };
+      expect(promoted.sourceClosed).toBe(false);
+      expect(promoted.sourceCloseSkippedReason).toBe("running");
+
+      const sourceState = readTaskState(genRoot, genTaskId);
+      expect(sourceState.status).toBe("open");
+      expect(sourceState.promotedTo).toHaveLength(1);
+      expect(sourceState.promotedTo?.[0]?.taskId).toBe(promoted.detail.state.id);
+    } finally {
+      releaseRun();
+      const finishDeadline = Date.now() + 3_000;
+      while (executor.getActiveTaskIdsForRoot(genRoot).size > 0 && Date.now() < finishDeadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    }
+  });
+
+  test("F-1/F-3/F-4: preserves queued turns, blocks concurrent turns while closing under write lock, and degrades cleanly on post-creation source write errors", async () => {
+    const { plainDir } = makeNonGitWorkspace();
+    const repoRoot = makeGitRepo(path.dirname(plainDir), "race-promo-repo");
+    const { project } = registerHubProject(repoRoot, { name: "RacePromoRepo", activate: false });
+    const { root: genRoot } = ensureGeneralWorkspaceInitializedSync();
+
+    const fastDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-fast", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
+      attach: (_child, options) => ({
+        driverId: "headless_cli",
+        capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
+        done: (async () => {
+          options.onReplyText("ok");
+          return { exitCode: 0 };
+        })(),
+        cancel: () => {},
+        steer: async () => ({ accepted: false, mode: "none" as const }),
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([fastDriver]),
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    // 1. F-1 over HTTP: queued turn on idle source blocks close and preserves queuedTurns + attentionReason.
+    const queuedTask = (await fetch(`${server.url}/api/tasks?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "带排队指令的通用会话" }),
+    }).then((r) => r.json())) as { detail: { state: { id: string } } };
+    const queuedTaskId = queuedTask.detail.state.id;
+    await enqueueTurn(genRoot, queuedTaskId, { text: "待重试指令", mode: "plan" });
+    await updateTaskMeta(genRoot, queuedTaskId, { attentionReason: "上次排队启动失败" });
+
+    const queuedPromoteRes = await fetch(
+      `${server.url}/api/tasks/${queuedTaskId}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetProjectId: project.id, closeSource: true }),
+      },
+    );
+    expect(queuedPromoteRes.status).toBe(201);
+    const queuedPromote = (await queuedPromoteRes.json()) as {
+      sourceClosed?: boolean;
+      sourceCloseSkippedReason?: string;
+      detail: { state: { id: string } };
+    };
+    expect(queuedPromote.sourceClosed).toBe(false);
+    expect(queuedPromote.sourceCloseSkippedReason).toBe("queued_turns");
+    const queuedSourceAfter = readTaskState(genRoot, queuedTaskId);
+    expect(queuedSourceAfter.status).toBe("open");
+    expect(queuedSourceAfter.queuedTurns).toHaveLength(1);
+    expect(queuedSourceAfter.attentionReason).toBe("上次排队启动失败");
+    expect(queuedSourceAfter.promotedTo?.[0]?.taskId).toBe(queuedPromote.detail.state.id);
+
+    // 2. F-3 controlled concurrency: while promote holds the exclusive task lock waiting on genRoot's project write lock,
+    // a concurrent turn dispatch must be rejected instead of starting a run on a task about to be closed.
+    const raceTask = (await fetch(`${server.url}/api/tasks?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "并发竞争验证会话" }),
+    }).then((r) => r.json())) as { detail: { state: { id: string } } };
+    const raceTaskId = raceTask.detail.state.id;
+
+    let releaseWriteLock!: () => void;
+    const writeLockHeld = new Promise<void>((resolve) => {
+      releaseWriteLock = resolve;
+    });
+    let writeLockAcquired!: () => void;
+    const waitWriteLockAcquired = new Promise<void>((resolve) => {
+      writeLockAcquired = resolve;
+    });
+    const lockHolder = withProjectWriteLock(genRoot, async () => {
+      writeLockAcquired();
+      await writeLockHeld;
+    });
+    await waitWriteLockAcquired;
+
+    const racePromotePromise = fetch(
+      `${server.url}/api/tasks/${raceTaskId}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetProjectId: project.id, closeSource: true }),
+      },
+    );
+
+    // Wait until promote has created the target task and acquired the exclusive task lock on raceTaskId.
+    const lockWaitDeadline = Date.now() + 5_000;
+    while (!executor.isTaskBusy(genRoot, raceTaskId) && Date.now() < lockWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(executor.isTaskBusy(genRoot, raceTaskId)).toBe(true);
+
+    // Attempt to dispatch a new turn while promote is blocked waiting for genRoot's write lock.
+    const concurrentTurnRes = await fetch(
+      `${server.url}/api/tasks/${raceTaskId}/turns?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: "并发抢跑指令", mode: "plan" }),
+      },
+    );
+    expect(concurrentTurnRes.status).toBe(409);
+
+    releaseWriteLock();
+    await lockHolder;
+    const racePromoteRes = await racePromotePromise;
+    expect(racePromoteRes.status).toBe(201);
+    const racePromote = (await racePromoteRes.json()) as { sourceClosed?: boolean; detail: { state: { id: string } } };
+    expect(racePromote.sourceClosed).toBe(true);
+    expect(readTaskState(genRoot, raceTaskId).status).toBe("closed");
+    expect(executor.getActiveTaskIdsForRoot(genRoot).size).toBe(0);
+
+    // 3. F-4: post-creation source write failure still returns 201 + created task ID + sourceUpdateError.
+    const errTask = (await fetch(`${server.url}/api/tasks?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "源端容错补记会话" }),
+    }).then((r) => r.json())) as { detail: { state: { id: string } } };
+    const errTaskId = errTask.detail.state.id;
+
+    let releaseCorruptLock!: () => void;
+    const corruptLockHeld = new Promise<void>((resolve) => {
+      releaseCorruptLock = resolve;
+    });
+    let corruptLockReady!: () => void;
+    const waitCorruptLockReady = new Promise<void>((resolve) => {
+      corruptLockReady = resolve;
+    });
+    const corruptHolder = withProjectWriteLock(genRoot, async () => {
+      corruptLockReady();
+      await corruptLockHeld;
+    });
+    await waitCorruptLockReady;
+
+    const degradedPromotePromise = fetch(
+      `${server.url}/api/tasks/${errTaskId}/promote?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetProjectId: project.id, title: "已落盘目标任务", closeSource: true }),
+      },
+    );
+    const errWaitDeadline = Date.now() + 5_000;
+    while (!executor.isTaskBusy(genRoot, errTaskId) && Date.now() < errWaitDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    // Inject a transient source read/write fault ONLY after target task was already created.
+    const errTaskPath = taskJsonPath(genRoot, errTaskId);
+    const errTaskBackup = fs.readFileSync(errTaskPath, "utf8");
+    fs.writeFileSync(errTaskPath, "{corrupt", "utf8");
+    releaseCorruptLock();
+    await corruptHolder;
+
+    const degradedRes = await degradedPromotePromise;
+    expect(degradedRes.status).toBe(201);
+    const degradedJson = (await degradedRes.json()) as {
+      projectId: string;
+      projectName: string;
+      sourceClosed?: boolean;
+      sourceUpdateError?: string;
+      detail: { state: { id: string; title: string } };
+    };
+    expect(degradedJson.detail.state.id).toMatch(/^task-/);
+    expect(degradedJson.detail.state.title).toBe("已落盘目标任务");
+    expect(degradedJson.sourceClosed).toBe(false);
+    expect(typeof degradedJson.sourceUpdateError).toBe("string");
+    expect(degradedJson.sourceUpdateError!.length).toBeGreaterThan(0);
+    // Restore the transient fault and verify source stayed intact.
+    fs.writeFileSync(errTaskPath, errTaskBackup, "utf8");
+    expect(readTaskState(genRoot, errTaskId).status).toBe("open");
+
   });
 });

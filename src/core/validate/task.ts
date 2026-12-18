@@ -32,6 +32,7 @@ import {
   type TaskInteractionMode,
   type TaskMessage,
   type TaskPasteBlock,
+  type TaskPromotionRecord,
   type TaskState,
   type TaskStatus,
   type TaskTier,
@@ -292,6 +293,22 @@ export function validateQueuedTurn(raw: unknown): QueuedTurn {
   return raw as unknown as QueuedTurn;
 }
 
+export function validateTaskPromotionRecord(raw: unknown): TaskPromotionRecord {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "promotedTo 条目必须是对象");
+  assertSafeExtensionKeys(raw, "promotedTo");
+  if (
+    !isSafeText(raw.projectId, 256) ||
+    !isSafeText(raw.projectName, 256) ||
+    typeof raw.taskId !== "string" ||
+    !TASK_ID_RE.test(raw.taskId) ||
+    !isSafeText(raw.taskTitle, 256) ||
+    !isSafeInt(raw.promotedAt, 0)
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json promotedTo 条目损坏");
+  }
+  return raw as unknown as TaskPromotionRecord;
+}
+
 export function validateTaskState(raw: unknown): TaskState {
   if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "task.json 必须是对象");
   assertSafeExtensionKeys(raw, "task.json");
@@ -369,6 +386,12 @@ export function validateTaskState(raw: unknown): TaskState {
     ) {
       throw new MangosteenError("corrupt_record", "task.json compactedFiles 字段损坏");
     }
+  }
+  if (raw.promotedTo !== undefined) {
+    if (!Array.isArray(raw.promotedTo) || raw.promotedTo.length > 100) {
+      throw new MangosteenError("corrupt_record", "task.json promotedTo 字段损坏");
+    }
+    raw.promotedTo.forEach(validateTaskPromotionRecord);
   }
   if (raw.latestChecks !== null && raw.latestChecks !== undefined) {
     validateTaskChecksSnapshot(raw.latestChecks);

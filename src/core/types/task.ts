@@ -219,6 +219,14 @@ export interface TaskCompactedFileSet {
   read: string[];
 }
 
+export interface TaskPromotionRecord {
+  projectId: string;
+  projectName: string;
+  taskId: string;
+  taskTitle: string;
+  promotedAt: number;
+}
+
 export interface TaskState {
   schemaVersion: typeof SCHEMA_VERSION;
   id: string;
@@ -247,6 +255,8 @@ export interface TaskState {
   compactedUpToMessageId?: string | null;
   /** Modified/read file sets carried across successive /compact boundaries. */
   compactedFiles?: TaskCompactedFileSet | null;
+  /** Project tasks created by promoting this general conversation. */
+  promotedTo?: TaskPromotionRecord[];
   createdAt: number;
   updatedAt: number;
   closedAt?: number;
