@@ -54,6 +54,7 @@ export {
   validateTaskChecksSnapshot,
   validateTaskMessage,
   validateQueuedTurn,
+  validateTaskPromotionRecord,
   validateTaskState,
   validateTaskIndex,
   isSlashCommand,

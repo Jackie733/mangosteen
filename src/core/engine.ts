@@ -66,6 +66,7 @@ export {
   recordTaskChecks,
   recordTaskReview,
   recordTaskDelivery,
+  recordTaskPromotion,
   closeTask,
   reopenTask,
   deleteTask,
@@ -77,6 +78,7 @@ export {
   makeRunId,
   type GeneratedAttachmentInput,
   type RuntimeTaskSignals,
+  type TaskPromotionCloseSkippedReason,
 } from "./task_engine.ts";
 
 export { serveWorktreeImage } from "./attachments.ts";

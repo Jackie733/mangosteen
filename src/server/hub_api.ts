@@ -11,7 +11,9 @@ import {
   isGeneralWorkspacePath,
   isProjectInitialized,
   listTasks,
+  recordTaskPromotion,
   updateProjectConfig,
+  type TaskPromotionCloseSkippedReason,
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
@@ -1184,9 +1186,83 @@ export function createHubApiHandler(context: HubApiContext) {
         targetProjectId?: string;
         title?: string;
         useWorktree?: boolean;
+        closeSource?: boolean;
         initialPrompt?: string;
         runnerOverride?: ModelTarget;
       }>(req);
+      const wantCloseSource = body.closeSource !== false;
+      const finalizeSourcePromotionBestEffort = async (opts: {
+        projectId: string;
+        projectName: string;
+        targetTaskId: string;
+        targetTaskTitle: string;
+      }): Promise<{
+        sourceClosed: boolean;
+        sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+        sourceUpdateError?: string;
+      }> => {
+        try {
+          let recorded: Awaited<ReturnType<typeof recordTaskPromotion>>;
+          let closeSkippedReason: TaskPromotionCloseSkippedReason | undefined;
+          if (wantCloseSource) {
+            try {
+              recorded = await executor.withExclusiveTaskLock(
+                sourceTarget.root,
+                sourceTaskId,
+                "源通用会话正在运行，转入后将保持打开",
+                async () =>
+                  recordTaskPromotion(sourceTarget.root, sourceTaskId, {
+                    projectId: opts.projectId,
+                    projectName: opts.projectName,
+                    targetTaskId: opts.targetTaskId,
+                    targetTaskTitle: opts.targetTaskTitle,
+                    closeSource: true,
+                  }),
+              );
+              closeSkippedReason = recorded.closeSkippedReason;
+            } catch (err) {
+              if (err instanceof MangosteenError && err.code === "already_running") {
+                closeSkippedReason = "running";
+                recorded = await recordTaskPromotion(sourceTarget.root, sourceTaskId, {
+                  projectId: opts.projectId,
+                  projectName: opts.projectName,
+                  targetTaskId: opts.targetTaskId,
+                  targetTaskTitle: opts.targetTaskTitle,
+                  closeSource: false,
+                });
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            recorded = await recordTaskPromotion(sourceTarget.root, sourceTaskId, {
+              projectId: opts.projectId,
+              projectName: opts.projectName,
+              targetTaskId: opts.targetTaskId,
+              targetTaskTitle: opts.targetTaskTitle,
+              closeSource: false,
+            });
+            closeSkippedReason = recorded.closeSkippedReason;
+          }
+          projectSnapshotCache.delete(sourceTarget.root);
+          broadcastUi({
+            type: "task.updated",
+            root: sourceTarget.root,
+            projectId: GENERAL_WORKSPACE_ID,
+            taskId: sourceTaskId,
+          });
+          return {
+            sourceClosed: recorded.state.status === "closed",
+            ...(closeSkippedReason ? { sourceCloseSkippedReason: closeSkippedReason } : {}),
+          };
+        } catch (err) {
+          // Target task is already persisted; degrade cleanly instead of dropping targetTaskId.
+          return {
+            sourceClosed: false,
+            sourceUpdateError: err instanceof Error ? err.message : String(err),
+          };
+        }
+      };
       const targetProjectId = typeof body.targetProjectId === "string" ? body.targetProjectId.trim() : "";
       if (!targetProjectId || targetProjectId === GENERAL_WORKSPACE_ID) {
         throw new MangosteenError("invalid_input", "请选择有效的目标本地项目");
@@ -1236,7 +1312,7 @@ export function createHubApiHandler(context: HubApiContext) {
         }
 
         const remoteRes = await nodeTunnel.requestJson<{
-          detail: { state: { id: string } };
+          detail: { state: { id: string; title?: string } };
           copiedPlan: boolean;
           copiedAttachmentsCount: number;
           hasSummary: boolean;
@@ -1264,7 +1340,19 @@ export function createHubApiHandler(context: HubApiContext) {
 
         setActiveRemoteProject(targetProjectId);
         const createdTaskId = remoteRes.detail?.state?.id;
+        const remoteProjectName = `[${remoteProj.nodeName}] ${remoteProj.name}`;
+        let sourceStatus: {
+          sourceClosed: boolean;
+          sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
+          sourceUpdateError?: string;
+        } = { sourceClosed: false };
         if (createdTaskId) {
+          sourceStatus = await finalizeSourcePromotionBestEffort({
+            projectId: targetProjectId,
+            projectName: remoteProjectName,
+            targetTaskId: createdTaskId,
+            targetTaskTitle: remoteRes.detail?.state?.title || bundle.title,
+          });
           broadcastUi({
             type: "task.updated",
             root: remoteProj.root,
@@ -1283,11 +1371,16 @@ export function createHubApiHandler(context: HubApiContext) {
         return jsonResponse(
           {
             projectId: targetProjectId,
-            projectName: `[${remoteProj.nodeName}] ${remoteProj.name}`,
+            projectName: remoteProjectName,
             detail: remoteRes.detail,
             copiedPlan: remoteRes.copiedPlan,
             copiedAttachmentsCount: remoteRes.copiedAttachmentsCount,
             hasSummary: remoteRes.hasSummary,
+            sourceClosed: sourceStatus.sourceClosed,
+            ...(sourceStatus.sourceCloseSkippedReason
+              ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
+              : {}),
+            ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
             dispatch: remoteRes.dispatch ?? null,
             ...(remoteRes.dispatchError ? { dispatchError: remoteRes.dispatchError } : {}),
           },
@@ -1306,6 +1399,13 @@ export function createHubApiHandler(context: HubApiContext) {
         targetRoot: targetProject.root,
         title: typeof body.title === "string" ? body.title : undefined,
         useWorktree: body.useWorktree,
+      });
+
+      const sourceStatus = await finalizeSourcePromotionBestEffort({
+        projectId: targetProject.id,
+        projectName: targetProject.name,
+        targetTaskId: promoted.task.id,
+        targetTaskTitle: promoted.task.title,
       });
 
       setActiveHubProject(targetProject.id);
@@ -1350,6 +1450,11 @@ export function createHubApiHandler(context: HubApiContext) {
           copiedPlan: promoted.copiedPlan,
           copiedAttachmentsCount: promoted.copiedAttachmentsCount,
           hasSummary: promoted.hasSummary,
+          sourceClosed: sourceStatus.sourceClosed,
+          ...(sourceStatus.sourceCloseSkippedReason
+            ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
+            : {}),
+          ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
           dispatch: dispatchResult,
           ...(dispatchError ? { dispatchError } : {}),
         },

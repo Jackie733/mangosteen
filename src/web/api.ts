@@ -289,6 +289,9 @@ export interface PromoteTaskResponse {
   copiedPlan: boolean;
   copiedAttachmentsCount: number;
   hasSummary: boolean;
+  sourceClosed?: boolean;
+  sourceCloseSkippedReason?: "running" | "queued_turns" | "size_limit";
+  sourceUpdateError?: string | null;
   dispatch: { kind: string; runId?: string; queuedId?: string } | null;
   dispatchError?: string | null;
 }
@@ -919,6 +922,7 @@ export const api = {
       targetProjectId: string;
       title?: string;
       useWorktree?: boolean;
+      closeSource?: boolean;
       initialPrompt?: string;
       runnerOverride?: ModelTarget;
     },

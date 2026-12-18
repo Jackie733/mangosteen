@@ -467,14 +467,34 @@ describe("Multi-Node Outbound WS Tunnel & Hub Proxy", () => {
       projectId: string;
       projectName: string;
       copiedPlan: boolean;
+      sourceClosed?: boolean;
       detail: { state: { id: string } };
     };
     expect(promoteJson.projectId).toBe("wsl::demo-app-11223344");
     expect(promoteJson.projectName).toBe("[Windows WSL] demo-app");
     expect(promoteJson.copiedPlan).toBe(true);
+    expect(promoteJson.sourceClosed).toBe(true);
     expect(promoteJson.detail.state.id).toBe("task-wslprom01");
     expect(promotedImports).toHaveLength(1);
     expect(String(promotedImports[0]?.planMarkdown ?? "")).toContain("跨节点实施计划");
+
+    // Source general conversation on Primary Hub is automatically closed and records remote target link.
+    const srcAfterRemotePromote = await fetch(`${server.url}/api/tasks/${genTaskId}?project=__general__`).then((r) => r.json()) as {
+      detail: {
+        state: {
+          status: string;
+          promotedTo?: Array<{ projectId: string; projectName: string; taskId: string; taskTitle: string }>;
+        };
+      };
+    };
+    expect(srcAfterRemotePromote.detail.state.status).toBe("closed");
+    expect(srcAfterRemotePromote.detail.state.promotedTo).toHaveLength(1);
+    expect(srcAfterRemotePromote.detail.state.promotedTo?.[0]).toMatchObject({
+      projectId: "wsl::demo-app-11223344",
+      projectName: "[Windows WSL] demo-app",
+      taskId: "task-wslprom01",
+      taskTitle: "跨设备实施任务",
+    });
 
     // 9e. Remote elicitation.pending event updates Hub pending cache immediately before snapshot push.
     client.sendEvent({

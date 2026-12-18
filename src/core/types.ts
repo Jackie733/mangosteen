@@ -156,6 +156,7 @@ export type {
   TaskCheckResult,
   TaskChecksSnapshot,
   TaskCompactedFileSet,
+  TaskPromotionRecord,
   TaskMessage,
   QueuedTurn,
   TaskWorktreeState,
