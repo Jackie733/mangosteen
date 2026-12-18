@@ -18,6 +18,7 @@ import {
   type AgentRunRecord,
   type AttachmentMeta,
   type ModelTarget,
+  type OutputLanguage,
   type ProjectMetadata,
   type RunBillingMode,
   type RunFailureCategory,
@@ -65,6 +66,7 @@ export interface AttachCompletionInput {
   quotaPool: string;
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
+  outputLanguage?: OutputLanguage;
   launched: LaunchedRunContext;
 }
 
@@ -125,6 +127,7 @@ export class PostRunPipeline {
       quotaPool,
       billingMode,
       modelSpec,
+      outputLanguage,
       launched,
     } = input;
     const { handle, driver, initialRunRecord, traceCollector, watchdog, isTimedOut, readRuntimeOutputs } = launched;
@@ -284,6 +287,8 @@ export class PostRunPipeline {
             quotaPool,
             rateLimited,
             timedOut,
+            ...(handle.modelFallback ? { modelFallback: true } : {}),
+            ...(traceFinal.toolCallsCount !== undefined ? { toolCalls: traceFinal.toolCallsCount } : {}),
             ...(rateLimited ? { cooldownMs: 5 * 60_000 } : {}),
             ...(effectiveUsage ? { tokens: effectiveUsage.totalTokens, cacheReadTokens: effectiveUsage.cacheReadTokens } : {}),
             ...(costSummary ? { apiCostUsd: costSummary.apiCostUsd, equivalentCostUsd: costSummary.equivalentCostUsd } : {}),
@@ -391,7 +396,7 @@ export class PostRunPipeline {
           }
 
           const finalReply = rawReplyText || (succeeded ? "已完成本轮处理。" : errorSummary || "执行失败。");
-          const stepsSummary = summarizeTraceSteps(handle.traceEvents);
+          const stepsSummary = summarizeTraceSteps(handle.traceEvents, codeRoot);
 
           // Persist conversation reply message. Summarize runs are one-shot read-only
           // extractions: they never append a task message (see cursor guard below).
@@ -500,6 +505,7 @@ export class PostRunPipeline {
                 afterCodeTreeHash,
                 afterHead,
                 action: opts.action,
+                outputLanguage,
               });
             }
           } else if (!succeeded && !handle.cancelled) {

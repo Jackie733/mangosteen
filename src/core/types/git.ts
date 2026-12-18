@@ -84,6 +84,8 @@ export interface TaskDeliveryState {
   commitMessage?: string;
   targetBranch?: string;
   filesCount?: number;
+  /** Deterministic content-tree hash captured at delivery time (preserves accurate post-close review staleness). */
+  codeTreeHash?: string | null;
   pushedToRemote?: boolean;
   pushRemote?: string;
   pushedAt?: number;

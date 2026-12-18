@@ -110,20 +110,26 @@ export async function handleTaskDeliveryRoutes(
       push?: boolean;
       remote?: string;
     }>(req);
-    if (ctx.executor.isTaskBusy(base, taskId)) {
-      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入分支");
-    }
-    ctx.previewManager.stopPreview(base, taskId, "cleanup");
-    ctx.terminalManager?.closeByTask(base, taskId);
-    const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
-    const res = await mergeTaskToMain(base, taskId, {
-      commitMessage: body.commitMessage,
-      targetBranch: body.targetBranch,
-      deleteSourceBranch: body.deleteSourceBranch === true,
-      push: body.push === true,
-      remote: body.remote,
-      activeTaskIds: activeIds,
-    });
+    const { res, activeIds } = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行中，请等待当前运行完成或停止后再合入分支",
+      async () => {
+        ctx.previewManager.stopPreview(base, taskId, "cleanup");
+        ctx.terminalManager?.closeByTask(base, taskId);
+        const ids = ctx.executor.getActiveTaskIdsForRoot(base);
+        ids.delete(taskId);
+        const merged = await mergeTaskToMain(base, taskId, {
+          commitMessage: body.commitMessage,
+          targetBranch: body.targetBranch,
+          deleteSourceBranch: body.deleteSourceBranch === true,
+          push: body.push === true,
+          remote: body.remote,
+          activeTaskIds: ids,
+        });
+        return { res: merged, activeIds: ids };
+      },
+    );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     const siblingIdsToRefresh = new Set<string>();
     for (const item of res.cascadeResults) {
@@ -146,20 +152,24 @@ export async function handleTaskDeliveryRoutes(
       remote?: string;
       releaseLocalWorktree?: boolean;
     }>(req);
-    if (ctx.executor.isTaskBusy(base, taskId)) {
-      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再整理提交");
-    }
     const release = body.releaseLocalWorktree !== false;
-    if (release) {
-      ctx.previewManager.stopPreview(base, taskId, "cleanup");
-      ctx.terminalManager?.closeByTask(base, taskId);
-    }
-    const res = await commitTaskAttachedBranch(base, taskId, {
-      commitMessage: body.commitMessage,
-      push: body.push === true,
-      remote: body.remote,
-      releaseLocalWorktree: release,
-    });
+    const res = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行中，请等待当前运行完成或停止后再整理提交",
+      async () => {
+        if (release) {
+          ctx.previewManager.stopPreview(base, taskId, "cleanup");
+          ctx.terminalManager?.closeByTask(base, taskId);
+        }
+        return commitTaskAttachedBranch(base, taskId, {
+          commitMessage: body.commitMessage,
+          push: body.push === true,
+          remote: body.remote,
+          releaseLocalWorktree: release,
+        });
+      },
+    );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     ctx.broadcastUi({ type: "project.updated", root: base });
     const diffStats = readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats;
@@ -167,9 +177,10 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "deliver/push") {
-    const body = await readBody<{ remote?: string }>(req);
+    const body = await readBody<{ remote?: string; expectedCommitHash?: string }>(req);
     const res = await pushTaskDeliveryToRemote(base, taskId, {
       remote: body.remote,
+      expectedCommitHash: body.expectedCommitHash,
     });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     ctx.broadcastUi({ type: "project.updated", root: base });
@@ -184,22 +195,26 @@ export async function handleTaskDeliveryRoutes(
       baseBranch?: string;
       releaseLocalWorktree?: boolean;
     }>(req);
-    if (ctx.executor.isTaskBusy(base, taskId)) {
-      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR");
-    }
-    if (body.releaseLocalWorktree) {
-      ctx.previewManager.stopPreview(base, taskId, "cleanup");
-      ctx.terminalManager?.closeByTask(base, taskId);
-    }
-    const res = await createTaskPr(base, taskId, {
-      commitMessage: body.commitMessage,
-      prTitle: body.prTitle,
-      prBody: body.prBody,
-      baseBranch: body.baseBranch,
-      releaseLocalWorktree: body.releaseLocalWorktree,
-      githubDeps: ctx.githubDeps,
-      giteeDeps: ctx.giteeDeps,
-    });
+    const res = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
+      async () => {
+        if (body.releaseLocalWorktree) {
+          ctx.previewManager.stopPreview(base, taskId, "cleanup");
+          ctx.terminalManager?.closeByTask(base, taskId);
+        }
+        return createTaskPr(base, taskId, {
+          commitMessage: body.commitMessage,
+          prTitle: body.prTitle,
+          prBody: body.prBody,
+          baseBranch: body.baseBranch,
+          releaseLocalWorktree: body.releaseLocalWorktree,
+          githubDeps: ctx.githubDeps,
+          giteeDeps: ctx.giteeDeps,
+        });
+      },
+    );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     const diffStats = readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats;
     return jsonResponse({ ...res, detail: getTask(base, taskId, { diffStats }) });
@@ -223,10 +238,12 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "worktree/sync") {
-    if (ctx.executor.isTaskBusy(base, taskId)) {
-      throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再同步主干");
-    }
-    const res = await syncTaskWorktreeWithMain(base, taskId);
+    const res = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行中，请等待当前运行完成或停止后再同步主干",
+      () => syncTaskWorktreeWithMain(base, taskId),
+    );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);
   }
@@ -234,19 +251,31 @@ export async function handleTaskDeliveryRoutes(
   if (method === "POST" && sub === "worktree/rollback") {
     const body = await readBody<{ commitHash?: string }>(req);
     if (!body.commitHash) throw new MangosteenError("invalid_input", "缺少目标检查点 commitHash");
-    const res = await rollbackTaskToWipCheckpoint(base, taskId, body.commitHash);
+    const res = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行中，请等待当前运行完成或停止后再回滚检查点",
+      () => rollbackTaskToWipCheckpoint(base, taskId, body.commitHash!),
+    );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);
   }
 
   if (method === "POST" && sub === "worktree/cleanup") {
     const body = await readBody<{ force?: boolean }>(req);
-    ctx.previewManager.stopPreview(base, taskId, "cleanup");
-    ctx.terminalManager?.closeByTask(base, taskId);
-    const res = await cleanupTaskWorktree(base, taskId, {
-      force: body.force === true,
-      deleteBranch: true,
-    });
+    const res = await ctx.executor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "任务正在运行中，请先停止当前运行后再清理沙箱",
+      async () => {
+        ctx.previewManager.stopPreview(base, taskId, "cleanup");
+        ctx.terminalManager?.closeByTask(base, taskId);
+        return cleanupTaskWorktree(base, taskId, {
+          force: body.force === true,
+          deleteBranch: true,
+        });
+      },
+    );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);
   }

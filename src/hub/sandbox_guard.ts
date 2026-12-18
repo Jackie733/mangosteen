@@ -308,10 +308,9 @@ export function wrapSpawnWithOsSandbox(
     return {
       wrapped: true,
       spawn: {
+        ...spawn,
         command: SANDBOX_EXEC_BIN,
         args: ["-p", profile, spawn.command, ...spawn.args],
-        displayCommand: spawn.displayCommand,
-        stdioPipe: spawn.stdioPipe,
       },
     };
   }
@@ -321,10 +320,9 @@ export function wrapSpawnWithOsSandbox(
     return {
       wrapped: true,
       spawn: {
+        ...spawn,
         command: bwrapBin,
         args,
-        displayCommand: spawn.displayCommand,
-        stdioPipe: spawn.stdioPipe,
       },
     };
   }

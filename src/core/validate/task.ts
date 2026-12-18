@@ -195,6 +195,9 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
       !isSafeInt(cp.capturedAt, 0) ||
       (cp.gitCommit !== undefined && cp.gitCommit !== null && (typeof cp.gitCommit !== "string" || !GIT_REF_RE.test(cp.gitCommit))) ||
       (cp.baseHead !== undefined && cp.baseHead !== null && (typeof cp.baseHead !== "string" || !GIT_REF_RE.test(cp.baseHead))) ||
+      (cp.worktreeBaseHead !== undefined &&
+        cp.worktreeBaseHead !== null &&
+        (typeof cp.worktreeBaseHead !== "string" || !GIT_REF_RE.test(cp.worktreeBaseHead))) ||
       (cp.indexTree !== undefined && cp.indexTree !== null && (typeof cp.indexTree !== "string" || !GIT_REF_RE.test(cp.indexTree))) ||
       (cp.refName !== undefined && cp.refName !== null && !isSafeText(cp.refName, 200)) ||
       (cp.codeTreeHash !== undefined && cp.codeTreeHash !== null && !isSafeText(cp.codeTreeHash, 128)) ||

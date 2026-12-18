@@ -49,7 +49,7 @@ const BUILTIN_MODEL_PRICING: BuiltinModelPriceRule[] = [
   { match: /claude-opus/i, input: 15.0, output: 75.0, cacheRead: 1.5, cacheWrite: 18.75, contextWindow: 200_000 },
   { match: /claude-sonnet/i, input: 3.0, output: 15.0, cacheRead: 0.3, cacheWrite: 3.75, contextWindow: 200_000 },
   { match: /claude-haiku/i, input: 0.8, output: 4.0, cacheRead: 0.08, cacheWrite: 1.0, contextWindow: 200_000 },
-  { match: /gemini-4-hydrogen|gemini-pro-orchestrator/i, input: 2.0, output: 12.0, cacheRead: 0.2, contextWindow: 1_000_000 },
+  { match: /gemini-4-hydrogen|gemini-4-carbon|gemini-pro-orchestrator/i, input: 2.0, output: 12.0, cacheRead: 0.2, contextWindow: 1_000_000 },
   { match: /gemini-4-neon|gemini-4-argon|gemini-4-pro/i, input: 1.25, output: 10.0, cacheRead: 0.125, contextWindow: 1_000_000 },
   { match: /gemini-4-flash|gemini-3\.8-flash|gemini-.*flash/i, input: 0.15, output: 0.6, cacheRead: 0.015, contextWindow: 1_000_000 },
   { match: /deepseek-v4-pro|deepseek-r/i, input: 0.55, output: 2.19, cacheRead: 0.055, contextWindow: 128_000 },

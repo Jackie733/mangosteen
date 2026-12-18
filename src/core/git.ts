@@ -5,6 +5,7 @@ export {
   observeGitSnapshot,
   observeGitSnapshotWithEntries,
   inspectWorkingTreeForDelivery,
+  computeCommitContentTreeFingerprint,
   computeSelectedFilesContentTreeFingerprint,
   captureWorkingTreeTreeOid,
 } from "./git/snapshot.ts";

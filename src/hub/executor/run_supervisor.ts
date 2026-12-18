@@ -87,6 +87,8 @@ export interface LaunchRunInput {
   modelSpec: ResolvedModelPriceSpec;
   /** Task worktree base branch name (when worktree isolation is enabled), used to anchor reusable checks to OCC base tip. */
   worktreeBaseBranch?: string | null;
+  /** Optional explicit worktree baseRef (e.g. `origin/main` or `refs/heads/release`) for remote-first or disambiguated bases. */
+  worktreeBaseRef?: string | null;
   /** Project `runOnAutoCheck` commands tracked for codeTreeHash-verified result reuse on coding runs. */
   autoCheckCommands?: ProjectCheckCommand[];
 }
@@ -691,7 +693,7 @@ export class RunSupervisor {
           ...process.env,
           ...buildHarnessIsolationEnv(input.target.harness),
           ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
-          ...(driverPlan.spawn.env ?? {}),
+          ...(spawnSpec.env ?? driverPlan.spawn.env ?? {}),
           ...buildAgentGitGuardEnv(process.env),
           ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
           MANGOSTEEN_TASK_ID: input.taskId,
@@ -715,7 +717,7 @@ export class RunSupervisor {
               undefined,
               undefined,
               input.worktreeBaseBranch !== undefined
-                ? () => resolveBaseBranchTipAsync(input.base, input.worktreeBaseBranch)
+                ? () => resolveBaseBranchTipAsync(input.base, input.worktreeBaseBranch, input.worktreeBaseRef)
                 : undefined,
             )
           : null;
@@ -799,6 +801,7 @@ export class RunSupervisor {
       const session = driver.attach(child, {
         cwd: input.codeRoot,
         prompt: input.prompt,
+        ...(spawnSpec.stdinPrompt !== undefined ? { stdinPrompt: spawnSpec.stdinPrompt } : {}),
         ...(input.fallbackFreshPrompt ? { fallbackFreshPrompt: input.fallbackFreshPrompt } : {}),
         ...(input.inputAttachments && input.inputAttachments.length > 0
           ? { inputAttachments: input.inputAttachments }

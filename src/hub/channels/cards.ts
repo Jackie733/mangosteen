@@ -5,6 +5,7 @@ import type {
   PendingElicitationItem,
   ReasoningEffort,
   ReviewVerdict,
+  TaskBranchMode,
   TaskDerivedStatus,
   TaskInteractionMode,
 } from "../../core/types.ts";
@@ -166,21 +167,28 @@ export interface DeliverCardPayload {
   title: string;
   index?: number;
   phase: "confirm" | "submitting" | "succeeded" | "partial_push_failed" | "failed" | "cancelled";
-  mode: "merge" | "pr";
+  mode: "merge" | "commit" | "pr";
+  branchMode?: TaskBranchMode;
   branch?: string | null;
   baseBranch?: string | null;
+  targetBranch?: string | null;
+  targetBranchCheckedOutIn?: "main" | "other_worktree" | "none";
   filesChanged: number;
   additions: number;
   deletions: number;
   behindCommits?: number;
   mainDirty?: boolean;
   mainDirtyFilesCount?: number;
+  targetWorktreeDirty?: boolean;
+  targetWorktreeDirtyFilesCount?: number;
   hasOriginRemote?: boolean;
   remoteProvider?: GitRemoteProvider | null;
   remoteRepo?: string | null;
   checksSummary?: string;
   reviewSummary?: string;
   commitMessage: string;
+  /** Exact delivered commit hash bound to push/retry actions so stale cards cannot publish newer WIP commits. */
+  commitHash?: string;
   suggestedByAi?: boolean;
   existingPr?: { number: number; url: string; state: string; title?: string } | null;
   naturalIntentHint?: string;

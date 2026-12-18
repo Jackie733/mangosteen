@@ -123,12 +123,12 @@ export async function createFeatureBranchAtHead(root: string, branchName: string
   return safeBranch;
 }
 
-/** Pushes branchName to remote (defaults to origin) with upstream tracking. */
+/** Pushes branchName (or an exact pinned commitHash onto refs/heads/branchName) to remote with upstream tracking. */
 export async function pushBranchToRemote(
   root: string,
   branchName: string,
   remote = "origin",
-  options: { forceWithLease?: boolean } = {},
+  options: { forceWithLease?: boolean; commitHash?: string } = {},
 ): Promise<void> {
   const base = canonicalRoot(root);
   const safeRemote = validateGitRemoteName(remote);
@@ -137,9 +137,19 @@ export async function pushBranchToRemote(
   if (!remoteUrl) {
     throw new MangosteenError("invalid_input", `未配置远程仓库 ${safeRemote}，无法执行推送`);
   }
-  const args = options.forceWithLease
-    ? ["push", "--force-with-lease", "-u", "--", safeRemote, safeBranch]
-    : ["push", "-u", "--", safeRemote, safeBranch];
+  const pinnedCommit = options.commitHash?.trim();
+  if (pinnedCommit && !/^[0-9a-f]{7,64}$/i.test(pinnedCommit)) {
+    throw new MangosteenError("invalid_input", `无效的提交哈希: ${pinnedCommit}`);
+  }
+  const refspec = pinnedCommit ? `${pinnedCommit}:refs/heads/${safeBranch}` : safeBranch;
+  // Explicit commit OID refspecs cannot use `-u` (no local branch source), so set upstream best-effort afterward.
+  const args = pinnedCommit
+    ? options.forceWithLease
+      ? ["push", "--force-with-lease", "--", safeRemote, refspec]
+      : ["push", "--", safeRemote, refspec]
+    : options.forceWithLease
+      ? ["push", "--force-with-lease", "-u", "--", safeRemote, refspec]
+      : ["push", "-u", "--", safeRemote, refspec];
   const res = await execGit(base, args, 60_000);
   if (res.code !== 0) {
     const raw = res.stderr.toString("utf8").trim() || res.stdout.toString("utf8").trim();
@@ -148,6 +158,9 @@ export async function pushBranchToRemote(
       messageKey: msg ? "git.errPushFailedDetail" : "git.errPushFailed",
       messageParams: msg ? { branch: safeBranch, remote: safeRemote, detail: msg } : { branch: safeBranch, remote: safeRemote },
     });
+  }
+  if (pinnedCommit) {
+    await execGit(base, ["branch", `--set-upstream-to=${safeRemote}/${safeBranch}`, safeBranch], 10_000).catch(() => {});
   }
 }
 

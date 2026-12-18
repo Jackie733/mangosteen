@@ -4,6 +4,8 @@ import * as path from "node:path";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteJson, canonicalRoot, listDirSafe, readJsonStrict, resolveSafePath } from "./fs.ts";
 import { isGeneralWorkspace } from "./general_workspace.ts";
+import { isAncestorCommit } from "./git.ts";
+import { execGit, revParseCommit } from "./git/commands.ts";
 import {
   computeTaskPlanSha256,
   mutateTask,
@@ -21,6 +23,7 @@ import {
   inspectWorktreeStateFingerprint,
   previewTaskWorktreeDiffAgainstCommit,
   pruneTaskCheckpointRefs,
+  resolveTaskBranchMode,
   restoreTaskWorktreeToCheckpoint,
 } from "./task_worktree.ts";
 import {
@@ -60,6 +63,7 @@ interface PersistedRewindBackup {
 interface ResolvedCodeCheckpoint {
   gitCommit: string | null;
   baseHead: string | null;
+  worktreeBaseHead?: string | null;
   indexTree: string | null;
   kind: "exact" | "inferred" | "none";
 }
@@ -81,6 +85,9 @@ function resolveTargetCodeCheckpoint(
       return {
         gitCommit: targetMsg.checkpoint.gitCommit,
         baseHead: targetMsg.checkpoint.baseHead ?? targetMsg.checkpoint.gitCommit,
+        ...(targetMsg.checkpoint.worktreeBaseHead !== undefined
+          ? { worktreeBaseHead: targetMsg.checkpoint.worktreeBaseHead }
+          : {}),
         indexTree: targetMsg.checkpoint.indexTree ?? null,
         kind: "exact",
       };
@@ -117,11 +124,18 @@ function resolveTargetCodeCheckpoint(
     };
   }
 
-  // 2) If no prior code-changing run exists before this message, baseHead is the clean pre-turn point.
+  // 2) If no prior code-changing run exists before this message, `state.worktree.baseHead` is ONLY
+  //    a valid pre-turn fallback when no delivery has occurred at/after `targetMsg.at` (otherwise
+  //    a staged delivery may have advanced `worktree.baseHead` to include code created after this message).
   const hadPriorCodeChange = state.runs.some(
     (r) => !r.rewound && r.codeChanged && r.startedAt < targetMsg.at,
   );
-  if (!hadPriorCodeChange && state.worktree.baseHead) {
+  const deliveryAtOrAfterTarget = Boolean(
+    state.delivery &&
+      (state.delivery.deliveredAt >= targetMsg.at ||
+        (state.delivery.commitHash && state.delivery.commitHash === state.worktree.baseHead)),
+  );
+  if (!hadPriorCodeChange && !deliveryAtOrAfterTarget && state.worktree.baseHead) {
     return {
       gitCommit: state.worktree.baseHead,
       baseHead: state.worktree.baseHead,
@@ -131,6 +145,89 @@ function resolveTargetCodeCheckpoint(
   }
 
   return { gitCommit: null, baseHead: null, indexTree: null, kind: "none" };
+}
+
+async function resolveEffectiveWorktreeBaseHeadForRewind(
+  state: TaskState,
+  targetIdx: number,
+  resolvedGit: ResolvedCodeCheckpoint,
+): Promise<{ ok: true; worktreeBaseHead?: string | null } | { ok: false; reason: string }> {
+  if (!resolvedGit.gitCommit || !state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
+    return { ok: true };
+  }
+  const wt = canonicalRoot(state.worktree.path);
+  const targetHead = resolvedGit.baseHead ?? resolvedGit.gitCommit;
+  const targetMsg = state.messages[targetIdx];
+
+  if (resolvedGit.worktreeBaseHead !== undefined) {
+    if (resolvedGit.worktreeBaseHead === null) {
+      return { ok: true, worktreeBaseHead: null };
+    }
+    if (await isAncestorCommit(wt, resolvedGit.worktreeBaseHead, targetHead)) {
+      return { ok: true, worktreeBaseHead: resolvedGit.worktreeBaseHead };
+    }
+    return {
+      ok: false,
+      reason: "该检查点记录的历史基线在当前仓库中不可达或与目标提交不兼容，无法安全回退代码；可选择「仅回退对话」",
+    };
+  }
+
+  // Legacy checkpoint saved before `worktreeBaseHead` was persisted.
+  const currentBase = state.worktree.baseHead;
+  if (!currentBase) {
+    return { ok: true };
+  }
+  // If `resolveTargetCodeCheckpoint` fell back to `state.worktree.baseHead` itself (no independent
+  // checkpoint commit), ensure `worktree.baseHead` has not been advanced after `targetMsg` by a
+  // later delivery or upstream sync (otherwise targetHead === currentBase would trivially pass).
+  if (resolvedGit.kind === "inferred" && targetHead === currentBase && targetMsg) {
+    if (
+      state.delivery &&
+      (state.delivery.deliveredAt >= targetMsg.at ||
+        (state.delivery.commitHash && state.delivery.commitHash === currentBase))
+    ) {
+      return {
+        ok: false,
+        reason: "该旧消息缺少独立代码检查点且当前交付基线晚于该消息，无法安全回退代码；可选择「仅回退对话」",
+      };
+    }
+    const laterWipRuns = state.runs.filter(
+      (r) => !r.rewound && r.wipCommitHash && r.startedAt >= targetMsg.at,
+    );
+    for (const run of laterWipRuns) {
+      const wipOid = await revParseCommit(wt, run.wipCommitHash!);
+      if (wipOid && !(await isAncestorCommit(wt, currentBase, wipOid))) {
+        return {
+          ok: false,
+          reason: "该旧消息缺少独立代码检查点且任务基线已在后续操作中推进，无法安全回退代码；可选择「仅回退对话」",
+        };
+      }
+    }
+  }
+  if (await isAncestorCommit(wt, currentBase, targetHead)) {
+    return { ok: true };
+  }
+
+  // Current worktree baseline moved ahead of this legacy checkpoint (e.g. via staged delivery or upstream sync).
+  // For ephemeral `spawn` branches, `merge-base(targetHead, baseRef|baseBranch)` safely recovers the fork/sync floor.
+  if (resolveTaskBranchMode(state.worktree) === "spawn") {
+    const baseCandidates = [state.worktree.baseRef, state.worktree.baseBranch]
+      .map((v) => v?.trim() || "")
+      .filter(Boolean);
+    for (const ref of baseCandidates) {
+      const mbRes = await execGit(wt, ["merge-base", targetHead, ref]);
+      const mb = mbRes.code === 0 ? mbRes.stdout.toString("utf8").trim() : "";
+      if (/^[0-9a-f]{40,64}$/i.test(mb) && (await isAncestorCommit(wt, mb, targetHead))) {
+        return { ok: true, worktreeBaseHead: mb };
+      }
+    }
+  }
+
+  return {
+    ok: false,
+    reason:
+      "该旧检查点未记录历史交付基线，且当前任务基线已推进（例如已完成阶段提交或基线同步），无法安全回退代码；可选择「仅回退对话」",
+  };
 }
 
 function summarizeMessageSnippet(text: string, maxLen = 48): string {
@@ -236,6 +333,7 @@ export async function captureTaskMessageCheckpoint(
   const wtSnap = await captureTaskWorktreeCheckpoint(base, taskId, refTag, opts).catch(() => ({
     gitCommit: null,
     baseHead: null,
+    worktreeBaseHead: null,
     indexTree: null,
     refName: null,
     codeTreeHash: null,
@@ -243,6 +341,7 @@ export async function captureTaskMessageCheckpoint(
   return {
     gitCommit: wtSnap.gitCommit,
     baseHead: wtSnap.baseHead,
+    ...(wtSnap.worktreeBaseHead !== undefined ? { worktreeBaseHead: wtSnap.worktreeBaseHead } : {}),
     ...(wtSnap.indexTree ? { indexTree: wtSnap.indexTree } : {}),
     ...(wtSnap.refName ? { refName: wtSnap.refName } : {}),
     codeTreeHash: wtSnap.codeTreeHash,
@@ -278,10 +377,13 @@ export async function previewTaskRewind(
   let diffStats: TaskDiffStats = { additions: 0, deletions: 0, filesChanged: 0 };
 
   if (resolved.gitCommit) {
-    const preview = await previewTaskWorktreeDiffAgainstCommit(base, taskId, resolved.gitCommit);
-    canRestoreCode = preview.valid;
-    affectedFiles = preview.affectedFiles;
-    diffStats = preview.diffStats;
+    const baselineCheck = await resolveEffectiveWorktreeBaseHeadForRewind(state, targetIdx, resolved);
+    if (baselineCheck.ok) {
+      const preview = await previewTaskWorktreeDiffAgainstCommit(base, taskId, resolved.gitCommit);
+      canRestoreCode = preview.valid;
+      affectedFiles = preview.affectedFiles;
+      diffStats = preview.diffStats;
+    }
   }
 
   const currentPlan = readTaskPlanMarkdown(base, taskId);
@@ -362,6 +464,13 @@ export async function rewindTaskToMessage(
     }
 
     if (resolvedGit.gitCommit) {
+      const baselineCheck = await resolveEffectiveWorktreeBaseHeadForRewind(current, targetIdx, resolvedGit);
+      if (!baselineCheck.ok) {
+        throw new MangosteenError("invalid_transition", baselineCheck.reason);
+      }
+      if (baselineCheck.worktreeBaseHead !== undefined) {
+        resolvedGit = { ...resolvedGit, worktreeBaseHead: baselineCheck.worktreeBaseHead };
+      }
       willRestoreCode = true;
     }
 
@@ -421,6 +530,7 @@ export async function rewindTaskToMessage(
     const gitRes = await restoreTaskWorktreeToCheckpoint(base, taskId, {
       gitCommit: resolvedGit.gitCommit,
       baseHead: resolvedGit.baseHead,
+      worktreeBaseHead: resolvedGit.worktreeBaseHead,
       indexTree: resolvedGit.indexTree,
     });
     nextDiffStats = gitRes.diffStats;
@@ -437,6 +547,10 @@ export async function rewindTaskToMessage(
       if (idx === -1) {
         throw new MangosteenError("not_found", "目标消息已变更，请刷新后重试");
       }
+      const nextWorktree =
+        willRestoreCode && resolvedGit.worktreeBaseHead !== undefined
+          ? { ...latest.worktree, baseHead: resolvedGit.worktreeBaseHead }
+          : latest.worktree;
 
       if (!wantsConversationTruncate) {
         const snippet = summarizeMessageSnippet(targetMsg.text);
@@ -452,6 +566,7 @@ export async function rewindTaskToMessage(
         return {
           state: {
             ...latest,
+            worktree: nextWorktree,
             messages: [...latest.messages, sysMsg],
             attentionReason: null,
           },
@@ -491,6 +606,7 @@ export async function rewindTaskToMessage(
       return {
         state: {
           ...latest,
+          worktree: nextWorktree,
           messages: keptMessages,
           queuedTurns: [],
           runs: nextRuns,
@@ -631,6 +747,7 @@ export async function undoTaskRewind(
     const gitRes = await restoreTaskWorktreeToCheckpoint(base, taskId, {
       gitCommit: backup.previousGitSnapshot,
       baseHead: backup.previousGitHead,
+      worktreeBaseHead: backup.previousState.worktree.baseHead,
       indexTree: backup.previousIndexTree,
     });
     restoredCode = true;

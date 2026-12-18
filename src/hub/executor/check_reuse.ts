@@ -159,12 +159,17 @@ function isSameDirAsCodeRoot(rawTarget: string, codeRoot: string): boolean {
   }
 }
 
+const UNSAFE_CHAIN_STATE_CMD_RE = /^(?:pushd|popd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
+const BENIGN_POST_CHECK_SENTINEL_RE = /^(?:echo|printf|true|pwd|:)(?:\s|$)/;
+
 /**
  * Matches an executed agent shell command against configured `runOnAutoCheck` commands.
  * Conservative by design:
  * - Supports exact full match (after optional `cd <codeRoot> &&`)
  * - Supports quote-aware top-level `&&` chains with no pipes/redirects/subshells/semicolons
- * - Rejects `cd <otherDir>` so subdirectory runs never masquerade as root checks
+ * - Rejects `cd <otherDir>`, `pushd`/`popd`, and shell env-mutation builtins (`export`/`unset`)
+ * - Rejects any unknown/potentially mutating command running AFTER a matched check segment
+ *   so a check can never be reused for a tree mutated later inside the same `&&` chain
  */
 export function matchAutoCheckCommands(
   rawCommand: string,
@@ -204,17 +209,42 @@ export function matchAutoCheckCommands(
 
   const normalizedSegments: string[] = [];
   for (const seg of rawSegments) {
-    const cdMatch = /^cd\s+(.+)$/.exec(seg);
+    const trimmed = seg.trim();
+    if (UNSAFE_CHAIN_STATE_CMD_RE.test(trimmed)) return [];
+    const cdMatch = /^cd\s+(.+)$/.exec(trimmed);
     if (cdMatch) {
       if (!isSameDirAsCodeRoot(cdMatch[1]!, codeRoot)) return [];
       continue;
     }
-    normalizedSegments.push(normalizeSpaces(seg));
+    normalizedSegments.push(normalizeSpaces(trimmed));
+  }
+  if (normalizedSegments.length === 0) return [];
+
+  const cmdsByNormalized = new Map<string, ProjectCheckCommand[]>();
+  for (const cmd of autoCheckCommands) {
+    const key = normalizeSpaces(cmd.command);
+    const list = cmdsByNormalized.get(key) ?? [];
+    list.push(cmd);
+    cmdsByNormalized.set(key, list);
   }
 
-  for (const cmd of autoCheckCommands) {
-    const target = normalizeSpaces(cmd.command);
-    if (normalizedSegments.includes(target)) {
+  // Only allow reusing a matched check segment when every SUBSEQUENT segment in the `&&` chain
+  // is provably non-mutating (another configured auto-check command or a benign stdout sentinel
+  // like `echo "ok"` / `true`, which cannot redirect or run subshells due to splitTopLevelAndChain).
+  for (let i = 0; i < normalizedSegments.length; i++) {
+    const seg = normalizedSegments[i]!;
+    const matchedCmds = cmdsByNormalized.get(seg);
+    if (!matchedCmds) continue;
+    let safeTail = true;
+    for (let j = i + 1; j < normalizedSegments.length; j++) {
+      const after = normalizedSegments[j]!;
+      if (!cmdsByNormalized.has(after) && !BENIGN_POST_CHECK_SENTINEL_RE.test(after)) {
+        safeTail = false;
+        break;
+      }
+    }
+    if (!safeTail) continue;
+    for (const cmd of matchedCmds) {
       matched.set(cmd.id, cmd);
     }
   }

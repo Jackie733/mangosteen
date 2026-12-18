@@ -7,6 +7,7 @@ import {
 import type {
   AgentAction,
   ModelTarget,
+  OutputLanguage,
   ProviderSessionCursor,
   RunHandoffMode,
   TaskState,
@@ -111,6 +112,7 @@ export class SessionCoordinator {
     afterCodeTreeHash: string | null;
     afterHead: string | null;
     action: AgentAction;
+    outputLanguage?: OutputLanguage;
   }): Promise<void> {
     const finalPlanHash = computePlanHash(readTaskPlanMarkdown(input.root, input.taskId));
     await updateTaskProviderSession(input.root, input.taskId, input.bucketKey, {
@@ -127,6 +129,7 @@ export class SessionCoordinator {
       lastSyncedCodeTreeHash: input.afterCodeTreeHash,
       lastSyncedHead: input.afterHead,
       lastSyncedMode: input.action === "plan" ? "plan" : "auto",
+      ...(input.outputLanguage ? { lastSyncedOutputLanguage: input.outputLanguage } : {}),
     });
   }
 

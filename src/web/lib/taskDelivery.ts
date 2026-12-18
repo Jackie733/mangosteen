@@ -1,6 +1,7 @@
 import type {
   ChangedFile,
   GitRemoteProvider,
+  ReviewVerdict,
   TaskBranchMode,
   TaskDeliveryState,
   TaskDetail,
@@ -54,6 +55,7 @@ export interface TaskDeliveryViewModel {
   targetBranch: string | null;
   currentCodeTreeHash: string | null;
   reviewStatus: DeliveryReviewStatus;
+  latestReviewVerdict: ReviewVerdict | null;
   checksFailed: boolean;
   checksStale: boolean;
   checksBaseDrifted: boolean;
@@ -107,6 +109,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       targetBranch: null,
       currentCodeTreeHash: null,
       reviewStatus: "none",
+      latestReviewVerdict: null,
       checksFailed: false,
       checksStale: false,
       checksBaseDrifted: false,
@@ -193,9 +196,18 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
   );
   let reviewStatus: DeliveryReviewStatus = "none";
   if (latestReview) {
+    const closedStale = Boolean(
+      isClosed &&
+        ((delivery?.codeTreeHash && reviewedHash && delivery.codeTreeHash !== reviewedHash) ||
+          (!delivery?.codeTreeHash &&
+            state.runs.some(
+              (r) => !r.rewound && r.codeChanged === true && (r.endedAt ?? r.startedAt) > latestReview.reviewedAt,
+            ))),
+    );
     const hashMismatch = Boolean(!isClosed && currentCodeTreeHash && reviewedHash && reviewedHash !== currentCodeTreeHash);
     const diffConfirmsCurrentMatch = Boolean(diffIsFresher && diffHash && reviewedHash && diffHash === reviewedHash);
-    const stale = !isClosed && (hashMismatch || reviewBaseDrifted || (detail.reviewStale && !diffConfirmsCurrentMatch));
+    const stale =
+      closedStale || (!isClosed && (hashMismatch || reviewBaseDrifted || (detail.reviewStale && !diffConfirmsCurrentMatch)));
     if (stale) {
       reviewStatus = "stale";
     } else if (!isClosed && (!reviewedHash || !currentCodeTreeHash)) {
@@ -316,6 +328,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     targetBranch,
     currentCodeTreeHash,
     reviewStatus,
+    latestReviewVerdict: latestReview?.verdict ?? null,
     checksFailed,
     checksStale,
     checksBaseDrifted,

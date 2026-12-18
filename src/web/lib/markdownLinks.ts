@@ -379,3 +379,28 @@ export function resolveFileLinkTarget(
   }
   return { kind: "diff-not-found", displayPath };
 }
+
+/**
+ * Extracts a safe repo-relative candidate path from a parsed file link so non-diff links
+ * (e.g. unmodified files, Turn 1 analysis, or post-cleanup worktree links) can open in
+ * read-only RepoFilePreview without traversing outside the repository.
+ */
+export function extractRepoRelativeCandidate(
+  link: ParsedFileLink,
+  roots: readonly string[],
+): string | null {
+  if (!link.isAbsolute) {
+    if (!link.path || link.path.startsWith("..")) return null;
+    return link.path;
+  }
+  const stripped = stripMatchingRoot(link.path, roots);
+  if (stripped && !stripped.startsWith("..")) {
+    return stripped;
+  }
+  // Support historical worktree paths even after cleanup (`.../.mangosteen-hub/worktrees/<slug>/<taskId>/<rel>`)
+  const wtMatch = /\/\.mangosteen-hub\/worktrees\/[^/]+\/task-[a-z0-9]+\/(.+)$/.exec(link.path);
+  if (wtMatch?.[1] && !wtMatch[1].startsWith("..")) {
+    return wtMatch[1];
+  }
+  return null;
+}

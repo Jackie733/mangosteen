@@ -9,6 +9,7 @@ import {
   claimTaskAttachments,
   cleanupTaskWorktree,
   closeTask as closeTaskCore,
+  commitTaskAttachedBranch as commitTaskAttachedBranchCore,
   createTask,
   createTaskPr as createTaskPrCore,
   createTaskWorktree,
@@ -106,10 +107,15 @@ export interface ChannelWorkspaceBackend {
     taskId: string,
     opts?: { commitMessage?: string; push?: boolean; remote?: string },
   ): Promise<{ delivery: TaskDeliveryState; cascadeResults: CascadeSyncItemResult[] }>;
+  commitTaskAttachedBranch?(
+    ws: ChannelWorkspace,
+    taskId: string,
+    opts?: { commitMessage?: string; push?: boolean; remote?: string; releaseLocalWorktree?: boolean },
+  ): Promise<{ delivery: TaskDeliveryState }>;
   pushTaskDelivery?(
     ws: ChannelWorkspace,
     taskId: string,
-    opts?: { remote?: string },
+    opts?: { remote?: string; expectedCommitHash?: string },
   ): Promise<{ delivery: TaskDeliveryState }>;
   createTaskPr?(
     ws: ChannelWorkspace,
@@ -181,7 +187,7 @@ export function createHubChannelBackend(options: {
     | "resolveElicitation"
     | "getHarnessesSnapshot"
   > &
-    Partial<Pick<HubExecutor, "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy">>;
+    Partial<Pick<HubExecutor, "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy" | "withExclusiveTaskLock">>;
   nodeTunnel?: NodeTunnelServer;
   previewManager?: Pick<PreviewManager, "stopPreview">;
   terminalManager?: Pick<TerminalManager, "closeByTask">;
@@ -190,6 +196,21 @@ export function createHubChannelBackend(options: {
   const { executor, nodeTunnel, previewManager, terminalManager, subscribeHubEvents } = options;
 
   const isRemote = (ws: ChannelWorkspace): boolean => Boolean(ws.nodeId && ws.nodeId !== LOCAL_NODE_ID);
+
+  const runExclusiveLocal = async <T>(
+    root: string,
+    taskId: string,
+    busyMessage: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    if (executor.withExclusiveTaskLock) {
+      return executor.withExclusiveTaskLock(root, taskId, busyMessage, fn);
+    }
+    if (executor.isTaskBusy?.(root, taskId)) {
+      throw new MangosteenError("conflict", busyMessage);
+    }
+    return fn();
+  };
 
   const assertOnline = (ws: ChannelWorkspace): string => {
     const nodeId = ws.nodeId ?? LOCAL_NODE_ID;
@@ -504,18 +525,25 @@ export function createHubChannelBackend(options: {
 
     async mergeTaskToMain(ws, taskId, opts = {}) {
       if (!isRemote(ws)) {
-        if (executor.isTaskBusy?.(ws.root, taskId)) {
-          throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入主干");
-        }
-        previewManager?.stopPreview(ws.root, taskId, "cleanup");
-        terminalManager?.closeByTask(ws.root, taskId);
-        const activeIds = executor.getActiveTaskIdsForRoot?.(ws.root);
-        return mergeTaskToMainCore(ws.root, taskId, {
-          commitMessage: opts.commitMessage,
-          push: opts.push === true,
-          remote: opts.remote,
-          activeTaskIds: activeIds,
-        });
+        return runExclusiveLocal(
+          ws.root,
+          taskId,
+          "任务正在运行中，请等待当前运行完成或停止后再合入主干",
+          async () => {
+            previewManager?.stopPreview(ws.root, taskId, "cleanup");
+            terminalManager?.closeByTask(ws.root, taskId);
+            const activeIds = executor.getActiveTaskIdsForRoot
+              ? new Set(executor.getActiveTaskIdsForRoot(ws.root))
+              : undefined;
+            activeIds?.delete(taskId);
+            return mergeTaskToMainCore(ws.root, taskId, {
+              commitMessage: opts.commitMessage,
+              push: opts.push === true,
+              remote: opts.remote,
+              activeTaskIds: activeIds,
+            });
+          },
+        );
       }
       const nodeId = assertOnline(ws);
       return nodeTunnel!.requestJson<{ delivery: TaskDeliveryState; cascadeResults: CascadeSyncItemResult[] }>(
@@ -531,6 +559,41 @@ export function createHubChannelBackend(options: {
       );
     },
 
+    async commitTaskAttachedBranch(ws, taskId, opts = {}) {
+      if (!isRemote(ws)) {
+        return runExclusiveLocal(
+          ws.root,
+          taskId,
+          "任务正在运行中，请等待当前运行完成或停止后再提交分支",
+          async () => {
+            if (opts.releaseLocalWorktree !== false) {
+              previewManager?.stopPreview(ws.root, taskId, "cleanup");
+              terminalManager?.closeByTask(ws.root, taskId);
+            }
+            return commitTaskAttachedBranchCore(ws.root, taskId, {
+              commitMessage: opts.commitMessage,
+              push: opts.push === true,
+              remote: opts.remote,
+              releaseLocalWorktree: opts.releaseLocalWorktree,
+            });
+          },
+        );
+      }
+      const nodeId = assertOnline(ws);
+      return nodeTunnel!.requestJson<{ delivery: TaskDeliveryState }>(
+        nodeId,
+        "POST",
+        `/api/tasks/${encodeURIComponent(taskId)}/deliver/commit?${remoteProjectQuery(ws)}`,
+        {
+          ...(opts.commitMessage ? { commitMessage: opts.commitMessage } : {}),
+          ...(opts.push ? { push: true } : {}),
+          ...(opts.remote ? { remote: opts.remote } : {}),
+          ...(opts.releaseLocalWorktree !== undefined ? { releaseLocalWorktree: opts.releaseLocalWorktree } : {}),
+        },
+        { timeoutMs: 90_000 },
+      );
+    },
+
     async pushTaskDelivery(ws, taskId, opts = {}) {
       if (!isRemote(ws)) {
         return pushTaskDeliveryToRemoteCore(ws.root, taskId, opts);
@@ -540,21 +603,28 @@ export function createHubChannelBackend(options: {
         nodeId,
         "POST",
         `/api/tasks/${encodeURIComponent(taskId)}/deliver/push?${remoteProjectQuery(ws)}`,
-        opts.remote ? { remote: opts.remote } : {},
+        {
+          ...(opts.remote ? { remote: opts.remote } : {}),
+          ...(opts.expectedCommitHash ? { expectedCommitHash: opts.expectedCommitHash } : {}),
+        },
         { timeoutMs: 65_000 },
       );
     },
 
     async createTaskPr(ws, taskId, opts = {}) {
       if (!isRemote(ws)) {
-        if (executor.isTaskBusy?.(ws.root, taskId)) {
-          throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR");
-        }
-        if (opts.releaseLocalWorktree) {
-          previewManager?.stopPreview(ws.root, taskId, "cleanup");
-          terminalManager?.closeByTask(ws.root, taskId);
-        }
-        return createTaskPrCore(ws.root, taskId, opts);
+        return runExclusiveLocal(
+          ws.root,
+          taskId,
+          "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
+          async () => {
+            if (opts.releaseLocalWorktree) {
+              previewManager?.stopPreview(ws.root, taskId, "cleanup");
+              terminalManager?.closeByTask(ws.root, taskId);
+            }
+            return createTaskPrCore(ws.root, taskId, opts);
+          },
+        );
       }
       const nodeId = assertOnline(ws);
       return nodeTunnel!.requestJson<{ delivery: TaskDeliveryState; pr: TaskPrLink }>(
@@ -595,10 +665,12 @@ export function createHubChannelBackend(options: {
 
     async syncWorktreeWithMain(ws, taskId) {
       if (!isRemote(ws)) {
-        if (executor.isTaskBusy?.(ws.root, taskId)) {
-          throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再同步主干");
-        }
-        return syncTaskWorktreeWithMainCore(ws.root, taskId);
+        return runExclusiveLocal(
+          ws.root,
+          taskId,
+          "任务正在运行中，请等待当前运行完成或停止后再同步主干",
+          () => syncTaskWorktreeWithMainCore(ws.root, taskId),
+        );
       }
       const nodeId = assertOnline(ws);
       return nodeTunnel!.requestJson<{ synced: boolean; conflict: boolean; message: string }>(

@@ -110,10 +110,14 @@ export function TaskDeliveryDialog({
 
   const signalNotices: Array<{ key: string; variant: "error" | "warning" | "secondary"; text: string }> = [];
   if (reviewBadge.dialogNotice) {
+    const noticeText =
+      view.reviewStatus === "stale" && view.latestReviewVerdict === "block"
+        ? "上次阻塞审查后已有新改动，尚未复审验证"
+        : reviewBadge.dialogNotice;
     signalNotices.push({
       key: "review",
       variant: reviewBadge.variant === "error" ? "error" : reviewBadge.variant === "warning" ? "warning" : "secondary",
-      text: reviewBadge.dialogNotice,
+      text: noticeText,
     });
   }
   if (view.checksFailed) {

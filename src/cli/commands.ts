@@ -454,12 +454,16 @@ export async function executeCliCommand(
         printJson(bundle);
       } else {
         const installedClis = bundle.harnesses.filter((h) => h.installed).map((h) => h.id);
+        const legacyWarnings = bundle.hub.projects
+          .filter((p) => p.legacyConfigFields && p.legacyConfigFields.length > 0)
+          .map((p) => `配置提示: 项目 ${p.name} 的 .mangosteen/project.json 含已废弃字段 (${p.legacyConfigFields!.join(", ")})，已忽略，保存配置后会自动清理。`);
         process.stdout.write(
           [
             `Mangosteen v${bundle.meta.mangosteenVersion} (Bun ${bundle.meta.bunVersion}, ${bundle.meta.platform}/${bundle.meta.arch})`,
             `Hub Daemon: ${bundle.daemon.alive ? `运行中 (PID ${bundle.daemon.info?.pid}, ${bundle.daemon.info?.url})` : bundle.daemon.present ? "已停止（存在残余 daemon.json）" : "未运行"}`,
             `已注册项目: ${bundle.hub.projectCount} 个 · 已检测 CLI: ${installedClis.length > 0 ? installedClis.join(", ") : "无"}`,
             `异常退出记录: ${bundle.uncleanShutdownCount} 次 · 近 ${bundle.meta.days} 天失败运行样本: ${bundle.failedRuns.length} 条`,
+            ...legacyWarnings,
             `提示：运行 mgs diagnose --bundle [路径] 可导出完整脱敏诊断包。`,
           ].join("\n") + "\n",
         );

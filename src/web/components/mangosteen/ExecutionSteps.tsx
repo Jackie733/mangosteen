@@ -82,6 +82,25 @@ export type ProcessTimelineNode =
 
 const COMPACT_VISIBLE_NODES = 12;
 const COMPACT_NODE_THRESHOLD = 14;
+const EMPTY_EDITED_FILES: string[] = [];
+
+export function formatShortFileLabels(paths: readonly string[]): string[] {
+  const normalized = paths.map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""));
+  const baseCounts = new Map<string, number>();
+  const bases = normalized.map((p) => {
+    const idx = p.lastIndexOf("/");
+    const base = idx >= 0 ? p.slice(idx + 1) : p;
+    baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
+    return base || p;
+  });
+  return normalized.map((p, i) => {
+    const base = bases[i]!;
+    if ((baseCounts.get(base) ?? 0) <= 1) return base;
+    const parts = p.split("/").filter(Boolean);
+    if (parts.length >= 2) return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+    return base;
+  });
+}
 
 export function buildStepSummaryLine(summary: TaskMessageStepSummary): string {
   const parts: string[] = [];
@@ -91,12 +110,16 @@ export function buildStepSummaryLine(summary: TaskMessageStepSummary): string {
   if (summary.readFiles > 0) {
     parts.push(`读取 ${summary.readFiles} 个文件`);
   }
-  if (summary.editedFiles.length > 0) {
-    parts.push(
-      summary.editedFiles.length <= 2
-        ? `编辑 ${summary.editedFiles.join("、")}`
-        : `编辑 ${summary.editedFiles.length} 个文件`,
-    );
+  const editedTotal = Math.max(summary.editedFilesCount ?? 0, summary.editedFiles.length);
+  if (editedTotal > 0) {
+    if (editedTotal <= 2 && summary.editedFiles.length === editedTotal) {
+      parts.push(`编辑 ${formatShortFileLabels(summary.editedFiles).join("、")}`);
+    } else if (summary.editedFiles.length > 0) {
+      const sample = formatShortFileLabels(summary.editedFiles.slice(0, 2)).join("、");
+      parts.push(`编辑 ${sample} 等 ${editedTotal} 个文件`);
+    } else {
+      parts.push(`编辑 ${editedTotal} 个文件`);
+    }
   }
   if (summary.commandsRun > 0) {
     parts.push(
@@ -1153,6 +1176,7 @@ export function ExecutionSteps({
   projectId,
   taskId,
   runId,
+  runAction,
   summary,
   live = false,
   liveThinking,
@@ -1161,20 +1185,38 @@ export function ExecutionSteps({
   projectId: string | null;
   taskId: string;
   runId?: string;
+  runAction?: string;
   summary?: TaskMessageStepSummary;
   live?: boolean;
   liveThinking?: string;
   defaultExpanded?: boolean;
 }) {
   const storeEvents = useStreamStore((s) => (runId ? s.tracesByRun[runId] : undefined));
+  const trackedStepCount = useStreamStore((s) => (runId ? (s.stepCountByRun[runId] ?? 0) : 0));
   const mergeRunTraces = useStreamStore((s) => s.mergeRunTraces);
+  const fileLinkHandler = useFileLinkHandler();
 
   const [expanded, setExpanded] = useState(() => defaultExpanded ?? live);
   const [userToggled, setUserToggled] = useState(false);
   const [showAll, setShowAll] = useState(false);
+  const [showAllEditedFiles, setShowAllEditedFiles] = useState(false);
   const [openStepIds, setOpenStepIds] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(false);
   const [fetchedEvents, setFetchedEvents] = useState<RunTraceEvent[] | null>(null);
+  const activeHydrationTargetRef = useRef("");
+  const currentHydrationKey = `${projectId ?? "__local__"}:${taskId}:${runId ?? ""}`;
+  activeHydrationTargetRef.current = currentHydrationKey;
+  const isUnmountedRef = useRef(false);
+  const inFlightHydrationKeyRef = useRef<string | null>(null);
+  const completedEmptyHydrationKeyRef = useRef<string | null>(null);
+  const completedGapHydrationKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+    };
+  }, []);
 
   // Sync automatic collapse when a newer turn starts unless the user manually toggled this block.
   useEffect(() => {
@@ -1182,25 +1224,52 @@ export function ExecutionSteps({
     setExpanded(defaultExpanded);
   }, [defaultExpanded, live, userToggled]);
 
-  const hasStoreEvents = Boolean(storeEvents && storeEvents.length > 0);
+  const storeEventCount = storeEvents?.length ?? 0;
+  const hasStoreEvents = storeEventCount > 0;
+  const hasLeadingSeqGap = Boolean(
+    storeEvents && storeEvents.length > 0 && storeEvents.length < 400 && storeEvents[0]!.seq > 1,
+  );
+  const needsEmptyHydration = !hasStoreEvents && completedEmptyHydrationKeyRef.current !== currentHydrationKey;
+  const needsGapHydration = hasLeadingSeqGap && completedGapHydrationKeyRef.current !== currentHydrationKey;
+  const needsLiveHydration = Boolean(
+    live &&
+      runId &&
+      inFlightHydrationKeyRef.current !== currentHydrationKey &&
+      (needsEmptyHydration || needsGapHydration),
+  );
 
   useEffect(() => {
-    if (!live || !runId || hasStoreEvents) return;
-    let cancelled = false;
+    if (!needsLiveHydration || !runId) return;
+    const reqKey = currentHydrationKey;
+    if (inFlightHydrationKeyRef.current === reqKey) return;
+    const launchedForGap = hasLeadingSeqGap;
+    inFlightHydrationKeyRef.current = reqKey;
     api
       .getRunTrace(taskId, runId, projectId)
       .then((res) => {
-        if (!cancelled && res.events.length > 0) {
+        if (inFlightHydrationKeyRef.current === reqKey) {
+          inFlightHydrationKeyRef.current = null;
+        }
+        // Only discard if unmounted or switched to a different task/run — never let
+        // a newly arrived live WS event cancel an in-flight gap hydration fetch.
+        if (isUnmountedRef.current || activeHydrationTargetRef.current !== reqKey) {
+          return;
+        }
+        completedEmptyHydrationKeyRef.current = reqKey;
+        if (res.events.length > 0) {
+          completedGapHydrationKeyRef.current = reqKey;
           mergeRunTraces(runId, res.events);
+        } else if (launchedForGap) {
+          completedGapHydrationKeyRef.current = reqKey;
         }
       })
       .catch(() => {
-        // Ignore transient fetch errors during live hydration.
+        if (inFlightHydrationKeyRef.current === reqKey) {
+          inFlightHydrationKeyRef.current = null;
+        }
+        // Leave completed refs unset so subsequent live events can retry.
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [hasStoreEvents, live, mergeRunTraces, projectId, runId, taskId]);
+  }, [currentHydrationKey, hasLeadingSeqGap, mergeRunTraces, needsLiveHydration, projectId, runId, storeEventCount, taskId]);
 
   useEffect(() => {
     if (live || !expanded || !runId || hasStoreEvents || fetchedEvents !== null) return;
@@ -1238,6 +1307,10 @@ export function ExecutionSteps({
     [effectiveEvents, live, liveThinking],
   );
 
+  const editedFilesList = summary?.editedFiles ?? EMPTY_EDITED_FILES;
+  const editedFilesTotal = Math.max(summary?.editedFilesCount ?? 0, editedFilesList.length);
+  const editedFileLabels = useMemo(() => formatShortFileLabels(editedFilesList), [editedFilesList]);
+
   const summaryLabel = summary ? buildStepSummaryLine(summary) : "";
   if (timelineNodes.length === 0 && !summaryLabel) {
     return null;
@@ -1245,14 +1318,18 @@ export function ExecutionSteps({
 
   const runningCount = flatSteps.filter((s) => s.status === "running").length;
   const errorCount = flatSteps.filter((s) => s.status === "error").length;
+  const displayStepCount = Math.max(flatSteps.length, live ? trackedStepCount : 0);
 
   const headerText = live
-    ? flatSteps.length === 0
+    ? displayStepCount === 0
       ? "等待响应…"
       : runningCount > 0
-        ? `${flatSteps.length} 步 · ${runningCount} 进行中`
-        : `${flatSteps.length} 步`
+        ? `${displayStepCount} 步 · ${runningCount} 进行中`
+        : `${displayStepCount} 步`
     : summaryLabel || `${flatSteps.length} 步`;
+
+  const visibleEditedFiles = showAllEditedFiles ? editedFilesList : editedFilesList.slice(0, 6);
+  const hiddenEditedFilesCount = Math.max(0, editedFilesTotal - visibleEditedFiles.length);
 
   const hiddenCount =
     !showAll && timelineNodes.length > COMPACT_NODE_THRESHOLD
@@ -1295,6 +1372,11 @@ export function ExecutionSteps({
             <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
           )}
           <span className="min-w-0 truncate font-medium text-foreground">{headerText}</span>
+          {live && runAction === "heal" && (
+            <Badge size="sm" variant="info" className="h-5 shrink-0 px-2 text-xs">
+              自动修复
+            </Badge>
+          )}
           {errorCount > 0 && (
             <Badge size="sm" variant="error" className="h-5 shrink-0 px-2 text-xs">
               {errorCount} 失败
@@ -1305,6 +1387,63 @@ export function ExecutionSteps({
 
       <CollapsiblePanel>
         <div className="min-w-0 border-t border-border p-2">
+          {!live && editedFilesList.length > 0 && (
+            <div
+              data-testid="execution-steps-edited-files"
+              className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-border/70 pb-2 text-xs"
+            >
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <FilePenLine aria-hidden="true" className="size-3 shrink-0" />
+                <span>已编辑 ({editedFilesTotal})</span>
+              </span>
+              {visibleEditedFiles.map((filePath, idx) => {
+                const shortLabel = editedFileLabels[idx] ?? filePath;
+                return fileLinkHandler ? (
+                  <button
+                    key={filePath}
+                    type="button"
+                    title={filePath}
+                    onClick={() =>
+                      fileLinkHandler({
+                        rawHref: filePath,
+                        path: filePath,
+                        isAbsolute: filePath.startsWith("/") || /^[a-zA-Z]:\//.test(filePath),
+                      })
+                    }
+                    className="max-w-44 cursor-pointer truncate rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-brand/50 hover:text-brand focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  >
+                    {shortLabel}
+                  </button>
+                ) : (
+                  <span
+                    key={filePath}
+                    title={filePath}
+                    className="max-w-44 truncate rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                  >
+                    {shortLabel}
+                  </span>
+                );
+              })}
+              {hiddenEditedFilesCount > 0 && editedFilesList.length > 6 && !showAllEditedFiles && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllEditedFiles(true)}
+                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                >
+                  +{hiddenEditedFilesCount} 个文件
+                </button>
+              )}
+              {showAllEditedFiles && editedFilesList.length > 6 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllEditedFiles(false)}
+                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                >
+                  收起
+                </button>
+              )}
+            </div>
+          )}
           {loading ? (
             <div className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
               <Spinner className="size-3" />

@@ -24,12 +24,18 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { AgentVerifiedCheckTracker, matchAutoCheckCommands } from "../../src/hub/executor/check_reuse.ts";
-import { buildHarnessCommand } from "../../src/hub/harness_cmd.ts";
+import { collectDiagnostics } from "../../src/hub/diagnostics.ts";
+import { buildHarnessCommand, clipArgvPromptSafe, MAX_ARGV_PROMPT_BYTES } from "../../src/hub/harness_cmd.ts";
+import { resolveModelSpec } from "../../src/hub/pricing.ts";
 import { resolveAgyVariant, resolveTargetVariant } from "../../src/hub/routing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
+  buildReviewPromptWithMetrics,
+  buildTieredDiffForPrompt,
   buildTurnPromptWithMetrics,
+  summarizeTraceSteps,
 } from "../../src/hub/prompt.ts";
+import { isBackgroundWaitCommentary } from "../../src/core/reply_segments.ts";
 import { createHarnessStreamAdapter } from "../../src/hub/stream_adapters.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
@@ -250,7 +256,7 @@ describe("Cross-model handoff & prompt integrity (P0/P1)", () => {
     expect(built.sections.find((s) => s.key === "worktree_diff")?.truncated).toBe(true);
     expect(built.prompt).toContain("- Browser E2E: skipped");
     expect(built.prompt).not.toContain("- Browser E2E: failed");
-    expect(built.prompt).toContain("middle diff hunks were omitted");
+    expect(built.prompt).toContain("tiered per-file compaction");
   });
 });
 
@@ -1116,5 +1122,339 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(afterDrain.mode).toBe("auto");
     expect(afterDrain.runs).toHaveLength(2);
     expect(afterDrain.runs[1]?.action).toBe("turn");
+  });
+
+  test("matchAutoCheckCommands rejects post-check mutating/unknown commands, pushd/popd, and export in && chains", () => {
+    const cmds = [
+      { id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true },
+      { id: "tf", name: "Fast Tests", command: "bun run test:fast", runOnAutoCheck: true },
+    ];
+    expect(matchAutoCheckCommands("bun run typecheck && sed -i 's/a/b/' x.ts", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("bun run typecheck && bun test foo.test.ts", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("bun run typecheck && node fix.js", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("pushd packages/a && bun run typecheck", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("export CI=0 && bun run typecheck", "/repo", cmds)).toEqual([]);
+    // Commands running BEFORE a configured check still allow reusing the trailing check
+    expect(matchAutoCheckCommands("bun test foo.test.ts && bun run typecheck", "/repo", cmds).map((c) => c.id)).toEqual([
+      "tc",
+    ]);
+  });
+
+  test("buildTieredDiffForPrompt collapses lockfiles and preserves headers + hunk anchors across files fairly", () => {
+    const lockSection = `diff --git a/bun.lock b/bun.lock\n--- a/bun.lock\n+++ b/bun.lock\n@@ -1,2 +1,200 @@\n${"+lockline\n".repeat(400)}`;
+    const srcA = `diff --git a/src/alpha.ts b/src/alpha.ts\n--- a/src/alpha.ts\n+++ b/src/alpha.ts\n@@ -1,2 +1,50 @@ export function alpha()\n${"+const a = 1;\n".repeat(200)}@@ -200,2 +250,4 @@ export function alphaTail()\n+return true;\n`;
+    const srcB = `diff --git a/src/zeta.ts b/src/zeta.ts\n--- a/src/zeta.ts\n+++ b/src/zeta.ts\n@@ -10,2 +10,5 @@ export function zeta()\n+export const z = 42;\n`;
+    const testSec = `diff --git a/tests/huge.test.ts b/tests/huge.test.ts\n--- a/tests/huge.test.ts\n+++ b/tests/huge.test.ts\n@@ -1,2 +1,200 @@\n${"+expect(1).toBe(1);\n".repeat(300)}`;
+    const combined = [lockSection, srcA, testSec, srcB].join("\n");
+
+    const res = buildTieredDiffForPrompt(combined, 4_000);
+    expect(res.truncated).toBe(true);
+    expect(res.collapsedLockfilesCount).toBe(1);
+    expect(res.text).toContain("collapsed lock/generated file");
+    expect(res.text).toContain("diff --git a/src/alpha.ts b/src/alpha.ts");
+    expect(res.text).toContain("@@ -200,2 +250,4 @@ export function alphaTail()");
+    expect(res.text).toContain("diff --git a/src/zeta.ts b/src/zeta.ts");
+    expect(res.text).toContain("export const z = 42;");
+    expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(4_200);
+  });
+
+  test("buildHarnessCommand delivers codex headless prompt over stdin and bounds argv prompts for agy", () => {
+    const harnesses = makeHarnesses();
+    const codexCmd = buildHarnessCommand(
+      { harness: "codex", model: "gpt-6.2-sol" },
+      { root: "/repo", action: "turn", prompt: "hello codex prompt", harnesses },
+    );
+    expect(codexCmd.args[codexCmd.args.length - 1]).toBe("-");
+    expect(codexCmd.stdinPrompt).toBe("hello codex prompt");
+
+    const hugePrompt = "A".repeat(MAX_ARGV_PROMPT_BYTES + 20_000);
+    const agyCmd = buildHarnessCommand(
+      { harness: "agy", model: "gemini-4-carbon" },
+      { root: "/repo", action: "turn", prompt: hugePrompt, harnesses },
+    );
+    const pIdx = agyCmd.args.indexOf("-p");
+    expect(pIdx).toBeGreaterThanOrEqual(0);
+    expect(Buffer.byteLength(agyCmd.args[pIdx + 1]!, "utf8")).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
+    expect(clipArgvPromptSafe("short")).toBe("short");
+  });
+
+  test("AgyStreamAdapter filters single-paragraph background-wait commentary (>220 chars) while preserving final reply", () => {
+    const adapter = createHarnessStreamAdapter("agy", "gemini-4-carbon", true);
+    adapter.feedLine(JSON.stringify({ event: "init", conversation_id: "conv-bg", init: { model: "gemini-4-carbon" } }));
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 1,
+          step_type: "tool",
+          state: "DONE",
+          tool_name: "run_command",
+          tool_info: { parameters: { CommandLine: "bun run test:fast" }, output: "Running in background..." },
+        },
+      }),
+    );
+    const waitText =
+      "The full test suite (`bun run test:fast` and `bun run typecheck`) is now running in the background as an asynchronous task. I will pause here and wait for the completion notification before reporting the final verification summary to you.";
+    expect(waitText.length).toBeGreaterThan(220);
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 2, step_type: "agent_response", state: "DONE", text: waitText },
+      }),
+    );
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 3,
+          step_type: "system_message",
+          state: "DONE",
+          content: "[Message] sender=task-1 background task finished with code 0",
+        },
+      }),
+    );
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 4, step_type: "agent_response", state: "DONE", text: "已完成所有修复，全部测试通过。" },
+      }),
+    );
+    const res = adapter.feedLine(JSON.stringify({ event: "result", result: { status: "OK" } }));
+    expect(res.authoritativeReplyText).toBe("已完成所有修复，全部测试通过。");
+  });
+
+  test("summarizeTraceSteps normalizes repo-relative paths, retains >20 edited files, and records editedFilesCount", () => {
+    const events = Array.from({ length: 28 }, (_, i) => ({
+      seq: i + 1,
+      ts: 1000 + i,
+      type: "tool.start" as const,
+      turnIndex: 1,
+      callId: `w-${i}`,
+      toolName: "edit_file",
+      category: "write" as const,
+      summary: `edit f${i}.ts`,
+      filesTouched: [`/tmp/worktree-xyz/src/mod/file-${i}.ts`],
+    }));
+    const summary = summarizeTraceSteps(events, "/tmp/worktree-xyz");
+    expect(summary).toBeDefined();
+    expect(summary!.editedFilesCount).toBe(28);
+    expect(summary!.editedFiles).toHaveLength(28);
+    expect(summary!.editedFiles[0]).toBe("src/mod/file-0.ts");
+  });
+
+  test("resolveModelSpec recognizes gemini-4-carbon builtin pricing and diagnostics reports legacy project.json fields", async () => {
+    const spec = resolveModelSpec("agy", "gemini-4-carbon");
+    expect(spec.source).toBe("builtin");
+    expect(spec.input).toBeGreaterThan(0);
+    expect(spec.contextWindow).toBe(1_000_000);
+
+    const repo = makeTempGitRepo("mgs-legacy-diag-");
+    await initProject(repo, { name: "LegacyDiag" });
+    const projPath = path.join(repo, ".mangosteen", "project.json");
+    const raw = JSON.parse(fs.readFileSync(projPath, "utf8")) as Record<string, unknown>;
+    raw.routing = { defaultHarness: "codex" };
+    raw.automation = { ...(raw.automation as Record<string, unknown>), autoReview: true };
+    fs.writeFileSync(projPath, JSON.stringify(raw, null, 2), "utf8");
+
+    const bundle = await collectDiagnostics({ root: repo, harnesses: [] });
+    const projEntry = bundle.hub.projects.find((p) => p.id === "cli-root");
+    expect(projEntry?.legacyConfigFields).toEqual(["routing", "automation.autoReview"]);
+  });
+
+  test("buildTieredDiffForPrompt enforces maxBytes on a 2,000-hunk file without starving a small second file", () => {
+    const bigHunks = Array.from({ length: 2_000 }, (_, i) => [
+      `@@ -${i * 10 + 1},2 +${i * 10 + 1},2 @@ function f${i}()`,
+      `-const old${i} = ${i};`,
+      `+const next${i} = ${i + 1};`,
+    ].join("\n")).join("\n");
+    const bigFile = [
+      "diff --git a/src/giant.ts b/src/giant.ts",
+      "--- a/src/giant.ts",
+      "+++ b/src/giant.ts",
+      bigHunks,
+    ].join("\n");
+    const smallFile = [
+      "diff --git a/src/small.ts b/src/small.ts",
+      "--- a/src/small.ts",
+      "+++ b/src/small.ts",
+      "@@ -1,2 +1,3 @@",
+      " export const ok = true;",
+      "+export const preservedSmallChange = 'must-not-be-starved';",
+    ].join("\n");
+
+    const res = buildTieredDiffForPrompt(`${bigFile}\n${smallFile}`, 52_000);
+    expect(res.truncated).toBe(true);
+    expect(res.omittedFilesCount).toBe(0);
+    expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(52_000);
+    expect(res.text).toContain("diff --git a/src/giant.ts b/src/giant.ts");
+    expect(res.text).toContain("more hunk(s) omitted");
+    expect(res.text).toContain("diff --git a/src/small.ts b/src/small.ts");
+    expect(res.text).toContain("preservedSmallChange");
+  });
+
+  test("buildReviewPromptWithMetrics guides reviewer to run git diff <baselineHead> -- <path> when compacted", async () => {
+    const hugeLines = Array.from({ length: 2_000 }, (_, i) => `+export const line_${i} = "${"x".repeat(40)}";`).join("\n");
+    const diffText = [
+      "diff --git a/src/big.ts b/src/big.ts",
+      "--- a/src/big.ts",
+      "+++ b/src/big.ts",
+      "@@ -1,1 +1,2001 @@",
+      hugeLines,
+    ].join("\n");
+    const baselineHead = "0123456789abcdef0123456789abcdef01234567";
+    const repo = makeTempGitRepo("mgs-rev-hint-");
+    await initProject(repo, { name: "ReviewHint" });
+    const created = await createTask(repo, { title: "Review baseline hint" });
+    const built = buildReviewPromptWithMetrics({
+      projectRoot: repo,
+      task: created,
+      codeRoot: "/tmp/wt",
+      changedFiles: ["src/big.ts"],
+      diffText,
+      baselineHead,
+      codeTreeHash: null,
+    });
+    expect(built.prompt).toContain(`git diff ${baselineHead} -- <path>`);
+  });
+
+  test("isBackgroundWaitCommentary and AgyStreamAdapter preserve 221-600 char substantive prose before background system_message", () => {
+    const substantiveZh =
+      "本次排查已经定位到根因并完成修复：首先，附着分支在压缩交付历史时原先未区分人工合并提交与平台自动同步合并，导致人工合并提交的身份、说明与签名被重写，现已限定仅对明确带有平台同步前缀的合并历史执行压缩；其次，旧版检查点未持久化历史交付基线，在阶段提交推进基线后直接回退会产生反向改动，现已按分支模式解析基线并在无法确认时安全阻止代码回退；此外，源码预览接口已对符号链接解析后的真实路径补齐目录校验，并统一采用与 Diff 一致的交付快照读取逻辑。";
+    expect(substantiveZh.length).toBeGreaterThan(220);
+    expect(substantiveZh.length).toBeLessThan(600);
+    expect(isBackgroundWaitCommentary(substantiveZh)).toBe(false);
+
+    const substantiveEn =
+      "I traced the regression to workspace_backend.ts where Feishu local delivery only checked isTaskBusy once before pushing, allowing a concurrent web turn to enter the worktree while cleanup ran. Switching local delivery actions to acquire HubExecutor.withExclusiveTaskLock eliminates the race across commit, push, and worktree release.";
+    expect(substantiveEn.length).toBeGreaterThan(220);
+    expect(substantiveEn.length).toBeLessThan(600);
+    expect(isBackgroundWaitCommentary(substantiveEn)).toBe(false);
+
+    const explicitWaitZh =
+      "全量回归测试与浏览器端到端检查目前正在后台运行中，我会先在这里暂停等待后台任务完成通知与回执，收到最终结果后再为你汇总本次变更的完整验证结论与后续建议。".repeat(3);
+    expect(explicitWaitZh.length).toBeGreaterThan(220);
+    expect(isBackgroundWaitCommentary(explicitWaitZh)).toBe(true);
+
+    // End-to-end AgyStreamAdapter check: substantive 221-600 char segment before system_message MUST NOT be dropped!
+    const adapter = createHarnessStreamAdapter("agy", "gemini-4-carbon", true);
+    adapter.feedLine(JSON.stringify({ event: "init", conversation_id: "conv-keep", init: { model: "gemini-4-carbon" } }));
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 1,
+          step_type: "tool",
+          state: "DONE",
+          tool_name: "run_command",
+          tool_info: { parameters: { CommandLine: "bun run typecheck" }, output: "Running in background..." },
+        },
+      }),
+    );
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 2, step_type: "agent_response", state: "DONE", text: substantiveZh },
+      }),
+    );
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: {
+          step_index: 3,
+          step_type: "system_message",
+          state: "DONE",
+          content: "[Message] sender=task-2 background task finished with code 0",
+        },
+      }),
+    );
+    adapter.feedLine(
+      JSON.stringify({
+        event: "step_update",
+        step_update: { step_index: 4, step_type: "agent_response", state: "DONE", text: "补充确认：typecheck 已 0 错误通过。" },
+      }),
+    );
+    const res = adapter.feedLine(JSON.stringify({ event: "result", result: { status: "OK" } }));
+    expect(res.authoritativeReplyText).toContain("本次排查已经定位到根因并完成修复");
+    expect(res.authoritativeReplyText).toContain("补充确认：typecheck 已 0 错误通过。");
+  });
+
+  test("buildTieredDiffForPrompt enforces maxBytes on a diff containing ONLY 500 collapsed .snap files", () => {
+    const snapDiff = Array.from({ length: 500 }, (_, i) => [
+      `diff --git a/__snapshots__/case_${String(i).padStart(4, "0")}.snap b/__snapshots__/case_${String(i).padStart(4, "0")}.snap`,
+      `--- a/__snapshots__/case_${String(i).padStart(4, "0")}.snap`,
+      `+++ b/__snapshots__/case_${String(i).padStart(4, "0")}.snap`,
+      "@@ -1,2 +1,2 @@",
+      `-old snapshot ${i}`,
+      `+new snapshot ${i}`,
+    ].join("\n")).join("\n");
+
+    const res = buildTieredDiffForPrompt(snapDiff, 52_000);
+    expect(res.truncated).toBe(true);
+    expect(res.collapsedLockfilesCount).toBe(500);
+    expect(res.omittedFilesCount).toBeGreaterThan(0);
+    expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(52_000);
+  });
+
+  test("buildTurnPromptWithMetrics sends language update on empty-context native_resume when outputLanguage changes", async () => {
+    const repo = makeTempGitRepo("mgs-lang-resume-");
+    await initProject(repo, { name: "LangResume" });
+    const created = await createTask(repo, { title: "Native resume language switch" });
+    const baseCursor = {
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      sessionId: "sess-lang",
+      lastSyncedAt: Date.now(),
+      lastDispatchId: "run-1",
+      healthy: true,
+      lastSyncedMode: "auto" as const,
+      lastSyncedPlanHash: null,
+      lastSyncedCodeTreeHash: null,
+      lastSyncedOutputLanguage: "zh-CN" as const,
+    };
+
+    // Unchanged language with empty context keeps clean zero-boilerplate bare user message
+    const sameLang = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: created,
+      userText: "continue please",
+      mode: "auto",
+      handoffMode: "native_resume",
+      cursor: baseCursor,
+      outputLanguage: "zh-CN",
+    });
+    expect(sameLang.prompt).toBe("continue please");
+
+    // Changed outputLanguage (zh-CN -> en) emits [Language Updated] even with zero extra context
+    const switchedLang = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: created,
+      userText: "continue please",
+      mode: "auto",
+      handoffMode: "native_resume",
+      cursor: baseCursor,
+      outputLanguage: "en",
+    });
+    expect(switchedLang.prompt).toContain("[Language Updated]");
+    expect(switchedLang.prompt).toContain("Respond in English.");
+    expect(switchedLang.prompt).toContain("continue please");
+
+    // Pre-upgrade legacy cursor missing `lastSyncedOutputLanguage` must sync language on first resume
+    const legacyCursor = { ...baseCursor };
+    delete (legacyCursor as { lastSyncedOutputLanguage?: string }).lastSyncedOutputLanguage;
+    const legacyResumed = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: created,
+      userText: "continue please",
+      mode: "auto",
+      handoffMode: "native_resume",
+      cursor: legacyCursor,
+      outputLanguage: "en",
+    });
+    expect(legacyResumed.prompt).toContain("[Language]");
+    expect(legacyResumed.prompt).toContain("Respond in English.");
+    expect(legacyResumed.prompt).toContain("continue please");
   });
 });

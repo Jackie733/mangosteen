@@ -611,4 +611,91 @@ describe("deriveTaskDeliveryView", () => {
     expect(closedView.mainDirty).toBe(false);
     expect(closedView.mainDirtyFilesCount).toBe(0);
   });
+
+  test("keeps closed task reviewStatus stale (not block) when code changed after a block review", () => {
+    // 1. Persisted delivery.codeTreeHash differs from reviewedCodeTreeHash
+    const deliveredWithHash = deriveTaskDeliveryView({
+      detail: makeDetail({
+        state: {
+          status: "closed",
+          latestReview: {
+            id: "rev-block",
+            reviewerHarness: "codex",
+            reviewerModel: "gpt-6.2-sol",
+            verdict: "block",
+            summary: "Found bug",
+            markdown: "Found bug",
+            reviewedCodeTreeHash: "hash-before-fix",
+            reviewedAt: 2000,
+          },
+          delivery: {
+            mode: "local_merge",
+            deliveredAt: 3000,
+            targetBranch: "main",
+            commitHash: "deadbeef1234",
+            shortHash: "deadbeef",
+            codeTreeHash: "hash-after-fix",
+          },
+        },
+      }),
+      detailUpdatedAt: 4000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(deliveredWithHash.reviewStatus).toBe("stale");
+    expect(deliveredWithHash.latestReviewVerdict).toBe("block");
+
+    // 2. Legacy closed task without delivery.codeTreeHash falls back to post-review codeChanged run
+    const legacyClosed = deriveTaskDeliveryView({
+      detail: makeDetail({
+        state: {
+          status: "closed",
+          latestReview: {
+            id: "rev-block-legacy",
+            reviewerHarness: "codex",
+            reviewerModel: "gpt-6.2-sol",
+            verdict: "block",
+            summary: "Found bug",
+            markdown: "Found bug",
+            reviewedCodeTreeHash: "hash-before-fix",
+            reviewedAt: 2000,
+          },
+          runs: [
+            {
+              id: "run-fix",
+              taskId: "task-abc12345",
+              action: "turn",
+              harness: "agy",
+              model: "gemini-4-carbon",
+              status: "succeeded",
+              startedAt: 2100,
+              endedAt: 2500,
+              durationMs: 400,
+              exitCode: 0,
+              logPath: "runs/run-fix.log",
+              codeChanged: true,
+            },
+          ],
+          delivery: {
+            mode: "local_merge",
+            deliveredAt: 3000,
+            targetBranch: "main",
+            commitHash: "deadbeef1234",
+            shortHash: "deadbeef",
+          },
+        },
+      }),
+      detailUpdatedAt: 4000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+    });
+    expect(legacyClosed.reviewStatus).toBe("stale");
+    expect(legacyClosed.latestReviewVerdict).toBe("block");
+  });
 });

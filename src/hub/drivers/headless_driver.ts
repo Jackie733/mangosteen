@@ -27,7 +27,8 @@ export const headlessCliDriver: HarnessRunDriver = {
     command: ctx.built.command,
     args: ctx.built.args,
     displayCommand: ctx.built.displayCommand,
-    stdioPipe: false,
+    stdioPipe: ctx.built.stdinPrompt !== undefined,
+    ...(ctx.built.stdinPrompt !== undefined ? { stdinPrompt: ctx.built.stdinPrompt } : {}),
   }),
   capabilities: (ctx) => headlessCapabilities(ctx.resumedSessionId),
   attach: (child, options) => {
@@ -35,6 +36,13 @@ export const headlessCliDriver: HarnessRunDriver = {
     const adapter = createHarnessStreamAdapter(options.harness, options.model, options.structuredJsonEnabled, {
       isResumed: Boolean(options.resumedSessionId),
     });
+
+    if (options.stdinPrompt !== undefined && child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE if child exits before consuming stdin.
+      });
+      child.stdin.end(options.stdinPrompt, "utf8");
+    }
 
     let lineBuf = "";
     let replyTail = "";

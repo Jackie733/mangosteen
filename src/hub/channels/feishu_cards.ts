@@ -905,10 +905,23 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
   const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
   const elements: Record<string, unknown>[] = [];
   const canGuidePr = Boolean(card.remoteProvider) && card.hasOriginRemote !== false;
+  const isAttach = card.branchMode === "attach" || card.mode === "commit";
+  const targetBranch = card.targetBranch || card.baseBranch || "main";
+  const isDefaultMainTarget = !targetBranch || targetBranch === "main" || targetBranch === "master";
+  const targetShortLabel = isDefaultMainTarget ? "主干" : shorten(targetBranch, 16);
+  const targetFullLabel = isDefaultMainTarget ? "本地主干" : `分支 \`${targetBranch}\``;
+  const dirtyBlocked = !isAttach && Boolean(card.targetWorktreeDirty ?? card.mainDirty);
+  const dirtyCount = card.targetWorktreeDirtyFilesCount ?? card.mainDirtyFilesCount ?? 0;
+  const dirtyWhere =
+    card.targetBranchCheckedOutIn === "other_worktree" ? `分支 \`${targetBranch}\` 所在工作区` : "主仓库工作区";
 
   const showDiffStats = card.phase === "confirm" || card.filesChanged > 0 || card.additions > 0 || card.deletions > 0;
   const summaryLines = [
-    card.branch ? `**分支**：\`${card.branch}\`${card.baseBranch ? ` → \`${card.baseBranch}\`` : ""}` : null,
+    card.branch
+      ? isAttach
+        ? `**附着分支**：\`${card.branch}\`${card.baseBranch && card.baseBranch !== card.branch ? `（基线 \`${card.baseBranch}\`）` : ""}`
+        : `**分支**：\`${card.branch}\`${card.baseBranch ? ` → \`${card.baseBranch}\`` : ""}`
+      : null,
     showDiffStats
       ? `**变更**：${card.filesChanged} 个文件 · <font color='green'>+${card.additions}</font> <font color='red'>-${card.deletions}</font>`
       : null,
@@ -916,10 +929,10 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     card.checksSummary ? `**检查**：${card.checksSummary}` : null,
     card.reviewSummary ? `**审查**：${card.reviewSummary}` : null,
     (card.behindCommits ?? 0) > 0
-      ? `<font color='orange'>⚠️ 主干已新增 ${card.behindCommits} 个提交，建议先同步主干再合入。</font>`
+      ? `<font color='orange'>⚠️ ${isDefaultMainTarget ? "主干" : `基线分支 \`${targetBranch}\``}已新增 ${card.behindCommits} 个提交，建议先同步再${isAttach ? "提交" : "合入"}。</font>`
       : null,
-    card.mainDirty
-      ? `<font color='orange'>⚠️ 主仓库工作区存在${(card.mainDirtyFilesCount ?? 0) > 0 ? ` ${card.mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${canGuidePr ? "；建议改走「推送并创建 PR」（在独立 Worktree 执行，不受主仓库影响）" : "，请先提交或暂存主仓库后再合入"}。</font>`
+    dirtyBlocked
+      ? `<font color='orange'>⚠️ ${dirtyWhere}存在${dirtyCount > 0 ? ` ${dirtyCount} 个` : ""}未提交改动，暂无法直接合入${targetFullLabel}${canGuidePr ? "；建议改走「推送并创建 PR」（在独立 Worktree 执行，不受其他工作区影响）" : `，请先提交或暂存${card.targetBranchCheckedOutIn === "other_worktree" ? "目标工作区" : "主仓库"}后再合入`}。</font>`
       : null,
   ].filter(Boolean);
   if (summaryLines.length > 0) {
@@ -933,7 +946,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     elements.push(hr());
 
     const submitButtons: Record<string, unknown>[] = [];
-    const preferPr = Boolean(card.remoteProvider) && (card.mode === "pr" || (Boolean(card.mainDirty) && canGuidePr));
+    const preferPr = Boolean(card.remoteProvider) && (card.mode === "pr" || (dirtyBlocked && canGuidePr));
     const prButton = card.remoteProvider
       ? button(
           card.existingPr?.state === "open" ? `更新 PR #${card.existingPr.number}` : "推送并创建 PR",
@@ -941,10 +954,33 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
           { name: "btn_pr", type: preferPr ? "primary" : "default", formActionType: "submit" },
         )
       : null;
-    if (prButton && card.mainDirty && canGuidePr) {
+    if (prButton && dirtyBlocked && canGuidePr) {
       submitButtons.push(prButton);
     }
-    if (card.hasOriginRemote) {
+    if (isAttach) {
+      if (card.hasOriginRemote) {
+        submitButtons.push(
+          button(
+            "提交并推送 origin",
+            { action: "deliver_commit", taskId: card.taskId, projectId: card.projectId, push: "true" },
+            { name: "btn_commit_push", type: preferPr ? "default" : "primary", formActionType: "submit" },
+          ),
+          button(
+            "仅提交到本地分支",
+            { action: "deliver_commit", taskId: card.taskId, projectId: card.projectId, push: "false" },
+            { name: "btn_commit_local", type: "default", formActionType: "submit" },
+          ),
+        );
+      } else {
+        submitButtons.push(
+          button(
+            "确认提交到分支",
+            { action: "deliver_commit", taskId: card.taskId, projectId: card.projectId, push: "false" },
+            { name: "btn_commit_local", type: preferPr ? "default" : "primary", formActionType: "submit" },
+          ),
+        );
+      }
+    } else if (card.hasOriginRemote) {
       submitButtons.push(
         button(
           "合入并推送 origin",
@@ -952,7 +988,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
           { name: "btn_merge_push", type: preferPr ? "default" : "primary", formActionType: "submit" },
         ),
         button(
-          "仅合入主干",
+          `仅合入${targetShortLabel}`,
           { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "false" },
           { name: "btn_merge_local", type: "default", formActionType: "submit" },
         ),
@@ -960,13 +996,13 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     } else {
       submitButtons.push(
         button(
-          "确认合入主干",
+          `确认合入${targetShortLabel}`,
           { action: "deliver_merge", taskId: card.taskId, projectId: card.projectId, push: "false" },
           { name: "btn_merge_local", type: preferPr ? "default" : "primary", formActionType: "submit" },
         ),
       );
     }
-    if (prButton && !(card.mainDirty && canGuidePr)) {
+    if (prButton && !(dirtyBlocked && canGuidePr)) {
       submitButtons.push(prButton);
     }
 
@@ -1021,7 +1057,10 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
       schema: "2.0",
       config: { update_multi: true },
       header: {
-        title: { tag: "plain_text", content: preferPr ? "确认交付 · 创建/更新 PR" : "确认交付任务" },
+        title: {
+          tag: "plain_text",
+          content: preferPr ? "确认交付 · 创建/更新 PR" : isAttach ? "确认提交到分支" : "确认交付任务",
+        },
         subtitle: { tag: "plain_text", content: subtitle },
         template: "blue",
       },
@@ -1033,10 +1072,16 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
   elements.push(markdown(card.statusMessage || "交付状态已更新"));
 
   const postActions: Record<string, unknown>[] = [];
+  const retryPushValue: Record<string, string> = {
+    action: "deliver_push_retry",
+    taskId: card.taskId,
+    projectId: card.projectId,
+    ...(card.commitHash ? { commitHash: card.commitHash } : {}),
+  };
   if (card.phase === "succeeded") {
     if (card.canPushAfterMerge) {
       postActions.push(
-        button("推送到 origin", { action: "deliver_push_retry", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+        button("推送到 origin", retryPushValue, { type: "primary" }),
       );
     }
     if (card.prUrl) {
@@ -1047,7 +1092,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     }
   } else if (card.phase === "partial_push_failed") {
     postActions.push(
-      button("重试推送 origin", { action: "deliver_push_retry", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      button("重试推送 origin", retryPushValue, { type: "primary" }),
     );
   } else if (card.phase === "failed") {
     if (card.mainDirtyDetected && canGuidePr) {
@@ -1081,7 +1126,10 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
     confirm: { title: "确认交付任务", template: "blue" },
     submitting: { title: card.submittingTitle || "正在执行交付…", template: "wathet" },
     succeeded: { title: "交付已完成", template: "green" },
-    partial_push_failed: { title: "已合入本地主干（推送失败）", template: "orange" },
+    partial_push_failed: {
+      title: isAttach ? "已提交到本地分支（推送失败）" : `已合入本地${targetShortLabel}（推送失败）`,
+      template: "orange",
+    },
     failed: { title: "交付未完成", template: "red" },
     cancelled: { title: "已取消交付", template: "grey" },
   };

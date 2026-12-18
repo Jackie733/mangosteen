@@ -3,6 +3,7 @@ import type { RunToolCategory, RunTraceEvent, TaskDiffStats, TaskSummary } from 
 import type { TaskDetailResponse } from "../../src/web/api.ts";
 import {
   createThrottledScheduler,
+  invalidateProjectTasks,
   qk,
   queryClient,
   syncTaskDiffStatsCache,
@@ -156,5 +157,19 @@ describe("createThrottledScheduler", () => {
     scheduler.dispose();
     await sleep(90);
     expect(fired).not.toContain("a2");
+  });
+
+  test("invalidateProjectTasks invalidates open repoFile preview caches for matching project and task", () => {
+    const targetKey = qk.repoFile("proj-a", "task-alpha1", "src/app.ts");
+    const otherTaskKey = qk.repoFile("proj-a", "task-other2", "src/app.ts");
+    queryClient.setQueryData(targetKey, { path: "src/app.ts", content: "v1", lineCount: 1, sizeBytes: 2, binary: false, truncated: false, source: "worktree" });
+    queryClient.setQueryData(otherTaskKey, { path: "src/app.ts", content: "v1", lineCount: 1, sizeBytes: 2, binary: false, truncated: false, source: "worktree" });
+    try {
+      invalidateProjectTasks("proj-a", "task-alpha1");
+      expect(queryClient.getQueryState(targetKey)?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(otherTaskKey)?.isInvalidated).toBe(false);
+    } finally {
+      queryClient.removeQueries({ queryKey: ["repoFile"] });
+    }
   });
 });

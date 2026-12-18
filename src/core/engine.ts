@@ -119,6 +119,9 @@ export { listRecentCommitSubjects } from "./git/commits.ts";
 export {
   getTaskDiff,
   serveTaskDiffImage,
+  resolveDeliveredCommitCandidates,
+  resolveTaskRevisionSource,
+  readTaskRepoFilePreview,
   buildFallbackDeliveryText,
   composePrBody,
   matchesCheckPathPatterns,
@@ -130,6 +133,8 @@ export {
   syncTaskPrStatus,
   type PrWorktreeRetainReason,
   type TaskDiffResponse,
+  type TaskRepoFilePreview,
+  type TaskRevisionSource,
 } from "./task_delivery.ts";
 
 export {

@@ -12,6 +12,7 @@ import {
   claimTaskAttachments,
   cleanupTaskWorktree,
   closeTask as closeTaskCore,
+  commitTaskAttachedBranch as commitTaskAttachedBranchCore,
   createTask,
   createTaskPr as createTaskPrCore,
   createTaskWorktree,
@@ -155,7 +156,7 @@ export interface ChannelControllerDeps {
     HubExecutor,
     "subscribe" | "dispatchTaskTurn" | "getRuntimeSignalsForRoot" | "cancelTaskRun" | "listPendingElicitations" | "resolveElicitation"
   > &
-    Partial<Pick<HubExecutor, "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy">>;
+    Partial<Pick<HubExecutor, "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy" | "withExclusiveTaskLock">>;
   store: ChannelStore;
   /** Sends a message (plain text + optional interactive card) to the owner; resolves with platform message id. */
   send(message: ChannelOutboundMessage, uuid: string): Promise<string | undefined>;
@@ -201,6 +202,20 @@ function lastMessage(state: TaskState | null, match: (msg: TaskMessage) => boole
 export function createChannelController(deps: ChannelControllerDeps) {
   const { store, executor } = deps;
   const createTaskImpl = deps.createTask ?? createTask;
+  const runExclusiveLocal = async <T>(
+    root: string,
+    taskId: string,
+    busyMessage: string,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    if (executor.withExclusiveTaskLock) {
+      return executor.withExclusiveTaskLock(root, taskId, busyMessage, fn);
+    }
+    if (executor.isTaskBusy?.(root, taskId)) {
+      throw new MangosteenError("conflict", busyMessage);
+    }
+    return fn();
+  };
   const backend: ChannelWorkspaceBackend = deps.backend ?? {
     async listTasks(ws, opts = {}) {
       return listTasks(ws.root, {
@@ -292,24 +307,48 @@ export function createChannelController(deps: ChannelControllerDeps) {
       return executor.summarizeDelivery(ws.root, taskId, opts);
     },
     async mergeTaskToMain(ws, taskId, opts = {}) {
-      if (executor.isTaskBusy?.(ws.root, taskId)) {
-        throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再合入主干");
-      }
-      return mergeTaskToMainCore(ws.root, taskId, {
-        commitMessage: opts.commitMessage,
-        push: opts.push === true,
-        remote: opts.remote,
-        activeTaskIds: executor.getActiveTaskIdsForRoot?.(ws.root),
-      });
+      return runExclusiveLocal(
+        ws.root,
+        taskId,
+        "任务正在运行中，请等待当前运行完成或停止后再合入主干",
+        () => {
+          const activeIds = executor.getActiveTaskIdsForRoot
+            ? new Set(executor.getActiveTaskIdsForRoot(ws.root))
+            : undefined;
+          activeIds?.delete(taskId);
+          return mergeTaskToMainCore(ws.root, taskId, {
+            commitMessage: opts.commitMessage,
+            push: opts.push === true,
+            remote: opts.remote,
+            activeTaskIds: activeIds,
+          });
+        },
+      );
+    },
+    async commitTaskAttachedBranch(ws, taskId, opts = {}) {
+      return runExclusiveLocal(
+        ws.root,
+        taskId,
+        "任务正在运行中，请等待当前运行完成或停止后再提交分支",
+        () =>
+          commitTaskAttachedBranchCore(ws.root, taskId, {
+            commitMessage: opts.commitMessage,
+            push: opts.push === true,
+            remote: opts.remote,
+            releaseLocalWorktree: opts.releaseLocalWorktree,
+          }),
+      );
     },
     async pushTaskDelivery(ws, taskId, opts = {}) {
       return pushTaskDeliveryToRemoteCore(ws.root, taskId, opts);
     },
     async createTaskPr(ws, taskId, opts = {}) {
-      if (executor.isTaskBusy?.(ws.root, taskId)) {
-        throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR");
-      }
-      return createTaskPrCore(ws.root, taskId, opts);
+      return runExclusiveLocal(
+        ws.root,
+        taskId,
+        "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
+        () => createTaskPrCore(ws.root, taskId, opts),
+      );
     },
     async syncTaskPr(ws, taskId) {
       return syncTaskPrStatusCore(ws.root, taskId, {
@@ -317,10 +356,12 @@ export function createChannelController(deps: ChannelControllerDeps) {
       });
     },
     async syncWorktreeWithMain(ws, taskId) {
-      if (executor.isTaskBusy?.(ws.root, taskId)) {
-        throw new MangosteenError("conflict", "任务正在运行中，请等待当前运行完成或停止后再同步主干");
-      }
-      return syncTaskWorktreeWithMainCore(ws.root, taskId);
+      return runExclusiveLocal(
+        ws.root,
+        taskId,
+        "任务正在运行中，请等待当前运行完成或停止后再同步主干",
+        () => syncTaskWorktreeWithMainCore(ws.root, taskId),
+      );
     },
     async closeTask(ws, taskId, opts = {}) {
       if (opts.discardWorktree === undefined) {
@@ -962,7 +1003,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
   async function buildDeliverView(
     ref: TaskRef,
     opts: {
-      mode?: "merge" | "pr";
+      mode?: "merge" | "commit" | "pr";
       commitMessage?: string;
       suggestedByAi?: boolean;
       naturalIntentHint?: string;
@@ -979,14 +1020,42 @@ export function createChannelController(deps: ChannelControllerDeps) {
     if (!state) throw new MangosteenError("not_found", "找不到该任务");
     const openUrl = taskOpenUrl(ws, ref.taskId);
 
-    // Already locally merged: show receipt / push option directly.
-    if (state.delivery?.mode === "local_merge") {
+    const isOpenStagedBranchCommit =
+      state.delivery?.mode === "branch_commit" &&
+      state.status !== "closed" &&
+      Boolean(state.worktree.enabled && state.worktree.path);
+    let prefetchedDiff: Awaited<ReturnType<NonNullable<typeof backend.getTaskDiff>>> | null = null;
+    let hasNewWorktreeChanges = false;
+    if (isOpenStagedBranchCommit) {
+      prefetchedDiff = await backend.getTaskDiff(ws, ref.taskId).catch(() => null);
+      hasNewWorktreeChanges = Boolean(
+        prefetchedDiff &&
+          prefetchedDiff.isWorktree &&
+          (prefetchedDiff.diffStats.filesChanged > 0 ||
+            prefetchedDiff.diffStats.additions > 0 ||
+            prefetchedDiff.diffStats.deletions > 0),
+      );
+    }
+
+    // Already locally merged, OR attached-branch committed with no newer un-delivered edits
+    // (whether closed/released or still open with a clean kept worktree): show receipt directly.
+    if (
+      state.delivery?.mode === "local_merge" ||
+      (state.delivery?.mode === "branch_commit" &&
+        (state.status === "closed" || !state.worktree.path || !hasNewWorktreeChanges))
+    ) {
       const d = state.delivery;
+      const isBranchCommit = d.mode === "branch_commit";
+      const targetBranch = d.targetBranch ?? (isBranchCommit ? state.worktree.branch : state.worktree.baseBranch) ?? "main";
+      const cardMode: "merge" | "commit" = isBranchCommit ? "commit" : "merge";
       const remoteName = d.pushRemote || "origin";
-      const diff = await backend.getTaskDiff(ws, ref.taskId).catch(() => null);
+      const diff = prefetchedDiff ?? (await backend.getTaskDiff(ws, ref.taskId).catch(() => null));
       const hasOrigin = resolveHasOriginRemote(diff);
+      const worktreeKept = Boolean(state.worktree.enabled && state.worktree.path);
       if (d.pushedToRemote === true) {
-        const msg = `✅ 已合入 \`${d.targetBranch ?? "main"}\`（\`${d.shortHash ?? ""}\`）并推送至 \`${remoteName}\`。`;
+        const msg = isBranchCommit
+          ? `✅ 已提交到分支 \`${targetBranch}\`（\`${d.shortHash ?? ""}\`）并推送至 \`${remoteName}\`${worktreeKept ? "，Worktree 已保留" : ""}。`
+          : `✅ 已合入 \`${targetBranch}\`（\`${d.shortHash ?? ""}\`）并推送至 \`${remoteName}\`。`;
         return {
           text: `${header(ref, state)}\n${msg}`,
           card: {
@@ -997,20 +1066,25 @@ export function createChannelController(deps: ChannelControllerDeps) {
             title: state.title,
             index: taskIndexOf(ref),
             phase: "succeeded",
-            mode: "merge",
+            mode: cardMode,
+            branchMode: state.worktree.branchMode,
             branch: state.worktree.branch,
             baseBranch: d.targetBranch ?? state.worktree.baseBranch,
+            targetBranch,
             filesChanged: d.filesCount ?? 0,
             additions: diff?.diffStats.additions ?? 0,
             deletions: diff?.diffStats.deletions ?? 0,
             commitMessage: d.commitMessage ?? state.title,
+            ...(d.commitHash ? { commitHash: d.commitHash } : {}),
             statusMessage: msg,
             ...(openUrl ? { openUrl } : {}),
           },
         };
       }
       if (d.pushedToRemote === false && d.pushError) {
-        const msg = `⚠️ 已合入本地 \`${d.targetBranch ?? "main"}\`（\`${d.shortHash ?? ""}\`），但推送到 \`${remoteName}\` 失败：${d.pushError}`;
+        const msg = isBranchCommit
+          ? `⚠️ 已提交到本地分支 \`${targetBranch}\`（\`${d.shortHash ?? ""}\`），但推送到 \`${remoteName}\` 失败：${d.pushError}`
+          : `⚠️ 已合入本地 \`${targetBranch}\`（\`${d.shortHash ?? ""}\`），但推送到 \`${remoteName}\` 失败：${d.pushError}`;
         return {
           text: `${header(ref, state)}\n${msg}`,
           card: {
@@ -1021,20 +1095,25 @@ export function createChannelController(deps: ChannelControllerDeps) {
             title: state.title,
             index: taskIndexOf(ref),
             phase: "partial_push_failed",
-            mode: "merge",
+            mode: cardMode,
+            branchMode: state.worktree.branchMode,
             branch: state.worktree.branch,
             baseBranch: d.targetBranch ?? state.worktree.baseBranch,
+            targetBranch,
             filesChanged: d.filesCount ?? 0,
             additions: diff?.diffStats.additions ?? 0,
             deletions: diff?.diffStats.deletions ?? 0,
             hasOriginRemote: true,
             commitMessage: d.commitMessage ?? state.title,
+            ...(d.commitHash ? { commitHash: d.commitHash } : {}),
             statusMessage: msg,
             ...(openUrl ? { openUrl } : {}),
           },
         };
       }
-      const msg = `✅ 已合入本地 \`${d.targetBranch ?? "main"}\`（\`${d.shortHash ?? ""}\`），Worktree 已清理。`;
+      const msg = isBranchCommit
+        ? `✅ 已提交到本地分支 \`${targetBranch}\`（\`${d.shortHash ?? ""}\`），${worktreeKept ? "Worktree 已保留" : "Worktree 已释放"}。`
+        : `✅ 已合入本地 \`${targetBranch}\`（\`${d.shortHash ?? ""}\`），Worktree 已清理。`;
       return {
         text: `${header(ref, state)}\n${msg}`,
         card: {
@@ -1045,15 +1124,18 @@ export function createChannelController(deps: ChannelControllerDeps) {
           title: state.title,
           index: taskIndexOf(ref),
           phase: "succeeded",
-          mode: "merge",
+          mode: cardMode,
+          branchMode: state.worktree.branchMode,
           branch: state.worktree.branch,
           baseBranch: d.targetBranch ?? state.worktree.baseBranch,
+          targetBranch,
           filesChanged: d.filesCount ?? 0,
           additions: diff?.diffStats.additions ?? 0,
           deletions: diff?.diffStats.deletions ?? 0,
           hasOriginRemote: hasOrigin,
           canPushAfterMerge: hasOrigin,
           commitMessage: d.commitMessage ?? state.title,
+          ...(d.commitHash ? { commitHash: d.commitHash } : {}),
           statusMessage: msg,
           ...(openUrl ? { openUrl } : {}),
         },
@@ -1092,7 +1174,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
       };
     }
 
-    const diff = await backend.getTaskDiff(ws, ref.taskId);
+    const diff = prefetchedDiff ?? (await backend.getTaskDiff(ws, ref.taskId));
     const hasChanges =
       diff.diffStats.filesChanged > 0 || diff.diffStats.additions > 0 || diff.diffStats.deletions > 0;
     const existingPr = state.delivery?.pr
@@ -1160,22 +1242,59 @@ export function createChannelController(deps: ChannelControllerDeps) {
       diffStats: diff.diffStats,
     });
     const commitMessage = opts.commitMessage?.trim() || fallback.subject || state.title;
-    const mainDirty = Boolean(diff.mainDirty);
-    const mainDirtyFilesCount = diff.mainDirtyFilesCount ?? 0;
+    const branchMode = diff.branchMode ?? state.worktree.branchMode ?? "spawn";
+    const isAttach = branchMode === "attach";
+    const targetBranch = diff.baseBranch ?? state.worktree.baseBranch ?? "main";
+    const targetWorktreeDirty = isAttach
+      ? false
+      : diff.targetWorktreeDirty !== undefined
+        ? Boolean(diff.targetWorktreeDirty)
+        : Boolean(diff.mainDirty);
+    const targetWorktreeDirtyFilesCount = isAttach
+      ? 0
+      : diff.targetWorktreeDirtyFilesCount ?? diff.mainDirtyFilesCount ?? 0;
     const { checksSummary, reviewSummary } = formatDeliverSignals(state, diff);
     const hasOriginRemote = resolveHasOriginRemote(diff);
     const canGuidePr = Boolean(diff.remoteProvider && hasOriginRemote);
-    const mode = opts.mode ?? (canGuidePr && (existingPr?.state === "open" || mainDirty) ? "pr" : "merge");
+    const defaultMode: "merge" | "commit" | "pr" = isAttach
+      ? canGuidePr && existingPr?.state === "open"
+        ? "pr"
+        : "commit"
+      : canGuidePr && (existingPr?.state === "open" || targetWorktreeDirty)
+        ? "pr"
+        : "merge";
+    const mode: "merge" | "commit" | "pr" =
+      opts.mode === "pr"
+        ? "pr"
+        : opts.mode === "commit"
+          ? "commit"
+          : opts.mode === "merge"
+            ? isAttach
+              ? "commit"
+              : "merge"
+            : defaultMode;
+    const targetLabelText =
+      targetBranch === "main" || targetBranch === "master" ? "本地主干" : `分支 \`${targetBranch}\``;
+    const dirtyWhereText =
+      diff.targetBranchCheckedOutIn === "other_worktree"
+        ? `分支 \`${targetBranch}\` 所在工作区`
+        : "主仓库工作区";
 
     const textLines = [
       header(ref, state),
       opts.naturalIntentHint ?? "确认交付当前任务：",
-      diff.branch ? `分支：${diff.branch} → ${diff.baseBranch ?? "main"}` : null,
+      isAttach
+        ? diff.branch
+          ? `附着分支：${diff.branch}`
+          : null
+        : diff.branch
+          ? `分支：${diff.branch} → ${targetBranch}`
+          : null,
       `变更：${diff.diffStats.filesChanged} 个文件 (+${diff.diffStats.additions} -${diff.diffStats.deletions})`,
       checksSummary ? `检查：${checksSummary}` : null,
       reviewSummary ? `审查：${reviewSummary}` : null,
-      mainDirty
-        ? `提示：主仓库工作区存在${mainDirtyFilesCount > 0 ? ` ${mainDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入本地主干${canGuidePr ? "，建议改为推送并创建 PR" : "，请先提交或暂存主仓库后再合入"}`
+      targetWorktreeDirty
+        ? `提示：${dirtyWhereText}存在${targetWorktreeDirtyFilesCount > 0 ? ` ${targetWorktreeDirtyFilesCount} 个` : ""}未提交改动，暂无法直接合入${targetLabelText}${canGuidePr ? "，建议改为推送并创建 PR" : "，请先提交或暂存后再合入"}`
         : null,
       `提交信息：${commitMessage}`,
     ].filter(Boolean);
@@ -1191,13 +1310,23 @@ export function createChannelController(deps: ChannelControllerDeps) {
         index: taskIndexOf(ref),
         phase: "confirm",
         mode,
+        branchMode,
         branch: diff.branch,
         baseBranch: diff.baseBranch,
+        targetBranch,
+        ...(diff.targetBranchCheckedOutIn ? { targetBranchCheckedOutIn: diff.targetBranchCheckedOutIn } : {}),
         filesChanged: diff.diffStats.filesChanged,
         additions: diff.diffStats.additions,
         deletions: diff.diffStats.deletions,
         behindCommits: diff.behindCommits ?? 0,
-        ...(mainDirty ? { mainDirty: true, mainDirtyFilesCount } : {}),
+        ...(targetWorktreeDirty
+          ? {
+              mainDirty: true,
+              mainDirtyFilesCount: targetWorktreeDirtyFilesCount,
+              targetWorktreeDirty: true,
+              targetWorktreeDirtyFilesCount,
+            }
+          : {}),
         hasOriginRemote,
         remoteProvider: diff.remoteProvider,
         remoteRepo: diff.remoteRepo,
@@ -2444,7 +2573,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
         const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
         if (!ref || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
         const rawMode = str("mode");
-        const mode = rawMode === "pr" ? "pr" : rawMode === "merge" ? "merge" : undefined;
+        const mode = rawMode === "pr" ? "pr" : rawMode === "commit" ? "commit" : rawMode === "merge" ? "merge" : undefined;
         const preservedCommit =
           str("preserveCommit") === "true" ? failedDeliverCommitMessages.get(taskKey(ref)) : undefined;
         void buildDeliverView(ref, {
@@ -2469,7 +2598,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
           (normalizeTaskRefNodeId(ws.nodeId) === "local" && Boolean(deps.executor.isTaskBusy?.(ref.root, ref.taskId))) ||
           Boolean((await summaryOf(ref))?.isRunning);
         if (runningSuggest) return { toast: { type: "warning", content: "任务正在运行中，请等待当前轮结束后再操作" } };
-        const mode = str("mode") === "pr" ? "pr" : "merge";
+        const mode: "merge" | "commit" | "pr" =
+          str("mode") === "pr" ? "pr" : str("mode") === "commit" ? "commit" : "merge";
         const openUrl = taskOpenUrl(ws, ref.taskId);
         const loadingCard: DeliverCardPayload = {
           type: "deliver",
@@ -2545,7 +2675,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
           (normalizeTaskRefNodeId(ws.nodeId) === "local" && Boolean(deps.executor.isTaskBusy?.(ref.root, ref.taskId))) ||
           Boolean((await summaryOf(ref))?.isRunning);
         if (runningSyncMain) return { toast: { type: "warning", content: "任务正在运行中，请等待当前轮结束后再操作" } };
-        const mode = str("mode") === "pr" ? "pr" : "merge";
+        const mode: "merge" | "commit" | "pr" =
+          str("mode") === "pr" ? "pr" : str("mode") === "commit" ? "commit" : "merge";
         const openUrl = taskOpenUrl(ws, ref.taskId);
         const syncingCard: DeliverCardPayload = {
           type: "deliver",
@@ -2677,6 +2808,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
                 baseBranch: branch,
                 filesChanged: d.filesCount ?? 0,
                 hasOriginRemote: true,
+                ...(d.commitHash ? { commitHash: d.commitHash } : {}),
                 statusMessage: statusMsg,
               };
               await patchOrSend(
@@ -2699,6 +2831,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
               baseBranch: branch,
               filesChanged: d.filesCount ?? 0,
               canPushAfterMerge,
+              ...(d.commitHash ? { commitHash: d.commitHash } : {}),
               statusMessage: statusMsg,
             };
             await patchOrSend(
@@ -2708,9 +2841,9 @@ export function createChannelController(deps: ChannelControllerDeps) {
               ref,
             );
           } catch (err) {
-            const reason = err instanceof MangosteenError ? err.message : "合入主干失败，请在 MGS 查看详情";
+            const reason = err instanceof MangosteenError ? err.message : "合入目标分支失败，请在 MGS 查看详情";
             const conflictDetected = /冲突|conflict/i.test(reason);
-            const mainDirtyDetected = /主仓库工作区存在未提交改动|主仓库.*未提交/.test(reason);
+            const mainDirtyDetected = /主仓库工作区存在未提交改动|主仓库.*未提交|目标分支.*未提交|工作区存在.*未提交/.test(reason);
             if (commitMessage.trim()) {
               if (failedDeliverCommitMessages.size >= 64) {
                 const firstKey = failedDeliverCommitMessages.keys().next().value;
@@ -2749,7 +2882,131 @@ export function createChannelController(deps: ChannelControllerDeps) {
         })();
 
         return {
-          toast: { type: "info", content: push ? "正在合入主干并推送…" : "正在合入主干…" },
+          toast: { type: "info", content: push ? "正在合入并推送…" : "正在合入目标分支…" },
+          card: submittingCard,
+        };
+      }
+      case "deliver_commit": {
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        const state = ref ? await readTask(ref) : null;
+        if (!ref || !ws || !state) return { toast: { type: "error", content: "找不到该任务" } };
+        if (ws.online === false) return { toast: { type: "warning", content: offlineMessage(ws) } };
+        if (state.status === "closed") return { toast: { type: "warning", content: "该任务已关闭" } };
+        if (!state.worktree.enabled || !state.worktree.path) {
+          return { toast: { type: "warning", content: "当前任务本地 Worktree 已释放，无法提交到分支" } };
+        }
+        const runningCommit =
+          (normalizeTaskRefNodeId(ws.nodeId) === "local" && Boolean(deps.executor.isTaskBusy?.(ref.root, ref.taskId))) ||
+          Boolean((await summaryOf(ref))?.isRunning);
+        if (runningCommit) return { toast: { type: "warning", content: "任务正在运行中，请等待当前轮结束后再提交" } };
+        if (!backend.commitTaskAttachedBranch) {
+          return { toast: { type: "error", content: "当前后端不支持直接提交附着分支" } };
+        }
+        const push = str("push") === "true";
+        const releaseLocalWorktree = str("release") !== "false";
+        const commitMessage = formStr("commitMessage") || state.title;
+        const openUrl = taskOpenUrl(ws, ref.taskId);
+        const branchName = state.worktree.branch || state.worktree.baseBranch || "branch";
+        const submittingCard: DeliverCardPayload = {
+          type: "deliver",
+          projectId: ws.id,
+          workspaceName: workspaceLabel(ws),
+          taskId: ref.taskId,
+          title: state.title,
+          index: taskIndexOf(ref),
+          phase: "submitting",
+          mode: "commit",
+          branchMode: "attach",
+          branch: state.worktree.branch,
+          baseBranch: state.worktree.baseBranch,
+          targetBranch: branchName,
+          filesChanged: 0,
+          additions: 0,
+          deletions: 0,
+          commitMessage,
+          statusMessage: push
+            ? `⏳ 正在提交到分支 \`${branchName}\` 并推送至 origin…`
+            : `⏳ 正在提交到本地分支 \`${branchName}\`…`,
+          ...(openUrl ? { openUrl } : {}),
+        };
+
+        void (async () => {
+          try {
+            const res = await backend.commitTaskAttachedBranch!(ws, ref.taskId, {
+              commitMessage,
+              push,
+              releaseLocalWorktree,
+            });
+            failedDeliverCommitMessages.delete(taskKey(ref));
+            if (releaseLocalWorktree && sameTaskRef(store.state.focus, ref)) focus(null);
+            if (normalizeTaskRefNodeId(ws.nodeId) === "local") {
+              deps.onTaskUpdated({ root: ref.root, id: ref.taskId, projectUpdated: true });
+            }
+            const d = res.delivery;
+            const branch = d.targetBranch || branchName;
+            const hash = d.shortHash || d.commitHash?.slice(0, 8) || "";
+            const remoteName = d.pushRemote || "origin";
+            if (push && d.pushedToRemote === false) {
+              const statusMsg = `⚠️ 已提交到本地分支 \`${branch}\`（\`${hash}\`），但推送至 \`${remoteName}\` 失败：${d.pushError || "未知错误"}`;
+              await patchOrSend(
+                ctx.messageId,
+                {
+                  text: `${header(ref, state)}\n${statusMsg}`,
+                  card: {
+                    ...submittingCard,
+                    phase: "partial_push_failed",
+                    targetBranch: branch,
+                    filesChanged: d.filesCount ?? 0,
+                    hasOriginRemote: true,
+                    ...(d.commitHash ? { commitHash: d.commitHash } : {}),
+                    statusMessage: statusMsg,
+                  },
+                },
+                `deliver-commit-partial:${ref.taskId}:${Date.now()}`,
+                ref,
+              );
+              return;
+            }
+            const statusMsg =
+              push && d.pushedToRemote === true
+                ? `✅ 已提交到分支 \`${branch}\`（\`${hash}\`）并推送至 \`${remoteName}/${branch}\`${releaseLocalWorktree ? "，Worktree 已释放，任务已关闭" : ""}。`
+                : `✅ 已提交到本地分支 \`${branch}\`（\`${hash}\`）${releaseLocalWorktree ? "，Worktree 已释放，任务已关闭" : ""}。`;
+            const diffAfter = !push && backend.getTaskDiff ? await backend.getTaskDiff(ws, ref.taskId).catch(() => null) : null;
+            const canPushAfterMerge = !push && resolveHasOriginRemote(diffAfter);
+            await patchOrSend(
+              ctx.messageId,
+              {
+                text: `${header(ref, state)}\n${statusMsg}`,
+                card: {
+                  ...submittingCard,
+                  phase: "succeeded",
+                  targetBranch: branch,
+                  filesChanged: d.filesCount ?? 0,
+                  canPushAfterMerge,
+                  ...(d.commitHash ? { commitHash: d.commitHash } : {}),
+                  statusMessage: statusMsg,
+                },
+              },
+              `deliver-commit-ok:${ref.taskId}:${Date.now()}`,
+              ref,
+            );
+          } catch (err) {
+            const reason = err instanceof MangosteenError ? err.message : "提交到分支失败，请在 MGS 查看详情";
+            await patchOrSend(
+              ctx.messageId,
+              {
+                text: `${header(ref, state)}\n❌ ${reason}`,
+                card: { ...submittingCard, phase: "failed", statusMessage: `❌ ${reason}` },
+              },
+              `deliver-commit-fail:${ref.taskId}:${Date.now()}`,
+              ref,
+            );
+          }
+        })();
+
+        return {
+          toast: { type: "info", content: push ? `正在提交并推送 ${branchName}…` : `正在提交到 ${branchName}…` },
           card: submittingCard,
         };
       }
@@ -2760,8 +3017,13 @@ export function createChannelController(deps: ChannelControllerDeps) {
         if (!ref || !ws || !state) return { toast: { type: "error", content: "找不到该任务" } };
         if (ws.online === false) return { toast: { type: "warning", content: offlineMessage(ws) } };
         if (!backend.pushTaskDelivery) return { toast: { type: "error", content: "当前后端不支持推送主干" } };
+        const expectedCommitHash = str("commitHash") || state.delivery?.commitHash || undefined;
+        if (str("commitHash") && state.delivery?.commitHash && state.delivery.commitHash !== str("commitHash")) {
+          return { toast: { type: "warning", content: "该卡片对应的交付提交已过期，请重新发送 /deliver 查看最新状态" } };
+        }
         const openUrl = taskOpenUrl(ws, ref.taskId);
         const branch = state.delivery?.targetBranch || state.worktree.baseBranch || "main";
+        const cardMode: "merge" | "commit" = state.delivery?.mode === "branch_commit" ? "commit" : "merge";
         const submittingCard: DeliverCardPayload = {
           type: "deliver",
           projectId: ws.id,
@@ -2770,19 +3032,25 @@ export function createChannelController(deps: ChannelControllerDeps) {
           title: state.title,
           index: taskIndexOf(ref),
           phase: "submitting",
-          mode: "merge",
+          mode: cardMode,
+          branchMode: state.worktree.branchMode,
+          branch: state.worktree.branch,
           baseBranch: branch,
+          targetBranch: branch,
           filesChanged: state.delivery?.filesCount ?? 0,
           additions: 0,
           deletions: 0,
           commitMessage: state.delivery?.commitMessage ?? state.title,
+          ...(expectedCommitHash ? { commitHash: expectedCommitHash } : {}),
           statusMessage: `⏳ 正在推送 \`${branch}\` 到 origin…`,
           ...(openUrl ? { openUrl } : {}),
         };
 
         void (async () => {
           try {
-            const res = await backend.pushTaskDelivery!(ws, ref.taskId);
+            const res = await backend.pushTaskDelivery!(ws, ref.taskId, {
+              ...(expectedCommitHash ? { expectedCommitHash } : {}),
+            });
             if (normalizeTaskRefNodeId(ws.nodeId) === "local") {
               deps.onTaskUpdated({ root: ref.root, id: ref.taskId, projectUpdated: true });
             }
@@ -2792,19 +3060,30 @@ export function createChannelController(deps: ChannelControllerDeps) {
               ctx.messageId,
               {
                 text: `${header(ref, state)}\n${statusMsg}`,
-                card: { ...submittingCard, phase: "succeeded", statusMessage: statusMsg },
+                card: {
+                  ...submittingCard,
+                  phase: "succeeded",
+                  ...(d.commitHash ? { commitHash: d.commitHash } : {}),
+                  statusMessage: statusMsg,
+                },
               },
               `deliver-push-ok:${ref.taskId}:${Date.now()}`,
               ref,
             );
           } catch (err) {
+            const isStale = err instanceof MangosteenError && err.code === "revision_conflict";
             const reason = err instanceof MangosteenError ? err.message : "推送远端失败";
-            const statusMsg = `⚠️ 推送 \`${branch}\` 失败：${reason}`;
+            const statusMsg = isStale ? `❌ ${reason}` : `⚠️ 推送 \`${branch}\` 失败：${reason}`;
             await patchOrSend(
               ctx.messageId,
               {
                 text: `${header(ref, state)}\n${statusMsg}`,
-                card: { ...submittingCard, phase: "partial_push_failed", hasOriginRemote: true, statusMessage: statusMsg },
+                card: {
+                  ...submittingCard,
+                  phase: isStale ? "failed" : "partial_push_failed",
+                  hasOriginRemote: !isStale,
+                  statusMessage: statusMsg,
+                },
               },
               `deliver-push-fail:${ref.taskId}:${Date.now()}`,
               ref,

@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import {
   claimTaskAttachments,
   cleanupTaskWorktree,
@@ -22,6 +23,7 @@ import {
   readGeneralTaskScratchFile,
   readTaskIndex,
   readTaskPlanMarkdown,
+  readTaskRepoFilePreview,
   readTaskState,
   removeQueuedTurn,
   reopenTask,
@@ -51,6 +53,27 @@ import type {
   TaskTier,
 } from "../../core/types.ts";
 import { jsonResponse, readBody, readStringArray, type ProjectApiContext } from "./shared.ts";
+
+const mainDirCreateLocks = new Map<string, Promise<unknown>>();
+
+async function withMainDirCreateSerialization<T>(base: string, fn: () => Promise<T>): Promise<T> {
+  const prev = mainDirCreateLocks.get(base) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = prev.then(() => gate, () => gate);
+  mainDirCreateLocks.set(base, next);
+  try {
+    await prev.catch(() => {});
+    return await fn();
+  } finally {
+    release();
+    if (mainDirCreateLocks.get(base) === next) {
+      mainDirCreateLocks.delete(base);
+    }
+  }
+}
 
 export async function handleTaskRoutes(
   req: Request,
@@ -111,85 +134,93 @@ export async function handleTaskRoutes(
     const branchSource: BranchRefSource | undefined =
       body.branchSource === "remote" ? "remote" : body.branchSource === "local" ? "local" : undefined;
 
-    let mainDirBranch: string | null = null;
-    let mainDirHead: string | null = null;
-    if (!isGeneral && resolvedBranchMode === "main_dir") {
-      if (explicitBranch) {
-        const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
-        const hasActiveMainDirTask =
-          activeIds.size > 0 &&
-          readTaskIndex(base).tasks.some((t) => activeIds.has(t.id) && !t.worktreePath);
-        const switched = await checkoutMainWorkspaceBranch(base, {
-          branch: explicitBranch,
-          source: branchSource ?? "local",
-          hasActiveMainDirTask,
-        });
-        mainDirBranch = switched.branch;
-        mainDirHead = switched.head;
-        if (switched.switched) {
-          ctx.broadcastUi({ type: "project.updated", root: base });
-        }
-      } else {
-        mainDirBranch = await readCurrentGitBranch(base);
-        mainDirHead = await revParseCommit(base, "HEAD");
-      }
-    }
-
-    const created = await createTask(base, {
-      title: body.title,
-      initialPrompt: body.initialPrompt,
-      mode: body.mode,
-      tier: body.tier,
-      worktree: useWorktree
-        ? {
-            enabled: true,
-            branchMode: resolvedBranchMode,
-            branchOwned: resolvedBranchMode === "spawn",
+    const provisionTaskAndDispatch = async () => {
+      let mainDirBranch: string | null = null;
+      let mainDirHead: string | null = null;
+      if (!isGeneral && resolvedBranchMode === "main_dir") {
+        if (explicitBranch) {
+          const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
+          const hasActiveMainDirTask =
+            activeIds.size > 0 &&
+            readTaskIndex(base).tasks.some((t) => activeIds.has(t.id) && !t.worktreePath);
+          const switched = await checkoutMainWorkspaceBranch(base, {
+            branch: explicitBranch,
+            source: branchSource ?? "local",
+            hasActiveMainDirTask,
+          });
+          mainDirBranch = switched.branch;
+          mainDirHead = switched.head;
+          if (switched.switched) {
+            ctx.broadcastUi({ type: "project.updated", root: base });
           }
-        : {
-            enabled: false,
-            branchMode: "main_dir",
-            branchOwned: false,
-            branch: mainDirBranch,
-            baseBranch: null,
-            baseHead: mainDirHead,
-          },
-    });
-
-    // Direct worktree provisioning on creation (explicit branch selections fail loudly & roll back the empty task).
-    if (useWorktree) {
-      const strictError = Boolean(explicitBranch || explicitBaseBranch || body.branchMode === "attach");
-      try {
-        await createTaskWorktree(base, created.id, {
-          branchMode: resolvedBranchMode === "attach" ? "attach" : "spawn",
-          branch: explicitBranch,
-          branchSource,
-          baseBranch: explicitBaseBranch,
-        });
-      } catch (err) {
-        if (strictError) {
-          await deleteTask(base, created.id).catch(() => {});
-          throw err;
+        } else {
+          mainDirBranch = await readCurrentGitBranch(base);
+          mainDirHead = await revParseCommit(base, "HEAD");
         }
       }
-    }
 
-    const attachmentIds = readStringArray(body.stagedAttachmentIds, 12);
-    const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, created.id, attachmentIds) : [];
-
-    let dispatchResult = null;
-    if (body.initialPrompt?.trim()) {
-      dispatchResult = await ctx.executor.dispatchTaskTurn(base, created.id, {
-        text: body.initialPrompt.trim(),
+      const created = await createTask(base, {
+        title: body.title,
+        initialPrompt: body.initialPrompt,
         mode: body.mode,
-        attachments: claimed,
-        mentions: body.mentions,
-        pasteBlockHints: body.pasteBlockHints,
-        runnerOverride: body.runnerOverride,
-        skillName: body.skillName,
-        dispatch: "send",
+        tier: body.tier,
+        worktree: useWorktree
+          ? {
+              enabled: true,
+              branchMode: resolvedBranchMode,
+              branchOwned: resolvedBranchMode === "spawn",
+            }
+          : {
+              enabled: false,
+              branchMode: "main_dir",
+              branchOwned: false,
+              branch: mainDirBranch,
+              baseBranch: null,
+              baseHead: mainDirHead,
+            },
       });
-    }
+
+      // Direct worktree provisioning on creation (explicit branch selections fail loudly & roll back the empty task).
+      if (useWorktree) {
+        const strictError = Boolean(explicitBranch || explicitBaseBranch || body.branchMode === "attach");
+        try {
+          await createTaskWorktree(base, created.id, {
+            branchMode: resolvedBranchMode === "attach" ? "attach" : "spawn",
+            branch: explicitBranch,
+            branchSource,
+            baseBranch: explicitBaseBranch,
+          });
+        } catch (err) {
+          if (strictError) {
+            await deleteTask(base, created.id).catch(() => {});
+            throw err;
+          }
+        }
+      }
+
+      const attachmentIds = readStringArray(body.stagedAttachmentIds, 12);
+      const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, created.id, attachmentIds) : [];
+
+      let dispatchResult = null;
+      if (body.initialPrompt?.trim()) {
+        dispatchResult = await ctx.executor.dispatchTaskTurn(base, created.id, {
+          text: body.initialPrompt.trim(),
+          mode: body.mode,
+          attachments: claimed,
+          mentions: body.mentions,
+          pasteBlockHints: body.pasteBlockHints,
+          runnerOverride: body.runnerOverride,
+          skillName: body.skillName,
+          dispatch: "send",
+        });
+      }
+      return { created, dispatchResult };
+    };
+
+    const { created, dispatchResult } =
+      !isGeneral && resolvedBranchMode === "main_dir"
+        ? await withMainDirCreateSerialization(base, provisionTaskAndDispatch)
+        : await provisionTaskAndDispatch();
 
     const runtime = ctx.executor.getRuntimeSignalsForRoot(base).get(created.id);
     const detail = getTask(base, created.id, { runtime });
@@ -606,6 +637,13 @@ export async function handleTaskRoutes(
     }
     const files = listCodeRootFiles(codeRoot, q, 40);
     return jsonResponse({ files });
+  }
+
+  // Safe read-only repository source file preview (delegated to core revision source rules)
+  if (method === "GET" && sub === "repo-file") {
+    const rawRel = url.searchParams.get("path") ?? "";
+    const preview = await readTaskRepoFilePreview(base, taskId, rawRel);
+    return jsonResponse(preview);
   }
 
   // General conversation scratch artifacts listing & safe preview/download

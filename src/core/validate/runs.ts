@@ -158,7 +158,11 @@ export function validateProviderSessions(raw: unknown): Record<string, ProviderS
         !isSafeText(entry.lastSyncedHead, 128)) ||
       (entry.lastSyncedMode !== undefined &&
         entry.lastSyncedMode !== "auto" &&
-        entry.lastSyncedMode !== "plan")
+        entry.lastSyncedMode !== "plan") ||
+      (entry.lastSyncedOutputLanguage !== undefined &&
+        entry.lastSyncedOutputLanguage !== "zh-CN" &&
+        entry.lastSyncedOutputLanguage !== "en" &&
+        entry.lastSyncedOutputLanguage !== "auto")
     ) {
       throw new MangosteenError("corrupt_record", `providerSessions[${key}] 字段损坏`);
     }

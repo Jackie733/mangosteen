@@ -49,8 +49,10 @@ export interface DriverSpawn {
   command: string;
   args: string[];
   displayCommand: string;
-  /** true 表示该驱动通过 stdin/stdout 走 JSON-RPC（ACP / Codex App Server）。 */
+  /** true 表示需要为子进程打开 stdin 管道（协议 JSON-RPC 或 headless stdin prompt）。 */
   stdioPipe: boolean;
+  /** Optional prompt written to child stdin and closed immediately by headlessCliDriver. */
+  stdinPrompt?: string;
   /** Optional extra environment variables for this driver (e.g. custom ACP agents). */
   env?: Record<string, string>;
 }
@@ -72,6 +74,8 @@ export interface DriverAttachOptions {
   harness: HarnessId;
   cwd: string;
   prompt: string;
+  /** Optional prompt payload delivered over child stdin for headless CLI drivers. */
+  stdinPrompt?: string;
   /** Complete fresh-handoff prompt to send if protocol resume fails and transparently starts a new session. */
   fallbackFreshPrompt?: string;
   /** Resolved local paths for attachments included in this turn (enables native multimodal input). */

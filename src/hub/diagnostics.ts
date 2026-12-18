@@ -222,6 +222,7 @@ export interface DiagnosticsBundle {
       root: string;
       exists: boolean;
       openTaskCount: number;
+      legacyConfigFields?: string[];
     }>;
   };
   harnesses: Array<{
@@ -318,7 +319,25 @@ export async function collectDiagnostics(
   for (const proj of projectRoots.values()) {
     const exists = fs.existsSync(proj.root);
     let openTaskCount = 0;
+    const legacyConfigFields: string[] = [];
     if (exists) {
+      try {
+        const rawProjectJsonPath = path.join(proj.root, ".mangosteen", "project.json");
+        if (fs.existsSync(rawProjectJsonPath)) {
+          const rawObj = JSON.parse(fs.readFileSync(rawProjectJsonPath, "utf8")) as Record<string, unknown>;
+          if (rawObj && typeof rawObj === "object") {
+            if ("routing" in rawObj && rawObj.routing !== undefined) {
+              legacyConfigFields.push("routing");
+            }
+            const rawAuto = rawObj.automation;
+            if (rawAuto && typeof rawAuto === "object" && "autoReview" in rawAuto) {
+              legacyConfigFields.push("automation.autoReview");
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable project.json while collecting offline diagnostics
+      }
       try {
         const summaries = listTasks(proj.root, { scope: "all" });
         openTaskCount = summaries.filter((t) => t.status === "open").length;
@@ -371,6 +390,7 @@ export async function collectDiagnostics(
       root: scrub(proj.root),
       exists,
       openTaskCount,
+      ...(legacyConfigFields.length > 0 ? { legacyConfigFields } : {}),
     });
   }
 

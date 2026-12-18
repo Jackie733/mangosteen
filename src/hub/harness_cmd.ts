@@ -2,14 +2,27 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteFile } from "../core/fs.ts";
 import type { AgentAction, HarnessId } from "../core/types.ts";
+import { clipHeadTailUtf8 } from "../core/validate.ts";
 import { resolveHubDir } from "./registry.ts";
 import { resolveAgyVariant } from "./routing.ts";
 import type { DiscoveredModel, HarnessInfo, ModelTarget, ReasoningEffort } from "./types.ts";
+
+/** Conservative per-argv byte ceiling (Linux MAX_ARG_STRLEN=128KiB, Windows CreateProcess=32KiB). */
+export const MAX_ARGV_PROMPT_BYTES = process.platform === "win32" ? 24 * 1024 : 96 * 1024;
+
+export function clipArgvPromptSafe(prompt: string, maxBytes = MAX_ARGV_PROMPT_BYTES): string {
+  if (Buffer.byteLength(prompt, "utf8") <= maxBytes) return prompt;
+  const headBytes = Math.max(1024, Math.floor(maxBytes * 0.65));
+  const tailBytes = Math.max(1024, Math.floor(maxBytes * 0.3));
+  return clipHeadTailUtf8(prompt, headBytes, tailBytes).text;
+}
 
 export interface BuiltCommand {
   command: string;
   args: string[];
   displayCommand: string;
+  /** Optional prompt delivered via child stdin instead of argv (eliminates OS ARG_MAX / E2BIG limits). */
+  stdinPrompt?: string;
 }
 
 export interface HarnessIsolationCapability {
@@ -288,12 +301,13 @@ export function buildHarnessCommand(
           ...effortFlags,
           ...resumeSafetyFlags,
           effectiveSessionId,
-          ctx.prompt,
+          "-",
         ];
         return {
           command: bin,
           args,
-          displayCommand: `${bin} exec resume ${structuredJson ? "--json " : ""}${effectiveSessionId} ${summarySelection}`,
+          stdinPrompt: ctx.prompt,
+          displayCommand: `${bin} exec resume ${structuredJson ? "--json " : ""}${effectiveSessionId} - ${summarySelection}`,
         };
       }
       const safetyFlags = isReadOnly ? ["-s", "read-only"] : ["--dangerously-bypass-approvals-and-sandbox"];
@@ -306,12 +320,13 @@ export function buildHarnessCommand(
         ...modelFlags,
         ...effortFlags,
         ...safetyFlags,
-        ctx.prompt,
+        "-",
       ];
       return {
         command: bin,
         args,
-        displayCommand: `${bin} exec ${structuredJson ? "--json " : ""}-C ${ctx.root} ${safetyFlags.join(" ")} ${summarySelection}`,
+        stdinPrompt: ctx.prompt,
+        displayCommand: `${bin} exec ${structuredJson ? "--json " : ""}-C ${ctx.root} ${safetyFlags.join(" ")} - ${summarySelection}`,
       };
     }
 
@@ -334,7 +349,7 @@ export function buildHarnessCommand(
         ...(selection.launchEffort ? ["--reasoning-effort", selection.launchEffort] : []),
         ...(effectiveSessionId ? ["-r", effectiveSessionId] : []),
         "-p",
-        ctx.prompt,
+        clipArgvPromptSafe(ctx.prompt),
       ];
       return {
         command: bin,
@@ -353,7 +368,7 @@ export function buildHarnessCommand(
         ...(model && model !== "default" ? ["--model", model] : []),
         ...(effort && effort !== "minimal" ? ["--thinking"] : []),
         ...(effectiveSessionId ? ["--session", effectiveSessionId] : []),
-        ctx.prompt,
+        clipArgvPromptSafe(ctx.prompt),
       ];
       return {
         command: bin,
@@ -387,7 +402,7 @@ export function buildHarnessCommand(
       }
       const args = [
         "-p",
-        ctx.prompt,
+        clipArgvPromptSafe(ctx.prompt),
         ...(structuredJson ? ["--output-format", "stream-json"] : []),
         ...modeFlags,
         ...permissionFlags,
@@ -415,7 +430,7 @@ export function buildHarnessCommand(
         ...(model && model !== "default" ? [`--model=${model}`] : []),
         ...(effort ? [`--thinking=${effort}`] : []),
         ...(effectiveSessionId ? [`--resume=${effectiveSessionId}`] : []),
-        ctx.prompt,
+        clipArgvPromptSafe(ctx.prompt),
       ];
       return {
         command: bin,

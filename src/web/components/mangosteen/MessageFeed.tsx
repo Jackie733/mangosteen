@@ -287,6 +287,7 @@ function AssistantMessageItem({
           projectId={projectId}
           taskId={taskId}
           runId={runId}
+          runAction={liveRun?.action ?? runRecord?.action}
           summary={msg?.stepsSummary}
           live={streaming}
           liveThinking={streaming ? liveDelta?.thinking : undefined}

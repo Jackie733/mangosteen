@@ -7,6 +7,7 @@ import {
   appendTaskMessage,
   captureTaskMessageCheckpoint,
   clearTaskProviderSessions,
+  commitTaskAttachedBranch,
   commitTaskWipCheckpoint,
   createTask,
   createTaskWorktree,
@@ -18,6 +19,7 @@ import {
   readTaskState,
   rewindTaskToMessage,
   saveTaskPlan,
+  syncTaskWorktreeWithMain,
   taskPlanPath,
   undoTaskRewind,
   updateTaskProviderSession,
@@ -530,5 +532,173 @@ describe("Task Checkpoints & Rewind Engine", () => {
     // Deleting task cleans up all checkpoint & backup refs
     await deleteTask(repoRoot, created.id);
     expect(listTaskRefs()).toEqual([]);
+  });
+
+  test("restores worktree.baseHead when rewinding across syncTaskWorktreeWithMain and restores post-sync baseHead on undo", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Rewind across sync" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+    const initialBaseHead = readTaskState(repoRoot, created.id).worktree.baseHead!;
+
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-pre-sync");
+    expect(cp1.worktreeBaseHead).toBe(initialBaseHead);
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-pre-sync",
+      role: "user",
+      text: "Before main sync",
+      checkpoint: cp1,
+    });
+
+    // Advance main and sync into task worktree (advancing worktree.baseHead).
+    fs.writeFileSync(path.join(repoRoot, "upstream.ts"), "export const u = 1;\n", "utf8");
+    execFileSync("git", ["-C", repoRoot, "add", "upstream.ts"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "commit", "-m", "upstream advance"], { stdio: "ignore" });
+
+    const synced = await syncTaskWorktreeWithMain(repoRoot, created.id);
+    expect(synced.synced).toBe(true);
+    const syncedBaseHead = readTaskState(repoRoot, created.id).worktree.baseHead!;
+    expect(syncedBaseHead).not.toBe(initialBaseHead);
+    expect(fs.existsSync(path.join(wtPath, "upstream.ts"))).toBe(true);
+
+    // Rewind back to pre-sync message -> worktree.baseHead MUST revert to initialBaseHead!
+    const rewound = await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: "msg-pre-sync",
+      mode: "conversation_and_code",
+    });
+    expect(rewound.restoredCode).toBe(true);
+    expect(readTaskState(repoRoot, created.id).worktree.baseHead).toBe(initialBaseHead);
+    expect(fs.existsSync(path.join(wtPath, "upstream.ts"))).toBe(false);
+
+    // Undo rewind -> worktree.baseHead MUST return to syncedBaseHead!
+    await undoTaskRewind(repoRoot, created.id, rewound.backupId);
+    expect(readTaskState(repoRoot, created.id).worktree.baseHead).toBe(syncedBaseHead);
+    expect(fs.existsSync(path.join(wtPath, "upstream.ts"))).toBe(true);
+  });
+
+  test("blocks code rewind to legacy attach checkpoint after staged delivery advanced baseHead, while resolving spawn merge-base", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+
+    // Case 1: attach branch with legacy checkpoint (no worktreeBaseHead) + staged milestone delivery
+    execFileSync("git", ["-C", repoRoot, "checkout", "-b", "feat/legacy-attach"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(repoRoot, "attach.ts"), "export const a = 0;\n", "utf8");
+    execFileSync("git", ["-C", repoRoot, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "commit", "-m", "attach seed"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "checkout", "main"], { stdio: "ignore" });
+
+    const attachTask = await createTask(repoRoot, { title: "Legacy attach rewind" });
+    await createTaskWorktree(repoRoot, attachTask.id, {
+      branchMode: "attach",
+      branch: "feat/legacy-attach",
+      branchSource: "local",
+      baseBranch: "main",
+    });
+    const attachWt = readTaskState(repoRoot, attachTask.id).worktree.path!;
+    const rawCp = await captureTaskMessageCheckpoint(repoRoot, attachTask.id, "msg-legacy-attach");
+    const legacyCp = { ...rawCp };
+    delete legacyCp.worktreeBaseHead;
+    await appendTaskMessage(repoRoot, attachTask.id, {
+      id: "msg-legacy-attach",
+      role: "user",
+      text: "Legacy attach turn",
+      checkpoint: legacyCp,
+    });
+
+    fs.writeFileSync(path.join(attachWt, "attach.ts"), "export const a = 1;\n", "utf8");
+    await commitTaskAttachedBranch(repoRoot, attachTask.id, {
+      commitMessage: "feat: milestone 1",
+      releaseLocalWorktree: false,
+    });
+
+    // Delivery advanced worktree.baseHead past the legacy checkpoint -> preview must disallow code rewind
+    const attachPreview = await previewTaskRewind(repoRoot, attachTask.id, "msg-legacy-attach");
+    expect(attachPreview.canRestoreCode).toBe(false);
+    await expect(
+      rewindTaskToMessage(repoRoot, attachTask.id, {
+        messageId: "msg-legacy-attach",
+        mode: "conversation_and_code",
+      }),
+    ).rejects.toThrow("未记录历史交付基线");
+    // Conversation-only rewind still works cleanly
+    const convOnly = await rewindTaskToMessage(repoRoot, attachTask.id, {
+      messageId: "msg-legacy-attach",
+      mode: "conversation_only",
+    });
+    expect(convOnly.restoredCode).toBe(false);
+    expect(fs.readFileSync(path.join(attachWt, "attach.ts"), "utf8")).toBe("export const a = 1;\n");
+
+    // Case 2: spawn branch with legacy checkpoint (no worktreeBaseHead) + upstream sync resolves merge-base safely
+    const spawnTask = await createTask(repoRoot, { title: "Legacy spawn rewind" });
+    await createTaskWorktree(repoRoot, spawnTask.id);
+    const spawnInitialBase = readTaskState(repoRoot, spawnTask.id).worktree.baseHead!;
+    const spawnRawCp = await captureTaskMessageCheckpoint(repoRoot, spawnTask.id, "msg-legacy-spawn");
+    const spawnLegacyCp = { ...spawnRawCp };
+    delete spawnLegacyCp.worktreeBaseHead;
+    await appendTaskMessage(repoRoot, spawnTask.id, {
+      id: "msg-legacy-spawn",
+      role: "user",
+      text: "Legacy spawn turn",
+      checkpoint: spawnLegacyCp,
+    });
+
+    fs.writeFileSync(path.join(repoRoot, "main-only.ts"), "export const m = 2;\n", "utf8");
+    execFileSync("git", ["-C", repoRoot, "add", "main-only.ts"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "commit", "-m", "advance main for spawn"], { stdio: "ignore" });
+    await syncTaskWorktreeWithMain(repoRoot, spawnTask.id);
+    expect(readTaskState(repoRoot, spawnTask.id).worktree.baseHead).not.toBe(spawnInitialBase);
+
+    const spawnPreview = await previewTaskRewind(repoRoot, spawnTask.id, "msg-legacy-spawn");
+    expect(spawnPreview.canRestoreCode).toBe(true);
+    const spawnRewound = await rewindTaskToMessage(repoRoot, spawnTask.id, {
+      messageId: "msg-legacy-spawn",
+      mode: "conversation_and_code",
+    });
+    expect(spawnRewound.restoredCode).toBe(true);
+    expect(readTaskState(repoRoot, spawnTask.id).worktree.baseHead).toBe(spawnInitialBase);
+
+    // Case 3: legacy message WITHOUT checkpoint or prior WIP run after staged attach delivery must NOT treat
+    // the new post-delivery worktree.baseHead as its pre-turn code checkpoint (conversation_only only!)
+    execFileSync("git", ["-C", repoRoot, "checkout", "-b", "feat/legacy-nocp"], { stdio: "ignore" });
+    fs.writeFileSync(path.join(repoRoot, "nocp.ts"), "export const v = 0;\n", "utf8");
+    execFileSync("git", ["-C", repoRoot, "add", "."], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "commit", "-m", "nocp seed"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoRoot, "checkout", "main"], { stdio: "ignore" });
+
+    const nocpTask = await createTask(repoRoot, { title: "Legacy no-checkpoint attach" });
+    await createTaskWorktree(repoRoot, nocpTask.id, {
+      branchMode: "attach",
+      branch: "feat/legacy-nocp",
+      branchSource: "local",
+      baseBranch: "main",
+    });
+    const nocpWt = readTaskState(repoRoot, nocpTask.id).worktree.path!;
+    await appendTaskMessage(repoRoot, nocpTask.id, {
+      id: "msg-legacy-nocp",
+      role: "user",
+      text: "Old message without checkpoint",
+    });
+    fs.writeFileSync(path.join(nocpWt, "nocp.ts"), "export const v = 99;\n", "utf8");
+    await commitTaskAttachedBranch(repoRoot, nocpTask.id, {
+      commitMessage: "feat: staged delivery after old message",
+      releaseLocalWorktree: false,
+    });
+
+    const nocpPreview = await previewTaskRewind(repoRoot, nocpTask.id, "msg-legacy-nocp");
+    expect(nocpPreview.canRestoreCode).toBe(false);
+    expect(nocpPreview.checkpointKind).toBe("none");
+    await expect(
+      rewindTaskToMessage(repoRoot, nocpTask.id, {
+        messageId: "msg-legacy-nocp",
+        mode: "conversation_and_code",
+      }),
+    ).rejects.toThrow("缺少可用的代码或方案检查点");
+    const nocpConv = await rewindTaskToMessage(repoRoot, nocpTask.id, {
+      messageId: "msg-legacy-nocp",
+      mode: "conversation_only",
+    });
+    expect(nocpConv.restoredCode).toBe(false);
+    expect(fs.readFileSync(path.join(nocpWt, "nocp.ts"), "utf8")).toBe("export const v = 99;\n");
   });
 });

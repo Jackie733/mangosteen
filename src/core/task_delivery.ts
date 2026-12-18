@@ -14,6 +14,7 @@ import { MangosteenError } from "./errors.ts";
 import { atomicWriteFile, canonicalRoot } from "./fs.ts";
 import { isGeneralWorkspace, isGeneralWorkspaceMeta } from "./general_workspace.ts";
 import {
+  computeCommitContentTreeFingerprint,
   createEmptyGitObservation,
   getGitRemoteUrl,
   hasMergeCommitsBetween,
@@ -37,6 +38,7 @@ import { createOrUpdateGiteePr, parseGiteeRepoFromRemoteUrl, viewGiteePr, type G
 import { createOrUpdateGitHubPr, parseGitHubRepoFromRemoteUrl, viewGitHubPr, type GitHubCommandDeps } from "./github.ts";
 import {
   appendTaskMessage,
+  listCodeRootFiles,
   recordTaskChecks,
   recordTaskDelivery,
 } from "./task_engine.ts";
@@ -57,6 +59,7 @@ import {
   resolveBaseBranchTipAsync,
   resolveTaskBranchMode,
   resolveTaskCodeRoot,
+  type TaskWorktreeInspection,
 } from "./task_worktree.ts";
 import {
   MAX_ATTACHMENT_BYTES,
@@ -210,7 +213,7 @@ async function detectRemoteProvider(
   return { provider: null, repo: null };
 }
 
-function resolveDeliveredCommitCandidates(delivery: TaskDeliveryState | null): string[] {
+export function resolveDeliveredCommitCandidates(delivery: TaskDeliveryState | null): string[] {
   if (!delivery) return [];
   const candidates: string[] = [];
   if (delivery.pr?.state === "merged" && delivery.pr.mergeCommit?.trim()) {
@@ -221,6 +224,474 @@ function resolveDeliveredCommitCandidates(delivery: TaskDeliveryState | null): s
     if (!candidates.includes(hash)) candidates.push(hash);
   }
   return candidates;
+}
+
+export type TaskRevisionSource =
+  | {
+      kind: "live";
+      codeRoot: string;
+      source: "worktree" | "main";
+      hasActiveWorktree: boolean;
+      inspection: TaskWorktreeInspection;
+      state: TaskState;
+    }
+  | {
+      kind: "commit";
+      commitHash: string;
+      hasActiveWorktree: boolean;
+      inspection: TaskWorktreeInspection;
+      state: TaskState;
+    }
+  | {
+      kind: "branch_snapshot";
+      commitHash: string;
+      branch: string;
+      hasActiveWorktree: boolean;
+      inspection: TaskWorktreeInspection;
+      state: TaskState;
+    }
+  | {
+      kind: "snapshot_unavailable";
+      reason: string;
+      hasActiveWorktree: boolean;
+      inspection: TaskWorktreeInspection;
+      state: TaskState;
+    }
+  | {
+      kind: "no_delivery_closed";
+      hasActiveWorktree: boolean;
+      inspection: TaskWorktreeInspection;
+      state: TaskState;
+    };
+
+/**
+ * Single authoritative revision source resolver shared by `getTaskDiff`, `serveTaskDiffImage`,
+ * and `readTaskRepoFilePreview` so text, image, and diff views always agree on live vs historical snapshot.
+ */
+export async function resolveTaskRevisionSource(
+  projectRoot: string,
+  taskId: string,
+  opts: { syncIndex?: boolean } = {},
+): Promise<TaskRevisionSource> {
+  const base = canonicalRoot(projectRoot);
+  const state = readTaskState(base, taskId);
+  const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: opts.syncIndex ?? false });
+  const hasActiveWorktree = inspection.exists;
+  // Prefer historical delivered commit only when a live worktree is absent (including open PRs with
+  // released worktrees) or when a closed+delivered task has NO unsaved work in its worktree.
+  const usesLiveWorkingTree =
+    !(state.status === "closed" && Boolean(state.delivery) && !inspection.hasUnsavedWork) &&
+    (hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed"));
+
+  if (usesLiveWorkingTree) {
+    return {
+      kind: "live",
+      codeRoot: inspection.codeRoot,
+      source: hasActiveWorktree ? "worktree" : "main",
+      hasActiveWorktree,
+      inspection,
+      state,
+    };
+  }
+
+  for (const candidate of resolveDeliveredCommitCandidates(state.delivery)) {
+    const resolvedHash = await revParseCommit(base, candidate);
+    if (resolvedHash) {
+      return {
+        kind: "commit",
+        commitHash: resolvedHash,
+        hasActiveWorktree,
+        inspection,
+        state,
+      };
+    }
+  }
+
+  if (state.delivery) {
+    return {
+      kind: "snapshot_unavailable",
+      reason: "该任务缺少可还原的交付提交记录",
+      hasActiveWorktree,
+      inspection,
+      state,
+    };
+  }
+
+  // Undelivered worktree task whose local worktree was recycled/released: resolve its own
+  // branch tip commit rather than falling back to whatever branch the main repo currently has checked out.
+  if (state.worktree.enabled) {
+    const branchName = state.worktree.branch?.trim();
+    if (branchName) {
+      const branchHash = await revParseCommit(base, `refs/heads/${branchName}`);
+      if (branchHash) {
+        return {
+          kind: "branch_snapshot",
+          commitHash: branchHash,
+          branch: branchName,
+          hasActiveWorktree,
+          inspection,
+          state,
+        };
+      }
+    }
+  }
+
+  return {
+    kind: "no_delivery_closed",
+    hasActiveWorktree,
+    inspection,
+    state,
+  };
+}
+
+const MAX_REPO_FILE_PREVIEW_BYTES = 512 * 1024;
+
+export interface TaskRepoFilePreview {
+  path: string;
+  content: string;
+  lineCount: number;
+  sizeBytes: number;
+  binary: boolean;
+  truncated: boolean;
+  source: "worktree" | "commit" | "main";
+}
+
+function normalizeSafeRepoRelPath(raw: string): string | null {
+  const cleaned = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!cleaned || cleaned.includes("\0")) return null;
+  if (cleaned.startsWith("/") || /^[a-zA-Z]:\//.test(cleaned)) return null;
+  const parts = cleaned.split("/").filter(Boolean);
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    if (part === ".." || part === "." || part === ".git") return null;
+  }
+  return parts.join("/");
+}
+
+function isBinaryPreviewBuffer(buf: Buffer): boolean {
+  const sampleLen = Math.min(buf.byteLength, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function verifyOpenedFdInsideRepo(
+  fd: number,
+  stat: fs.Stats,
+  realRoot: string,
+  target: string,
+  expectedRealTarget: string,
+): boolean {
+  // On Linux, inspect the kernel-authoritative resolved path of the ALREADY-OPEN file descriptor
+  // (`/proc/self/fd/<fd>`) so concurrent ancestor-directory symlink swaps between realpathSync
+  // and openSync can never escape the repository root or reach `.git`.
+  if (process.platform === "linux") {
+    try {
+      const fdPath = fs.readlinkSync(`/proc/self/fd/${fd}`);
+      if (!fdPath || fdPath.endsWith(" (deleted)")) return false;
+      const relOpened = path.relative(realRoot, fdPath);
+      if (!relOpened || relOpened.startsWith("..") || path.isAbsolute(relOpened) || !normalizeSafeRepoRelPath(relOpened)) {
+        return false;
+      }
+      const postStat = fs.lstatSync(fdPath);
+      return postStat.dev === stat.dev && postStat.ino === stat.ino;
+    } catch {
+      return false;
+    }
+  }
+  // Fallback on non-Linux platforms: re-resolve the full path after open and verify inode identity.
+  try {
+    const postReal = fs.realpathSync(target);
+    if (postReal !== expectedRealTarget) return false;
+    const relOpened = path.relative(realRoot, postReal);
+    if (!relOpened || relOpened.startsWith("..") || path.isAbsolute(relOpened) || !normalizeSafeRepoRelPath(relOpened)) {
+      return false;
+    }
+    const postStat = fs.lstatSync(postReal);
+    return postStat.dev === stat.dev && postStat.ino === stat.ino;
+  } catch {
+    return false;
+  }
+}
+
+function readLocalRepoFileSafe(
+  rootDir: string,
+  relPath: string,
+): { bytes: Buffer; sizeBytes: number; truncated: boolean } | null {
+  let realRoot: string;
+  try {
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return null;
+  }
+  const target = path.resolve(realRoot, relPath);
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(target);
+  } catch {
+    return null;
+  }
+  const relCheck = path.relative(realRoot, realTarget);
+  if (!relCheck || relCheck.startsWith("..") || path.isAbsolute(relCheck) || !normalizeSafeRepoRelPath(relCheck)) {
+    return null;
+  }
+  // Pre-check via lstat so obvious FIFOs/sockets/devices/directories are rejected immediately,
+  // AND open with O_NONBLOCK | O_NOFOLLOW so a writerless FIFO or final-component symlink swap cannot block/escape.
+  let preStat: fs.Stats;
+  try {
+    preStat = fs.lstatSync(realTarget);
+  } catch {
+    return null;
+  }
+  if (!preStat.isFile()) return null;
+
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (typeof fs.constants.O_NONBLOCK === "number" ? fs.constants.O_NONBLOCK : 0) |
+    (typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(realTarget, openFlags);
+  } catch {
+    return null;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
+    if (!verifyOpenedFdInsideRepo(fd, stat, realRoot, target, realTarget)) {
+      return null;
+    }
+    const sizeBytes = stat.size;
+    const readLen = Math.min(sizeBytes, MAX_REPO_FILE_PREVIEW_BYTES);
+    const buf = Buffer.alloc(readLen);
+    let totalRead = 0;
+    while (totalRead < readLen) {
+      const n = fs.readSync(fd, buf, totalRead, readLen - totalRead, totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    const truncated = sizeBytes > MAX_REPO_FILE_PREVIEW_BYTES && totalRead === MAX_REPO_FILE_PREVIEW_BYTES;
+    return {
+      bytes: totalRead === readLen ? buf : buf.subarray(0, totalRead),
+      sizeBytes: truncated ? sizeBytes : totalRead,
+      truncated,
+    };
+  } catch {
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+async function listCommitRepoFilesMatching(
+  repoRoot: string,
+  commitHash: string,
+  relPath: string,
+): Promise<string[]> {
+  const res = await execGit(repoRoot, ["ls-tree", "-r", "-z", "--name-only", commitHash], 8_000);
+  if (res.code !== 0) return [];
+  const matches: string[] = [];
+  for (const raw of res.stdout.toString("utf8").split("\0")) {
+    if (!raw) continue;
+    if (raw === relPath || raw.endsWith(`/${relPath}`)) {
+      matches.push(raw);
+      if (matches.length >= 60) break;
+    }
+  }
+  return matches;
+}
+
+/**
+ * Streams at most `MAX_REPO_FILE_PREVIEW_BYTES` (512 KiB) from a committed Git blob of ANY size
+ * without buffering multi-megabyte objects in memory, keeping delivered previews consistent with live worktrees.
+ */
+async function readCommitRepoFileSafe(
+  repoRoot: string,
+  commitHash: string,
+  relPath: string,
+): Promise<{ bytes: Buffer; sizeBytes: number; truncated: boolean } | null> {
+  const spec = `${commitHash}:${relPath}`;
+  const typeRes = await execGit(repoRoot, ["cat-file", "-t", spec], 5_000);
+  if (typeRes.code !== 0 || typeRes.stdout.toString("utf8").trim() !== "blob") {
+    return null;
+  }
+  const sizeRes = await execGit(repoRoot, ["cat-file", "-s", spec], 5_000);
+  if (sizeRes.code !== 0) return null;
+  const sizeBytes = Number.parseInt(sizeRes.stdout.toString("utf8").trim(), 10);
+  if (!Number.isFinite(sizeBytes) || sizeBytes < 0) return null;
+  if (sizeBytes === 0) {
+    return { bytes: Buffer.alloc(0), sizeBytes: 0, truncated: false };
+  }
+
+  const expectTruncate = sizeBytes > MAX_REPO_FILE_PREVIEW_BYTES;
+  const targetBytes = Math.min(sizeBytes, MAX_REPO_FILE_PREVIEW_BYTES);
+
+  return new Promise((resolve) => {
+    const child = spawn("git", ["-C", repoRoot, "cat-file", "blob", spec], {
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const chunks: Buffer[] = [];
+    let collected = 0;
+    let stoppedEarly = false;
+    let settled = false;
+
+    const finish = (result: { bytes: Buffer; sizeBytes: number; truncated: boolean } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      finish(null);
+    }, 8_000);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled || stoppedEarly) return;
+      const remaining = targetBytes - collected;
+      if (remaining <= 0) {
+        if (expectTruncate) {
+          stoppedEarly = true;
+          child.stdout.destroy();
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      if (chunk.byteLength >= remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        collected += remaining;
+        if (expectTruncate) {
+          stoppedEarly = true;
+          child.stdout.destroy();
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // ignore
+          }
+        }
+      } else {
+        chunks.push(chunk);
+        collected += chunk.byteLength;
+      }
+    });
+
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      if (settled) return;
+      if (!stoppedEarly && code !== 0) {
+        finish(null);
+        return;
+      }
+      const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, collected);
+      const truncated = expectTruncate && collected === MAX_REPO_FILE_PREVIEW_BYTES;
+      finish({
+        bytes,
+        sizeBytes: truncated ? sizeBytes : collected,
+        truncated,
+      });
+    });
+  });
+}
+
+/**
+ * Safe read-only repository source file preview sharing the exact revision source selection
+ * of `getTaskDiff` and `serveTaskDiffImage` (refusing main-repo fallback when a delivered snapshot is missing).
+ */
+export async function readTaskRepoFilePreview(
+  projectRoot: string,
+  taskId: string,
+  rawRelPath: string,
+): Promise<TaskRepoFilePreview> {
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) {
+    throw new MangosteenError("invalid_input", "通用会话不支持仓库源码预览");
+  }
+  const relPath = normalizeSafeRepoRelPath(rawRelPath);
+  if (!relPath) {
+    throw new MangosteenError("invalid_input", "无效的仓库文件路径");
+  }
+  const revSource = await resolveTaskRevisionSource(base, taskId, { syncIndex: false });
+  if (revSource.kind === "snapshot_unavailable") {
+    throw new MangosteenError("not_found", "该任务的交付提交快照在本地不可用，无法预览历史源码");
+  }
+  if (revSource.kind === "no_delivery_closed" && revSource.state.worktree.enabled) {
+    throw new MangosteenError("not_found", "该任务的 Worktree 与分支快照均不可用，无法预览对应分支源码");
+  }
+
+  const snapshotCommitHash =
+    revSource.kind === "commit" || revSource.kind === "branch_snapshot" ? revSource.commitHash : null;
+
+  const tryReadExact = async (candidateRel: string): Promise<{
+    path: string;
+    source: "worktree" | "commit" | "main";
+    bytes: Buffer;
+    sizeBytes: number;
+    truncated: boolean;
+  } | null> => {
+    if (revSource.kind === "live") {
+      const hit = readLocalRepoFileSafe(revSource.codeRoot, candidateRel);
+      if (hit) return { path: candidateRel, source: revSource.source, ...hit };
+      return null;
+    }
+    if (snapshotCommitHash) {
+      const hit = await readCommitRepoFileSafe(base, snapshotCommitHash, candidateRel);
+      if (hit) return { path: candidateRel, source: "commit", ...hit };
+      return null;
+    }
+    const mainHit = readLocalRepoFileSafe(base, candidateRel);
+    if (mainHit) return { path: candidateRel, source: "main", ...mainHit };
+    return null;
+  };
+
+  let found = await tryReadExact(relPath);
+  if (!found) {
+    // Fallback for basename / suffix links (e.g. `RightPanel.tsx` or `mangosteen/RightPanel.tsx`)
+    let candidates: string[];
+    if (snapshotCommitHash) {
+      candidates = await listCommitRepoFilesMatching(base, snapshotCommitHash, relPath);
+    } else {
+      const searchRoot = revSource.kind === "live" ? revSource.codeRoot : base;
+      const baseName = path.posix.basename(relPath);
+      candidates = listCodeRootFiles(searchRoot, baseName, 60).filter(
+        (f) => f === relPath || f.endsWith(`/${relPath}`),
+      );
+    }
+    if (candidates.length === 1) {
+      const resolvedRel = normalizeSafeRepoRelPath(candidates[0]!);
+      if (resolvedRel) {
+        found = await tryReadExact(resolvedRel);
+      }
+    } else if (candidates.length > 1) {
+      throw new MangosteenError("conflict", `找到多个同名文件（${candidates.slice(0, 3).join("、")}），请提供更完整路径`);
+    }
+  }
+
+  if (!found) {
+    throw new MangosteenError("not_found", `仓库中未找到文件：${relPath}`);
+  }
+
+  const binary = isBinaryPreviewBuffer(found.bytes);
+  const content = binary ? "" : found.bytes.toString("utf8");
+  const lineCount = binary ? 0 : content.length === 0 ? 0 : content.replace(/\r\n/g, "\n").split("\n").length;
+  return {
+    path: found.path,
+    content,
+    lineCount,
+    sizeBytes: found.sizeBytes,
+    binary,
+    truncated: found.truncated,
+    source: found.source,
+  };
 }
 
 export async function getTaskDiff(projectRoot: string, taskId: string): Promise<TaskDiffResponse> {
@@ -257,22 +728,17 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
       suggestedPrTitle: suggestedCommitMessage,
     };
   }
-  const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: true });
-  const hasActiveWorktree = inspection.exists;
-  // Prefer historical delivered commit only when a closed+delivered task has NO unsaved work
-  // in an active worktree (e.g. cleaned-up worktree or clean/resurrected worktree); if the user
-  // created a PR, edited further, and closed with "keep worktree", preserve the live worktree diff.
-  const usesLiveWorkingTree =
-    !(state.status === "closed" && Boolean(state.delivery) && !inspection.hasUnsavedWork) &&
-    (hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed"));
+  const revSource = await resolveTaskRevisionSource(base, taskId, { syncIndex: true });
+  const { inspection, hasActiveWorktree } = revSource;
+  const usesLiveWorkingTree = revSource.kind === "live";
 
   let observation: GitObservation;
   let diffStats: TaskDiffStats;
   let baseHead: string | null;
   let baseBranch: string | null = state.worktree.baseBranch;
 
-  if (usesLiveWorkingTree) {
-    observation = await observeGitChanges(inspection.codeRoot, {
+  if (revSource.kind === "live") {
+    observation = await observeGitChanges(revSource.codeRoot, {
       sinceHead: inspection.baseHead,
       includeDiff: true,
       includeCommits: true,
@@ -281,25 +747,19 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
     baseHead = inspection.baseHead;
   } else {
     baseBranch = state.delivery?.targetBranch ?? state.delivery?.pr?.baseBranch ?? state.worktree.baseBranch;
-    const candidates = resolveDeliveredCommitCandidates(state.delivery);
-    let resolved: Awaited<ReturnType<typeof observeCommitChanges>> | null = null;
-    for (const candidate of candidates) {
-      const attempt = await observeCommitChanges(base, candidate, {
+    if (revSource.kind === "commit") {
+      const resolved = await observeCommitChanges(base, revSource.commitHash, {
         includeDiff: true,
         includeCommits: true,
       });
-      resolved = attempt;
-      if (attempt.found) break;
-    }
-    if (resolved) {
       observation = resolved.observation;
       diffStats = resolved.diffStats;
       baseHead = resolved.observation.baselineHead;
-    } else if (state.delivery) {
+    } else if (revSource.kind === "snapshot_unavailable") {
       observation = createEmptyGitObservation({
         isGitRepo: inspection.isGitRepo,
         diffStatus: "unavailable",
-        diffReason: "该任务缺少可还原的交付提交记录",
+        diffReason: revSource.reason,
         baselineAvailable: false,
       });
       diffStats = { additions: 0, deletions: 0, filesChanged: 0 };
@@ -392,31 +852,22 @@ export async function serveTaskDiffImage(
     throw new MangosteenError("invalid_input", "通用会话请通过临时文件接口访问产物");
   }
   const validated = validateExactRelativeImagePath(relPath);
-  const state = readTaskState(base, taskId);
-  const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
-  const hasActiveWorktree = inspection.exists;
-  const usesLiveWorkingTree =
-    !(state.status === "closed" && Boolean(state.delivery) && !inspection.hasUnsavedWork) &&
-    (hasActiveWorktree || (!state.worktree.enabled && state.status !== "closed"));
+  const revSource = await resolveTaskRevisionSource(base, taskId, { syncIndex: false });
 
-  if (usesLiveWorkingTree) {
+  if (revSource.kind === "live") {
     let liveRel = validated.relPath;
-    if (inspection.isGitRepo) {
-      const gitRoot = await resolveGitToplevel(inspection.codeRoot);
-      const subRel = path.relative(gitRoot, inspection.codeRoot).split(path.sep).join("/");
+    if (revSource.inspection.isGitRepo) {
+      const gitRoot = await resolveGitToplevel(revSource.codeRoot);
+      const subRel = path.relative(gitRoot, revSource.codeRoot).split(path.sep).join("/");
       if (subRel && subRel !== "." && !subRel.startsWith("..") && liveRel.startsWith(`${subRel}/`)) {
         liveRel = liveRel.slice(subRel.length + 1);
       }
     }
-    return serveWorktreeImage(inspection.codeRoot, liveRel, opts);
+    return serveWorktreeImage(revSource.codeRoot, liveRel, opts);
   }
 
-  const candidates = resolveDeliveredCommitCandidates(state.delivery);
-  for (const candidate of candidates) {
-    const read = await readGitCommitFile(base, candidate, validated.relPath, MAX_ATTACHMENT_BYTES);
-    if (read.kind === "commit_missing") {
-      continue;
-    }
+  if (revSource.kind === "commit" || revSource.kind === "branch_snapshot") {
+    const read = await readGitCommitFile(base, revSource.commitHash, validated.relPath, MAX_ATTACHMENT_BYTES);
     if (read.kind === "ok") {
       return buildServedImageResponse(validated, read.bytes, opts);
     }
@@ -432,7 +883,9 @@ export async function serveTaskDiffImage(
         `图片超过 ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} 预览上限`,
       );
     }
-    throw new MangosteenError("not_found", `已交付提交中未找到图片: ${validated.relPath}`);
+    if (read.kind !== "commit_missing") {
+      throw new MangosteenError("not_found", `已交付提交中未找到图片: ${validated.relPath}`);
+    }
   }
 
   throw new MangosteenError("not_found", "该任务缺少可还原的交付提交记录");
@@ -923,6 +1376,28 @@ async function squashWorktreeForDelivery(
     if (!curHead) {
       throw new MangosteenError("execution_failed", "无法读取当前 Worktree HEAD");
     }
+    // Pin and verify the expected task branch at the start of squash so a concurrent checkout to
+    // another branch pointing at the same commit can never have that unrelated branch rewritten.
+    const expectedBranch = state.worktree.branch?.trim() || null;
+    const expectedHeadRef = expectedBranch ? `refs/heads/${expectedBranch}` : null;
+    const initialHeadRefRes = await execGit(wt, ["symbolic-ref", "-q", "HEAD"]);
+    const initialHeadRef = initialHeadRefRes.code === 0 ? initialHeadRefRes.stdout.toString("utf8").trim() : "";
+    if (expectedHeadRef && initialHeadRef !== expectedHeadRef) {
+      throw new MangosteenError(
+        "conflict",
+        `Worktree 当前检出分支与任务分支 ${expectedBranch} 不一致，已中止压缩提交以防改写无关分支`,
+      );
+    }
+    const pinnedTargetRef = expectedHeadRef ?? (initialHeadRef || null);
+    if (pinnedTargetRef) {
+      const refTip = await revParseCommit(wt, pinnedTargetRef);
+      if (refTip !== curHead) {
+        throw new MangosteenError(
+          "revision_conflict",
+          `目标分支 ${expectedBranch ?? pinnedTargetRef} 引用与当前 HEAD 不一致，请重试`,
+        );
+      }
+    }
 
     if (isOwned) {
       if (squashBase && squashBase !== curHead) {
@@ -953,8 +1428,140 @@ async function squashWorktreeForDelivery(
       return (await revParseCommit(wt, "HEAD")) ?? curHead;
     }
 
-    // When merges exist inside `floor..HEAD`, only squash trailing contiguous `wip(taskId):`
-    // checkpoints after the latest merge commit, preserving merge history intact.
+    // When merges exist inside `floor..HEAD`:
+    // 1) If the entire first-parent lineage since `floor` consists ONLY of platform-created sync merges
+    //    (`sync(taskId):`) and `wip(taskId):` checkpoints (zero manual user commits or manual merges),
+    //    synthesize a single clean commit with `commitMessage` that preserves ALL external merged upstream
+    //    parents (`-p floor -p ext1 ...`) so Git merge ancestry remains intact while eliminating raw `wip(...)` noise.
+    const wipPrefix = `wip(${taskId}):`;
+    const syncMergePrefix = `sync(${taskId}):`;
+    const firstParentRes = await execGit(wt, [
+      "log",
+      "--first-parent",
+      "--reverse",
+      "--format=%H%x1f%P%x1f%s",
+      `${floor}..${curHead}`,
+    ]);
+    if (firstParentRes.code === 0) {
+      const chain = firstParentRes.stdout
+        .toString("utf8")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => {
+          const [hash = "", parentsRaw = "", ...subjParts] = line.split("\x1f");
+          return {
+            hash,
+            parents: parentsRaw.split(/\s+/).filter(Boolean),
+            subject: subjParts.join("\x1f").trim(),
+          };
+        });
+      const chainStartsAtFloor = chain.length > 0 && chain[0]!.parents[0] === floor;
+      const mergeCommits = chain.filter((c) => c.parents.length >= 2);
+      const nonMergeCommits = chain.filter((c) => c.parents.length <= 1);
+      const canSynthesizeSyncHistory =
+        chainStartsAtFloor &&
+        mergeCommits.length > 0 &&
+        nonMergeCommits.length > 0 &&
+        mergeCommits.every((c) => c.subject.startsWith(syncMergePrefix)) &&
+        nonMergeCommits.every((c) => c.subject.startsWith(wipPrefix));
+      if (canSynthesizeSyncHistory) {
+        const rawExtParents: string[] = [];
+        for (const c of chain) {
+          if (c.parents.length >= 2) {
+            for (const p of c.parents.slice(1)) {
+              if (p && p !== floor && !rawExtParents.includes(p)) {
+                rawExtParents.push(p);
+              }
+            }
+          }
+        }
+        // Keep only non-redundant external parents (not already an ancestor of floor or a newer external parent).
+        const keptExtParents: string[] = [];
+        for (let i = 0; i < rawExtParents.length; i++) {
+          const candidate = rawExtParents[i]!;
+          if (await isAncestorCommit(wt, candidate, floor)) continue;
+          let subsumed = false;
+          for (let j = i + 1; j < rawExtParents.length; j++) {
+            if (await isAncestorCommit(wt, candidate, rawExtParents[j]!)) {
+              subsumed = true;
+              break;
+            }
+          }
+          if (!subsumed) keptExtParents.push(candidate);
+        }
+        const treeRes = await execGit(wt, ["rev-parse", `${curHead}^{tree}`]);
+        const treeOid = treeRes.code === 0 ? treeRes.stdout.toString("utf8").trim() : "";
+        if (!/^[0-9a-f]{40,64}$/i.test(treeOid)) {
+          throw new MangosteenError("execution_failed", "创建压缩交付提交失败：无法解析当前提交树");
+        }
+        const commitEnv = resolveGitCommitEnv(wt);
+        const gpgSignRes = await execGit(wt, ["config", "--bool", "--get", "commit.gpgSign"]);
+        const shouldSign = gpgSignRes.code === 0 && gpgSignRes.stdout.toString("utf8").trim().toLowerCase() === "true";
+        const commitArgs = ["commit-tree", treeOid, "-p", floor];
+        for (const ext of keptExtParents) {
+          commitArgs.push("-p", ext);
+        }
+        if (shouldSign) {
+          commitArgs.push("--gpg-sign");
+        }
+        commitArgs.push("-F", "-");
+        const synthRes = await execGit(
+          wt,
+          commitArgs,
+          30_000,
+          `${commitMessage.trim()}\n`,
+          commitEnv,
+        );
+        if (synthRes.code !== 0) {
+          const detail = sanitizeOutput(
+            synthRes.stderr.toString("utf8").trim() || synthRes.stdout.toString("utf8").trim(),
+            400,
+          ).text;
+          throw new MangosteenError(
+            "execution_failed",
+            detail ? `创建压缩交付提交失败：${detail}` : "创建压缩交付提交失败",
+          );
+        }
+        const synthOid = synthRes.stdout.toString("utf8").trim();
+        if (!/^[0-9a-f]{40,64}$/i.test(synthOid)) {
+          throw new MangosteenError("execution_failed", "创建压缩交付提交失败：返回了无效的提交哈希");
+        }
+        // New and old commits share the exact same tree (`${curHead}^{tree}`), so advance ONLY the
+        // pinned task branch ref atomically with expected old HEAD instead of `git reset --hard` —
+        // never clobbering concurrent editor saves or rewriting an unrelated branch.
+        if (pinnedTargetRef) {
+          const currentHeadRefRes = await execGit(wt, ["symbolic-ref", "-q", "HEAD"]);
+          const currentHeadRef = currentHeadRefRes.code === 0 ? currentHeadRefRes.stdout.toString("utf8").trim() : "";
+          if (currentHeadRef !== pinnedTargetRef) {
+            throw new MangosteenError(
+              "revision_conflict",
+              `Worktree 分支在提交期间已切换（预期 ${expectedBranch ?? pinnedTargetRef}），已中止以防改写无关分支`,
+            );
+          }
+        }
+        const updateArgs = pinnedTargetRef
+          ? ["update-ref", "-m", `mangosteen: deliver squash (${taskId})`, pinnedTargetRef, synthOid, curHead]
+          : ["update-ref", "--no-deref", "-m", `mangosteen: deliver squash (${taskId})`, "HEAD", synthOid, curHead];
+        const updateRes = await execGit(wt, updateArgs, 15_000, undefined, commitEnv);
+        if (updateRes.code !== 0) {
+          const detail = sanitizeOutput(
+            updateRes.stderr.toString("utf8").trim() || updateRes.stdout.toString("utf8").trim(),
+            400,
+          ).text;
+          throw new MangosteenError(
+            "revision_conflict",
+            detail
+              ? `分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动：${detail}`
+              : "分支 HEAD 在提交期间发生变化，已中止以防覆盖并发改动",
+          );
+        }
+        return synthOid;
+      }
+    }
+
+    // 2) Otherwise (manual non-WIP commits exist before the latest merge), only squash trailing
+    //    contiguous `wip(taskId):` checkpoints after the latest merge commit, preserving manual history.
     const latestMergeRes = await execGit(wt, ["rev-list", "--merges", "-n", "1", `${floor}..${curHead}`]);
     const latestMerge = latestMergeRes.code === 0 ? latestMergeRes.stdout.toString("utf8").trim() : "";
     if (!latestMerge || latestMerge === curHead) {
@@ -967,7 +1574,6 @@ async function squashWorktreeForDelivery(
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const wipPrefix = `wip(${taskId}):`;
       if (subjects.length > 0 && subjects.every((s) => s.startsWith(wipPrefix))) {
         await squashBranchCommitsToSingleCommit(wt, latestMerge, commitMessage);
       }
@@ -1203,6 +1809,7 @@ export async function mergeTaskToMain(
     }
   });
 
+  const landedCodeTreeHash = await computeCommitContentTreeFingerprint(base, landedHash);
   let delivery: TaskDeliveryState = {
     deliveredAt: Date.now(),
     mode: "local_merge",
@@ -1211,6 +1818,7 @@ export async function mergeTaskToMain(
     commitMessage,
     targetBranch,
     filesCount: wtInspection.diffStats.filesChanged,
+    codeTreeHash: landedCodeTreeHash,
   };
 
   // Cleanup: spawn branches are removed automatically; attached user branches are preserved unless explicitly requested.
@@ -1334,6 +1942,7 @@ export async function commitTaskAttachedBranch(
     throw new MangosteenError("execution_failed", "未能生成新的交付提交，已保留 Worktree 以防止改动丢失");
   }
 
+  const committedCodeTreeHash = (await computeCommitContentTreeFingerprint(base, headHash)) ?? inspection.codeTreeHash;
   let delivery: TaskDeliveryState = {
     deliveredAt: Date.now(),
     mode: "branch_commit",
@@ -1342,6 +1951,7 @@ export async function commitTaskAttachedBranch(
     commitMessage,
     targetBranch: branch,
     filesCount: inspection.diffStats.filesChanged,
+    codeTreeHash: committedCodeTreeHash,
   };
 
   if (opts.push) {
@@ -1379,6 +1989,14 @@ export async function commitTaskAttachedBranch(
     closeTask: release,
     clearWorktree: release,
     preserveBranch: true,
+    // Advance baseHead when retaining the worktree so staged milestone commits are never
+    // squashed away by subsequent delivery rounds on the same attached branch.
+    ...(!release
+      ? {
+          advanceBaseHead: headHash,
+          diffStats: { additions: 0, deletions: 0, filesChanged: 0 },
+        }
+      : {}),
   });
   return { delivery };
 }
@@ -1390,7 +2008,7 @@ export async function commitTaskAttachedBranch(
 export async function pushTaskDeliveryToRemote(
   projectRoot: string,
   taskId: string,
-  opts: { remote?: string } = {},
+  opts: { remote?: string; expectedCommitHash?: string } = {},
 ): Promise<{ delivery: TaskDeliveryState }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
@@ -1401,15 +2019,46 @@ export async function pushTaskDeliveryToRemote(
   if (!existing || (existing.mode !== "local_merge" && existing.mode !== "branch_commit") || !existing.targetBranch) {
     throw new MangosteenError("invalid_input", "仅已本地合入或已提交分支的任务支持推送到远端");
   }
+  const expectedCommitHash = opts.expectedCommitHash?.trim();
+  if (expectedCommitHash && existing.commitHash && existing.commitHash !== expectedCommitHash) {
+    throw new MangosteenError("revision_conflict", "该推送操作对应的交付提交已过期，请重新打开交付状态后再操作");
+  }
   const remoteName = validateGitRemoteName(opts.remote?.trim() || existing.pushRemote || "origin");
   const remoteUrl = await getGitRemoteUrl(base, remoteName);
   if (!remoteUrl) {
     throw new MangosteenError("invalid_input", `未配置远程仓库 ${remoteName}，无法执行推送`);
   }
   const targetBranch = existing.targetBranch;
+  // Validate that the confirmed delivery commit is still the exact branch tip for branch_commit
+  // (or still present in targetBranch history for local_merge) BEFORE touching the remote or overwriting pushError.
+  await withCodeRootLock(base, "read", { kind: "delivery:push-preflight", taskId }, async () => {
+    const branchTip = await revParseCommit(base, `refs/heads/${targetBranch}`);
+    if (!branchTip) {
+      throw new MangosteenError("not_found", `本地分支 ${targetBranch} 不存在，无法推送`);
+    }
+    if (existing.mode === "branch_commit" && existing.commitHash) {
+      if (branchTip !== existing.commitHash) {
+        throw new MangosteenError(
+          "revision_conflict",
+          `分支 ${targetBranch} 已包含后续新提交（当前交付为 ${existing.shortHash ?? existing.commitHash.slice(0, 8)}），已拒绝直接推送以防发布未整理 WIP；请先重新交付提交后再推送`,
+        );
+      }
+    } else if (existing.mode === "local_merge" && existing.commitHash) {
+      if (!(await isAncestorCommit(base, existing.commitHash, branchTip))) {
+        throw new MangosteenError(
+          "revision_conflict",
+          `目标分支 ${targetBranch} 已不再包含原交付提交 ${existing.shortHash ?? existing.commitHash.slice(0, 8)}，已中止推送`,
+        );
+      }
+    }
+  });
   try {
     await withCodeRootLock(base, "read", { kind: "delivery:push", taskId }, async () => {
-      await pushBranchToRemote(base, targetBranch, remoteName, { forceWithLease: false });
+      await pushBranchToRemote(base, targetBranch, remoteName, {
+        forceWithLease: false,
+        // Pin branch_commit push to the exact confirmed commit OID so concurrent commits cannot be published.
+        ...(existing.mode === "branch_commit" && existing.commitHash ? { commitHash: existing.commitHash } : {}),
+      });
     });
     const updated: TaskDeliveryState = {
       ...existing,
@@ -1571,6 +2220,7 @@ export async function createTaskPr(
     commitMessage,
     targetBranch: baseBranch,
     filesCount: inspection.diffStats.filesChanged,
+    codeTreeHash: inspection.codeTreeHash,
     pr,
   };
 

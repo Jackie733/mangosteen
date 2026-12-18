@@ -2410,3 +2410,267 @@ test("returns immediate loading cards for deliver_suggest and deliver_sync_main 
   controller.stop();
   rmSync(dir, { recursive: true, force: true });
 });
+
+test("Feishu delivery supports attach branch commit and uses targetWorktreeDirty instead of raw mainDirty for cross-branch tasks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-ch-multibranch-"));
+  const generalRoot = join(dir, "general");
+  const projectRoot = join(dir, "repo");
+  mkdirSync(generalRoot, { recursive: true });
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot, { name: "MultiBranchRepo" });
+  const store = createChannelStore(null);
+  const sent: Array<{ msg: ChannelOutboundMessage; id: string }> = [];
+  const patches: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const commitCalls: Array<{ taskId: string; commitMessage?: string; push?: boolean }> = [];
+  const pushCalls: Array<{ taskId: string; expectedCommitHash?: string }> = [];
+  let diffBranchMode: "attach" | "spawn" = "attach";
+  let diffHasChanges = true;
+
+  const controller = createChannelController({
+    general: { id: "__general__", name: "通用", root: generalRoot },
+    projects: () => [{ id: "proj-1", name: "MultiBranchRepo", root: projectRoot }],
+    defaultWorkspace: () => ({ id: "proj-1", name: "MultiBranchRepo", root: projectRoot }),
+    store,
+    send: async (msg) => {
+      const id = `om_mb_${sent.length + 1}`;
+      sent.push({ msg, id });
+      return id;
+    },
+    updateMessage: async (id, msg) => {
+      patches.push({ id, msg });
+      return true;
+    },
+    executor: {
+      subscribe: () => () => {},
+      dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "r-1" }),
+      getRuntimeSignalsForRoot: () => new Map(),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    backend: {
+      listTasks: async (ws, opts) => listTasks(ws.root, opts),
+      readTask: async (ws, taskId) => {
+        const st = readTaskState(ws.root, taskId);
+        return {
+          ...st,
+          worktree: {
+            ...st.worktree,
+            enabled: true,
+            branchMode: diffBranchMode,
+            branch: diffBranchMode === "attach" ? "feat/existing" : "task/release-fix",
+            baseBranch: diffBranchMode === "attach" ? "main" : "release",
+            path: join(dir, "wt"),
+          },
+        };
+      },
+      createTask: async (ws, input) => {
+        const created = await (await import("../../src/core/engine.ts")).createTask(ws.root, {
+          initialPrompt: input.initialPrompt,
+          worktree: { enabled: true },
+        });
+        return { id: created.id };
+      },
+      dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "r-1" }),
+      cancelTaskRun: async () => false,
+      listPendingElicitations: async () => [],
+      resolveElicitation: async () => {},
+      getTaskDiff: async (_ws, taskId) => ({
+        taskId,
+        codeRoot: projectRoot,
+        isWorktree: true,
+        branchMode: diffBranchMode,
+        branch: diffBranchMode === "attach" ? "feat/existing" : "task/release-fix",
+        baseBranch: diffBranchMode === "attach" ? "main" : "release",
+        baseHead: "abc123",
+        behindCommits: 0,
+        mainDirty: true,
+        mainDirtyFilesCount: 5,
+        targetBranchCheckedOutIn: "none",
+        targetWorktreeDirty: false,
+        targetWorktreeDirtyFilesCount: 0,
+        hasOriginRemote: true,
+        observation: {
+          isGitRepo: true,
+          head: "def456",
+          fingerprint: "fp-mb",
+          dirty: false,
+          files: [{ path: "src/x.ts", status: "M", staged: false, unstaged: false, additions: 2, deletions: 0 }],
+          filesScope: "baseline-relative",
+          diff: "+export const x = 1;",
+          diffBytes: 20,
+          diffTruncated: false,
+          diffStatus: "captured",
+          diffReason: null,
+          binaryFiles: [],
+          omittedFiles: [],
+          baselineRequested: "abc123",
+          baselineHead: "abc123",
+          baselineAvailable: true,
+          commits: [],
+          capturedAt: Date.now(),
+        },
+        diffStats: diffHasChanges ? { additions: 2, deletions: 0, filesChanged: 1 } : { additions: 0, deletions: 0, filesChanged: 0 },
+        wipCheckpoints: [],
+        remoteProvider: "github",
+        remoteRepo: "acme/demo",
+        suggestedCommitMessage: "feat: attach work",
+        suggestedPrTitle: "feat: attach work",
+      }),
+      commitTaskAttachedBranch: async (_ws, taskId, opts) => {
+        commitCalls.push({ taskId, commitMessage: opts?.commitMessage, push: opts?.push });
+        return {
+          delivery: {
+            mode: "branch_commit",
+            deliveredAt: Date.now(),
+            targetBranch: "feat/existing",
+            commitHash: "abcdef123456",
+            shortHash: "abcdef12",
+            commitMessage: opts?.commitMessage,
+            filesCount: 1,
+            pushedToRemote: opts?.push === true,
+          },
+        };
+      },
+      pushTaskDelivery: async (_ws, taskId, opts) => {
+        pushCalls.push({ taskId, expectedCommitHash: opts?.expectedCommitHash });
+        return {
+          delivery: {
+            mode: "branch_commit",
+            deliveredAt: Date.now(),
+            targetBranch: "feat/existing",
+            commitHash: opts?.expectedCommitHash ?? "abcdef123456",
+            shortHash: (opts?.expectedCommitHash ?? "abcdef123456").slice(0, 8),
+            pushedToRemote: true,
+            pushRemote: "origin",
+          },
+        };
+      },
+    },
+    onTaskUpdated() {},
+  });
+
+  await controller.accept({ messageId: "mb-1", text: "续写分支任务" });
+  const taskId = listTasks(projectRoot)[0]!.id;
+
+  // 1. Attach task opens deliver card in "commit" mode with deliver_commit action and NO false mainDirty warning
+  await controller.accept({ messageId: "mb-2", text: "/deliver" });
+  const attachMsg = sent.at(-1)!;
+  expect(attachMsg.msg.card?.type).toBe("deliver");
+  if (attachMsg.msg.card?.type === "deliver") {
+    expect(attachMsg.msg.card.mode).toBe("commit");
+    expect(attachMsg.msg.card.mainDirty).toBeUndefined();
+    const cardJson = JSON.stringify(renderFeishuCard(attachMsg.msg.card));
+    expect(cardJson).toContain("deliver_commit");
+    expect(cardJson).toContain("提交并推送 origin");
+  }
+
+  // Click deliver_commit -> invokes commitTaskAttachedBranch
+  await controller.handleCardAction(
+    { action: "deliver_commit", taskId, projectId: "proj-1", push: "false" },
+    { messageId: attachMsg.id, formValue: { commitMessage: "feat: commit attach" } },
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  expect(commitCalls).toEqual([{ taskId, commitMessage: "feat: commit attach", push: false }]);
+
+  // 2. Cross-branch spawn task targeting `release` (targetWorktreeDirty=false despite mainDirty=true)
+  diffBranchMode = "spawn";
+  await controller.accept({ messageId: "mb-2b", text: `/use ${taskId}` });
+  await controller.accept({ messageId: "mb-3", text: "/deliver" });
+  const crossMsg = sent.at(-1)!;
+  expect(crossMsg.msg.card?.type).toBe("deliver");
+  if (crossMsg.msg.card?.type === "deliver") {
+    expect(crossMsg.msg.card.mode).toBe("merge");
+    expect(crossMsg.msg.card.targetWorktreeDirty).toBeUndefined();
+    const cardJson = JSON.stringify(renderFeishuCard(crossMsg.msg.card));
+    expect(cardJson).toContain("仅合入release");
+    expect(cardJson).not.toContain("未提交改动");
+  }
+
+  // 3. Staged attach commit with failed push: shows retry receipt when clean, but opens fresh delivery card when new edits exist
+  await recordTaskDelivery(projectRoot, taskId, {
+    deliveredAt: Date.now(),
+    mode: "branch_commit",
+    commitHash: "abcdef123456",
+    shortHash: "abcdef12",
+    commitMessage: "feat: milestone 1",
+    targetBranch: "feat/existing",
+    filesCount: 1,
+    pushedToRemote: false,
+    pushRemote: "origin",
+    pushError: "remote rejected",
+  });
+  await updateTaskMeta(projectRoot, taskId, {
+    worktree: {
+      enabled: true,
+      branchMode: "attach",
+      branch: "feat/existing",
+      baseBranch: "main",
+      baseHead: "abcdef123456",
+      path: projectRoot,
+    },
+  });
+  diffBranchMode = "attach";
+  // When no new edits exist after failed push -> shows partial_push_failed receipt with commitHash bound on retry button
+  diffHasChanges = false;
+  await controller.accept({ messageId: "mb-4a", text: "/deliver" });
+  const retryReceipt = sent.at(-1)!;
+  expect(retryReceipt.msg.card?.type).toBe("deliver");
+  if (retryReceipt.msg.card?.type === "deliver") {
+    expect(retryReceipt.msg.card.phase).toBe("partial_push_failed");
+    expect(retryReceipt.msg.card.mode).toBe("commit");
+    expect(retryReceipt.msg.card.commitHash).toBe("abcdef123456");
+    const retryCardJson = JSON.stringify(renderFeishuCard(retryReceipt.msg.card));
+    expect(retryCardJson).toContain('"commitHash":"abcdef123456"');
+  }
+  // Clicking stale retry button with an outdated commitHash is rejected immediately without calling pushTaskDelivery!
+  const staleRetry = await controller.handleCardAction({
+    action: "deliver_push_retry",
+    taskId,
+    projectId: "proj-1",
+    commitHash: "000000000000",
+  });
+  expect(staleRetry.toast?.content).toContain("交付提交已过期");
+  expect(pushCalls).toEqual([]);
+
+  // Clean local-only staged branch commit (no pushError, worktree kept, 0 new changes) -> shows receipt with push button!
+  await recordTaskDelivery(projectRoot, taskId, {
+    deliveredAt: Date.now(),
+    mode: "branch_commit",
+    commitHash: "abcdef123456",
+    shortHash: "abcdef12",
+    commitMessage: "feat: local staged milestone",
+    targetBranch: "feat/existing",
+    filesCount: 1,
+  });
+  await controller.accept({ messageId: "mb-4b", text: "/deliver" });
+  const localStagedReceipt = sent.at(-1)!;
+  expect(localStagedReceipt.msg.card?.type).toBe("deliver");
+  if (localStagedReceipt.msg.card?.type === "deliver") {
+    expect(localStagedReceipt.msg.card.phase).toBe("succeeded");
+    expect(localStagedReceipt.msg.card.mode).toBe("commit");
+    expect(localStagedReceipt.msg.card.canPushAfterMerge).toBe(true);
+    expect(localStagedReceipt.msg.card.commitHash).toBe("abcdef123456");
+    expect(localStagedReceipt.msg.card.statusMessage).toContain("Worktree 已保留");
+  }
+  // Clicking with matching commitHash forwards expectedCommitHash to backend.pushTaskDelivery
+  await controller.handleCardAction(
+    { action: "deliver_push_retry", taskId, projectId: "proj-1", commitHash: "abcdef123456" },
+    { messageId: localStagedReceipt.id },
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  expect(pushCalls).toEqual([{ taskId, expectedCommitHash: "abcdef123456" }]);
+
+  // Once new edits land in the open worktree -> opens fresh confirm card instead of stuck retry-only receipt
+  diffHasChanges = true;
+  await controller.accept({ messageId: "mb-4", text: "/deliver" });
+  const freshAfterFail = sent.at(-1)!;
+  expect(freshAfterFail.msg.card?.type).toBe("deliver");
+  if (freshAfterFail.msg.card?.type === "deliver") {
+    expect(freshAfterFail.msg.card.phase).toBe("confirm");
+    expect(freshAfterFail.msg.card.mode).toBe("commit");
+  }
+
+  controller.stop();
+  rmSync(dir, { recursive: true, force: true });
+});

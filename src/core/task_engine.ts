@@ -984,29 +984,44 @@ export async function recordTaskDelivery(
   root: string,
   taskId: string,
   delivery: TaskDeliveryState,
-  opts: { closeTask?: boolean; clearWorktree?: boolean; preserveBranch?: boolean } = {},
+  opts: {
+    closeTask?: boolean;
+    clearWorktree?: boolean;
+    preserveBranch?: boolean;
+    advanceBaseHead?: string | null;
+    diffStats?: TaskDiffStats;
+  } = {},
 ): Promise<TaskState> {
   return mutateTask(root, taskId, undefined, (current, now) => {
     const keepBranch =
       opts.preserveBranch === true ||
       (opts.preserveBranch !== false &&
         (current.worktree.branchMode === "attach" || current.worktree.branchOwned === false));
+    const nextWorktree = opts.clearWorktree
+      ? {
+          ...current.worktree,
+          path: null,
+          branch: keepBranch ? current.worktree.branch : null,
+          ...(opts.advanceBaseHead ? { baseHead: opts.advanceBaseHead } : {}),
+        }
+      : opts.advanceBaseHead
+        ? {
+            ...current.worktree,
+            baseHead: opts.advanceBaseHead,
+          }
+        : undefined;
     return {
       state: {
         ...current,
         delivery,
         ...(opts.closeTask ? { status: "closed" as const, closedAt: now, attentionReason: null } : {}),
-        ...(opts.clearWorktree
-          ? {
-              worktree: {
-                ...current.worktree,
-                path: null,
-                branch: keepBranch ? current.worktree.branch : null,
-              },
-            }
-          : {}),
+        ...(nextWorktree ? { worktree: nextWorktree } : {}),
       },
-      ...(opts.clearWorktree ? { diffStats: { additions: 0, deletions: 0, filesChanged: 0 } } : {}),
+      ...(opts.diffStats
+        ? { diffStats: opts.diffStats }
+        : opts.clearWorktree
+          ? { diffStats: { additions: 0, deletions: 0, filesChanged: 0 } }
+          : {}),
     };
   });
 }

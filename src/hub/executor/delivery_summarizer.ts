@@ -64,7 +64,7 @@ export class DeliverySummarizer {
     const fingerprint = diffRes.observation.fingerprint;
     const state = readTaskState(base, taskId);
     const currentBaseBranchHead = state.worktree.enabled
-      ? await resolveBaseBranchTipAsync(base, state.worktree.baseBranch).catch(() => null)
+      ? await resolveBaseBranchTipAsync(base, state.worktree.baseBranch, state.worktree.baseRef).catch(() => null)
       : null;
     const checksBaseDrifted = Boolean(
       currentBaseBranchHead &&

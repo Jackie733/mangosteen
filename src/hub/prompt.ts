@@ -5,6 +5,7 @@ import { loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskPlanPath } from "../core/task_store.ts";
 import {
   type AttachmentMeta,
+  type ChangedFile,
   type HandoffSectionMetric,
   type OutputLanguage,
   type ProjectAutomationConfig,
@@ -29,6 +30,7 @@ import {
   buildHotBriefEntries,
   computePlanHash,
   digestMessagesFairlyWithMetrics,
+  maxMinFairAllocations,
   shouldInlinePlan,
   sliceMessagesAfterCompaction,
   type BuiltPromptSectionEntry,
@@ -224,7 +226,7 @@ function buildRolePrefix(input: {
             input.automation?.autoHeal !== false
               ? " and feeds failures back automatically for repair"
               : " (auto-heal is disabled, so failing checks stop for manual review)"
-          }. During iteration, run only targeted tests/checks directly affected by your edits (or checks not covered above); avoid redundantly re-running the full auto-check commands right before finishing.`,
+          }. During iteration, run fast targeted checks or standalone typecheck directly affected by your edits (standalone configured checks that pass on the final tree are reused automatically without re-running); leave heavy full test suites to Platform Auto-Check right after your turn ends.`,
         ].join("\n")
       : `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests.`;
   return [
@@ -437,9 +439,37 @@ export function buildTurnPromptWithMetrics(input: {
   const attachBlock = formatAttachments(input.projectRoot, input.task.id, mergedAttachments);
   if (attachBlock) entries.push(makeSectionEntry("attachments", "附件列表", 7, attachBlock));
 
+  // Emit an explicit language reminder even on empty-context native_resume when the user
+  // changed project/Hub outputLanguage OR when resuming a pre-upgrade session whose cursor
+  // predates `lastSyncedOutputLanguage` (missing field = not yet synced).
+  const effectiveOutputLanguage: OutputLanguage = input.outputLanguage ?? "zh-CN";
+  if (
+    input.handoffMode === "native_resume" &&
+    !entries.some((e) => e.key === "mode_switch") &&
+    input.cursor?.lastSyncedOutputLanguage !== effectiveOutputLanguage
+  ) {
+    const label = input.cursor?.lastSyncedOutputLanguage ? "[Language Updated]" : "[Language]";
+    entries.push(
+      makeSectionEntry(
+        "language_reminder",
+        "语言偏好提醒",
+        7,
+        `${label} ${languageDirective(effectiveOutputLanguage)}`,
+      ),
+    );
+  }
+
   // Dynamic user message at the tail.
   if (entries.length === 0) {
     return finalizePromptSections([makeSectionEntry("user_message", "当前用户消息", 8, input.userText)]);
+  }
+  if (
+    input.handoffMode === "native_resume" &&
+    !entries.some((e) => e.key === "mode_switch" || e.key === "language_reminder")
+  ) {
+    entries.push(
+      makeSectionEntry("language_reminder", "语言偏好提醒", 7, `[Language] ${languageDirective(effectiveOutputLanguage)}`),
+    );
   }
   entries.push(makeSectionEntry("user_message", "当前用户消息", 8, `### User Message\n${input.userText}`));
 
@@ -525,19 +555,463 @@ export function buildHealPrompt(input: Parameters<typeof buildHealPromptWithMetr
   return buildHealPromptWithMetrics(input).prompt;
 }
 
+const LOCK_OR_GENERATED_BASENAMES = new Set([
+  "bun.lock",
+  "bun.lockb",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "cargo.lock",
+  "poetry.lock",
+  "gemfile.lock",
+  "go.sum",
+  "composer.lock",
+  "podfile.lock",
+]);
+
+function isNoisyDiffFile(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, "/").toLowerCase();
+  const base = norm.slice(norm.lastIndexOf("/") + 1);
+  if (LOCK_OR_GENERATED_BASENAMES.has(base)) return true;
+  return base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".map") || base.endsWith(".snap");
+}
+
+function isSecondaryDiffFile(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, "/").toLowerCase();
+  return (
+    norm.startsWith("tests/") ||
+    norm.startsWith("test/") ||
+    norm.startsWith("__tests__/") ||
+    norm.startsWith("docs/") ||
+    norm.startsWith("doc/") ||
+    norm.endsWith(".md") ||
+    /(?:^|\/)[^/]+\.(?:test|spec)\.[a-z0-9]+$/i.test(norm)
+  );
+}
+
+interface ParsedDiffSection {
+  index: number;
+  path: string;
+  raw: string;
+  bytes: number;
+  adds: number;
+  dels: number;
+  tier: 0 | 1 | 2;
+}
+
+function parseUnifiedDiffSections(diffText: string): ParsedDiffSection[] | null {
+  const lines = diffText.split("\n");
+  const starts: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.startsWith("diff --git ")) {
+      starts.push(i);
+    }
+  }
+  if (starts.length === 0) return null;
+
+  const sections: ParsedDiffSection[] = [];
+  for (let s = 0; s < starts.length; s++) {
+    const startLine = starts[s]!;
+    const endLine = s + 1 < starts.length ? starts[s + 1]! : lines.length;
+    const slice = lines.slice(startLine, endLine);
+    while (slice.length > 1 && slice[slice.length - 1] === "") {
+      slice.pop();
+    }
+    const raw = slice.join("\n");
+    const first = slice[0] ?? "";
+    const match = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/.exec(first);
+    const filePath = (match?.[2] ?? match?.[1] ?? `file-${s + 1}`).replace(/^"|"$/g, "");
+    let adds = 0;
+    let dels = 0;
+    for (const line of slice) {
+      if (line.startsWith("+") && !line.startsWith("+++")) adds += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) dels += 1;
+    }
+    const tier: 0 | 1 | 2 = isNoisyDiffFile(filePath) ? 0 : isSecondaryDiffFile(filePath) ? 2 : 1;
+    sections.push({
+      index: s,
+      path: filePath,
+      raw,
+      bytes: Buffer.byteLength(raw, "utf8"),
+      adds,
+      dels,
+      tier,
+    });
+  }
+  return sections;
+}
+
+function clipUtf8PrefixBytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function renderDiffSectionToBudget(sec: ParsedDiffSection, budgetBytes: number): { text: string; truncated: boolean } {
+  if (sec.bytes <= budgetBytes) {
+    return { text: sec.raw, truncated: false };
+  }
+  const safeBudget = Math.max(0, Math.floor(budgetBytes));
+  if (safeBudget === 0) {
+    return { text: "", truncated: true };
+  }
+  const lines = sec.raw.split("\n");
+  const firstHunkIdx = lines.findIndex((l) => l.startsWith("@@ "));
+  if (firstHunkIdx === -1) {
+    // No standard hunks (e.g. giant single-line change or binary patch): preserve header + head/tail slice.
+    const header = lines[0] ?? `diff --git a/${sec.path} b/${sec.path}`;
+    const rest = lines.slice(1).join("\n");
+    const headerBytes = Buffer.byteLength(header, "utf8");
+    if (headerBytes + 32 >= safeBudget) {
+      return { text: clipUtf8PrefixBytes(header, safeBudget), truncated: true };
+    }
+    const avail = Math.max(0, safeBudget - headerBytes - 1);
+    const clipped = clipHeadTailUtf8(rest, Math.floor(avail * 0.6), Math.floor(avail * 0.25));
+    const combined = `${header}\n${clipped.text}`;
+    return {
+      text: Buffer.byteLength(combined, "utf8") <= safeBudget ? combined : clipUtf8PrefixBytes(combined, safeBudget),
+      truncated: true,
+    };
+  }
+
+  const headerLines = lines.slice(0, Math.min(firstHunkIdx, 12));
+  interface DiffHunk {
+    header: string;
+    body: string[];
+    adds: number;
+    dels: number;
+  }
+  const hunks: DiffHunk[] = [];
+  for (let i = firstHunkIdx; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith("@@ ")) {
+      hunks.push({ header: line, body: [], adds: 0, dels: 0 });
+    } else if (hunks.length > 0) {
+      const cur = hunks[hunks.length - 1]!;
+      cur.body.push(line);
+      if (line.startsWith("+") && !line.startsWith("+++")) cur.adds += 1;
+      else if (line.startsWith("-") && !line.startsWith("---")) cur.dels += 1;
+    }
+  }
+
+  // Precompute per-hunk summaries and suffix totals so moderate multi-hunk files keep `@@` anchors
+  // while huge multi-thousand-hunk files roll up remaining hunks cleanly within `safeBudget`.
+  const summaryLines = hunks.map(
+    (h) => `${h.header}\n# [... hunk omitted: +${h.adds}/-${h.dels} lines; inspect ${sec.path} directly ...]`,
+  );
+  const summaryBytes = summaryLines.map((s) => Buffer.byteLength(s, "utf8") + 1);
+  const suffixSummaryCost = Array.from<number>({ length: hunks.length + 1 }).fill(0);
+  const suffixAdds = Array.from<number>({ length: hunks.length + 1 }).fill(0);
+  const suffixDels = Array.from<number>({ length: hunks.length + 1 }).fill(0);
+  for (let i = hunks.length - 1; i >= 0; i--) {
+    suffixSummaryCost[i] = suffixSummaryCost[i + 1]! + summaryBytes[i]!;
+    suffixAdds[i] = suffixAdds[i + 1]! + hunks[i]!.adds;
+    suffixDels[i] = suffixDels[i + 1]! + hunks[i]!.dels;
+  }
+
+  const buildRollupMarker = (startIdx: number): string => {
+    const remCount = hunks.length - startIdx;
+    return `# [... ${remCount} more hunk(s) omitted (+${suffixAdds[startIdx]!}/-${suffixDels[startIdx]!} lines); inspect ${sec.path} directly ...]`;
+  };
+
+  let out: string[] = [...headerLines];
+  let used = Buffer.byteLength(out.join("\n"), "utf8");
+  if (used > safeBudget) {
+    const minimalHeader = headerLines[0] ?? `diff --git a/${sec.path} b/${sec.path}`;
+    out = [clipUtf8PrefixBytes(minimalHeader, safeBudget)];
+    used = Buffer.byteLength(out[0]!, "utf8");
+  }
+
+  const hunkAreaBudget = Math.max(0, safeBudget - used);
+  const maxAnchorReserve = Math.min(Math.floor(hunkAreaBudget * 0.25), 4096);
+
+  for (let i = 0; i < hunks.length; i++) {
+    const hunk = hunks[i]!;
+    const hasMore = i + 1 < hunks.length;
+    const rollupAfter = hasMore ? buildRollupMarker(i + 1) : "";
+    const rollupAfterBytes = hasMore ? Buffer.byteLength(rollupAfter, "utf8") + 1 : 0;
+    const allRemainingSummaries = suffixSummaryCost[i + 1]!;
+    const reserveAfter =
+      allRemainingSummaries <= maxAnchorReserve && used + allRemainingSummaries <= safeBudget
+        ? allRemainingSummaries
+        : Math.max(rollupAfterBytes, Math.min(allRemainingSummaries, maxAnchorReserve));
+
+    const fullHunkText = `${hunk.header}\n${hunk.body.join("\n")}`;
+    const fullBytes = Buffer.byteLength(fullHunkText, "utf8") + 1;
+    if (used + fullBytes + reserveAfter <= safeBudget) {
+      out.push(fullHunkText);
+      used += fullBytes;
+      continue;
+    }
+
+    const remainingForThis = safeBudget - used - reserveAfter;
+    const hunkHeaderBytes = Buffer.byteLength(hunk.header, "utf8") + 1;
+    const marker = `# [... remaining lines in hunk omitted (+${hunk.adds}/-${hunk.dels} total); inspect ${sec.path} if needed ...]`;
+    const markerBytes = Buffer.byteLength(marker, "utf8") + 1;
+    if (remainingForThis > hunkHeaderBytes + markerBytes + 120) {
+      out.push(hunk.header);
+      used += hunkHeaderBytes;
+      let lineBudget = remainingForThis - hunkHeaderBytes - markerBytes;
+      let emittedLines = 0;
+      for (const bodyLine of hunk.body) {
+        const b = Buffer.byteLength(bodyLine, "utf8") + 1;
+        if (b <= lineBudget) {
+          out.push(bodyLine);
+          used += b;
+          lineBudget -= b;
+          emittedLines += 1;
+        } else if (emittedLines === 0 && lineBudget > 160) {
+          const clippedLine = clipHeadTailUtf8(bodyLine, Math.floor(lineBudget * 0.55), Math.floor(lineBudget * 0.25)).text;
+          const clippedBytes = Buffer.byteLength(clippedLine, "utf8") + 1;
+          if (clippedBytes <= lineBudget) {
+            out.push(clippedLine);
+            used += clippedBytes;
+            emittedLines += 1;
+          }
+          break;
+        } else {
+          break;
+        }
+      }
+      out.push(marker);
+      used += markerBytes;
+      continue;
+    }
+
+    if (used + summaryBytes[i]! + rollupAfterBytes <= safeBudget) {
+      out.push(summaryLines[i]!);
+      used += summaryBytes[i]!;
+      continue;
+    }
+
+    const rollupNow = buildRollupMarker(i);
+    const rollupNowBytes = Buffer.byteLength(rollupNow, "utf8") + 1;
+    if (used + rollupNowBytes <= safeBudget) {
+      out.push(rollupNow);
+      used += rollupNowBytes;
+    } else {
+      const shortRollup = `# [... ${hunks.length - i} hunk(s) omitted ...]`;
+      if (used + Buffer.byteLength(shortRollup, "utf8") + 1 <= safeBudget) {
+        out.push(shortRollup);
+      }
+    }
+    break;
+  }
+
+  const joined = out.join("\n");
+  return {
+    text: Buffer.byteLength(joined, "utf8") <= safeBudget ? joined : clipUtf8PrefixBytes(joined, safeBudget),
+    truncated: true,
+  };
+}
+
+export interface TieredDiffResult {
+  text: string;
+  truncated: boolean;
+  totalFilesCount: number;
+  omittedFilesCount: number;
+  collapsedLockfilesCount: number;
+}
+
+/**
+ * Tiered fair per-file structural diff compactor:
+ * - Returns full diff untouched when within `maxBytes`.
+ * - Collapses noisy lockfiles / minified / snapshot diffs first.
+ * - Prioritizes source code over tests/docs and distributes per-file budgets via max-min fairness
+ *   so every changed file retains headers and `@@` hunk anchors instead of blind head/tail blackout.
+ */
+export function buildTieredDiffForPrompt(
+  diffText: string,
+  maxBytes: number,
+  opts: { collapseLockfiles?: boolean } = {},
+): TieredDiffResult {
+  const raw = diffText ?? "";
+  if (!raw.trim()) {
+    return { text: "(no diff)", truncated: false, totalFilesCount: 0, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
+  }
+  const sections = parseUnifiedDiffSections(raw);
+  if (!sections || sections.length === 0) {
+    const totalBytes = Buffer.byteLength(raw, "utf8");
+    if (totalBytes <= maxBytes) {
+      return { text: raw, truncated: false, totalFilesCount: 0, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
+    }
+    const clipped = clipHeadTailUtf8(raw, Math.floor(maxBytes * 0.68), Math.floor(maxBytes * 0.28));
+    return { text: clipped.text, truncated: clipped.truncated, totalFilesCount: 0, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
+  }
+
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) {
+    return { text: raw, truncated: false, totalFilesCount: sections.length, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
+  }
+
+  const collapseLockfiles = opts.collapseLockfiles !== false;
+  const rendered: string[] = Array.from<string>({ length: sections.length }).fill("");
+  let collapsedLockfilesCount = 0;
+  let fixedBytes = sections.length; // joining newlines
+  const primary: ParsedDiffSection[] = [];
+  const secondary: ParsedDiffSection[] = [];
+
+  for (const sec of sections) {
+    if (collapseLockfiles && sec.tier === 0) {
+      const summary = `diff --git a/${sec.path} b/${sec.path}\n# [collapsed lock/generated file: +${sec.adds}/-${sec.dels} lines, ${sec.bytes} bytes]`;
+      rendered[sec.index] = summary;
+      fixedBytes += Buffer.byteLength(summary, "utf8");
+      collapsedLockfilesCount += 1;
+    } else if (sec.tier === 2) {
+      secondary.push(sec);
+    } else {
+      primary.push(sec);
+    }
+  }
+
+  const primaryNeed = primary.reduce((sum, s) => sum + s.bytes, 0);
+  const secondaryNeed = secondary.reduce((sum, s) => sum + s.bytes, 0);
+  const avail = Math.max(0, maxBytes - fixedBytes);
+  let anyTruncated = collapsedLockfilesCount > 0;
+
+  if (fixedBytes <= maxBytes && primaryNeed + secondaryNeed <= avail) {
+    for (const sec of [...primary, ...secondary]) {
+      rendered[sec.index] = sec.raw;
+    }
+  } else {
+    let primaryBudget = 0;
+    let secondaryBudget = 0;
+    if (primary.length > 0 && secondary.length > 0) {
+      primaryBudget = Math.min(primaryNeed, Math.max(Math.floor(avail * 0.72), avail - secondaryNeed));
+      secondaryBudget = Math.max(0, avail - primaryBudget);
+    } else if (primary.length > 0) {
+      primaryBudget = avail;
+    } else {
+      secondaryBudget = avail;
+    }
+
+    const primaryAlloc = maxMinFairAllocations(
+      primary.map((s) => s.bytes),
+      primaryBudget,
+    );
+    const secondaryAlloc = maxMinFairAllocations(
+      secondary.map((s) => s.bytes),
+      secondaryBudget,
+    );
+
+    for (let i = 0; i < primary.length; i++) {
+      const sec = primary[i]!;
+      const res = renderDiffSectionToBudget(sec, Math.max(240, primaryAlloc[i]!));
+      rendered[sec.index] = res.text;
+      if (res.truncated) anyTruncated = true;
+    }
+    for (let i = 0; i < secondary.length; i++) {
+      const sec = secondary[i]!;
+      const res = renderDiffSectionToBudget(sec, Math.max(200, secondaryAlloc[i]!));
+      rendered[sec.index] = res.text;
+      if (res.truncated) anyTruncated = true;
+    }
+  }
+
+  // Hard ceiling guard for extremely high file counts where even per-file headers exceed maxBytes.
+  let joined = rendered.join("\n");
+  let omittedFilesCount = 0;
+  if (Buffer.byteLength(joined, "utf8") > maxBytes) {
+    const order = [
+      ...primary.map((s) => s.index),
+      ...secondary.map((s) => s.index),
+      ...sections.filter((s) => collapseLockfiles && s.tier === 0).map((s) => s.index),
+    ];
+    const keptParts = new Map<number, string>();
+    let used = 0;
+    const noticeReserve = Math.min(200, Math.floor(maxBytes * 0.25));
+    const hardCap = Math.max(0, maxBytes - noticeReserve);
+    for (const idx of order) {
+      const piece = rendered[idx]!;
+      const sepBytes = keptParts.size > 0 ? 1 : 0;
+      const b = Buffer.byteLength(piece, "utf8") + sepBytes;
+      if (used + b <= hardCap) {
+        keptParts.set(idx, piece);
+        used += b;
+      } else if (keptParts.size === 0 && hardCap > 0) {
+        const clippedPiece = clipUtf8PrefixBytes(piece, hardCap);
+        keptParts.set(idx, clippedPiece);
+        used += Buffer.byteLength(clippedPiece, "utf8");
+      } else {
+        omittedFilesCount += 1;
+      }
+    }
+    const finalParts: string[] = [];
+    for (let i = 0; i < rendered.length; i++) {
+      const kept = keptParts.get(i);
+      if (kept !== undefined) finalParts.push(kept);
+    }
+    if (omittedFilesCount > 0) {
+      const omittedNotice = `# [... ${omittedFilesCount} additional changed file(s) omitted to stay within diff budget; see Changed Files above and inspect files directly ...]`;
+      const candidate = finalParts.length > 0 ? `${finalParts.join("\n")}\n${omittedNotice}` : omittedNotice;
+      if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+        finalParts.push(omittedNotice);
+      }
+    }
+    joined = finalParts.join("\n");
+    if (Buffer.byteLength(joined, "utf8") > maxBytes) {
+      joined = clipUtf8PrefixBytes(joined, maxBytes);
+    }
+    anyTruncated = true;
+  }
+
+  return {
+    text: joined,
+    truncated: anyTruncated,
+    totalFilesCount: sections.length,
+    omittedFilesCount,
+    collapsedLockfilesCount,
+  };
+}
+
+function formatChangedFilesSection(
+  changedFiles: readonly string[],
+  changedFileDetails?: readonly ChangedFile[],
+  diffStats?: TaskDiffStats,
+  priority = 7,
+): BuiltPromptSectionEntry {
+  const MAX_LISTED = 150;
+  const totalCount = changedFileDetails ? changedFileDetails.length : changedFiles.length;
+  const statsLine = diffStats
+    ? `\n\nDiff stats: ${diffStats.filesChanged} file(s), +${diffStats.additions}/-${diffStats.deletions}`
+    : "";
+  const lines = changedFileDetails
+    ? changedFileDetails.slice(0, MAX_LISTED).map((f) => {
+        const hasCounts = typeof f.additions === "number" || typeof f.deletions === "number";
+        const meta = hasCounts ? `${f.status}, +${f.additions ?? 0}/-${f.deletions ?? 0}` : f.status;
+        return `- \`${f.path}\` (${meta})`;
+      })
+    : changedFiles.slice(0, MAX_LISTED).map((f) => `- \`${f}\``);
+  if (totalCount > MAX_LISTED) {
+    lines.push(`- … (+${totalCount - MAX_LISTED} more file(s))`);
+  }
+  return makeSectionEntry(
+    "changed_files",
+    `变更文件清单 (${totalCount})`,
+    priority,
+    `### Changed Files (${totalCount})${statsLine}\n${lines.join("\n") || "(none)"}`,
+    { truncated: totalCount > MAX_LISTED },
+  );
+}
+
 export function buildReviewPromptWithMetrics(input: {
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
   diffText: string;
   changedFiles: string[];
+  changedFileDetails?: ChangedFile[];
   baselineHead: string | null;
   codeTreeHash: string | null;
   userFocus?: string;
   outputLanguage?: OutputLanguage;
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const diffClipped = clipHeadTailUtf8(input.diffText || "(no diff)", 36_000, 16_000);
+  const diffResult = buildTieredDiffForPrompt(input.diffText || "", 52_000);
   const userRequests = input.task.messages.filter(isUserRequest);
   const originalRequest = userRequests[0];
   const recentRequests = userRequests
@@ -611,25 +1085,21 @@ export function buildReviewPromptWithMetrics(input: {
       ),
     );
   }
-  entries.push(
-    makeSectionEntry(
-      "changed_files",
-      `变更文件清单 (${input.changedFiles.length})`,
-      7,
-      `### Changed Files (${input.changedFiles.length})\n${input.changedFiles.slice(0, 60).map((f) => `- \`${f}\``).join("\n") || "(none)"}`,
-      { truncated: input.changedFiles.length > 60 },
-    ),
-  );
+  entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, undefined, 7));
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
+  const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff HEAD -- <path>";
+  const reviewTruncationNote = diffResult.truncated
+    ? `\n> Note: Large diff was compacted using tiered per-file budgets (${diffResult.totalFilesCount} file(s); headers and \`@@\` hunk signatures preserved). Inspect any omitted hunks directly in \`${input.codeRoot}\` (e.g. \`${inspectDiffCmd}\` or file reads) before finalizing your verdict.\n`
+    : "";
   entries.push(
     makeSectionEntry(
       "worktree_diff",
       "Worktree Diff",
       8,
-      `### Worktree Diff${baseline}\n\`\`\`diff\n${diffClipped.text}\n\`\`\``,
+      `### Worktree Diff${baseline}${reviewTruncationNote}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
       {
         rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
-        truncated: diffClipped.truncated,
+        truncated: diffResult.truncated,
       },
     ),
   );
@@ -786,6 +1256,7 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
   task: TaskState;
   diffText: string;
   changedFiles: string[];
+  changedFileDetails?: ChangedFile[];
   diffStats?: TaskDiffStats;
   baselineHead: string | null;
   codeTreeHash: string | null;
@@ -793,7 +1264,7 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
   outputLanguage?: OutputLanguage;
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const diffClipped = clipHeadTailUtf8(input.diffText || "(no diff)", 36_000, 16_000);
+  const diffResult = buildTieredDiffForPrompt(input.diffText || "", 52_000);
   const entries: BuiltPromptSectionEntry[] = [
     makeSectionEntry(
       "delivery_role",
@@ -865,18 +1336,7 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
     );
   }
 
-  const statsLine = input.diffStats
-    ? `\n\nDiff stats: ${input.diffStats.filesChanged} file(s), +${input.diffStats.additions}/-${input.diffStats.deletions}`
-    : "";
-  entries.push(
-    makeSectionEntry(
-      "changed_files",
-      `变更文件清单 (${input.changedFiles.length})`,
-      6,
-      `### Changed Files (${input.changedFiles.length})${statsLine}\n${input.changedFiles.slice(0, 60).map((f) => `- \`${f}\``).join("\n") || "(none)"}`,
-      { truncated: input.changedFiles.length > 60 },
-    ),
-  );
+  entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, input.diffStats, 6));
 
   const samples = (input.recentCommitSubjects ?? []).filter((s) => s.trim()).slice(0, 20);
   if (samples.length > 0) {
@@ -891,18 +1351,18 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
   }
 
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
-  const truncationNote = diffClipped.truncated
-    ? "\n> Note: middle diff hunks were omitted due to prompt size budget; use Changed Files and visible hunks accurately without inventing unseen details.\n"
+  const truncationNote = diffResult.truncated
+    ? "\n> Note: some diff hunks were omitted due to prompt size budget (tiered per-file compaction preserved file headers and `@@` hunk signatures); use Changed Files and visible hunks accurately without inventing unseen details.\n"
     : "";
   entries.push(
     makeSectionEntry(
       "worktree_diff",
       "Worktree Diff",
       8,
-      `### Worktree Diff${baseline}${truncationNote}\n\`\`\`diff\n${diffClipped.text}\n\`\`\``,
+      `### Worktree Diff${baseline}${truncationNote}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
       {
         rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
-        truncated: diffClipped.truncated,
+        truncated: diffResult.truncated,
       },
     ),
   );
@@ -1005,7 +1465,30 @@ export function parseDeliverySuggestionFromReply(input: {
   return { subject, body: normalizeDeliveryBody(lines.slice(1).join("\n"), subject) };
 }
 
-export function summarizeTraceSteps(events: readonly RunTraceEvent[]): TaskMessageStepSummary | undefined {
+function normalizeEditedStepFilePath(rawPath: string, normalizedCodeRoot?: string): string | null {
+  const trimmed = rawPath.trim().replace(/\\/g, "/");
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (normalizedCodeRoot) {
+    const prefix = normalizedCodeRoot.endsWith("/") ? normalizedCodeRoot : `${normalizedCodeRoot}/`;
+    if (candidate === normalizedCodeRoot) return null;
+    if (candidate.startsWith(prefix)) {
+      candidate = candidate.slice(prefix.length);
+    } else if (path.isAbsolute(rawPath)) {
+      const rel = path.relative(normalizedCodeRoot, rawPath).replace(/\\/g, "/");
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        candidate = rel;
+      }
+    }
+  }
+  candidate = candidate.replace(/^\.\//, "");
+  return candidate || null;
+}
+
+export function summarizeTraceSteps(
+  events: readonly RunTraceEvent[],
+  codeRoot?: string,
+): TaskMessageStepSummary | undefined {
   let readFiles = 0;
   const editedSet = new Set<string>();
   let commandsRun = 0;
@@ -1013,6 +1496,7 @@ export function summarizeTraceSteps(events: readonly RunTraceEvent[]): TaskMessa
   let totalTools = 0;
   let thinkingCount = 0;
   let thinkingMsTotal = 0;
+  const normalizedCodeRoot = codeRoot ? path.resolve(codeRoot).replace(/\\/g, "/") : undefined;
 
   for (const ev of events) {
     if (ev.type === "thinking") {
@@ -1027,13 +1511,19 @@ export function summarizeTraceSteps(events: readonly RunTraceEvent[]): TaskMessa
       if (ev.category === "read" || ev.category === "search") {
         readFiles += 1;
       } else if (ev.category === "write") {
-        for (const f of ev.filesTouched ?? []) editedSet.add(f);
+        for (const f of ev.filesTouched ?? []) {
+          const norm = normalizeEditedStepFilePath(f, normalizedCodeRoot);
+          if (norm) editedSet.add(norm);
+        }
       } else if (ev.category === "bash") {
         commandsRun += 1;
       }
     } else if (ev.type === "tool.end") {
       if (ev.category === "write") {
-        for (const f of ev.filesTouched ?? []) editedSet.add(f);
+        for (const f of ev.filesTouched ?? []) {
+          const norm = normalizeEditedStepFilePath(f, normalizedCodeRoot);
+          if (norm) editedSet.add(norm);
+        }
       }
       if (ev.category === "bash" && ev.isError) {
         commandsFailed += 1;
@@ -1041,11 +1531,12 @@ export function summarizeTraceSteps(events: readonly RunTraceEvent[]): TaskMessa
     }
   }
 
-  if (totalTools === 0 && thinkingCount === 0) return undefined;
+  if (totalTools === 0 && thinkingCount === 0 && editedSet.size === 0) return undefined;
   return {
     ...(thinkingCount > 0 ? { thinkingMs: Math.round(thinkingMsTotal) } : {}),
     readFiles,
-    editedFiles: Array.from(editedSet).slice(0, 20),
+    editedFiles: Array.from(editedSet).slice(0, 500),
+    editedFilesCount: editedSet.size,
     commandsRun,
     commandsFailed,
     totalTools,

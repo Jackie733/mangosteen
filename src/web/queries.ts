@@ -43,6 +43,8 @@ export const qk = {
   scratchFiles: (projectId: string | null, taskId: string | null) => ["scratchFiles", projectId ?? "__local__", taskId ?? "__none__"] as const,
   scratchFilePreview: (projectId: string | null, taskId: string | null, relPath: string | null) =>
     ["scratchFilePreview", projectId ?? "__local__", taskId ?? "__none__", relPath ?? ""] as const,
+  repoFile: (projectId: string | null, taskId: string | null, relPath: string | null) =>
+    ["repoFile", projectId ?? "__local__", taskId ?? "__none__", relPath ?? ""] as const,
   worktreeOverlaps: (projectId: string | null) => ["worktreeOverlaps", projectId ?? "__local__"] as const,
 };
 
@@ -78,10 +80,17 @@ export function useProjectQuery(projectId: string | null, enabled = true) {
     queryFn: async () => {
       const startedAt = Date.now();
       const data = await api.getProject(projectId);
+      const taggedRuns = projectId
+        ? data.activeRuns.map((r) => (r.projectId ? r : { ...r, projectId }))
+        : data.activeRuns;
+      const taggedElicitations = projectId
+        ? data.pendingElicitations.map((e) => (e.projectId ? e : { ...e, projectId }))
+        : data.pendingElicitations;
       useStreamStore.getState().syncSnapshot({
-        runs: data.activeRuns,
-        elicitations: data.pendingElicitations,
+        runs: taggedRuns,
+        elicitations: taggedElicitations,
         snapshotAt: startedAt,
+        scopeProjectId: projectId ?? undefined,
       });
       return data;
     },
@@ -276,6 +285,21 @@ export function useScratchFilePreviewQuery(
   });
 }
 
+export function useRepoFilePreviewQuery(
+  projectId: string | null,
+  taskId: string | null,
+  relPath: string | null,
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: qk.repoFile(projectId, taskId, relPath),
+    enabled: enabled && Boolean(taskId) && Boolean(relPath),
+    staleTime: 5_000,
+    retry: false,
+    queryFn: () => api.getTaskRepoFile(taskId!, relPath!, projectId),
+  });
+}
+
 export function useTaskFilesQuery(projectId: string | null, taskId: string | null, q: string, enabled: boolean) {
   return useQuery({
     queryKey: qk.taskFiles(projectId, taskId, q),
@@ -315,13 +339,15 @@ export function invalidateProjectTasks(projectId: string | null, taskId?: string
       void queryClient.invalidateQueries({ queryKey: qk.taskDiff(projectId, taskId) });
       void queryClient.invalidateQueries({ queryKey: qk.scratchFiles(projectId, taskId) });
       void queryClient.invalidateQueries({ queryKey: ["scratchFilePreview", projectId, taskId] });
+      void queryClient.invalidateQueries({ queryKey: ["repoFile", projectId, taskId] });
     } else {
       void queryClient.invalidateQueries({
         predicate: (query) =>
           (query.queryKey[0] === "task" ||
             query.queryKey[0] === "taskDiff" ||
             query.queryKey[0] === "scratchFiles" ||
-            query.queryKey[0] === "scratchFilePreview") &&
+            query.queryKey[0] === "scratchFilePreview" ||
+            query.queryKey[0] === "repoFile") &&
           query.queryKey[2] === taskId,
       });
     }
@@ -329,28 +355,32 @@ export function invalidateProjectTasks(projectId: string | null, taskId?: string
     void queryClient.invalidateQueries({ queryKey: ["task", projectId] });
     void queryClient.invalidateQueries({ queryKey: ["taskDiff", projectId] });
     void queryClient.invalidateQueries({ queryKey: ["scratchFiles", projectId] });
+    void queryClient.invalidateQueries({ queryKey: ["repoFile", projectId] });
   } else {
     void queryClient.invalidateQueries({ queryKey: ["task"] });
     void queryClient.invalidateQueries({ queryKey: ["taskDiff"] });
     void queryClient.invalidateQueries({ queryKey: ["scratchFiles"] });
+    void queryClient.invalidateQueries({ queryKey: ["repoFile"] });
   }
 }
 
 /**
  * Live-refresh invalidations while an agent is mid-run: the task list/detail
  * carry the diff stats shown in the header pill and sidebar, so they refresh
- * together with the Diff panel itself (throttled by the caller).
+ * together with the Diff panel and any open source preview (throttled by the caller).
  */
 function invalidateLiveTaskDiff(projectId: string | null, taskId: string): void {
   if (projectId) {
     void queryClient.invalidateQueries({ queryKey: ["tasks", projectId] });
     void queryClient.invalidateQueries({ queryKey: qk.task(projectId, taskId) });
     void queryClient.invalidateQueries({ queryKey: qk.taskDiff(projectId, taskId) });
+    void queryClient.invalidateQueries({ queryKey: ["repoFile", projectId, taskId] });
   } else {
     void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     void queryClient.invalidateQueries({
       predicate: (query) =>
-        (query.queryKey[0] === "task" || query.queryKey[0] === "taskDiff") && query.queryKey[2] === taskId,
+        (query.queryKey[0] === "task" || query.queryKey[0] === "taskDiff" || query.queryKey[0] === "repoFile") &&
+        query.queryKey[2] === taskId,
     });
   }
 }

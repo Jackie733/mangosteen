@@ -195,6 +195,16 @@ export interface DispatchTurnResult {
   queuedId?: string;
 }
 
+export interface RepoFilePreviewResponse {
+  path: string;
+  content: string;
+  lineCount: number;
+  sizeBytes: number;
+  binary: boolean;
+  truncated: boolean;
+  source: "worktree" | "commit" | "main";
+}
+
 export interface TaskDiffResponse {
   taskId: string;
   codeRoot: string;
@@ -740,6 +750,10 @@ export const api = {
   // Diff, Checks, Delivery, Worktree, Preview
   getTaskDiff: (taskId: string, projectId?: string | null) =>
     reqJson<TaskDiffResponse>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/diff`, projectId)),
+  getTaskRepoFile: (taskId: string, relPath: string, projectId?: string | null) =>
+    reqJson<RepoFilePreviewResponse>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/repo-file?path=${encodeURIComponent(relPath)}`, projectId),
+    ),
   runTaskChecks: (taskId: string, opts: { checkIds?: string[]; postSystemMessage?: boolean } = {}, projectId?: string | null) =>
     reqJson<{ snapshot: TaskChecksSnapshot; detail: TaskDetail }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/checks`, projectId),
@@ -791,12 +805,15 @@ export const api = {
         body: JSON.stringify(opts),
       },
     ),
-  pushTaskDelivery: (taskId: string, projectId?: string | null, opts?: { remote?: string }) =>
+  pushTaskDelivery: (taskId: string, projectId?: string | null, opts?: { remote?: string; expectedCommitHash?: string }) =>
     reqJson<{ delivery: TaskDeliveryState; detail: TaskDetail }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/deliver/push`, projectId),
       {
         method: "POST",
-        body: JSON.stringify(opts?.remote ? { remote: opts.remote } : {}),
+        body: JSON.stringify({
+          ...(opts?.remote ? { remote: opts.remote } : {}),
+          ...(opts?.expectedCommitHash ? { expectedCommitHash: opts.expectedCommitHash } : {}),
+        }),
       },
     ),
   createTaskPr: (

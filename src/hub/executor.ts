@@ -551,6 +551,7 @@ export class HubExecutor {
         task,
         diffText: diffRes.observation.diff,
         changedFiles: diffRes.observation.files.map((f) => f.path),
+        changedFileDetails: diffRes.observation.files,
         diffStats: diffRes.diffStats,
         baselineHead: diffRes.observation.baselineHead,
         codeTreeHash: codeTreeBefore,
@@ -576,6 +577,7 @@ export class HubExecutor {
         task,
         diffText: diffRes.observation.diff,
         changedFiles: diffRes.observation.files.map((f) => f.path),
+        changedFileDetails: diffRes.observation.files,
         baselineHead: diffRes.observation.baselineHead,
         codeTreeHash: codeTreeBefore,
         userFocus: opts.userText,
@@ -820,7 +822,12 @@ export class HubExecutor {
       quotaPool: quotaInfo.quotaPool,
       billingMode: quotaInfo.billingMode,
       modelSpec,
-      ...(task.worktree.enabled ? { worktreeBaseBranch: task.worktree.baseBranch } : {}),
+      ...(task.worktree.enabled
+        ? {
+            worktreeBaseBranch: task.worktree.baseBranch,
+            worktreeBaseRef: task.worktree.baseRef,
+          }
+        : {}),
       autoCheckCommands,
     });
 
@@ -845,6 +852,7 @@ export class HubExecutor {
       quotaPool: quotaInfo.quotaPool,
       billingMode: quotaInfo.billingMode,
       modelSpec,
+      outputLanguage,
       launched,
     });
 

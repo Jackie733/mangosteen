@@ -93,7 +93,12 @@ function isRecognizedAgyToolBoundarySystemMessage(
   const textParts = [su.content, su.text, su.description, su.message]
     .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
     .join("\n");
-  if (textParts && /\[Message\][\s\S]*sender=|subagent|background task|tool_result|image-generator/i.test(textParts)) {
+  if (
+    textParts &&
+    /\[Message\][\s\S]*sender=|subagent|background\s+(?:task|command|process)|tool_result|image-generator|(?:task|command)\s+(?:completed|finished|exited)/i.test(
+      textParts,
+    )
+  ) {
     return true;
   }
   // 只有当确有刚启动的子代理/工具在等待回执且系统消息本身未提供内容时，才作为工具完成边界。
@@ -183,9 +188,10 @@ export class AgyStreamAdapter implements HarnessStreamAdapter {
         return emptyResult(stepConvId);
       }
       if (stepType === "system_message") {
-        // 仅对明确属于工具/子代理回执的 system_message 触发分段边界，避免无关系统通知误删正常正文。
+        // 仅对明确属于工具/子代理/后台命令回执的 system_message 触发等待态分段边界，
+        // 过滤单段无结构的等待过渡旁白，同时保留正式 Markdown 回复与无回执系统通知。
         if (isRecognizedAgyToolBoundarySystemMessage(su, this.hasObservedSubagentOrTool)) {
-          this.replyTracker.onToolCall("subagent");
+          this.replyTracker.onBackgroundTaskBoundary();
         }
         return emptyResult(stepConvId);
       }

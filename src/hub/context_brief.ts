@@ -212,7 +212,13 @@ export function digestMessagesFairlyWithMetrics(
     const body = m.text.trim();
     const stepHint =
       m.stepsSummary && (m.stepsSummary.editedFiles.length > 0 || m.stepsSummary.commandsRun > 0)
-        ? `\n_[steps: edited=${m.stepsSummary.editedFiles.slice(0, 6).join(", ") || "none"}, cmds=${m.stepsSummary.commandsRun}]_`
+        ? (() => {
+            const totalEdited = m.stepsSummary.editedFilesCount ?? m.stepsSummary.editedFiles.length;
+            const shown = m.stepsSummary.editedFiles.slice(0, 8);
+            const extra = totalEdited > shown.length ? ` (+${totalEdited - shown.length} more)` : "";
+            const editedLabel = shown.length > 0 ? `${shown.join(", ")}${extra}` : "none";
+            return `\n_[steps: edited=${editedLabel}, cmds=${m.stepsSummary.commandsRun}]_`;
+          })()
         : "";
     return `**${speakerLabelForMessage(m)}**:\n${body}${stepHint}`;
   });

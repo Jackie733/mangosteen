@@ -420,4 +420,38 @@ describe("Feishu ChannelController multi-node dispatch", () => {
     expect(pushed.delivery.pushedToRemote).toBe(true);
     expect(calls.some((c) => c.method === "POST" && c.path.includes("/deliver/push?"))).toBe(true);
   });
+
+  test("createHubChannelBackend holds executor.withExclusiveTaskLock across local delivery actions", async () => {
+    const lockCalls: Array<{ root: string; taskId: string; busyMessage: string }> = [];
+    const backend = createHubChannelBackend({
+      executor: {
+        subscribe: () => () => {},
+        dispatchTaskTurn: async () => ({ kind: "dispatched", runId: "r-1" }),
+        getRuntimeSignalsForRoot: () => new Map(),
+        cancelTaskRun: async () => true,
+        listPendingElicitations: () => [],
+        resolveElicitation: () => ({}) as never,
+        getHarnessesSnapshot: () => [],
+        withExclusiveTaskLock: async <T>(root: string, taskId: string, busyMessage: string, fn: () => Promise<T>) => {
+          lockCalls.push({ root, taskId, busyMessage });
+          // Throw sentinel error to prove lock wrapper is entered before touching git/worktree
+          throw new Error(`LOCK_ENTERED:${taskId}`);
+        },
+      },
+    });
+
+    const localWs: ChannelWorkspace = {
+      id: "local-proj",
+      name: "local-proj",
+      root: "/tmp/local-proj",
+      nodeId: "local",
+      online: true,
+    };
+
+    await expect(backend.commitTaskAttachedBranch!(localWs, "task-lock-1", { push: true })).rejects.toThrow("LOCK_ENTERED:task-lock-1");
+    await expect(backend.mergeTaskToMain!(localWs, "task-lock-2")).rejects.toThrow("LOCK_ENTERED:task-lock-2");
+    await expect(backend.createTaskPr!(localWs, "task-lock-3")).rejects.toThrow("LOCK_ENTERED:task-lock-3");
+    await expect(backend.syncWorktreeWithMain!(localWs, "task-lock-4")).rejects.toThrow("LOCK_ENTERED:task-lock-4");
+    expect(lockCalls.map((c) => c.taskId)).toEqual(["task-lock-1", "task-lock-2", "task-lock-3", "task-lock-4"]);
+  });
 });

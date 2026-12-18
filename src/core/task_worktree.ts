@@ -696,9 +696,13 @@ export async function ensureTaskWorktreeMounted(
               (t) => t.id !== taskId && opts.activeTaskIds!.has(t.id) && !t.worktreePath,
             ),
         );
+        const hasLocalBranch = Boolean(await revParseCommit(base, `refs/heads/${expectedBranch}`));
+        const hasRemoteBranch = !hasLocalBranch
+          ? Boolean(await revParseCommit(base, `refs/remotes/origin/${expectedBranch}`))
+          : false;
         await checkoutMainWorkspaceBranch(base, {
           branch: expectedBranch,
-          source: "local",
+          source: hasLocalBranch ? "local" : hasRemoteBranch ? "remote" : "local",
           hasActiveMainDirTask: hasOtherActiveMainDirTask,
         });
       }
@@ -712,6 +716,13 @@ export async function ensureTaskWorktreeMounted(
     throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再挂载 Worktree");
   }
   const branchMode = resolveTaskBranchMode(state.worktree);
+  let attachSource: BranchRefSource = "local";
+  if (branchMode === "attach" && state.worktree.branch) {
+    const hasLocal = Boolean(await revParseCommit(base, `refs/heads/${state.worktree.branch}`));
+    if (!hasLocal && (await revParseCommit(base, `refs/remotes/origin/${state.worktree.branch}`))) {
+      attachSource = "remote";
+    }
+  }
   const remountedState = await createTaskWorktree(
     base,
     taskId,
@@ -719,7 +730,7 @@ export async function ensureTaskWorktreeMounted(
       ? {
           branchMode: "attach",
           branch: state.worktree.branch ?? undefined,
-          branchSource: "local",
+          branchSource: attachSource,
           baseBranch: state.worktree.baseBranch ?? undefined,
         }
       : {
@@ -1570,16 +1581,25 @@ export async function captureTaskWorktreeCheckpoint(
 ): Promise<{
   gitCommit: string | null;
   baseHead: string | null;
+  worktreeBaseHead: string | null;
   indexTree: string | null;
   refName: string | null;
   codeTreeHash: string | null;
 }> {
-  const empty = { gitCommit: null, baseHead: null, indexTree: null, refName: null, codeTreeHash: null };
+  const empty = {
+    gitCommit: null,
+    baseHead: null,
+    worktreeBaseHead: null,
+    indexTree: null,
+    refName: null,
+    codeTreeHash: null,
+  };
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
     return empty;
   }
   const state = readTaskState(base, taskId);
+  const persistedWorktreeBaseHead = state.worktree.baseHead ?? null;
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     // Recycled clean worktree fallback: pin the branch head from the main repo if available.
     if (state.worktree.enabled && state.worktree.branch && isGitRepoDir(base)) {
@@ -1589,23 +1609,30 @@ export async function captureTaskWorktreeCheckpoint(
           const safeTag = refTag.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
           const refName = `refs/mangosteen/checkpoints/${taskId}/${safeTag}`;
           pinWorktreeSnapshotRef(base, refName, branchHead);
-          return { gitCommit: branchHead, baseHead: branchHead, indexTree: null, refName, codeTreeHash: null };
+          return {
+            gitCommit: branchHead,
+            baseHead: branchHead,
+            worktreeBaseHead: persistedWorktreeBaseHead,
+            indexTree: null,
+            refName,
+            codeTreeHash: null,
+          };
         }
       } catch {
         // Ignore missing branch ref.
       }
     }
-    return empty;
+    return { ...empty, worktreeBaseHead: persistedWorktreeBaseHead };
   }
   const wt = canonicalRoot(state.worktree.path);
   if (!(await isGitRepoDirAsync(wt))) {
-    return empty;
+    return { ...empty, worktreeBaseHead: persistedWorktreeBaseHead };
   }
   const runCapture = async () => {
     const snap = await observeGitSnapshot(wt);
     const baseHead = snap?.head && /^[0-9a-f]{7,64}$/i.test(snap.head) ? snap.head : null;
     if (!baseHead) {
-      return { ...empty, codeTreeHash: snap?.fingerprint ?? null };
+      return { ...empty, worktreeBaseHead: persistedWorktreeBaseHead, codeTreeHash: snap?.fingerprint ?? null };
     }
     const snapshotCommit = await captureWorkingTreeTreeOid(wt, baseHead);
     const validCommit = /^[0-9a-f]{7,64}$/i.test(snapshotCommit) ? snapshotCommit : baseHead;
@@ -1619,6 +1646,7 @@ export async function captureTaskWorktreeCheckpoint(
     return {
       gitCommit: validCommit,
       baseHead,
+      worktreeBaseHead: persistedWorktreeBaseHead,
       indexTree: indexCommit,
       refName,
       codeTreeHash: snap?.fingerprint ?? null,
@@ -1822,6 +1850,7 @@ export async function restoreTaskWorktreeToCheckpoint(
   opts: {
     gitCommit: string;
     baseHead?: string | null;
+    worktreeBaseHead?: string | null;
     indexTree?: string | null;
   },
 ): Promise<{
@@ -1884,7 +1913,11 @@ export async function restoreTaskWorktreeToCheckpoint(
     }
 
     const head = gitRun(wt, ["rev-parse", "HEAD"]);
-    const compBase = await taskComparisonBaseAsync(wt, state.worktree);
+    const effectiveWorktree =
+      opts.worktreeBaseHead !== undefined
+        ? { ...state.worktree, baseHead: opts.worktreeBaseHead }
+        : state.worktree;
+    const compBase = await taskComparisonBaseAsync(wt, effectiveWorktree);
     const { diffStats } = await parseGitNumstatAsync(wt, compBase);
     const postSnap = await observeGitSnapshot(wt);
     const wtRes = await execGit(wt, ["write-tree"]);
@@ -2192,8 +2225,9 @@ export async function syncTaskWorktreeWithMain(
       await commitTaskWipCheckpoint(base, taskId, "pre-sync", { parentLeaseId: lease.id });
     }
     let mergeErr: unknown = null;
+    const syncMergeMsg = `sync(${taskId}): merge ${declaredBaseBranch || mainHead.slice(0, 8)} (${mainHead.slice(0, 8)})`;
     try {
-      execFileSync("git", ["-C", wt, "merge", "--no-edit", mainHead], {
+      execFileSync("git", ["-C", wt, "merge", "--no-edit", "-m", syncMergeMsg, mainHead], {
         stdio: ["ignore", "pipe", "pipe"],
         env: resolveGitCommitEnv(wt),
       });

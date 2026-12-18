@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ExternalLink,
+  FileCode2,
   FileDiff,
   FileText,
   FolderOpen,
@@ -55,11 +56,12 @@ import {
   useDesktopRuntimeInfo,
 } from "./DesktopTitlebar.tsx";
 import { PlanDocumentPreview } from "./PlanDocumentPreview.tsx";
+import { RepoFilePreview } from "./RepoFilePreview.tsx";
 import { RunsTab } from "./RunsTab.tsx";
 import { ScratchFilesTab } from "./ScratchFilesTab.tsx";
 import { TaskDiffView } from "./TaskDiffView.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
-import type { DiffFileTarget, ScratchFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./MangosteenWorkspace.tsx";
+import type { DiffFileTarget, RepoFileTarget, ScratchFileTarget, WorkspaceDeliveryController, WorkspaceDiffQueryState } from "./MangosteenWorkspace.tsx";
 
 const LazyTerminalTab = lazy(() => import("./TerminalTab.tsx"));
 
@@ -167,6 +169,8 @@ export function RightPanel({
   diffQuery,
   diffTarget,
   onConsumeDiffTarget,
+  repoFileTarget,
+  onCloseRepoFile,
   scratchTarget,
   onConsumeScratchTarget,
 }: {
@@ -174,6 +178,8 @@ export function RightPanel({
   diffQuery: WorkspaceDiffQueryState;
   diffTarget?: DiffFileTarget | null;
   onConsumeDiffTarget?: (id: number) => void;
+  repoFileTarget?: RepoFileTarget | null;
+  onCloseRepoFile?: () => void;
   scratchTarget?: ScratchFileTarget | null;
   onConsumeScratchTarget?: (id: number) => void;
 }) {
@@ -245,7 +251,9 @@ export function RightPanel({
               : scratchFileCount > 0
                 ? "files"
                 : "context"
-    : rightTab === "files" || (rightTab === "plan" && !hasPlan && !editingPlan)
+    : rightTab === "files" ||
+        (rightTab === "file" && !repoFileTarget) ||
+        (rightTab === "plan" && !hasPlan && !editingPlan)
       ? "diff"
       : rightTab;
   const diffStats = diffData?.diffStats ?? detail.diffStats;
@@ -375,6 +383,17 @@ export function RightPanel({
                       </span>
                     )}
                   </TabsTab>
+                  {repoFileTarget && (
+                    <TabsTab
+                      value="file"
+                      data-testid="right-tab-file"
+                      title={repoFileTarget.path}
+                      className="h-9 px-2 text-xs data-active:text-foreground"
+                    >
+                      <FileCode2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                      <span>源码</span>
+                    </TabsTab>
+                  )}
                   <TabsTab
                     value="checks"
                     data-testid="right-tab-checks"
@@ -737,6 +756,29 @@ export function RightPanel({
         />
       )}
 
+      {effectiveTab === "file" && repoFileTarget && (
+        <RepoFilePreview
+          key={`${activeProjectId ?? "__local__"}/${selectedTaskId}/${repoFileTarget.path}`}
+          projectId={activeProjectId}
+          taskId={selectedTaskId}
+          target={repoFileTarget}
+          isClosed={isClosed}
+          onMention={(filePath, startLine, endLine) => {
+            addMention(selectedTaskId, {
+              path: filePath,
+              ...(startLine !== undefined ? { startLine } : {}),
+              ...(endLine !== undefined && endLine !== startLine ? { endLine } : {}),
+            });
+            document.getElementById("mgs-composer-input")?.focus();
+            showToast(`已引用 ${filePath}`, "info");
+          }}
+          onClose={() => {
+            onCloseRepoFile?.();
+            setRightTab("diff");
+          }}
+        />
+      )}
+
       {effectiveTab === "terminal" && (
         isClosed ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
@@ -760,7 +802,7 @@ export function RightPanel({
         )
       )}
 
-      {effectiveTab !== "diff" && effectiveTab !== "terminal" && (
+      {effectiveTab !== "diff" && effectiveTab !== "file" && effectiveTab !== "terminal" && (
         <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-4" }}>
           {effectiveTab === "checks" && (
             <ChecksTab

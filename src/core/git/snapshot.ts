@@ -271,6 +271,24 @@ async function computeGitSnapshotUncached(base: string): Promise<GitSnapshotWith
   };
 }
 
+/**
+ * Computes the exact same `codeTreeHash` / `fingerprint` format as `observeGitSnapshot`
+ * for a committed Git revision (e.g. a landed 3-way merge commit), excluding Mangosteen metadata and node_modules.
+ */
+export async function computeCommitContentTreeFingerprint(
+  repoDir: string,
+  commitHash: string,
+): Promise<string | null> {
+  const base = canonicalRoot(repoDir);
+  const gitRoot = await resolveGitToplevel(base);
+  const treeRes = await execGit(gitRoot, ["rev-parse", "--verify", `${commitHash}^{tree}`]);
+  if (treeRes.code !== 0) return null;
+  const headTreeOid = treeRes.stdout.toString("utf8").trim();
+  const treeOid = await computeWorkingTreeContentTreeOid(base, gitRoot, commitHash, headTreeOid, []);
+  if (!treeOid) return null;
+  return createHash("sha256").update(`tree:${treeOid}\n`).digest("hex");
+}
+
 /** Captures a content-tree snapshot together with parsed porcelain status entries (avoids duplicate `git status`). */
 export async function observeGitSnapshotWithEntries(root: string): Promise<GitSnapshotWithEntries | null> {
   const base = canonicalRoot(root);

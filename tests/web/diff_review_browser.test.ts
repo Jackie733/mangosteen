@@ -852,6 +852,8 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
     fs.writeFileSync(path.join(repoRoot, "alpha.ts"), "export const alpha = 1;\n", "utf8");
     fs.writeFileSync(path.join(repoRoot, "src", "beta.ts"), "export const betaA = 1;\nexport const betaB = 2;\n", "utf8");
     fs.writeFileSync(path.join(repoRoot, "unchanged.ts"), "export const stable = true;\n", "utf8");
+    const denseLines = Array.from({ length: 2_500 }, (_, i) => `export const row_${i + 1} = ${i + 1};`).join("\n") + "\n";
+    fs.writeFileSync(path.join(repoRoot, "dense.ts"), denseLines, "utf8");
     execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
     execFileSync("git", ["commit", "-m", "add fixture files"], { cwd: repoRoot, stdio: "ignore" });
 
@@ -876,7 +878,9 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
 
     const betaFileUrl = `file://${path.join(wtRoot, "src", "beta.ts")}#L2`;
     const alphaFileUrl = `file://${path.join(wtRoot, "alpha.ts")}`;
-    const unchangedFileUrl = `file://${path.join(wtRoot, "unchanged.ts")}`;
+    const unchangedFileUrl = `file://${path.join(wtRoot, "unchanged.ts")}#L1`;
+    const denseFileUrl = `file://${path.join(wtRoot, "dense.ts")}#L1800`;
+    const missingFileUrl = `file://${path.join(wtRoot, "nonexistent.ts")}`;
     const planFileUrl = `file://${path.join(repoRoot, ".mangosteen", "tasks", taskId, "plan.md")}`;
 
     await appendTaskMessage(repoRoot, taskId, {
@@ -886,6 +890,8 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         `- [beta.ts](${betaFileUrl})`,
         `- [alpha.ts](${alphaFileUrl})`,
         `- [unchanged.ts](${unchangedFileUrl})`,
+        `- [dense.ts](${denseFileUrl})`,
+        `- [nonexistent.ts](${missingFileUrl})`,
         `- [blocked](javascript:alert(1))`,
       ].join("\n"),
     });
@@ -1041,7 +1047,8 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       const checkedAfter = await page.$eval(checkboxSelector, (el) => el.getAttribute("aria-checked"));
       expect(checkedAfter).toBe("true");
 
-      // 5. Click unchanged.ts (not in diff) -> shows toast and keeps alpha.ts selected without navigating.
+      // 5. Click unchanged.ts (not in diff, exists in repo) -> opens read-only RepoFilePreview on line 1,
+      //    and switching back to Diff still preserves alpha.ts selection!
       await page.evaluate(() => {
         const link = document.querySelector<HTMLElement>(
           '[data-testid="message-feed"] a[data-file-link$="/unchanged.ts"]',
@@ -1050,12 +1057,53 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         link.click();
       });
       await page.waitForFunction(
-        () => (document.body.textContent ?? "").includes("当前 Diff 中无此文件变更"),
+        () => {
+          const previewPath = document.querySelector('[data-testid="repo-file-preview-path"]')?.textContent ?? "";
+          const targeted = document.querySelector('.repo-file-line[data-targeted="true"]')?.textContent ?? "";
+          return previewPath.includes("unchanged.ts") && targeted.includes("stable = true");
+        },
         { timeout: 10_000 },
       );
-      expect(
-        await page.$eval('[data-testid="task-diff-selected"]', (el) => el.textContent ?? ""),
-      ).toContain("alpha.ts");
+
+      // 5a. Click dense.ts#L1800 (2,500 lines) -> renders bounded windowed rows (<= 400) centered on line 1800
+      await page.evaluate(() => {
+        const link = document.querySelector<HTMLElement>(
+          '[data-testid="message-feed"] a[data-file-link$="/dense.ts"]',
+        );
+        if (!link) throw new Error("dense file link not found");
+        link.click();
+      });
+      await page.waitForFunction(
+        () => {
+          const previewPath = document.querySelector('[data-testid="repo-file-preview-path"]')?.textContent ?? "";
+          const targeted = document.querySelector('.repo-file-line[data-line="1800"][data-targeted="true"]')?.textContent ?? "";
+          return previewPath.includes("dense.ts") && targeted.includes("row_1800");
+        },
+        { timeout: 10_000 },
+      );
+      const renderedDenseRows = await page.$$eval(".repo-file-line", (els) => els.length);
+      expect(renderedDenseRows).toBeLessThanOrEqual(400);
+      expect(await page.$('[data-testid="repo-file-window-above"]')).not.toBeNull();
+      expect(await page.$('[data-testid="repo-file-window-below"]')).not.toBeNull();
+
+      await page.click('[data-testid="right-tab-diff"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="task-diff-selected"]')?.textContent ?? "").includes("alpha.ts"),
+        { timeout: 10_000 },
+      );
+
+      // 5b. Click nonexistent.ts -> shows not-found toast without navigating.
+      await page.evaluate(() => {
+        const link = document.querySelector<HTMLElement>(
+          '[data-testid="message-feed"] a[data-file-link$="/nonexistent.ts"]',
+        );
+        if (!link) throw new Error("nonexistent file link not found");
+        link.click();
+      });
+      await page.waitForFunction(
+        () => (document.body.textContent ?? "").includes("均未找到此文件"),
+        { timeout: 10_000 },
+      );
 
       // 6. Click explicit .mangosteen/tasks/<id>/plan.md file:// link -> switches back to Plan tab.
       await page.evaluate(() => {

@@ -62,6 +62,8 @@ export interface TaskMessageStepSummary {
   thinkingMs?: number;
   readFiles: number;
   editedFiles: string[];
+  /** Total count of distinct files edited during this run (may exceed persisted preview array when huge). */
+  editedFilesCount?: number;
   commandsRun: number;
   commandsFailed: number;
   totalTools: number;
@@ -75,6 +77,8 @@ export interface TaskMessageCheckpoint {
   gitCommit?: string | null;
   /** Actual branch HEAD OID before this turn (used to restore dirty edits unstaged when gitCommit !== baseHead). */
   baseHead?: string | null;
+  /** Task's persisted `worktree.baseHead` (upstream/attach baseline OID) at checkpoint time so rewinding across sync restores it. */
+  worktreeBaseHead?: string | null;
   /** Git commit/tree OID of the staged index when staged contents differed from HEAD (preserves staged vs unstaged split). */
   indexTree?: string | null;
   /** Pinned git ref name keeping snapshot objects reachable until garbage-collected. */

@@ -6,10 +6,12 @@ import * as path from "node:path";
 import {
   appendTaskMessage,
   captureTaskMessageCheckpoint,
+  cleanupTaskWorktree,
   commitTaskWipCheckpoint,
   createTask,
   createTaskWorktree,
   initProject,
+  recordTaskDelivery,
   taskHandoffPath,
 } from "../../src/core/engine.ts";
 import type { HarnessId } from "../../src/core/types.ts";
@@ -494,7 +496,7 @@ describe("Mangosteen v7 Server Task API", () => {
 
     await lockHeld.promise;
 
-    const [rewindWhileLocked, undoWhileLocked, turnWhileLocked] = await Promise.all([
+    const [rewindWhileLocked, undoWhileLocked, turnWhileLocked, syncWhileLocked, cleanupWhileLocked] = await Promise.all([
       fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -510,11 +512,23 @@ describe("Mangosteen v7 Server Task API", () => {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: "Should be rejected during rewind" }),
       }),
+      fetch(`${server.url}/api/tasks/${task.id}/worktree/sync`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }),
+      fetch(`${server.url}/api/tasks/${task.id}/worktree/cleanup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: false }),
+      }),
     ]);
 
     expect(rewindWhileLocked.status).toBe(409);
     expect(undoWhileLocked.status).toBe(409);
     expect(turnWhileLocked.status).toBe(409);
+    expect(syncWhileLocked.status).toBe(409);
+    expect(cleanupWhileLocked.status).toBe(409);
 
     releaseLock.resolve();
     await lockTask;
@@ -525,5 +539,190 @@ describe("Mangosteen v7 Server Task API", () => {
       body: JSON.stringify({ messageId: "msg-lock1", mode: "conversation_only" }),
     });
     expect(rewindAfterUnlock.status).toBe(200);
+  });
+
+  test("GET /api/tasks/:id/repo-file previews worktree/commit files safely and blocks path traversal", async () => {
+    const repoRoot = makeTempGitRepo();
+    fs.mkdirSync(path.join(repoRoot, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repoRoot, "src", "helper.ts"), "export const answer = 42;\n", "utf8");
+    fs.writeFileSync(path.join(repoRoot, "blob.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+    execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add preview fixtures"], { cwd: repoRoot, stdio: "ignore" });
+
+    await initProject(repoRoot, { name: "RepoFilePreviewApi", automation: { autoCheck: false, autoHeal: false } });
+    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const task = await createTask(repoRoot, { title: "Repo file preview" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+    fs.writeFileSync(path.join(wt.path!, "src", "helper.ts"), "export const answer = 99;\n", "utf8");
+
+    // 1. Reads from active worktree first
+    const okRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=${encodeURIComponent("src/helper.ts")}`);
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { path: string; content: string; source: string; binary: boolean };
+    expect(okJson.path).toBe("src/helper.ts");
+    expect(okJson.content).toContain("answer = 99");
+    expect(okJson.source).toBe("worktree");
+    expect(okJson.binary).toBe(false);
+
+    // 2. Resolves unique basename fallback
+    const baseRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=helper.ts`);
+    expect(baseRes.status).toBe(200);
+    const baseJson = (await baseRes.json()) as { path: string };
+    expect(baseJson.path).toBe("src/helper.ts");
+
+    // 3. Detects binary files safely
+    const binRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=blob.bin`);
+    expect(binRes.status).toBe(200);
+    const binJson = (await binRes.json()) as { binary: boolean; content: string };
+    expect(binJson.binary).toBe(true);
+    expect(binJson.content).toBe("");
+
+    // 4. Blocks path traversal, .git internals, and symlinks pointing into .git
+    const travRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=${encodeURIComponent("../outside.txt")}`);
+    expect(travRes.status).toBe(400);
+    const gitRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=${encodeURIComponent(".git/config")}`);
+    expect(gitRes.status).toBe(400);
+
+    // Symlink inside repo targeting repo's .git metadata must be rejected
+    fs.symlinkSync(path.join(repoRoot, ".git", "config"), path.join(wt.path!, "git-link.txt"));
+    const symGitRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=git-link.txt`);
+    expect(symGitRes.status).toBe(404);
+    fs.rmSync(path.join(wt.path!, "git-link.txt"), { force: true });
+
+    // Symlink inside main repo targeting .git/config must also be rejected when worktree is disabled
+    fs.symlinkSync(path.join(repoRoot, ".git", "config"), path.join(repoRoot, "main-git-link.txt"));
+    const mainTask = await createTask(repoRoot, { title: "Main symlink check", worktree: { enabled: false } });
+    const mainSymRes = await fetch(`${server.url}/api/tasks/${mainTask.id}/repo-file?path=main-git-link.txt`);
+    expect(mainSymRes.status).toBe(404);
+    fs.rmSync(path.join(repoRoot, "main-git-link.txt"), { force: true });
+
+    // Writerless FIFO (named pipe) inside worktree must be rejected immediately without blocking Hub
+    if (process.platform !== "win32") {
+      const fifoPath = path.join(wt.path!, "hang-pipe.txt");
+      execFileSync("mkfifo", [fifoPath], { stdio: "ignore" });
+      const fifoStart = Date.now();
+      const fifoRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=hang-pipe.txt`);
+      expect(fifoRes.status).toBe(404);
+      expect(Date.now() - fifoStart).toBeLessThan(3_000);
+      fs.rmSync(fifoPath, { force: true });
+    }
+
+    // 5. Open PR with released worktree reads PR snapshot commit (NOT main repo!),
+    //    and streams bounded 512 KiB prefix even for > 4 MiB committed text files!
+    fs.writeFileSync(path.join(wt.path!, "src", "pr-only.ts"), "export const prFlag = 'from-pr';\n", "utf8");
+    const largeChunk = `${"LINE-PREFIX-0123456789abcdef-".repeat(3)}\n`;
+    const largeContent = largeChunk.repeat(Math.ceil((5 * 1024 * 1024) / largeChunk.length));
+    fs.writeFileSync(path.join(wt.path!, "src", "large-5mb.txt"), largeContent, "utf8");
+    await commitTaskWipCheckpoint(repoRoot, task.id, "pr commit");
+    const prCommitHash = execFileSync("git", ["-C", wt.path!, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    await recordTaskDelivery(repoRoot, task.id, {
+      deliveredAt: Date.now(),
+      mode: "pr",
+      commitHash: prCommitHash,
+      shortHash: prCommitHash.slice(0, 8),
+      targetBranch: "main",
+      pr: {
+        provider: "github",
+        repo: "acme/demo",
+        number: 7,
+        url: "https://github.com/acme/demo/pull/7",
+        title: "Demo PR",
+        state: "open",
+        headBranch: wt.branch!,
+        baseBranch: "main",
+        lastSyncedAt: Date.now(),
+      },
+    });
+    // Release worktree while keeping task OPEN
+    await cleanupTaskWorktree(repoRoot, task.id, { force: true, deleteBranch: false });
+
+    const prOnlyRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=${encodeURIComponent("src/pr-only.ts")}`);
+    expect(prOnlyRes.status).toBe(200);
+    const prOnlyJson = (await prOnlyRes.json()) as { path: string; content: string; source: string };
+    expect(prOnlyJson.source).toBe("commit");
+    expect(prOnlyJson.content).toContain("from-pr");
+
+    const prModifiedRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=${encodeURIComponent("src/helper.ts")}`);
+    expect(prModifiedRes.status).toBe(200);
+    const prModifiedJson = (await prModifiedRes.json()) as { content: string; source: string };
+    expect(prModifiedJson.source).toBe("commit");
+    expect(prModifiedJson.content).toContain("answer = 99");
+
+    const prBasenameRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=pr-only.ts`);
+    expect(prBasenameRes.status).toBe(200);
+    const prBasenameJson = (await prBasenameRes.json()) as { path: string; source: string };
+    expect(prBasenameJson.path).toBe("src/pr-only.ts");
+    expect(prBasenameJson.source).toBe("commit");
+
+    // Large > 4 MiB file in delivered commit streams actual 512 KiB prefix (NOT empty content!)
+    const largeRes = await fetch(`${server.url}/api/tasks/${task.id}/repo-file?path=${encodeURIComponent("src/large-5mb.txt")}`);
+    expect(largeRes.status).toBe(200);
+    const largeJson = (await largeRes.json()) as { content: string; sizeBytes: number; truncated: boolean; source: string; binary: boolean };
+    expect(largeJson.source).toBe("commit");
+    expect(largeJson.binary).toBe(false);
+    expect(largeJson.truncated).toBe(true);
+    expect(largeJson.sizeBytes).toBeGreaterThan(4 * 1024 * 1024);
+    expect(Buffer.byteLength(largeJson.content, "utf8")).toBe(512 * 1024);
+    expect(largeJson.content.startsWith("LINE-PREFIX-0123456789abcdef-")).toBe(true);
+
+    // 6. Delivered task whose snapshot commit is unavailable locally must NOT silently fall back to main repo!
+    const missingSnapTask = await createTask(repoRoot, { title: "Missing delivered snapshot" });
+    await recordTaskDelivery(repoRoot, missingSnapTask.id, {
+      deliveredAt: Date.now(),
+      mode: "local_merge",
+      commitHash: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      shortHash: "deadbeef",
+      targetBranch: "main",
+    });
+    const missingSnapRes = await fetch(
+      `${server.url}/api/tasks/${missingSnapTask.id}/repo-file?path=${encodeURIComponent("src/helper.ts")}`,
+    );
+    expect(missingSnapRes.status).toBe(404);
+    const missingSnapJson = (await missingSnapRes.json()) as { error?: { code?: string; message?: string } };
+    expect(missingSnapJson.error?.code).toBe("not_found");
+    expect(missingSnapJson.error?.message).toContain("交付提交快照在本地不可用");
+
+    // 7. Undelivered attach task after clean worktree release reads its own feature branch snapshot (NOT main!),
+    //    and returns 404 once that branch is also deleted instead of silently leaking main's version!
+    execFileSync("git", ["checkout", "-b", "feat/preview-isolated"], { cwd: repoRoot, stdio: "ignore" });
+    fs.writeFileSync(path.join(repoRoot, "src", "helper.ts"), "export const answer = 'from-feature-branch';\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "feature branch helper"], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["checkout", "main"], { cwd: repoRoot, stdio: "ignore" });
+
+    const recycledTask = await createTask(repoRoot, { title: "Recycled attach preview" });
+    await createTaskWorktree(repoRoot, recycledTask.id, {
+      branchMode: "attach",
+      branch: "feat/preview-isolated",
+      branchSource: "local",
+      baseBranch: "main",
+    });
+    await cleanupTaskWorktree(repoRoot, recycledTask.id, { force: false, deleteBranch: false });
+
+    const featSnapRes = await fetch(
+      `${server.url}/api/tasks/${recycledTask.id}/repo-file?path=${encodeURIComponent("src/helper.ts")}`,
+    );
+    expect(featSnapRes.status).toBe(200);
+    const featSnapJson = (await featSnapRes.json()) as { content: string; source: string };
+    expect(featSnapJson.source).toBe("commit");
+    expect(featSnapJson.content).toContain("from-feature-branch");
+
+    // Delete the branch too -> must report unavailable (404), NOT fall back to main's `answer = 42`!
+    execFileSync("git", ["branch", "-D", "feat/preview-isolated"], { cwd: repoRoot, stdio: "ignore" });
+    const goneBranchRes = await fetch(
+      `${server.url}/api/tasks/${recycledTask.id}/repo-file?path=${encodeURIComponent("src/helper.ts")}`,
+    );
+    expect(goneBranchRes.status).toBe(404);
+    const goneBranchJson = (await goneBranchRes.json()) as { error?: { message?: string } };
+    expect(goneBranchJson.error?.message).toContain("分支快照均不可用");
   });
 });

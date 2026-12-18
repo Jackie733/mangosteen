@@ -1,3 +1,5 @@
+import type { OutputLanguage } from "./project.ts";
+
 export const AGENT_ACTIONS = ["turn", "plan", "heal", "review", "summarize"] as const;
 
 export type AgentAction = (typeof AGENT_ACTIONS)[number];
@@ -415,4 +417,6 @@ export interface ProviderSessionCursor {
   lastSyncedHead?: string | null;
   /** Interaction mode of the last synced run; emits mode-switch notice only on actual auto <-> plan transitions. */
   lastSyncedMode?: "auto" | "plan";
+  /** Effective output language of the last synced run; emits a language reminder on native_resume when changed. */
+  lastSyncedOutputLanguage?: OutputLanguage;
 }

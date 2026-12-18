@@ -164,6 +164,10 @@ interface StreamStoreState {
   activeRuns: Record<string, LiveRunInfo>;
   deltasByRun: Record<string, LiveDeltaState>;
   tracesByRun: Record<string, RunTraceEvent[]>;
+  /** Cumulative step count (thinking + unique tool callIds) per run, immune to 400-event ring truncation. */
+  stepCountByRun: Record<string, number>;
+  /** Internal deduplication map of seen step keys per run, pruned alongside tracesByRun. */
+  seenStepKeysByRun: Record<string, Record<string, 1>>;
   recentCompletedTraceRunIds: string[];
   pendingElicitations: PendingElicitationItem[];
   resolvedElicitationIds: Record<string, number>;
@@ -176,6 +180,8 @@ interface StreamStoreState {
     runs?: LiveRunInfo[];
     elicitations?: PendingElicitationItem[];
     snapshotAt?: number;
+    /** When provided, only replaces activeRuns/elicitations belonging to this projectId, preserving other projects. */
+    scopeProjectId?: string;
   }) => void;
   handleRunStarted: (run: LiveRunInfo, at: number) => void;
   handleRunEnded: (
@@ -208,27 +214,62 @@ interface StreamStoreState {
   handleElicitationResolved: (elicitationId: string, at?: number) => void;
 }
 
+function traceStepKey(event: RunTraceEvent): string | null {
+  if (event.type === "thinking") {
+    return event.text.trim() ? `thinking:${event.seq}` : null;
+  }
+  if (event.type === "tool.start" || event.type === "tool.end") {
+    return `tool:${event.callId}`;
+  }
+  return null;
+}
+
+function collectRunStepKeys(
+  existing: Record<string, 1> | undefined,
+  events: readonly RunTraceEvent[],
+): { keys: Record<string, 1>; count: number; changed: boolean } {
+  const prevKeys = existing ?? {};
+  let nextKeys: Record<string, 1> | null = null;
+  let added = 0;
+  for (const ev of events) {
+    const key = traceStepKey(ev);
+    if (!key) continue;
+    if (key in prevKeys || (nextKeys && key in nextKeys)) continue;
+    if (!nextKeys) nextKeys = { ...prevKeys };
+    nextKeys[key] = 1;
+    added += 1;
+  }
+  if (!nextKeys) {
+    return { keys: prevKeys, count: Object.keys(prevKeys).length, changed: false };
+  }
+  return { keys: nextKeys, count: Object.keys(prevKeys).length + added, changed: true };
+}
+
+function pruneRecordByKeys<T>(record: Record<string, T>, keep: ReadonlySet<string>): Record<string, T> {
+  let changed = false;
+  const next: Record<string, T> = {};
+  for (const [id, val] of Object.entries(record)) {
+    if (keep.has(id)) {
+      next[id] = val;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : record;
+}
+
 function pruneTracesByRun(
   tracesByRun: Record<string, RunTraceEvent[]>,
   activeRuns: Record<string, LiveRunInfo>,
   settledRunsByTask: Record<string, SettledRunSnapshot[]>,
   recentCompletedTraceRunIds: string[],
-): Record<string, RunTraceEvent[]> {
+): { tracesByRun: Record<string, RunTraceEvent[]>; keep: Set<string> } {
   const keep = new Set<string>(Object.keys(activeRuns));
   for (const list of Object.values(settledRunsByTask)) {
     for (const snap of list) keep.add(snap.run.id);
   }
   for (const id of recentCompletedTraceRunIds) keep.add(id);
-  let changed = false;
-  const next: Record<string, RunTraceEvent[]> = {};
-  for (const [id, events] of Object.entries(tracesByRun)) {
-    if (keep.has(id)) {
-      next[id] = events;
-    } else {
-      changed = true;
-    }
-  }
-  return changed ? next : tracesByRun;
+  return { tracesByRun: pruneRecordByKeys(tracesByRun, keep), keep };
 }
 
 export const useStreamStore = create<StreamStoreState>((set) => ({
@@ -237,6 +278,8 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   activeRuns: {},
   deltasByRun: {},
   tracesByRun: {},
+  stepCountByRun: {},
+  seenStepKeysByRun: {},
   recentCompletedTraceRunIds: [],
   pendingElicitations: [],
   resolvedElicitationIds: {},
@@ -246,20 +289,47 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
 
   setWsConnected: (wsConnected) => set({ wsConnected }),
 
-  syncSnapshot: ({ runs, elicitations, snapshotAt = Date.now() }) =>
+  syncSnapshot: ({ runs, elicitations, snapshotAt = Date.now(), scopeProjectId }) =>
     set((state) => {
       // Timestamp guard: never let an older HTTP snapshot overwrite newer WS events.
       if (snapshotAt < state.lastEventAt) return state;
-      const nextRuns = runs
-        ? Object.fromEntries(runs.filter((r) => r.status === "running").map((r) => [r.id, r]))
-        : state.activeRuns;
+      let nextRuns = state.activeRuns;
+      if (runs) {
+        if (scopeProjectId) {
+          const merged: Record<string, LiveRunInfo> = {};
+          for (const [id, existing] of Object.entries(state.activeRuns)) {
+            if (existing.projectId && existing.projectId !== scopeProjectId) {
+              merged[id] = existing;
+            }
+          }
+          for (const r of runs) {
+            if (r.status === "running") {
+              merged[r.id] = r.projectId ? r : { ...r, projectId: scopeProjectId };
+            }
+          }
+          nextRuns = merged;
+        } else {
+          nextRuns = Object.fromEntries(runs.filter((r) => r.status === "running").map((r) => [r.id, r]));
+        }
+      }
+      let nextElicitations = state.pendingElicitations;
+      if (elicitations) {
+        const incoming = elicitations
+          .filter((e) => !(e.elicitationId in state.resolvedElicitationIds))
+          .map((e) => (scopeProjectId && !e.projectId ? { ...e, projectId: scopeProjectId } : e));
+        if (scopeProjectId) {
+          const preserved = state.pendingElicitations.filter(
+            (e) => e.projectId && e.projectId !== scopeProjectId && !(e.elicitationId in state.resolvedElicitationIds),
+          );
+          const seen = new Set(preserved.map((e) => e.elicitationId));
+          nextElicitations = [...preserved, ...incoming.filter((e) => !seen.has(e.elicitationId))];
+        } else {
+          nextElicitations = incoming;
+        }
+      }
       return {
         activeRuns: nextRuns,
-        ...(elicitations
-          ? {
-              pendingElicitations: elicitations.filter((e) => !(e.elicitationId in state.resolvedElicitationIds)),
-            }
-          : {}),
+        ...(elicitations ? { pendingElicitations: nextElicitations } : {}),
       };
     }),
 
@@ -302,6 +372,8 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           },
         },
         tracesByRun: { ...state.tracesByRun, [run.id]: [] },
+        stepCountByRun: { ...state.stepCountByRun, [run.id]: 0 },
+        seenStepKeysByRun: { ...state.seenStepKeysByRun, [run.id]: {} },
         endedRunsByTask: nextEnded,
         settledRunsByTask: nextSettled,
       };
@@ -347,12 +419,14 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         ...state.recentCompletedTraceRunIds.filter((id) => id !== runId),
         runId,
       ].slice(-MAX_RETAINED_COMPLETED_TRACES);
-      const nextTraces = pruneTracesByRun(state.tracesByRun, nextRuns, nextSettled, nextRecentTraceIds);
+      const pruned = pruneTracesByRun(state.tracesByRun, nextRuns, nextSettled, nextRecentTraceIds);
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: nextRuns,
         deltasByRun: nextDeltas,
-        tracesByRun: nextTraces,
+        tracesByRun: pruned.tracesByRun,
+        stepCountByRun: pruneRecordByKeys(state.stepCountByRun, pruned.keep),
+        seenStepKeysByRun: pruneRecordByKeys(state.seenStepKeysByRun, pruned.keep),
         recentCompletedTraceRunIds: nextRecentTraceIds,
         pendingElicitations: state.pendingElicitations.filter((e) => e.runId !== runId),
         endedRunsByTask: nextEnded,
@@ -414,13 +488,18 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       if (remaining.length > 0) nextSettled[key] = remaining;
       else delete nextSettled[key];
       scheduleSettledExpirySweep(nextSettled);
-      const nextTraces = pruneTracesByRun(
+      const pruned = pruneTracesByRun(
         state.tracesByRun,
         state.activeRuns,
         nextSettled,
         state.recentCompletedTraceRunIds,
       );
-      return { settledRunsByTask: nextSettled, tracesByRun: nextTraces };
+      return {
+        settledRunsByTask: nextSettled,
+        tracesByRun: pruned.tracesByRun,
+        stepCountByRun: pruneRecordByKeys(state.stepCountByRun, pruned.keep),
+        seenStepKeysByRun: pruneRecordByKeys(state.seenStepKeysByRun, pruned.keep),
+      };
     }),
 
   pruneExpiredSettledRuns: (now = Date.now()) =>
@@ -428,13 +507,18 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const { next: nextSettled, changed } = removeExpiredSettled(state.settledRunsByTask, now);
       scheduleSettledExpirySweep(nextSettled);
       if (!changed) return state;
-      const nextTraces = pruneTracesByRun(
+      const pruned = pruneTracesByRun(
         state.tracesByRun,
         state.activeRuns,
         nextSettled,
         state.recentCompletedTraceRunIds,
       );
-      return { settledRunsByTask: nextSettled, tracesByRun: nextTraces };
+      return {
+        settledRunsByTask: nextSettled,
+        tracesByRun: pruned.tracesByRun,
+        stepCountByRun: pruneRecordByKeys(state.stepCountByRun, pruned.keep),
+        seenStepKeysByRun: pruneRecordByKeys(state.seenStepKeysByRun, pruned.keep),
+      };
     }),
 
   handleRunDelta: (runId, kind, text, at) =>
@@ -538,9 +622,16 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           updatedAt: at,
         };
       }
+      const stepUpdate = collectRunStepKeys(state.seenStepKeysByRun[runId], [event]);
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         tracesByRun: { ...state.tracesByRun, [runId]: [...prev.slice(-399), event] },
+        ...(stepUpdate.changed
+          ? {
+              seenStepKeysByRun: { ...state.seenStepKeysByRun, [runId]: stepUpdate.keys },
+              stepCountByRun: { ...state.stepCountByRun, [runId]: stepUpdate.count },
+            }
+          : {}),
         ...(nextDelta
           ? {
               deltasByRun: {
@@ -592,8 +683,15 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           },
         };
       }
+      const stepUpdate = collectRunStepKeys(state.seenStepKeysByRun[runId], sortedAll);
       return {
         tracesByRun: { ...state.tracesByRun, [runId]: merged },
+        ...(stepUpdate.changed
+          ? {
+              seenStepKeysByRun: { ...state.seenStepKeysByRun, [runId]: stepUpdate.keys },
+              stepCountByRun: { ...state.stepCountByRun, [runId]: stepUpdate.count },
+            }
+          : {}),
         ...(nextDeltas !== state.deltasByRun ? { deltasByRun: nextDeltas } : {}),
       };
     }),

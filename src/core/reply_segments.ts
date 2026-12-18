@@ -7,6 +7,13 @@ const MARKDOWN_BLOCK_RE =
   /(?:^|\n)[ \t]*(?:#{1,6}\s+|```|~~~|>\s+|(?:[-*+]|\d+\.)\s+|\|.+\|)/;
 
 const BRIEF_COMMENTARY_MAX_CHARS = 220;
+const BACKGROUND_WAIT_COMMENTARY_MAX_CHARS = 600;
+
+const BACKGROUND_WAIT_SUBJECT_RE =
+  /(?:\b(?:background|asynchronous|async|sub-?agents?|completion\s+notification|notifications?|commands?|test\s+suite|tests|build|checks?|workers?|tasks?)\b|后台|异步|子代理|子任务|完成通知|回执|运行中|执行中|测试|构建|命令)/i;
+
+const BACKGROUND_WAIT_ACTION_RE =
+  /(?:\b(?:i(?:'ll|'m|\s+will|\s+am)?\s+(?:pause|wait|hold|stand\s+by)|(?:now\s+|currently\s+)?(?:running|executing)\s+in\s+the\s+background|(?:waiting|pausing|awaiting)\s+(?:here\s+)?(?:for|until)|wait\s+for\s+(?:the\s+)?(?:completion|results?|output|notification|them|it)|once\s+(?:it|they|the\s+\w+)\s+(?:finish(?:es)?|complete(?:s)?|return(?:s)?|report(?:s)?)|until\s+(?:it|they)\s+(?:finish(?:es)?|complete(?:s)?)|when\s+(?:it|they)\s+(?:finish(?:es)?|complete(?:s)?))\b|(?:正在|目前|现已|已在|先在|我会先?|将|请稍候|稍等)[^。\n]{0,20}(?:等待|暂停|稍候|运行中|执行中|后台运行|后台执行)|等(?:待)?[^。\n]{0,20}(?:完成|结束|返回|回执|通知|结果)(?:后|再)|收到[^。\n]{0,12}(?:回执|通知|结果)(?:后|再))/iu;
 
 /**
  * 识别面向人类交互提问的工具（如 OpenCode 的 `question` / ACP `elicitation`）。
@@ -34,9 +41,27 @@ export function isBriefPreToolCommentary(text: string, nextToolName?: string): b
   return true;
 }
 
+/**
+ * 识别 AGY 异步子代理/后台命令回执 (`system_message`) 之前的等待态过渡旁白：
+ * - ≤ 220 字符的简短单段旁白沿用普通工具前判定；
+ * - 221–600 字符仅在单段无 Markdown 结构且明确表达「正在等待后台/子代理执行结果」时才过滤，
+ *   避免把正常的普通文本结论误当成等待旁白丢弃。
+ */
+export function isBackgroundWaitCommentary(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (isBriefPreToolCommentary(trimmed)) return true;
+  if (trimmed.length > BACKGROUND_WAIT_COMMENTARY_MAX_CHARS) return false;
+  if (/\n\s*\n/.test(trimmed)) return false;
+  if (trimmed.split(/\r?\n/).length > 4) return false;
+  if (MARKDOWN_BLOCK_RE.test(trimmed)) return false;
+  return BACKGROUND_WAIT_SUBJECT_RE.test(trimmed) && BACKGROUND_WAIT_ACTION_RE.test(trimmed);
+}
+
 export interface ReplySegmentTracker {
   pushAssistantMessage: (text: string) => void;
   onToolCall: (toolName?: string) => void;
+  onBackgroundTaskBoundary: () => void;
   buildReply: () => string;
   reset: () => void;
 }
@@ -62,6 +87,15 @@ export function createReplySegmentTracker(): ReplySegmentTracker {
       if (pendingSegments.length === 0) return;
       for (const seg of pendingSegments) {
         if (!isBriefPreToolCommentary(seg, toolName)) {
+          retainedSegments.push(seg);
+        }
+      }
+      pendingSegments = [];
+    },
+    onBackgroundTaskBoundary() {
+      if (pendingSegments.length === 0) return;
+      for (const seg of pendingSegments) {
+        if (!isBackgroundWaitCommentary(seg)) {
           retainedSegments.push(seg);
         }
       }

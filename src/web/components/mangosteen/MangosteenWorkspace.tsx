@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import { GENERAL_WORKSPACE_ID, type ModelTarget } from "../../../core/types.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type ProjectStatusResponse, type ScratchFileEntry, type TaskDetailResponse, type TaskDiffResponse } from "../../api.ts";
-import { resolveFileLinkTarget, type ParsedFileLink } from "../../lib/markdownLinks.ts";
+import { ApiError } from "../../api_error.ts";
+import { extractRepoRelativeCandidate, resolveFileLinkTarget, type ParsedFileLink } from "../../lib/markdownLinks.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import {
@@ -31,6 +32,13 @@ import type { DeliveryBusyAction } from "./TaskDeliveryBar.tsx";
 import { TaskDeliveryDialog } from "./TaskDeliveryDialog.tsx";
 
 export interface DiffFileTarget {
+  id: number;
+  path: string;
+  line?: number;
+  endLine?: number;
+}
+
+export interface RepoFileTarget {
   id: number;
   path: string;
   line?: number;
@@ -168,6 +176,7 @@ export function MangosteenWorkspace() {
   const [busyByTask, setBusyByTask] = useState<Record<string, "merge" | "pr" | "commit" | "sync-pr" | "push">>({});
   const [postSyncFocusToken, setPostSyncFocusToken] = useState(0);
   const [diffTarget, setDiffTarget] = useState<DiffFileTarget | null>(null);
+  const [repoFileTarget, setRepoFileTarget] = useState<RepoFileTarget | null>(null);
   const [scratchTarget, setScratchTarget] = useState<ScratchFileTarget | null>(null);
   const fileNavSeqRef = useRef(0);
 
@@ -278,6 +287,7 @@ export function MangosteenWorkspace() {
     setSubmitError(null);
     fileNavSeqRef.current += 1;
     setDiffTarget(null);
+    setRepoFileTarget(null);
     setScratchTarget(null);
   }, [taskKey]);
 
@@ -723,7 +733,12 @@ export function MangosteenWorkspace() {
     setBusyByTask((prev) => ({ ...prev, [originTaskKey]: "push" }));
 
     try {
-      const res = await api.pushTaskDelivery(originTaskId, originProjectId);
+      const expectedCommitHash = detail?.state.delivery?.commitHash;
+      const res = await api.pushTaskDelivery(
+        originTaskId,
+        originProjectId,
+        expectedCommitHash ? { expectedCommitHash } : undefined,
+      );
       updateTaskDetailCache(originProjectId, originTaskId, res.detail);
       showToast(
         `已推送 ${res.delivery.targetBranch || "主干"} 至 ${res.delivery.pushRemote || "origin"}`,
@@ -835,6 +850,10 @@ export function MangosteenWorkspace() {
     setDiffTarget((prev) => (prev?.id === id ? null : prev));
   }, []);
 
+  const handleCloseRepoFile = useCallback(() => {
+    setRepoFileTarget(null);
+  }, []);
+
   const handleConsumeScratchTarget = useCallback((id: number) => {
     setScratchTarget((prev) => (prev?.id === id ? null : prev));
   }, []);
@@ -903,10 +922,43 @@ export function MangosteenWorkspace() {
       return;
     }
 
+    const tryOpenRepoFilePreview = (
+      displayPath: string,
+      roots: readonly string[],
+    ) => {
+      const candidate = extractRepoRelativeCandidate(link, roots);
+      if (!candidate) {
+        latestLinkContextRef.current.showToast(`当前 Diff 中无此文件变更：${displayPath}`, "info");
+        return;
+      }
+      void api
+        .getTaskRepoFile(originTaskId, candidate, originProjectId)
+        .then((res) => {
+          if (fileNavSeqRef.current !== reqId || currentTaskKeyRef.current !== originTaskKey) return;
+          queryClient.setQueryData(qk.repoFile(originProjectId, originTaskId, res.path), res);
+          setRepoFileTarget({
+            id: reqId,
+            path: res.path,
+            ...(link.line !== undefined ? { line: link.line } : {}),
+            ...(link.endLine !== undefined ? { endLine: link.endLine } : {}),
+          });
+          latestLinkContextRef.current.showRightPanelTab("file");
+        })
+        .catch((err) => {
+          if (fileNavSeqRef.current !== reqId || currentTaskKeyRef.current !== originTaskKey) return;
+          if (err instanceof ApiError && err.code === "conflict") {
+            latestLinkContextRef.current.showToast(err.message, "info");
+          } else {
+            latestLinkContextRef.current.showToast(`当前 Diff 与仓库中均未找到此文件：${displayPath}`, "info");
+          }
+        });
+    };
+
+    const initialRoots = collectRoots(ctx.diffQuery.data?.codeRoot);
     const initial = resolveFileLinkTarget(link, {
       taskId: originTaskId,
       hasPlan,
-      roots: collectRoots(ctx.diffQuery.data?.codeRoot),
+      roots: initialRoots,
       diffFiles: ctx.diffQuery.data ? ctx.diffQuery.data.observation.files : null,
     });
 
@@ -934,7 +986,7 @@ export function MangosteenWorkspace() {
         ctx.showRightPanelTab("diff");
         ctx.showToast(`找到多个同名变更文件，请在右侧 Diff 列表搜索：${initial.displayPath}`, "info");
       } else {
-        ctx.showToast(`当前 Diff 中无此文件变更：${initial.displayPath}`, "info");
+        tryOpenRepoFilePreview(initial.displayPath, initialRoots);
       }
       return;
     }
@@ -943,13 +995,14 @@ export function MangosteenWorkspace() {
       if (fileNavSeqRef.current !== reqId || currentTaskKeyRef.current !== originTaskKey) return;
       const latest = latestLinkContextRef.current;
       if (!res.data) {
-        latest.showToast("无法加载 Diff，请刷新重试", "error");
+        tryOpenRepoFilePreview(link.isAbsolute ? (link.path.split("/").pop() ?? link.path) : link.path, collectRoots(null));
         return;
       }
+      const nextRoots = collectRoots(res.data.codeRoot);
       const resolved = resolveFileLinkTarget(link, {
         taskId: originTaskId,
         hasPlan: Boolean(latest.detail && latest.detail.planMarkdown !== null),
-        roots: collectRoots(res.data.codeRoot),
+        roots: nextRoots,
         diffFiles: res.data.observation.files,
       });
       if (resolved.kind === "plan") {
@@ -968,7 +1021,7 @@ export function MangosteenWorkspace() {
         latest.showRightPanelTab("diff");
         latest.showToast(`找到多个同名变更文件，请在右侧 Diff 列表搜索：${resolved.displayPath}`, "info");
       } else {
-        latest.showToast(`当前 Diff 中无此文件变更：${resolved.displayPath}`, "info");
+        tryOpenRepoFilePreview(resolved.displayPath, nextRoots);
       }
     });
   }, []);
@@ -1007,6 +1060,8 @@ export function MangosteenWorkspace() {
           diffQuery={diffQueryState}
           diffTarget={diffTarget}
           onConsumeDiffTarget={handleConsumeDiffTarget}
+          repoFileTarget={repoFileTarget}
+          onCloseRepoFile={handleCloseRepoFile}
           scratchTarget={scratchTarget}
           onConsumeScratchTarget={handleConsumeScratchTarget}
         />

@@ -20,7 +20,7 @@ import {
 
 export type { ResolvedTheme, ThemeMode };
 
-export type RightPanelTab = "diff" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
+export type RightPanelTab = "diff" | "file" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
 export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "workspace";
 export type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
 export type TaskListFilter = "open" | "attention" | "closed";
