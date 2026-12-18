@@ -6,14 +6,11 @@ import { readStagedAttachmentForServe, stageUpload } from "../core/attachments.t
 import {
   ensureGeneralWorkspaceInitializedSync,
   getProjectStatus,
-  getTask,
   initProject,
   isGeneralWorkspacePath,
   isProjectInitialized,
   listTasks,
-  recordTaskPromotion,
   updateProjectConfig,
-  type TaskPromotionCloseSkippedReason,
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
@@ -49,11 +46,7 @@ import {
   performHubUpgrade,
   scheduleHubRestart,
 } from "../hub/self_update.ts";
-import {
-  prepareGeneralTaskPromoteBundle,
-  promoteGeneralTaskToProject,
-  readVerifiedPromotedAttachmentBytes,
-} from "../hub/promote.ts";
+import { orchestratePromoteGeneralTask } from "../hub/promote.ts";
 import {
   deleteCustomAcpAgent,
   readAcpConfigFile,
@@ -1190,273 +1183,81 @@ export function createHubApiHandler(context: HubApiContext) {
         initialPrompt?: string;
         runnerOverride?: ModelTarget;
       }>(req);
-      const wantCloseSource = body.closeSource !== false;
-      const finalizeSourcePromotionBestEffort = async (opts: {
-        projectId: string;
-        projectName: string;
-        targetTaskId: string;
-        targetTaskTitle: string;
-      }): Promise<{
-        sourceClosed: boolean;
-        sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
-        sourceUpdateError?: string;
-      }> => {
-        try {
-          let recorded: Awaited<ReturnType<typeof recordTaskPromotion>>;
-          let closeSkippedReason: TaskPromotionCloseSkippedReason | undefined;
-          if (wantCloseSource) {
-            try {
-              recorded = await executor.withExclusiveTaskLock(
-                sourceTarget.root,
-                sourceTaskId,
-                "源通用会话正在运行，转入后将保持打开",
-                async () =>
-                  recordTaskPromotion(sourceTarget.root, sourceTaskId, {
-                    projectId: opts.projectId,
-                    projectName: opts.projectName,
-                    targetTaskId: opts.targetTaskId,
-                    targetTaskTitle: opts.targetTaskTitle,
-                    closeSource: true,
-                  }),
-              );
-              closeSkippedReason = recorded.closeSkippedReason;
-            } catch (err) {
-              if (err instanceof MangosteenError && err.code === "already_running") {
-                closeSkippedReason = "running";
-                recorded = await recordTaskPromotion(sourceTarget.root, sourceTaskId, {
-                  projectId: opts.projectId,
-                  projectName: opts.projectName,
-                  targetTaskId: opts.targetTaskId,
-                  targetTaskTitle: opts.targetTaskTitle,
-                  closeSource: false,
-                });
-              } else {
-                throw err;
-              }
-            }
-          } else {
-            recorded = await recordTaskPromotion(sourceTarget.root, sourceTaskId, {
-              projectId: opts.projectId,
-              projectName: opts.projectName,
-              targetTaskId: opts.targetTaskId,
-              targetTaskTitle: opts.targetTaskTitle,
-              closeSource: false,
-            });
-            closeSkippedReason = recorded.closeSkippedReason;
-          }
-          projectSnapshotCache.delete(sourceTarget.root);
-          broadcastUi({
-            type: "task.updated",
-            root: sourceTarget.root,
-            projectId: GENERAL_WORKSPACE_ID,
-            taskId: sourceTaskId,
-          });
-          return {
-            sourceClosed: recorded.state.status === "closed",
-            ...(closeSkippedReason ? { sourceCloseSkippedReason: closeSkippedReason } : {}),
-          };
-        } catch (err) {
-          // Target task is already persisted; degrade cleanly instead of dropping targetTaskId.
-          return {
-            sourceClosed: false,
-            sourceUpdateError: err instanceof Error ? err.message : String(err),
-          };
-        }
-      };
       const targetProjectId = typeof body.targetProjectId === "string" ? body.targetProjectId.trim() : "";
       if (!targetProjectId || targetProjectId === GENERAL_WORKSPACE_ID) {
         throw new MangosteenError("invalid_input", "请选择有效的目标本地项目");
       }
-      const scopedTarget = parseScopedProjectId(targetProjectId);
-      if (scopedTarget.isRemote) {
-        if (!nodeTunnel || !nodeTunnel.isNodeOnline(scopedTarget.nodeId)) {
-          throw new MangosteenError("node_offline", "目标远端节点当前离线，请待节点上线后再转入");
-        }
-        const remoteProj = nodeTunnel.listRemoteProjects().find((p) => p.id === targetProjectId);
-        if (!remoteProj) {
-          throw new MangosteenError("not_found", `未找到目标远端项目: ${targetProjectId}`);
-        }
-        const bundle = prepareGeneralTaskPromoteBundle({
+
+      const promoted = await orchestratePromoteGeneralTask(
+        {
           sourceRoot: sourceTarget.root,
           sourceTaskId,
+          targetProjectId,
           title: typeof body.title === "string" ? body.title : undefined,
-        });
-
-        let stagedAttachmentIds: string[] = [];
-        let attachmentMetadata: Array<{ stagedId: string; source?: "user" | "assistant"; caption?: string }> = [];
-        if (bundle.attachments.length > 0) {
-          const form = new FormData();
-          for (const item of bundle.attachments) {
-            const bytes = readVerifiedPromotedAttachmentBytes(item);
-            form.append("files", new Blob([new Uint8Array(bytes)], { type: item.meta.mimeType }), item.meta.name);
-          }
-          const uploadReq = new Request("http://hub.internal/api/uploads", { method: "POST", body: form });
-          const uploadRes = await nodeTunnel.proxyHttp(scopedTarget.nodeId, uploadReq, "/api/uploads");
-          const uploadJson = (await uploadRes.json().catch(() => null)) as {
-            attachments?: Array<{ id: string }>;
-            error?: { message?: string };
-          } | null;
-          if (!uploadRes.ok || !uploadJson?.attachments) {
-            throw new MangosteenError("execution_failed", uploadJson?.error?.message || "跨设备转入时附件上传失败");
-          }
-          stagedAttachmentIds = uploadJson.attachments.map((att) => att.id);
-          attachmentMetadata = uploadJson.attachments.flatMap((att, index) => {
-            const srcMeta = bundle.attachments[index]?.meta;
-            if (!srcMeta || (!srcMeta.source && !srcMeta.caption)) return [];
-            return [{
-              stagedId: att.id,
-              ...(srcMeta.source ? { source: srcMeta.source } : {}),
-              ...(srcMeta.caption ? { caption: srcMeta.caption } : {}),
-            }];
-          });
-        }
-
-        const remoteRes = await nodeTunnel.requestJson<{
-          detail: { state: { id: string; title?: string } };
-          copiedPlan: boolean;
-          copiedAttachmentsCount: number;
-          hasSummary: boolean;
-          dispatch?: unknown;
-          dispatchError?: string;
-        }>(
-          scopedTarget.nodeId,
-          "POST",
-          `/api/tasks/import-promoted?project=${encodeURIComponent(scopedTarget.localProjectId)}`,
-          {
-            title: bundle.title,
-            useWorktree: body.useWorktree,
-            planMarkdown: bundle.planMarkdown,
-            compactedSummary: bundle.compactedSummary,
-            handoffMarkdown: bundle.handoffMarkdown,
-            stagedAttachmentIds,
-            ...(attachmentMetadata.length > 0 ? { attachmentMetadata } : {}),
-            systemNotice: bundle.systemNotice,
-            ...(typeof body.initialPrompt === "string" && body.initialPrompt.trim()
-              ? { initialPrompt: body.initialPrompt.trim() }
-              : {}),
-            ...(body.runnerOverride ? { runnerOverride: body.runnerOverride } : {}),
+          useWorktree: body.useWorktree,
+          closeSource: body.closeSource,
+          initialPrompt: typeof body.initialPrompt === "string" ? body.initialPrompt : undefined,
+          runnerOverride: body.runnerOverride,
+        },
+        {
+          executor,
+          nodeTunnel,
+          resolveLocalProject: (projectId) => readHubConfig().projects.find((p) => p.id === projectId),
+          onSourceUpdated: ({ sourceRoot, sourceTaskId: srcId }) => {
+            projectSnapshotCache.delete(sourceRoot);
+            broadcastUi({
+              type: "task.updated",
+              root: sourceRoot,
+              projectId: GENERAL_WORKSPACE_ID,
+              taskId: srcId,
+            });
           },
-        );
-
-        setActiveRemoteProject(targetProjectId);
-        const createdTaskId = remoteRes.detail?.state?.id;
-        const remoteProjectName = `[${remoteProj.nodeName}] ${remoteProj.name}`;
-        let sourceStatus: {
-          sourceClosed: boolean;
-          sourceCloseSkippedReason?: TaskPromotionCloseSkippedReason;
-          sourceUpdateError?: string;
-        } = { sourceClosed: false };
-        if (createdTaskId) {
-          sourceStatus = await finalizeSourcePromotionBestEffort({
-            projectId: targetProjectId,
-            projectName: remoteProjectName,
-            targetTaskId: createdTaskId,
-            targetTaskTitle: remoteRes.detail?.state?.title || bundle.title,
-          });
-          broadcastUi({
-            type: "task.updated",
-            root: remoteProj.root,
-            projectId: targetProjectId,
-            nodeId: scopedTarget.nodeId,
-            taskId: createdTaskId,
-          });
-        }
-        broadcastUi({
-          type: "hub.updated",
-          reason: "task.promoted",
-          nodeId: scopedTarget.nodeId,
-          projectId: targetProjectId,
-          at: Date.now(),
-        });
-        return jsonResponse(
-          {
-            projectId: targetProjectId,
-            projectName: remoteProjectName,
-            detail: remoteRes.detail,
-            copiedPlan: remoteRes.copiedPlan,
-            copiedAttachmentsCount: remoteRes.copiedAttachmentsCount,
-            hasSummary: remoteRes.hasSummary,
-            sourceClosed: sourceStatus.sourceClosed,
-            ...(sourceStatus.sourceCloseSkippedReason
-              ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
-              : {}),
-            ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
-            dispatch: remoteRes.dispatch ?? null,
-            ...(remoteRes.dispatchError ? { dispatchError: remoteRes.dispatchError } : {}),
+          onTargetCreated: ({ targetProjectId: pid, targetRoot, nodeId, taskId, isRemote }) => {
+            if (isRemote) {
+              setActiveRemoteProject(pid);
+            } else {
+              setActiveHubProject(pid);
+              ensureWatcherFor(targetRoot);
+            }
+            broadcastUi({
+              type: "task.updated",
+              root: targetRoot,
+              projectId: pid,
+              ...(nodeId ? { nodeId } : {}),
+              taskId,
+            });
           },
-          201,
-        );
+        },
+      );
+
+      if (promoted.nodeId) {
+        setActiveRemoteProject(promoted.projectId);
+      } else {
+        projectSnapshotCache.delete(promoted.targetRoot);
       }
-      const cfg = readHubConfig();
-      const targetProject = cfg.projects.find((p) => p.id === targetProjectId);
-      if (!targetProject) {
-        throw new MangosteenError("not_found", `未找到目标项目: ${targetProjectId}`);
-      }
-
-      const promoted = await promoteGeneralTaskToProject({
-        sourceRoot: sourceTarget.root,
-        sourceTaskId,
-        targetRoot: targetProject.root,
-        title: typeof body.title === "string" ? body.title : undefined,
-        useWorktree: body.useWorktree,
-      });
-
-      const sourceStatus = await finalizeSourcePromotionBestEffort({
-        projectId: targetProject.id,
-        projectName: targetProject.name,
-        targetTaskId: promoted.task.id,
-        targetTaskTitle: promoted.task.title,
-      });
-
-      setActiveHubProject(targetProject.id);
-      ensureWatcherFor(targetProject.root);
-
-      let dispatchResult = null;
-      let dispatchError: string | null = null;
-      if (typeof body.initialPrompt === "string" && body.initialPrompt.trim()) {
-        try {
-          dispatchResult = await executor.dispatchTaskTurn(targetProject.root, promoted.task.id, {
-            text: body.initialPrompt.trim(),
-            mode: "auto",
-            runnerOverride: body.runnerOverride,
-            dispatch: "send",
-          });
-        } catch (err) {
-          dispatchError = err instanceof Error ? err.message : String(err);
-        }
-      }
-
-      const runtime = executor.getRuntimeSignalsForRoot(targetProject.root).get(promoted.task.id);
-      const detail = getTask(targetProject.root, promoted.task.id, { runtime });
-      projectSnapshotCache.delete(targetProject.root);
-      broadcastUi({
-        type: "task.updated",
-        root: targetProject.root,
-        projectId: targetProject.id,
-        taskId: promoted.task.id,
-      });
       broadcastUi({
         type: "hub.updated",
         reason: "task.promoted",
-        projectId: targetProject.id,
+        ...(promoted.nodeId ? { nodeId: promoted.nodeId } : {}),
+        projectId: promoted.projectId,
         at: Date.now(),
       });
 
       return jsonResponse(
         {
-          projectId: targetProject.id,
-          projectName: targetProject.name,
-          detail,
+          projectId: promoted.projectId,
+          projectName: promoted.projectName,
+          detail: promoted.detail,
           copiedPlan: promoted.copiedPlan,
           copiedAttachmentsCount: promoted.copiedAttachmentsCount,
           hasSummary: promoted.hasSummary,
-          sourceClosed: sourceStatus.sourceClosed,
-          ...(sourceStatus.sourceCloseSkippedReason
-            ? { sourceCloseSkippedReason: sourceStatus.sourceCloseSkippedReason }
+          sourceClosed: promoted.sourceClosed,
+          ...(promoted.sourceCloseSkippedReason
+            ? { sourceCloseSkippedReason: promoted.sourceCloseSkippedReason }
             : {}),
-          ...(sourceStatus.sourceUpdateError ? { sourceUpdateError: sourceStatus.sourceUpdateError } : {}),
-          dispatch: dispatchResult,
-          ...(dispatchError ? { dispatchError } : {}),
+          ...(promoted.sourceUpdateError ? { sourceUpdateError: promoted.sourceUpdateError } : {}),
+          dispatch: promoted.dispatch,
+          ...(promoted.dispatchError ? { dispatchError: promoted.dispatchError } : {}),
         },
         201,
       );

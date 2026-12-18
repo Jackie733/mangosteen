@@ -11,6 +11,7 @@ import type {
   PlanCardPayload,
   ProgressCardPayload,
   ProjectsCardPayload,
+  PromoteCardPayload,
   ResultCardPayload,
   StatusCardPayload,
   TasksCardPayload,
@@ -389,6 +390,14 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
   if (!card.isGeneral && card.status !== "closed") {
     actions.push(button("查看 Diff", { action: "open_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
     actions.push(button("去交付", { action: "open_deliver", taskId: card.taskId, projectId: card.projectId }, { type: "default" }));
+  } else if (card.isGeneral) {
+    actions.push(
+      button(
+        "转入项目",
+        { action: "open_promote", taskId: card.taskId, projectId: card.projectId },
+        { type: card.status !== "closed" ? "primary" : "default" },
+      ),
+    );
   }
   if (card.isFocus) {
     actions.push(button("解除当前任务", { action: "end_focus", taskId: card.taskId }, { type: "default" }));
@@ -907,6 +916,11 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
       );
     }
   } else if (isPlan && card.status === "succeeded") {
+    if (card.isGeneral) {
+      actions.push(
+        button("转入项目", { action: "open_promote", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      );
+    }
     actions.push(
       button("退出 Plan", { action: "exit_plan_mode", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
       button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
@@ -918,6 +932,13 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
       button("发起审查", { action: "trigger_review", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
       button("查看 Diff", { action: "open_diff", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
       button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+    );
+  } else if (card.status === "succeeded" && card.isGeneral) {
+    actions.push(
+      button("转入项目", { action: "open_promote", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+      button("查看状态", { action: "open_status", taskId: card.taskId, projectId: card.projectId }, { type: "default" }),
+      button("切换模型", { action: "open_models", scope: "lead", taskId: card.taskId, projectId: card.projectId, spawn: "1" }, { type: "default" }),
+      button("新会话", { action: "new_chat" }, { type: "default" }),
     );
   } else {
     actions.push(
@@ -973,6 +994,10 @@ function buildPlanCard(card: PlanCardPayload): FeishuCardJson {
   if (!card.isGeneral && card.hasPlan) {
     actions.push(
       button("批准并开始实施", { action: "approve_plan", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
+    );
+  } else if (card.isGeneral) {
+    actions.push(
+      button("转入项目", { action: "open_promote", taskId: card.taskId, projectId: card.projectId }, { type: "primary" }),
     );
   }
   if (card.truncated) {
@@ -1395,6 +1420,219 @@ function buildCloseConfirmCard(card: CloseConfirmCardPayload): FeishuCardJson {
   };
 }
 
+const PROMOTE_LIST_MAX_ROWS = 8;
+
+function buildPromoteCard(card: PromoteCardPayload): FeishuCardJson {
+  const sourceSubtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  const elements: Record<string, unknown>[] = [];
+
+  if (card.phase === "select") {
+    const infoLines: string[] = [];
+    if (card.carrySummary && card.carrySummary.length > 0) {
+      infoLines.push(`**将携带内容**：${card.carrySummary.join(" · ")}`);
+    } else {
+      infoLines.push("**将携带内容**：新建空白项目任务并沿用当前标题");
+    }
+    if (card.previousPromotions && card.previousPromotions.length > 0) {
+      const latest = card.previousPromotions[card.previousPromotions.length - 1]!;
+      const countNote =
+        card.previousPromotions.length > 1
+          ? `共 ${card.previousPromotions.length} 次，最近一次为 ${shorten(latest.projectName, 16)}「${shorten(latest.taskTitle, 18)}」`
+          : `${shorten(latest.projectName, 16)}「${shorten(latest.taskTitle, 18)}」`;
+      infoLines.push(`<font color='grey'>此前已转入：${countNote}（再次转入将新建独立任务）</font>`);
+    }
+    if (card.sourceCloseNote) {
+      infoLines.push(`<font color='grey'>${card.sourceCloseNote}</font>`);
+    } else {
+      infoLines.push(
+        `<font color='grey'>${
+          card.closeSource
+            ? "转入后将自动归档原通用会话，并切换当前焦点至新项目任务。"
+            : "转入后将保持原通用会话打开，并切换当前焦点至新项目任务。"
+        }</font>`,
+      );
+    }
+    elements.push(markdown(infoLines.join("\n")));
+    elements.push(hr());
+
+    if (card.projects.length === 0) {
+      elements.push(markdown("当前还没有可转入的项目，请先在 MGS 中添加本地项目或连接远端节点。"));
+    } else if (card.projects.length <= PROMOTE_LIST_MAX_ROWS) {
+      for (const item of card.projects) {
+        const left = `**${shorten(item.name, 22)}**${item.online ? "" : " <font color='grey'>（离线）</font>"}\n<font color='grey'>${item.id}</font>`;
+        elements.push(
+          splitRow(left, [
+            button(
+              item.online ? "转入" : "离线",
+              {
+                action: "promote_to_project",
+                taskId: card.sourceTaskId,
+                projectId: card.sourceProjectId,
+                targetProjectId: item.id,
+                closeSource: card.closeSource ? "true" : "false",
+              },
+              { type: item.online ? "primary" : "default", disabled: !item.online },
+            ),
+          ]),
+        );
+      }
+    } else {
+      const onlineProjects = card.projects.filter((p) => p.online);
+      if (onlineProjects.length === 0) {
+        elements.push(markdown("当前所有项目所在节点均处于离线状态，请待节点上线后再试。"));
+      } else {
+        const offlineCount = card.projects.length - onlineProjects.length;
+        elements.push({
+          tag: "form",
+          name: "promote_form",
+          elements: [
+            markdown("**选择目标项目**"),
+            {
+              tag: "select_static",
+              name: "targetProjectId",
+              placeholder: { tag: "plain_text", content: "请选择要转入的项目" },
+              width: "fill",
+              options: onlineProjects.map((item) => ({
+                text: { tag: "plain_text", content: shorten(item.name, 40) },
+                value: item.id,
+              })),
+            },
+            button(
+              "确认转入",
+              {
+                action: "promote_to_project_form",
+                taskId: card.sourceTaskId,
+                projectId: card.sourceProjectId,
+                closeSource: card.closeSource ? "true" : "false",
+              },
+              { name: "submit_promote_btn", type: "primary", width: "fill", formActionType: "submit" },
+            ),
+          ],
+        });
+        if (offlineCount > 0) {
+          elements.push(markdown(`<font color='grey'>已隐藏 ${offlineCount} 个离线节点项目。</font>`));
+        }
+      }
+    }
+
+    const footerActions: Record<string, unknown>[] = [];
+    if (!card.sourceCloseNote && card.projects.length > 0) {
+      footerActions.push(
+        button(
+          card.closeSource ? "原会话：转入后归档" : "原会话：保持打开",
+          {
+            action: "toggle_promote_close",
+            taskId: card.sourceTaskId,
+            projectId: card.sourceProjectId,
+            closeSource: card.closeSource ? "false" : "true",
+          },
+          { type: "default" },
+        ),
+      );
+    }
+    footerActions.push(
+      button("取消", { action: "promote_cancel", taskId: card.sourceTaskId, projectId: card.sourceProjectId }, { type: "default" }),
+    );
+    if (card.openUrl) footerActions.push(linkButton("在 MGS 打开", card.openUrl));
+    elements.push(hr(), ...buttonRows(footerActions));
+
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: "转入项目" },
+        subtitle: { tag: "plain_text", content: sourceSubtitle },
+        template: "blue",
+      },
+      body: { elements },
+    };
+  }
+
+  if (card.phase === "submitting") {
+    elements.push(markdown(card.statusMessage || "⏳ 正在创建项目任务并迁移上下文…"));
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: "正在转入项目…" },
+        subtitle: {
+          tag: "plain_text",
+          content: card.targetProjectName ? `${shorten(card.targetProjectName, 16)} · ${shorten(card.title, 26)}` : sourceSubtitle,
+        },
+        template: "wathet",
+      },
+      body: { elements },
+    };
+  }
+
+  if (card.phase === "succeeded") {
+    elements.push(markdown(card.statusMessage || "✅ 已转入项目任务，直接发送消息即可继续开发。"));
+    const actions: Record<string, unknown>[] = [];
+    if (card.targetHasPlan && card.targetProjectId && card.targetTaskId) {
+      actions.push(
+        button("批准并开始实施", { action: "approve_plan", taskId: card.targetTaskId, projectId: card.targetProjectId }, { type: "primary" }),
+        button("查看方案", { action: "open_plan", taskId: card.targetTaskId, projectId: card.targetProjectId }, { type: "default" }),
+      );
+    }
+    if (card.targetProjectId && card.targetTaskId) {
+      actions.push(
+        button("查看状态", { action: "open_status", taskId: card.targetTaskId, projectId: card.targetProjectId }, { type: "default" }),
+      );
+    }
+    if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+    if (actions.length > 0) elements.push(hr(), ...buttonRows(actions));
+
+    const targetSubtitle = card.targetProjectName && card.targetTaskTitle
+      ? `${shorten(card.targetProjectName, 14)} · ${shorten(card.targetTaskTitle, 28)}`
+      : sourceSubtitle;
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: "已转入项目" },
+        subtitle: { tag: "plain_text", content: targetSubtitle },
+        template: "green",
+      },
+      body: { elements },
+    };
+  }
+
+  if (card.phase === "failed") {
+    elements.push(markdown(card.statusMessage || "❌ 转入项目失败，请稍后重试。"));
+    const actions: Record<string, unknown>[] = [
+      button(
+        "重新选择项目",
+        { action: "open_promote", taskId: card.sourceTaskId, projectId: card.sourceProjectId, inplace: "1" },
+        { type: "primary" },
+      ),
+    ];
+    if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
+    elements.push(hr(), ...buttonRows(actions));
+    return {
+      schema: "2.0",
+      config: { update_multi: true },
+      header: {
+        title: { tag: "plain_text", content: "转入项目失败" },
+        subtitle: { tag: "plain_text", content: sourceSubtitle },
+        template: "red",
+      },
+      body: { elements },
+    };
+  }
+
+  elements.push(markdown(card.statusMessage || "已取消转入，通用会话保持不变。"));
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: "已取消转入" },
+      subtitle: { tag: "plain_text", content: sourceSubtitle },
+      template: "grey",
+    },
+    body: { elements },
+  };
+}
+
 export function renderFeishuCard(card: ChannelCardPayload): FeishuCardJson {
   switch (card.type) {
     case "tasks":
@@ -1421,5 +1659,7 @@ export function renderFeishuCard(card: ChannelCardPayload): FeishuCardJson {
       return buildDiffCard(card);
     case "close_confirm":
       return buildCloseConfirmCard(card);
+    case "promote":
+      return buildPromoteCard(card);
   }
 }

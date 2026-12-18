@@ -7,6 +7,7 @@ import {
   ensureGeneralWorkspaceInitializedSync,
   initProject,
   listTasks,
+  readTaskPlanMarkdown,
   readTaskState,
   recordTaskChecks,
   recordTaskDelivery,
@@ -2762,4 +2763,415 @@ test("Feishu delivery supports attach branch commit and uses targetWorktreeDirty
 
   controller.stop();
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("router parses /promote and /to commands", () => {
+  expect(parseChannelText("/promote")).toEqual({ type: "promote", target: null, prompt: "" });
+  expect(parseChannelText("/promote project-1")).toEqual({ type: "promote", target: "project-1", prompt: "" });
+  expect(parseChannelText("/promote project-1 按这个方案开始实现")).toEqual({
+    type: "promote",
+    target: "project-1",
+    prompt: "按这个方案开始实现",
+  });
+  expect(parseChannelText("/to 2 先写单测")).toEqual({
+    type: "promote",
+    target: "2",
+    prompt: "先写单测",
+  });
+});
+
+test("general conversation cards expose promote button and Scheme A promote flow works end-to-end", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-channel-promote-"));
+  process.env.MANGOSTEEN_HUB_DIR = dir;
+  const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+  const projectRoot = join(dir, "repo-a");
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot);
+
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  const sent: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const patched: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const dispatches: Array<{ root: string; taskId: string; text: string }> = [];
+  const store = createChannelStore(join(dir, "feishu.json"));
+  const general = { id: "__general__", name: "通用会话", root: generalRoot };
+  const project = { id: "proj-a", name: "工作台", root: projectRoot };
+
+  const controller = createChannelController({
+    general,
+    projects: () => [project],
+    store,
+    executor: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async dispatchTaskTurn(base, taskId, { text }) {
+        dispatches.push({ root: base, taskId, text });
+        const runId = `run-${dispatches.length}`;
+        await appendTaskMessage(base, taskId, { role: "assistant", text: `完成：${text}`, runId });
+        listeners.forEach((l) => l({ type: "run.ended", root: base, taskId, run: { id: runId, status: "succeeded", action: "turn" } }));
+        return { kind: "dispatched", runId };
+      },
+      getRuntimeSignalsForRoot: () => new Map(),
+      async cancelTaskRun() {
+        return true;
+      },
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    async send(msg) {
+      const id = `msg-${sent.length + 1}`;
+      sent.push({ id, msg });
+      return id;
+    },
+    async updateMessage(messageId, msg) {
+      patched.push({ id: messageId, msg });
+      return true;
+    },
+    onTaskUpdated() {},
+  });
+
+  try {
+    // 1. Start a general conversation -> result card exposes 「转入项目」 button
+    await controller.accept({ messageId: "p-1", text: "帮我设计缓存淘汰方案" });
+    await Bun.sleep(25);
+    const generalTaskId = store.state.focus!.taskId;
+    const resultEntry = sent.find((item) => item.msg.card?.type === "result");
+    expect(resultEntry?.msg.card?.type).toBe("result");
+    if (resultEntry?.msg.card?.type === "result") {
+      expect(resultEntry.msg.card.isGeneral).toBe(true);
+      const resultJson = JSON.stringify(renderFeishuCard(resultEntry.msg.card));
+      expect(resultJson).toContain('"action":"open_promote"');
+      expect(resultJson).toContain("转入项目");
+    }
+
+    // Save a plan.md on the general task -> /status and /plan show 「转入项目」
+    await saveTaskPlan(generalRoot, generalTaskId, "# 缓存方案\n\n使用 LRU 缓存。");
+    await controller.accept({ messageId: "p-2", text: "/status" });
+    const statusCard = sent.at(-1)!.msg.card;
+    expect(statusCard?.type).toBe("status");
+    if (statusCard?.type === "status") {
+      const statusJson = JSON.stringify(renderFeishuCard(statusCard));
+      expect(statusJson).toContain('"action":"open_promote"');
+      expect(statusJson).not.toContain('"action":"open_deliver"');
+    }
+
+    await controller.accept({ messageId: "p-3", text: "/plan show" });
+    const planCard = sent.at(-1)!.msg.card;
+    expect(planCard?.type).toBe("plan");
+    if (planCard?.type === "plan") {
+      const planJson = JSON.stringify(renderFeishuCard(planCard));
+      expect(planJson).toContain('"action":"open_promote"');
+      expect(planJson).not.toContain('"action":"approve_plan"');
+    }
+
+    // 2. Click 「转入项目」 button -> opens Scheme A selection card with project rows & carryover summary
+    const openRes = await controller.handleCardAction({
+      action: "open_promote",
+      taskId: generalTaskId,
+      projectId: "__general__",
+    });
+    expect(openRes.toast.type).toBe("info");
+    await Bun.sleep(25);
+    const promoteEntry = sent.at(-1)!;
+    expect(promoteEntry.msg.card?.type).toBe("promote");
+    if (promoteEntry.msg.card?.type === "promote") {
+      expect(promoteEntry.msg.card.phase).toBe("select");
+      expect(promoteEntry.msg.card.closeSource).toBe(true);
+      expect(promoteEntry.msg.card.carrySummary).toContain("方案文档 plan.md");
+      expect(promoteEntry.msg.card.carrySummary).toContain("讨论交接摘要");
+      const selectJson = JSON.stringify(renderFeishuCard(promoteEntry.msg.card));
+      expect(selectJson).toContain('"action":"promote_to_project"');
+      expect(selectJson).toContain('"targetProjectId":"proj-a"');
+      expect(selectJson).toContain("原会话：转入后归档");
+    }
+
+    // 3. Toggle archive preference in place
+    const toggledOff = await controller.handleCardAction({
+      action: "toggle_promote_close",
+      taskId: generalTaskId,
+      projectId: "__general__",
+      closeSource: "false",
+    });
+    expect(toggledOff.card?.type).toBe("promote");
+    if (toggledOff.card?.type === "promote") {
+      expect(toggledOff.card.closeSource).toBe(false);
+    }
+
+    // 4. Click 「转入」 button -> immediately shows submitting card, then patches to succeeded & switches focus
+    const submitRes = await controller.handleCardAction(
+      {
+        action: "promote_to_project",
+        taskId: generalTaskId,
+        projectId: "__general__",
+        targetProjectId: "proj-a",
+        closeSource: "true",
+      },
+      { messageId: promoteEntry.id },
+    );
+    expect(submitRes.card?.type).toBe("promote");
+    if (submitRes.card?.type === "promote") {
+      expect(submitRes.card.phase).toBe("submitting");
+    }
+
+    // Wait for async promote + in-place patch of the promote card
+    const deadline = Date.now() + 3000;
+    while (
+      !patched.some((item) => item.id === promoteEntry.id && item.msg.card?.type === "promote") &&
+      Date.now() < deadline
+    ) {
+      await Bun.sleep(10);
+    }
+    const promotePatch = patched.find((item) => item.id === promoteEntry.id && item.msg.card?.type === "promote");
+    expect(promotePatch).toBeDefined();
+
+    const patchedCard = promotePatch!.msg.card;
+    expect(patchedCard?.type).toBe("promote");
+    if (patchedCard?.type === "promote") {
+      expect(patchedCard.phase).toBe("succeeded");
+      expect(patchedCard.targetProjectId).toBe("proj-a");
+      expect(patchedCard.targetHasPlan).toBe(true);
+      const okJson = JSON.stringify(renderFeishuCard(patchedCard));
+      expect(okJson).toContain('"action":"approve_plan"');
+      expect(okJson).toContain('"action":"open_plan"');
+    }
+
+    // Focus switched to new project task & card message id re-bound to target task
+    const newFocus = store.state.focus!;
+    expect(newFocus.root).toBe(projectRoot);
+    expect(newFocus.taskId).not.toBe(generalTaskId);
+    expect(store.lookupMessage(promoteEntry.id)?.taskId).toBe(newFocus.taskId);
+    expect(store.lookupMessage(promoteEntry.id)?.root).toBe(projectRoot);
+
+    // Target task inherited plan.md and compactedSummary; source general task is closed with promotedTo
+    expect(readTaskPlanMarkdown(projectRoot, newFocus.taskId)).toContain("使用 LRU 缓存");
+    const targetState = readTaskState(projectRoot, newFocus.taskId);
+    expect(targetState.compactedSummary).toContain("Inherited from general conversation");
+    const sourceState = readTaskState(generalRoot, generalTaskId);
+    expect(sourceState.status).toBe("closed");
+    expect(sourceState.promotedTo?.[0]?.projectId).toBe("proj-a");
+    expect(sourceState.promotedTo?.[0]?.taskId).toBe(newFocus.taskId);
+
+    // Subsequent plain message continues in the new project task seamlessly
+    await controller.accept({ messageId: "p-4", text: "开始写代码" });
+    await Bun.sleep(25);
+    expect(dispatches.at(-1)).toEqual({ root: projectRoot, taskId: newFocus.taskId, text: "开始写代码" });
+
+    // Running /promote on a project task explains it already belongs to a project
+    await controller.accept({ messageId: "p-5", text: "/promote" });
+    expect(sent.at(-1)!.msg.text).toContain("已属于项目");
+  } finally {
+    controller.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/promote <project> <prompt> promotes directly and dispatches initial prompt, and >8 projects falls back to select_static form", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-channel-promote-cmd-"));
+  process.env.MANGOSTEEN_HUB_DIR = dir;
+  const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+  const projectRoot = join(dir, "repo-b");
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot);
+
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  const sent: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const dispatches: Array<{ root: string; taskId: string; text: string }> = [];
+  const store = createChannelStore(join(dir, "feishu.json"));
+  const general = { id: "__general__", name: "通用会话", root: generalRoot };
+  const project = { id: "proj-b", name: "后端服务", root: projectRoot };
+
+  const controller = createChannelController({
+    general,
+    projects: () => [project],
+    store,
+    executor: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async dispatchTaskTurn(base, taskId, { text }) {
+        dispatches.push({ root: base, taskId, text });
+        const runId = `run-${dispatches.length}`;
+        await appendTaskMessage(base, taskId, { role: "assistant", text: `完成：${text}`, runId });
+        listeners.forEach((l) => l({ type: "run.ended", root: base, taskId, run: { id: runId, status: "succeeded", action: "turn" } }));
+        return { kind: "dispatched", runId };
+      },
+      getRuntimeSignalsForRoot: () => new Map(),
+      async cancelTaskRun() {
+        return true;
+      },
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    async send(msg) {
+      const id = `msg-${sent.length + 1}`;
+      sent.push({ id, msg });
+      return id;
+    },
+    onTaskUpdated() {},
+  });
+
+  try {
+    await controller.accept({ messageId: "pc-1", text: "先讨论一下限流策略" });
+    await Bun.sleep(25);
+    const generalTaskId = store.state.focus!.taskId;
+
+    // Direct slash command with target name and initial prompt
+    await controller.accept({ messageId: "pc-2", text: "/promote 后端服务 按讨论结果实现令牌桶" });
+    await Bun.sleep(30);
+
+    const newFocus = store.state.focus!;
+    expect(newFocus.root).toBe(projectRoot);
+    expect(newFocus.taskId).not.toBe(generalTaskId);
+    const okCard = sent.find((s) => s.msg.card?.type === "promote" && s.msg.card.phase === "succeeded");
+    expect(okCard).toBeDefined();
+    expect(dispatches.at(-1)).toEqual({
+      root: projectRoot,
+      taskId: newFocus.taskId,
+      text: "按讨论结果实现令牌桶",
+    });
+
+    // Render >8 projects fallback card (select_static form)
+    const manyProjectsCard = renderFeishuCard({
+      type: "promote",
+      sourceProjectId: "__general__",
+      sourceTaskId: generalTaskId,
+      workspaceName: "通用会话",
+      title: "限流讨论",
+      phase: "select",
+      closeSource: true,
+      projects: Array.from({ length: 10 }, (_, idx) => ({
+        index: idx + 1,
+        id: `p-${idx + 1}`,
+        name: `项目 ${idx + 1}`,
+        online: idx !== 9,
+      })),
+    });
+    const manyJson = JSON.stringify(manyProjectsCard);
+    expect(manyJson).toContain('"tag":"select_static"');
+    expect(manyJson).toContain('"action":"promote_to_project_form"');
+    expect(manyJson).toContain("已隐藏 1 个离线节点项目");
+    expect(manyJson).not.toContain('"value":"p-10"');
+
+    // Submitting form without selecting a project warns instead of failing
+    const missingSelection = await controller.handleCardAction(
+      { action: "promote_to_project_form", taskId: generalTaskId, projectId: "__general__" },
+      { formValue: {} },
+    );
+    expect(missingSelection.toast.type).toBe("warning");
+
+    // Cancel action updates card to cancelled phase
+    const cancelled = await controller.handleCardAction({
+      action: "promote_cancel",
+      taskId: generalTaskId,
+      projectId: "__general__",
+    });
+    expect(cancelled.card?.type).toBe("promote");
+    if (cancelled.card?.type === "promote") {
+      expect(cancelled.card.phase).toBe("cancelled");
+    }
+  } finally {
+    controller.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/promote forwards inbound image resources using original Feishu messageId for both text+image and image-only turns", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-channel-promote-img-"));
+  process.env.MANGOSTEEN_HUB_DIR = dir;
+  const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+  const projectRoot = join(dir, "repo-ui");
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot);
+
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  const sent: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const downloads: Array<{ messageId: string; key: string; type: string }> = [];
+  const dispatches: Array<{ root: string; taskId: string; text: string; attachmentCount: number }> = [];
+  const store = createChannelStore(join(dir, "feishu.json"));
+  const general = { id: "__general__", name: "通用会话", root: generalRoot };
+  const project = { id: "proj-ui", name: "前端界面", root: projectRoot };
+
+  const controller = createChannelController({
+    general,
+    projects: () => [project],
+    store,
+    executor: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async dispatchTaskTurn(base, taskId, { text, attachments }) {
+        dispatches.push({ root: base, taskId, text, attachmentCount: attachments?.length ?? 0 });
+        const runId = `run-${dispatches.length}`;
+        await appendTaskMessage(base, taskId, { role: "assistant", text: `完成：${text}`, runId });
+        listeners.forEach((l) => l({ type: "run.ended", root: base, taskId, run: { id: runId, status: "succeeded", action: "turn" } }));
+        return { kind: "dispatched", runId };
+      },
+      getRuntimeSignalsForRoot: () => new Map(),
+      async cancelTaskRun() {
+        return true;
+      },
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    async send(msg) {
+      const id = `msg-${sent.length + 1}`;
+      sent.push({ id, msg });
+      return id;
+    },
+    async downloadResource(messageId, resource) {
+      downloads.push({ messageId, key: resource.key, type: resource.type });
+      return TINY_PNG;
+    },
+    onTaskUpdated() {},
+  });
+
+  try {
+    // Case 1: /promote <project> <text> + image attachment
+    await controller.accept({ messageId: "om_gen_1", text: "聊聊登录页样式" });
+    await Bun.sleep(25);
+    await controller.accept({
+      messageId: "om_promote_text_img",
+      text: "/promote proj-ui 按图修改界面",
+      resources: [{ type: "image", key: "img_ref_1" }],
+    });
+    await Bun.sleep(30);
+
+    const focus1 = store.state.focus!;
+    expect(focus1.root).toBe(projectRoot);
+    expect(downloads).toEqual([{ messageId: "om_promote_text_img", key: "img_ref_1", type: "image" }]);
+    expect(dispatches.at(-1)).toEqual({
+      root: projectRoot,
+      taskId: focus1.taskId,
+      text: "按图修改界面",
+      attachmentCount: 1,
+    });
+
+    // Case 2: /promote <project> with image only (no extra prompt text)
+    await controller.accept({ messageId: "om_new_gen", text: "/new" });
+    await controller.accept({ messageId: "om_gen_2", text: "再讨论一个图标改版" });
+    await Bun.sleep(25);
+    await controller.accept({
+      messageId: "om_promote_img_only",
+      text: "/promote proj-ui",
+      resources: [{ type: "image", key: "img_ref_2" }],
+    });
+    await Bun.sleep(30);
+
+    const focus2 = store.state.focus!;
+    expect(focus2.root).toBe(projectRoot);
+    expect(focus2.taskId).not.toBe(focus1.taskId);
+    expect(downloads.at(-1)).toEqual({ messageId: "om_promote_img_only", key: "img_ref_2", type: "image" });
+    expect(dispatches.at(-1)).toEqual({
+      root: projectRoot,
+      taskId: focus2.taskId,
+      text: "请查看图片附件并回复",
+      attachmentCount: 1,
+    });
+  } finally {
+    controller.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

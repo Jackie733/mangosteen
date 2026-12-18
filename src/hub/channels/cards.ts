@@ -257,6 +257,42 @@ export interface CloseConfirmCardPayload {
   openUrl?: string;
 }
 
+export interface PromoteCardProjectItem {
+  index: number;
+  id: string;
+  name: string;
+  online: boolean;
+}
+
+export interface PromoteCardPreviousItem {
+  projectId: string;
+  projectName: string;
+  taskId: string;
+  taskTitle: string;
+}
+
+export interface PromoteCardPayload {
+  type: "promote";
+  sourceProjectId: string;
+  sourceTaskId: string;
+  workspaceName: string;
+  title: string;
+  index?: number;
+  phase: "select" | "submitting" | "succeeded" | "failed" | "cancelled";
+  closeSource: boolean;
+  sourceCloseNote?: string;
+  carrySummary?: string[];
+  previousPromotions?: PromoteCardPreviousItem[];
+  projects: PromoteCardProjectItem[];
+  targetProjectId?: string;
+  targetProjectName?: string;
+  targetTaskId?: string;
+  targetTaskTitle?: string;
+  targetHasPlan?: boolean;
+  statusMessage?: string;
+  openUrl?: string;
+}
+
 export type ChannelCardPayload =
   | TasksCardPayload
   | ProjectsCardPayload
@@ -269,7 +305,8 @@ export type ChannelCardPayload =
   | DeliverCardPayload
   | ProgressCardPayload
   | DiffCardPayload
-  | CloseConfirmCardPayload;
+  | CloseConfirmCardPayload
+  | PromoteCardPayload;
 
 export interface ChannelOutboundMessage {
   /** Plain-text representation used as fallback and by non-card transports. */
