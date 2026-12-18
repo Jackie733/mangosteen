@@ -9,7 +9,7 @@ export function BrandMark({ className = "size-5" }: { className?: string }) {
       aria-hidden="true"
     >
       <circle cx="256" cy="256" r="234" fill="var(--token-accent)" />
-      <g fill="var(--token-canvas)">
+      <g fill="#FFFFFF">
         <path d={ARIL_PATH} />
         <path d={ARIL_PATH} transform="rotate(60 256 256)" />
         <path d={ARIL_PATH} transform="rotate(120 256 256)" />
