@@ -2566,10 +2566,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
         if (!ref || !ws || !state) return { toast: { type: "error", content: "找不到该任务" } };
         if (ws.online === false) return { toast: { type: "warning", content: offlineMessage(ws) } };
         if (state.status === "closed") return { toast: { type: "warning", content: "该任务已关闭" } };
+        const allFindings = state.latestReview?.findings ?? [];
+        const findings = allFindings.filter((f) => f.disposition !== "waived");
+        if (allFindings.length > 0 && findings.length === 0) {
+          return { toast: { type: "info", content: "当前审查问题均已忽略，无需修复" } };
+        }
         if (state.mode !== "auto") {
           await setModeOnTask(ws, ref, "auto");
         }
-        const findings = state.latestReview?.findings ?? [];
         const prompt = formatReviewFixPrompt(findings) || "请修复最新代码审查中指出的问题。";
         void dispatch(ref, prompt, `fix-review:${ref.taskId}:${Date.now()}`, {
           mode: "auto",

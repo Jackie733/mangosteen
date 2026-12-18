@@ -12,6 +12,7 @@ import {
   recordTaskDelivery,
   recordTaskReview,
   saveTaskPlan,
+  updateReviewFindingDisposition,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
 import { MangosteenError } from "../../src/core/errors.ts";
@@ -1219,6 +1220,18 @@ test("review results render full sanitized reviewer markdown, support dual model
   expect(f.dispatches.at(-1)?.runnerOverride?.harness).toBe("agy");
   expect(f.dispatches.at(-1)?.text).toContain("[F-1]");
   expect(f.dispatches.at(-1)?.text).toContain("跨标签页同步延迟");
+
+  // When all structured findings are waived, fix_review returns early without switching mode or dispatching.
+  await updateTaskMeta(f.projectRoot, taskId, { mode: "plan" });
+  await updateReviewFindingDisposition(f.projectRoot, taskId, {
+    findingId: "F-1",
+    disposition: "waived",
+  });
+  const dispatchCountBeforeWaivedFix = f.dispatches.length;
+  const waivedFixRes = await f.controller.handleCardAction({ action: "fix_review", taskId, projectId: "project-1" });
+  expect(waivedFixRes.toast?.content).toContain("均已忽略");
+  expect(readTaskState(f.projectRoot, taskId).mode).toBe("plan");
+  expect(f.dispatches.length).toBe(dispatchCountBeforeWaivedFix);
 });
 
 test("sticky /plan mode preserves read-only plan turns, renders PlanCard with chunked reading, and transitions to auto via approve_plan / /go / /auto", async () => {

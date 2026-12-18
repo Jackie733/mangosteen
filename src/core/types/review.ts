@@ -6,6 +6,10 @@ export const REVIEW_FINDING_SEVERITIES = ["high", "medium", "low"] as const;
 
 export type ReviewFindingSeverity = (typeof REVIEW_FINDING_SEVERITIES)[number];
 
+export const REVIEW_FINDING_DISPOSITIONS = ["open", "waived"] as const;
+
+export type ReviewFindingDisposition = (typeof REVIEW_FINDING_DISPOSITIONS)[number];
+
 export const REVIEW_CHECK_STATUSES = ["passed", "failed", "skipped"] as const;
 
 export type ReviewCheckStatus = (typeof REVIEW_CHECK_STATUSES)[number];
@@ -24,6 +28,10 @@ export interface ReviewFinding {
   detail?: string;
   files?: string[];
   suggestion?: string;
+  /** Optional triage disposition set by the user (omitted means "open"). */
+  disposition?: ReviewFindingDisposition;
+  waivedReason?: string;
+  waivedAt?: number;
 }
 
 export interface ReviewReport {

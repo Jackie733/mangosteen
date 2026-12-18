@@ -37,6 +37,8 @@ import {
   type ProjectWorktreeConfig,
   type ProviderSessionCursor,
   type QueuedTurn,
+  type ReviewFinding,
+  type ReviewFindingDisposition,
   type ReviewReport,
   type SlashCommandKind,
   type TaskChecksSnapshot,
@@ -78,6 +80,7 @@ import {
   assertTaskId,
   deriveTitleFromPrompt,
   normalizeTitle,
+  sanitizeOutput,
 } from "./validate.ts";
 
 export interface RuntimeTaskSignals {
@@ -989,6 +992,145 @@ export async function recordTaskReview(
       latestReview: report,
     },
   }));
+}
+
+function applyFindingDisposition(
+  findings: readonly ReviewFinding[] | undefined,
+  input: {
+    findingId: string;
+    findingIndex?: number;
+    disposition: ReviewFindingDisposition;
+    reason?: string;
+    now: number;
+  },
+): { updated: ReviewFinding[]; changed: boolean } {
+  if (!findings || findings.length === 0) return { updated: [], changed: false };
+  let idx = -1;
+  if (
+    typeof input.findingIndex === "number" &&
+    Number.isInteger(input.findingIndex) &&
+    input.findingIndex >= 0 &&
+    input.findingIndex < findings.length &&
+    findings[input.findingIndex]?.id === input.findingId
+  ) {
+    idx = input.findingIndex;
+  } else {
+    idx = findings.findIndex((f) => f.id === input.findingId);
+  }
+  if (idx === -1) return { updated: [...findings], changed: false };
+
+  const target = findings[idx]!;
+  const nextFindings = [...findings];
+  if (input.disposition === "waived") {
+    const cleanReason = input.reason?.trim() ? sanitizeOutput(input.reason.trim(), 400).text : undefined;
+    nextFindings[idx] = {
+      ...target,
+      disposition: "waived",
+      waivedAt: input.now,
+      ...(cleanReason ? { waivedReason: cleanReason } : {}),
+    };
+  } else {
+    const { disposition: _d, waivedReason: _r, waivedAt: _a, ...rest } = target;
+    nextFindings[idx] = rest;
+  }
+  return { updated: nextFindings, changed: true };
+}
+
+export async function updateReviewFindingDisposition(
+  root: string,
+  taskId: string,
+  input: {
+    messageId?: string;
+    reviewId?: string;
+    findingId: string;
+    findingIndex?: number;
+    disposition: ReviewFindingDisposition;
+    reason?: string;
+  },
+): Promise<TaskState> {
+  const findingId = input.findingId.trim();
+  if (!findingId) {
+    throw new MangosteenError("invalid_input", "缺少审查问题 ID");
+  }
+  if (input.disposition !== "open" && input.disposition !== "waived") {
+    throw new MangosteenError("invalid_input", "无效的审查问题处置状态");
+  }
+
+  return mutateTask(root, taskId, undefined, (current, now) => {
+    const requestedMessageId = input.messageId?.trim() || undefined;
+    const requestedReviewId = input.reviewId?.trim() || undefined;
+
+    let targetReviewId: string | undefined;
+    if (requestedMessageId) {
+      const matchedMsg = current.messages.find((m) => m.id === requestedMessageId);
+      if (!matchedMsg || matchedMsg.role !== "reviewer" || !matchedMsg.reviewReport) {
+        throw new MangosteenError("not_found", `未找到对应的审查消息：${requestedMessageId}`);
+      }
+      if (requestedReviewId && matchedMsg.reviewReport.id !== requestedReviewId) {
+        throw new MangosteenError("invalid_input", "messageId 与 reviewId 指向不同的审查报告");
+      }
+      targetReviewId = matchedMsg.reviewReport.id;
+    } else if (requestedReviewId) {
+      targetReviewId = requestedReviewId;
+    } else if (current.latestReview) {
+      targetReviewId = current.latestReview.id;
+    } else {
+      throw new MangosteenError("not_found", "任务尚无审查报告");
+    }
+
+    let matchedAny = false;
+    const nextMessages = current.messages.map((msg) => {
+      if (msg.role !== "reviewer" || !msg.reviewReport) return msg;
+      if (msg.reviewReport.id !== targetReviewId) return msg;
+
+      const applied = applyFindingDisposition(msg.reviewReport.findings, {
+        findingId,
+        findingIndex: input.findingIndex,
+        disposition: input.disposition,
+        reason: input.reason,
+        now,
+      });
+      if (!applied.changed) return msg;
+      matchedAny = true;
+      return {
+        ...msg,
+        reviewReport: {
+          ...msg.reviewReport,
+          findings: applied.updated,
+        },
+      };
+    });
+
+    let nextLatestReview = current.latestReview;
+    if (nextLatestReview && nextLatestReview.id === targetReviewId) {
+      const applied = applyFindingDisposition(nextLatestReview.findings, {
+        findingId,
+        findingIndex: input.findingIndex,
+        disposition: input.disposition,
+        reason: input.reason,
+        now,
+      });
+      if (applied.changed) {
+        matchedAny = true;
+        nextLatestReview = {
+          ...nextLatestReview,
+          findings: applied.updated,
+        };
+      }
+    }
+
+    if (!matchedAny) {
+      throw new MangosteenError("not_found", `未找到审查问题：${findingId}`);
+    }
+
+    return {
+      state: {
+        ...current,
+        messages: nextMessages,
+        latestReview: nextLatestReview,
+      },
+    };
+  });
 }
 
 export async function recordTaskDelivery(

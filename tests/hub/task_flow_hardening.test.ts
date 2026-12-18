@@ -10,14 +10,17 @@ import {
   createTask,
   createTaskWorktree,
   ensureTaskWorktreeMounted,
+  formatReviewFixPrompt,
   getTask,
   getTaskDiff,
   initProject,
   mergeTaskToMain,
+  readTaskState,
   recordTaskDelivery,
   recordTaskReview,
   runTaskChecks,
   taskHandoffPath,
+  updateReviewFindingDisposition,
 } from "../../src/core/engine.ts";
 import { buildLivingHandoffMarkdown, recencyWeightedAllocations } from "../../src/hub/context_brief.ts";
 import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
@@ -1345,5 +1348,251 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(legacyResumed.prompt).toContain("[Language]");
     expect(legacyResumed.prompt).toContain("Respond in English.");
     expect(legacyResumed.prompt).toContain("continue please");
+  });
+
+  test("re-review prompt uses incremental diff, respects waived findings, and excludes batch fix prompts from recent_requests", async () => {
+    const repo = makeTempGitRepo("mgs-rereview-conv-");
+    await initProject(repo, { name: "ReviewConvergence" });
+    const created = await createTask(repo, {
+      title: "Add safe archive toggle",
+      initialPrompt: "转入项目后默认关闭原会话",
+    });
+    await appendTaskMessage(repo, created.id, {
+      role: "user",
+      text: "非目标：本地工作台不需要分布式两阶段提交，失败提示手动关闭即可",
+    });
+
+    const report = {
+      id: "rev-round-1",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      verdict: "concern" as const,
+      summary: "两项问题待确认",
+      markdown: "审查意见正文",
+      findings: [
+        {
+          id: "F-1",
+          severity: "high" as const,
+          title: "排队指令在归档时被清空",
+          files: ["src/core/task_engine.ts"],
+        },
+        {
+          id: "F-2",
+          severity: "medium" as const,
+          title: "双标签页同时写入会互相覆盖",
+          files: ["src/web/stores/uiStore.ts"],
+        },
+      ],
+      reviewedCodeTreeHash: "hash-1",
+      reviewedCommit: "abcdef1234567890abcdef1234567890abcdef12",
+      reviewedAt: Date.now(),
+    };
+    await recordTaskReview(repo, created.id, report);
+    const { message: reviewMsg } = await appendTaskMessage(repo, created.id, {
+      role: "reviewer",
+      text: report.markdown,
+      reviewReport: report,
+    });
+    // Waive F-2 and verify persistence across both reviewer message and latestReview
+    await updateReviewFindingDisposition(repo, created.id, {
+      messageId: reviewMsg.id,
+      findingId: "F-2",
+      findingIndex: 1,
+      disposition: "waived",
+      reason: "单机低概率边界，接受风险",
+    });
+    // Simulate clicking "Fix F-1" batch prompt (should be filtered out of recent_requests on re-review)
+    await appendTaskMessage(repo, created.id, {
+      role: "user",
+      text: formatReviewFixPrompt([report.findings[0]!]),
+    });
+
+    const reloaded = readTaskState(repo, created.id);
+    expect(reloaded.latestReview?.findings?.[1]?.disposition).toBe("waived");
+    expect(reloaded.messages.find((m) => m.id === reviewMsg.id)?.reviewReport?.findings?.[1]?.disposition).toBe("waived");
+
+    const built = buildReviewPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: reloaded,
+      diffText: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+      changedFiles: ["src/a.ts"],
+      baselineHead: "0000000000000000000000000000000000000000",
+      codeTreeHash: "hash-2",
+      incrementalDiffText: "diff --git a/src/core/task_engine.ts b/src/core/task_engine.ts\n--- a/src/core/task_engine.ts\n+++ b/src/core/task_engine.ts\n@@ -1 +1 @@\n-a\n+b\n",
+      incrementalFiles: ["src/core/task_engine.ts"],
+      previousReviewedCommit: report.reviewedCommit,
+    });
+
+    expect(built.prompt).toContain("Re-review Round #2");
+    expect(built.prompt).toContain("Re-review convergence rule");
+    expect(built.prompt).toContain("Severity & verdict calibration");
+    expect(built.prompt).toContain("### Previous Open Findings to Recheck");
+    expect(built.prompt).toContain("[high] [F-1] 排队指令在归档时被清空");
+    expect(built.prompt).toContain("### Explicitly Waived Findings (Accepted Risk — Do NOT Re-raise)");
+    expect(built.prompt).toContain("[medium] [F-2] 双标签页同时写入会互相覆盖 — 单机低概率边界，接受风险");
+    expect(built.prompt).toContain("### Incremental Diff Since Last Review (since `abcdef123`)");
+    expect(built.prompt).toContain("### Cumulative Worktree Diff (Background Context)");
+    // Genuine user clarification is preserved, while auto-generated review-fix prompt is excluded from recent_requests
+    expect(built.prompt).toContain("非目标：本地工作台不需要分布式两阶段提交");
+    expect(built.prompt).not.toContain("请修复审查中指出的问题 [F-1]");
+
+    // #4: mismatched messageId/reviewId is rejected, while findingId-only updates BOTH message card and latestReview.
+    await expect(
+      updateReviewFindingDisposition(repo, created.id, {
+        messageId: reviewMsg.id,
+        reviewId: "rev-other",
+        findingId: "F-2",
+        disposition: "open",
+      }),
+    ).rejects.toThrow(/指向不同的审查报告/);
+    await updateReviewFindingDisposition(repo, created.id, {
+      findingId: "F-2",
+      disposition: "open",
+    });
+    const afterRestore = readTaskState(repo, created.id);
+    expect(afterRestore.latestReview?.findings?.[1]?.disposition).toBeUndefined();
+    expect(afterRestore.messages.find((m) => m.id === reviewMsg.id)?.reviewReport?.findings?.[1]?.disposition).toBeUndefined();
+
+    // #6 & #8: a newer open finding overrides an earlier waiver of the same key, and incrementalDiffTruncated emits guidance.
+    await updateReviewFindingDisposition(repo, created.id, {
+      messageId: reviewMsg.id,
+      findingId: "F-2",
+      disposition: "waived",
+    });
+    const round2Report = {
+      ...report,
+      id: "rev-round-2",
+      findings: [
+        {
+          id: "F-2",
+          severity: "medium" as const,
+          title: "双标签页同时写入会互相覆盖",
+          files: ["src/web/stores/uiStore.ts"],
+        },
+      ],
+    };
+    await recordTaskReview(repo, created.id, round2Report);
+    await appendTaskMessage(repo, created.id, {
+      role: "reviewer",
+      text: "Round 2",
+      reviewReport: round2Report,
+    });
+    const builtRound3 = buildReviewPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: readTaskState(repo, created.id),
+      diffText: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-old\n+new\n",
+      changedFiles: ["src/a.ts"],
+      baselineHead: "0000000000000000000000000000000000000000",
+      codeTreeHash: "hash-3",
+      incrementalDiffText: "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-x\n+y\n",
+      incrementalFiles: ["src/a.ts"],
+      incrementalDiffTruncated: true,
+      previousReviewedCommit: report.reviewedCommit,
+    });
+    expect(builtRound3.prompt).toContain("### Previous Open Findings to Recheck");
+    expect(builtRound3.prompt).toContain("[F-2] 双标签页同时写入会互相覆盖");
+    expect(builtRound3.prompt).not.toContain("### Explicitly Waived Findings");
+    expect(builtRound3.prompt).toContain(`git diff ${report.reviewedCommit} -- <path>`);
+    expect(builtRound3.truncatedSections).toContain("incremental_diff");
+  });
+
+  test("dirty review omits reviewedCommit and upstream merge falls back to cumulative task-scoped diff", async () => {
+    const repo = makeTempGitRepo("mgs-inc-diff-guards-");
+    await initProject(repo, { name: "IncDiffGuards" });
+    const created = await createTask(repo, { title: "Guard incremental review diff" });
+    const wt = await createTaskWorktree(repo, created.id);
+    const wtPath = wt.path!;
+
+    const reviewPrompts: string[] = [];
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-review", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
+      attach: (_child, options) => {
+        reviewPrompts.push(options.prompt);
+        const reply = [
+          "审查发现一项问题。",
+          "```mangosteen-review",
+          JSON.stringify({
+            verdict: "concern",
+            summary: "1 finding",
+            findings: [{ id: "F-1", severity: "medium", title: "Need check" }],
+          }),
+          "```",
+        ].join("\n");
+        return {
+          driverId: "headless_cli",
+          capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
+          done: (async () => {
+            options.onReplyText(reply);
+            return { exitCode: 0 };
+          })(),
+          cancel: () => {},
+          steer: async () => ({ accepted: false, mode: "none" as const }),
+          flush: () => {},
+          readReplyTail: () => reply,
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+    const waitIdle = async () => {
+      const deadline = Date.now() + 5_000;
+      while (executor.isTaskBusy(repo, created.id) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+
+    // #1: Uncommitted dirty edit during review -> reviewedCommit must be omitted so re-review falls back cleanly.
+    fs.writeFileSync(path.join(wtPath, "dirty.ts"), "export const dirty = 1;\n", "utf8");
+    await executor.dispatchTaskTurn(repo, created.id, {
+      text: "/review",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitIdle();
+    expect(readTaskState(repo, created.id).latestReview?.reviewedCommit).toBeUndefined();
+
+    // Commit task edit cleanly -> review records exact reviewedCommit.
+    await commitTaskWipCheckpoint(repo, created.id, "turn");
+    await executor.dispatchTaskTurn(repo, created.id, {
+      text: "/review",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitIdle();
+    expect(readTaskState(repo, created.id).latestReview?.reviewedCommit).toBeTruthy();
+
+    // Normal task follow-up commit -> re-review includes Incremental Diff Since Last Review.
+    fs.writeFileSync(path.join(wtPath, "dirty.ts"), "export const dirty = 2;\n", "utf8");
+    await commitTaskWipCheckpoint(repo, created.id, "turn");
+    await executor.dispatchTaskTurn(repo, created.id, {
+      text: "/review",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitIdle();
+    expect(reviewPrompts.at(-1)).toContain("### Incremental Diff Since Last Review");
+    expect(reviewPrompts.at(-1)).toContain("dirty.ts");
+
+    // #3: Advance main with an upstream-only commit and merge main into the worktree ->
+    // re-review must NOT emit an incremental diff containing upstream-only files.
+    fs.writeFileSync(path.join(repo, "upstream_only.ts"), "export const upstreamOnly = true;\n", "utf8");
+    execFileSync("git", ["add", "upstream_only.ts"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "upstream change"], { cwd: repo, stdio: "ignore" });
+    execFileSync("git", ["merge", "--no-edit", "main"], { cwd: wtPath, stdio: "ignore" });
+    await executor.dispatchTaskTurn(repo, created.id, {
+      text: "/review",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitIdle();
+    expect(reviewPrompts.at(-1)).not.toContain("### Incremental Diff Since Last Review");
+    expect(reviewPrompts.at(-1)).not.toContain("upstream_only.ts");
   });
 });

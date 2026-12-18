@@ -1,6 +1,7 @@
 import { MangosteenError } from "../errors.ts";
 import {
   REVIEW_CHECK_STATUSES,
+  REVIEW_FINDING_DISPOSITIONS,
   REVIEW_FINDING_SEVERITIES,
   REVIEW_VERDICTS,
   type ReviewReport,
@@ -93,7 +94,11 @@ export function validateReviewReport(raw: unknown): ReviewReport {
         !isRecord(f) ||
         !isSafeText(f.id, 64) ||
         !(REVIEW_FINDING_SEVERITIES as readonly string[]).includes(String(f.severity)) ||
-        !isSafeText(f.title, 400)
+        !isSafeText(f.title, 400) ||
+        (f.disposition !== undefined &&
+          !(REVIEW_FINDING_DISPOSITIONS as readonly string[]).includes(String(f.disposition))) ||
+        (f.waivedReason !== undefined && !isSafeText(f.waivedReason, 400, true)) ||
+        (f.waivedAt !== undefined && !isSafeInt(f.waivedAt, 0))
       ) {
         throw new MangosteenError("corrupt_record", "reviewReport.findings 项损坏");
       }

@@ -619,25 +619,44 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
 
       const batchBtnSel = `[data-testid="review-fix-selected-${reviewMsg.id}"]`;
       const selectAllSel = `[data-testid="review-select-all-${reviewMsg.id}"]`;
+      const item0CheckboxSel = `[data-testid="review-finding-checkbox-${reviewMsg.id}-0"]`;
       const item1CheckboxSel = `[data-testid="review-finding-checkbox-${reviewMsg.id}-1"]`;
+      const item2CheckboxSel = `[data-testid="review-finding-checkbox-${reviewMsg.id}-2"]`;
+      const item1WaiveSel = `[data-testid="review-waive-item-${reviewMsg.id}-1"]`;
 
       await page.waitForSelector(batchBtnSel);
 
-      // Default: all 3 findings selected -> button offers batch fixing all 3.
+      // Default: only high-severity finding (F-1) is pre-selected; medium/low default unchecked.
       const initialBtnText = await page.$eval(batchBtnSel, (el: Element) => el.textContent?.trim() ?? "");
-      expect(initialBtnText).toContain("全部让主程修复 (3)");
+      expect(initialBtnText).toContain("让主程修复所选 (1)");
+      expect(await page.$eval(item0CheckboxSel, (el: Element) => el.getAttribute("aria-checked"))).toBe("true");
+      expect(await page.$eval(item1CheckboxSel, (el: Element) => el.getAttribute("aria-checked"))).toBe("false");
+      expect(await page.$eval(item2CheckboxSel, (el: Element) => el.getAttribute("aria-checked"))).toBe("false");
+      const initialIndeterminate = await page.$eval(selectAllSel, (el: Element) => el.hasAttribute("data-indeterminate"));
+      expect(initialIndeterminate).toBe(true);
 
-      // Uncheck the second finding (F-2) -> indeterminate select-all, button updates to 2 selected.
-      await page.click(item1CheckboxSel);
+      // Manually check F-3 as well -> 2 selected (F-1 and F-3, without F-2).
+      // Wait for ComposerAnchor's FLIP transition from the centered new-task canvas to settle below F-3.
+      await page.waitForFunction(
+        (sel: string) => {
+          const cb = document.querySelector(sel);
+          const composer = document.querySelector('[data-testid="composer-input"]');
+          if (!cb || !composer) return false;
+          return composer.getBoundingClientRect().top > cb.getBoundingClientRect().bottom;
+        },
+        { timeout: 5_000 },
+        item2CheckboxSel,
+      );
+      await page.$eval(item2CheckboxSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+      await page.click(item2CheckboxSel);
       await page.waitForFunction(
         (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("让主程修复所选 (2)"),
-        {},
+        { timeout: 5_000 },
         batchBtnSel,
       );
-      const isIndeterminate = await page.$eval(selectAllSel, (el: Element) => el.hasAttribute("data-indeterminate"));
-      expect(isIndeterminate).toBe(true);
 
-      // Click batch fix -> dispatches a single combined prompt with F-1 and F-3 (without F-2).
+      // Click batch fix -> dispatches a single combined prompt with F-1 and F-3 (without F-2) + simplicity guidance.
+      await page.$eval(batchBtnSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
       await page.click(batchBtnSel);
       await page.waitForFunction(
         () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("已收到并完成修复（第 1 轮）"),
@@ -649,13 +668,41 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       expect(receivedPrompts[0]).toContain("[F-1] 边界条件未校验");
       expect(receivedPrompts[0]).toContain("[F-3] 日志文案不清晰");
       expect(receivedPrompts[0]).not.toContain("[F-2] 异步错误未捕获");
+      expect(receivedPrompts[0]).toContain("执行原则：");
 
-      // Clicking select-all from indeterminate restores all 3 selected, then unchecking all disables batch button.
+      // Waive F-2 -> persists across reload, dims row, and updates open finding denominator to 2.
+      await page.$eval(item1WaiveSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+      await page.click(item1WaiveSel);
+      await page.waitForFunction(
+        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("恢复"),
+        { timeout: 5_000 },
+        item1WaiveSel,
+      );
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector(`[data-testid="sidebar-task-${taskId}"]`);
+      await page.click(`[data-testid="sidebar-task-${taskId}"]`);
+      await page.waitForSelector(item1WaiveSel);
+      expect(await page.$eval(item1WaiveSel, (el: Element) => el.textContent?.trim() ?? "")).toContain("恢复");
+      const summaryAfterWaive = await page.$eval(
+        `[data-testid="review-findings-${reviewMsg.id}"]`,
+        (el: Element) => el.textContent ?? "",
+      );
+      expect(summaryAfterWaive).toContain("已忽略 1 项");
+
+      // Restore F-2 -> open count returns to 3.
+      await page.click(item1WaiveSel);
+      await page.waitForFunction(
+        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("忽略"),
+        { timeout: 5_000 },
+        item1WaiveSel,
+      );
+
+      // Clicking select-all from indeterminate selects all 3 open findings, then unchecking all disables batch button.
       await page.$eval(selectAllSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
       await page.click(selectAllSel);
       await page.waitForFunction(
         (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("全部让主程修复 (3)"),
-        {},
+        { timeout: 5_000 },
         batchBtnSel,
       );
       await page.click(selectAllSel);
@@ -664,7 +711,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
           const btn = document.querySelector<HTMLButtonElement>(sel);
           return Boolean(btn?.disabled && btn.textContent?.includes("让主程修复所选 (0)"));
         },
-        {},
+        { timeout: 5_000 },
         batchBtnSel,
       );
 
@@ -1029,10 +1076,10 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         { timeout: 10_000 },
       );
 
-      // 4. Click alpha.ts:1 inside ReviewFindingsList -> switches Diff to alpha.ts WITHOUT unchecking the finding checkbox.
+      // 4. Click alpha.ts:1 inside ReviewFindingsList -> switches Diff to alpha.ts WITHOUT toggling the finding checkbox.
       const checkboxSelector = `[data-testid="review-finding-checkbox-${reviewMsg.id}-0"]`;
       const checkedBefore = await page.$eval(checkboxSelector, (el) => el.getAttribute("aria-checked"));
-      expect(checkedBefore).toBe("true");
+      expect(checkedBefore).toBe("false");
       await page.evaluate((msgId) => {
         const btn = document.querySelector<HTMLElement>(
           `[data-testid="review-findings-${msgId}"] button[data-file-link="alpha.ts"]`,
@@ -1045,7 +1092,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         { timeout: 10_000 },
       );
       const checkedAfter = await page.$eval(checkboxSelector, (el) => el.getAttribute("aria-checked"));
-      expect(checkedAfter).toBe("true");
+      expect(checkedAfter).toBe(checkedBefore);
 
       // 5. Click unchanged.ts (not in diff, exists in repo) -> opens read-only RepoFilePreview on line 1,
       //    and switching back to Diff still preserves alpha.ts selection!

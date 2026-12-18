@@ -20,7 +20,13 @@ import {
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
-import { captureGitSyncBaseline, type GitSyncBaseline } from "../core/git.ts";
+import {
+  captureGitSyncBaseline,
+  hasMergeCommitsBetween,
+  isAncestorCommit,
+  observeIncrementalDiff,
+  type GitSyncBaseline,
+} from "../core/git.ts";
 import { resolveEffectiveOutputLanguage } from "../core/language.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
@@ -569,8 +575,35 @@ export class HubExecutor {
           : Promise.resolve(null),
       ]);
       codeTreeBefore = diffRes.observation.fingerprint;
-      headBefore = diffRes.observation.head ?? null;
+      // Only record reviewedCommit when the reviewed working tree was clean; dirty snapshots
+      // cannot be reconstructed from HEAD alone, so re-review safely falls back to full task diff.
+      headBefore = diffRes.observation.dirty ? null : (diffRes.observation.head ?? null);
       baseBranchHeadBefore = resolvedBaseTip;
+      let incrementalDiffText: string | undefined;
+      let incrementalFiles: string[] | undefined;
+      let incrementalDiffTruncated = false;
+      const previousReviewedCommit = task.latestReview?.reviewedCommit ?? null;
+      if (previousReviewedCommit && diffRes.observation.isGitRepo) {
+        try {
+          const validAncestor = await isAncestorCommit(codeRoot, previousReviewedCommit, "HEAD");
+          const mergedUpstream = validAncestor
+            ? await hasMergeCommitsBetween(codeRoot, previousReviewedCommit, "HEAD")
+            : true;
+          const baselineStillPrecedesReview =
+            !diffRes.observation.baselineHead ||
+            (await isAncestorCommit(codeRoot, diffRes.observation.baselineHead, previousReviewedCommit));
+          if (validAncestor && !mergedUpstream && baselineStillPrecedesReview) {
+            const inc = await observeIncrementalDiff(codeRoot, previousReviewedCommit, 256 * 1024);
+            if (inc.ok && inc.diff.trim()) {
+              incrementalDiffText = inc.diff;
+              incrementalFiles = inc.files;
+              incrementalDiffTruncated = inc.truncated;
+            }
+          }
+        } catch {
+          // Best-effort incremental diff; fallback cleanly to cumulative diff.
+        }
+      }
       const builtReview = buildReviewPromptWithMetrics({
         projectRoot: base,
         codeRoot,
@@ -580,6 +613,10 @@ export class HubExecutor {
         changedFileDetails: diffRes.observation.files,
         baselineHead: diffRes.observation.baselineHead,
         codeTreeHash: codeTreeBefore,
+        incrementalDiffText,
+        incrementalFiles,
+        incrementalDiffTruncated,
+        previousReviewedCommit,
         userFocus: opts.userText,
         outputLanguage,
       });

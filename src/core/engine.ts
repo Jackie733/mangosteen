@@ -65,6 +65,7 @@ export {
   markTaskProviderSessionUnhealthy,
   recordTaskChecks,
   recordTaskReview,
+  updateReviewFindingDisposition,
   recordTaskDelivery,
   recordTaskPromotion,
   closeTask,
@@ -157,7 +158,7 @@ export {
   type ScratchFileEntry,
 } from "./general_workspace.ts";
 
-export { formatReviewFixPrompt } from "./review_fix_prompt.ts";
+export { formatReviewFixPrompt, isGeneratedReviewFixPrompt, REVIEW_FIX_GUIDANCE } from "./review_fix_prompt.ts";
 
 export { discoverProjectSkills, discoverUserSkills, loadSkillPromptContent } from "./skills.ts";
 

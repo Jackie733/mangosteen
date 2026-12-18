@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
+import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
 import { loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskPlanPath } from "../core/task_store.ts";
 import {
@@ -233,6 +234,7 @@ function buildRolePrefix(input: {
     `You are working inside Mangosteen task \`${input.taskId}\` in an isolated workspace.`,
     `- Working directory: \`${input.codeRoot}\``,
     verificationLine,
+    `- Prefer the simplest, minimal, reversible implementation that solves the task cleanly; avoid introducing new persistent stores, endpoints, or cross-lock coordination unless genuinely required. If a fix suggestion would disproportionately expand complexity, propose a simpler fallback or trade-off rather than piling patches on patches.`,
     `- Never run \`git push\`, never modify branches outside this worktree, and never touch \`.git/\` metadata directly.`,
     `- ${languageDirective(input.outputLanguage)}`,
   ].join("\n");
@@ -998,6 +1000,28 @@ function formatChangedFilesSection(
   );
 }
 
+function collectWaivedReviewFindings(task: TaskState): ReviewFinding[] {
+  const effective = new Map<string, ReviewFinding | null>();
+  const applyFindings = (findings: readonly ReviewFinding[] | undefined) => {
+    if (!findings) return;
+    for (const f of findings) {
+      const key = `${f.id}::${f.title}`;
+      effective.delete(key);
+      effective.set(key, f.disposition === "waived" ? f : null);
+    }
+  };
+  for (const msg of task.messages) {
+    if (msg.role !== "reviewer" || !msg.reviewReport?.findings) continue;
+    applyFindings(msg.reviewReport.findings);
+  }
+  applyFindings(task.latestReview?.findings);
+  const waived: ReviewFinding[] = [];
+  for (const item of effective.values()) {
+    if (item) waived.push(item);
+  }
+  return waived.slice(-24);
+}
+
 export function buildReviewPromptWithMetrics(input: {
   projectRoot: string;
   codeRoot: string;
@@ -1007,18 +1031,35 @@ export function buildReviewPromptWithMetrics(input: {
   changedFileDetails?: ChangedFile[];
   baselineHead: string | null;
   codeTreeHash: string | null;
+  incrementalDiffText?: string;
+  incrementalFiles?: string[];
+  incrementalDiffTruncated?: boolean;
+  previousReviewedCommit?: string | null;
   userFocus?: string;
   outputLanguage?: OutputLanguage;
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const diffResult = buildTieredDiffForPrompt(input.diffText || "", 52_000);
+  const priorReviewCount = input.task.messages.filter((m) => m.role === "reviewer").length;
+  const reviewRound = Math.max(priorReviewCount, input.task.latestReview ? 1 : 0) + 1;
+  const isReReview = reviewRound > 1;
+  const hasIncrementalDiff = Boolean(isReReview && input.incrementalDiffText?.trim());
+  const incrementalDiffResult = hasIncrementalDiff
+    ? buildTieredDiffForPrompt(input.incrementalDiffText ?? "", 32_000)
+    : null;
+  const diffResult = buildTieredDiffForPrompt(input.diffText || "", hasIncrementalDiff ? 28_000 : 52_000);
+
   const userRequests = input.task.messages.filter(isUserRequest);
   const originalRequest = userRequests[0];
-  const recentRequests = userRequests
-    .slice(Math.max(1, userRequests.length - 4))
+  // Exclude auto-generated review-fix batch prompts so re-reviews don't snowball old findings as scope creep.
+  const recentClarifications = userRequests
+    .slice(1)
+    .filter((m) => !isGeneratedReviewFixPrompt(m.text));
+  const recentRequests = recentClarifications
+    .slice(-4)
     .map((m) => clipHeadTailUtf8(m.text, 3000, 2000).text);
   const checks = input.task.latestChecks;
-  const previousFindings = input.task.latestReview?.findings;
+  const previousOpenFindings = (input.task.latestReview?.findings ?? []).filter((f) => f.disposition !== "waived");
+  const waivedFindings = collectWaivedReviewFindings(input.task);
 
   const entries: BuiltPromptSectionEntry[] = [
     makeSectionEntry(
@@ -1026,12 +1067,16 @@ export function buildReviewPromptWithMetrics(input: {
       "审查角色指令",
       0,
       [
-        `You are an independent heterogeneous **Code Reviewer** inspecting Mangosteen task \`${input.task.id}\` ("${input.task.title}").`,
+        `You are an independent heterogeneous **Code Reviewer** inspecting Mangosteen task \`${input.task.id}\` ("${input.task.title}")${isReReview ? ` — **Re-review Round #${reviewRound}**` : ""}.`,
         `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
-        `- Focus on real bugs, regressions, security issues, missing edge cases, and test validity. Avoid nitpicks.`,
-        `- Trace confirmed issues through related callers and edge cases. A pre-existing issue that this task does not make worse must not affect the verdict.`,
-        ...(previousFindings?.length
-          ? [`- Recheck previous findings against the current code. For each remaining finding, give a concrete condition and observable impact.`]
+        `- Focus on real bugs, regressions, security issues, and test validity with a concrete failure path. Avoid nitpicks and speculative micro-edge-cases.`,
+        `- Severity & verdict calibration: \`block\` ONLY for \`high\` issues (data loss/corruption, security vulnerability, broken core flow, or definite regression); \`concern\` for actionable \`medium\` defects; \`pass\` when no \`high\` or material \`medium\` defect remains.`,
+        `- Engineering proportionality: judge risks against the project's actual scope and threat model (do not escalate local single-user/reversible UX edge cases into distributed-transaction or adversarial threat models unless the task explicitly targets them). Prefer minimal, practical fixes over complex new subsystems.`,
+        `- A pre-existing issue that this task does not make worse must not affect the verdict.`,
+        ...(isReReview
+          ? [
+              `- Re-review convergence rule: Recheck previous findings against the current code and verify whether the incremental changes introduced any new \`high\` or concrete \`medium\` regressions. Do NOT expand scope into new low-probability edge cases on already-reviewed logic, and do NOT re-raise explicitly waived findings. If all previous \`high\` issues are fixed and no concrete regression was introduced, prefer \`pass\`.`,
+            ]
           : []),
         `- ${languageDirective(input.outputLanguage)}`,
       ].join("\n"),
@@ -1063,13 +1108,27 @@ export function buildReviewPromptWithMetrics(input: {
   if (input.userFocus?.trim()) {
     entries.push(makeSectionEntry("user_focus", "指定审查重点", 4, `### Specific Review Request\n${input.userFocus.trim()}`));
   }
-  if (previousFindings?.length) {
+  if (previousOpenFindings.length > 0) {
     entries.push(
       makeSectionEntry(
         "previous_findings",
-        "上一轮审查项",
+        "上一轮待复核项",
         5,
-        `### Previous Findings to Recheck\n${previousFindings.map((f) => `- ${f.title}`).join("\n")}`,
+        `### Previous Open Findings to Recheck\n${previousOpenFindings
+          .map((f) => `- [${f.severity}] [${f.id}] ${f.title}${f.files?.length ? ` (${f.files.join(", ")})` : ""}`)
+          .join("\n")}`,
+      ),
+    );
+  }
+  if (waivedFindings.length > 0) {
+    entries.push(
+      makeSectionEntry(
+        "waived_findings",
+        "已人工豁免项（不再重提）",
+        5,
+        `### Explicitly Waived Findings (Accepted Risk — Do NOT Re-raise)\n${waivedFindings
+          .map((f) => `- [${f.severity}] [${f.id}] ${f.title}${f.waivedReason ? ` — ${f.waivedReason}` : ""}`)
+          .join("\n")}`,
       ),
     );
   }
@@ -1086,6 +1145,30 @@ export function buildReviewPromptWithMetrics(input: {
     );
   }
   entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, undefined, 7));
+  if (incrementalDiffResult) {
+    const sinceLabel = input.previousReviewedCommit ? ` (since \`${input.previousReviewedCommit.slice(0, 9)}\`)` : "";
+    const incFiles = input.incrementalFiles ?? [];
+    const incFilesHeader = incFiles.length > 0 ? `\nChanged since last review (${incFiles.length}): ${incFiles.slice(0, 30).map((f) => `\`${f}\``).join(", ")}${incFiles.length > 30 ? ` (+${incFiles.length - 30} more)` : ""}\n` : "";
+    const incTruncated = Boolean(input.incrementalDiffTruncated || incrementalDiffResult.truncated);
+    const inspectIncCmd = input.previousReviewedCommit
+      ? `git diff ${input.previousReviewedCommit} -- <path>`
+      : "git diff HEAD -- <path>";
+    const incTruncationNote = incTruncated
+      ? `\n> Note: Incremental diff was truncated; inspect omitted changes directly in \`${input.codeRoot}\` (e.g. \`${inspectIncCmd}\`).\n`
+      : "";
+    entries.push(
+      makeSectionEntry(
+        "incremental_diff",
+        "自上次审查后的增量 Diff",
+        7,
+        `### Incremental Diff Since Last Review${sinceLabel}${incFilesHeader}${incTruncationNote}\n\`\`\`diff\n${incrementalDiffResult.text}\n\`\`\``,
+        {
+          rawBytes: Buffer.byteLength(input.incrementalDiffText || "", "utf8"),
+          truncated: incTruncated,
+        },
+      ),
+    );
+  }
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
   const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff HEAD -- <path>";
   const reviewTruncationNote = diffResult.truncated
@@ -1094,9 +1177,9 @@ export function buildReviewPromptWithMetrics(input: {
   entries.push(
     makeSectionEntry(
       "worktree_diff",
-      "Worktree Diff",
+      hasIncrementalDiff ? "累计 Worktree Diff（背景参考）" : "Worktree Diff",
       8,
-      `### Worktree Diff${baseline}${reviewTruncationNote}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
+      `### ${hasIncrementalDiff ? "Cumulative Worktree Diff (Background Context)" : "Worktree Diff"}${baseline}${reviewTruncationNote}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
       {
         rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
         truncated: diffResult.truncated,

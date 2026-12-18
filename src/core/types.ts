@@ -63,12 +63,14 @@ export type {
 export {
   REVIEW_VERDICTS,
   REVIEW_FINDING_SEVERITIES,
+  REVIEW_FINDING_DISPOSITIONS,
   REVIEW_CHECK_STATUSES,
 } from "./types/review.ts";
 
 export type {
   ReviewVerdict,
   ReviewFindingSeverity,
+  ReviewFindingDisposition,
   ReviewCheckStatus,
   ReviewVerifiedCheck,
   ReviewFinding,

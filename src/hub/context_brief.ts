@@ -478,7 +478,7 @@ export function buildDeterministicCompaction(input: {
 
   if (task.latestReview) {
     const revLines = [`- Verdict: ${task.latestReview.verdict} — ${task.latestReview.summary}`];
-    for (const f of (task.latestReview.findings ?? []).slice(0, 8)) {
+    for (const f of (task.latestReview.findings ?? []).filter((item) => item.disposition !== "waived").slice(0, 8)) {
       revLines.push(`  - [${f.severity}] ${f.title}`);
     }
     sections.push(`### Latest Review\n${revLines.join("\n")}`);
@@ -614,7 +614,8 @@ export function formatWorkspaceStatusSection(
           workspace.currentBaseBranchHead !== review.reviewedBaseBranchHead),
     );
     if (!stale) {
-      const titles = (review.findings ?? []).slice(0, 6).map((f) => `[${f.severity}] ${f.title}`);
+      const openFindings = (review.findings ?? []).filter((f) => f.disposition !== "waived");
+      const titles = openFindings.slice(0, 6).map((f) => `[${f.severity}] ${f.title}`);
       lines.push(
         `- Latest review: **${review.verdict}**${titles.length > 0 ? ` — ${titles.join("; ")}` : ` — ${review.summary}`}`,
       );
@@ -681,8 +682,9 @@ export function buildLivingHandoffMarkdown(input: {
           review.reviewedBaseBranchHead &&
           input.workspace.currentBaseBranchHead !== review.reviewedBaseBranchHead)),
   );
-  if (review && !reviewStale && (review.findings?.length ?? 0) > 0) {
-    const details = review.findings!
+  const activeReviewFindings = (review?.findings ?? []).filter((f) => f.disposition !== "waived");
+  if (review && !reviewStale && activeReviewFindings.length > 0) {
+    const details = activeReviewFindings
       .slice(0, 10)
       .map(
         (f) =>

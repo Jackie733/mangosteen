@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { isGeneratedReviewFixPrompt, REVIEW_FIX_GUIDANCE } from "../../src/core/review_fix_prompt.ts";
 import type { ReviewFinding } from "../../src/core/types.ts";
 import { formatReviewFixPrompt } from "../../src/web/lib/reviewFixPrompt.ts";
 
@@ -7,7 +8,7 @@ describe("formatReviewFixPrompt", () => {
     expect(formatReviewFixPrompt([])).toBe("");
   });
 
-  test("formats a single finding with detail and suggestion", () => {
+  test("formats a single finding with detail, suggestion, and anti-over-engineering guidance", () => {
     const finding: ReviewFinding = {
       id: "F-1",
       severity: "high",
@@ -23,8 +24,11 @@ describe("formatReviewFixPrompt", () => {
         "请修复审查中指出的问题 [F-1] 空指针风险（涉及文件：src/a.ts, src/b.ts）：",
         "问题说明：当 user 为空时直接访问 user.id 会抛异常",
         "修复建议：补充空值守卫并返回默认提示",
+        "",
+        REVIEW_FIX_GUIDANCE,
       ].join("\n"),
     );
+    expect(isGeneratedReviewFixPrompt(prompt)).toBe(true);
   });
 
   test("formats a single finding concisely when only suggestion is present", () => {
@@ -36,11 +40,11 @@ describe("formatReviewFixPrompt", () => {
     };
 
     expect(formatReviewFixPrompt([finding])).toBe(
-      "请修复审查中指出的问题 [F-2] 缺少超时配置：给 fetch 请求增加 10s AbortSignal 超时",
+      `请修复审查中指出的问题 [F-2] 缺少超时配置：给 fetch 请求增加 10s AbortSignal 超时\n\n${REVIEW_FIX_GUIDANCE}`,
     );
   });
 
-  test("formats multiple findings into one numbered batch fix prompt", () => {
+  test("formats multiple findings into one numbered batch fix prompt with guidance", () => {
     const findings: ReviewFinding[] = [
       {
         id: "F-1",
@@ -77,7 +81,11 @@ describe("formatReviewFixPrompt", () => {
         "   修复建议：移除堆栈路径信息",
         "3. [low] [F-3] 未使用的导出",
         "   问题说明：helperFn 未在任何位置引用",
+        "",
+        REVIEW_FIX_GUIDANCE,
       ].join("\n"),
     );
+    expect(isGeneratedReviewFixPrompt(prompt)).toBe(true);
+    expect(isGeneratedReviewFixPrompt("请把默认超时改成 30 秒")).toBe(false);
   });
 });

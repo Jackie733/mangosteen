@@ -19,6 +19,7 @@ import {
   type AgentRunRecord,
   type AttachmentMeta,
   type ReviewFinding,
+  type ReviewFindingDisposition,
   type TaskMessage,
   type TaskPasteBlock,
 } from "../../../core/types.ts";
@@ -512,6 +513,7 @@ export function MessageFeed({
   backgroundBusy = false,
   taskClosed = false,
   onAskFixFindings,
+  onUpdateFindingDisposition,
   onRequestRewind,
   onRetryAssistant,
 }: {
@@ -525,6 +527,13 @@ export function MessageFeed({
   backgroundBusy?: boolean;
   taskClosed?: boolean;
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
+  onUpdateFindingDisposition?: (input: {
+    messageId: string;
+    reviewId?: string;
+    findingId: string;
+    findingIndex: number;
+    disposition: ReviewFindingDisposition;
+  }) => Promise<void> | void;
   onRequestRewind?: (message: TaskMessage) => void;
   onRetryAssistant?: (
     assistantMsg: TaskMessage,
@@ -918,9 +927,11 @@ export function MessageFeed({
                   {rev.findings && rev.findings.length > 0 && (
                     <ReviewFindingsList
                       messageId={msg.id}
+                      reviewId={rev.id}
                       findings={rev.findings}
                       disabled={taskClosed}
                       onAskFixFindings={onAskFixFindings}
+                      onUpdateFindingDisposition={onUpdateFindingDisposition}
                     />
                   )}
                 </div>

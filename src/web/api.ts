@@ -22,6 +22,7 @@ import type {
   ProjectGiteeConfig,
   ProjectMetadata,
   ProjectWorktreeConfig,
+  ReviewFindingDisposition,
   RunContextSnapshot,
   RunHandoffMode,
   RunTraceEvent,
@@ -646,6 +647,22 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
+  updateReviewFindingDisposition: (
+    taskId: string,
+    input: {
+      messageId?: string;
+      reviewId?: string;
+      findingId: string;
+      findingIndex?: number;
+      disposition: ReviewFindingDisposition;
+      reason?: string;
+    },
+    projectId?: string | null,
+  ) =>
+    reqJson<{ detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/review-findings`, projectId),
+      { method: "PATCH", body: JSON.stringify(input) },
+    ),
   dispatchTurn: (
     taskId: string,
     input: {

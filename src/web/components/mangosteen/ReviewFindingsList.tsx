@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useId, useState } from "react";
-import { Wrench } from "lucide-react";
-import type { ReviewFinding } from "../../../core/types.ts";
+import { RotateCcw, Wrench, X } from "lucide-react";
+import type { ReviewFinding, ReviewFindingDisposition } from "../../../core/types.ts";
 import { classifyMarkdownHref } from "../../lib/markdownLinks.ts";
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
@@ -18,17 +18,37 @@ function severityMeta(severity: ReviewFinding["severity"]): {
   return { variant: "secondary", label: "低" };
 }
 
-function FindingTitleRow({ finding, htmlFor }: { finding: ReviewFinding; htmlFor?: string }) {
+function defaultSelectedFindingIndices(findings: readonly ReviewFinding[]): Set<number> {
+  const next = new Set<number>();
+  findings.forEach((f, idx) => {
+    if (f.disposition !== "waived" && f.severity === "high") {
+      next.add(idx);
+    }
+  });
+  return next;
+}
+
+function FindingTitleRow({
+  finding,
+  htmlFor,
+  waived = false,
+}: {
+  finding: ReviewFinding;
+  htmlFor?: string;
+  waived?: boolean;
+}) {
   const sev = severityMeta(finding.severity);
   const content = (
     <span className="min-w-0 leading-5">
-      <Badge size="sm" variant={sev.variant} className="me-2 align-text-bottom">
-        {sev.label}
+      <Badge size="sm" variant={waived ? "secondary" : sev.variant} className="me-2 align-text-bottom">
+        {waived ? "已忽略" : sev.label}
       </Badge>
-      <span className="font-medium text-foreground">{finding.title}</span>
+      <span className={cn("font-medium text-foreground", waived && "line-through text-muted-foreground")}>
+        {finding.title}
+      </span>
     </span>
   );
-  if (htmlFor) {
+  if (htmlFor && !waived) {
     return (
       <Label htmlFor={htmlFor} className="block cursor-pointer text-sm">
         {content}
@@ -83,31 +103,54 @@ function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
 
 export function ReviewFindingsList({
   messageId,
+  reviewId,
   findings,
   disabled = false,
   onAskFixFindings,
+  onUpdateFindingDisposition,
 }: {
   messageId: string;
+  reviewId?: string;
   findings: ReviewFinding[];
   disabled?: boolean;
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
+  onUpdateFindingDisposition?: (input: {
+    messageId: string;
+    reviewId?: string;
+    findingId: string;
+    findingIndex: number;
+    disposition: ReviewFindingDisposition;
+  }) => Promise<void> | void;
 }) {
   const idPrefix = useId();
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(
-    () => new Set(findings.map((_, idx) => idx)),
+    () => defaultSelectedFindingIndices(findings),
   );
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
 
   useEffect(() => {
-    setSelectedIndices(new Set(findings.map((_, idx) => idx)));
+    setSelectedIndices(defaultSelectedFindingIndices(findings));
   }, [messageId, findings.length]);
+
+  // Drop waived findings from current selection without disturbing other manual checkboxes.
+  useEffect(() => {
+    setSelectedIndices((prev) => {
+      let changed = false;
+      const next = new Set<number>();
+      for (const idx of prev) {
+        if (findings[idx] && findings[idx]!.disposition !== "waived") {
+          next.add(idx);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [findings]);
 
   if (findings.length === 0) return null;
 
   const isMulti = findings.length > 1;
-  const selectedCount = selectedIndices.size;
-  const allSelected = selectedCount === findings.length;
-  const someSelected = selectedCount > 0 && !allSelected;
   const isBusy = disabled || submittingKey !== null;
 
   const handleDispatch = async (targets: ReviewFinding[], key: string) => {
@@ -120,38 +163,90 @@ export function ReviewFindingsList({
     }
   };
 
+  const handleToggleDisposition = async (finding: ReviewFinding, idx: number) => {
+    if (!onUpdateFindingDisposition || isBusy) return;
+    const nextDisposition: ReviewFindingDisposition = finding.disposition === "waived" ? "open" : "waived";
+    const key = `waive-${idx}`;
+    setSubmittingKey(key);
+    try {
+      await onUpdateFindingDisposition({
+        messageId,
+        reviewId,
+        findingId: finding.id,
+        findingIndex: idx,
+        disposition: nextDisposition,
+      });
+    } finally {
+      setSubmittingKey(null);
+    }
+  };
+
   if (!isMulti) {
     const f = findings[0]!;
+    const isWaived = f.disposition === "waived";
     return (
       <div
         className="mt-3 border-t border-border pt-3"
         data-testid={`review-findings-${messageId}`}
       >
         <div className="flex items-start justify-between gap-3 text-xs">
-          <div className="min-w-0 flex-1">
-            <FindingTitleRow finding={f} />
+          <div className={cn("min-w-0 flex-1 transition-opacity", isWaived && "opacity-60")}>
+            <FindingTitleRow finding={f} waived={isWaived} />
             <FindingSupplementary finding={f} />
           </div>
-          <Button
-            type="button"
-            size="xs"
-            variant="default"
-            disabled={isBusy}
-            loading={submittingKey === "item-0"}
-            data-testid={`review-fix-item-${messageId}-0`}
-            onClick={() => void handleDispatch([f], "item-0")}
-          >
-            <Wrench aria-hidden="true" className="size-3" />
-            <span>让主程修复</span>
-          </Button>
+          <div className="flex shrink-0 items-center gap-1">
+            {onUpdateFindingDisposition && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={isBusy}
+                loading={submittingKey === "waive-0"}
+                title={isWaived ? "恢复该审查项" : "忽略此项（后续复审不再重提）"}
+                data-testid={`review-waive-item-${messageId}-0`}
+                onClick={() => void handleToggleDisposition(f, 0)}
+              >
+                {isWaived ? <RotateCcw aria-hidden="true" className="size-3" /> : <X aria-hidden="true" className="size-3" />}
+                <span>{isWaived ? "恢复" : "忽略"}</span>
+              </Button>
+            )}
+            {!isWaived && (
+              <Button
+                type="button"
+                size="xs"
+                variant={f.severity === "high" ? "default" : "outline"}
+                disabled={isBusy}
+                loading={submittingKey === "item-0"}
+                data-testid={`review-fix-item-${messageId}-0`}
+                onClick={() => void handleDispatch([f], "item-0")}
+              >
+                <Wrench aria-hidden="true" className="size-3" />
+                <span>让主程修复</span>
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     );
   }
 
+  const openIndices: number[] = [];
+  let hasOpenHigh = false;
+  findings.forEach((f, idx) => {
+    if (f.disposition !== "waived") {
+      openIndices.push(idx);
+      if (f.severity === "high") hasOpenHigh = true;
+    }
+  });
+  const waivedCount = findings.length - openIndices.length;
+  const selectedOpenIndices = openIndices.filter((idx) => selectedIndices.has(idx));
+  const selectedCount = selectedOpenIndices.length;
+  const allSelected = openIndices.length > 0 && selectedCount === openIndices.length;
+  const someSelected = selectedCount > 0 && !allSelected;
+
   const toggleAll = (checked: boolean) => {
     if (checked) {
-      setSelectedIndices(new Set(findings.map((_, idx) => idx)));
+      setSelectedIndices(new Set(openIndices));
     } else {
       setSelectedIndices(new Set());
     }
@@ -166,7 +261,7 @@ export function ReviewFindingsList({
     });
   };
 
-  const selectedFindings = findings.filter((_, idx) => selectedIndices.has(idx));
+  const selectedFindings = selectedOpenIndices.map((idx) => findings[idx]!);
 
   return (
     <div
@@ -174,23 +269,31 @@ export function ReviewFindingsList({
       data-testid={`review-findings-${messageId}`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground select-none">
-          <Checkbox
-            checked={allSelected}
-            indeterminate={someSelected}
-            disabled={isBusy}
-            aria-label="全选审查问题"
-            data-testid={`review-select-all-${messageId}`}
-            onCheckedChange={(checked) => toggleAll(checked === true)}
-          />
-          <span>
-            已选 {selectedCount}/{findings.length} 项
-          </span>
-        </Label>
+        <div className="flex flex-wrap items-center gap-2">
+          <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground select-none">
+            <Checkbox
+              checked={allSelected}
+              indeterminate={someSelected}
+              disabled={isBusy || openIndices.length === 0}
+              aria-label="全选审查问题"
+              data-testid={`review-select-all-${messageId}`}
+              onCheckedChange={(checked) => toggleAll(checked === true)}
+            />
+            <span>
+              已选 {selectedCount}/{openIndices.length} 项
+              {waivedCount > 0 ? ` · 已忽略 ${waivedCount} 项` : ""}
+            </span>
+          </Label>
+          {openIndices.length > 0 && !hasOpenHigh && selectedCount === 0 && (
+            <span className="text-[11px] text-muted-foreground/80">
+              中/低危默认不勾选，按需选择或忽略
+            </span>
+          )}
+        </div>
         <Button
           type="button"
           size="xs"
-          variant="default"
+          variant={selectedCount > 0 ? "default" : "outline"}
           disabled={isBusy || selectedCount === 0}
           loading={submittingKey === "batch"}
           data-testid={`review-fix-selected-${messageId}`}
@@ -199,7 +302,7 @@ export function ReviewFindingsList({
           <Wrench aria-hidden="true" className="size-3" />
           <span>
             {allSelected
-              ? `全部让主程修复 (${findings.length})`
+              ? `全部让主程修复 (${openIndices.length})`
               : `让主程修复所选 (${selectedCount})`}
           </span>
         </Button>
@@ -208,40 +311,61 @@ export function ReviewFindingsList({
       {/* Flat hairline-divided finding rows (no nested cards inside reviewer surface) */}
       <div className="divide-y divide-border">
         {findings.map((f, idx) => {
-          const isSelected = selectedIndices.has(idx);
+          const isWaived = f.disposition === "waived";
+          const isSelected = !isWaived && selectedIndices.has(idx);
           const checkboxId = `${idPrefix}-finding-${idx}`;
           const itemKey = `item-${idx}`;
+          const waiveKey = `waive-${idx}`;
           return (
             <div
               key={`${f.id}-${idx}`}
               className="flex items-start justify-between gap-3 py-3 text-xs first:pt-1 last:pb-0"
+              data-waived={isWaived ? "true" : "false"}
             >
               <div className="flex min-w-0 flex-1 items-start gap-2">
                 <Checkbox
                   id={checkboxId}
                   checked={isSelected}
-                  disabled={isBusy}
+                  disabled={isBusy || isWaived}
                   className="mt-0.5"
                   data-testid={`review-finding-checkbox-${messageId}-${idx}`}
                   onCheckedChange={(checked) => toggleOne(idx, checked === true)}
                 />
-                <div className={cn("min-w-0 flex-1 transition-opacity", !isSelected && "opacity-55")}>
-                  <FindingTitleRow finding={f} htmlFor={checkboxId} />
+                <div className={cn("min-w-0 flex-1 transition-opacity", (isWaived || !isSelected) && "opacity-60")}>
+                  <FindingTitleRow finding={f} htmlFor={checkboxId} waived={isWaived} />
                   <FindingSupplementary finding={f} />
                 </div>
               </div>
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                disabled={isBusy}
-                loading={submittingKey === itemKey}
-                title="仅让主程修复此项"
-                data-testid={`review-fix-item-${messageId}-${idx}`}
-                onClick={() => void handleDispatch([f], itemKey)}
-              >
-                <span>修复此项</span>
-              </Button>
+              <div className="flex shrink-0 items-center gap-1">
+                {onUpdateFindingDisposition && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={isBusy}
+                    loading={submittingKey === waiveKey}
+                    title={isWaived ? "恢复该审查项" : "忽略此项（后续复审不再重提）"}
+                    data-testid={`review-waive-item-${messageId}-${idx}`}
+                    onClick={() => void handleToggleDisposition(f, idx)}
+                  >
+                    <span>{isWaived ? "恢复" : "忽略"}</span>
+                  </Button>
+                )}
+                {!isWaived && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={isBusy}
+                    loading={submittingKey === itemKey}
+                    title="仅让主程修复此项"
+                    data-testid={`review-fix-item-${messageId}-${idx}`}
+                    onClick={() => void handleDispatch([f], itemKey)}
+                  >
+                    <span>修复此项</span>
+                  </Button>
+                )}
+              </div>
             </div>
           );
         })}

@@ -19,11 +19,12 @@ import {
   type AgentRunRecord,
   type AttachmentMeta,
   type ReviewFinding,
+  type ReviewFindingDisposition,
   type TaskMessage,
   type TaskRewindMode,
   type TaskRewindResult,
 } from "../../../core/types.ts";
-import { api, taskAttachmentUrl } from "../../api.ts";
+import { api, taskAttachmentUrl, type TaskDetailResponse } from "../../api.ts";
 import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { adoptPlanFallbackRun, evaluatePlanAutoOpen, type PendingPlanRun } from "../../lib/planAutoOpen.ts";
 import {
@@ -33,7 +34,15 @@ import {
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
 import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
-import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery } from "../../queries.ts";
+import {
+  invalidateProjectTasks,
+  qk,
+  queryClient,
+  useHubStateQuery,
+  useProjectQuery,
+  useScratchFilesQuery,
+  useTaskDetailQuery,
+} from "../../queries.ts";
 import {
   EMPTY_DRAFT,
   hasUnsentDraftContent,
@@ -357,6 +366,35 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
+    }
+  };
+
+  const handleUpdateFindingDisposition = async (input: {
+    messageId: string;
+    reviewId?: string;
+    findingId: string;
+    findingIndex: number;
+    disposition: ReviewFindingDisposition;
+  }) => {
+    if (!selectedTaskId) return;
+    try {
+      const { detail: updatedDetail } = await api.updateReviewFindingDisposition(
+        selectedTaskId,
+        input,
+        activeProjectId,
+      );
+      queryClient.setQueryData<TaskDetailResponse>(qk.task(activeProjectId, selectedTaskId), (prev) =>
+        prev ? { ...prev, detail: updatedDetail } : prev,
+      );
+      invalidateProjectTasks(activeProjectId, selectedTaskId);
+      showToast(
+        input.disposition === "waived"
+          ? "已忽略该审查项，后续复审将不再重提"
+          : "已恢复该审查项",
+        "info",
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "更新审查项状态失败", "error");
     }
   };
 
@@ -999,6 +1037,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             backgroundBusy={backgroundBusy}
             taskClosed={detail?.state.status === "closed"}
             onAskFixFindings={handleAskFixFindings}
+            onUpdateFindingDisposition={handleUpdateFindingDisposition}
             onRequestRewind={(msg) => setRewindMessage(msg)}
             onRetryAssistant={handleRetryAssistant}
           />

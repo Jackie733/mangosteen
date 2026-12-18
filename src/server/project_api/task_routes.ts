@@ -34,6 +34,7 @@ import {
   taskHandoffPath,
   undoTaskRewind,
   updateQueuedTurn,
+  updateReviewFindingDisposition,
   updateTaskMeta,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
@@ -45,6 +46,7 @@ import { importPromotedTaskIntoProject } from "../../hub/promote.ts";
 import type {
   BranchRefSource,
   ModelTarget,
+  ReviewFindingDisposition,
   TaskBranchMode,
   TaskFileMention,
   TaskInteractionMode,
@@ -345,6 +347,36 @@ export async function handleTaskRoutes(
       },
       body.expectedRevision,
     );
+    const runtime = ctx.executor.getRuntimeSignalsForRoot(base).get(taskId);
+    const detail = getTask(base, taskId, { runtime });
+    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+    return jsonResponse({ detail });
+  }
+
+  if (method === "PATCH" && sub === "review-findings") {
+    const body = await readBody<{
+      messageId?: string;
+      reviewId?: string;
+      findingId?: string;
+      findingIndex?: number;
+      disposition?: ReviewFindingDisposition;
+      reason?: string;
+    }>(req);
+    const findingId = typeof body.findingId === "string" ? body.findingId.trim() : "";
+    if (!findingId) {
+      throw new MangosteenError("invalid_input", "缺少审查问题 ID");
+    }
+    if (body.disposition !== "open" && body.disposition !== "waived") {
+      throw new MangosteenError("invalid_input", "disposition 必须是 open 或 waived");
+    }
+    await updateReviewFindingDisposition(base, taskId, {
+      ...(typeof body.messageId === "string" && body.messageId.trim() ? { messageId: body.messageId.trim() } : {}),
+      ...(typeof body.reviewId === "string" && body.reviewId.trim() ? { reviewId: body.reviewId.trim() } : {}),
+      findingId,
+      ...(typeof body.findingIndex === "number" ? { findingIndex: body.findingIndex } : {}),
+      disposition: body.disposition,
+      ...(typeof body.reason === "string" ? { reason: body.reason } : {}),
+    });
     const runtime = ctx.executor.getRuntimeSignalsForRoot(base).get(taskId);
     const detail = getTask(base, taskId, { runtime });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
