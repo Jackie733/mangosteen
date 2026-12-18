@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { createRunApprovalPolicy } from "../../src/hub/approval_policy.ts";
 import { resolveCodexNativePolicies } from "../../src/hub/codex_app_server.ts";
-import { resolveAcpNativeModeCandidates } from "../../src/hub/drivers/acp_driver.ts";
+import { createAcpDriver, resolveAcpNativeModeCandidates } from "../../src/hub/drivers/acp_driver.ts";
+import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
 import { buildHarnessCommand } from "../../src/hub/harness_cmd.ts";
 import type { HarnessId } from "../../src/core/types.ts";
 
@@ -31,15 +32,32 @@ test("Codex delegates Plan isolation to Mangosteen without changing Auto or Revi
 });
 
 test("ACP selects full-access equivalents for writes without bypassing an unsandboxed Review", () => {
-  expect(resolveAcpNativeModeCandidates("write", false)).toEqual(["yolo", "build"]);
+  expect(resolveAcpNativeModeCandidates("write", false)).toEqual(["yolo", "build", "accept-edits"]);
   expect(resolveAcpNativeModeCandidates("active_review", false)).not.toContain("yolo");
+  expect(resolveAcpNativeModeCandidates("active_review", false)).not.toContain("accept-edits");
+});
+
+test("AGY uses ACP exclusively without --dangerously-skip-permissions and rejects headless buildHarnessCommand", () => {
+  const agyDriver = createAcpDriver(AGY_ACP_PROFILE);
+  const spawn = agyDriver.resolveSpawn({
+    target: { harness: "agy", model: "gemini-4-neon" },
+    action: "turn",
+    structuredJsonEnabled: true,
+    rpcFallbackHarnesses: new Set(),
+    commandBuilderAvailable: false,
+  });
+  expect(spawn.args).toEqual(["acp"]);
+  expect(spawn.args).not.toContain("--dangerously-skip-permissions");
+  expect(spawn.args).not.toContain("--disable-slash-commands");
+  expect(() =>
+    buildHarnessCommand({ harness: "agy", model: "default" }, { root: "/repo", action: "turn", prompt: "task", harnesses: [] }),
+  ).toThrow("ACP");
 });
 
 test.each<[HarnessId, string]>([
   ["codex", "--dangerously-bypass-approvals-and-sandbox"],
   ["qodercn", "--dangerously-skip-permissions"],
   ["opencode", "--auto"],
-  ["agy", "--dangerously-skip-permissions"],
   ["omp", "--yolo"],
 ])("%s headless Auto and Hub-sandboxed Plan avoid native restrictions that would block plan.md", (harness, flag) => {
   const target = { harness, model: "default" };

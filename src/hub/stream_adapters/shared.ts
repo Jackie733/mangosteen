@@ -52,7 +52,7 @@ export interface AdapterLineResult {
   sessionId?: string;
   effectiveModel?: string;
   modelFallback?: boolean;
-  /** Authoritative run-level totals emitted by CLIs like qodercn/agy `result`. */
+  /** Authoritative run-level totals emitted by CLIs like qodercn `result`. */
   authoritativeUsage?: RunTokenUsage;
   authoritativeCostUsd?: number;
   authoritativeTurnsCount?: number;
@@ -219,6 +219,12 @@ export function classifyToolName(toolName: string, input?: unknown): RunToolCate
   const lower = toolName.trim().toLowerCase();
   if (/^(?:bash|sh|shell|exec|command_execution|run_command|execute|terminal)$/.test(lower)) return "bash";
   if (lower.startsWith("mcp__") || lower.includes("mcp")) return "mcp";
+  if (input && typeof input === "object" && !Array.isArray(input)) {
+    const rec = input as Record<string, unknown>;
+    const typeName = String(rec.TypeName ?? rec.typeName ?? "").toLowerCase();
+    if (/image[_-]?gen|generate_image|image-generator/.test(typeName)) return "media";
+  }
+  if (/image[_-]?gen|generate_image|image-generator/.test(lower)) return "media";
   if (/subagent|invoke_subagent|delegate|spawn_agent|task(?:_tool)?$/.test(lower)) return "subagent";
   if (/web_search|search_web|fetch|read_url|webfetch|browser/.test(lower)) return "web";
   if (/write|edit|replace|patch|file_change|create_file|delete_file|notebookedit|notebook_edit|sed_file/.test(lower)) return "write";
@@ -306,36 +312,6 @@ export function normalizeUsageOpenAi(raw: Record<string, unknown>): RunTokenUsag
     outputTokens: output,
     reasoningTokens: reasoning,
     totalTokens: inputTokens + output + reasoning,
-  };
-}
-
-/**
- * Normalizes AGY `usage` payloads (`input_tokens` is uncached, `cache_read_tokens` is separate,
- * and `thinking_tokens` is already included in `output_tokens` when `total_tokens === input_tokens + output_tokens`).
- */
-export function normalizeUsageAgy(raw: Record<string, unknown>): RunTokenUsage {
-  const uncached = toSafeCount(raw.input_tokens ?? raw.inputTokens);
-  const cacheRead = toSafeCount(
-    raw.cache_read_tokens ?? raw.cacheReadTokens ?? raw.cache_read_input_tokens ?? raw.cacheReadInputTokens,
-  );
-  const cacheWrite = toSafeCount(
-    raw.cache_write_tokens ?? raw.cacheWriteTokens ?? raw.cache_creation_input_tokens ?? raw.cacheCreationInputTokens,
-  );
-  const rawOutput = toSafeCount(raw.output_tokens ?? raw.outputTokens);
-  const thinking = toSafeCount(raw.thinking_tokens ?? raw.thinkingTokens ?? raw.reasoning_tokens ?? raw.reasoningTokens);
-  const rawTotal = toSafeCount(raw.total_tokens ?? raw.totalTokens);
-  const thinkingIncludedInOutput =
-    thinking > 0 && (rawTotal === uncached + rawOutput || (rawTotal === 0 && thinking <= rawOutput));
-  const output = thinkingIncludedInOutput ? Math.max(0, rawOutput - thinking) : rawOutput;
-  const inputTokens = uncached + cacheRead + cacheWrite;
-  return {
-    inputTokens,
-    uncachedInputTokens: uncached,
-    cacheReadTokens: cacheRead,
-    cacheWriteTokens: cacheWrite,
-    outputTokens: output,
-    reasoningTokens: thinking,
-    totalTokens: inputTokens + output + thinking,
   };
 }
 

@@ -34,6 +34,7 @@ import {
   type WorkspaceKind,
 } from "../../core/types.ts";
 import { createRunApprovalPolicy } from "../approval_policy.ts";
+import { isProtocolOnlyHarness } from "../drivers/acp_profiles.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
 import type { DriverInputAttachment, HarnessRunDriver, RunPermissionPolicy } from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
@@ -533,15 +534,17 @@ export class RunSupervisor {
     const lockMode = isReadOnlyAction ? "read" : "write";
 
     // Phase 1: pure config/driver/sandbox resolution BEFORE taking any lock.
-    const built = buildHarnessCommand(input.target, {
-      root: input.codeRoot,
-      action: input.action,
-      prompt: input.prompt,
-      nativeSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
-      harnesses: input.harnesses,
-      structuredJson: true,
-      ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
-    });
+    const built = isProtocolOnlyHarness(input.target.harness)
+      ? undefined
+      : buildHarnessCommand(input.target, {
+          root: input.codeRoot,
+          action: input.action,
+          prompt: input.prompt,
+          nativeSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
+          harnesses: input.harnesses,
+          structuredJson: true,
+          ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
+        });
 
     const resolveCtx = {
       target: input.target,
@@ -550,8 +553,9 @@ export class RunSupervisor {
       structuredJsonEnabled: true,
       rpcFallbackHarnesses: new Set<HarnessId>(),
       commandBuilderAvailable: false,
-      built,
+      ...(built ? { built } : {}),
       resumedSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
+      ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
       disableRpcStdio: input.disableRpcStdio === true,
     };
     const driverPlan = this.deps.driverRegistry.resolve(resolveCtx);
@@ -809,6 +813,7 @@ export class RunSupervisor {
         ...(input.fallbackInputAttachments && input.fallbackInputAttachments.length > 0
           ? { fallbackInputAttachments: input.fallbackInputAttachments }
           : {}),
+        ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
         harness: input.target.harness,
         model: input.target.model,
         reasoningEffort: input.target.reasoningEffort,

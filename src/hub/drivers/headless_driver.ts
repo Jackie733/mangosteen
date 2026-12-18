@@ -1,6 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { MangosteenError } from "../../core/errors.ts";
+import type { HarnessId } from "../../core/types.ts";
 import { createHarnessStreamAdapter, type AdapterLineResult } from "../stream_adapters.ts";
+import { isProtocolOnlyHarness } from "./acp_profiles.ts";
 import type {
   DriverAttachOptions,
   DriverCapabilities,
@@ -22,14 +25,19 @@ function headlessCapabilities(resumedSessionId?: string): DriverCapabilities {
 
 export const headlessCliDriver: HarnessRunDriver = {
   id: "headless_cli",
-  canHandle: () => true,
-  resolveSpawn: (ctx) => ({
-    command: ctx.built.command,
-    args: ctx.built.args,
-    displayCommand: ctx.built.displayCommand,
-    stdioPipe: ctx.built.stdinPrompt !== undefined,
-    ...(ctx.built.stdinPrompt !== undefined ? { stdinPrompt: ctx.built.stdinPrompt } : {}),
-  }),
+  canHandle: (ctx) => !isProtocolOnlyHarness(ctx.target.harness) && Boolean(ctx.built),
+  resolveSpawn: (ctx) => {
+    if (!ctx.built) {
+      throw new MangosteenError("invalid_input", `Harness ${ctx.target.harness} 不支持 headless CLI 启动`);
+    }
+    return {
+      command: ctx.built.command,
+      args: ctx.built.args,
+      displayCommand: ctx.built.displayCommand,
+      stdioPipe: ctx.built.stdinPrompt !== undefined,
+      ...(ctx.built.stdinPrompt !== undefined ? { stdinPrompt: ctx.built.stdinPrompt } : {}),
+    };
+  },
   capabilities: (ctx) => headlessCapabilities(ctx.resumedSessionId),
   attach: (child, options) => {
     const capabilities = headlessCapabilities(options.resumedSessionId);
@@ -175,6 +183,7 @@ export const headlessCliDriver: HarnessRunDriver = {
  * 下一轮由续跑链路以 `disableRpcStdio: true` 改走命令行，且只重试一次。
  */
 export function shouldFallbackToHeadless(input: {
+  harness?: HarnessId;
   rpcStdio: boolean;
   disableRpcStdio?: boolean;
   cancelled: boolean;
@@ -183,6 +192,9 @@ export function shouldFallbackToHeadless(input: {
   exitCode: number | null;
   handshakeFailed?: boolean;
 }): boolean {
+  if (input.harness && isProtocolOnlyHarness(input.harness)) {
+    return false;
+  }
   return (
     input.rpcStdio &&
     !input.disableRpcStdio &&

@@ -14,6 +14,7 @@ import {
 } from "../../src/core/engine.ts";
 import { withProjectWriteLock } from "../../src/core/fs.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
+import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
@@ -132,13 +133,30 @@ function makeNoopMockDriver(): HarnessRunDriver {
   };
 }
 
-function makeArgCaptureDriver(capture: { args?: string[]; action?: string }): HarnessRunDriver {
+function makeArgCaptureDriver(capture: {
+  args?: string[];
+  action?: string;
+  resumedSessionId?: string;
+  selectedModel?: string;
+  selectedEffort?: string;
+  hadBuilt?: boolean;
+}): HarnessRunDriver {
   return {
-    id: "headless_cli",
+    id: "acp",
     canHandle: () => true,
     resolveSpawn: (ctx) => {
-      capture.args = ctx.built.args;
+      capture.args = ctx.built?.args;
+      capture.hadBuilt = ctx.built !== undefined;
       capture.action = ctx.action;
+      capture.resumedSessionId = ctx.resumedSessionId;
+      const modelInfo =
+        ctx.targetHarnessInfo?.models.find((m) => m.id === ctx.target.model) ??
+        ctx.targetHarnessInfo?.models.find(
+          (m) => m.effortVariants && Object.values(m.effortVariants).includes(ctx.target.model),
+        );
+      const selection = AGY_ACP_PROFILE.resolveConfigSelection?.(ctx.target, modelInfo);
+      capture.selectedModel = selection?.model;
+      capture.selectedEffort = selection?.reasoningEffort;
       return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
     },
     capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -148,7 +166,7 @@ function makeArgCaptureDriver(capture: { args?: string[]; action?: string }): Ha
         return { exitCode: 0 };
       })();
       return {
-        driverId: "headless_cli",
+        driverId: "acp",
         capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
         done,
         cancel: () => {},
@@ -392,33 +410,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
     ];
 
-    let reviewArgs: string[] = [];
-    const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: (ctx) => {
-        if (ctx.action === "review") reviewArgs = ctx.built.args;
-        return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
-      },
-      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
-      attach: (_child, options) => {
-        const done = (async () => {
-          options.onReplyText("审查完成。");
-          return { exitCode: 0 };
-        })();
-        return {
-          driverId: "headless_cli",
-          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
-          done,
-          cancel: () => {},
-          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
+    const capture: {
+      args?: string[];
+      action?: string;
+      resumedSessionId?: string;
+      selectedModel?: string;
+      selectedEffort?: string;
+      hadBuilt?: boolean;
+    } = {};
 
-    const executor = new HubExecutor({ initialHarnesses: harnesses, driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({
+      initialHarnesses: harnesses,
+      driverRegistry: new RunDriverRegistry([makeArgCaptureDriver(capture)]),
+    });
     const task = await createTask(repoRoot, { title: "Variant reviewer" });
     await createTaskWorktree(repoRoot, task.id);
 
@@ -435,9 +439,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       model: "gemini-4-hydrogen",
       reasoningEffort: "low",
     });
-    // The actual CLI command launches the selected variant, not the family default (high).
-    expect(reviewArgs).toContain("gemini-4-hydrogen-low");
-    expect(reviewArgs).not.toContain("gemini-4-hydrogen-high");
+    // AGY is protocol-only (no legacy headless built command) and maps to ACP base model + thought_level.
+    expect(capture.hadBuilt).toBe(false);
+    expect(capture.selectedModel).toBe("gemini-4-hydrogen");
+    expect(capture.selectedEffort).toBe("low");
   });
 
   test("dispatches the explicitly selected model while the initial catalog probe is pending", async () => {
@@ -510,7 +515,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       healthy: true,
     });
 
-    const capture: { args?: string[]; action?: string } = {};
+    const capture: {
+      args?: string[];
+      action?: string;
+      resumedSessionId?: string;
+      selectedModel?: string;
+      selectedEffort?: string;
+      hadBuilt?: boolean;
+    } = {};
     const executor = new HubExecutor({
       initialHarnesses: [makeHydrogenHarness()],
       driverRegistry: new RunDriverRegistry([makeArgCaptureDriver(capture)]),
@@ -529,11 +541,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       reasoningEffort: "low",
       handoffMode: "native_resume",
     });
-    // The legacy cursor resumes the original native session at the implied depth.
-    expect(capture.args).toContain("--conversation");
-    expect(capture.args).toContain("sess-legacy-agy");
-    expect(capture.args).toContain("gemini-4-hydrogen-low");
-    expect(capture.args).not.toContain("gemini-4-hydrogen-high");
+    // The legacy cursor resumes the original native session via ACP at the implied depth.
+    expect(capture.hadBuilt).toBe(false);
+    expect(capture.resumedSessionId).toBe("sess-legacy-agy");
+    expect(capture.selectedModel).toBe("gemini-4-hydrogen");
+    expect(capture.selectedEffort).toBe("low");
   });
 
   test("resumes an AGY conversation keyed by the default effort variant when no depth is configured", async () => {
@@ -571,7 +583,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       healthy: true,
     });
 
-    const capture: { args?: string[]; action?: string } = {};
+    const capture: {
+      args?: string[];
+      action?: string;
+      resumedSessionId?: string;
+      selectedModel?: string;
+      selectedEffort?: string;
+      hadBuilt?: boolean;
+    } = {};
     const executor = new HubExecutor({
       initialHarnesses: [makeHydrogenHarness()],
       driverRegistry: new RunDriverRegistry([makeArgCaptureDriver(capture)]),
@@ -589,10 +608,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       model: "gemini-4-hydrogen",
       handoffMode: "native_resume",
     });
-    // The cursor lookup must find the default variant key and resume that native session.
-    expect(capture.args).toContain("--conversation");
-    expect(capture.args).toContain("sess-default-agy");
-    expect(capture.args).toContain("gemini-4-hydrogen-high");
+    // The cursor lookup must find the default variant key and resume that native session via ACP.
+    expect(capture.hadBuilt).toBe(false);
+    expect(capture.resumedSessionId).toBe("sess-default-agy");
+    expect(capture.selectedModel).toBe("gemini-4-hydrogen");
+    expect(capture.selectedEffort).toBe("high");
   });
 
   test("clamps a manual /review depth to the current AGY variant range", async () => {
@@ -607,7 +627,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       checks: { commands: [] },
     });
 
-    const capture: { args?: string[]; action?: string } = {};
+    const capture: {
+      args?: string[];
+      action?: string;
+      resumedSessionId?: string;
+      selectedModel?: string;
+      selectedEffort?: string;
+      hadBuilt?: boolean;
+    } = {};
     const executor = new HubExecutor({
       // The current catalog only supports low and high; `minimal` must adapt to low.
       initialHarnesses: [makeHydrogenHarness({ efforts: ["low", "high"], defaultEffort: "high" })],
@@ -628,8 +655,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       model: "gemini-4-hydrogen",
       reasoningEffort: "low",
     });
-    expect(capture.args).toContain("gemini-4-hydrogen-low");
-    expect(capture.args).not.toContain("gemini-4-hydrogen-high");
+    expect(capture.hadBuilt).toBe(false);
+    expect(capture.selectedModel).toBe("gemini-4-hydrogen");
+    expect(capture.selectedEffort).toBe("low");
   });
 
   test("handles /check, /compact, and queues a Plan steer during an Auto run", async () => {

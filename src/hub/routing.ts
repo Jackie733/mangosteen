@@ -107,18 +107,12 @@ export function resolveTargetVariant(target: ModelTarget, harnesses: HarnessInfo
 export interface ResolvedVariant {
   model: string;
   reasoningEffort?: ReasoningEffort;
-  /**
-   * Whether the caller should pass `--effort <reasoningEffort>` to the `agy` CLI.
-   * Effort-suffixed variants (`effortVariants`, `effortLocked`, or explicit `*-medium` IDs)
-   * already encode the depth in `--model`, and AGY rejects `--effort` on those model IDs.
-   */
-  passEffortFlag?: boolean;
 }
 
 /**
- * Resolve the concrete model id an AGY-style effort family will launch. Shared by command
- * building and provider-session cursor lookup so both always agree on the selected variant —
- * including the default variant chosen when no explicit depth is configured.
+ * Resolve the concrete effort-suffixed variant id associated with an AGY family model.
+ * Used for historical provider-session cursor lookup so tasks created before family-keyed
+ * ACP sessions still locate and resume their existing native conversation.
  */
 export function resolveAgyVariant(
   model: string,
@@ -128,10 +122,7 @@ export function resolveAgyVariant(
   const suffixEffort = extractAgyEffortSuffix(model);
   let resolvedModel = model;
   let resolvedEffort = effort && AGY_EFFORT_VALUES.includes(effort) ? effort : undefined;
-  let passEffortFlag = Boolean(resolvedEffort && !suffixEffort);
   if (modelInfo?.effortVariants) {
-    // Saved depths may be outside the current model's range; clamp so the launched variant
-    // matches the persisted run record instead of silently falling back to the family default.
     const targetEff = clampEffortToModel(effort, modelInfo) ?? modelInfo.defaultEffort;
     if (targetEff && modelInfo.effortVariants[targetEff]) {
       resolvedModel = modelInfo.effortVariants[targetEff]!;
@@ -148,27 +139,19 @@ export function resolveAgyVariant(
         resolvedEffort = undefined;
       }
     }
-    passEffortFlag = false;
   } else if (modelInfo?.effortLocked) {
     resolvedEffort =
       modelInfo.defaultEffort && AGY_EFFORT_VALUES.includes(modelInfo.defaultEffort)
         ? modelInfo.defaultEffort
         : undefined;
-    passEffortFlag = false;
   } else if (modelInfo?.supportedEfforts && modelInfo.supportedEfforts.length === 0) {
     resolvedEffort = undefined;
-    passEffortFlag = false;
   } else if (suffixEffort) {
-    // Without catalog metadata, an explicit suffixed model (e.g. `gemini-4-hydrogen-low`)
-    // runs the variant encoded in its ID; report the suffix as the effective effort instead of
-    // retaining a conflicting requested effort.
     resolvedEffort = suffixEffort;
-    passEffortFlag = false;
   }
   return {
     model: resolvedModel,
     ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
-    passEffortFlag,
   };
 }
 

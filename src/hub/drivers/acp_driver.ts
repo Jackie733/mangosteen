@@ -1,12 +1,16 @@
 import type { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { MangosteenError } from "../../core/errors.ts";
-import type {
-  ApprovalKind,
-  ElicitationResponsePayload,
-  ReasoningEffort,
-  RunTokenUsage,
+import {
+  MAX_ATTACHMENT_BYTES,
+  REASONING_EFFORTS,
+  type ApprovalKind,
+  type ElicitationResponsePayload,
+  type ReasoningEffort,
+  type RunTokenUsage,
 } from "../../core/types.ts";
 import { createReplySegmentTracker } from "../../core/reply_segments.ts";
 import { sanitizeOutput } from "../../core/validate.ts";
@@ -18,6 +22,7 @@ import {
 import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput } from "../elicitation_broker.ts";
 import { buildHarnessIsolationArgs } from "../harness_cmd.ts";
+import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
@@ -35,6 +40,7 @@ import type { AcpHarnessProfile } from "./acp_profiles.ts";
 import type {
   DriverAttachOptions,
   DriverCapabilities,
+  DriverInputAttachment,
   HarnessRunDriver,
   RunDriverSession,
   RunPermissionPolicy,
@@ -45,6 +51,9 @@ export interface AcpSessionOptions {
   cwd: string;
   prompt: string;
   fallbackFreshPrompt?: string;
+  inputAttachments?: DriverInputAttachment[];
+  fallbackInputAttachments?: DriverInputAttachment[];
+  extraDirs?: string[];
   model?: string;
   reasoningEffort?: ReasoningEffort;
   resumedSessionId?: string;
@@ -53,11 +62,13 @@ export interface AcpSessionOptions {
   modelInfo?: DiscoveredModel;
   onActivity?: () => void;
   onSessionId?: (sessionId: string) => void;
+  onEffectiveModel?: (update: { model?: string; fallback?: boolean }) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
   onTraceEvent?: (event: PartialTraceEvent) => void;
   onContextUsage?: (update: { contextTokens?: number; usage?: RunTokenUsage }) => void;
   onUsage?: (usage: RunTokenUsage, turnsCount?: number) => void;
   onReplyText?: (text: string) => void;
+  onGeneratedMedia?: (media: CapturedGeneratedMedia) => void;
   onDisplayText?: (text: string) => void;
   onWarning?: (line: string) => void;
   onApprovalRequest: RunApprovalHandler;
@@ -129,14 +140,15 @@ function toApprovalKind(permClass: ToolPermissionClass): ApprovalKind {
 
 /**
  * 从 Agent 宣告的会话模式中选择当前操作支持的第一个候选。
- * 写入运行使用 Qoder 的 `yolo` 或 OpenCode 的 `build`。
+ * 写入运行优先匹配 Qoder `yolo`、OpenCode `build` 或 AGY `accept-edits`
+ * （AGY 的 `accept-edits` 自动批准工作区内编辑，Shell 命令仍走 `session/request_permission` 守住审批策略）。
  */
 export function resolveAcpNativeModeCandidates(
   policy: RunPermissionPolicy,
   osSandboxActive: boolean,
 ): string[] {
   if (policy === "active_review") return osSandboxActive ? ["plan", "yolo", "dontAsk"] : ["plan", "dontAsk"];
-  return ["yolo", "build"];
+  return ["yolo", "build", "accept-edits"];
 }
 
 function extractAcpContentText(content: unknown): string {
@@ -155,6 +167,102 @@ function extractAcpContentText(content: unknown): string {
   return "";
 }
 
+function extractAcpContentImages(content: unknown): Array<{ base64Data: string; mimeType?: string }> {
+  if (!content || typeof content !== "object") return [];
+  if (Array.isArray(content)) {
+    return content.flatMap((item) => extractAcpContentImages(item));
+  }
+  const rec = content as Record<string, unknown>;
+  if (rec.type === "image" && typeof rec.data === "string" && rec.data.trim()) {
+    return [
+      {
+        base64Data: rec.data.trim(),
+        ...(typeof rec.mimeType === "string" && rec.mimeType.trim() ? { mimeType: rec.mimeType.trim() } : {}),
+      },
+    ];
+  }
+  if (rec.type === "content" && rec.content) {
+    return extractAcpContentImages(rec.content);
+  }
+  return [];
+}
+
+function parseAcpCommandExitCode(rawOutput: unknown): number | undefined {
+  let text = "";
+  if (typeof rawOutput === "string") {
+    text = rawOutput;
+  } else if (rawOutput && typeof rawOutput === "object" && !Array.isArray(rawOutput)) {
+    const rec = rawOutput as Record<string, unknown>;
+    if (typeof rec.exitCode === "number" && Number.isFinite(rec.exitCode)) return Math.floor(rec.exitCode);
+    if (typeof rec.exit_code === "number" && Number.isFinite(rec.exit_code)) return Math.floor(rec.exit_code);
+    if (typeof rec.output === "string") text = rec.output;
+    else if (typeof rec.content === "string") text = rec.content;
+  }
+  if (!text) return undefined;
+  const head = text.slice(0, 320);
+  const match = /(?:^|\r?\n)Command exited with code (\d+)\.(?:\r?\n|$)/.exec(head);
+  if (!match?.[1]) return undefined;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function extractExistingDirs(dirs?: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const dir of Array.from(new Set(dirs ?? []))) {
+    if (!dir) continue;
+    try {
+      if (fs.existsSync(dir)) out.push(dir);
+    } catch {
+      // Ignore inaccessible dir.
+    }
+  }
+  return out;
+}
+
+function buildAcpPromptBlocks(
+  text: string,
+  attachments: readonly DriverInputAttachment[] | undefined,
+  supportsImage: boolean,
+): Array<Record<string, unknown>> {
+  const blocks: Array<Record<string, unknown>> = [{ type: "text", text }];
+  if (!supportsImage || !attachments || attachments.length === 0) return blocks;
+  for (const att of attachments) {
+    if (!att.mimeType.startsWith("image/") || !att.path) continue;
+    try {
+      const stat = fs.statSync(att.path);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_ATTACHMENT_BYTES) continue;
+      const base64 = fs.readFileSync(att.path).toString("base64");
+      if (!base64) continue;
+      blocks.push({
+        type: "image",
+        mimeType: att.mimeType,
+        data: base64,
+      });
+    } catch {
+      // Fall back gracefully to path references already injected in the text prompt.
+    }
+  }
+  return blocks;
+}
+
+function pickNearestEffortOption(desired: string, allowedValues: readonly string[]): string | undefined {
+  if (allowedValues.length === 0 || allowedValues.includes(desired)) return desired;
+  const desiredIdx = REASONING_EFFORTS.indexOf(desired as ReasoningEffort);
+  if (desiredIdx < 0) return undefined;
+  let best: string | undefined;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const candidate of allowedValues) {
+    const idx = REASONING_EFFORTS.indexOf(candidate as ReasoningEffort);
+    if (idx < 0) continue;
+    const dist = Math.abs(idx - desiredIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 function extractLocations(locations: unknown): string[] {
   if (!Array.isArray(locations)) return [];
   const out: string[] = [];
@@ -167,7 +275,7 @@ function extractLocations(locations: unknown): string[] {
   return out;
 }
 
-function normalizeAcpUsage(raw: Record<string, unknown>): RunTokenUsage | undefined {
+export function normalizeAcpUsage(raw: Record<string, unknown>): RunTokenUsage | undefined {
   // ACP 契约：inputTokens 是输入总量，cachedRead/Write 为其子集，不能重复相加。
   const inputTokens = toSafeCount(raw.inputTokens ?? raw.input_tokens);
   const cacheRead = toSafeCount(
@@ -176,11 +284,16 @@ function normalizeAcpUsage(raw: Record<string, unknown>): RunTokenUsage | undefi
   const cacheWrite = toSafeCount(
     raw.cachedWriteTokens ?? raw.cached_write_tokens ?? raw.cacheWriteTokens ?? raw.cache_write_input_tokens,
   );
-  const output = toSafeCount(raw.outputTokens ?? raw.output_tokens);
+  const rawOutput = toSafeCount(raw.outputTokens ?? raw.output_tokens);
   const reasoning = toSafeCount(
     raw.thoughtTokens ?? raw.thought_tokens ?? raw.reasoningTokens ?? raw.reasoning_tokens,
   );
   const reportedTotal = toSafeCount(raw.totalTokens ?? raw.total_tokens);
+  // AGY/Gemini ACP 返回的 outputTokens 已包含 thoughtTokens（totalTokens === inputTokens + outputTokens），
+  // 需拆出净输出 token，避免总 token 与费用双倍累加。
+  const thoughtIncludedInOutput =
+    reasoning > 0 && reportedTotal > 0 && reportedTotal === inputTokens + rawOutput && reasoning <= rawOutput;
+  const output = thoughtIncludedInOutput ? Math.max(0, rawOutput - reasoning) : rawOutput;
   const uncachedInputTokens = Math.max(0, inputTokens - cacheRead - cacheWrite);
   const totalTokens = Math.max(reportedTotal, inputTokens + output + reasoning);
   if (totalTokens === 0 && inputTokens === 0 && output === 0) return undefined;
@@ -250,11 +363,40 @@ export function driveAcpProcess(
   let roundUsage: RunTokenUsage | undefined;
   let accumulatedUsage: RunTokenUsage | undefined;
   let lastInterruptedReply = "";
+  let currentConfigOptions: Array<Record<string, unknown>> = [];
+  let childExited = false;
+  let resolveChildExit!: () => void;
+  const childExitPromise = new Promise<void>((resolve) => {
+    resolveChildExit = resolve;
+  });
   const completedRoundReplies: string[] = [];
   const replyTracker = createReplySegmentTracker();
   const pendingSteers: Array<{ steerId: string; text: string }> = [];
   const pending = new Map<number, PendingRpc>();
   const activeTools = new Map<string, ActiveToolState>();
+  const emittedImageDigests = new Set<string>();
+
+  const emitContentImages = (content: unknown) => {
+    const images = extractAcpContentImages(content);
+    for (const img of images) {
+      const digest = createHash("sha256").update(img.base64Data).digest("hex");
+      if (emittedImageDigests.has(digest)) continue;
+      emittedImageDigests.add(digest);
+      options.onGeneratedMedia?.({
+        base64Data: img.base64Data,
+        ...(img.mimeType ? { mimeType: img.mimeType } : {}),
+        origin: "acp_content",
+      });
+    }
+  };
+
+  const updateConfigOptions = (raw: unknown) => {
+    if (Array.isArray(raw)) {
+      currentConfigOptions = raw.filter(
+        (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
+      );
+    }
+  };
 
   const ensureTurnStarted = () => {
     if (turnOpen) return;
@@ -414,6 +556,7 @@ export function driveAcpProcess(
     }
 
     if (kind === "agent_message_chunk") {
+      emitContentImages(update.content);
       const chunk = extractAcpContentText(update.content);
       if (!chunk) return;
       ensureTurnStarted();
@@ -426,6 +569,7 @@ export function driveAcpProcess(
     }
 
     if (kind === "tool_call") {
+      emitContentImages(update.content);
       flushBuffers();
       ensureTurnStarted();
       const callId =
@@ -476,6 +620,7 @@ export function driveAcpProcess(
     }
 
     if (kind === "tool_call_update") {
+      emitContentImages(update.content);
       const callId = typeof update.toolCallId === "string" ? update.toolCallId : "";
       const status = typeof update.status === "string" ? update.status.toLowerCase() : "";
       const existing = callId ? activeTools.get(callId) : undefined;
@@ -533,7 +678,11 @@ export function driveAcpProcess(
               ? extractAcpContentText(update.content)
               : undefined;
         const boundedOut = formatToolOutputBounded(rawOut);
-        const isError = status === "failed" || status === "cancelled";
+        const parsedExitCode = targetTool.category === "bash" ? parseAcpCommandExitCode(rawOut) : undefined;
+        const isError =
+          status === "failed" ||
+          status === "cancelled" ||
+          (parsedExitCode !== undefined && parsedExitCode !== 0);
         const files = Array.from(
           new Set([...targetTool.files, ...extractLocations(update.locations)]),
         ).slice(0, 24);
@@ -549,6 +698,7 @@ export function driveAcpProcess(
           ...(boundedOut.outputBytes !== undefined ? { outputBytes: boundedOut.outputBytes } : {}),
           ...(boundedOut.outputTruncated ? { outputTruncated: true } : {}),
           ...(isError ? { isError: true } : {}),
+          ...(parsedExitCode !== undefined ? { exitCode: parsedExitCode } : {}),
           durationMs: Math.max(0, Date.now() - targetTool.startedAt),
           ...(files.length > 0 ? { filesTouched: files } : {}),
           ...(targetTool.mgsCommand ? { mgsCommand: targetTool.mgsCommand } : {}),
@@ -560,13 +710,26 @@ export function driveAcpProcess(
       return;
     }
 
+    if (kind === "config_option_update") {
+      updateConfigOptions(update.configOptions);
+      return;
+    }
+
     if (kind === "usage_update") {
       const used = toSafeCount(update.used);
       if (used > 0) {
         latestContextTokens = used;
       }
+      const metaAgy =
+        update._meta && typeof update._meta === "object"
+          ? ((update._meta as Record<string, unknown>).antigravity as Record<string, unknown> | undefined)
+          : undefined;
       const rawUsage =
-        update.usage && typeof update.usage === "object" ? (update.usage as Record<string, unknown>) : update;
+        metaAgy?.turnUsage && typeof metaAgy.turnUsage === "object"
+          ? (metaAgy.turnUsage as Record<string, unknown>)
+          : update.usage && typeof update.usage === "object"
+            ? (update.usage as Record<string, unknown>)
+            : update;
       const normalized = normalizeAcpUsage(rawUsage);
       if (normalized) roundUsage = normalized;
       if (used > 0 || normalized) {
@@ -673,12 +836,19 @@ export function driveAcpProcess(
   child.stdout?.on("data", onStdoutData);
 
   const onExitOrClose = (code: number | null) => {
+    childExited = true;
+    resolveChildExit();
     closed = true;
+    const expectedShutdown = runFinished;
     runFinished = true;
     promptActive = false;
-    rejectAllPending(new Error(`${profile.logName} exited unexpectedly (code=${code ?? "null"})`));
+    if (!expectedShutdown) {
+      rejectAllPending(new Error(`${profile.logName} exited unexpectedly (code=${code ?? "null"})`));
+    }
   };
   const onChildError = (err: Error) => {
+    childExited = true;
+    resolveChildExit();
     closed = true;
     runFinished = true;
     promptActive = false;
@@ -701,6 +871,25 @@ export function driveAcpProcess(
     }
   };
 
+  const gracefulCloseChild = async () => {
+    runFinished = true;
+    try {
+      child.stdin?.end();
+    } catch {
+      // Ignore stdin close errors.
+    }
+    if (!childExited) {
+      await Promise.race([
+        childExitPromise,
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          t.unref?.();
+        }),
+      ]);
+    }
+    cleanupChild();
+  };
+
   const runProtocol = async (): Promise<{
     exitCode: number;
     sessionId?: string;
@@ -710,24 +899,49 @@ export function driveAcpProcess(
   }> => {
     let actuallyResumed: boolean | undefined = options.resumedSessionId ? false : undefined;
     try {
-      await sendRequest("initialize", {
+      const initResult = await sendRequest<Record<string, unknown>>("initialize", {
         protocolVersion: 1,
         clientCapabilities: options.onElicitationRequest ? { elicitation: { form: {} } } : {},
         clientInfo: { name: "mangosteen", version: "5.0.0" },
       });
 
+      const agentCaps =
+        initResult?.agentCapabilities && typeof initResult.agentCapabilities === "object"
+          ? (initResult.agentCapabilities as Record<string, unknown>)
+          : undefined;
+      const sessionCaps =
+        (agentCaps?.sessionCapabilities && typeof agentCaps.sessionCapabilities === "object"
+          ? (agentCaps.sessionCapabilities as Record<string, unknown>)
+          : undefined) ??
+        (agentCaps?.session_capabilities && typeof agentCaps.session_capabilities === "object"
+          ? (agentCaps.session_capabilities as Record<string, unknown>)
+          : undefined);
+      const promptCaps =
+        agentCaps?.promptCapabilities && typeof agentCaps.promptCapabilities === "object"
+          ? (agentCaps.promptCapabilities as Record<string, unknown>)
+          : undefined;
+      const supportsAdditionalDirs = Boolean(sessionCaps && "additionalDirectories" in sessionCaps);
+      const supportsPromptImage = promptCaps?.image === true;
+      const additionalDirectories = supportsAdditionalDirs ? extractExistingDirs(options.extraDirs) : [];
+
       let sessionResult: Record<string, unknown> | null = null;
       if (options.resumedSessionId) {
         try {
-          const resumed = await sendRequest<Record<string, unknown>>("session/resume", {
+          const resumed = await sendRequest<Record<string, unknown> | null>("session/resume", {
             sessionId: options.resumedSessionId,
             cwd: options.cwd,
             mcpServers: [],
+            ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
           });
-          if (resumed && typeof resumed.sessionId === "string" && resumed.sessionId) {
-            sessionResult = resumed;
-            actuallyResumed = true;
-          }
+          // ACP ResumeSessionResponse may omit sessionId (e.g. `{}` or `{ configOptions, models }`);
+          // a resolved RPC response means resume succeeded — reuse the requested sessionId when absent.
+          const resumedObj = resumed && typeof resumed === "object" ? resumed : {};
+          const echoedSessionId =
+            typeof resumedObj.sessionId === "string" && resumedObj.sessionId.trim()
+              ? resumedObj.sessionId.trim()
+              : options.resumedSessionId;
+          sessionResult = { ...resumedObj, sessionId: echoedSessionId };
+          actuallyResumed = true;
         } catch (err) {
           // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
           if (closed) throw err;
@@ -742,6 +956,7 @@ export function driveAcpProcess(
         sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
           cwd: options.cwd,
           mcpServers: [],
+          ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
         });
       }
 
@@ -753,10 +968,29 @@ export function driveAcpProcess(
       sessionId = resolvedSessionId;
       options.onSessionId?.(sessionId);
 
-      const configOptions = Array.isArray(sessionResult.configOptions)
-        ? (sessionResult.configOptions as Array<Record<string, unknown>>)
+      updateConfigOptions(sessionResult.configOptions);
+      const modelConfig = currentConfigOptions.find((c) => c?.id === "model" || c?.category === "model");
+      const rawModelsField =
+        sessionResult.models && typeof sessionResult.models === "object"
+          ? (sessionResult.models as Record<string, unknown>)
+          : undefined;
+      const modelsCurrentId =
+        typeof rawModelsField?.currentModelId === "string" && rawModelsField.currentModelId.trim()
+          ? rawModelsField.currentModelId.trim()
+          : undefined;
+      const availableModelIds = Array.isArray(rawModelsField?.availableModels)
+        ? (rawModelsField.availableModels as Array<Record<string, unknown>>)
+            .map((m) => (typeof m?.modelId === "string" ? m.modelId : typeof m?.id === "string" ? m.id : ""))
+            .filter(Boolean)
         : [];
-      const modelConfig = configOptions.find((c) => c?.id === "model" || c?.category === "model");
+      const hasAvailableModels = Boolean(modelConfig) || availableModelIds.length > 0;
+      const resumedReturnedMinimalEmpty =
+        actuallyResumed === true &&
+        sessionResult.configOptions === undefined &&
+        sessionResult.models === undefined;
+      if (profile.requireModelConfig && !hasAvailableModels && !resumedReturnedMinimalEmpty) {
+        throw new Error(`${profile.logName} 无法加载可用模型目录，请检查登录状态或网络代理连接`);
+      }
 
       const selection = profile.resolveConfigSelection
         ? profile.resolveConfigSelection(
@@ -771,33 +1005,96 @@ export function driveAcpProcess(
       const targetModel = selection.model;
       const targetEffort = selection.reasoningEffort;
 
+      const useModelsOnlyProtocol = !modelConfig && (availableModelIds.length > 0 || Boolean(modelsCurrentId));
+      const currentModel =
+        typeof modelConfig?.currentValue === "string" ? modelConfig.currentValue : modelsCurrentId;
+      let effectiveModel = currentModel;
+      let modelFallback = false;
+
       if (targetModel && targetModel !== "default") {
-        const currentModel = typeof modelConfig?.currentValue === "string" ? modelConfig.currentValue : undefined;
-        const allowedModels = Array.isArray(modelConfig?.options)
-          ? (modelConfig.options as Array<Record<string, unknown>>)
-              .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
-              .filter(Boolean)
-          : [];
-        const modelSupported = allowedModels.length === 0 || allowedModels.includes(targetModel);
-        if (modelSupported && currentModel !== targetModel) {
-          try {
-            await sendRequest("session/set_config_option", {
-              sessionId,
-              configId: typeof modelConfig?.id === "string" ? modelConfig.id : "model",
-              value: targetModel,
-            });
-          } catch (err) {
-            const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${targetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
-            options.onWarning?.(note);
+        const strippedTarget = targetModel.replace(/-(minimal|low|medium|high|xhigh|max)$/i, "");
+        if (useModelsOnlyProtocol) {
+          // Models-only ACP session (no `model` configOption): match against `models.availableModels`
+          // and switch via `session/set_model`.
+          const variantCandidate = targetEffort ? `${strippedTarget}-${targetEffort}` : undefined;
+          let resolvedTargetModel: string | undefined;
+          if (variantCandidate && availableModelIds.includes(variantCandidate)) {
+            resolvedTargetModel = variantCandidate;
+          } else if (availableModelIds.length === 0 || availableModelIds.includes(targetModel)) {
+            resolvedTargetModel = targetModel;
+          } else if (strippedTarget !== targetModel && availableModelIds.includes(strippedTarget)) {
+            resolvedTargetModel = strippedTarget;
+          } else if (targetEffort) {
+            const prefix = `${strippedTarget}-`;
+            const familyEfforts = availableModelIds
+              .filter((id) => id.startsWith(prefix))
+              .map((id) => id.slice(prefix.length));
+            const nearest = pickNearestEffortOption(targetEffort, familyEfforts);
+            if (nearest && availableModelIds.includes(`${prefix}${nearest}`)) {
+              resolvedTargetModel = `${prefix}${nearest}`;
+            }
           }
-        } else if (!modelSupported) {
-          options.onWarning?.(
-            `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
-          );
+
+          if (resolvedTargetModel) {
+            effectiveModel = resolvedTargetModel;
+            if (currentModel !== resolvedTargetModel) {
+              try {
+                await sendRequest("session/set_model", {
+                  sessionId,
+                  modelId: resolvedTargetModel,
+                });
+              } catch (err) {
+                effectiveModel = currentModel;
+                modelFallback = true;
+                const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${resolvedTargetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
+                options.onWarning?.(note);
+              }
+            }
+          } else {
+            modelFallback = true;
+            options.onWarning?.(
+              `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
+            );
+          }
+        } else {
+          const allowedModels = Array.isArray(modelConfig?.options)
+            ? (modelConfig.options as Array<Record<string, unknown>>)
+                .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
+                .filter(Boolean)
+            : [];
+          const resolvedTargetModel =
+            allowedModels.length === 0 || allowedModels.includes(targetModel)
+              ? targetModel
+              : strippedTarget !== targetModel && allowedModels.includes(strippedTarget)
+                ? strippedTarget
+                : undefined;
+          if (resolvedTargetModel) {
+            effectiveModel = resolvedTargetModel;
+            if (currentModel !== resolvedTargetModel) {
+              try {
+                const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
+                  sessionId,
+                  configId: typeof modelConfig?.id === "string" ? modelConfig.id : "model",
+                  value: resolvedTargetModel,
+                });
+                updateConfigOptions(setRes?.configOptions);
+              } catch (err) {
+                effectiveModel = currentModel;
+                modelFallback = true;
+                const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${resolvedTargetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
+                options.onWarning?.(note);
+              }
+            }
+          } else {
+            modelFallback = true;
+            options.onWarning?.(
+              `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
+            );
+          }
         }
       }
 
-      const modeConfig = configOptions.find((c) => c?.id === "mode" || c?.category === "mode");
+      const modeConfig = currentConfigOptions.find((c) => c?.id === "mode" || c?.category === "mode");
       if (modeConfig && typeof modeConfig.id === "string") {
         const availableModes = Array.isArray(modeConfig.options)
           ? (modeConfig.options as Array<Record<string, unknown>>)
@@ -810,11 +1107,12 @@ export function driveAcpProcess(
         ).find((m) => availableModes.includes(m));
         if (desiredMode && modeConfig.currentValue !== desiredMode) {
           try {
-            await sendRequest("session/set_config_option", {
+            const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
               sessionId,
               configId: modeConfig.id,
               value: desiredMode,
             });
+            updateConfigOptions(setRes?.configOptions);
           } catch (err) {
             options.onWarning?.(
               `[mangosteen] ⚠️ ${profile.logName} 切换权限模式 ${desiredMode} 失败 (${err instanceof Error ? err.message : String(err)})\n`,
@@ -824,7 +1122,7 @@ export function driveAcpProcess(
       }
 
       if (targetEffort) {
-        const effortConfig = configOptions.find((c) => {
+        const effortConfig = currentConfigOptions.find((c) => {
           const id = typeof c?.id === "string" ? c.id.toLowerCase() : "";
           const cat = typeof c?.category === "string" ? c.category.toLowerCase() : "";
           return (
@@ -845,29 +1143,41 @@ export function driveAcpProcess(
                 .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
                 .filter(Boolean)
             : [];
-          const effortSupported = allowedValues.length === 0 || allowedValues.includes(targetEffort);
-          if (effortSupported && currentEffort !== targetEffort) {
+          const desiredEffort = pickNearestEffortOption(targetEffort, allowedValues);
+          if (desiredEffort && currentEffort !== desiredEffort) {
             try {
-              await sendRequest("session/set_config_option", {
+              const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
                 sessionId,
                 configId: effortConfig.id,
-                value: targetEffort,
+                value: desiredEffort,
               });
+              updateConfigOptions(setRes?.configOptions);
             } catch (err) {
-              const note = `[mangosteen] ⚠️ ${profile.logName} 设置思考深度 ${targetEffort} 失败 (${err instanceof Error ? err.message : String(err)})\n`;
+              const note = `[mangosteen] ⚠️ ${profile.logName} 设置思考深度 ${desiredEffort} 失败 (${err instanceof Error ? err.message : String(err)})\n`;
               options.onWarning?.(note);
             }
           }
         }
       }
 
+      if (effectiveModel || modelFallback) {
+        options.onEffectiveModel?.({
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(modelFallback ? { fallback: true } : {}),
+        });
+      }
+
       options.onDisplayText?.(
-        `⚡ ${profile.displayName} 引擎已就绪 (model: ${options.model || "default"}, session: ${sessionId})\n`,
+        `⚡ ${profile.displayName} 引擎已就绪 (model: ${effectiveModel || options.model || "default"}, session: ${sessionId})\n`,
       );
 
       promptDispatched = true;
       let currentPromptText =
         actuallyResumed === false && options.fallbackFreshPrompt ? options.fallbackFreshPrompt : options.prompt;
+      let currentAttachments: readonly DriverInputAttachment[] | undefined =
+        actuallyResumed === false && options.fallbackInputAttachments
+          ? options.fallbackInputAttachments
+          : options.inputAttachments;
 
       while (true) {
         roundUsage = undefined;
@@ -875,9 +1185,11 @@ export function driveAcpProcess(
         let promptRes: Record<string, unknown> | null = null;
         let promptErr: unknown = null;
         try {
+          const promptBlocks = buildAcpPromptBlocks(currentPromptText, currentAttachments, supportsPromptImage);
+          currentAttachments = undefined;
           promptRes = (await sendRequest("session/prompt", {
             sessionId,
-            prompt: [{ type: "text", text: currentPromptText }],
+            prompt: promptBlocks,
           })) as Record<string, unknown> | null;
         } catch (err) {
           promptErr = err;
@@ -974,7 +1286,7 @@ export function driveAcpProcess(
         options.onUsage?.(accumulatedUsage, Math.max(1, turnIndex));
       }
 
-      cleanupChild();
+      await gracefulCloseChild();
       return {
         exitCode: 0,
         sessionId,
@@ -1069,7 +1381,7 @@ export function createAcpDriver(profile: AcpHarnessProfile): HarnessRunDriver {
     canHandle: (ctx) =>
       ctx.target.harness === profile.harness &&
       profile.supportedActions.includes(ctx.action) &&
-      rpcEligible(ctx),
+      (profile.protocolOnly === true || rpcEligible(ctx)),
     resolveSpawn: (ctx) => {
       const bin = ctx.targetHarnessInfo?.executable || profile.defaultExecutable;
       const modelInfo =
@@ -1077,11 +1389,13 @@ export function createAcpDriver(profile: AcpHarnessProfile): HarnessRunDriver {
         ctx.targetHarnessInfo?.models.find(
           (m) => m.effortVariants && Object.values(m.effortVariants).includes(ctx.target.model),
         );
-      const args = dedupeArgs([
+      const baseArgs = dedupeArgs([
         ...profile.spawnArgs,
         ...buildHarnessIsolationArgs(profile.harness, ctx.isolateGlobalConfig !== false),
         ...(profile.launchModelArgs?.(ctx.target, modelInfo) ?? []),
       ]);
+      const extraArgs = profile.extraSpawnArgs?.(ctx) ?? [];
+      const args = [...baseArgs, ...extraArgs];
       return {
         command: bin,
         args,
@@ -1128,8 +1442,7 @@ export function createCustomAcpDriver(options: { hubDir?: string } = {}): Harnes
     id: "acp",
     canHandle: (ctx) =>
       ctx.target.harness === "acp" &&
-      ["turn", "plan", "heal", "review"].includes(ctx.action) &&
-      !ctx.disableRpcStdio,
+      ["turn", "plan", "heal", "review", "summarize"].includes(ctx.action),
     resolveSpawn: (ctx) => {
       const { agent } = resolveAgentForModel(ctx.target.model);
       const bin = path.isAbsolute(agent.command)
@@ -1154,7 +1467,8 @@ export function createCustomAcpDriver(options: { hubDir?: string } = {}): Harnes
         logName: `acp:${agent.id}`,
         defaultExecutable: agent.command,
         spawnArgs: agent.args ?? [],
-        supportedActions: ["turn", "plan", "heal", "review"],
+        supportedActions: ["turn", "plan", "heal", "review", "summarize"],
+        protocolOnly: true,
         resolveConfigSelection: (target) => ({
           ...(bareModel ? { model: bareModel } : {}),
           ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
@@ -1186,6 +1500,13 @@ function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOptions {
     cwd: options.cwd,
     prompt: options.prompt,
     ...(options.fallbackFreshPrompt ? { fallbackFreshPrompt: options.fallbackFreshPrompt } : {}),
+    ...(options.inputAttachments && options.inputAttachments.length > 0
+      ? { inputAttachments: options.inputAttachments }
+      : {}),
+    ...(options.fallbackInputAttachments && options.fallbackInputAttachments.length > 0
+      ? { fallbackInputAttachments: options.fallbackInputAttachments }
+      : {}),
+    ...(options.extraDirs && options.extraDirs.length > 0 ? { extraDirs: options.extraDirs } : {}),
     model: options.model,
     reasoningEffort: options.reasoningEffort,
     resumedSessionId: options.resumedSessionId,
@@ -1194,11 +1515,13 @@ function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOptions {
     ...(options.targetModelInfo ? { modelInfo: options.targetModelInfo } : {}),
     onActivity: options.onActivity,
     onSessionId: options.onSessionId,
+    ...(options.onEffectiveModel ? { onEffectiveModel: options.onEffectiveModel } : {}),
     onDelta: options.onDelta,
     onTraceEvent: options.onTraceEvent,
     ...(options.onContextUsage ? { onContextUsage: options.onContextUsage } : {}),
     onUsage: (usage, turnsCount) => options.onAuthoritativeTotals({ usage, turnsCount }),
     onReplyText: options.onReplyText,
+    ...(options.onGeneratedMedia ? { onGeneratedMedia: options.onGeneratedMedia } : {}),
     onDisplayText: options.onDisplayText,
     onWarning: options.onWarning,
     onApprovalRequest: options.onApprovalRequest,

@@ -29,7 +29,8 @@ import {
   type RunTokenUsage,
 } from "../../src/core/types.ts";
 import { driveCodexAppServerProcess } from "../../src/hub/codex_app_server.ts";
-import { buildHarnessCommand } from "../../src/hub/harness_cmd.ts";
+import { createAcpDriver } from "../../src/hub/drivers/acp_driver.ts";
+import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
 import {
   collectAndIngestRunMedia,
   snapshotTrustedRunImages,
@@ -441,26 +442,24 @@ describe("Controlled media ingestion, markdown rewriting & security containment"
     expect(() => serveWorktreeImage(repo, "public/bad.png")).toThrow();
   });
 
-  test("adds --add-dir for AGY when extraDirs exist and resolves builtin pricing for gemini-4-neon", async () => {
+  test("adds --add-dir for AGY ACP when extraDirs exist and resolves builtin pricing for gemini-4-neon", async () => {
     const tmp = makeTempDir("mgs-agy-cmd-");
     await initProject(tmp, { name: "Demo" });
     const attDir = path.join(tmp, "attachments");
+    const extraDir2 = path.join(tmp, "extra2");
     fs.mkdirSync(attDir, { recursive: true });
+    fs.mkdirSync(extraDir2, { recursive: true });
 
-    const cmd = buildHarnessCommand(
-      { harness: "agy", model: "gemini-4-neon" },
-      {
-        root: tmp,
-        action: "turn",
-        prompt: "分析附件图片",
-        harnesses: [],
-        extraDirs: [attDir, path.join(tmp, "nonexistent")],
-      },
-    );
-    const idx = cmd.args.indexOf("--add-dir");
-    expect(idx).toBeGreaterThan(-1);
-    expect(cmd.args[idx + 1]).toBe(attDir);
-    expect(cmd.args.filter((a) => a === "--add-dir")).toHaveLength(1);
+    const agyDriver = createAcpDriver(AGY_ACP_PROFILE);
+    const spawn = agyDriver.resolveSpawn({
+      target: { harness: "agy", model: "gemini-4-neon" },
+      action: "turn",
+      structuredJsonEnabled: true,
+      rpcFallbackHarnesses: new Set(),
+      commandBuilderAvailable: false,
+      extraDirs: [attDir, attDir, extraDir2, path.join(tmp, "nonexistent")],
+    });
+    expect(spawn.args).toEqual(["acp", "--add-dir", attDir, "--add-dir", extraDir2]);
 
     const spec = resolveModelSpec("agy", "gemini-4-neon");
     expect(spec.source).toBe("builtin");

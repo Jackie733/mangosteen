@@ -1,10 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile } from "../core/fs.ts";
 import type { AgentAction, HarnessId } from "../core/types.ts";
 import { clipHeadTailUtf8 } from "../core/validate.ts";
 import { resolveHubDir } from "./registry.ts";
-import { resolveAgyVariant } from "./routing.ts";
 import type { DiscoveredModel, HarnessInfo, ModelTarget, ReasoningEffort } from "./types.ts";
 
 /** Conservative per-argv byte ceiling (Linux MAX_ARG_STRLEN=128KiB, Windows CreateProcess=32KiB). */
@@ -47,10 +47,10 @@ export const HARNESS_ISOLATION_MATRIX: Readonly<Record<HarnessId, HarnessIsolati
   },
   agy: {
     harness: "agy",
-    supported: true,
-    cliFlags: ["--disable-slash-commands"],
+    supported: false,
+    cliFlags: [],
     envOverrides: {},
-    note: "Disables user global slash command and skill expansion in print mode while keeping built-in tools.",
+    note: "AGY runs exclusively via `agy acp`; workspace writes and shell commands are governed by Mangosteen's OS sandbox and native ACP permission policy.",
   },
   qodercn: {
     harness: "qodercn",
@@ -378,45 +378,7 @@ export function buildHarnessCommand(
     }
 
     case "agy": {
-      const bin = exe || "agy";
-      const usePlanMode = isReadOnly;
-      const modelInfo =
-        info?.models.find((m) => m.id === model) ??
-        info?.models.find((m) => m.effortVariants && Object.values(m.effortVariants).includes(model));
-      // Reuse the shared resolver so cursor lookup selects the same variant this command launches.
-      const selection = resolveAgyVariant(model, effort, modelInfo);
-      const resolvedModel = selection.model;
-      const resolvedEffort = selection.reasoningEffort;
-      const cliEffort = selection.passEffortFlag ? resolvedEffort : undefined;
-
-      // AGY ignores `--mode plan` with a warning whenever `--disable-slash-commands` is active;
-      // read-only review/summarize runs are already enforced by the Hub's mandatory OS sandbox.
-      const allowPlanModeFlag = usePlanMode && !isolationFlags.includes("--disable-slash-commands");
-      const modeFlags = allowPlanModeFlag ? ["--mode", "plan"] : [];
-      const permissionFlags = usePlanMode ? [] : ["--dangerously-skip-permissions"];
-      const addDirFlags: string[] = [];
-      for (const dir of Array.from(new Set(ctx.extraDirs ?? []))) {
-        if (dir && fs.existsSync(dir)) {
-          addDirFlags.push("--add-dir", dir);
-        }
-      }
-      const args = [
-        "-p",
-        clipArgvPromptSafe(ctx.prompt),
-        ...(structuredJson ? ["--output-format", "stream-json"] : []),
-        ...modeFlags,
-        ...permissionFlags,
-        ...isolationFlags,
-        ...addDirFlags,
-        ...(resolvedModel && resolvedModel !== "default" ? ["--model", resolvedModel] : []),
-        ...(cliEffort ? ["--effort", cliEffort] : []),
-        ...(effectiveSessionId ? ["--conversation", effectiveSessionId] : []),
-      ];
-      return {
-        command: bin,
-        args,
-        displayCommand: `${bin} -p${structuredJson ? " --output-format stream-json" : ""}${allowPlanModeFlag ? " --mode plan" : ""}${effectiveSessionId ? ` --conversation ${effectiveSessionId}` : ""} (model=${resolvedModel}${resolvedEffort ? `, effort=${resolvedEffort}` : ""})`,
-      };
+      throw new MangosteenError("invalid_input", "AGY 仅支持 ACP 协议驱动（agy acp），不支持命令行 headless 模式");
     }
 
     case "omp": {

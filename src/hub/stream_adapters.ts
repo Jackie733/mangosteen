@@ -1,5 +1,4 @@
 import type { HarnessId } from "./types.ts";
-import { AgyStreamAdapter } from "./stream_adapters/agy.ts";
 import { CodexStreamAdapter } from "./stream_adapters/codex.ts";
 import { OmpStreamAdapter } from "./stream_adapters/omp.ts";
 import { OpencodeStreamAdapter } from "./stream_adapters/opencode.ts";
@@ -21,14 +20,13 @@ export {
   classifyToolName,
   extractTouchedFiles,
   toSafeCount,
-  normalizeUsageAgy,
 } from "./stream_adapters/shared.ts";
 
 export function createHarnessStreamAdapter(
   harness: HarnessId,
   requestedModel: string,
   structuredJson = true,
-  opts: { isResumed?: boolean } = {},
+  _opts: { isResumed?: boolean } = {},
 ): HarnessStreamAdapter {
   if (!structuredJson) {
     return new PlainTextStreamAdapter();
@@ -40,10 +38,9 @@ export function createHarnessStreamAdapter(
       return new CodexStreamAdapter();
     case "opencode":
       return new OpencodeStreamAdapter();
-    case "agy":
-      return new AgyStreamAdapter(requestedModel, { isResumed: opts.isResumed });
     case "omp":
       return new OmpStreamAdapter();
+    case "agy":
     case "acp":
       return new PlainTextStreamAdapter();
   }

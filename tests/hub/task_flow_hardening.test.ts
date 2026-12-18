@@ -20,7 +20,7 @@ import {
   taskHandoffPath,
 } from "../../src/core/engine.ts";
 import { buildLivingHandoffMarkdown, recencyWeightedAllocations } from "../../src/hub/context_brief.ts";
-import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
+import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { AgentVerifiedCheckTracker, matchAutoCheckCommands } from "../../src/hub/executor/check_reuse.ts";
@@ -35,7 +35,9 @@ import {
   buildTurnPromptWithMetrics,
   summarizeTraceSteps,
 } from "../../src/hub/prompt.ts";
-import { isBackgroundWaitCommentary } from "../../src/core/reply_segments.ts";
+import { normalizeAcpUsage } from "../../src/hub/drivers/acp_driver.ts";
+import { AGY_ACP_PROFILE, resolveAgyAcpSelection } from "../../src/hub/drivers/acp_profiles.ts";
+import { headlessCliDriver, shouldFallbackToHeadless } from "../../src/hub/drivers/headless_driver.ts";
 import { createHarnessStreamAdapter } from "../../src/hub/stream_adapters.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
@@ -387,123 +389,118 @@ describe("Closed-task worktree & merge conflict safety (P0/P1)", () => {
   });
 });
 
-describe("AGY CLI flags & stream adapter hardening (P1/P2)", () => {
-  test("buildHarnessCommand omits conflicting --mode plan when --disable-slash-commands is active and logs conversation/effort", () => {
+describe("AGY ACP protocol-only routing, config selection & usage normalization", () => {
+  test("routes all 5 AGY actions exclusively to ACP with zero headless fallback", () => {
     const harnesses = makeHarnesses();
-    const summarizeCmd = buildHarnessCommand(
-      { harness: "agy", model: "gemini-4-neon", reasoningEffort: "low" },
-      { root: "/tmp/repo", action: "summarize", prompt: "summarize", harnesses },
-    );
-    expect(summarizeCmd.args).toContain("--disable-slash-commands");
-    expect(summarizeCmd.args).not.toContain("--mode");
-    expect(summarizeCmd.args).not.toContain("--dangerously-skip-permissions");
-    expect(summarizeCmd.args).toContain("gemini-4-neon-low");
-    expect(summarizeCmd.args).not.toContain("--effort");
-    expect(summarizeCmd.displayCommand).toContain("effort=low");
+    const agyInfo = harnesses.find((h) => h.id === "agy");
+    const registry = new RunDriverRegistry(DEFAULT_RUN_DRIVERS);
 
-    const resumedCmd = buildHarnessCommand(
-      { harness: "agy", model: "gemini-4-neon", reasoningEffort: "high" },
-      {
-        root: "/tmp/repo",
+    for (const action of ["turn", "plan", "heal", "review", "summarize"] as const) {
+      const plan = registry.resolve({
+        target: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "low" },
+        targetHarnessInfo: agyInfo,
+        action,
+        structuredJsonEnabled: true,
+        disableRpcStdio: true,
+        rpcFallbackHarnesses: new Set(["agy"]),
+        commandBuilderAvailable: true,
+        resumedSessionId: "conv-123",
+      });
+      expect(plan.driver.id).toBe("acp");
+      expect(plan.spawn.args).toEqual(["acp"]);
+      expect(plan.spawn.stdioPipe).toBe(true);
+    }
+
+    expect(
+      headlessCliDriver.canHandle({
+        target: { harness: "agy", model: "gemini-4-neon" },
         action: "turn",
-        prompt: "next",
-        nativeSessionId: "conv-123",
-        harnesses,
-      },
-    );
-    expect(resumedCmd.args).toContain("--conversation");
-    expect(resumedCmd.args).toContain("gemini-4-neon-high");
-    expect(resumedCmd.args).not.toContain("--effort");
-    expect(resumedCmd.displayCommand).toContain("--conversation conv-123");
-    expect(resumedCmd.displayCommand).toContain("effort=high");
+        structuredJsonEnabled: true,
+        rpcFallbackHarnesses: new Set(),
+        commandBuilderAvailable: false,
+      }),
+    ).toBe(false);
 
-    // Explicit effort-suffixed model IDs (even without catalog metadata) must also omit --effort
-    // and report the suffix as the effective effort rather than a conflicting requested depth.
+    expect(
+      shouldFallbackToHeadless({
+        harness: "agy",
+        rpcStdio: true,
+        cancelled: false,
+        timedOut: false,
+        exitCode: 1,
+        handshakeFailed: true,
+      }),
+    ).toBe(false);
+
+    expect(() =>
+      buildHarnessCommand(
+        { harness: "agy", model: "gemini-4-neon", reasoningEffort: "low" },
+        { root: "/tmp/repo", action: "turn", prompt: "hello", harnesses },
+      ),
+    ).toThrow("ACP");
+
+    // Family, explicit variant, and historical variant resolution all map to ACP base model + thought_level.
     expect(
       resolveTargetVariant({ harness: "agy", model: "gemini-4-hydrogen-low", reasoningEffort: "high" }, []),
     ).toEqual({ harness: "agy", model: "gemini-4-hydrogen-low", reasoningEffort: "low" });
     expect(resolveAgyVariant("gemini-4-hydrogen-low", "high", undefined)).toEqual({
       model: "gemini-4-hydrogen-low",
       reasoningEffort: "low",
-      passEffortFlag: false,
     });
-
-    const explicitVariantCmd = buildHarnessCommand(
-      { harness: "agy", model: "gemini-4-hydrogen-low", reasoningEffort: "high" },
-      { root: "/tmp/repo", action: "turn", prompt: "pull", harnesses: [] },
-    );
-    expect(explicitVariantCmd.args).toContain("gemini-4-hydrogen-low");
-    expect(explicitVariantCmd.args).not.toContain("--effort");
-    expect(explicitVariantCmd.displayCommand).toContain("model=gemini-4-hydrogen-low, effort=low");
-    expect(explicitVariantCmd.displayCommand).not.toContain("effort=high");
-
-    const unsuffixedModelCmd = buildHarnessCommand(
-      { harness: "agy", model: "gemini-5-custom", reasoningEffort: "high" },
-      { root: "/tmp/repo", action: "turn", prompt: "pull", harnesses: [] },
-    );
-    expect(unsuffixedModelCmd.args).toContain("gemini-5-custom");
-    expect(unsuffixedModelCmd.args).toContain("--effort");
-    expect(unsuffixedModelCmd.args).toContain("high");
-    expect(unsuffixedModelCmd.displayCommand).toContain("model=gemini-5-custom, effort=high");
+    expect(resolveAgyAcpSelection("gemini-4-hydrogen-low", "high", undefined)).toEqual({
+      model: "gemini-4-hydrogen",
+      reasoningEffort: "low",
+    });
+    expect(resolveAgyAcpSelection("gemini-4-neon", "low", agyInfo?.models[0])).toEqual({
+      model: "gemini-4-neon",
+      reasoningEffort: "low",
+    });
+    expect(resolveAgyAcpSelection("gemini-5-custom", "high", undefined)).toEqual({
+      model: "gemini-5-custom",
+      reasoningEffort: "high",
+    });
+    expect(AGY_ACP_PROFILE.protocolOnly).toBe(true);
+    expect(AGY_ACP_PROFILE.requireModelConfig).toBe(true);
   });
 
-  test("AgyStreamAdapter parses run_command exit codes and omits cumulative duration on resumed sessions", () => {
-    const adapter = createHarnessStreamAdapter("agy", "gemini-4-neon", true, { isResumed: true });
-    adapter.feedLine(JSON.stringify({ event: "init", conversation_id: "c1", init: { model: "gemini-4-neon-high" } }));
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 1,
-          state: "ACTIVE",
-          step_type: "tool",
-          tool_name: "run_command",
-          tool_info: { parameters: { CommandLine: "bun run typecheck" } },
-        },
+  test("normalizeAcpUsage avoids double-counting AGY thoughtTokens included in outputTokens", () => {
+    // AGY ACP payload: totalTokens === inputTokens + outputTokens (outputTokens includes thoughtTokens).
+    expect(
+      normalizeAcpUsage({
+        inputTokens: 13053,
+        outputTokens: 34,
+        cachedReadTokens: 2000,
+        cachedWriteTokens: 0,
+        thoughtTokens: 30,
+        totalTokens: 13087,
       }),
-    );
-    const failedTool = adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 1,
-          state: "DONE",
-          step_type: "tool",
-          tool_name: "run_command",
-          tool_info: { output: "Duration: 4s\nCommand exited with code 2.\n\nerror TS2304" },
-        },
-      }),
-    );
-    const endEv = failedTool.events.find((e) => e.type === "tool.end");
-    expect(endEv?.type).toBe("tool.end");
-    if (endEv?.type === "tool.end") {
-      expect(endEv.exitCode).toBe(2);
-      expect(endEv.isError).toBe(true);
-    }
+    ).toEqual({
+      inputTokens: 13053,
+      uncachedInputTokens: 11053,
+      cacheReadTokens: 2000,
+      cacheWriteTokens: 0,
+      outputTokens: 4,
+      reasoningTokens: 30,
+      totalTokens: 13087,
+    });
 
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 2,
-          state: "DONE",
-          step_type: "tool",
-          tool_name: "run_command",
-          tool_info: {
-            parameters: { CommandLine: "bun run typecheck" },
-            output: "Command exited with code 0.\n\n$ tsc --noEmit\n",
-          },
-        },
+    // Standard ACP agent where outputTokens and thoughtTokens are disjoint.
+    expect(
+      normalizeAcpUsage({
+        inputTokens: 1000,
+        outputTokens: 120,
+        thoughtTokens: 80,
+        totalTokens: 1200,
       }),
-    );
-
-    const res = adapter.feedLine(
-      JSON.stringify({
-        event: "result",
-        result: { status: "SUCCESS", duration_seconds: 13829.1, response: "ok" },
-      }),
-    );
-    expect(res.displayText).not.toContain("13829.1");
+    ).toEqual({
+      inputTokens: 1000,
+      uncachedInputTokens: 1000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 120,
+      reasoningTokens: 80,
+      totalTokens: 1200,
+    });
   });
 });
 
@@ -1158,7 +1155,7 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(4_200);
   });
 
-  test("buildHarnessCommand delivers codex headless prompt over stdin and bounds argv prompts for agy", () => {
+  test("buildHarnessCommand delivers codex headless prompt over stdin and bounds argv prompts for headless CLIs", () => {
     const harnesses = makeHarnesses();
     const codexCmd = buildHarnessCommand(
       { harness: "codex", model: "gpt-6.2-sol" },
@@ -1168,59 +1165,12 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(codexCmd.stdinPrompt).toBe("hello codex prompt");
 
     const hugePrompt = "A".repeat(MAX_ARGV_PROMPT_BYTES + 20_000);
-    const agyCmd = buildHarnessCommand(
-      { harness: "agy", model: "gemini-4-carbon" },
+    const ompCmd = buildHarnessCommand(
+      { harness: "omp", model: "anthropic/claude-sonnet-4" },
       { root: "/repo", action: "turn", prompt: hugePrompt, harnesses },
     );
-    const pIdx = agyCmd.args.indexOf("-p");
-    expect(pIdx).toBeGreaterThanOrEqual(0);
-    expect(Buffer.byteLength(agyCmd.args[pIdx + 1]!, "utf8")).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
+    expect(Buffer.byteLength(ompCmd.args[ompCmd.args.length - 1]!, "utf8")).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
     expect(clipArgvPromptSafe("short")).toBe("short");
-  });
-
-  test("AgyStreamAdapter filters single-paragraph background-wait commentary (>220 chars) while preserving final reply", () => {
-    const adapter = createHarnessStreamAdapter("agy", "gemini-4-carbon", true);
-    adapter.feedLine(JSON.stringify({ event: "init", conversation_id: "conv-bg", init: { model: "gemini-4-carbon" } }));
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 1,
-          step_type: "tool",
-          state: "DONE",
-          tool_name: "run_command",
-          tool_info: { parameters: { CommandLine: "bun run test:fast" }, output: "Running in background..." },
-        },
-      }),
-    );
-    const waitText =
-      "The full test suite (`bun run test:fast` and `bun run typecheck`) is now running in the background as an asynchronous task. I will pause here and wait for the completion notification before reporting the final verification summary to you.";
-    expect(waitText.length).toBeGreaterThan(220);
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: { step_index: 2, step_type: "agent_response", state: "DONE", text: waitText },
-      }),
-    );
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 3,
-          step_type: "system_message",
-          state: "DONE",
-          content: "[Message] sender=task-1 background task finished with code 0",
-        },
-      }),
-    );
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: { step_index: 4, step_type: "agent_response", state: "DONE", text: "已完成所有修复，全部测试通过。" },
-      }),
-    );
-    const res = adapter.feedLine(JSON.stringify({ event: "result", result: { status: "OK" } }));
-    expect(res.authoritativeReplyText).toBe("已完成所有修复，全部测试通过。");
   });
 
   test("summarizeTraceSteps normalizes repo-relative paths, retains >20 edited files, and records editedFilesCount", () => {
@@ -1315,67 +1265,6 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
       codeTreeHash: null,
     });
     expect(built.prompt).toContain(`git diff ${baselineHead} -- <path>`);
-  });
-
-  test("isBackgroundWaitCommentary and AgyStreamAdapter preserve 221-600 char substantive prose before background system_message", () => {
-    const substantiveZh =
-      "本次排查已经定位到根因并完成修复：首先，附着分支在压缩交付历史时原先未区分人工合并提交与平台自动同步合并，导致人工合并提交的身份、说明与签名被重写，现已限定仅对明确带有平台同步前缀的合并历史执行压缩；其次，旧版检查点未持久化历史交付基线，在阶段提交推进基线后直接回退会产生反向改动，现已按分支模式解析基线并在无法确认时安全阻止代码回退；此外，源码预览接口已对符号链接解析后的真实路径补齐目录校验，并统一采用与 Diff 一致的交付快照读取逻辑。";
-    expect(substantiveZh.length).toBeGreaterThan(220);
-    expect(substantiveZh.length).toBeLessThan(600);
-    expect(isBackgroundWaitCommentary(substantiveZh)).toBe(false);
-
-    const substantiveEn =
-      "I traced the regression to workspace_backend.ts where Feishu local delivery only checked isTaskBusy once before pushing, allowing a concurrent web turn to enter the worktree while cleanup ran. Switching local delivery actions to acquire HubExecutor.withExclusiveTaskLock eliminates the race across commit, push, and worktree release.";
-    expect(substantiveEn.length).toBeGreaterThan(220);
-    expect(substantiveEn.length).toBeLessThan(600);
-    expect(isBackgroundWaitCommentary(substantiveEn)).toBe(false);
-
-    const explicitWaitZh =
-      "全量回归测试与浏览器端到端检查目前正在后台运行中，我会先在这里暂停等待后台任务完成通知与回执，收到最终结果后再为你汇总本次变更的完整验证结论与后续建议。".repeat(3);
-    expect(explicitWaitZh.length).toBeGreaterThan(220);
-    expect(isBackgroundWaitCommentary(explicitWaitZh)).toBe(true);
-
-    // End-to-end AgyStreamAdapter check: substantive 221-600 char segment before system_message MUST NOT be dropped!
-    const adapter = createHarnessStreamAdapter("agy", "gemini-4-carbon", true);
-    adapter.feedLine(JSON.stringify({ event: "init", conversation_id: "conv-keep", init: { model: "gemini-4-carbon" } }));
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 1,
-          step_type: "tool",
-          state: "DONE",
-          tool_name: "run_command",
-          tool_info: { parameters: { CommandLine: "bun run typecheck" }, output: "Running in background..." },
-        },
-      }),
-    );
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: { step_index: 2, step_type: "agent_response", state: "DONE", text: substantiveZh },
-      }),
-    );
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: {
-          step_index: 3,
-          step_type: "system_message",
-          state: "DONE",
-          content: "[Message] sender=task-2 background task finished with code 0",
-        },
-      }),
-    );
-    adapter.feedLine(
-      JSON.stringify({
-        event: "step_update",
-        step_update: { step_index: 4, step_type: "agent_response", state: "DONE", text: "补充确认：typecheck 已 0 错误通过。" },
-      }),
-    );
-    const res = adapter.feedLine(JSON.stringify({ event: "result", result: { status: "OK" } }));
-    expect(res.authoritativeReplyText).toContain("本次排查已经定位到根因并完成修复");
-    expect(res.authoritativeReplyText).toContain("补充确认：typecheck 已 0 错误通过。");
   });
 
   test("buildTieredDiffForPrompt enforces maxBytes on a diff containing ONLY 500 collapsed .snap files", () => {

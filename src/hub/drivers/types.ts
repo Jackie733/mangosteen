@@ -38,9 +38,11 @@ export interface DriverResolveContext {
   rpcFallbackHarnesses: ReadonlySet<HarnessId>;
   commandBuilderAvailable: boolean;
   targetHarnessInfo?: HarnessInfo;
-  /** 现有 buildHarnessCommand / 自定义 commandBuilder 的产物，供 headless 兜底使用。 */
-  built: BuiltCommand;
+  /** 现有 buildHarnessCommand / 自定义 commandBuilder 的产物，仅非纯协议 harness 的 headless 兜底使用。 */
+  built?: BuiltCommand;
   resumedSessionId?: string;
+  /** Additional readable workspace directories (e.g. task attachments dir for AGY `--add-dir` / ACP `additionalDirectories`). */
+  extraDirs?: string[];
   /** 与 buildHarnessCommand 同义：是否注入 harness 级全局技能 / 钩子隔离参数（默认 true）。 */
   isolateGlobalConfig?: boolean;
 }
@@ -82,6 +84,8 @@ export interface DriverAttachOptions {
   inputAttachments?: DriverInputAttachment[];
   /** Inherited attachment paths to send if protocol resume fails and falls back to `fallbackFreshPrompt`. */
   fallbackInputAttachments?: DriverInputAttachment[];
+  /** Additional readable workspace directories passed to ACP `additionalDirectories` when supported. */
+  extraDirs?: string[];
   model: string;
   reasoningEffort?: ModelTarget["reasoningEffort"];
   resumedSessionId?: string;

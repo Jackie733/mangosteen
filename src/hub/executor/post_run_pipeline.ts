@@ -341,9 +341,10 @@ export class PostRunPipeline {
           };
           await upsertTaskRun(base, opts.taskId, finalRecord);
 
-          // Handshake failure single-hop downgrade to Headless CLI.
+          // Handshake failure single-hop downgrade to Headless CLI (disabled for protocol-only harnesses like AGY/ACP).
           if (
             shouldFallbackToHeadless({
+              harness: target.harness,
               rpcStdio: driver.id !== "headless_cli",
               disableRpcStdio: opts.disableRpcStdio,
               cancelled: handle.cancelled,
