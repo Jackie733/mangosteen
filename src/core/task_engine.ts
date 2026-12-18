@@ -478,7 +478,13 @@ export async function createTask(
     createdAt: now,
     updatedAt: now,
   };
-  return createTaskRecord(base, state);
+  const created = await createTaskRecord(base, state);
+  try {
+    fs.mkdirSync(taskAttachmentsDir(base, created.id), { recursive: true });
+  } catch {
+    // Best-effort pre-creation keeps `--add-dir` stable across turns.
+  }
+  return created;
 }
 
 export async function updateTaskMeta(
@@ -823,7 +829,7 @@ export async function upsertTaskRun(
   root: string,
   taskId: string,
   run: AgentRunRecord,
-  opts?: { consumeQueuedTurnId?: string },
+  opts?: { consumeQueuedTurnId?: string; allocateDispatchSeq?: boolean },
 ): Promise<TaskState> {
   return mutateTask(root, taskId, undefined, (current) => {
     const idx = current.runs.findIndex((r) => r.id === run.id);
@@ -834,11 +840,22 @@ export async function upsertTaskRun(
     const nextQueuedTurns = opts?.consumeQueuedTurnId
       ? current.queuedTurns.filter((item) => item.id !== opts.consumeQueuedTurnId)
       : current.queuedTurns;
+    let nextDispatchSeq = current.nextDispatchSeq;
+    if (opts?.allocateDispatchSeq) {
+      let floor = current.nextDispatchSeq ?? 0;
+      for (const cursor of Object.values(current.providerSessions)) {
+        if (typeof cursor.dispatchSeq === "number" && cursor.dispatchSeq > floor) {
+          floor = cursor.dispatchSeq;
+        }
+      }
+      nextDispatchSeq = floor + 1;
+    }
     return {
       state: {
         ...current,
         runs: nextRuns,
         queuedTurns: nextQueuedTurns,
+        ...(nextDispatchSeq !== undefined ? { nextDispatchSeq } : {}),
       },
     };
   });

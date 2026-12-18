@@ -35,6 +35,7 @@ import {
 } from "../../lib/quickNewTask.ts";
 import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
 import {
+  applyAuthoritativeTaskDetail,
   invalidateProjectTasks,
   qk,
   queryClient,
@@ -49,6 +50,11 @@ import {
   useDraftStore,
   type PasteBlockDraft,
 } from "../../stores/draftStore.ts";
+import {
+  EMPTY_OPTIMISTIC_MESSAGES,
+  optimisticTaskKey,
+  useOptimisticStore,
+} from "../../stores/optimisticStore.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -360,7 +366,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         activeProjectId,
       );
       dismissRewindToast(selectedTaskId);
-      invalidateProjectTasks(activeProjectId, selectedTaskId);
+      applyAuthoritativeTaskDetail(activeProjectId, res.detail, {
+        preserveWorkspaceDerivedStats: true,
+        upsertTaskList: true,
+      });
+      void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
       if (res.result.kind === "queued") {
         showToast("修复指令已加入待发队列，本轮结束后自动执行", "info");
       }
@@ -603,7 +614,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       clearSettledRuns(pipelinePhaseKey(targetProjectId, targetTaskId));
       dismissRewindToast(targetTaskId);
       try {
-        await api.dispatchTurn(
+        const res = await api.dispatchTurn(
           targetTaskId,
           {
             text: prevUserMsg.text,
@@ -616,7 +627,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           },
           targetProjectId,
         );
-        invalidateProjectTasks(targetProjectId, targetTaskId);
+        applyAuthoritativeTaskDetail(targetProjectId, res.detail, {
+          preserveWorkspaceDerivedStats: true,
+          upsertTaskList: true,
+        });
+        void queryClient.invalidateQueries({ queryKey: targetProjectId ? ["tasks", targetProjectId] : ["tasks"] });
+        void queryClient.invalidateQueries({ queryKey: qk.hub });
       } catch (dispatchErr) {
         invalidateProjectTasks(targetProjectId, targetTaskId);
         // Preserve any unsent draft the user already has; only refill when empty.
@@ -646,6 +662,11 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   };
 
   const taskMessages = detail?.state.messages ?? [];
+  const optimisticKey = optimisticTaskKey(activeProjectId, selectedTaskId);
+  const optimisticMessages = useOptimisticStore(
+    (s) => s.messagesByKey[optimisticKey] ?? EMPTY_OPTIMISTIC_MESSAGES,
+  );
+  const hasOptimisticMessages = optimisticMessages.length > 0;
   const isGeneral = activeProjectId === GENERAL_WORKSPACE_ID;
   const { data: scratchFilesData } = useScratchFilesQuery(
     activeProjectId,
@@ -654,8 +675,16 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   );
   const scratchFileCount = scratchFilesData?.files?.length ?? 0;
   const isNewCanvas = !selectedTaskId
-    ? true
-    : Boolean(detail && taskMessages.length === 0 && !liveRun && settledRuns.length === 0 && !pipelinePhase && !backgroundBusy);
+    ? !hasOptimisticMessages
+    : Boolean(
+        detail &&
+          taskMessages.length === 0 &&
+          !hasOptimisticMessages &&
+          !liveRun &&
+          settledRuns.length === 0 &&
+          !pipelinePhase &&
+          !backgroundBusy,
+      );
   const { data: localProjectData } = useProjectQuery(
     activeProjectId,
     isNewCanvas && !isGeneral && !hub?.hubMode,
@@ -1030,6 +1059,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             projectId={activeProjectId}
             taskId={selectedTaskId}
             messages={taskMessages}
+            optimisticMessages={optimisticMessages}
             runs={detail?.state.runs ?? []}
             activeRun={liveRun}
             settledRuns={settledRuns}

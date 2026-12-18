@@ -158,6 +158,8 @@ export function ContextTab({
   const activeData: {
     handoffMode: RunHandoffMode;
     handoffReason: string;
+    workerMode?: string;
+    protocolSetupMs?: number;
     resumedSessionId?: string;
     promptBytes: number;
     promptEstTokens: number;
@@ -192,6 +194,8 @@ export function ContextTab({
                 : runContext.handoffMode === "first_run"
                   ? "首次运行"
                   : "Fresh Handoff"),
+            workerMode: runContext.workerMode,
+            protocolSetupMs: runContext.protocolSetupMs,
             resumedSessionId: runContext.resumedSessionId,
             promptBytes: runContext.promptBytes,
             promptEstTokens: runContext.promptEstTokens,
@@ -346,6 +350,20 @@ export function ContextTab({
                 {badge && (
                   <Badge size="sm" variant={badge.variant} data-testid="context-handoff-mode-badge">
                     {badge.label}
+                  </Badge>
+                )}
+                {activeData.workerMode && (
+                  <Badge
+                    size="sm"
+                    variant={activeData.workerMode === "warm_reuse" ? "success" : "secondary"}
+                    data-testid="context-worker-mode-badge"
+                  >
+                    {activeData.workerMode === "warm_reuse"
+                      ? "热池复用"
+                      : activeData.workerMode === "cold_spawn"
+                        ? "冷启动"
+                        : "单次进程"}
+                    {typeof activeData.protocolSetupMs === "number" ? ` · ${activeData.protocolSetupMs}ms` : ""}
                   </Badge>
                 )}
                 <span className="truncate font-mono text-xs text-muted-foreground">

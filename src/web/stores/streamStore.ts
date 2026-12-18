@@ -1,7 +1,15 @@
 import { create } from "zustand";
 import { isBriefPreToolCommentary } from "../../core/reply_segments.ts";
-import type { PendingElicitationItem, RunTraceEvent } from "../../core/types.ts";
+import type { PendingElicitationItem, RunTraceEvent, RunWorkerMode } from "../../core/types.ts";
 import type { LiveRunInfo } from "../api.ts";
+
+export type RunExecutionPhase = "spawning" | "initializing" | "resuming_session" | "awaiting_first_token";
+
+export interface RunPhaseInfo {
+  phase: RunExecutionPhase;
+  workerMode?: RunWorkerMode;
+  at: number;
+}
 
 export type TrackedReplyBoundary =
   | { seq: number; kind: "assistant.message"; text: string }
@@ -162,6 +170,7 @@ interface StreamStoreState {
   wsConnected: boolean;
   lastEventAt: number;
   activeRuns: Record<string, LiveRunInfo>;
+  runPhaseByRun: Record<string, RunPhaseInfo>;
   deltasByRun: Record<string, LiveDeltaState>;
   tracesByRun: Record<string, RunTraceEvent[]>;
   /** Cumulative step count (thinking + unique tool callIds) per run, immune to 400-event ring truncation. */
@@ -184,6 +193,7 @@ interface StreamStoreState {
     scopeProjectId?: string;
   }) => void;
   handleRunStarted: (run: LiveRunInfo, at: number) => void;
+  handleRunPhase: (runId: string, phase: RunExecutionPhase, workerMode: RunWorkerMode | undefined, at: number) => void;
   handleRunEnded: (
     runId: string,
     at: number,
@@ -276,6 +286,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   wsConnected: false,
   lastEventAt: 0,
   activeRuns: {},
+  runPhaseByRun: {},
   deltasByRun: {},
   tracesByRun: {},
   stepCountByRun: {},
@@ -356,9 +367,12 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           scheduleSettledExpirySweep(nextSettled);
         }
       }
+      const nextRunPhases = { ...state.runPhaseByRun };
+      delete nextRunPhases[run.id];
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: { ...state.activeRuns, [run.id]: run },
+        runPhaseByRun: nextRunPhases,
         deltasByRun: {
           ...state.deltasByRun,
           [run.id]: {
@@ -379,6 +393,19 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       };
     }),
 
+  handleRunPhase: (runId, phase, workerMode, at) =>
+    set((state) => ({
+      lastEventAt: Math.max(state.lastEventAt, at),
+      runPhaseByRun: {
+        ...state.runPhaseByRun,
+        [runId]: {
+          phase,
+          ...(workerMode ? { workerMode } : {}),
+          at,
+        },
+      },
+    })),
+
   handleRunEnded: (runId, at, meta) =>
     set((state) => {
       const now = Date.now();
@@ -386,6 +413,8 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const prevDelta = state.deltasByRun[runId];
       const nextRuns = { ...state.activeRuns };
       delete nextRuns[runId];
+      const nextRunPhases = { ...state.runPhaseByRun };
+      delete nextRunPhases[runId];
       const nextDeltas = { ...state.deltasByRun };
       delete nextDeltas[runId];
       const taskId = meta?.taskId ?? prevRun?.taskId;
@@ -423,6 +452,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: nextRuns,
+        runPhaseByRun: nextRunPhases,
         deltasByRun: nextDeltas,
         tracesByRun: pruned.tracesByRun,
         stepCountByRun: pruneRecordByKeys(state.stepCountByRun, pruned.keep),
@@ -562,9 +592,15 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         ...(needsTextBreak ? { needsTextBreak: true } : {}),
         updatedAt: at,
       };
+      let nextRunPhases = state.runPhaseByRun;
+      if (text && runId in state.runPhaseByRun) {
+        nextRunPhases = { ...state.runPhaseByRun };
+        delete nextRunPhases[runId];
+      }
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         deltasByRun: { ...state.deltasByRun, [runId]: next },
+        ...(nextRunPhases !== state.runPhaseByRun ? { runPhaseByRun: nextRunPhases } : {}),
       };
     }),
 

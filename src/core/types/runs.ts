@@ -10,6 +10,8 @@ export type RunCostSource = "reported" | "estimated" | "free" | "unknown";
 
 export type RunHandoffMode = "first_run" | "native_resume" | "fresh_handoff";
 
+export type RunWorkerMode = "cold_spawn" | "warm_reuse" | "ephemeral";
+
 export type SteerMode = "native_mid_turn" | "cancel_and_continue" | "none";
 
 export type DriverOsSandboxMode = "native" | "hub_wrapped" | "none";
@@ -169,6 +171,8 @@ export interface RunContextSnapshot {
   capturedAt: number;
   handoffMode: RunHandoffMode;
   handoffReason?: string;
+  workerMode?: RunWorkerMode;
+  protocolSetupMs?: number;
   parentRunId?: string;
   resumedSessionId?: string;
   dispatchReason: RunDispatchReason;
@@ -201,6 +205,8 @@ export type RunTraceEvent =
       billingMode: RunBillingMode;
       dispatchReason: RunDispatchReason;
       handoffMode: RunHandoffMode;
+      workerMode?: RunWorkerMode;
+      protocolSetupMs?: number;
       parentRunId?: string;
       resumedSessionId?: string;
       structuredJson: boolean;
@@ -447,6 +453,8 @@ export interface ProviderSessionCursor {
   lastSyncedCodeTreeHash?: string | null;
   /** Git HEAD commit OID after last sync/WIP commit; enables exact `git diff --name-status` of external changes. */
   lastSyncedHead?: string | null;
+  /** Base branch tip commit OID last announced to this session; suppresses repeat upstream-drift notices on native_resume. */
+  lastSyncedBaseBranchHead?: string | null;
   /** Interaction mode of the last synced run; emits mode-switch notice only on actual auto <-> plan transitions. */
   lastSyncedMode?: "auto" | "plan";
   /** Effective output language of the last synced run; emits a language reminder on native_resume when changed. */

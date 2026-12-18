@@ -1,0 +1,856 @@
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { createTask, createTaskWorktree, getTask, initProject, taskRunsDir } from "../../src/core/engine.ts";
+import { isProcessAlive } from "../../src/core/fs.ts";
+import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
+import { HubExecutor } from "../../src/hub/executor.ts";
+import { computeSandboxSignature, ProtocolWorkerPool } from "../../src/hub/executor/worker_pool.ts";
+import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
+import type { HarnessInfo } from "../../src/hub/types.ts";
+
+const tempDirs: string[] = [];
+const activeExecutors: HubExecutor[] = [];
+const activePools: ProtocolWorkerPool[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function makeTempGitRepo(): string {
+  const dir = makeTempDir("mgs-pool-repo-");
+  Bun.spawnSync(["git", "init", "-b", "main"], { cwd: dir });
+  Bun.spawnSync(["git", "config", "user.email", "test@example.com"], { cwd: dir });
+  Bun.spawnSync(["git", "config", "user.name", "Test"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "index.ts"), "export const v = 1;\n", "utf8");
+  Bun.spawnSync(["git", "add", "."], { cwd: dir });
+  Bun.spawnSync(["git", "commit", "-m", "init"], { cwd: dir });
+  return dir;
+}
+
+function writeMockPoolAcpBinary(binPath: string, traceFilePath: string): void {
+  const script = `#!${process.execPath}
+import * as fs from "node:fs";
+
+const traceFile = ${JSON.stringify(traceFilePath)};
+const failMode = process.env.MOCK_POOL_FAIL || "";
+
+function record(entry: Record<string, unknown>) {
+  fs.appendFileSync(traceFile, JSON.stringify({ pid: process.pid, ...entry }) + "\\n", "utf8");
+}
+
+record({ event: "spawn", argv: process.argv.slice(2), hasRunId: Boolean(process.env.MANGOSTEEN_RUN_ID), hasWorkerId: Boolean(process.env.MANGOSTEEN_WORKER_ID) });
+
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let sessionCounter = 0;
+let currentModel = "gemini-4-neon";
+let currentEffort = "medium";
+
+function configOptions() {
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: currentModel,
+      options: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: currentEffort,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+      ],
+    },
+  ];
+}
+
+function handleMsg(msg: Record<string, unknown>) {
+  const id = msg.id;
+  const method = String(msg.method || "");
+  const params = (msg.params || {}) as Record<string, unknown>;
+
+  if (method === "initialize") {
+    record({ event: "initialize" });
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { resume: {}, additionalDirectories: {} } },
+      },
+    });
+    return;
+  }
+
+  if (method === "session/new") {
+    sessionCounter += 1;
+    const sid = "sess-" + process.pid + "-" + sessionCounter;
+    record({ event: "session/new", sessionId: sid });
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { sessionId: sid, configOptions: configOptions() },
+    });
+    return;
+  }
+
+  if (method === "session/resume") {
+    const sid = String(params.sessionId || "sess-resumed");
+    record({ event: "session/resume", sessionId: sid });
+    if (failMode === "resume_error") {
+      send({ jsonrpc: "2.0", id, error: { code: -32004, message: "session expired" } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { sessionId: sid, configOptions: configOptions() },
+    });
+    return;
+  }
+
+  if (method === "session/set_config_option") {
+    const configId = String(params.configId || "");
+    const value = String(params.value || "");
+    if (configId === "model") currentModel = value;
+    if (configId === "thought_level") currentEffort = value;
+    record({ event: "session/set_config_option", configId, value });
+    send({ jsonrpc: "2.0", id, result: { configOptions: configOptions() } });
+    return;
+  }
+
+  if (method === "session/prompt") {
+    const sid = String(params.sessionId || "");
+    const promptBlocks = Array.isArray(params.prompt) ? (params.prompt as Array<Record<string, unknown>>) : [];
+    const promptText = promptBlocks
+      .filter((b) => b && b.type === "text" && typeof b.text === "string")
+      .map((b) => String(b.text))
+      .join("\\n");
+    record({ event: "session/prompt", sessionId: sid, promptText });
+    if (failMode === "rpc_error") {
+      send({ jsonrpc: "2.0", id, error: { code: -32000, message: "simulated rpc failure" } });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "reply from pid " + process.pid + " effort=" + currentEffort },
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } },
+    });
+    return;
+  }
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  while (true) {
+    const nl = buf.indexOf("\\n");
+    if (nl < 0) break;
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    try {
+      handleMsg(JSON.parse(line));
+    } catch {
+      // ignore
+    }
+  }
+});
+`;
+  fs.writeFileSync(binPath, script, { mode: 0o755 });
+}
+
+function readTrace(tracePath: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(tracePath)) return [];
+  return fs
+    .readFileSync(tracePath, "utf8")
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function waitForIdle(executor: HubExecutor, root: string, taskId: string, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!executor.isTaskBusy(root, taskId)) return;
+    await Bun.sleep(15);
+  }
+  throw new Error(`Timed out waiting for task ${taskId} to settle`);
+}
+
+function makeAgyHarnesses(binPath: string): HarnessInfo[] {
+  return [
+    {
+      id: "agy",
+      label: "AGY",
+      subscription: "test",
+      detectedAt: Date.now(),
+      installed: true,
+      executable: binPath,
+      defaultModel: "gemini-4-neon",
+      models: [
+        {
+          id: "gemini-4-neon",
+          label: "Gemini 4 Neon",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+      ],
+    },
+  ];
+}
+
+afterEach(async () => {
+  delete process.env.MOCK_POOL_FAIL;
+  while (activeExecutors.length > 0) {
+    await activeExecutors.pop()!.shutdownAll();
+  }
+  while (activePools.length > 0) {
+    activePools.pop()!.shutdownAll();
+  }
+  while (tempDirs.length > 0) {
+    try {
+      fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+});
+
+describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
+  test("reuses warm ACP worker across turns (0 re-spawn, 0 re-init, 0ms settle) and hot-switches reasoningEffort", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-bin-");
+    const tracePath = path.join(binDir, "trace.jsonl");
+    const binPath = path.join(binDir, "mock-agy");
+    writeMockPoolAcpBinary(binPath, tracePath);
+
+    await initProject(repo, { privacyMode: "local" });
+    const task = await createTask(repo, { title: "Warm reuse test", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+
+    const events: Array<Record<string, unknown>> = [];
+    const executor = new HubExecutor({
+      initialHarnesses: makeAgyHarnesses(binPath),
+      workerPoolOptions: { registryFilePath: null },
+      onBroadcast: (ev) => events.push(ev),
+    });
+    activeExecutors.push(executor);
+
+    // Turn 1: cold_spawn
+    const t1 = await executor.dispatchTaskTurn(repo, task.id, {
+      text: "First turn",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    expect(executor.getWorkerPoolStats().idle).toBe(1);
+
+    // Turn 2: warm_reuse (same PID, zero initialize/session/resume, fast settlement)
+    const t2Start = Date.now();
+    const t2 = await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Second turn",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    const t2Elapsed = Date.now() - t2Start;
+    expect(t2Elapsed).toBeLessThan(1200);
+
+    // Turn 3: change reasoningEffort medium -> high on same warm worker
+    const t3 = await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Third turn high effort",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "high" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const trace = readTrace(tracePath);
+    const spawns = trace.filter((e) => e.event === "spawn");
+    const inits = trace.filter((e) => e.event === "initialize");
+    const resumes = trace.filter((e) => e.event === "session/resume");
+    const prompts = trace.filter((e) => e.event === "session/prompt");
+    const configChanges = trace.filter((e) => e.event === "session/set_config_option");
+
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]!.hasRunId).toBe(false);
+    expect(spawns[0]!.hasWorkerId).toBe(true);
+    expect(inits).toHaveLength(1);
+    expect(resumes).toHaveLength(0);
+    expect(prompts).toHaveLength(3);
+    expect(new Set(prompts.map((p) => p.pid)).size).toBe(1);
+    expect(configChanges.some((c) => c.configId === "thought_level" && c.value === "high")).toBe(true);
+
+    const ctx1 = executor.readRunContext(repo, task.id, t1.runId!);
+    const ctx2 = executor.readRunContext(repo, task.id, t2.runId!);
+    const ctx3 = executor.readRunContext(repo, task.id, t3.runId!);
+    expect(ctx1?.workerMode).toBe("cold_spawn");
+    expect(ctx2?.workerMode).toBe("warm_reuse");
+    expect(ctx3?.workerMode).toBe("warm_reuse");
+    expect(typeof ctx2?.protocolSetupMs).toBe("number");
+
+    // Verify run.phase emitted warm_reuse awaiting_first_token on turn 2
+    const warmPhases = events.filter(
+      (ev) => ev.type === "run.phase" && ev.runId === t2.runId && ev.phase === "awaiting_first_token",
+    );
+    expect(warmPhases.length).toBeGreaterThanOrEqual(1);
+    expect(warmPhases[0]!.workerMode).toBe("warm_reuse");
+
+    const latest = getTask(repo, task.id);
+    const assistantReplies = latest.state.messages.filter((m) => m.role === "assistant");
+    expect(assistantReplies).toHaveLength(3);
+    expect(assistantReplies[2]!.text).toContain("effort=high");
+  });
+
+  test("evicts warm worker on /compact and taints/destroys on RPC error", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-evict-");
+    const tracePath = path.join(binDir, "trace.jsonl");
+    const binPath = path.join(binDir, "mock-agy");
+    writeMockPoolAcpBinary(binPath, tracePath);
+
+    await initProject(repo, { privacyMode: "local" });
+    const task = await createTask(repo, { title: "Evict test", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeAgyHarnesses(binPath),
+      workerPoolOptions: { registryFilePath: null },
+    });
+    activeExecutors.push(executor);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Before compact",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    expect(executor.getWorkerPoolStats().idle).toBe(1);
+
+    // /compact must evict the warm worker immediately
+    const compactRes = await executor.dispatchTaskTurn(repo, task.id, { text: "/compact" });
+    expect(compactRes.kind).toBe("compacted");
+    expect(executor.getWorkerPoolStats().total).toBe(0);
+
+    // Next turn cold-spawns a new PID with a brand-new session/new
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "After compact",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const traceAfterCompact = readTrace(tracePath);
+    const spawns = traceAfterCompact.filter((e) => e.event === "spawn");
+    const newSessions = traceAfterCompact.filter((e) => e.event === "session/new");
+    expect(spawns).toHaveLength(2);
+    expect(spawns[0]!.pid).not.toBe(spawns[1]!.pid);
+    expect(newSessions).toHaveLength(2);
+    expect(newSessions[0]!.sessionId).not.toBe(newSessions[1]!.sessionId);
+
+    // RPC error taints & destroys worker instead of returning it to idle
+    process.env.MOCK_POOL_FAIL = "rpc_error";
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Trigger rpc error",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    expect(executor.getWorkerPoolStats().total).toBe(0);
+  });
+
+  test("enforces sandboxSignature isolation, single-slot task replacement, LRU cap, and idle TTL", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-unit-");
+    const tracePath = path.join(binDir, "trace.jsonl");
+    const binPath = path.join(binDir, "mock-agy");
+    writeMockPoolAcpBinary(binPath, tracePath);
+
+    const pool = new ProtocolWorkerPool({
+      enabledHarnesses: new Set(["agy"]),
+      maxIdlePerHarness: { agy: 1 },
+      maxIdleGlobal: 2,
+      idleTtlMs: 220,
+      registryFilePath: null,
+    });
+    activePools.push(pool);
+
+    const autoSig = computeSandboxSignature({ mode: "none", wrapped: false });
+    const planSig = computeSandboxSignature({
+      mode: "plan_ro",
+      wrapped: true,
+      allowedWriteRoots: [path.join(repo, ".mangosteen/tasks/task-a")],
+      readOnlyRoots: [repo],
+    });
+    expect(autoSig).not.toBe(planSig);
+
+    // Acquire Auto worker for task-a, then release to idle
+    const w1 = pool.acquire({
+      harness: "agy",
+      profile: AGY_ACP_PROFILE,
+      root: repo,
+      taskId: "task-a",
+      codeRoot: repo,
+      sandboxSignature: autoSig,
+      command: binPath,
+      args: ["acp"],
+      env: { ...process.env },
+    });
+    expect(w1.workerMode).toBe("cold_spawn");
+    // Mark connection initialized by running one quick turn so isReusable() becomes true
+    const turn1 = w1.worker.connection.executeTurn({
+      cwd: repo,
+      prompt: "hi",
+      permissionPolicy: "write",
+      onApprovalRequest: () => true,
+    });
+    expect((await turn1.done).exitCode).toBe(0);
+    pool.release(w1.worker.id, { healthy: true });
+    expect(pool.snapshotStats().idle).toBe(1);
+
+    // Switching task-a to Plan sandboxSignature MUST NOT reuse Auto worker and MUST evict old slot
+    const w2 = pool.acquire({
+      harness: "agy",
+      profile: AGY_ACP_PROFILE,
+      root: repo,
+      taskId: "task-a",
+      codeRoot: repo,
+      sandboxSignature: planSig,
+      command: binPath,
+      args: ["acp"],
+      env: { ...process.env },
+    });
+    expect(w2.workerMode).toBe("cold_spawn");
+    expect(w2.worker.id).not.toBe(w1.worker.id);
+    expect(pool.snapshotStats().idle).toBe(0);
+    expect(pool.snapshotStats().leased).toBe(1);
+
+    const turn2 = w2.worker.connection.executeTurn({
+      cwd: repo,
+      prompt: "plan",
+      permissionPolicy: "write",
+      onApprovalRequest: () => true,
+    });
+    expect((await turn2.done).exitCode).toBe(0);
+    pool.release(w2.worker.id, { healthy: true });
+    expect(pool.snapshotStats().idle).toBe(1);
+
+    // Acquire task-b and release -> maxIdlePerHarness=1 evicts task-a via LRU
+    const w3 = pool.acquire({
+      harness: "agy",
+      profile: AGY_ACP_PROFILE,
+      root: repo,
+      taskId: "task-b",
+      codeRoot: repo,
+      sandboxSignature: autoSig,
+      command: binPath,
+      args: ["acp"],
+      env: { ...process.env },
+    });
+    const turn3 = w3.worker.connection.executeTurn({
+      cwd: repo,
+      prompt: "task b",
+      permissionPolicy: "write",
+      onApprovalRequest: () => true,
+    });
+    expect((await turn3.done).exitCode).toBe(0);
+    pool.release(w3.worker.id, { healthy: true });
+    expect(pool.snapshotStats().idle).toBe(1);
+
+    // Wait past idleTtlMs (220ms) -> auto-disposed
+    await Bun.sleep(320);
+    expect(pool.snapshotStats().total).toBe(0);
+  });
+
+  test("switching Auto -> Plan via HubExecutor never reuses Auto worker when OS sandbox is available", async () => {
+    if (!isOsSandboxAvailable()) return;
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-plan-");
+    const tracePath = path.join(binDir, "trace.jsonl");
+    const binPath = path.join(binDir, "mock-agy");
+    writeMockPoolAcpBinary(binPath, tracePath);
+
+    await initProject(repo, { privacyMode: "local" });
+    const task = await createTask(repo, { title: "Auto to Plan test", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeAgyHarnesses(binPath),
+      workerPoolOptions: { registryFilePath: null },
+    });
+    activeExecutors.push(executor);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Auto turn",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "/plan draft a plan",
+      mode: "plan",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const spawns = readTrace(tracePath).filter((e) => e.event === "spawn");
+    expect(spawns).toHaveLength(2);
+    expect(spawns[0]!.pid).not.toBe(spawns[1]!.pid);
+    // Single-slot replacement ensures at most 1 idle worker for this task
+    expect(executor.getWorkerPoolStats().idle).toBeLessThanOrEqual(1);
+  });
+
+  test("kills surviving same-pgid descendants when ACP leader exits first on cancel and clears registry only after cleanup", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-cancel-pgid-");
+    const descendantPidFile = path.join(binDir, "descendant.pid");
+    const registryPath = path.join(binDir, "warm-workers.json");
+    const binPath = path.join(binDir, "mock-agy-descendant");
+
+    const script = `#!${process.execPath}
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+
+const descendantPidFile = ${JSON.stringify(descendantPidFile)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+
+process.stdin.on("end", () => {
+  // 模拟 ACP 组长收到 stdin EOF 后立即退出，但遗留同进程组后代工具进程仍在运行。
+  process.exit(0);
+});
+
+function handleMsg(msg: Record<string, unknown>) {
+  const id = msg.id;
+  const method = String(msg.method || "");
+  if (method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } },
+    });
+    return;
+  }
+  if (method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: "sess-pgid-1",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-neon",
+            options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (method === "session/cancel") {
+    // 组长在收到 session/cancel 时先自行退出，故意留下同进程组子进程。
+    process.exit(0);
+  }
+  if (method === "session/prompt") {
+    // 非 detached：子进程继承组长 PGID，并且保持存活 30s 除非进程组收到终止信号。
+    const child = spawn("sleep", ["30"], { stdio: "ignore" });
+    if (child.pid) {
+      fs.writeFileSync(descendantPidFile, String(child.pid), "utf8");
+    }
+    child.unref();
+    return;
+  }
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  while (true) {
+    const nl = buf.indexOf("\\n");
+    if (nl < 0) break;
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    try {
+      handleMsg(JSON.parse(line));
+    } catch {
+      // ignore
+    }
+  }
+});
+`;
+    fs.writeFileSync(binPath, script, { mode: 0o755 });
+
+    await initProject(repo, { privacyMode: "local" });
+    const task = await createTask(repo, { title: "Cancel pgid descendant test", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeAgyHarnesses(binPath),
+      workerPoolOptions: { registryFilePath: registryPath },
+    });
+    activeExecutors.push(executor);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Spawn descendant tool",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+
+    // 等待组长派生出后台工具后代进程并记录其 PID
+    let descendantPid = 0;
+    const waitDeadline = Date.now() + 5_000;
+    while (Date.now() < waitDeadline) {
+      if (fs.existsSync(descendantPidFile)) {
+        const parsed = Number(fs.readFileSync(descendantPidFile, "utf8").trim());
+        if (Number.isSafeInteger(parsed) && parsed > 0) {
+          descendantPid = parsed;
+          break;
+        }
+      }
+      await Bun.sleep(20);
+    }
+    expect(descendantPid).toBeGreaterThan(0);
+    expect(isProcessAlive(descendantPid)).toBe(true);
+    expect(fs.existsSync(registryPath)).toBe(true);
+
+    try {
+      const cancelled = await executor.cancelTaskRun(repo, task.id);
+      expect(cancelled).toBe(true);
+      await waitForIdle(executor, repo, task.id);
+
+      // 即使组长先退出，同进程组后代进程也必须被立即发送的 -pgid 信号终止，随后登记文件才被移除。
+      const killDeadline = Date.now() + 3_000;
+      while (Date.now() < killDeadline && (isProcessAlive(descendantPid) || fs.existsSync(registryPath))) {
+        await Bun.sleep(30);
+      }
+      expect(isProcessAlive(descendantPid)).toBe(false);
+      expect(fs.existsSync(registryPath)).toBe(false);
+    } finally {
+      if (descendantPid > 0 && isProcessAlive(descendantPid)) {
+        try {
+          process.kill(descendantPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  test("shutdownAll signals warm workers immediately and keeps registry until process group actually exits", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-shutdown-reg-");
+    const registryPath = path.join(binDir, "warm-workers.json");
+    const sigtermMarker = path.join(binDir, "sigterm.seen");
+    const binPath = path.join(binDir, "mock-agy-slow-term");
+
+    const script = `#!${process.execPath}
+import * as fs from "node:fs";
+
+const sigtermMarker = ${JSON.stringify(sigtermMarker)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+
+process.on("SIGTERM", () => {
+  fs.writeFileSync(sigtermMarker, "received", "utf8");
+  // 延迟 200ms 退出，验证 shutdownAll 同步发信号且在进程真正退出前不提前删登记。
+  setTimeout(() => process.exit(0), 200);
+});
+
+function handleMsg(msg: Record<string, unknown>) {
+  const id = msg.id;
+  const method = String(msg.method || "");
+  if (method === "initialize") {
+    send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    return;
+  }
+  if (method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: "sess-shutdown-1",
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "gemini-4-neon",
+            options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+          },
+        ],
+      },
+    });
+    return;
+  }
+  if (method === "session/prompt") {
+    send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    return;
+  }
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  while (true) {
+    const nl = buf.indexOf("\\n");
+    if (nl < 0) break;
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    try {
+      handleMsg(JSON.parse(line));
+    } catch {
+      // ignore
+    }
+  }
+});
+`;
+    fs.writeFileSync(binPath, script, { mode: 0o755 });
+
+    const pool = new ProtocolWorkerPool({
+      enabledHarnesses: new Set(["agy"]),
+      registryFilePath: registryPath,
+    });
+    activePools.push(pool);
+
+    const acquired = pool.acquire({
+      harness: "agy",
+      profile: AGY_ACP_PROFILE,
+      root: repo,
+      taskId: "task-shutdown",
+      codeRoot: repo,
+      sandboxSignature: computeSandboxSignature({ mode: "none", wrapped: false }),
+      command: binPath,
+      args: ["acp"],
+      env: { ...process.env },
+    });
+    const workerPid = acquired.worker.child.pid!;
+    const turn = acquired.worker.connection.executeTurn({
+      cwd: repo,
+      prompt: "hello",
+      permissionPolicy: "write",
+      onApprovalRequest: () => true,
+    });
+    expect((await turn.done).exitCode).toBe(0);
+    pool.release(acquired.worker.id, { healthy: true });
+    expect(fs.existsSync(registryPath)).toBe(true);
+
+    // 同步调用 shutdownAll：应立即发 SIGTERM，同时因进程还在 200ms 退出窗口内，登记表必须尚未删除。
+    pool.shutdownAll();
+    expect(fs.existsSync(registryPath)).toBe(true);
+
+    // 等待清理确认完成：进程已退出、收到 SIGTERM 且登记文件已干净移除。
+    await pool.waitForDisposed(2_000);
+    expect(fs.existsSync(sigtermMarker)).toBe(true);
+    expect(isProcessAlive(workerPid)).toBe(false);
+    expect(fs.existsSync(registryPath)).toBe(false);
+  });
+
+  test("defers fallbackFreshPrompt on native_resume so warm resume avoids scanning trace files until resume fails", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-lazy-fallback-");
+    const tracePath = path.join(binDir, "trace.jsonl");
+    const binPath = path.join(binDir, "mock-agy");
+    writeMockPoolAcpBinary(binPath, tracePath);
+
+    await initProject(repo, { privacyMode: "local" });
+    const task = await createTask(repo, { title: "Lazy fallback prompt test", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+
+    // 预先写入历史 trace，包含文件修改记录以验证回退 fresh_handoff 时确实会构造完整工作集。
+    const runsDir = taskRunsDir(repo, task.id);
+    fs.mkdirSync(runsDir, { recursive: true });
+    const historicalTrace = path.join(runsDir, "run-hist-001.events.jsonl");
+    fs.writeFileSync(
+      historicalTrace,
+      JSON.stringify({
+        type: "tool.end",
+        category: "write",
+        filesTouched: ["src/lazy_marker.ts"],
+      }) + "\n",
+      "utf8",
+    );
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeAgyHarnesses(binPath),
+      workerPoolOptions: { registryFilePath: null },
+    });
+    activeExecutors.push(executor);
+
+    // Turn 1: 建立原生会话与温热进程
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "First turn",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    // Turn 2: 热续聊命中，不应同步读取任何历史 `.events.jsonl` 来构造备用 fresh_handoff prompt
+    const readSpy = spyOn(fs, "readFileSync");
+    try {
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "Second warm turn",
+        mode: "auto",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+      });
+      await waitForIdle(executor, repo, task.id);
+
+      const traceReadsDuringWarmResume = readSpy.mock.calls.filter(([filePath]) =>
+        String(filePath).endsWith(".events.jsonl"),
+      );
+      expect(traceReadsDuringWarmResume).toHaveLength(0);
+    } finally {
+      readSpy.mockRestore();
+    }
+
+    // 驱逐温热进程并模拟 session/resume 失败，验证惰性 fallbackFreshPrompt 会在确认续聊失败后构造并生效
+    executor.evictTaskWorkers(repo, task.id, "test_resume_fallback");
+    process.env.MOCK_POOL_FAIL = "resume_error";
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Third turn resume fails",
+      mode: "auto",
+      runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const prompts = readTrace(tracePath).filter((e) => e.event === "session/prompt");
+    expect(prompts).toHaveLength(3);
+    const fallbackSentPrompt = String(prompts[2]!.promptText || "");
+    expect(fallbackSentPrompt).toContain("src/lazy_marker.ts");
+    expect(fallbackSentPrompt).toContain("Third turn resume fails");
+  });
+});

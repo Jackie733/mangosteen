@@ -31,6 +31,8 @@ export type RunPermissionPolicy = "active_review" | "write";
 
 export type RunDriverId = "codex_app_server" | "acp" | "headless_cli";
 
+export type RunExecutionPhase = "spawning" | "initializing" | "resuming_session" | "awaiting_first_token";
+
 export interface DriverResolveContext {
   target: ModelTarget;
   action: AgentAction;
@@ -79,8 +81,8 @@ export interface DriverAttachOptions {
   prompt: string;
   /** Optional prompt payload delivered over child stdin for headless CLI drivers. */
   stdinPrompt?: string;
-  /** Complete fresh-handoff prompt to send if protocol resume fails and transparently starts a new session. */
-  fallbackFreshPrompt?: string;
+  /** Complete fresh-handoff prompt (or lazy builder) to send if protocol resume fails and transparently starts a new session. */
+  fallbackFreshPrompt?: string | (() => string);
   /** Resolved local paths for attachments included in this turn (enables native multimodal input). */
   inputAttachments?: DriverInputAttachment[];
   /** Inherited attachment paths to send if protocol resume fails and falls back to `fallbackFreshPrompt`. */
@@ -98,6 +100,8 @@ export interface DriverAttachOptions {
   targetModelInfo?: DiscoveredModel;
   structuredJsonEnabled: boolean;
   onActivity(): void;
+  onPhase?(phase: RunExecutionPhase): void;
+  onProtocolSetupMs?(ms: number): void;
   onSessionId(sessionId: string): void;
   onDelta(channel: "text" | "thinking", delta: string): void;
   onTraceEvent(event: PartialTraceEvent): void;
@@ -129,6 +133,8 @@ export interface DriverRunResult {
   handshakeFailed?: boolean;
   /** When `resumedSessionId` was requested, indicates whether the driver actually resumed it (`false` = fell back to new session). */
   resumed?: boolean;
+  /** True when the underlying persistent protocol connection remains healthy and eligible for warm pool reuse. */
+  reusable?: boolean;
 }
 
 export interface RunDriverSession {

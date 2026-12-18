@@ -65,6 +65,7 @@ export interface MangosteenServerHandle {
   url: string;
   root: string;
   stop(): void;
+  waitForShutdown?(): Promise<void>;
 }
 
 export async function startMangosteenServer(options: {
@@ -780,6 +781,7 @@ export async function startMangosteenServer(options: {
       broadcastUi({ type: "task.updated", root, taskId });
     },
     onWorktreeCleaned: (root, taskId) => {
+      executor.evictTaskWorkers(root, taskId, "pr_cleanup");
       previewManager.stopPreview(root, taskId, "cleanup");
       terminalManager.closeByTask(root, taskId);
     },
@@ -804,6 +806,7 @@ export async function startMangosteenServer(options: {
 
   void feishu?.start();
 
+  let shutdownPromise: Promise<void> | null = null;
   const serverHandle: MangosteenServerHandle = {
     port: actualPort,
     url: serverUrl,
@@ -815,7 +818,7 @@ export async function startMangosteenServer(options: {
       handleApi.stop();
       unsubExecutor();
       prWatcher.stop();
-      void executor.shutdownAll();
+      shutdownPromise ??= executor.shutdownAll();
       previewManager.stopAll();
       terminalManager.closeAll();
       for (const timer of watchDebounces.values()) clearTimeout(timer);
@@ -834,6 +837,9 @@ export async function startMangosteenServer(options: {
         removeDaemonInfo(process.pid);
       }
       void server.stop(true);
+    },
+    waitForShutdown() {
+      return shutdownPromise ?? Promise.resolve();
     },
   };
   shutdownSelfHandle = () => serverHandle.stop();

@@ -46,6 +46,7 @@ export type {
   RunBillingMode,
   RunCostSource,
   RunHandoffMode,
+  RunWorkerMode,
   SteerMode,
   DriverOsSandboxMode,
   DriverCapabilities,

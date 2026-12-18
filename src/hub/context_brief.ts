@@ -5,6 +5,7 @@ import { execGit } from "../core/git/commands.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskHandoffPath, taskPlanPath, taskRunsDir } from "../core/task_store.ts";
 import type { TaskWorktreeInspection } from "../core/task_worktree.ts";
 import type {
+  AgentRunRecord,
   ProviderSessionCursor,
   RunTraceEvent,
   TaskCompactedFileSet,
@@ -28,6 +29,79 @@ export const MAX_MODIFIED_FILES_LISTED = 25;
 const MAX_COMPACTED_MODIFIED_FILES = 80;
 const MAX_COMPACTED_READ_FILES = 40;
 const MIN_FAIR_MSG_CHARS = 120;
+const WORKING_SET_MAX_BYTES = 600;
+const WORKING_SET_MAX_MODIFIED = 20;
+const WORKING_SET_MAX_READ = 15;
+const NOISY_INFRA_FAILURE_CATEGORIES = new Set(["infra_error", "rate_limit", "quota_exhausted"]);
+
+function isNoisyInfraFailedMessage(msg: TaskMessage, runsById: ReadonlyMap<string, AgentRunRecord>): boolean {
+  if (msg.role !== "assistant" || !msg.runId) return false;
+  const run = runsById.get(msg.runId);
+  if (!run || run.status !== "failed" || run.codeChanged) return false;
+  return Boolean(run.failureCategory && NOISY_INFRA_FAILURE_CATEGORIES.has(run.failureCategory));
+}
+
+export function foldNoisyInfraFailuresForDigest(
+  messages: readonly TaskMessage[],
+  runs: readonly AgentRunRecord[],
+): { filtered: TaskMessage[]; foldedCount: number } {
+  if (messages.length === 0 || runs.length === 0) return { filtered: [...messages], foldedCount: 0 };
+  const runsById = new Map<string, AgentRunRecord>();
+  for (const r of runs) runsById.set(r.id, r);
+  const filtered: TaskMessage[] = [];
+  let foldedCount = 0;
+  for (const msg of messages) {
+    if (isNoisyInfraFailedMessage(msg, runsById)) {
+      foldedCount += 1;
+      continue;
+    }
+    filtered.push(msg);
+  }
+  return { filtered, foldedCount };
+}
+
+/**
+ * Formats a compact deterministic working-set file map (<= 600B) for `fresh_handoff`
+ * so a newly handed-off model immediately sees files already explored or edited without blind repo search.
+ */
+export function formatWorkingSetSection(fileOps: TaskCompactedFileSet): string {
+  const modified = fileOps.modified.slice(-WORKING_SET_MAX_MODIFIED);
+  const read = fileOps.read.slice(-WORKING_SET_MAX_READ);
+  if (modified.length === 0 && read.length === 0) return "";
+
+  const header = "### Explored & Modified Working Set";
+  const lines: string[] = [header];
+  const formatList = (label: string, items: readonly string[], budgetBytes: number): string => {
+    const chosen: string[] = [];
+    let bytes = Buffer.byteLength(`- ${label}: `, "utf8");
+    for (let i = 0; i < items.length; i++) {
+      const token = `${i > 0 ? ", " : ""}\`${items[i]}\``;
+      const tokenBytes = Buffer.byteLength(token, "utf8");
+      const remaining = items.length - i;
+      const overflowReserve = remaining > 1 ? 16 : 0;
+      if (bytes + tokenBytes + overflowReserve > budgetBytes && chosen.length > 0) {
+        return `- ${label}: ${chosen.join(", ")} (+${remaining} more)`;
+      }
+      chosen.push(`\`${items[i]}\``);
+      bytes += tokenBytes;
+    }
+    return `- ${label}: ${chosen.join(", ")}`;
+  };
+
+  const remainingForLists = WORKING_SET_MAX_BYTES - Buffer.byteLength(header, "utf8") - 8;
+  if (modified.length > 0 && read.length > 0) {
+    const modBudget = Math.floor(remainingForLists * 0.55);
+    const readBudget = remainingForLists - modBudget;
+    lines.push(formatList("Modified", modified, modBudget));
+    lines.push(formatList("Explored", read, readBudget));
+  } else if (modified.length > 0) {
+    lines.push(formatList("Modified", modified, remainingForLists));
+  } else {
+    lines.push(formatList("Explored", read, remainingForLists));
+  }
+
+  return lines.join("\n");
+}
 
 export function computePlanHash(planContent: string | null | undefined): string | null {
   if (!planContent || !planContent.trim()) return null;
@@ -508,6 +582,8 @@ export interface UpstreamBaseDriftReport {
   baseBranch: string;
   behindCommits: number;
   changedFiles: string[];
+  /** Current base branch tip commit hash for fifth-watermark deduplication on native_resume. */
+  currentBaseBranchHead?: string | null;
 }
 
 export interface WorkspaceSignalSummary {
@@ -695,12 +771,20 @@ export function buildLivingHandoffMarkdown(input: {
   }
 
   const postCompaction = sliceMessagesAfterCompaction(nonCompactMessages, task.compactedUpToMessageId);
-  const digestList = original ? postCompaction.filter((m) => m.id !== original.id) : postCompaction;
-  if (digestList.length > 0) {
+  const rawDigestList = original ? postCompaction.filter((m) => m.id !== original.id) : postCompaction;
+  const { filtered: digestList, foldedCount: foldedInfraCount } = foldNoisyInfraFailuresForDigest(
+    rawDigestList,
+    task.runs,
+  );
+  if (digestList.length > 0 || foldedInfraCount > 0) {
     const digest = digestMessagesFairlyWithMetrics(digestList, LIVING_HANDOFF_DIGEST_BUDGET_CHARS, {
       recencyPriority: true,
     });
-    sections.push(`## Conversation Digest (Post-Compaction)\n${digest.text}`);
+    const note =
+      foldedInfraCount > 0
+        ? `\n\n_Note: ${foldedInfraCount} transient infra/rate-limit failure turn(s) omitted._`
+        : "";
+    sections.push(`## Conversation Digest (Post-Compaction)\n${digest.text}${note}`);
   }
 
   return clipHeadTailUtf8(sections.join("\n\n"), LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
@@ -737,6 +821,10 @@ export function buildHotBriefEntries(input: {
     : task.messages;
   const nonCompactPrior = priorMessages.filter((m) => m.slashCommand !== "compact");
 
+  // KV-Cache friendly monotonic prefix ordering:
+  // [Static] 1. original_request -> [Quasi-static] 2. plan -> 3. compacted_and_working_set
+  // -> [Volatile] 4. workspace_status -> 5. prior_context (recent turns)
+
   // 1. Original task request anchor (only if prior messages exist; on first_run the userMessage IS the request).
   const originalRequest = nonCompactPrior.find(isOriginalUserRequest);
   if (originalRequest) {
@@ -769,45 +857,76 @@ export function buildHotBriefEntries(input: {
     });
   }
 
-  // 3. Real Worktree & Verification Status (modified files + failing check logs + open review verdicts).
+  // 3. Quasi-static compacted summary + deterministic explored/modified working-set map (fresh_handoff only).
+  if (input.handoffMode === "fresh_handoff") {
+    const quasiParts: string[] = [];
+    let rawQuasiBytes = 0;
+    let quasiTruncated = false;
+
+    if (task.compactedSummary?.trim()) {
+      const rawCompact = task.compactedSummary.trim();
+      rawQuasiBytes += Buffer.byteLength(rawCompact, "utf8");
+      const clipped = clipHeadTailUtf8(rawCompact, 900, 300);
+      if (clipped.truncated) quasiTruncated = true;
+      quasiParts.push(`#### Compacted Context\n${clipped.text}`);
+    }
+
+    const workingSetOps = extractTraceFileOps(projectRoot, task.id, task.compactedFiles);
+    const workingSetText = formatWorkingSetSection(workingSetOps);
+    if (workingSetText) {
+      rawQuasiBytes += Buffer.byteLength(workingSetText, "utf8");
+      quasiParts.push(workingSetText);
+    }
+
+    if (quasiParts.length > 0) {
+      const text = quasiParts.join("\n\n");
+      entries.push({
+        key: "compacted_and_working_set",
+        label: "压缩摘要与工作集文件地图",
+        priority: 3,
+        text,
+        rawBytes: Math.max(rawQuasiBytes, Buffer.byteLength(text, "utf8")),
+        truncated: quasiTruncated,
+      });
+    }
+  }
+
+  // 4. Volatile Worktree & Verification Status (modified files + failing check logs + open review verdicts).
   const wsSection = formatWorkspaceStatusSection(projectRoot, task, input.workspace);
   if (wsSection) {
     const changedLen = input.workspace?.changedFiles?.length ?? 0;
     entries.push({
       key: "workspace_status",
       label: "工作区与验证信号",
-      priority: 3,
+      priority: 4,
       text: wsSection,
       rawBytes: Buffer.byteLength(wsSection, "utf8"),
       truncated: changedLen > MAX_MODIFIED_FILES_LISTED,
     });
   }
 
-  // 4. Prior context pointer + recent post-compaction turns (fresh_handoff only).
+  // 5. Volatile prior context pointer + recent post-compaction turns with noisy infra failures folded (fresh_handoff only).
   if (input.handoffMode === "fresh_handoff") {
     const postCompaction = sliceMessagesAfterCompaction(nonCompactPrior, task.compactedUpToMessageId);
-    const recentCandidates = originalRequest
+    const rawRecentCandidates = originalRequest
       ? postCompaction.filter((m) => m.id !== originalRequest.id)
       : postCompaction;
-    const recentSlice = recentCandidates.slice(-HOT_BRIEF_RECENT_MESSAGES);
+    const { filtered: cleanCandidates, foldedCount: foldedInfraCount } = foldNoisyInfraFailuresForDigest(
+      rawRecentCandidates,
+      task.runs,
+    );
+    const recentSlice = cleanCandidates.slice(-HOT_BRIEF_RECENT_MESSAGES);
     const hasOlderHistory =
-      Boolean(task.compactedSummary) || recentCandidates.length > recentSlice.length || fs.existsSync(handoffFile);
+      Boolean(task.compactedSummary) || cleanCandidates.length > recentSlice.length || fs.existsSync(handoffFile);
 
     const priorLines: string[] = [];
     let rawPriorBytes = 0;
-    let truncated = recentCandidates.length > recentSlice.length;
+    let truncated = cleanCandidates.length > recentSlice.length;
 
     if (hasOlderHistory) {
       priorLines.push(
         `Detailed prior history, earlier decisions, and check/review context are archived at \`${handoffFile}\` (read it if you need deeper background).`,
       );
-    }
-    if (task.compactedSummary?.trim()) {
-      const rawCompact = task.compactedSummary.trim();
-      rawPriorBytes += Buffer.byteLength(rawCompact, "utf8");
-      const clipped = clipHeadTailUtf8(rawCompact, 900, 300);
-      if (clipped.truncated) truncated = true;
-      priorLines.push(`#### Compacted Context\n${clipped.text}`);
     }
     if (recentSlice.length > 0) {
       const rawRecent = recentSlice.map((m) => m.text).join("\n");
@@ -818,12 +937,15 @@ export function buildHotBriefEntries(input: {
       if (digested.truncated) truncated = true;
       priorLines.push(`#### Recent Turns\n${digested.text}`);
     }
+    if (foldedInfraCount > 0) {
+      priorLines.push(`> Note: ${foldedInfraCount} transient infra/rate-limit failure(s) omitted from recent turns.`);
+    }
     if (priorLines.length > 0) {
       const text = `### Prior Context\n${priorLines.join("\n\n")}`;
       entries.push({
         key: "prior_context",
         label: "交接摘要与近期对话",
-        priority: 4,
+        priority: 5,
         text,
         rawBytes: Math.max(rawPriorBytes, Buffer.byteLength(text, "utf8")),
         truncated,

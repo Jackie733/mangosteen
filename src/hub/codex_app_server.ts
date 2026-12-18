@@ -34,7 +34,7 @@ import {
 export interface CodexAppServerOptions {
   cwd: string;
   prompt: string;
-  fallbackFreshPrompt?: string;
+  fallbackFreshPrompt?: string | (() => string);
   /** Local image file paths to send as native `localImage` items in `turn/start`. */
   inputImages?: string[];
   /** Inherited image paths to send when `thread/resume` fails and falls back to `fallbackFreshPrompt`. */
@@ -1398,8 +1398,14 @@ export function driveCodexAppServerProcess(
       );
 
       turnDispatched = true;
-      const usingFreshFallback = actuallyResumed === false && Boolean(options.fallbackFreshPrompt);
-      const effectivePrompt = usingFreshFallback ? options.fallbackFreshPrompt! : options.prompt;
+      const resolvedFallbackPrompt =
+        actuallyResumed === false && options.fallbackFreshPrompt
+          ? typeof options.fallbackFreshPrompt === "function"
+            ? options.fallbackFreshPrompt()
+            : options.fallbackFreshPrompt
+          : undefined;
+      const usingFreshFallback = Boolean(resolvedFallbackPrompt);
+      const effectivePrompt = resolvedFallbackPrompt ?? options.prompt;
       const effectiveInputImages =
         usingFreshFallback && options.fallbackInputImages ? options.fallbackInputImages : (options.inputImages ?? []);
       const turnInput: Array<Record<string, unknown>> = [{ type: "text", text: effectivePrompt }];

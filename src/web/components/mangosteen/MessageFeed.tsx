@@ -23,8 +23,9 @@ import {
   type TaskMessage,
   type TaskPasteBlock,
 } from "../../../core/types.ts";
-import { api, taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
+import { api, stagedAttachmentUrl, taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
+import { useSmoothedStreamText } from "../../hooks/useSmoothedStreamText.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
@@ -32,7 +33,18 @@ import { resolveLiveReplyText } from "../../lib/toolShape.ts";
 import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
-import { useStreamStore, type LiveDeltaState, type PipelinePhaseInfo, type SettledRunSnapshot } from "../../stores/streamStore.ts";
+import {
+  EMPTY_OPTIMISTIC_MESSAGES,
+  filterUnconfirmedOptimisticMessages,
+  type OptimisticUserMessage,
+} from "../../stores/optimisticStore.ts";
+import {
+  useStreamStore,
+  type LiveDeltaState,
+  type PipelinePhaseInfo,
+  type RunPhaseInfo,
+  type SettledRunSnapshot,
+} from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -201,6 +213,20 @@ function runActionLabel(action: string): string {
         : "执行中";
 }
 
+function formatRunPhaseLabel(phaseInfo: RunPhaseInfo | undefined): string {
+  if (!phaseInfo) return "等待响应…";
+  switch (phaseInfo.phase) {
+    case "spawning":
+      return "正在启动引擎…";
+    case "initializing":
+      return "协议握手中…";
+    case "resuming_session":
+      return "正在恢复会话上下文…";
+    case "awaiting_first_token":
+      return phaseInfo.workerMode === "warm_reuse" ? "引擎已热就绪 · 模型思考中…" : "等待模型思考…";
+  }
+}
+
 function AssistantMessageItem({
   projectId,
   taskId,
@@ -243,6 +269,7 @@ function AssistantMessageItem({
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const runId = msg?.runId ?? liveRun?.id;
   const liveDelta = useStreamStore((s) => (streaming && runId ? s.deltasByRun[runId] : undefined));
+  const runPhase = useStreamStore((s) => (streaming && runId ? s.runPhaseByRun[runId] : undefined));
   const traceEvents = useStreamStore((s) => (!msg && runId ? (s.tracesByRun[runId] ?? EMPTY_TRACE_EVENTS) : EMPTY_TRACE_EVENTS));
 
   const effectiveDelta = streaming ? liveDelta : settledDelta;
@@ -250,7 +277,8 @@ function AssistantMessageItem({
     () => (msg ? "" : resolveLiveReplyText(traceEvents, effectiveDelta)),
     [msg, traceEvents, effectiveDelta],
   );
-  const contentText = msg ? msg.text : liveReplyText;
+  const smoothedLiveReplyText = useSmoothedStreamText(liveReplyText, streaming && !msg);
+  const contentText = msg ? msg.text : smoothedLiveReplyText;
 
   const isFailed = runRecord?.status === "failed";
   const isCancelled = runRecord?.status === "cancelled";
@@ -376,7 +404,11 @@ function AssistantMessageItem({
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <Spinner className="size-3.5 text-brand" />
               <span className="font-medium text-foreground">{runActionLabel(liveRun.action)}</span>
-              {!contentText && <span className="text-muted-foreground">等待响应…</span>}
+              {!contentText && (
+                <span data-testid="live-run-phase" className="text-muted-foreground">
+                  {formatRunPhaseLabel(runPhase)}
+                </span>
+              )}
             </div>
             <div className="inline-flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
               <span className="font-mono">
@@ -502,10 +534,69 @@ function pipelinePhaseLabel(phase: PipelinePhaseInfo): string {
   }
 }
 
+export type MergedFeedItem =
+  | { kind: "persisted"; msg: TaskMessage; msgIndex: number }
+  | { kind: "optimistic"; msg: OptimisticUserMessage }
+  | { kind: "settled"; snap: SettledRunSnapshot; idx: number }
+  | { kind: "active"; run: LiveRunInfo };
+
+/**
+ * Merges persisted messages, unconfirmed optimistic user messages, settled run snapshots,
+ * and the currently active streaming run into a stable chronological order so newly sent
+ * user messages never jump above/below previous or active assistant cards.
+ */
+export function mergeFeedItems(input: {
+  messages: readonly TaskMessage[];
+  optimisticMessages: readonly OptimisticUserMessage[];
+  visibleSettledRuns: readonly SettledRunSnapshot[];
+  visibleActiveRun: LiveRunInfo | null;
+}): MergedFeedItem[] {
+  const { messages, optimisticMessages, visibleSettledRuns, visibleActiveRun } = input;
+  const unconfirmed = filterUnconfirmedOptimisticMessages(optimisticMessages, messages);
+  const baseEntries: Array<
+    | { kind: "persisted"; msg: TaskMessage; msgIndex: number; anchorAt: number }
+    | { kind: "optimistic"; msg: OptimisticUserMessage; anchorAt: number }
+  > = [
+    ...messages.map((msg, msgIndex) => ({ kind: "persisted" as const, msg, msgIndex, anchorAt: msg.at })),
+    ...unconfirmed.map((msg) => ({ kind: "optimistic" as const, msg, anchorAt: msg.sentAt })),
+  ];
+
+  const sortedSettled = visibleSettledRuns
+    .map((snap, idx) => ({ snap, idx }))
+    .sort((a, b) => a.snap.endedAt - b.snap.endedAt || a.idx - b.idx);
+
+  const items: MergedFeedItem[] = [];
+  let settledCursor = 0;
+
+  for (const entry of baseEntries) {
+    while (settledCursor < sortedSettled.length && sortedSettled[settledCursor]!.snap.endedAt < entry.anchorAt) {
+      const nextSettled = sortedSettled[settledCursor++]!;
+      items.push({ kind: "settled", snap: nextSettled.snap, idx: nextSettled.idx });
+    }
+    if (entry.kind === "persisted") {
+      items.push({ kind: "persisted", msg: entry.msg, msgIndex: entry.msgIndex });
+    } else {
+      items.push({ kind: "optimistic", msg: entry.msg });
+    }
+  }
+
+  while (settledCursor < sortedSettled.length) {
+    const nextSettled = sortedSettled[settledCursor++]!;
+    items.push({ kind: "settled", snap: nextSettled.snap, idx: nextSettled.idx });
+  }
+
+  if (visibleActiveRun) {
+    items.push({ kind: "active", run: visibleActiveRun });
+  }
+
+  return items;
+}
+
 export function MessageFeed({
   projectId,
   taskId,
   messages,
+  optimisticMessages = EMPTY_OPTIMISTIC_MESSAGES,
   runs = [],
   activeRun,
   settledRuns = EMPTY_SETTLED_RUNS,
@@ -520,6 +611,7 @@ export function MessageFeed({
   projectId: string | null;
   taskId: string | null;
   messages: TaskMessage[];
+  optimisticMessages?: OptimisticUserMessage[];
   runs?: AgentRunRecord[];
   activeRun: LiveRunInfo | null;
   settledRuns?: SettledRunSnapshot[];
@@ -620,11 +712,18 @@ export function MessageFeed({
     return null;
   }, [messages]);
 
+  const unconfirmedOptimistic = useMemo(
+    () => filterUnconfirmedOptimisticMessages(optimisticMessages, messages),
+    [optimisticMessages, messages],
+  );
+  const hasOptimistic = unconfirmedOptimistic.length > 0;
+
   const isLiveRunning = Boolean(activeRun && activeRun.status === "running");
   const isBusy = isLiveRunning || Boolean(pipelinePhase) || backgroundBusy;
   const hasFeed =
-    Boolean(taskId) &&
-    (messages.length > 0 || hasVisibleLiveOrSettled || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy);
+    hasOptimistic ||
+    (Boolean(taskId) &&
+      (messages.length > 0 || hasVisibleLiveOrSettled || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy));
 
   const {
     viewportRef,
@@ -681,22 +780,21 @@ export function MessageFeed({
     [scrollToElement],
   );
 
-  const feedItems = useMemo(() => {
-    const items: Array<
-      | { kind: "persisted"; msg: TaskMessage; msgIndex: number }
-      | { kind: "settled"; snap: SettledRunSnapshot; idx: number }
-      | { kind: "active"; run: LiveRunInfo }
-    > = messages.map((msg, msgIndex) => ({ kind: "persisted" as const, msg, msgIndex }));
-    visibleSettledRuns.forEach((snap, idx) => {
-      items.push({ kind: "settled" as const, snap, idx });
-    });
-    if (visibleActiveRun) {
-      items.push({ kind: "active" as const, run: visibleActiveRun });
-    }
-    return items;
-  }, [messages, visibleSettledRuns, visibleActiveRun]);
+  const feedItems = useMemo(
+    () =>
+      mergeFeedItems({
+        messages,
+        optimisticMessages: unconfirmedOptimistic,
+        visibleSettledRuns,
+        visibleActiveRun,
+      }),
+    [messages, unconfirmedOptimistic, visibleSettledRuns, visibleActiveRun],
+  );
 
-  if (!taskId || (messages.length === 0 && !hasVisibleLiveOrSettled && !activeRun && !pipelinePhase && !backgroundBusy)) {
+  if (
+    !hasOptimistic &&
+    (!taskId || (messages.length === 0 && !hasVisibleLiveOrSettled && !activeRun && !pipelinePhase && !backgroundBusy))
+  ) {
     return <div className="min-h-0 flex-1" aria-hidden="true" />;
   }
 
@@ -713,7 +811,7 @@ export function MessageFeed({
           className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-8"
         >
         {feedItems.map((item) => {
-          if (item.kind === "active") {
+          if (item.kind === "active" && taskId) {
             return (
               <AssistantMessageItem
                 key={`run-${item.run.id}`}
@@ -733,7 +831,7 @@ export function MessageFeed({
             );
           }
 
-          if (item.kind === "settled") {
+          if (item.kind === "settled" && taskId) {
             return (
               <AssistantMessageItem
                 key={`run-${item.snap.run.id}`}
@@ -752,6 +850,91 @@ export function MessageFeed({
                 onRetryAssistant={onRetryAssistant}
               />
             );
+          }
+
+          if (item.kind === "optimistic") {
+            const opt = item.msg;
+            const imageAttachments = (opt.attachments ?? []).filter((a) => a.mimeType.startsWith("image/"));
+            const fileAttachments = (opt.attachments ?? []).filter((a) => !a.mimeType.startsWith("image/"));
+            const hasBadges = Boolean(opt.slashCommand || opt.skillName || opt.mode === "plan");
+            const hasMentions = Boolean(opt.mentions && opt.mentions.length > 0);
+            const hasBubbleContent = Boolean(hasBadges || opt.text || hasMentions || fileAttachments.length > 0);
+            return (
+              <div key={opt.tempId} className="flex flex-col gap-4">
+                <div
+                  className="group/msg flex justify-end"
+                  data-testid={`msg-user-optimistic-${opt.tempId}`}
+                  data-optimistic="true"
+                >
+                  <div className="flex max-w-[85%] flex-col items-end gap-2">
+                    {imageAttachments.length > 0 && (
+                      <AttachmentPreview
+                        attachments={imageAttachments}
+                        urlFor={(id) => stagedAttachmentUrl(id, projectId)}
+                        align="end"
+                      />
+                    )}
+                    {hasBubbleContent && (
+                      <div className="rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground">
+                        {hasBadges && (
+                          <div className="mb-2 flex flex-wrap items-center gap-2">
+                            {opt.slashCommand && (
+                              <Badge size="sm" variant="secondary">
+                                /{opt.slashCommand}
+                              </Badge>
+                            )}
+                            {opt.skillName && (
+                              <Badge size="sm" variant="info">
+                                skill:{opt.skillName}
+                              </Badge>
+                            )}
+                            {opt.mode === "plan" && !opt.slashCommand && (
+                              <Badge size="sm" variant="secondary">
+                                Plan
+                              </Badge>
+                            )}
+                          </div>
+                        )}
+                        {opt.text && <UserMessageContent text={opt.text} pasteBlocks={opt.pasteBlocks} />}
+                        {(hasMentions || fileAttachments.length > 0) && (
+                          <div className={cn("flex flex-col gap-2", (opt.text || hasBadges) && "mt-2")}>
+                            {hasMentions && (
+                              <div className="flex flex-wrap gap-2">
+                                {opt.mentions!.map((m) => (
+                                  <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="outline" size="sm" className="font-mono">
+                                    <FileCode2 aria-hidden="true" className="size-3" />
+                                    <span>
+                                      {m.path}
+                                      {m.startLine ? `:${m.startLine}` : ""}
+                                    </span>
+                                  </Badge>
+                                ))}
+                              </div>
+                            )}
+                            {fileAttachments.length > 0 && (
+                              <AttachmentPreview
+                                attachments={fileAttachments}
+                                urlFor={(id) => stagedAttachmentUrl(id, projectId)}
+                              />
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="min-h-6" aria-hidden="true" />
+                  </div>
+                </div>
+                {opt.creatingTask && (
+                  <div data-testid="optimistic-task-creating" className="min-w-0 py-1">
+                    <ChatTypingIndicator label={opt.creatingLabel ?? "正在创建会话…"} />
+                  </div>
+                )}
+              </div>
+            );
+          }
+
+          if (item.kind !== "persisted" || !taskId) {
+            return null;
           }
 
           const { msg, msgIndex } = item;

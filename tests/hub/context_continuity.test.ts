@@ -269,7 +269,10 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
         observedPrompts.push({
           model: options.model,
           prompt: options.prompt,
-          fallbackFreshPrompt: options.fallbackFreshPrompt,
+          fallbackFreshPrompt:
+            typeof options.fallbackFreshPrompt === "function"
+              ? options.fallbackFreshPrompt()
+              : options.fallbackFreshPrompt,
         });
         const sid = options.resumedSessionId ?? `sess-${options.model}`;
         options.onSessionId(sid);
@@ -379,7 +382,10 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
           };
         }
         // Simulate protocol resume failing and falling back to session/new with fallbackFreshPrompt.
-        promptActuallySentOnSecondCall = options.fallbackFreshPrompt ?? options.prompt;
+        promptActuallySentOnSecondCall =
+          (typeof options.fallbackFreshPrompt === "function"
+            ? options.fallbackFreshPrompt()
+            : options.fallbackFreshPrompt) ?? options.prompt;
         options.onSessionId("sess-new");
         options.onReplyText("recovered reply");
         return {

@@ -188,6 +188,7 @@ export class HubExecutor {
       driverRegistry: this.driverRegistry,
       elicitationBroker: this.elicitationBroker,
       emit: (ev) => this.emit(ev),
+      workerPoolOptions: options.workerPoolOptions,
     });
 
     this.sessions = new SessionCoordinator();
@@ -262,7 +263,10 @@ export class HubExecutor {
       const roots = getRoots();
       for (const root of roots) {
         const activeIds = this.getActiveTaskIdsForRoot(root);
-        void recycleIdleCleanWorktrees(root, { activeTaskIds: activeIds }).catch(() => {});
+        void recycleIdleCleanWorktrees(root, {
+          activeTaskIds: activeIds,
+          onBeforeRecycleTask: (taskId) => this.evictTaskWorkers(root, taskId, "idle_recycle"),
+        }).catch(() => {});
       }
     }, IDLE_WORKTREE_SWEEP_MS);
     this.sweepTimer.unref();
@@ -379,6 +383,7 @@ export class HubExecutor {
             baseBranch: task.worktree.baseBranch || "main",
             behindCommits: insp.behindCommits,
             changedFiles: upstreamChangedFiles,
+            currentBaseBranchHead: insp.currentBaseBranchHead,
           }
         : undefined;
     const workspace: WorkspaceSignalSummary | undefined = insp
@@ -461,6 +466,18 @@ export class HubExecutor {
     return this.supervisor.cancelTaskRun(root, taskId, runId);
   }
 
+  evictTaskWorkers(root: string, taskId: string, reason?: string): number {
+    return this.supervisor.evictTaskWorkers(root, taskId, reason);
+  }
+
+  evictProjectWorkers(root: string, reason?: string): number {
+    return this.supervisor.evictProjectWorkers(root, reason);
+  }
+
+  getWorkerPoolStats() {
+    return this.supervisor.getWorkerPoolStats();
+  }
+
   async shutdownAll(): Promise<void> {
     this.harnessCatalog.stop();
     if (this.sweepTimer) {
@@ -468,6 +485,7 @@ export class HubExecutor {
       this.sweepTimer = null;
     }
     this.supervisor.shutdownAll();
+    await this.supervisor.waitForWorkerShutdown(1500);
   }
 
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
@@ -509,9 +527,6 @@ export class HubExecutor {
     const runId = makeRunId();
     this.deliverySummarizer.trackSummaryRun(opts.summarizeToken, runId);
 
-    const dispatchSeq =
-      opts.action === "summarize" ? 0 : await this.sessions.allocateDispatchSeq(base, opts.taskId);
-
     const runsDir = taskRunsDir(base, opts.taskId);
     fs.mkdirSync(runsDir, { recursive: true });
     const logPath = path.join(runsDir, `${runId}.log`);
@@ -535,7 +550,7 @@ export class HubExecutor {
     let prompt = "";
     let promptSections: HandoffSectionMetric[] = [];
     let truncatedSections: string[] = [];
-    let fallbackFreshPrompt: string | undefined;
+    let fallbackFreshPrompt: string | (() => string) | undefined;
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
     let baseBranchHeadBefore: string | null = null;
@@ -651,16 +666,18 @@ export class HubExecutor {
       promptSections = builtHeal.sections;
       truncatedSections = builtHeal.truncatedSections;
       if (canResume) {
-        fallbackFreshPrompt = buildHealPrompt({
-          projectRoot: base,
-          codeRoot,
-          task,
-          checks: task.latestChecks,
-          attempt: opts.healAttempt ?? 1,
-          handoffMode: "fresh_handoff",
-          workspace: workspaceBefore,
-          outputLanguage,
-        });
+        const healChecks = task.latestChecks;
+        fallbackFreshPrompt = () =>
+          buildHealPrompt({
+            projectRoot: base,
+            codeRoot,
+            task,
+            checks: healChecks,
+            attempt: opts.healAttempt ?? 1,
+            handoffMode: "fresh_handoff",
+            workspace: workspaceBefore,
+            outputLanguage,
+          });
       }
     } else {
       const [insp, syncBaseline] = isGeneral
@@ -673,16 +690,21 @@ export class HubExecutor {
       headBefore = insp?.head ?? null;
       baseBranchHeadBefore = insp?.currentBaseBranchHead ?? null;
       gitSyncBefore = syncBaseline;
-      const upstreamChangedFiles =
+      const [upstreamChangedFiles, externalCodeChanges] = await Promise.all([
         !isGeneral && insp && insp.behindCommits > 0 && insp.baseHead && insp.currentBaseBranchHead
-          ? await listUpstreamChangedFiles(base, insp.baseHead, insp.currentBaseBranchHead, 15).catch(() => [])
-          : [];
+          ? listUpstreamChangedFiles(base, insp.baseHead, insp.currentBaseBranchHead, 15).catch(() => [])
+          : Promise.resolve([]),
+        !isGeneral && canResume && insp
+          ? detectExternalCodeChanges(codeRoot, existingCursor, insp)
+          : Promise.resolve(undefined),
+      ]);
       const upstreamDrift: UpstreamBaseDriftReport | undefined =
         !isGeneral && insp && insp.behindCommits > 0
           ? {
               baseBranch: task.worktree.baseBranch || "main",
               behindCommits: insp.behindCommits,
               changedFiles: upstreamChangedFiles,
+              currentBaseBranchHead: insp.currentBaseBranchHead,
             }
           : undefined;
       workspaceBefore = insp
@@ -697,10 +719,6 @@ export class HubExecutor {
             upstreamChangedFiles,
           }
         : undefined;
-      const externalCodeChanges =
-        !isGeneral && canResume && insp
-          ? await detectExternalCodeChanges(codeRoot, existingCursor, insp)
-          : undefined;
       const effectiveMode = opts.action === "plan" ? "plan" : "auto";
       const builtTurn = buildTurnPromptWithMetrics({
         projectRoot: base,
@@ -727,23 +745,24 @@ export class HubExecutor {
       promptSections = builtTurn.sections;
       truncatedSections = builtTurn.truncatedSections;
       if (canResume) {
-        fallbackFreshPrompt = buildTurnPrompt({
-          projectRoot: base,
-          codeRoot,
-          task,
-          userText: opts.userText,
-          mode: effectiveMode,
-          workspaceKind,
-          handoffMode: "fresh_handoff",
-          workspace: workspaceBefore,
-          mentions: opts.mentions,
-          attachments: opts.attachments,
-          skillName: opts.skillName,
-          outputLanguage,
-          automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
-          checks: projectMeta.checks,
-          excludeMessageId: opts.userMessageId,
-        });
+        fallbackFreshPrompt = () =>
+          buildTurnPrompt({
+            projectRoot: base,
+            codeRoot,
+            task,
+            userText: opts.userText,
+            mode: effectiveMode,
+            workspaceKind,
+            handoffMode: "fresh_handoff",
+            workspace: workspaceBefore,
+            mentions: opts.mentions,
+            attachments: opts.attachments,
+            skillName: opts.skillName,
+            outputLanguage,
+            automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
+            checks: projectMeta.checks,
+            excludeMessageId: opts.userMessageId,
+          });
       }
     }
 
@@ -783,6 +802,11 @@ export class HubExecutor {
     const startedAt = Date.now();
 
     const attDir = taskAttachmentsDir(base, opts.taskId);
+    try {
+      fs.mkdirSync(attDir, { recursive: true });
+    } catch {
+      // Best-effort ensure so `--add-dir` remains stable across turns.
+    }
     const resolveInputAttachments = (metas: AttachmentMeta[]): DriverInputAttachment[] => {
       const resolved: DriverInputAttachment[] = [];
       const seen = new Set<string>();
@@ -876,7 +900,8 @@ export class HubExecutor {
       projectMeta,
       target,
       logPath,
-      dispatchSeq,
+      contextPath,
+      dispatchSeq: launched.dispatchSeq,
       bucketKey,
       canResume,
       handoffMode,

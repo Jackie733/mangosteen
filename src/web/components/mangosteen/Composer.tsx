@@ -58,6 +58,7 @@ import {
   togglePlanCommandPrefix,
 } from "../../lib/planAutoOpen.ts";
 import {
+  applyAuthoritativeTaskDetail,
   invalidateProjectTasks,
   qk,
   queryClient,
@@ -75,9 +76,20 @@ import {
 } from "../../lib/composerPaste.ts";
 import { getIncompatibleSlashCommand, serializePlanQuotes } from "../../lib/planQuotes.ts";
 import { computeLatestContextUsage, formatCompactTokens } from "../../lib/runUsage.ts";
-import { EMPTY_DRAFT, useDraftStore, type ClearAfterSendSnapshot } from "../../stores/draftStore.ts";
+import {
+  EMPTY_DRAFT,
+  useDraftStore,
+  type ClearAfterSendSnapshot,
+  type DraftRollbackSnapshot,
+} from "../../stores/draftStore.ts";
 import { resolveEffectiveBranchState, useLastBranchStore } from "../../stores/lastBranchStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
+import {
+  EMPTY_OPTIMISTIC_QUEUED,
+  filterUnconfirmedOptimisticQueued,
+  optimisticTaskKey,
+  useOptimisticStore,
+} from "../../stores/optimisticStore.ts";
 import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -168,6 +180,7 @@ export function Composer({
   const addAttachments = useDraftStore((s) => s.addAttachments);
   const removeAttachment = useDraftStore((s) => s.removeAttachment);
   const clearAfterSend = useDraftStore((s) => s.clearAfterSend);
+  const restoreAfterSendFailure = useDraftStore((s) => s.restoreAfterSendFailure);
   const removePlanQuote = useDraftStore((s) => s.removePlanQuote);
   const addPasteBlock = useDraftStore((s) => s.addPasteBlock);
   const removePasteBlock = useDraftStore((s) => s.removePasteBlock);
@@ -396,6 +409,24 @@ export function Composer({
     });
   };
 
+  const optKey = optimisticTaskKey(projectId, taskId);
+  const optimisticQueuedRaw = useOptimisticStore((s) =>
+    taskId ? (s.queuedByKey[optKey] ?? EMPTY_OPTIMISTIC_QUEUED) : EMPTY_OPTIMISTIC_QUEUED,
+  );
+  const effectiveQueuedTurns = useMemo<QueuedTurn[]>(() => {
+    const pending = filterUnconfirmedOptimisticQueued(optimisticQueuedRaw, queuedTurns);
+    if (pending.length === 0) return queuedTurns;
+    return [
+      ...queuedTurns,
+      ...pending.map((item) => ({
+        id: item.tempId,
+        createdAt: item.createdAt,
+        text: item.text,
+        mode: item.mode,
+      })),
+    ];
+  }, [optimisticQueuedRaw, queuedTurns]);
+
   const submitMessage = async (opts: { dispatch?: "send" | "steer" | "queue"; stayNewAfterCreate?: boolean } = {}) => {
     const userText = draft.text.trim();
     const pasteBlocks = [...(draft.pasteBlocks ?? [])];
@@ -416,21 +447,64 @@ export function Composer({
     const { text: assembledText, pasteBlockHints } = assembleTextWithPasteBlocks(userText, pasteBlocks);
     const text = serializePlanQuotes(assembledText, planQuotes);
     const planIntent = isPlanDispatchIntent({ mode: "auto", text });
+    const slashMatch = /^\/(plan|review|check|compact)(?:\s|$)/i.exec(text.trim());
+    const slashCommand = slashMatch ? (slashMatch[1]!.toLowerCase() as "plan" | "review" | "check" | "compact") : undefined;
+    const sentAt = Date.now();
+    const stagedAttachments = [...draft.attachments];
+    const sentMentions = [...draft.mentions];
+    const sentSkillName = draft.skillName;
+    const sentRunnerOverride = draft.runnerOverride;
     const clearSnapshot: ClearAfterSendSnapshot = {
       text: draft.text,
-      attachmentIds: draft.attachments.map((a) => a.id),
-      mentions: [...draft.mentions],
+      attachmentIds: stagedAttachments.map((a) => a.id),
+      mentions: sentMentions,
       planQuoteIds: planQuotes.map((q) => q.id),
       pasteBlockIds: pasteBlocks.map((b) => b.id),
-      skillName: draft.skillName,
+      skillName: sentSkillName,
     };
+    const rollbackSnapshot: DraftRollbackSnapshot = {
+      text: draft.text,
+      attachments: stagedAttachments,
+      mentions: sentMentions,
+      planQuotes,
+      pasteBlocks,
+      skillName: sentSkillName,
+    };
+
+    const tempId = `opt-${sentAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const queuedTempId = `opt-q-${sentAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const optimisticStore = useOptimisticStore.getState();
+
     setSubmitting(true);
+    setSlashQuery(null);
+    setMentionQuery(null);
+    // Immediately clear composer input (< 16ms) before awaiting network; restore losslessly on error.
+    clearAfterSend(draftKey, clearSnapshot);
+
     try {
-      const stagedAttachmentIds = draft.attachments.map((a) => a.id);
+      const stagedAttachmentIds = stagedAttachments.map((a) => a.id);
       if (!taskId) {
         const branchMode = isGeneral
           ? "main_dir"
           : (effectiveBranchSelection?.branchMode ?? (draft.useWorktree ? "spawn" : "main_dir"));
+        if (!opts.stayNewAfterCreate) {
+          optimisticStore.addMessage({
+            tempId,
+            projectId,
+            taskId: null,
+            dispatch: "send",
+            text,
+            sentAt,
+            mode: slashCommand === "plan" ? "plan" : "auto",
+            ...(slashCommand ? { slashCommand } : {}),
+            ...(sentSkillName ? { skillName: sentSkillName } : {}),
+            ...(sentMentions.length > 0 ? { mentions: sentMentions } : {}),
+            ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
+            baselineLastMessageId: null,
+            creatingTask: true,
+            creatingLabel: isGeneral || branchMode === "main_dir" ? "正在创建会话…" : "正在准备隔离工作区…",
+          });
+        }
         const res = await api.createTask(
           {
             initialPrompt: text,
@@ -444,23 +518,39 @@ export function Composer({
                 }
               : {}),
             stagedAttachmentIds,
-            mentions: draft.mentions,
+            mentions: sentMentions,
             ...(pasteBlockHints.length > 0 ? { pasteBlockHints } : {}),
             // Keep the dispatched target aligned with what the Composer shows: an explicit pick
             // or the project's remembered model; for remote nodes always send the displayed target
             // so the remote executor does not fall back to different node-local preferences.
             runnerOverride:
-              draft.runnerOverride ?? rememberedRunner ?? (isRemoteProject ? activeTarget : undefined),
-            skillName: draft.skillName ?? undefined,
+              sentRunnerOverride ?? rememberedRunner ?? (isRemoteProject ? activeTarget : undefined),
+            skillName: sentSkillName ?? undefined,
           },
           projectId,
         );
-        clearAfterSend(draftKey, clearSnapshot);
+        if (!opts.stayNewAfterCreate) {
+          optimisticStore.removeMessage(projectId, null, tempId);
+        }
         // The blank-canvas draft is reused by later new tasks: drop its one-off override so
         // they follow the project's latest remembered model instead of this task's stale pick.
         patchDraft(draftKey, { runnerOverride: null, branchSelection: null });
-        invalidateProjectTasks(projectId, res.detail.state.id);
         const dispatched = res.dispatch;
+        const matchedActiveRun = dispatched?.runId
+          ? (useStreamStore.getState().activeRuns[dispatched.runId] ?? null)
+          : null;
+        // Pre-populate detail + task list cache BEFORE selectTask so frame 1 renders with zero skeleton flash.
+        applyAuthoritativeTaskDetail(projectId, res.detail, {
+          activeRun: matchedActiveRun,
+          upsertTaskList: true,
+        });
+        void queryClient.invalidateQueries({ queryKey: projectId ? ["tasks", projectId] : ["tasks"] });
+        void queryClient.invalidateQueries({ queryKey: qk.hub });
+        void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+        if (projectId) {
+          void queryClient.invalidateQueries({ queryKey: qk.worktreeOverlaps(projectId) });
+          void queryClient.invalidateQueries({ queryKey: qk.projectBranches(projectId) });
+        }
         if (
           !opts.stayNewAfterCreate &&
           planIntent &&
@@ -483,23 +573,70 @@ export function Composer({
       } else {
         const dispatchMode = opts.dispatch ?? (isBusy ? "queue" : "send");
         const { taskSelectionVersion } = useUiStore.getState();
+        const baselineLastMessageId = taskMessages[taskMessages.length - 1]?.id ?? null;
+        const baselineQueuedIds = queuedTurns.map((q) => q.id);
+
+        if (dispatchMode === "queue") {
+          optimisticStore.addQueuedTurn({
+            tempId: queuedTempId,
+            projectId,
+            taskId,
+            text,
+            mode: slashCommand === "plan" ? "plan" : "auto",
+            createdAt: sentAt,
+            baselineQueuedIds,
+          });
+        } else {
+          optimisticStore.addMessage({
+            tempId,
+            projectId,
+            taskId,
+            dispatch: dispatchMode,
+            text,
+            sentAt,
+            mode: slashCommand === "plan" ? "plan" : "auto",
+            ...(slashCommand ? { slashCommand } : {}),
+            ...(sentSkillName ? { skillName: sentSkillName } : {}),
+            ...(sentMentions.length > 0 ? { mentions: sentMentions } : {}),
+            ...(stagedAttachments.length > 0 ? { attachments: stagedAttachments } : {}),
+            baselineLastMessageId,
+          });
+        }
+
         const res = await api.dispatchTurn(
           taskId,
           {
             text,
             mode: "auto",
             stagedAttachmentIds,
-            mentions: draft.mentions,
+            mentions: sentMentions,
             ...(pasteBlockHints.length > 0 ? { pasteBlockHints } : {}),
-            runnerOverride: draft.runnerOverride ?? (isRemoteProject ? activeTarget : undefined),
-            skillName: draft.skillName ?? undefined,
+            runnerOverride: sentRunnerOverride ?? (isRemoteProject ? activeTarget : undefined),
+            skillName: sentSkillName ?? undefined,
             dispatch: dispatchMode,
           },
           projectId,
         );
-        clearAfterSend(draftKey, clearSnapshot);
+
         useUiStore.getState().dismissRewindToast(taskId);
-        invalidateProjectTasks(projectId, taskId);
+        // Apply authoritative server detail directly into cache and remove optimistic item in the same tick.
+        if (dispatchMode === "steer" && res.result.kind === "queued") {
+          optimisticStore.promoteMessageToQueue(projectId, taskId, tempId, baselineQueuedIds);
+        }
+        applyAuthoritativeTaskDetail(projectId, res.detail, {
+          preserveWorkspaceDerivedStats: true,
+          upsertTaskList: true,
+        });
+        if (dispatchMode === "queue") {
+          optimisticStore.removeQueuedTurn(projectId, taskId, queuedTempId);
+        } else {
+          optimisticStore.removeMessage(projectId, taskId, tempId);
+          optimisticStore.removeQueuedTurn(projectId, taskId, tempId);
+        }
+        void queryClient.invalidateQueries({ queryKey: projectId ? ["tasks", projectId] : ["tasks"] });
+        void queryClient.invalidateQueries({ queryKey: qk.hub });
+        void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+
         const selection = useUiStore.getState();
         if (
           planIntent &&
@@ -521,9 +658,16 @@ export function Composer({
           showToast("已实时插话引导当前任务", "info");
         }
       }
-      setSlashQuery(null);
-      setMentionQuery(null);
     } catch (err) {
+      if (!taskId) {
+        if (!opts.stayNewAfterCreate) {
+          optimisticStore.removeMessage(projectId, null, tempId);
+        }
+      } else {
+        optimisticStore.removeMessage(projectId, taskId, tempId);
+        optimisticStore.removeQueuedTurn(projectId, taskId, queuedTempId);
+      }
+      restoreAfterSendFailure(draftKey, rollbackSnapshot);
       showToast(err instanceof Error ? err.message : "发送失败", "error");
     } finally {
       setSubmitting(false);
@@ -532,9 +676,23 @@ export function Composer({
 
   const handleSubmitAsyncQuestions = async (formattedPrompt: string) => {
     if (!taskId || submitting || taskClosed || nodeOffline) return;
+    const sentAt = Date.now();
+    const tempId = `opt-${sentAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const baselineLastMessageId = taskMessages[taskMessages.length - 1]?.id ?? null;
+    const optimisticStore = useOptimisticStore.getState();
+    optimisticStore.addMessage({
+      tempId,
+      projectId,
+      taskId,
+      dispatch: "send",
+      text: formattedPrompt,
+      sentAt,
+      mode: "auto",
+      baselineLastMessageId,
+    });
     setSubmitting(true);
     try {
-      await api.dispatchTurn(
+      const res = await api.dispatchTurn(
         taskId,
         {
           text: formattedPrompt,
@@ -545,8 +703,16 @@ export function Composer({
         projectId,
       );
       useUiStore.getState().dismissRewindToast(taskId);
-      invalidateProjectTasks(projectId, taskId);
+      applyAuthoritativeTaskDetail(projectId, res.detail, {
+        preserveWorkspaceDerivedStats: true,
+        upsertTaskList: true,
+      });
+      optimisticStore.removeMessage(projectId, taskId, tempId);
+      void queryClient.invalidateQueries({ queryKey: projectId ? ["tasks", projectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
+      void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
     } catch (err) {
+      optimisticStore.removeMessage(projectId, taskId, tempId);
       showToast(err instanceof Error ? err.message : "发送回答失败", "error");
     } finally {
       setSubmitting(false);
@@ -750,7 +916,7 @@ export function Composer({
                 return next;
               });
             }}
-            queuedTurns={queuedTurns}
+            queuedTurns={effectiveQueuedTurns}
             attachments={draft.attachments}
             mentions={draft.mentions}
             skillName={draft.skillName}

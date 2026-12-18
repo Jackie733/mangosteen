@@ -70,6 +70,15 @@ export interface ClearAfterSendSnapshot {
   skillName: string | null;
 }
 
+export interface DraftRollbackSnapshot {
+  text: string;
+  attachments: AttachmentMeta[];
+  mentions: TaskFileMention[];
+  planQuotes: PlanQuoteDraft[];
+  pasteBlocks: PasteBlockDraft[];
+  skillName: string | null;
+}
+
 export type AddPlanQuoteResult = PlanQuoteValidation | { ok: true; quote: PlanQuoteDraft };
 
 interface DraftStoreState {
@@ -89,6 +98,7 @@ interface DraftStoreState {
   removeDiffComment: (key: string, id: string) => void;
   clearDiffComments: (key: string) => void;
   clearAfterSend: (key: string, snapshot?: ClearAfterSendSnapshot) => void;
+  restoreAfterSendFailure: (key: string, rollback: DraftRollbackSnapshot) => void;
 }
 
 function newQuoteId(): string {
@@ -297,6 +307,49 @@ export const useDraftStore = create<DraftStoreState>((set, get) => ({
             planQuotes: (prev.planQuotes ?? []).filter((q) => !sentQuoteIds.has(q.id)),
             pasteBlocks: (prev.pasteBlocks ?? []).filter((b) => !sentPasteIds.has(b.id)),
             restagingAttachmentsToken: null,
+          },
+        },
+      };
+    }),
+  restoreAfterSendFailure: (key, rollback) =>
+    set((s) => {
+      const prev = s.draftsByKey[key] ?? EMPTY_DRAFT;
+      const mergedText = !prev.text.trim()
+        ? rollback.text
+        : rollback.text.trim()
+          ? `${rollback.text}\n${prev.text}`
+          : prev.text;
+      const existingAttIds = new Set(prev.attachments.map((a) => a.id));
+      const mergedAttachments = [
+        ...rollback.attachments.filter((a) => !existingAttIds.has(a.id)),
+        ...prev.attachments,
+      ];
+      const existingMentionKeys = new Set(prev.mentions.map((m) => `${m.path}:${m.startLine ?? ""}`));
+      const mergedMentions = [
+        ...rollback.mentions.filter((m) => !existingMentionKeys.has(`${m.path}:${m.startLine ?? ""}`)),
+        ...prev.mentions,
+      ];
+      const existingQuoteIds = new Set((prev.planQuotes ?? []).map((q) => q.id));
+      const mergedQuotes = [
+        ...rollback.planQuotes.filter((q) => !existingQuoteIds.has(q.id)),
+        ...(prev.planQuotes ?? []),
+      ];
+      const existingPasteIds = new Set((prev.pasteBlocks ?? []).map((b) => b.id));
+      const mergedPastes = [
+        ...rollback.pasteBlocks.filter((b) => !existingPasteIds.has(b.id)),
+        ...(prev.pasteBlocks ?? []),
+      ];
+      return {
+        draftsByKey: {
+          ...s.draftsByKey,
+          [key]: {
+            ...prev,
+            text: mergedText,
+            attachments: mergedAttachments,
+            mentions: mergedMentions,
+            planQuotes: mergedQuotes,
+            pasteBlocks: mergedPastes,
+            skillName: prev.skillName ?? rollback.skillName,
           },
         },
       };

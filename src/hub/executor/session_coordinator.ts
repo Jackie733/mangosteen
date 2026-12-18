@@ -111,6 +111,7 @@ export class SessionCoordinator {
     dispatchSeq: number;
     afterCodeTreeHash: string | null;
     afterHead: string | null;
+    afterBaseBranchHead?: string | null;
     action: AgentAction;
     outputLanguage?: OutputLanguage;
   }): Promise<void> {
@@ -128,6 +129,9 @@ export class SessionCoordinator {
       lastSyncedPlanHash: finalPlanHash,
       lastSyncedCodeTreeHash: input.afterCodeTreeHash,
       lastSyncedHead: input.afterHead,
+      ...(input.afterBaseBranchHead !== undefined
+        ? { lastSyncedBaseBranchHead: input.afterBaseBranchHead }
+        : {}),
       lastSyncedMode: input.action === "plan" ? "plan" : "auto",
       ...(input.outputLanguage ? { lastSyncedOutputLanguage: input.outputLanguage } : {}),
     });

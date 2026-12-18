@@ -36,6 +36,7 @@ export interface MangosteenNodeHandle {
   getStatus(): NodeClientStatus;
   waitUntilConnected(timeoutMs?: number): Promise<void>;
   stop(): void;
+  waitForShutdown?(): Promise<void>;
 }
 
 /**
@@ -521,6 +522,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
 
   tunnelClient.start();
 
+  let shutdownPromise: Promise<void> | null = null;
   return {
     nodeId: options.nodeId,
     hubUrl: options.hubUrl,
@@ -532,7 +534,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       handleApi.stop();
       unsubExecutor();
       prWatcher.stop();
-      void executor.shutdownAll();
+      shutdownPromise ??= executor.shutdownAll();
       previewManager.stopAll();
       terminalManager.closeAll();
       for (const timer of watchDebounces.values()) clearTimeout(timer);
@@ -544,6 +546,9 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       pendingStreamEvents.clear();
       for (const w of watchers.values()) w.close();
       watchers.clear();
+    },
+    waitForShutdown() {
+      return shutdownPromise ?? Promise.resolve();
     },
   };
 }

@@ -156,6 +156,9 @@ export function validateProviderSessions(raw: unknown): Record<string, ProviderS
       (entry.lastSyncedHead !== undefined &&
         entry.lastSyncedHead !== null &&
         !isSafeText(entry.lastSyncedHead, 128)) ||
+      (entry.lastSyncedBaseBranchHead !== undefined &&
+        entry.lastSyncedBaseBranchHead !== null &&
+        !isSafeText(entry.lastSyncedBaseBranchHead, 128)) ||
       (entry.lastSyncedMode !== undefined &&
         entry.lastSyncedMode !== "auto" &&
         entry.lastSyncedMode !== "plan") ||

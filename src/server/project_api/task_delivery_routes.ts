@@ -115,6 +115,7 @@ export async function handleTaskDeliveryRoutes(
       taskId,
       "任务正在运行中，请等待当前运行完成或停止后再合入分支",
       async () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "deliver_merge");
         ctx.previewManager.stopPreview(base, taskId, "cleanup");
         ctx.terminalManager?.closeByTask(base, taskId);
         const ids = ctx.executor.getActiveTaskIdsForRoot(base);
@@ -159,6 +160,7 @@ export async function handleTaskDeliveryRoutes(
       "任务正在运行中，请等待当前运行完成或停止后再整理提交",
       async () => {
         if (release) {
+          ctx.executor.evictTaskWorkers(base, taskId, "deliver_commit");
           ctx.previewManager.stopPreview(base, taskId, "cleanup");
           ctx.terminalManager?.closeByTask(base, taskId);
         }
@@ -201,6 +203,7 @@ export async function handleTaskDeliveryRoutes(
       "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
       async () => {
         if (body.releaseLocalWorktree) {
+          ctx.executor.evictTaskWorkers(base, taskId, "deliver_pr");
           ctx.previewManager.stopPreview(base, taskId, "cleanup");
           ctx.terminalManager?.closeByTask(base, taskId);
         }
@@ -229,6 +232,7 @@ export async function handleTaskDeliveryRoutes(
       isTaskBusy: ctx.executor.isTaskBusy(base, taskId),
     });
     if (res.cleanedWorktree) {
+      ctx.executor.evictTaskWorkers(base, taskId, "sync_pr_cleanup");
       ctx.previewManager.stopPreview(base, taskId, "cleanup");
       ctx.terminalManager?.closeByTask(base, taskId);
     }
@@ -242,7 +246,10 @@ export async function handleTaskDeliveryRoutes(
       base,
       taskId,
       "任务正在运行中，请等待当前运行完成或停止后再同步主干",
-      () => syncTaskWorktreeWithMain(base, taskId),
+      () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "worktree_sync");
+        return syncTaskWorktreeWithMain(base, taskId);
+      },
     );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);
@@ -255,7 +262,10 @@ export async function handleTaskDeliveryRoutes(
       base,
       taskId,
       "任务正在运行中，请等待当前运行完成或停止后再回滚检查点",
-      () => rollbackTaskToWipCheckpoint(base, taskId, body.commitHash!),
+      () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "worktree_rollback");
+        return rollbackTaskToWipCheckpoint(base, taskId, body.commitHash!);
+      },
     );
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse(res);
@@ -268,6 +278,7 @@ export async function handleTaskDeliveryRoutes(
       taskId,
       "任务正在运行中，请先停止当前运行后再清理沙箱",
       async () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "worktree_cleanup");
         ctx.previewManager.stopPreview(base, taskId, "cleanup");
         ctx.terminalManager?.closeByTask(base, taskId);
         return cleanupTaskWorktree(base, taskId, {

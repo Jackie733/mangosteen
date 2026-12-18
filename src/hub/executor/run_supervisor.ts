@@ -32,12 +32,14 @@ import {
   type RunHandoffMode,
   type RunTokenUsage,
   type RunTraceEvent,
+  type RunWorkerMode,
   type WorkspaceKind,
 } from "../../core/types.ts";
 import { createRunApprovalPolicy } from "../approval_policy.ts";
+import { mapAcpAttachOptions } from "../drivers/acp_driver.ts";
 import { isProtocolOnlyHarness } from "../drivers/acp_profiles.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
-import type { DriverInputAttachment, HarnessRunDriver, RunPermissionPolicy } from "../drivers/types.ts";
+import type { DriverAttachOptions, DriverInputAttachment, HarnessRunDriver, RunDriverSession, RunPermissionPolicy } from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { buildHarnessCommand, buildHarnessIsolationEnv, buildHarnessSessionEnv } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
@@ -46,6 +48,13 @@ import { buildAgentGitGuardEnv, wrapSpawnWithOsSandbox } from "../sandbox_guard.
 import { RunTraceCollector } from "../trace_collector.ts";
 import type { HarnessInfo } from "../types.ts";
 import { AgentVerifiedCheckTracker } from "./check_reuse.ts";
+import {
+  computeSandboxSignature,
+  ProtocolWorkerPool,
+  resolveAcpProfileForHarness,
+  type ProtocolWorkerPoolOptions,
+  type WorkerPoolStats,
+} from "./worker_pool.ts";
 import {
   canonicalOrSelf,
   DEFAULT_IDLE_TIMEOUT_MS,
@@ -71,7 +80,7 @@ export interface LaunchRunInput {
   targetHarnessInfo?: HarnessInfo;
   harnesses: HarnessInfo[];
   prompt: string;
-  fallbackFreshPrompt?: string;
+  fallbackFreshPrompt?: string | (() => string);
   inputAttachments?: DriverInputAttachment[];
   fallbackInputAttachments?: DriverInputAttachment[];
   extraDirs?: string[];
@@ -99,6 +108,9 @@ export interface LaunchedRunContext {
   handle: LiveRunHandle;
   driver: HarnessRunDriver;
   initialRunRecord: AgentRunRecord;
+  dispatchSeq: number;
+  workerMode: RunWorkerMode;
+  getProtocolSetupMs: () => number | undefined;
   traceCollector: RunTraceCollector;
   watchdog: ReturnType<typeof setInterval>;
   isTimedOut: () => boolean;
@@ -127,14 +139,43 @@ export class RunSupervisor {
   private readonly pipelineBusyTasks = new Map<string, Set<string>>();
   private readonly pipelinePhases = new Map<string, PipelinePhaseState>();
   private readonly pipelineAbortControllers = new Map<string, AbortController>();
+  private readonly workerPool: ProtocolWorkerPool;
+  private readonly workerByRunId = new Map<string, { workerId: string; detachListeners: () => void }>();
 
   constructor(
     private readonly deps: {
       driverRegistry: RunDriverRegistry;
       elicitationBroker: ElicitationBroker;
       emit: ExecutorEventEmitter;
+      workerPoolOptions?: ProtocolWorkerPoolOptions;
     },
-  ) {}
+  ) {
+    this.workerPool = new ProtocolWorkerPool(deps.workerPoolOptions);
+  }
+
+  releaseWorkerForRun(runId: string, opts: { healthy: boolean; reason?: string }): void {
+    const binding = this.workerByRunId.get(runId);
+    if (!binding) return;
+    this.workerByRunId.delete(runId);
+    try {
+      binding.detachListeners();
+    } catch {
+      // Ignore listener detach errors.
+    }
+    this.workerPool.release(binding.workerId, opts);
+  }
+
+  evictTaskWorkers(root: string, taskId: string, reason?: string): number {
+    return this.workerPool.evictTask(root, taskId, reason);
+  }
+
+  evictProjectWorkers(root: string, reason?: string): number {
+    return this.workerPool.evictProject(root, reason);
+  }
+
+  getWorkerPoolStats(): WorkerPoolStats {
+    return this.workerPool.snapshotStats();
+  }
 
   addPendingStart(taskKey: string): void {
     this.pendingRunStarts.add(taskKey);
@@ -432,7 +473,11 @@ export class RunSupervisor {
         } catch {
           // Ignore driver cancel error.
         }
-        killProcessGroup(handle.child);
+        if (this.workerByRunId.has(activeId)) {
+          this.releaseWorkerForRun(activeId, { healthy: false, reason: "cancelled" });
+        } else {
+          killProcessGroup(handle.child);
+        }
         cancelledAny = true;
       }
     }
@@ -442,14 +487,22 @@ export class RunSupervisor {
   abortRunningHandle(runId: string): void {
     const handle = this.runs.get(runId);
     if (handle?.status === "running") {
-      killProcessGroup(handle.child);
+      if (this.workerByRunId.has(runId)) {
+        this.releaseWorkerForRun(runId, { healthy: false, reason: "aborted" });
+      } else {
+        killProcessGroup(handle.child);
+      }
     }
   }
 
   forceCleanupPartialRun(runId: string, taskKey: string): void {
     const handle = this.runs.get(runId);
     if (handle) {
-      killProcessGroup(handle.child);
+      if (this.workerByRunId.has(runId)) {
+        this.releaseWorkerForRun(runId, { healthy: false, reason: "partial_cleanup" });
+      } else {
+        killProcessGroup(handle.child);
+      }
       handle.lockLease?.release();
       this.deps.elicitationBroker.clearRun(runId);
     }
@@ -457,6 +510,7 @@ export class RunSupervisor {
   }
 
   async recoverOrphanedRuns(roots: string[]): Promise<void> {
+    this.workerPool.recoverOrphanedWorkers();
     for (const root of roots) {
       let base: string;
       try {
@@ -511,15 +565,30 @@ export class RunSupervisor {
       if (handle.status === "running") {
         handle.cancelled = true;
         this.deps.elicitationBroker.clearRun(handle.runId);
-        killProcessGroup(handle.child);
+        try {
+          handle.session?.cancel();
+        } catch {
+          // Ignore driver cancel error during shutdown.
+        }
+        if (this.workerByRunId.has(handle.runId)) {
+          this.releaseWorkerForRun(handle.runId, { healthy: false, reason: "shutdown" });
+        } else {
+          killProcessGroup(handle.child);
+        }
       }
     }
+    this.workerPool.shutdownAll();
+    this.workerByRunId.clear();
     for (const [key, phase] of Array.from(this.pipelinePhases.entries())) {
       const separator = key.lastIndexOf("::");
       if (separator > 0) {
         this.clearPipelinePhase(key.slice(0, separator), key.slice(separator + 2), phase.sourceRunId);
       }
     }
+  }
+
+  waitForWorkerShutdown(timeoutMs = 1500): Promise<void> {
+    return this.workerPool.waitForDisposed(timeoutMs);
   }
 
   /**
@@ -569,27 +638,45 @@ export class RunSupervisor {
     const nativeReadOnlyReview = isReadOnlyAction && driverPlan.capabilities.osSandbox === "native";
     const wantsHubSandbox = isPlan || (isReadOnlyAction && !nativeReadOnlyReview);
     const wantsGeneralAutoSandbox = isGeneral && !isPlan && !isReadOnlyAction;
+    const sandboxAllowedWriteRoots = wantsHubSandbox
+      ? isPlan
+        ? [taskDir(input.base, input.taskId)]
+        : []
+      : wantsGeneralAutoSandbox
+        ? [input.codeRoot, taskDir(input.base, input.taskId)]
+        : [];
+    const sandboxReadOnlyRoots = wantsHubSandbox
+      ? [
+          ...new Set([
+            ...(isPlan ? [input.base] : []),
+            input.codeRoot,
+            ...(isGeneral ? [] : resolveGitCommonDirs(input.codeRoot)),
+          ]),
+        ]
+      : wantsGeneralAutoSandbox
+        ? [input.base, generalScratchRoot()]
+        : [];
     const sandboxed = wantsHubSandbox
       ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
           readOnly: true,
           // Only Plan mode may write into taskDir (to update plan.md); read-only review/summarize
           // runs must not be able to mutate task.json, handoff.md, or run artifacts.
-          allowedWriteRoots: isPlan ? [taskDir(input.base, input.taskId)] : [],
-          readOnlyRoots: [
-            ...new Set([
-              ...(isPlan ? [input.base] : []),
-              input.codeRoot,
-              ...(isGeneral ? [] : resolveGitCommonDirs(input.codeRoot)),
-            ]),
-          ],
+          allowedWriteRoots: sandboxAllowedWriteRoots,
+          readOnlyRoots: sandboxReadOnlyRoots,
         })
       : wantsGeneralAutoSandbox
         ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
             readOnly: false,
-            allowedWriteRoots: [input.codeRoot, taskDir(input.base, input.taskId)],
-            readOnlyRoots: [input.base, generalScratchRoot()],
+            allowedWriteRoots: sandboxAllowedWriteRoots,
+            readOnlyRoots: sandboxReadOnlyRoots,
           })
         : { spawn: driverPlan.spawn, wrapped: false };
+    const sandboxSignature = computeSandboxSignature({
+      mode: wantsHubSandbox ? (isPlan ? "plan_ro" : "review_ro") : wantsGeneralAutoSandbox ? "general_auto" : "none",
+      wrapped: sandboxed.wrapped,
+      allowedWriteRoots: sandboxAllowedWriteRoots,
+      readOnlyRoots: sandboxReadOnlyRoots,
+    });
     const allowUnsandboxedGeneral = process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL === "1";
     if (wantsHubSandbox && !sandboxed.wrapped) {
       throw new MangosteenError(
@@ -646,11 +733,17 @@ export class RunSupervisor {
 
     let runPersisted = false;
     let markedFailedOnAbort = false;
+    let dispatchSeq = 0;
+    let workerMode: RunWorkerMode = "ephemeral";
+    let protocolSetupMs: number | undefined;
     let child: ChildProcess | undefined;
     let watchdog: ReturnType<typeof setInterval> | undefined;
 
     try {
-      await upsertTaskRun(input.base, input.taskId, initialRunRecord);
+      const persistedTask = await upsertTaskRun(input.base, input.taskId, initialRunRecord, {
+        allocateDispatchSeq: input.action !== "summarize",
+      });
+      dispatchSeq = input.action === "summarize" ? 0 : (persistedTask.nextDispatchSeq ?? 1);
       runPersisted = true;
 
       if (input.summarySignal?.aborted) {
@@ -688,25 +781,54 @@ export class RunSupervisor {
       this.runs.set(input.runId, handle);
       this.activeRunByTask.set(taskKey, input.runId);
 
-      // Spawn child process in detached process group for clean -pgid termination.
-      // Keep everything from spawn() through driver.attach() synchronous (zero awaits)
+      // Spawn or borrow a warm ACP worker in a detached process group for clean -pgid termination.
+      // Keep everything from acquire/spawn through attach/executeTurn synchronous (zero awaits)
       // so fast-exiting child processes never miss stdout/stderr/exit listeners.
-      child = spawn(spawnSpec.command, spawnSpec.args, {
-        cwd: input.codeRoot,
-        detached: true,
-        stdio: spawnSpec.stdioPipe ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          ...buildHarnessIsolationEnv(input.target.harness),
-          ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
-          ...(spawnSpec.env ?? driverPlan.spawn.env ?? {}),
-          ...buildAgentGitGuardEnv(process.env),
-          ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
-          MANGOSTEEN_TASK_ID: input.taskId,
-          MANGOSTEEN_RUN_ID: input.runId,
-          MANGOSTEEN_ROOT: input.base,
-        },
-      });
+      const baseSpawnEnv: Record<string, string | undefined> = {
+        ...process.env,
+        ...buildHarnessIsolationEnv(input.target.harness),
+        ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
+        ...(spawnSpec.env ?? driverPlan.spawn.env ?? {}),
+        ...buildAgentGitGuardEnv(process.env),
+        ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
+        MANGOSTEEN_TASK_ID: input.taskId,
+        MANGOSTEEN_ROOT: input.base,
+      };
+      const acpProfile = driver.id === "acp" ? resolveAcpProfileForHarness(input.target.harness) : undefined;
+      const useWarmPool = Boolean(
+        acpProfile &&
+          spawnSpec.stdioPipe &&
+          this.workerPool.isHarnessEnabled(input.target.harness) &&
+          !isReadOnlyAction,
+      );
+
+      let leasedWorker: ReturnType<ProtocolWorkerPool["acquire"]> | undefined;
+      if (useWarmPool && acpProfile) {
+        leasedWorker = this.workerPool.acquire({
+          harness: input.target.harness,
+          profile: acpProfile,
+          root: input.base,
+          taskId: input.taskId,
+          codeRoot: input.codeRoot,
+          sandboxSignature,
+          command: spawnSpec.command,
+          args: spawnSpec.args,
+          env: baseSpawnEnv,
+        });
+        workerMode = leasedWorker.workerMode;
+        child = leasedWorker.worker.child;
+      } else {
+        workerMode = "ephemeral";
+        child = spawn(spawnSpec.command, spawnSpec.args, {
+          cwd: input.codeRoot,
+          detached: true,
+          stdio: spawnSpec.stdioPipe ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
+          env: {
+            ...baseSpawnEnv,
+            MANGOSTEEN_RUN_ID: input.runId,
+          },
+        });
+      }
       handle.child = child;
       if (typeof child.pid === "number" && child.pid > 0) {
         initialRunRecord.childPid = child.pid;
@@ -755,6 +877,17 @@ export class RunSupervisor {
         },
       });
 
+      if (workerMode === "cold_spawn" || (workerMode === "ephemeral" && driver.id !== "headless_cli")) {
+        this.deps.emit({
+          type: "run.phase",
+          root: input.base,
+          taskId: input.taskId,
+          runId: input.runId,
+          phase: "spawning",
+          workerMode,
+        });
+      }
+
       traceCollector.append({
         type: "run.init",
         action: input.action,
@@ -765,6 +898,7 @@ export class RunSupervisor {
         billingMode: input.billingMode,
         dispatchReason: input.dispatchReason,
         handoffMode: input.handoffMode,
+        workerMode,
         ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
         ...(input.canResume && input.existingCursor?.sessionId ? { resumedSessionId: input.existingCursor.sessionId } : {}),
         structuredJson: true,
@@ -795,17 +929,29 @@ export class RunSupervisor {
         this.deps.emit({ type: "run.log", root: input.base, taskId: input.taskId, runId: input.runId, chunk });
       };
 
-      child.stderr?.on("data", (buf: Buffer) => {
+      const onStderrData = (buf: Buffer) => {
         lastActivityAt = Date.now();
         appendLog(buf.toString("utf8"));
-      });
-
-      child.once("error", (err) => {
+      };
+      const onChildError = (err: Error) => {
         spawnErrorMsg = err.message;
         appendLog(`\n[spawn error] ${err.message}\n`);
-      });
+      };
+      child.stderr?.on("data", onStderrData);
+      child.once("error", onChildError);
 
-      const session = driver.attach(child, {
+      if (leasedWorker) {
+        const boundChild = child;
+        this.workerByRunId.set(input.runId, {
+          workerId: leasedWorker.worker.id,
+          detachListeners: () => {
+            boundChild.stderr?.off("data", onStderrData);
+            boundChild.off("error", onChildError);
+          },
+        });
+      }
+
+      const attachOptions: DriverAttachOptions = {
         cwd: input.codeRoot,
         prompt: input.prompt,
         ...(spawnSpec.stdinPrompt !== undefined ? { stdinPrompt: spawnSpec.stdinPrompt } : {}),
@@ -820,13 +966,31 @@ export class RunSupervisor {
         harness: input.target.harness,
         model: input.target.model,
         reasoningEffort: input.target.reasoningEffort,
-        targetModelInfo: input.targetHarnessInfo?.models.find((m) => m.id === input.target.model),
+        targetModelInfo:
+          input.targetHarnessInfo?.models.find((m) => m.id === input.target.model) ??
+          input.targetHarnessInfo?.models.find(
+            (m) => m.effortVariants && Object.values(m.effortVariants).includes(input.target.model),
+          ),
         resumedSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
         permissionPolicy,
         osSandboxActive,
         structuredJsonEnabled: true,
         onActivity: () => {
           lastActivityAt = Date.now();
+        },
+        onPhase: (phase) => {
+          lastActivityAt = Date.now();
+          this.deps.emit({
+            type: "run.phase",
+            root: input.base,
+            taskId: input.taskId,
+            runId: input.runId,
+            phase,
+            workerMode,
+          });
+        },
+        onProtocolSetupMs: (ms) => {
+          protocolSetupMs = ms;
         },
         onSessionId: (sid) => {
           if (sid) capturedSessionId = sid;
@@ -884,7 +1048,22 @@ export class RunSupervisor {
         onStructuredQuestions: (fields) => {
           structuredQuestions = fields;
         },
-      });
+      };
+
+      const session: RunDriverSession = leasedWorker
+        ? (() => {
+            const acpHandle = leasedWorker.worker.connection.executeTurn(mapAcpAttachOptions(attachOptions));
+            return {
+              driverId: "acp",
+              capabilities,
+              done: acpHandle.done,
+              cancel: acpHandle.cancel,
+              steer: acpHandle.steer,
+              flush: () => {},
+              readReplyTail: () => "",
+            };
+          })()
+        : driver.attach(child, attachOptions);
       handle.session = session;
 
       // Idle timeout watchdog (paused while waiting for a reply to an agent question).
@@ -899,7 +1078,11 @@ export class RunSupervisor {
         if (Date.now() - lastActivityAt > DEFAULT_IDLE_TIMEOUT_MS) {
           idleTimedOut = true;
           appendLog("\n[timeout] 运行长时间无输出，已自动终止\n");
-          killProcessGroup(spawnedChild);
+          if (this.workerByRunId.has(input.runId)) {
+            this.releaseWorkerForRun(input.runId, { healthy: false, reason: "timeout" });
+          } else {
+            killProcessGroup(spawnedChild);
+          }
         }
       }, 10_000);
       watchdog.unref();
@@ -908,6 +1091,9 @@ export class RunSupervisor {
         handle,
         driver,
         initialRunRecord,
+        dispatchSeq,
+        workerMode,
+        getProtocolSetupMs: () => protocolSetupMs,
         traceCollector,
         watchdog,
         isTimedOut,
@@ -933,7 +1119,11 @@ export class RunSupervisor {
       };
     } catch (err) {
       if (watchdog) clearInterval(watchdog);
-      if (child) killProcessGroup(child);
+      if (this.workerByRunId.has(input.runId)) {
+        this.releaseWorkerForRun(input.runId, { healthy: false, reason: "launch_error" });
+      } else if (child) {
+        killProcessGroup(child);
+      }
       this.deps.elicitationBroker.clearRun(input.runId);
       lockLease.release();
       this.evictRun(input.runId, taskKey);

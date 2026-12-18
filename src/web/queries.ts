@@ -16,6 +16,7 @@ import {
   type PendingElicitationItem,
   type RunToolCategory,
   type RunTraceEvent,
+  type TaskDetail,
   type TaskDiffStats,
   type TaskSummary,
 } from "../core/types.ts";
@@ -134,8 +135,119 @@ export function useTaskDetailQuery(projectId: string | null, taskId: string | nu
       }
       return failureCount < 1;
     },
-    queryFn: () => api.getTask(taskId!, projectId),
+    queryFn: async () => {
+      const incoming = await api.getTask(taskId!, projectId);
+      const existing = queryClient.getQueryData<TaskDetailResponse>(qk.task(projectId, taskId));
+      if (
+        existing &&
+        existing.detail.state.id === incoming.detail.state.id &&
+        incoming.detail.state.revision < existing.detail.state.revision
+      ) {
+        return existing;
+      }
+      return incoming;
+    },
   });
+}
+
+function buildTaskSummaryFromDetail(detail: TaskDetail): TaskSummary {
+  const s = detail.state;
+  return {
+    id: s.id,
+    title: s.title,
+    status: s.status,
+    ...(s.pinned ? { pinned: true } : {}),
+    mode: s.mode,
+    tier: s.tier,
+    branch: s.worktree.branch,
+    baseBranch: s.worktree.baseBranch,
+    branchMode: s.worktree.branchMode,
+    worktreePath: s.worktree.path,
+    hasPlan: Boolean(detail.planMarkdown),
+    messageCount: s.messages.length,
+    queuedCount: s.queuedTurns.length,
+    checksAllPassed: s.latestChecks ? s.latestChecks.allPassed : null,
+    reviewVerdict: s.latestReview ? s.latestReview.verdict : null,
+    hasDelivery: Boolean(s.delivery),
+    attentionReason: s.attentionReason ?? null,
+    diffStats: detail.diffStats,
+    createdAt: s.createdAt,
+    updatedAt: s.updatedAt,
+    ...(s.closedAt !== undefined ? { closedAt: s.closedAt } : {}),
+    derivedStatus: detail.derivedStatus,
+    isRunning: detail.isRunning,
+    waitingElicitationCount: detail.waitingElicitationCount,
+  };
+}
+
+/**
+ * Directly populates the TanStack Query task detail cache from a mutation response
+ * (`POST /api/tasks` or `POST /api/tasks/:id/turns`) with monotonic `revision` protection,
+ * eliminating redundant GET waterfalls and new-task loading skeleton flashes.
+ */
+export function applyAuthoritativeTaskDetail(
+  projectId: string | null,
+  detail: TaskDetail,
+  opts: {
+    activeRun?: LiveRunInfo | null;
+    preserveWorkspaceDerivedStats?: boolean;
+    upsertTaskList?: boolean;
+  } = {},
+): boolean {
+  const taskId = detail.state.id;
+  const detailKey = qk.task(projectId, taskId);
+  const existing = queryClient.getQueryData<TaskDetailResponse>(detailKey);
+
+  if (
+    existing &&
+    existing.detail.state.id === taskId &&
+    detail.state.revision < existing.detail.state.revision
+  ) {
+    return false;
+  }
+
+  const mergedDetail: TaskDetail =
+    opts.preserveWorkspaceDerivedStats && existing
+      ? {
+          ...detail,
+          diffStats: existing.detail.diffStats,
+          currentCodeTreeHash: existing.detail.currentCodeTreeHash,
+          behindCommits: existing.detail.behindCommits,
+          currentBaseBranchHead: existing.detail.currentBaseBranchHead,
+          checksStale: existing.detail.checksStale,
+          reviewStale: existing.detail.reviewStale,
+          checksBaseDrifted: existing.detail.checksBaseDrifted,
+          reviewBaseDrifted: existing.detail.reviewBaseDrifted,
+        }
+      : detail;
+
+  const nextResponse: TaskDetailResponse = {
+    detail: mergedDetail,
+    activeRun: opts.activeRun !== undefined ? opts.activeRun : (existing?.activeRun ?? null),
+    preview: existing?.preview ?? { taskId, state: "idle" },
+  };
+  queryClient.setQueryData<TaskDetailResponse>(detailKey, nextResponse);
+
+  if (opts.upsertTaskList) {
+    const projectKey = projectId ?? "__local__";
+    const summary = buildTaskSummaryFromDetail(mergedDetail);
+    for (const [queryKey, data] of queryClient.getQueriesData<{ items: TaskSummary[] }>({ queryKey: ["tasks"] })) {
+      if (queryKey[1] !== projectKey) continue;
+      const scope = queryKey[2];
+      const q = typeof queryKey[3] === "string" ? queryKey[3] : "";
+      if (q.trim() !== "") continue;
+      if (scope !== "open" && scope !== "all") continue;
+      const items = data?.items ?? [];
+      const existsIdx = items.findIndex((item) => item.id === taskId);
+      const nextItems =
+        existsIdx >= 0
+          ? items.map((item, i) => (i === existsIdx ? summary : item))
+          : [summary, ...items];
+      queryClient.setQueryData<{ items: TaskSummary[] }>(queryKey, { ...data, items: nextItems });
+    }
+  }
+
+  return true;
 }
 
 /** Agent 连续写文件时，Diff 刷新最多每秒一次（trailing throttle 合并突发）。 */
@@ -483,6 +595,26 @@ export function connectMangosteenWs(): () => void {
           }
           void queryClient.invalidateQueries({ queryKey: startedProjectId ? ["tasks", startedProjectId] : ["tasks"] });
           void queryClient.invalidateQueries({ queryKey: qk.hub });
+          break;
+        }
+        case "run.phase": {
+          const phaseRunId = typeof msg.runId === "string" ? msg.runId : "";
+          const phase =
+            msg.phase === "spawning" ||
+            msg.phase === "initializing" ||
+            msg.phase === "resuming_session" ||
+            msg.phase === "awaiting_first_token"
+              ? msg.phase
+              : null;
+          const workerMode =
+            msg.workerMode === "cold_spawn" ||
+            msg.workerMode === "warm_reuse" ||
+            msg.workerMode === "ephemeral"
+              ? msg.workerMode
+              : undefined;
+          if (phaseRunId && phase) {
+            store.handleRunPhase(phaseRunId, phase, workerMode, at);
+          }
           break;
         }
         case "run.ended": {

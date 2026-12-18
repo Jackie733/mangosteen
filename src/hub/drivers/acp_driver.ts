@@ -50,6 +50,7 @@ import type {
   DriverInputAttachment,
   HarnessRunDriver,
   RunDriverSession,
+  RunExecutionPhase,
   RunPermissionPolicy,
   SteerResult,
 } from "./types.ts";
@@ -57,7 +58,7 @@ import type {
 export interface AcpSessionOptions {
   cwd: string;
   prompt: string;
-  fallbackFreshPrompt?: string;
+  fallbackFreshPrompt?: string | (() => string);
   inputAttachments?: DriverInputAttachment[];
   fallbackInputAttachments?: DriverInputAttachment[];
   extraDirs?: string[];
@@ -68,6 +69,8 @@ export interface AcpSessionOptions {
   osSandboxActive?: boolean;
   modelInfo?: DiscoveredModel;
   onActivity?: () => void;
+  onPhase?: (phase: RunExecutionPhase) => void;
+  onProtocolSetupMs?: (ms: number) => void;
   onSessionId?: (sessionId: string) => void;
   onEffectiveModel?: (update: { model?: string; fallback?: boolean }) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
@@ -87,9 +90,27 @@ export interface AcpSessionOptions {
 }
 
 export interface AcpHandle {
-  done: Promise<{ exitCode: number; sessionId?: string; errorMessage?: string; handshakeFailed?: boolean; resumed?: boolean }>;
+  done: Promise<{
+    exitCode: number;
+    sessionId?: string;
+    errorMessage?: string;
+    handshakeFailed?: boolean;
+    resumed?: boolean;
+    reusable?: boolean;
+  }>;
   cancel: () => void;
   steer: (input: { text: string; steerId: string }) => Promise<SteerResult>;
+}
+
+export interface AcpClientConnection {
+  readonly child: ChildProcess;
+  readonly profile: AcpHarnessProfile;
+  readonly initialized: boolean;
+  readonly activeSessionId: string | undefined;
+  isReusable(): boolean;
+  markTainted(): void;
+  executeTurn(options: AcpSessionOptions): AcpHandle;
+  disposeAsync(graceMs?: number, onSettled?: () => void): void;
 }
 
 interface PendingRpc {
@@ -446,261 +467,292 @@ function isSteerCancelError(err: unknown): boolean {
   return /cancel|abort|interrupt|-32800/i.test(msg);
 }
 
-/**
- * 通用 ACP JSON-RPC 2.0 引擎：按 harness profile 驱动会话，
- * 实时发出 token 级文本/思考增量与结构化工具/回合追踪事件。
- */
-export function driveAcpProcess(
-  child: ChildProcess,
-  options: AcpSessionOptions,
-  profile: AcpHarnessProfile,
-): AcpHandle {
-  let nextId = 1;
-  let sessionId: string | undefined;
-  let closed = false;
-  let cancelled = false;
-  let promptDispatched = false;
-  let runFinished = false;
-  let promptActive = false;
-  let steerCancelInFlight = false;
-  let turnIndex = 0;
-  let turnOpen = false;
-  let lineBuf = "";
-  let thinkingBuf = "";
-  let textBuf = "";
-  let latestContextTokens: number | undefined;
-  let roundUsage: RunTokenUsage | undefined;
-  let accumulatedUsage: RunTokenUsage | undefined;
-  let lastInterruptedReply = "";
-  let currentConfigOptions: Array<Record<string, unknown>> = [];
-  let childExited = false;
-  let resolveChildExit!: () => void;
-  const childExitPromise = new Promise<void>((resolve) => {
-    resolveChildExit = resolve;
-  });
-  const completedRoundReplies: string[] = [];
-  const replyTracker = createReplySegmentTracker();
-  const pendingSteers: Array<{ steerId: string; text: string }> = [];
-  const pending = new Map<number, PendingRpc>();
-  const activeTools = new Map<string, ActiveToolState>();
-  const emittedImageDigests = new Set<string>();
-  interface SyntheticTimerEntry {
-    timer: ReturnType<typeof setTimeout>;
-    message: string;
-    fieldTitles: string[];
-  }
-  interface ActiveSyntheticQuestionState {
-    callId: string;
-    message: string;
-    fieldTitles: string[];
-    elicitationId?: string;
-    invalidated: boolean;
-    invalidateReason?: "server_resolved" | "superseded_by_steer" | "run_cleanup";
-  }
-  const syntheticTimers = new Map<string, SyntheticTimerEntry>();
-  const triggeredSyntheticCallIds = new Set<string>();
-  const nativeElicitationCallIds = new Set<string>();
-  const activeSyntheticQuestions = new Map<string, ActiveSyntheticQuestionState>();
+interface AcpActiveSessionState {
+  sessionId: string;
+  cwd: string;
+  currentConfigOptions: Array<Record<string, unknown>>;
+  availableModelIds: string[];
+  modelsCurrentId?: string;
+  effectiveModel?: string;
+  latestContextTokens?: number;
+}
 
-  const clearSyntheticTimers = (targetCallId?: string) => {
-    if (targetCallId) {
-      const entry = syntheticTimers.get(targetCallId);
-      if (entry) {
-        clearTimeout(entry.timer);
-        syntheticTimers.delete(targetCallId);
+interface SyntheticTimerEntry {
+  timer: ReturnType<typeof setTimeout>;
+  message: string;
+  fieldTitles: string[];
+}
+
+interface ActiveSyntheticQuestionState {
+  callId: string;
+  message: string;
+  fieldTitles: string[];
+  elicitationId?: string;
+  invalidated: boolean;
+  invalidateReason?: "server_resolved" | "superseded_by_steer" | "run_cleanup";
+}
+
+interface AcpTurnBinding {
+  options: AcpSessionOptions;
+  cancelled: boolean;
+  runFinished: boolean;
+  promptDispatched: boolean;
+  promptActive: boolean;
+  steerCancelInFlight: boolean;
+  turnIndex: number;
+  turnOpen: boolean;
+  thinkingBuf: string;
+  textBuf: string;
+  roundUsage: RunTokenUsage | undefined;
+  accumulatedUsage: RunTokenUsage | undefined;
+  lastInterruptedReply: string;
+  completedRoundReplies: string[];
+  replyTracker: ReturnType<typeof createReplySegmentTracker>;
+  pendingSteers: Array<{ steerId: string; text: string }>;
+  activeTools: Map<string, ActiveToolState>;
+  emittedImageDigests: Set<string>;
+  syntheticTimers: Map<string, SyntheticTimerEntry>;
+  triggeredSyntheticCallIds: Set<string>;
+  nativeElicitationCallIds: Set<string>;
+  activeSyntheticQuestions: Map<string, ActiveSyntheticQuestionState>;
+}
+
+function createTurnBinding(options: AcpSessionOptions): AcpTurnBinding {
+  return {
+    options,
+    cancelled: false,
+    runFinished: false,
+    promptDispatched: false,
+    promptActive: false,
+    steerCancelInFlight: false,
+    turnIndex: 0,
+    turnOpen: false,
+    thinkingBuf: "",
+    textBuf: "",
+    roundUsage: undefined,
+    accumulatedUsage: undefined,
+    lastInterruptedReply: "",
+    completedRoundReplies: [],
+    replyTracker: createReplySegmentTracker(),
+    pendingSteers: [],
+    activeTools: new Map<string, ActiveToolState>(),
+    emittedImageDigests: new Set<string>(),
+    syntheticTimers: new Map<string, SyntheticTimerEntry>(),
+    triggeredSyntheticCallIds: new Set<string>(),
+    nativeElicitationCallIds: new Set<string>(),
+    activeSyntheticQuestions: new Map<string, ActiveSyntheticQuestionState>(),
+  };
+}
+
+function isProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function sendProcessGroupSignal(child: ChildProcess, signal: NodeJS.Signals): boolean {
+  const pid = child.pid;
+  if (!pid) return false;
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ESRCH") {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill(signal);
+          return true;
+        } catch {
+          return false;
+        }
       }
+      return false;
+    }
+    try {
+      child.kill(signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function createAcpProcessTerminator(child: ChildProcess): {
+  terminate(graceMs: number, onSettled?: () => void): void;
+} {
+  let settled = false;
+  let sigtermSent = false;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let maxPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let exitListener: (() => void) | null = null;
+  const settledCallbacks = new Set<() => void>();
+
+  const clearTimers = () => {
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (maxPollTimer) {
+      clearTimeout(maxPollTimer);
+      maxPollTimer = null;
+    }
+    if (exitListener) {
+      child.off("exit", exitListener);
+      exitListener = null;
+    }
+  };
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    for (const cb of Array.from(settledCallbacks)) {
+      settledCallbacks.delete(cb);
+      try {
+        cb();
+      } catch {
+        // Ignore callback errors.
+      }
+    }
+  };
+
+  const isGroupGone = (pid: number) =>
+    !isProcessGroupAlive(pid) && (child.exitCode !== null || child.signalCode !== null || !isPidAlive(pid));
+
+  const startSigtermEscalation = (pid: number) => {
+    if (settled) return;
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (sigtermSent) return;
+    sigtermSent = true;
+
+    // 无论组长是否已经退出，都直接向整个进程组 `-pgid` 发送 SIGTERM，避免残留同组后代子进程。
+    sendProcessGroupSignal(child, "SIGTERM");
+    if (isGroupGone(pid)) {
+      finish();
       return;
     }
-    for (const entry of syntheticTimers.values()) {
-      clearTimeout(entry.timer);
-    }
-    syntheticTimers.clear();
-  };
 
-  const invalidateSyntheticQuestion = (
-    callId: string,
-    reason: "server_resolved" | "superseded_by_steer" | "run_cleanup",
-  ) => {
-    const state = activeSyntheticQuestions.get(callId);
-    if (!state) return;
-    state.invalidated = true;
-    state.invalidateReason = reason;
-    activeSyntheticQuestions.delete(callId);
-    if (state.elicitationId) {
-      options.onCancelElicitation?.(state.elicitationId, reason);
-    }
-  };
+    pollTimer = setInterval(() => {
+      if (isGroupGone(pid)) {
+        finish();
+      }
+    }, 50);
+    pollTimer.unref?.();
 
-  const invalidateAllSyntheticQuestions = (
-    reason: "server_resolved" | "superseded_by_steer" | "run_cleanup",
-  ) => {
-    for (const callId of [...activeSyntheticQuestions.keys()]) {
-      invalidateSyntheticQuestion(callId, reason);
-    }
-  };
-
-  const scheduleSyntheticAskQuestion = (callId: string, rawInput: unknown) => {
-    if (
-      closed ||
-      cancelled ||
-      runFinished ||
-      steerCancelInFlight ||
-      !options.onElicitationRequest ||
-      nativeElicitationCallIds.has(callId) ||
-      triggeredSyntheticCallIds.has(callId) ||
-      syntheticTimers.has(callId)
-    ) {
-      return;
-    }
-    const fields = parseAgyAskQuestionFields(rawInput);
-    if (!fields) return;
-    const message =
-      fields.length === 1 ? fields[0]!.title : `模型有 ${fields.length} 个问题需要你确认`;
-    const fieldTitles = fields.map((f) => f.title.trim().toLowerCase()).filter(Boolean);
-
-    const timer = setTimeout(() => {
-      syntheticTimers.delete(callId);
-      if (
-        closed ||
-        cancelled ||
-        runFinished ||
-        steerCancelInFlight ||
-        nativeElicitationCallIds.has(callId) ||
-        triggeredSyntheticCallIds.has(callId)
-      ) {
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled) return;
+      if (isGroupGone(pid)) {
+        finish();
         return;
       }
-      const tool = activeTools.get(callId);
-      if (tool?.ended) return;
+      sendProcessGroupSignal(child, "SIGKILL");
+      if (isGroupGone(pid)) {
+        finish();
+        return;
+      }
+      // 最多继续观察 2s，若进程组仍因内核不可中断状态未消失则停止轮询（不触发 onSettled，保留登记供重启恢复）。
+      maxPollTimer = setTimeout(() => {
+        maxPollTimer = null;
+        if (isGroupGone(pid)) {
+          finish();
+        } else if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }, 2000);
+      maxPollTimer.unref?.();
+    }, 1000);
+    killTimer.unref?.();
+  };
 
-      triggeredSyntheticCallIds.add(callId);
-      const state: ActiveSyntheticQuestionState = {
-        callId,
-        message,
-        fieldTitles,
-        invalidated: false,
+  return {
+    terminate(graceMs: number, onSettled?: () => void) {
+      if (onSettled) {
+        if (settled) {
+          onSettled();
+          return;
+        }
+        settledCallbacks.add(onSettled);
+      }
+      if (settled) return;
+
+      const pid = child.pid;
+      if (!pid || isGroupGone(pid)) {
+        finish();
+        return;
+      }
+
+      const delay = Math.max(0, graceMs);
+      if (delay <= 0) {
+        startSigtermEscalation(pid);
+        return;
+      }
+
+      if (sigtermSent || graceTimer) return;
+
+      exitListener = () => {
+        if (isGroupGone(pid)) {
+          finish();
+        }
       };
-      activeSyntheticQuestions.set(callId, state);
-      flushBuffers();
+      child.once("exit", exitListener);
 
-      void options
-        .onElicitationRequest!({
-          toolCallId: callId,
-          mode: "form",
-          source: "acp_tool_question",
-          message,
-          fields,
-          onCreated: (eid) => {
-            state.elicitationId = eid;
-            if (state.invalidated) {
-              options.onCancelElicitation?.(eid, state.invalidateReason ?? "server_resolved");
-            }
-          },
-        })
-        .then((response) => {
-          if (activeSyntheticQuestions.get(callId) === state) {
-            activeSyntheticQuestions.delete(callId);
-          }
-          const currentTool = activeTools.get(callId);
-          if (
-            closed ||
-            cancelled ||
-            runFinished ||
-            state.invalidated ||
-            currentTool?.ended ||
-            nativeElicitationCallIds.has(callId)
-          ) {
-            return;
-          }
-
-          const summary = formatElicitationAnswerSummary(fields, response);
-          if (currentTool) {
-            currentTool.answeredSynthetically = true;
-            currentTool.syntheticAnswerSummary = summary;
-          }
-          const promptText = formatElicitationAnswerPrompt(fields, response);
-          pendingSteers.push({ steerId: `elicitation-${callId}`, text: promptText });
-          if (!steerCancelInFlight && promptActive && sessionId) {
-            steerCancelInFlight = true;
-            writeJsonLine({
-              jsonrpc: "2.0",
-              method: "session/cancel",
-              params: { sessionId },
-            });
-          }
-        })
-        .catch(() => {
-          if (activeSyntheticQuestions.get(callId) === state) {
-            activeSyntheticQuestions.delete(callId);
-          }
-        });
-    }, AGY_ASK_QUESTION_DEBOUNCE_MS);
-    timer.unref?.();
-    syntheticTimers.set(callId, { timer, message, fieldTitles });
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        startSigtermEscalation(pid);
+      }, delay);
+      graceTimer.unref?.();
+    },
   };
+}
 
-  const emitContentImages = (content: unknown) => {
-    const images = extractAcpContentImages(content);
-    for (const img of images) {
-      const digest = createHash("sha256").update(img.base64Data).digest("hex");
-      if (emittedImageDigests.has(digest)) continue;
-      emittedImageDigests.add(digest);
-      options.onGeneratedMedia?.({
-        base64Data: img.base64Data,
-        ...(img.mimeType ? { mimeType: img.mimeType } : {}),
-        origin: "acp_content",
-      });
-    }
-  };
-
-  const updateConfigOptions = (raw: unknown) => {
-    if (Array.isArray(raw)) {
-      currentConfigOptions = raw.filter(
-        (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
-      );
-    }
-  };
-
-  const ensureTurnStarted = () => {
-    if (turnOpen) return;
-    turnOpen = true;
-    turnIndex += 1;
-    options.onTraceEvent?.({ type: "turn.start", turnIndex });
-  };
-
-  const flushThinkingBuffer = () => {
-    if (thinkingBuf.trim()) {
-      ensureTurnStarted();
-      const bounded = formatTraceTextBounded(thinkingBuf.trim());
-      options.onTraceEvent?.({
-        type: "thinking",
-        turnIndex: Math.max(1, turnIndex),
-        text: bounded.text,
-        ...(bounded.truncated ? { truncated: true } : {}),
-      });
-      options.onDisplayText?.(`💭 ${thinkingBuf.trim()}\n`);
-    }
-    thinkingBuf = "";
-  };
-
-  const flushBuffers = () => {
-    flushThinkingBuffer();
-
-    if (textBuf.trim()) {
-      ensureTurnStarted();
-      const clean = textBuf.trim();
-      const bounded = formatTraceTextBounded(clean);
-      options.onTraceEvent?.({
-        type: "assistant.message",
-        turnIndex: Math.max(1, turnIndex),
-        text: bounded.text,
-        ...(bounded.truncated ? { truncated: true } : {}),
-      });
-      options.onDisplayText?.(`${clean}\n`);
-      replyTracker.pushAssistantMessage(clean);
-    }
-    textBuf = "";
-  };
+/**
+ * L1 长驻 ACP JSON-RPC 2.0 连接：管理单进程生命周期、协议握手、常驻 `activeSession` 状态，
+ * 并通过 L2 `AcpTurnBinding` 严格隔离每轮的回调、工具状态与 Token 计量。
+ */
+export function createAcpClientConnection(
+  child: ChildProcess,
+  profile: AcpHarnessProfile,
+): AcpClientConnection {
+  let nextId = 1;
+  let closed = false;
+  let tainted = false;
+  let childExited = false;
+  let initialized = false;
+  let supportsAdditionalDirs = false;
+  let supportsPromptImage = false;
+  let lineBuf = "";
+  let activeSession: AcpActiveSessionState | null = null;
+  let currentTurn: AcpTurnBinding | null = null;
+  const pending = new Map<number, PendingRpc>();
+  const terminator = createAcpProcessTerminator(child);
 
   // Ignore async EPIPE/broken-pipe errors when writing to a concurrently exiting child stdin.
   child.stdin?.on("error", () => {});
@@ -731,13 +783,222 @@ export function driveAcpProcess(
     });
   };
 
+  const clearSyntheticTimers = (turn: AcpTurnBinding, targetCallId?: string) => {
+    if (targetCallId) {
+      const entry = turn.syntheticTimers.get(targetCallId);
+      if (entry) {
+        clearTimeout(entry.timer);
+        turn.syntheticTimers.delete(targetCallId);
+      }
+      return;
+    }
+    for (const entry of turn.syntheticTimers.values()) {
+      clearTimeout(entry.timer);
+    }
+    turn.syntheticTimers.clear();
+  };
+
+  const invalidateSyntheticQuestion = (
+    turn: AcpTurnBinding,
+    callId: string,
+    reason: "server_resolved" | "superseded_by_steer" | "run_cleanup",
+  ) => {
+    const state = turn.activeSyntheticQuestions.get(callId);
+    if (!state) return;
+    state.invalidated = true;
+    state.invalidateReason = reason;
+    turn.activeSyntheticQuestions.delete(callId);
+    if (state.elicitationId) {
+      turn.options.onCancelElicitation?.(state.elicitationId, reason);
+    }
+  };
+
+  const invalidateAllSyntheticQuestions = (
+    turn: AcpTurnBinding,
+    reason: "server_resolved" | "superseded_by_steer" | "run_cleanup",
+  ) => {
+    for (const callId of [...turn.activeSyntheticQuestions.keys()]) {
+      invalidateSyntheticQuestion(turn, callId, reason);
+    }
+  };
+
+  const ensureTurnStarted = (turn: AcpTurnBinding) => {
+    if (turn.turnOpen) return;
+    turn.turnOpen = true;
+    turn.turnIndex += 1;
+    turn.options.onTraceEvent?.({ type: "turn.start", turnIndex: turn.turnIndex });
+  };
+
+  const flushThinkingBuffer = (turn: AcpTurnBinding) => {
+    if (turn.thinkingBuf.trim()) {
+      ensureTurnStarted(turn);
+      const bounded = formatTraceTextBounded(turn.thinkingBuf.trim());
+      turn.options.onTraceEvent?.({
+        type: "thinking",
+        turnIndex: Math.max(1, turn.turnIndex),
+        text: bounded.text,
+        ...(bounded.truncated ? { truncated: true } : {}),
+      });
+      turn.options.onDisplayText?.(`💭 ${turn.thinkingBuf.trim()}\n`);
+    }
+    turn.thinkingBuf = "";
+  };
+
+  const flushBuffers = (turn: AcpTurnBinding) => {
+    flushThinkingBuffer(turn);
+
+    if (turn.textBuf.trim()) {
+      ensureTurnStarted(turn);
+      const clean = turn.textBuf.trim();
+      const bounded = formatTraceTextBounded(clean);
+      turn.options.onTraceEvent?.({
+        type: "assistant.message",
+        turnIndex: Math.max(1, turn.turnIndex),
+        text: bounded.text,
+        ...(bounded.truncated ? { truncated: true } : {}),
+      });
+      turn.options.onDisplayText?.(`${clean}\n`);
+      turn.replyTracker.pushAssistantMessage(clean);
+    }
+    turn.textBuf = "";
+  };
+
+  const emitContentImages = (turn: AcpTurnBinding, content: unknown) => {
+    const images = extractAcpContentImages(content);
+    for (const img of images) {
+      const digest = createHash("sha256").update(img.base64Data).digest("hex");
+      if (turn.emittedImageDigests.has(digest)) continue;
+      turn.emittedImageDigests.add(digest);
+      turn.options.onGeneratedMedia?.({
+        base64Data: img.base64Data,
+        ...(img.mimeType ? { mimeType: img.mimeType } : {}),
+        origin: "acp_content",
+      });
+    }
+  };
+
+  const updateConfigOptions = (raw: unknown) => {
+    if (Array.isArray(raw) && activeSession) {
+      activeSession.currentConfigOptions = raw.filter(
+        (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
+      );
+    }
+  };
+
+  const scheduleSyntheticAskQuestion = (turn: AcpTurnBinding, callId: string, rawInput: unknown) => {
+    if (
+      closed ||
+      turn.cancelled ||
+      turn.runFinished ||
+      turn.steerCancelInFlight ||
+      !turn.options.onElicitationRequest ||
+      turn.nativeElicitationCallIds.has(callId) ||
+      turn.triggeredSyntheticCallIds.has(callId) ||
+      turn.syntheticTimers.has(callId)
+    ) {
+      return;
+    }
+    const fields = parseAgyAskQuestionFields(rawInput);
+    if (!fields) return;
+    const message =
+      fields.length === 1 ? fields[0]!.title : `模型有 ${fields.length} 个问题需要你确认`;
+    const fieldTitles = fields.map((f) => f.title.trim().toLowerCase()).filter(Boolean);
+
+    const timer = setTimeout(() => {
+      turn.syntheticTimers.delete(callId);
+      if (
+        closed ||
+        currentTurn !== turn ||
+        turn.cancelled ||
+        turn.runFinished ||
+        turn.steerCancelInFlight ||
+        turn.nativeElicitationCallIds.has(callId) ||
+        turn.triggeredSyntheticCallIds.has(callId)
+      ) {
+        return;
+      }
+      const tool = turn.activeTools.get(callId);
+      if (tool?.ended) return;
+
+      turn.triggeredSyntheticCallIds.add(callId);
+      const state: ActiveSyntheticQuestionState = {
+        callId,
+        message,
+        fieldTitles,
+        invalidated: false,
+      };
+      turn.activeSyntheticQuestions.set(callId, state);
+      flushBuffers(turn);
+
+      void turn.options
+        .onElicitationRequest!({
+          toolCallId: callId,
+          mode: "form",
+          source: "acp_tool_question",
+          message,
+          fields,
+          onCreated: (eid) => {
+            state.elicitationId = eid;
+            if (state.invalidated) {
+              turn.options.onCancelElicitation?.(eid, state.invalidateReason ?? "server_resolved");
+            }
+          },
+        })
+        .then((response) => {
+          if (turn.activeSyntheticQuestions.get(callId) === state) {
+            turn.activeSyntheticQuestions.delete(callId);
+          }
+          const currentTool = turn.activeTools.get(callId);
+          if (
+            closed ||
+            currentTurn !== turn ||
+            turn.cancelled ||
+            turn.runFinished ||
+            state.invalidated ||
+            currentTool?.ended ||
+            turn.nativeElicitationCallIds.has(callId)
+          ) {
+            return;
+          }
+
+          const summary = formatElicitationAnswerSummary(fields, response);
+          if (currentTool) {
+            currentTool.answeredSynthetically = true;
+            currentTool.syntheticAnswerSummary = summary;
+          }
+          const promptText = formatElicitationAnswerPrompt(fields, response);
+          turn.pendingSteers.push({ steerId: `elicitation-${callId}`, text: promptText });
+          if (!turn.steerCancelInFlight && turn.promptActive && activeSession?.sessionId) {
+            turn.steerCancelInFlight = true;
+            writeJsonLine({
+              jsonrpc: "2.0",
+              method: "session/cancel",
+              params: { sessionId: activeSession.sessionId },
+            });
+          }
+        })
+        .catch(() => {
+          if (turn.activeSyntheticQuestions.get(callId) === state) {
+            turn.activeSyntheticQuestions.delete(callId);
+          }
+        });
+    }, AGY_ASK_QUESTION_DEBOUNCE_MS);
+    timer.unref?.();
+    turn.syntheticTimers.set(callId, { timer, message, fieldTitles });
+  };
+
   const handlePermissionRequest = async (id: unknown, params: Record<string, unknown>) => {
+    const turn = currentTurn;
+    if (!turn || closed || turn.cancelled) {
+      writeJsonLine({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
+      return;
+    }
     const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<
       string,
       unknown
     >;
     const toolCallId = typeof toolCall.toolCallId === "string" ? toolCall.toolCallId : "";
-    const cachedTool = toolCallId ? activeTools.get(toolCallId) : undefined;
+    const cachedTool = toolCallId ? turn.activeTools.get(toolCallId) : undefined;
     const rawKind = typeof toolCall.kind === "string" ? toolCall.kind : "";
     const title =
       (typeof toolCall.title === "string" && toolCall.title.trim() ? toolCall.title.trim() : "") ||
@@ -748,8 +1009,8 @@ export function driveAcpProcess(
     const kind = toApprovalKind(classifyPermission(rawKind, title));
     const rawInput = toolCall.rawInput !== undefined ? toolCall.rawInput : cachedTool?.rawInput;
     const command = kind === "command" ? extractCommandFromRawInput(rawInput) ?? cachedTool?.command : undefined;
-    const allowed = options.onApprovalRequest({ protocol: "acp", kind, command });
-    if (closed || cancelled) return;
+    const allowed = turn.options.onApprovalRequest({ protocol: "acp", kind, command });
+    if (closed || turn.cancelled) return;
 
     const optionKind = allowed ? "allow_once" : "reject_once";
     const selected = opts.find((o) => o?.kind === optionKind && typeof o.optionId === "string");
@@ -760,6 +1021,7 @@ export function driveAcpProcess(
   };
 
   const handleElicitationRequest = async (id: unknown, params: Record<string, unknown>) => {
+    const turn = currentTurn;
     const mode = typeof params.mode === "string" ? params.mode : "";
     const message = typeof params.message === "string" ? params.message : "";
     const toolCallId = typeof params.toolCallId === "string" && params.toolCallId.trim() ? params.toolCallId.trim() : undefined;
@@ -768,7 +1030,7 @@ export function driveAcpProcess(
         ? (params.requestedSchema as Record<string, unknown>)
         : null;
 
-    if (mode !== "form" || !requestedSchema || !options.onElicitationRequest) {
+    if (!turn || mode !== "form" || !requestedSchema || !turn.options.onElicitationRequest) {
       writeJsonLine({ jsonrpc: "2.0", id, result: { action: "cancel" } });
       return;
     }
@@ -776,9 +1038,9 @@ export function driveAcpProcess(
     // 原生 ACP `elicitation/create` 优先级最高：精准取代匹配的 synthetic 计时器或已注册提问，
     // 保留其他无关工具调用的计时器与状态不受影响。
     if (toolCallId) {
-      nativeElicitationCallIds.add(toolCallId);
-      clearSyntheticTimers(toolCallId);
-      invalidateSyntheticQuestion(toolCallId, "server_resolved");
+      turn.nativeElicitationCallIds.add(toolCallId);
+      clearSyntheticTimers(turn, toolCallId);
+      invalidateSyntheticQuestion(turn, toolCallId, "server_resolved");
     } else {
       const normalizedMsg = message.trim().toLowerCase();
       const candidateTitles = new Set<string>();
@@ -798,30 +1060,29 @@ export function driveAcpProcess(
         return meta.fieldTitles.some((t) => candidateTitles.has(t) || (normalizedMsg && t === normalizedMsg));
       };
       const matchedIds = new Set<string>();
-      for (const [cid, entry] of syntheticTimers.entries()) {
+      for (const [cid, entry] of turn.syntheticTimers.entries()) {
         if (matchesMeta(entry)) matchedIds.add(cid);
       }
-      for (const [cid, state] of activeSyntheticQuestions.entries()) {
+      for (const [cid, state] of turn.activeSyntheticQuestions.entries()) {
         if (matchesMeta(state)) matchedIds.add(cid);
       }
-      // 若协议未携带 toolCallId 且文案未精确匹配，仅在当前恰好只有 1 个未结束的 synthetic 提问时取代它。
       if (matchedIds.size === 0) {
-        const allIds = new Set<string>([...syntheticTimers.keys(), ...activeSyntheticQuestions.keys()]);
+        const allIds = new Set<string>([...turn.syntheticTimers.keys(), ...turn.activeSyntheticQuestions.keys()]);
         if (allIds.size === 1) {
           for (const cid of allIds) matchedIds.add(cid);
         }
       }
       for (const cid of matchedIds) {
-        nativeElicitationCallIds.add(cid);
-        clearSyntheticTimers(cid);
-        invalidateSyntheticQuestion(cid, "server_resolved");
+        turn.nativeElicitationCallIds.add(cid);
+        clearSyntheticTimers(turn, cid);
+        invalidateSyntheticQuestion(turn, cid, "server_resolved");
       }
     }
 
-    flushBuffers();
+    flushBuffers(turn);
     let response: ElicitationResponsePayload;
     try {
-      response = await options.onElicitationRequest({
+      response = await turn.options.onElicitationRequest({
         ...(toolCallId ? { toolCallId } : {}),
         mode: "form",
         source: "acp_elicitation",
@@ -832,7 +1093,7 @@ export function driveAcpProcess(
       response = { action: "cancel" };
     }
 
-    if (closed || cancelled) return;
+    if (closed || turn.cancelled) return;
     if (response.action === "accept") {
       writeJsonLine({
         jsonrpc: "2.0",
@@ -856,43 +1117,50 @@ export function driveAcpProcess(
     if (!update) return;
     const kind = typeof update.sessionUpdate === "string" ? update.sessionUpdate : "";
 
+    if (kind === "config_option_update") {
+      updateConfigOptions(update.configOptions);
+      return;
+    }
+
+    const turn = currentTurn;
+    if (!turn) return;
+
     if (kind === "agent_thought_chunk") {
       const chunk = extractAcpContentText(update.content);
       if (!chunk) return;
-      ensureTurnStarted();
-      thinkingBuf += chunk;
-      options.onDelta?.("thinking", chunk);
+      ensureTurnStarted(turn);
+      turn.thinkingBuf += chunk;
+      turn.options.onDelta?.("thinking", chunk);
       return;
     }
 
     if (kind === "agent_message_chunk") {
-      emitContentImages(update.content);
+      emitContentImages(turn, update.content);
       const chunk = extractAcpContentText(update.content);
       if (!chunk) return;
-      ensureTurnStarted();
-      if (thinkingBuf.trim()) {
-        flushThinkingBuffer();
+      ensureTurnStarted(turn);
+      if (turn.thinkingBuf.trim()) {
+        flushThinkingBuffer(turn);
       }
-      textBuf += chunk;
-      options.onDelta?.("text", chunk);
+      turn.textBuf += chunk;
+      turn.options.onDelta?.("text", chunk);
       return;
     }
 
     if (kind === "tool_call") {
-      emitContentImages(update.content);
-      flushBuffers();
-      ensureTurnStarted();
+      emitContentImages(turn, update.content);
+      flushBuffers(turn);
+      ensureTurnStarted(turn);
       const callId =
         typeof update.toolCallId === "string" && update.toolCallId
           ? update.toolCallId
-          : `acp-tool-${turnIndex}-${activeTools.size + 1}`;
-      if (activeTools.has(callId)) return;
+          : `acp-tool-${turn.turnIndex}-${turn.activeTools.size + 1}`;
+      if (turn.activeTools.has(callId)) return;
       const rawTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : "";
       const rawName = typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined;
       const toolKind = typeof update.kind === "string" ? update.kind : "";
       const toolName = rawTitle || rawName || toolKind || "tool";
-      // 仅过滤工具前简短过渡旁白；实质性正文与交互提问工具前的输出保留在正式答复中。
-      replyTracker.onToolCall(rawName || toolName);
+      turn.replyTracker.onToolCall(rawName || toolName);
       const rawInput = update.rawInput !== undefined ? update.rawInput : update.args;
       const summary = summarizeToolInput(rawInput) || rawTitle || rawName || "";
       const category = classifyToolName(toolKind || rawName || toolName, rawInput);
@@ -902,7 +1170,7 @@ export function driveAcpProcess(
       ).slice(0, 24);
       const inp = formatToolInputBounded(rawInput);
 
-      activeTools.set(callId, {
+      turn.activeTools.set(callId, {
         callId,
         toolName,
         ...(rawName ? { rawName } : {}),
@@ -916,9 +1184,9 @@ export function driveAcpProcess(
         ended: false,
       });
 
-      options.onTraceEvent?.({
+      turn.options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: Math.max(1, turnIndex),
+        turnIndex: Math.max(1, turn.turnIndex),
         callId,
         toolName,
         category,
@@ -930,25 +1198,25 @@ export function driveAcpProcess(
       });
       const initialStatus = typeof update.status === "string" ? update.status.toLowerCase() : "";
       if (initialStatus === "pending" && isAgyAskQuestionTool(rawName, toolName)) {
-        scheduleSyntheticAskQuestion(callId, rawInput);
+        scheduleSyntheticAskQuestion(turn, callId, rawInput);
       }
       return;
     }
 
     if (kind === "tool_call_update") {
-      emitContentImages(update.content);
+      emitContentImages(turn, update.content);
       const callId = typeof update.toolCallId === "string" ? update.toolCallId : "";
       const status = typeof update.status === "string" ? update.status.toLowerCase() : "";
-      const existing = callId ? activeTools.get(callId) : undefined;
+      const existing = callId ? turn.activeTools.get(callId) : undefined;
       const isTerminal = status === "completed" || status === "failed" || status === "cancelled";
 
       if (!existing && callId) {
-        flushBuffers();
+        flushBuffers(turn);
         const rawTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : "";
         const rawName = typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined;
         const toolKind = typeof update.kind === "string" ? update.kind : "";
         const toolName = rawTitle || rawName || toolKind || "tool";
-        replyTracker.onToolCall(rawName || toolName);
+        turn.replyTracker.onToolCall(rawName || toolName);
         const rawInput = update.rawInput !== undefined ? update.rawInput : update.args;
         const summary = summarizeToolInput(rawInput) || rawTitle || rawName || "";
         const category = classifyToolName(toolKind || rawName || toolName, rawInput);
@@ -957,7 +1225,7 @@ export function driveAcpProcess(
           new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
         ).slice(0, 24);
         const inp = formatToolInputBounded(rawInput);
-        ensureTurnStarted();
+        ensureTurnStarted(turn);
         const created: ActiveToolState = {
           callId,
           toolName,
@@ -971,10 +1239,10 @@ export function driveAcpProcess(
           mgsCommand,
           ended: false,
         };
-        activeTools.set(callId, created);
-        options.onTraceEvent?.({
+        turn.activeTools.set(callId, created);
+        turn.options.onTraceEvent?.({
           type: "tool.start",
-          turnIndex: Math.max(1, turnIndex),
+          turnIndex: Math.max(1, turn.turnIndex),
           callId,
           toolName,
           category,
@@ -986,7 +1254,7 @@ export function driveAcpProcess(
         });
       }
 
-      const targetTool = callId ? activeTools.get(callId) : undefined;
+      const targetTool = callId ? turn.activeTools.get(callId) : undefined;
       if (targetTool && !targetTool.ended) {
         const rawName =
           (typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined) ??
@@ -998,12 +1266,12 @@ export function driveAcpProcess(
           targetTool.rawInput = effectiveRawInput;
         }
         if (status === "pending" && isAgyAskQuestionTool(rawName, targetTool.toolName)) {
-          scheduleSyntheticAskQuestion(callId, effectiveRawInput);
+          scheduleSyntheticAskQuestion(turn, callId, effectiveRawInput);
         }
       }
       if (isTerminal && targetTool && !targetTool.ended) {
-        clearSyntheticTimers(callId);
-        invalidateSyntheticQuestion(callId, "server_resolved");
+        clearSyntheticTimers(turn, callId);
+        invalidateSyntheticQuestion(turn, callId, "server_resolved");
         targetTool.ended = true;
         const rawOut =
           targetTool.answeredSynthetically && targetTool.syntheticAnswerSummary
@@ -1024,9 +1292,9 @@ export function driveAcpProcess(
           new Set([...targetTool.files, ...extractLocations(update.locations)]),
         ).slice(0, 24);
 
-        options.onTraceEvent?.({
+        turn.options.onTraceEvent?.({
           type: "tool.end",
-          turnIndex: Math.max(1, turnIndex),
+          turnIndex: Math.max(1, turn.turnIndex),
           callId: targetTool.callId,
           toolName: targetTool.toolName,
           category: targetTool.category,
@@ -1040,22 +1308,17 @@ export function driveAcpProcess(
           ...(files.length > 0 ? { filesTouched: files } : {}),
           ...(targetTool.mgsCommand ? { mgsCommand: targetTool.mgsCommand } : {}),
         });
-        options.onDisplayText?.(
+        turn.options.onDisplayText?.(
           `🔧 调用工具: ${targetTool.toolName}${targetTool.summary ? ` (${targetTool.summary})` : ""}\n`,
         );
       }
       return;
     }
 
-    if (kind === "config_option_update") {
-      updateConfigOptions(update.configOptions);
-      return;
-    }
-
     if (kind === "usage_update") {
       const used = toSafeCount(update.used);
-      if (used > 0) {
-        latestContextTokens = used;
+      if (used > 0 && activeSession) {
+        activeSession.latestContextTokens = used;
       }
       const metaAgy =
         update._meta && typeof update._meta === "object"
@@ -1068,9 +1331,9 @@ export function driveAcpProcess(
             ? (update.usage as Record<string, unknown>)
             : update;
       const normalized = normalizeAcpUsage(rawUsage);
-      if (normalized) roundUsage = normalized;
+      if (normalized) turn.roundUsage = normalized;
       if (used > 0 || normalized) {
-        options.onContextUsage?.({
+        turn.options.onContextUsage?.({
           ...(used > 0 ? { contextTokens: used } : {}),
           ...(normalized ? { usage: normalized } : {}),
         });
@@ -1088,7 +1351,7 @@ export function driveAcpProcess(
       return;
     }
     if (!msg || typeof msg !== "object") return;
-    options.onActivity?.();
+    currentTurn?.options.onActivity?.();
 
     const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined && msg.id !== null;
     const hasMethod = typeof msg.method === "string";
@@ -1137,7 +1400,7 @@ export function driveAcpProcess(
 
   const utf8Decoder = new StringDecoder("utf8");
   const onStdoutData = (buf: Buffer) => {
-    if (buf.length > 0) options.onActivity?.();
+    if (buf.length > 0) currentTurn?.options.onActivity?.();
     const chunk = utf8Decoder.write(buf);
     let nlIdx = chunk.indexOf("\n");
     if (nlIdx === -1) {
@@ -1174,544 +1437,652 @@ export function driveAcpProcess(
 
   const onExitOrClose = (code: number | null) => {
     childExited = true;
-    resolveChildExit();
     closed = true;
-    const expectedShutdown = runFinished;
-    runFinished = true;
-    promptActive = false;
+    tainted = true;
+    const expectedShutdown = !currentTurn || currentTurn.runFinished;
+    if (currentTurn) {
+      currentTurn.runFinished = true;
+      currentTurn.promptActive = false;
+    }
     if (!expectedShutdown) {
       rejectAllPending(new Error(`${profile.logName} exited unexpectedly (code=${code ?? "null"})`));
     }
   };
   const onChildError = (err: Error) => {
     childExited = true;
-    resolveChildExit();
     closed = true;
-    runFinished = true;
-    promptActive = false;
+    tainted = true;
+    if (currentTurn) {
+      currentTurn.runFinished = true;
+      currentTurn.promptActive = false;
+    }
     rejectAllPending(err);
   };
   child.once("close", onExitOrClose);
   child.once("error", onChildError);
 
-  const cleanupChild = () => {
-    clearSyntheticTimers();
-    invalidateAllSyntheticQuestions("run_cleanup");
+  const disposeAsync = (graceMs = 300, onSettled?: () => void) => {
+    const turn = currentTurn;
+    if (turn) {
+      clearSyntheticTimers(turn);
+      invalidateAllSyntheticQuestions(turn, "run_cleanup");
+      turn.runFinished = true;
+      turn.promptActive = false;
+    }
     closed = true;
-    runFinished = true;
-    promptActive = false;
+    tainted = true;
+    currentTurn = null;
     child.stdout?.off("data", onStdoutData);
     child.off("close", onExitOrClose);
     child.off("error", onChildError);
+    rejectAllPending(new Error(`${profile.logName} disposed`));
     try {
       child.stdin?.end();
     } catch {
       // Ignore stdin close errors.
     }
+    terminator.terminate(graceMs, onSettled);
   };
 
-  const gracefulCloseChild = async () => {
-    runFinished = true;
-    try {
-      child.stdin?.end();
-    } catch {
-      // Ignore stdin close errors.
+  const isReusable = () => !closed && !childExited && !tainted && initialized && currentTurn === null;
+
+  const executeTurn = (options: AcpSessionOptions): AcpHandle => {
+    if (currentTurn !== null) {
+      throw new Error(`${profile.logName} connection already has an active turn`);
     }
-    if (!childExited) {
-      await Promise.race([
-        childExitPromise,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 1500);
-          t.unref?.();
-        }),
-      ]);
-    }
-    cleanupChild();
-  };
+    const turn = createTurnBinding(options);
+    currentTurn = turn;
 
-  const runProtocol = async (): Promise<{
-    exitCode: number;
-    sessionId?: string;
-    errorMessage?: string;
-    handshakeFailed?: boolean;
-    resumed?: boolean;
-  }> => {
-    let actuallyResumed: boolean | undefined = options.resumedSessionId ? false : undefined;
-    try {
-      const initResult = await sendRequest<Record<string, unknown>>("initialize", {
-        protocolVersion: 1,
-        clientCapabilities: options.onElicitationRequest ? { elicitation: { form: {} } } : {},
-        clientInfo: { name: "mangosteen", version: "5.0.0" },
-      });
-
-      const agentCaps =
-        initResult?.agentCapabilities && typeof initResult.agentCapabilities === "object"
-          ? (initResult.agentCapabilities as Record<string, unknown>)
-          : undefined;
-      const sessionCaps =
-        (agentCaps?.sessionCapabilities && typeof agentCaps.sessionCapabilities === "object"
-          ? (agentCaps.sessionCapabilities as Record<string, unknown>)
-          : undefined) ??
-        (agentCaps?.session_capabilities && typeof agentCaps.session_capabilities === "object"
-          ? (agentCaps.session_capabilities as Record<string, unknown>)
-          : undefined);
-      const promptCaps =
-        agentCaps?.promptCapabilities && typeof agentCaps.promptCapabilities === "object"
-          ? (agentCaps.promptCapabilities as Record<string, unknown>)
-          : undefined;
-      const supportsAdditionalDirs = Boolean(sessionCaps && "additionalDirectories" in sessionCaps);
-      const supportsPromptImage = promptCaps?.image === true;
-      const additionalDirectories = supportsAdditionalDirs ? extractExistingDirs(options.extraDirs) : [];
-
-      let sessionResult: Record<string, unknown> | null = null;
-      if (options.resumedSessionId) {
-        try {
-          const resumed = await sendRequest<Record<string, unknown> | null>("session/resume", {
-            sessionId: options.resumedSessionId,
-            cwd: options.cwd,
-            mcpServers: [],
-            ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+    const runProtocol = async (): Promise<{
+      exitCode: number;
+      sessionId?: string;
+      errorMessage?: string;
+      handshakeFailed?: boolean;
+      resumed?: boolean;
+      reusable?: boolean;
+    }> => {
+      const setupStartedAt = Date.now();
+      let actuallyResumed: boolean | undefined = options.resumedSessionId ? false : undefined;
+      try {
+        if (!initialized) {
+          options.onPhase?.("initializing");
+          const initResult = await sendRequest<Record<string, unknown>>("initialize", {
+            protocolVersion: 1,
+            clientCapabilities: options.onElicitationRequest ? { elicitation: { form: {} } } : {},
+            clientInfo: { name: "mangosteen", version: "5.0.0" },
           });
-          // ACP ResumeSessionResponse may omit sessionId (e.g. `{}` or `{ configOptions, models }`);
-          // a resolved RPC response means resume succeeded — reuse the requested sessionId when absent.
-          const resumedObj = resumed && typeof resumed === "object" ? resumed : {};
-          const echoedSessionId =
-            typeof resumedObj.sessionId === "string" && resumedObj.sessionId.trim()
-              ? resumedObj.sessionId.trim()
-              : options.resumedSessionId;
-          sessionResult = { ...resumedObj, sessionId: echoedSessionId };
+
+          const agentCaps =
+            initResult?.agentCapabilities && typeof initResult.agentCapabilities === "object"
+              ? (initResult.agentCapabilities as Record<string, unknown>)
+              : undefined;
+          const sessionCaps =
+            (agentCaps?.sessionCapabilities && typeof agentCaps.sessionCapabilities === "object"
+              ? (agentCaps.sessionCapabilities as Record<string, unknown>)
+              : undefined) ??
+            (agentCaps?.session_capabilities && typeof agentCaps.session_capabilities === "object"
+              ? (agentCaps.session_capabilities as Record<string, unknown>)
+              : undefined);
+          const promptCaps =
+            agentCaps?.promptCapabilities && typeof agentCaps.promptCapabilities === "object"
+              ? (agentCaps.promptCapabilities as Record<string, unknown>)
+              : undefined;
+          supportsAdditionalDirs = Boolean(sessionCaps && "additionalDirectories" in sessionCaps);
+          supportsPromptImage = promptCaps?.image === true;
+          initialized = true;
+        }
+
+        const additionalDirectories = supportsAdditionalDirs ? extractExistingDirs(options.extraDirs) : [];
+
+        // Acquire-Time Session Fencing:
+        // - Hot hit ONLY when `resumedSessionId` matches the connection's live `activeSession.sessionId` and `cwd`.
+        // - When `resumedSessionId` is absent (`first_run` or `fresh_handoff` after /compact or Rewind), ALWAYS create a fresh `session/new`.
+        const hotSessionHit = Boolean(
+          options.resumedSessionId &&
+            activeSession &&
+            activeSession.sessionId === options.resumedSessionId &&
+            activeSession.cwd === options.cwd,
+        );
+
+        let sessionId: string;
+        if (hotSessionHit && activeSession) {
+          sessionId = activeSession.sessionId;
           actuallyResumed = true;
-        } catch (err) {
-          // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
-          if (closed) throw err;
-        }
-      }
-
-      if (!sessionResult) {
-        if (options.resumedSessionId) {
-          actuallyResumed = false;
-          options.onWarning?.(`[mangosteen] ⚠️ ${profile.logName} 原生会话已失效，已自动切换为完整交接上下文重建会话\n`);
-        }
-        sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
-          cwd: options.cwd,
-          mcpServers: [],
-          ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
-        });
-      }
-
-      const resolvedSessionId =
-        sessionResult && typeof sessionResult.sessionId === "string" ? sessionResult.sessionId : undefined;
-      if (!resolvedSessionId) {
-        throw new Error(`${profile.logName} session/new did not return a sessionId`);
-      }
-      sessionId = resolvedSessionId;
-      options.onSessionId?.(sessionId);
-
-      updateConfigOptions(sessionResult.configOptions);
-      const modelConfig = currentConfigOptions.find((c) => c?.id === "model" || c?.category === "model");
-      const rawModelsField =
-        sessionResult.models && typeof sessionResult.models === "object"
-          ? (sessionResult.models as Record<string, unknown>)
-          : undefined;
-      const modelsCurrentId =
-        typeof rawModelsField?.currentModelId === "string" && rawModelsField.currentModelId.trim()
-          ? rawModelsField.currentModelId.trim()
-          : undefined;
-      const availableModelIds = Array.isArray(rawModelsField?.availableModels)
-        ? (rawModelsField.availableModels as Array<Record<string, unknown>>)
-            .map((m) => (typeof m?.modelId === "string" ? m.modelId : typeof m?.id === "string" ? m.id : ""))
-            .filter(Boolean)
-        : [];
-      const hasAvailableModels = Boolean(modelConfig) || availableModelIds.length > 0;
-      const resumedReturnedMinimalEmpty =
-        actuallyResumed === true &&
-        sessionResult.configOptions === undefined &&
-        sessionResult.models === undefined;
-      if (profile.requireModelConfig && !hasAvailableModels && !resumedReturnedMinimalEmpty) {
-        throw new Error(`${profile.logName} 无法加载可用模型目录，请检查登录状态或网络代理连接`);
-      }
-
-      const selection = profile.resolveConfigSelection
-        ? profile.resolveConfigSelection(
-            {
-              harness: profile.harness,
-              model: options.model ?? "default",
-              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
-            },
-            options.modelInfo,
-          )
-        : { model: options.model, reasoningEffort: options.reasoningEffort };
-      const targetModel = selection.model;
-      const targetEffort = selection.reasoningEffort;
-
-      const useModelsOnlyProtocol = !modelConfig && (availableModelIds.length > 0 || Boolean(modelsCurrentId));
-      const currentModel =
-        typeof modelConfig?.currentValue === "string" ? modelConfig.currentValue : modelsCurrentId;
-      let effectiveModel = currentModel;
-      let modelFallback = false;
-
-      if (targetModel && targetModel !== "default") {
-        const strippedTarget = targetModel.replace(/-(minimal|low|medium|high|xhigh|max)$/i, "");
-        if (useModelsOnlyProtocol) {
-          // Models-only ACP session (no `model` configOption): match against `models.availableModels`
-          // and switch via `session/set_model`.
-          const variantCandidate = targetEffort ? `${strippedTarget}-${targetEffort}` : undefined;
-          let resolvedTargetModel: string | undefined;
-          if (variantCandidate && availableModelIds.includes(variantCandidate)) {
-            resolvedTargetModel = variantCandidate;
-          } else if (availableModelIds.length === 0 || availableModelIds.includes(targetModel)) {
-            resolvedTargetModel = targetModel;
-          } else if (strippedTarget !== targetModel && availableModelIds.includes(strippedTarget)) {
-            resolvedTargetModel = strippedTarget;
-          } else if (targetEffort) {
-            const prefix = `${strippedTarget}-`;
-            const familyEfforts = availableModelIds
-              .filter((id) => id.startsWith(prefix))
-              .map((id) => id.slice(prefix.length));
-            const nearest = pickNearestEffortOption(targetEffort, familyEfforts);
-            if (nearest && availableModelIds.includes(`${prefix}${nearest}`)) {
-              resolvedTargetModel = `${prefix}${nearest}`;
-            }
-          }
-
-          if (resolvedTargetModel) {
-            effectiveModel = resolvedTargetModel;
-            if (currentModel !== resolvedTargetModel) {
-              try {
-                await sendRequest("session/set_model", {
-                  sessionId,
-                  modelId: resolvedTargetModel,
-                });
-              } catch (err) {
-                effectiveModel = currentModel;
-                modelFallback = true;
-                const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${resolvedTargetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
-                options.onWarning?.(note);
-              }
-            }
-          } else {
-            modelFallback = true;
-            options.onWarning?.(
-              `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
-            );
-          }
+          options.onSessionId?.(sessionId);
         } else {
-          const allowedModels = Array.isArray(modelConfig?.options)
-            ? (modelConfig.options as Array<Record<string, unknown>>)
-                .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
+          activeSession = null;
+          let sessionResult: Record<string, unknown> | null = null;
+          if (options.resumedSessionId) {
+            options.onPhase?.("resuming_session");
+            try {
+              const resumed = await sendRequest<Record<string, unknown> | null>("session/resume", {
+                sessionId: options.resumedSessionId,
+                cwd: options.cwd,
+                mcpServers: [],
+                ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+              });
+              // ACP ResumeSessionResponse may omit sessionId (e.g. `{}` or `{ configOptions, models }`);
+              // a resolved RPC response means resume succeeded — reuse the requested sessionId when absent.
+              const resumedObj = resumed && typeof resumed === "object" ? resumed : {};
+              const echoedSessionId =
+                typeof resumedObj.sessionId === "string" && resumedObj.sessionId.trim()
+                  ? resumedObj.sessionId.trim()
+                  : options.resumedSessionId;
+              sessionResult = { ...resumedObj, sessionId: echoedSessionId };
+              actuallyResumed = true;
+            } catch (err) {
+              // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
+              if (closed) throw err;
+            }
+          }
+
+          if (!sessionResult) {
+            if (options.resumedSessionId) {
+              actuallyResumed = false;
+              options.onWarning?.(`[mangosteen] ⚠️ ${profile.logName} 原生会话已失效，已自动切换为完整交接上下文重建会话\n`);
+            }
+            sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
+              cwd: options.cwd,
+              mcpServers: [],
+              ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+            });
+          }
+
+          const resolvedSessionId =
+            sessionResult && typeof sessionResult.sessionId === "string" ? sessionResult.sessionId : undefined;
+          if (!resolvedSessionId) {
+            throw new Error(`${profile.logName} session/new did not return a sessionId`);
+          }
+          sessionId = resolvedSessionId;
+          options.onSessionId?.(sessionId);
+
+          const rawModelsField =
+            sessionResult.models && typeof sessionResult.models === "object"
+              ? (sessionResult.models as Record<string, unknown>)
+              : undefined;
+          const modelsCurrentId =
+            typeof rawModelsField?.currentModelId === "string" && rawModelsField.currentModelId.trim()
+              ? rawModelsField.currentModelId.trim()
+              : undefined;
+          const availableModelIds = Array.isArray(rawModelsField?.availableModels)
+            ? (rawModelsField.availableModels as Array<Record<string, unknown>>)
+                .map((m) => (typeof m?.modelId === "string" ? m.modelId : typeof m?.id === "string" ? m.id : ""))
                 .filter(Boolean)
             : [];
-          const resolvedTargetModel =
-            allowedModels.length === 0 || allowedModels.includes(targetModel)
-              ? targetModel
-              : strippedTarget !== targetModel && allowedModels.includes(strippedTarget)
-                ? strippedTarget
-                : undefined;
-          if (resolvedTargetModel) {
-            effectiveModel = resolvedTargetModel;
-            if (currentModel !== resolvedTargetModel) {
-              try {
-                const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
-                  sessionId,
-                  configId: typeof modelConfig?.id === "string" ? modelConfig.id : "model",
-                  value: resolvedTargetModel,
-                });
-                updateConfigOptions(setRes?.configOptions);
-              } catch (err) {
-                effectiveModel = currentModel;
-                modelFallback = true;
-                const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${resolvedTargetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
-                options.onWarning?.(note);
+
+          activeSession = {
+            sessionId,
+            cwd: options.cwd,
+            currentConfigOptions: [],
+            availableModelIds,
+            ...(modelsCurrentId ? { modelsCurrentId } : {}),
+          };
+          updateConfigOptions(sessionResult.configOptions);
+
+          const modelConfigCheck = activeSession.currentConfigOptions.find(
+            (c) => c?.id === "model" || c?.category === "model",
+          );
+          const hasAvailableModels = Boolean(modelConfigCheck) || availableModelIds.length > 0;
+          const resumedReturnedMinimalEmpty =
+            actuallyResumed === true &&
+            sessionResult.configOptions === undefined &&
+            sessionResult.models === undefined;
+          if (profile.requireModelConfig && !hasAvailableModels && !resumedReturnedMinimalEmpty) {
+            throw new Error(`${profile.logName} 无法加载可用模型目录，请检查登录状态或网络代理连接`);
+          }
+        }
+
+        const currentConfigOptions = activeSession.currentConfigOptions;
+        const availableModelIds = activeSession.availableModelIds;
+        const modelsCurrentId = activeSession.modelsCurrentId;
+        const modelConfig = currentConfigOptions.find((c) => c?.id === "model" || c?.category === "model");
+
+        const selection = profile.resolveConfigSelection
+          ? profile.resolveConfigSelection(
+              {
+                harness: profile.harness,
+                model: options.model ?? "default",
+                ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+              },
+              options.modelInfo,
+            )
+          : { model: options.model, reasoningEffort: options.reasoningEffort };
+        const targetModel = selection.model;
+        const targetEffort = selection.reasoningEffort;
+
+        const useModelsOnlyProtocol = !modelConfig && (availableModelIds.length > 0 || Boolean(modelsCurrentId));
+        const currentModel =
+          typeof modelConfig?.currentValue === "string"
+            ? modelConfig.currentValue
+            : (activeSession.effectiveModel ?? modelsCurrentId);
+        let effectiveModel = currentModel;
+        let modelFallback = false;
+
+        if (targetModel && targetModel !== "default") {
+          const strippedTarget = targetModel.replace(/-(minimal|low|medium|high|xhigh|max)$/i, "");
+          if (useModelsOnlyProtocol) {
+            const variantCandidate = targetEffort ? `${strippedTarget}-${targetEffort}` : undefined;
+            let resolvedTargetModel: string | undefined;
+            if (variantCandidate && availableModelIds.includes(variantCandidate)) {
+              resolvedTargetModel = variantCandidate;
+            } else if (availableModelIds.length === 0 || availableModelIds.includes(targetModel)) {
+              resolvedTargetModel = targetModel;
+            } else if (strippedTarget !== targetModel && availableModelIds.includes(strippedTarget)) {
+              resolvedTargetModel = strippedTarget;
+            } else if (targetEffort) {
+              const prefix = `${strippedTarget}-`;
+              const familyEfforts = availableModelIds
+                .filter((id) => id.startsWith(prefix))
+                .map((id) => id.slice(prefix.length));
+              const nearest = pickNearestEffortOption(targetEffort, familyEfforts);
+              if (nearest && availableModelIds.includes(`${prefix}${nearest}`)) {
+                resolvedTargetModel = `${prefix}${nearest}`;
               }
             }
+
+            if (resolvedTargetModel) {
+              effectiveModel = resolvedTargetModel;
+              if (currentModel !== resolvedTargetModel) {
+                try {
+                  await sendRequest("session/set_model", {
+                    sessionId,
+                    modelId: resolvedTargetModel,
+                  });
+                  activeSession.modelsCurrentId = resolvedTargetModel;
+                } catch (err) {
+                  if (closed) throw err;
+                  effectiveModel = currentModel;
+                  modelFallback = true;
+                  const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${resolvedTargetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
+                  options.onWarning?.(note);
+                }
+              }
+            } else {
+              modelFallback = true;
+              options.onWarning?.(
+                `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
+              );
+            }
           } else {
-            modelFallback = true;
-            options.onWarning?.(
-              `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
-            );
+            const allowedModels = Array.isArray(modelConfig?.options)
+              ? (modelConfig.options as Array<Record<string, unknown>>)
+                  .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
+                  .filter(Boolean)
+              : [];
+            const resolvedTargetModel =
+              allowedModels.length === 0 || allowedModels.includes(targetModel)
+                ? targetModel
+                : strippedTarget !== targetModel && allowedModels.includes(strippedTarget)
+                  ? strippedTarget
+                  : undefined;
+            if (resolvedTargetModel) {
+              effectiveModel = resolvedTargetModel;
+              if (currentModel !== resolvedTargetModel) {
+                try {
+                  const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
+                    sessionId,
+                    configId: typeof modelConfig?.id === "string" ? modelConfig.id : "model",
+                    value: resolvedTargetModel,
+                  });
+                  updateConfigOptions(setRes?.configOptions);
+                } catch (err) {
+                  if (closed) throw err;
+                  effectiveModel = currentModel;
+                  modelFallback = true;
+                  const note = `[mangosteen] ⚠️ ${profile.logName} 切换模型 ${resolvedTargetModel} 失败，将继续使用当前会话模型 (${err instanceof Error ? err.message : String(err)})\n`;
+                  options.onWarning?.(note);
+                }
+              }
+            } else {
+              modelFallback = true;
+              options.onWarning?.(
+                `[mangosteen] ⚠️ ${profile.logName} 当前会话不支持模型 ${targetModel}，将继续使用当前会话模型\n`,
+              );
+            }
           }
         }
-      }
+        activeSession.effectiveModel = effectiveModel;
 
-      const modeConfig = currentConfigOptions.find((c) => c?.id === "mode" || c?.category === "mode");
-      if (modeConfig && typeof modeConfig.id === "string") {
-        const availableModes = Array.isArray(modeConfig.options)
-          ? (modeConfig.options as Array<Record<string, unknown>>)
-              .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
-              .filter(Boolean)
-          : [];
-        const desiredMode = resolveAcpNativeModeCandidates(
-          options.permissionPolicy,
-          options.osSandboxActive === true,
-        ).find((m) => availableModes.includes(m));
-        if (desiredMode && modeConfig.currentValue !== desiredMode) {
-          try {
-            const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
-              sessionId,
-              configId: modeConfig.id,
-              value: desiredMode,
-            });
-            updateConfigOptions(setRes?.configOptions);
-          } catch (err) {
-            options.onWarning?.(
-              `[mangosteen] ⚠️ ${profile.logName} 切换权限模式 ${desiredMode} 失败 (${err instanceof Error ? err.message : String(err)})\n`,
-            );
-          }
-        }
-      }
-
-      if (targetEffort) {
-        const effortConfig = currentConfigOptions.find((c) => {
-          const id = typeof c?.id === "string" ? c.id.toLowerCase() : "";
-          const cat = typeof c?.category === "string" ? c.category.toLowerCase() : "";
-          return (
-            id === "reasoning_effort" ||
-            id === "reasoningeffort" ||
-            id === "thought_level" ||
-            id === "thinking" ||
-            id === "variant" ||
-            cat === "thought_level" ||
-            cat === "reasoning"
-          );
-        });
-        if (effortConfig && typeof effortConfig.id === "string") {
-          const currentEffort =
-            typeof effortConfig.currentValue === "string" ? effortConfig.currentValue : undefined;
-          const allowedValues = Array.isArray(effortConfig.options)
-            ? (effortConfig.options as Array<Record<string, unknown>>)
+        const modeConfig = activeSession.currentConfigOptions.find((c) => c?.id === "mode" || c?.category === "mode");
+        if (modeConfig && typeof modeConfig.id === "string") {
+          const availableModes = Array.isArray(modeConfig.options)
+            ? (modeConfig.options as Array<Record<string, unknown>>)
                 .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
                 .filter(Boolean)
             : [];
-          const desiredEffort = pickNearestEffortOption(targetEffort, allowedValues);
-          if (desiredEffort && currentEffort !== desiredEffort) {
+          const desiredMode = resolveAcpNativeModeCandidates(
+            options.permissionPolicy,
+            options.osSandboxActive === true,
+          ).find((m) => availableModes.includes(m));
+          if (desiredMode && modeConfig.currentValue !== desiredMode) {
             try {
               const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
                 sessionId,
-                configId: effortConfig.id,
-                value: desiredEffort,
+                configId: modeConfig.id,
+                value: desiredMode,
               });
               updateConfigOptions(setRes?.configOptions);
             } catch (err) {
-              const note = `[mangosteen] ⚠️ ${profile.logName} 设置思考深度 ${desiredEffort} 失败 (${err instanceof Error ? err.message : String(err)})\n`;
-              options.onWarning?.(note);
+              if (closed) throw err;
+              options.onWarning?.(
+                `[mangosteen] ⚠️ ${profile.logName} 切换权限模式 ${desiredMode} 失败 (${err instanceof Error ? err.message : String(err)})\n`,
+              );
             }
           }
         }
-      }
 
-      if (effectiveModel || modelFallback) {
-        options.onEffectiveModel?.({
-          ...(effectiveModel ? { model: effectiveModel } : {}),
-          ...(modelFallback ? { fallback: true } : {}),
+        if (targetEffort) {
+          const effortConfig = activeSession.currentConfigOptions.find((c) => {
+            const id = typeof c?.id === "string" ? c.id.toLowerCase() : "";
+            const cat = typeof c?.category === "string" ? c.category.toLowerCase() : "";
+            return (
+              id === "reasoning_effort" ||
+              id === "reasoningeffort" ||
+              id === "thought_level" ||
+              id === "thinking" ||
+              id === "variant" ||
+              cat === "thought_level" ||
+              cat === "reasoning"
+            );
+          });
+          if (effortConfig && typeof effortConfig.id === "string") {
+            const currentEffort =
+              typeof effortConfig.currentValue === "string" ? effortConfig.currentValue : undefined;
+            const allowedValues = Array.isArray(effortConfig.options)
+              ? (effortConfig.options as Array<Record<string, unknown>>)
+                  .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
+                  .filter(Boolean)
+              : [];
+            const desiredEffort = pickNearestEffortOption(targetEffort, allowedValues);
+            if (desiredEffort && currentEffort !== desiredEffort) {
+              try {
+                const setRes = await sendRequest<Record<string, unknown>>("session/set_config_option", {
+                  sessionId,
+                  configId: effortConfig.id,
+                  value: desiredEffort,
+                });
+                updateConfigOptions(setRes?.configOptions);
+              } catch (err) {
+                if (closed) throw err;
+                const note = `[mangosteen] ⚠️ ${profile.logName} 设置思考深度 ${desiredEffort} 失败 (${err instanceof Error ? err.message : String(err)})\n`;
+                options.onWarning?.(note);
+              }
+            }
+          }
+        }
+
+        if (effectiveModel || modelFallback) {
+          options.onEffectiveModel?.({
+            ...(effectiveModel ? { model: effectiveModel } : {}),
+            ...(modelFallback ? { fallback: true } : {}),
+          });
+        }
+
+        const protocolSetupMs = Math.max(0, Date.now() - setupStartedAt);
+        options.onProtocolSetupMs?.(protocolSetupMs);
+
+        options.onDisplayText?.(
+          `⚡ ${profile.displayName} 引擎已就绪${hotSessionHit ? " (热复用)" : ""} (model: ${effectiveModel || options.model || "default"}, session: ${sessionId})\n`,
+        );
+
+        turn.promptDispatched = true;
+        options.onPhase?.("awaiting_first_token");
+        const resolvedFallbackPrompt =
+          actuallyResumed === false && options.fallbackFreshPrompt
+            ? typeof options.fallbackFreshPrompt === "function"
+              ? options.fallbackFreshPrompt()
+              : options.fallbackFreshPrompt
+            : undefined;
+        let currentPromptText = resolvedFallbackPrompt ?? options.prompt;
+        let currentAttachments: readonly DriverInputAttachment[] | undefined =
+          actuallyResumed === false && options.fallbackInputAttachments
+            ? options.fallbackInputAttachments
+            : options.inputAttachments;
+
+        while (true) {
+          turn.roundUsage = undefined;
+          turn.promptActive = true;
+          let promptRes: Record<string, unknown> | null = null;
+          let promptErr: unknown = null;
+          try {
+            const promptBlocks = buildAcpPromptBlocks(currentPromptText, currentAttachments, supportsPromptImage);
+            currentAttachments = undefined;
+            promptRes = (await sendRequest("session/prompt", {
+              sessionId,
+              prompt: promptBlocks,
+            })) as Record<string, unknown> | null;
+          } catch (err) {
+            promptErr = err;
+          } finally {
+            turn.promptActive = false;
+          }
+
+          if (lineBuf.trim()) {
+            handleLine(lineBuf);
+            lineBuf = "";
+          }
+          flushBuffers(turn);
+
+          if (turn.steerCancelInFlight) {
+            const nowTs = Date.now();
+            for (const tool of turn.activeTools.values()) {
+              if (tool.ended) continue;
+              tool.ended = true;
+              options.onTraceEvent?.({
+                type: "tool.end",
+                turnIndex: Math.max(1, turn.turnIndex),
+                callId: tool.callId,
+                toolName: tool.toolName,
+                category: tool.category,
+                summary: tool.summary,
+                output: tool.answeredSynthetically && tool.syntheticAnswerSummary
+                  ? tool.syntheticAnswerSummary
+                  : "cancelled_for_steer",
+                ...(tool.answeredSynthetically ? {} : { isError: true }),
+                durationMs: Math.max(0, nowTs - tool.startedAt),
+                ...(tool.files.length > 0 ? { filesTouched: tool.files } : {}),
+                ...(tool.mgsCommand ? { mgsCommand: tool.mgsCommand } : {}),
+              });
+            }
+            turn.activeTools.clear();
+          }
+
+          const promptUsage =
+            promptRes?.usage && typeof promptRes.usage === "object"
+              ? normalizeAcpUsage(promptRes.usage as Record<string, unknown>)
+              : undefined;
+          const usageForRound = promptUsage ?? turn.roundUsage;
+          turn.accumulatedUsage = addAcpUsage(turn.accumulatedUsage, usageForRound);
+          const contextTokens = activeSession?.latestContextTokens ?? usageForRound?.inputTokens;
+          if (turn.turnOpen || usageForRound || contextTokens !== undefined) {
+            options.onTraceEvent?.({
+              type: "turn.end",
+              turnIndex: Math.max(1, turn.turnIndex),
+              ...(contextTokens !== undefined ? { contextTokens } : {}),
+              ...(usageForRound ? { usage: usageForRound } : {}),
+            });
+            turn.turnOpen = false;
+          }
+
+          const wasCancelledForSteer = turn.steerCancelInFlight;
+          const canContinueForSteer =
+            turn.pendingSteers.length > 0 &&
+            !turn.cancelled &&
+            !closed &&
+            (!promptErr || (wasCancelledForSteer && isSteerCancelError(promptErr)));
+
+          const currentRoundReply = turn.replyTracker.buildReply();
+
+          if (canContinueForSteer) {
+            const batch = turn.pendingSteers.splice(0);
+            turn.steerCancelInFlight = false;
+            turn.activeTools.clear();
+            if (currentRoundReply) {
+              if (wasCancelledForSteer) {
+                turn.lastInterruptedReply = currentRoundReply;
+              } else {
+                turn.completedRoundReplies.push(currentRoundReply);
+              }
+            }
+            turn.replyTracker.reset();
+            currentPromptText = batch.length === 1 ? batch[0]!.text : batch.map((item) => item.text).join("\n\n");
+            continue;
+          }
+
+          turn.steerCancelInFlight = false;
+          if (promptErr) {
+            throw promptErr;
+          }
+          if (currentRoundReply) {
+            turn.completedRoundReplies.push(currentRoundReply);
+          }
+          clearSyntheticTimers(turn);
+          invalidateAllSyntheticQuestions(turn, "server_resolved");
+          turn.runFinished = true;
+          break;
+        }
+
+        const finalReply = turn.completedRoundReplies.join("\n\n").trim() || turn.lastInterruptedReply;
+        if (finalReply) {
+          options.onReplyText?.(finalReply);
+        }
+        if (turn.accumulatedUsage) {
+          options.onUsage?.(turn.accumulatedUsage, Math.max(1, turn.turnIndex));
+        }
+
+        // Unbind turn immediately (0ms settlement; caller decides whether to pool or disposeAsync).
+        if (currentTurn === turn) currentTurn = null;
+        return {
+          exitCode: 0,
+          sessionId,
+          ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+          reusable: isReusable(),
+        };
+      } catch (err) {
+        flushBuffers(turn);
+        clearSyntheticTimers(turn);
+        invalidateAllSyntheticQuestions(turn, "run_cleanup");
+        tainted = true;
+        const errMsg = sanitizeOutput(err instanceof Error ? err.message : String(err), 1500).text;
+        if (!turn.cancelled) {
+          options.onTraceEvent?.({ type: "run.error", message: errMsg });
+          options.onDisplayText?.(`❌ ${errMsg}\n`);
+        }
+        if (currentTurn === turn) currentTurn = null;
+        return {
+          exitCode: 1,
+          sessionId: activeSession?.sessionId,
+          errorMessage: errMsg,
+          handshakeFailed: !turn.promptDispatched && !turn.cancelled,
+          ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+          reusable: false,
+        };
+      }
+    };
+
+    const steer = async (input: { text: string; steerId: string }): Promise<SteerResult> => {
+      if (closed || turn.cancelled || turn.runFinished || currentTurn !== turn) {
+        return { accepted: false, mode: "cancel_and_continue", reason: "not_running" };
+      }
+      const sid = activeSession?.sessionId;
+      if (!turn.promptDispatched || !sid) {
+        return { accepted: false, mode: "cancel_and_continue", reason: "initializing" };
+      }
+      if (!turn.promptActive && !turn.steerCancelInFlight) {
+        return { accepted: false, mode: "cancel_and_continue", reason: "turn_completed" };
+      }
+      clearSyntheticTimers(turn);
+      for (const [cid, superseded] of [...turn.activeSyntheticQuestions.entries()]) {
+        const tool = turn.activeTools.get(cid);
+        if (tool && !tool.ended) {
+          tool.answeredSynthetically = true;
+          tool.syntheticAnswerSummary = `已通过直接输入回复：${input.text.trim().slice(0, 200)}`;
+        }
+        invalidateSyntheticQuestion(turn, superseded.callId, "superseded_by_steer");
+      }
+      turn.pendingSteers.push({ steerId: input.steerId, text: input.text });
+      if (!turn.steerCancelInFlight && turn.promptActive) {
+        turn.steerCancelInFlight = true;
+        writeJsonLine({
+          jsonrpc: "2.0",
+          method: "session/cancel",
+          params: { sessionId: sid },
         });
       }
-
-      options.onDisplayText?.(
-        `⚡ ${profile.displayName} 引擎已就绪 (model: ${effectiveModel || options.model || "default"}, session: ${sessionId})\n`,
-      );
-
-      promptDispatched = true;
-      let currentPromptText =
-        actuallyResumed === false && options.fallbackFreshPrompt ? options.fallbackFreshPrompt : options.prompt;
-      let currentAttachments: readonly DriverInputAttachment[] | undefined =
-        actuallyResumed === false && options.fallbackInputAttachments
-          ? options.fallbackInputAttachments
-          : options.inputAttachments;
-
-      while (true) {
-        roundUsage = undefined;
-        promptActive = true;
-        let promptRes: Record<string, unknown> | null = null;
-        let promptErr: unknown = null;
-        try {
-          const promptBlocks = buildAcpPromptBlocks(currentPromptText, currentAttachments, supportsPromptImage);
-          currentAttachments = undefined;
-          promptRes = (await sendRequest("session/prompt", {
-            sessionId,
-            prompt: promptBlocks,
-          })) as Record<string, unknown> | null;
-        } catch (err) {
-          promptErr = err;
-        } finally {
-          promptActive = false;
-        }
-
-        if (lineBuf.trim()) {
-          handleLine(lineBuf);
-          lineBuf = "";
-        }
-        flushBuffers();
-
-        if (steerCancelInFlight) {
-          const nowTs = Date.now();
-          for (const tool of activeTools.values()) {
-            if (tool.ended) continue;
-            tool.ended = true;
-            options.onTraceEvent?.({
-              type: "tool.end",
-              turnIndex: Math.max(1, turnIndex),
-              callId: tool.callId,
-              toolName: tool.toolName,
-              category: tool.category,
-              summary: tool.summary,
-              output: tool.answeredSynthetically && tool.syntheticAnswerSummary
-                ? tool.syntheticAnswerSummary
-                : "cancelled_for_steer",
-              ...(tool.answeredSynthetically ? {} : { isError: true }),
-              durationMs: Math.max(0, nowTs - tool.startedAt),
-              ...(tool.files.length > 0 ? { filesTouched: tool.files } : {}),
-              ...(tool.mgsCommand ? { mgsCommand: tool.mgsCommand } : {}),
-            });
-          }
-          activeTools.clear();
-        }
-
-        const promptUsage =
-          promptRes?.usage && typeof promptRes.usage === "object"
-            ? normalizeAcpUsage(promptRes.usage as Record<string, unknown>)
-            : undefined;
-        const usageForRound = promptUsage ?? roundUsage;
-        accumulatedUsage = addAcpUsage(accumulatedUsage, usageForRound);
-        const contextTokens = latestContextTokens ?? usageForRound?.inputTokens;
-        if (turnOpen || usageForRound || contextTokens !== undefined) {
-          options.onTraceEvent?.({
-            type: "turn.end",
-            turnIndex: Math.max(1, turnIndex),
-            ...(contextTokens !== undefined ? { contextTokens } : {}),
-            ...(usageForRound ? { usage: usageForRound } : {}),
-          });
-          turnOpen = false;
-        }
-
-        const wasCancelledForSteer = steerCancelInFlight;
-        const canContinueForSteer =
-          pendingSteers.length > 0 &&
-          !cancelled &&
-          !closed &&
-          (!promptErr || (wasCancelledForSteer && isSteerCancelError(promptErr)));
-
-        const currentRoundReply = replyTracker.buildReply();
-
-        if (canContinueForSteer) {
-          const batch = pendingSteers.splice(0);
-          steerCancelInFlight = false;
-          activeTools.clear();
-          if (currentRoundReply) {
-            if (wasCancelledForSteer) {
-              lastInterruptedReply = currentRoundReply;
-            } else {
-              completedRoundReplies.push(currentRoundReply);
-            }
-          }
-          replyTracker.reset();
-          currentPromptText = batch.length === 1 ? batch[0]!.text : batch.map((item) => item.text).join("\n\n");
-          continue;
-        }
-
-        steerCancelInFlight = false;
-        if (promptErr) {
-          throw promptErr;
-        }
-        if (currentRoundReply) {
-          completedRoundReplies.push(currentRoundReply);
-        }
-        clearSyntheticTimers();
-        invalidateAllSyntheticQuestions("server_resolved");
-        runFinished = true;
-        break;
-      }
-
-      const finalReply = completedRoundReplies.join("\n\n").trim() || lastInterruptedReply;
-      if (finalReply) {
-        options.onReplyText?.(finalReply);
-      }
-      if (accumulatedUsage) {
-        options.onUsage?.(accumulatedUsage, Math.max(1, turnIndex));
-      }
-
-      await gracefulCloseChild();
       return {
-        exitCode: 0,
-        sessionId,
-        ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+        accepted: true,
+        mode: "cancel_and_continue",
+        turnIndex: Math.max(1, turn.turnIndex),
       };
-    } catch (err) {
-      flushBuffers();
-      const errMsg = sanitizeOutput(err instanceof Error ? err.message : String(err), 1500).text;
-      if (!cancelled) {
-        options.onTraceEvent?.({ type: "run.error", message: errMsg });
-        options.onDisplayText?.(`❌ ${errMsg}\n`);
-      }
-      cleanupChild();
-      return {
-        exitCode: 1,
-        sessionId,
-        errorMessage: errMsg,
-        handshakeFailed: !promptDispatched && !cancelled,
-        ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
-      };
-    }
-  };
+    };
 
-  const steer = async (input: { text: string; steerId: string }): Promise<SteerResult> => {
-    if (closed || cancelled || runFinished) {
-      return { accepted: false, mode: "cancel_and_continue", reason: "not_running" };
-    }
-    if (!promptDispatched || !sessionId) {
-      return { accepted: false, mode: "cancel_and_continue", reason: "initializing" };
-    }
-    if (!promptActive && !steerCancelInFlight) {
-      return { accepted: false, mode: "cancel_and_continue", reason: "turn_completed" };
-    }
-    clearSyntheticTimers();
-    for (const [cid, superseded] of [...activeSyntheticQuestions.entries()]) {
-      const tool = activeTools.get(cid);
-      if (tool && !tool.ended) {
-        tool.answeredSynthetically = true;
-        tool.syntheticAnswerSummary = `已通过直接输入回复：${input.text.trim().slice(0, 200)}`;
-      }
-      invalidateSyntheticQuestion(superseded.callId, "superseded_by_steer");
-    }
-    pendingSteers.push({ steerId: input.steerId, text: input.text });
-    if (!steerCancelInFlight && promptActive) {
-      steerCancelInFlight = true;
-      writeJsonLine({
-        jsonrpc: "2.0",
-        method: "session/cancel",
-        params: { sessionId },
-      });
-    }
     return {
-      accepted: true,
-      mode: "cancel_and_continue",
-      turnIndex: Math.max(1, turnIndex),
+      done: runProtocol(),
+      steer,
+      cancel: () => {
+        tainted = true;
+        clearSyntheticTimers(turn);
+        invalidateAllSyntheticQuestions(turn, "run_cleanup");
+        turn.cancelled = true;
+        turn.runFinished = true;
+        turn.promptActive = false;
+        turn.steerCancelInFlight = false;
+        turn.pendingSteers.length = 0;
+        if (activeSession?.sessionId) {
+          writeJsonLine({
+            jsonrpc: "2.0",
+            method: "session/cancel",
+            params: { sessionId: activeSession.sessionId },
+          });
+        }
+        rejectAllPending(new Error("cancelled"));
+      },
     };
   };
 
   return {
-    done: runProtocol(),
-    steer,
+    child,
+    profile,
+    get initialized() {
+      return initialized;
+    },
+    get activeSessionId() {
+      return activeSession?.sessionId;
+    },
+    isReusable,
+    markTainted: () => {
+      tainted = true;
+    },
+    executeTurn,
+    disposeAsync,
+  };
+}
+
+/**
+ * 一次性 ACP 驱动封装：执行单轮后立即结算（0ms），并在后台异步关闭子进程。
+ */
+export function driveAcpProcess(
+  child: ChildProcess,
+  options: AcpSessionOptions,
+  profile: AcpHarnessProfile,
+): AcpHandle {
+  const conn = createAcpClientConnection(child, profile);
+  const handle = conn.executeTurn(options);
+  const done = handle.done.then((result) => {
+    conn.disposeAsync(300);
+    return result;
+  });
+  return {
+    done,
+    steer: handle.steer,
     cancel: () => {
-      clearSyntheticTimers();
-      invalidateAllSyntheticQuestions("run_cleanup");
-      cancelled = true;
-      runFinished = true;
-      promptActive = false;
-      steerCancelInFlight = false;
-      pendingSteers.length = 0;
-      if (sessionId) {
-        writeJsonLine({
-          jsonrpc: "2.0",
-          method: "session/cancel",
-          params: { sessionId },
-        });
-      }
-      rejectAllPending(new Error("cancelled"));
+      handle.cancel();
+      conn.disposeAsync(0);
     },
   };
 }
 
-const ACP_CAPABILITIES: DriverCapabilities = {
+export const ACP_CAPABILITIES: DriverCapabilities = {
   steerMode: "cancel_and_continue",
   tokenStreaming: true,
   nativeResume: true,
@@ -1849,7 +2220,7 @@ export function createCustomAcpDriver(options: { hubDir?: string } = {}): Harnes
   };
 }
 
-function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOptions {
+export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOptions {
   return {
     cwd: options.cwd,
     prompt: options.prompt,
@@ -1868,6 +2239,8 @@ function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOptions {
     ...(options.osSandboxActive ? { osSandboxActive: true } : {}),
     ...(options.targetModelInfo ? { modelInfo: options.targetModelInfo } : {}),
     onActivity: options.onActivity,
+    ...(options.onPhase ? { onPhase: options.onPhase } : {}),
+    ...(options.onProtocolSetupMs ? { onProtocolSetupMs: options.onProtocolSetupMs } : {}),
     onSessionId: options.onSessionId,
     ...(options.onEffectiveModel ? { onEffectiveModel: options.onEffectiveModel } : {}),
     onDelta: options.onDelta,

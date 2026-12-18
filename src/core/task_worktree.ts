@@ -2040,7 +2040,12 @@ export async function cleanupTaskWorktree(
  */
 export async function recycleIdleCleanWorktrees(
   projectRoot: string,
-  opts: { activeTaskIds?: ReadonlySet<string>; now?: number; overrideIdleHours?: number } = {},
+  opts: {
+    activeTaskIds?: ReadonlySet<string>;
+    now?: number;
+    overrideIdleHours?: number;
+    onBeforeRecycleTask?: (taskId: string) => void;
+  } = {},
 ): Promise<string[]> {
   const base = canonicalRoot(projectRoot);
   const meta = readProjectMetaOrNull(base);
@@ -2058,6 +2063,7 @@ export async function recycleIdleCleanWorktrees(
     if (opts.activeTaskIds?.has(entry.id)) continue;
     if (now - entry.updatedAt < thresholdMs) continue;
     try {
+      opts.onBeforeRecycleTask?.(entry.id);
       const res = await cleanupTaskWorktree(base, entry.id, {
         force: false,
         deleteBranch: true,

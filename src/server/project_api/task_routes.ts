@@ -440,6 +440,7 @@ export async function handleTaskRoutes(
       taskId,
       "任务正在运行或执行回退中，请先停止或等待完成后再操作",
       async () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "rewind");
         const result = await rewindTaskToMessage(base, taskId, { messageId, mode });
         // Refresh living handoff archive immediately so next fresh_handoff matches the rewound state.
         const latestState = readTaskState(base, taskId);
@@ -484,6 +485,7 @@ export async function handleTaskRoutes(
       taskId,
       "任务正在运行或执行回退中，请先停止或等待完成后再撤销回退",
       async () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "rewind_undo");
         const undone = await undoTaskRewind(base, taskId, backupId);
         const insp = await inspectTaskWorktree(base, taskId, { syncIndex: true }).catch(() => null);
         try {
@@ -599,6 +601,7 @@ export async function handleTaskRoutes(
       }
     }
     await ctx.executor.cancelTaskRun(base, taskId);
+    ctx.executor.evictTaskWorkers(base, taskId, "task_close");
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     const cleanup = await cleanupTaskWorktree(base, taskId, {
       force: body.discardWorktree === true,
@@ -630,6 +633,7 @@ export async function handleTaskRoutes(
   if (method === "DELETE" && sub === "") {
     const force = url.searchParams.get("force") === "1";
     await ctx.executor.cancelTaskRun(base, taskId);
+    ctx.executor.evictTaskWorkers(base, taskId, "task_delete");
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     ctx.terminalManager?.closeByTask(base, taskId);
     const cleanup = await cleanupTaskWorktree(base, taskId, { force, deleteBranch: true });

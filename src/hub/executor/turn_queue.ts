@@ -124,6 +124,7 @@ export class TurnDispatcher {
       compactedUpToMessageId: compacted.compactedUpToMessageId,
       compactedFiles: compacted.compactedFiles,
     });
+    this.deps.supervisor.evictTaskWorkers(base, taskId, "compact");
     const modCount = compacted.compactedFiles.modified.length;
     const sysNote =
       modCount > 0

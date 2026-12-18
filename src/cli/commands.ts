@@ -393,12 +393,20 @@ export async function executeCliCommand(
       const port = resolveForegroundServePort(flags.get("port"));
       const handle = await startMangosteenServer({ root, port, hostname: host, hubMode });
       process.stdout.write(`Mangosteen ${hubMode ? "Hub" : "Server"} listening at ${handle.url}\n`);
-      const shutdown = () => {
+      let shuttingDown = false;
+      const shutdown = async () => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         handle.stop();
+        await handle.waitForShutdown?.();
         process.exit(0);
       };
-      process.once("SIGINT", shutdown);
-      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", () => {
+        void shutdown();
+      });
+      process.once("SIGTERM", () => {
+        void shutdown();
+      });
       await new Promise(() => {});
       return 0;
     }
@@ -673,12 +681,20 @@ export async function executeCliCommand(
             }
           },
         });
-        const shutdown = () => {
+        let shuttingDown = false;
+        const shutdown = async () => {
+          if (shuttingDown) return;
+          shuttingDown = true;
           handle.stop();
+          await handle.waitForShutdown?.();
           process.exit(0);
         };
-        process.once("SIGINT", shutdown);
-        process.once("SIGTERM", shutdown);
+        process.once("SIGINT", () => {
+          void shutdown();
+        });
+        process.once("SIGTERM", () => {
+          void shutdown();
+        });
         await new Promise(() => {});
         return 0;
       }
@@ -699,12 +715,20 @@ export async function executeCliCommand(
             }
           },
         });
-        const shutdown = () => {
+        let shuttingDown = false;
+        const shutdown = async () => {
+          if (shuttingDown) return;
+          shuttingDown = true;
           handle.stop();
+          await handle.waitForShutdown?.();
           process.exit(0);
         };
-        process.once("SIGINT", shutdown);
-        process.once("SIGTERM", shutdown);
+        process.once("SIGINT", () => {
+          void shutdown();
+        });
+        process.once("SIGTERM", () => {
+          void shutdown();
+        });
         await new Promise(() => {});
         return 0;
       }

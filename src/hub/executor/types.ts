@@ -21,6 +21,7 @@ import type {
 import type { RunDriverRegistry } from "../drivers/registry.ts";
 import type { RunDriverSession } from "../drivers/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../types.ts";
+import type { ProtocolWorkerPoolOptions } from "./worker_pool.ts";
 
 export interface LiveRunHandle {
   runId: string;
@@ -87,6 +88,7 @@ export interface HubExecutorOptions {
   /** Injectable CLI probe; defaults to the real discovery scan (used by tests and forced refreshes). */
   harnessProbe?: () => Promise<HarnessInfo[]>;
   driverRegistry?: RunDriverRegistry;
+  workerPoolOptions?: ProtocolWorkerPoolOptions;
   onBroadcast?: (event: Record<string, unknown>) => void;
 }
 
@@ -208,27 +210,72 @@ export function killProcessGroup(child: ChildProcess | undefined): void {
 }
 
 /**
+ * Safely checks whether a process group (`-pgid`) still has any live member.
+ */
+export function isProcessGroupAlive(pgid: number): boolean {
+  if (!Number.isSafeInteger(pgid) || pgid <= 1 || pgid === process.pid) return false;
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+/**
  * Safely verifies whether a persisted detached child PID is still an orphaned
- * process-group leader (not a reused arbitrary PID) before attempting termination.
+ * process-group leader (or has surviving orphaned descendants in its process group
+ * after the leader exited) before attempting termination.
  */
 export function terminateOrphanedProcessGroup(childPid: number): boolean {
   if (!Number.isSafeInteger(childPid) || childPid <= 1 || childPid === process.pid) return false;
   if (process.platform === "win32") return false;
+  let verifiedOrphan = false;
   try {
     const raw = execFileSync("ps", ["-o", "pgid=,ppid=", "-p", String(childPid)], {
       stdio: ["ignore", "pipe", "ignore"],
       encoding: "utf8",
     }).trim();
-    if (!raw) return false;
-    const parts = raw.split(/\s+/);
-    const pgid = Number(parts[0]);
-    const ppid = Number(parts[1]);
-    // Detached Hub children are process-group leaders (pgid === childPid) and get reparented to init (ppid === 1)
-    // once their parent Hub dies. Requiring both guards against killing unrelated reused PIDs.
-    if (pgid !== childPid || ppid !== 1) return false;
+    if (raw) {
+      const parts = raw.split(/\s+/);
+      const pgid = Number(parts[0]);
+      const ppid = Number(parts[1]);
+      // Detached Hub children are process-group leaders (pgid === childPid) and get reparented to init (ppid === 1)
+      // once their parent Hub dies. Requiring both guards against killing unrelated reused PIDs.
+      verifiedOrphan = pgid === childPid && ppid === 1;
+    }
   } catch {
-    return false;
+    // Leader may have already exited while descendants remain in process group `-childPid`.
   }
+
+  if (!verifiedOrphan && isProcessGroupAlive(childPid)) {
+    try {
+      const rawGroup = execFileSync("ps", ["-o", "pid=,ppid=", "-g", String(childPid)], {
+        stdio: ["ignore", "pipe", "ignore"],
+        encoding: "utf8",
+      }).trim();
+      if (rawGroup) {
+        const members = rawGroup
+          .split(/\r?\n/)
+          .map((line) => line.trim().split(/\s+/))
+          .filter((parts) => parts.length >= 2)
+          .map((parts) => ({ pid: Number(parts[0]), ppid: Number(parts[1]) }))
+          .filter((m) => Number.isSafeInteger(m.pid) && Number.isSafeInteger(m.ppid));
+        const memberPids = new Set(members.map((m) => m.pid));
+        const leaderAlive = memberPids.has(childPid);
+        const rootMembers = members.filter((m) => !memberPids.has(m.ppid));
+        if (!leaderAlive && rootMembers.length > 0 && rootMembers.every((m) => m.ppid === 1)) {
+          verifiedOrphan = true;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  if (!verifiedOrphan) return false;
+
   try {
     process.kill(-childPid, "SIGTERM");
   } catch {

@@ -353,39 +353,45 @@ export function ComposerDock({
           data-testid="queued-turns-bar"
           aria-label="待发队列"
         >
-          {queuedTurns.map((q) => (
-            <div
-              key={q.id}
-              className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-            >
-              <ListPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1 truncate text-foreground">{q.text}</span>
-              <div className="flex shrink-0 items-center gap-1">
-                {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    title="立即插话（Steer）"
-                    onClick={() => void handleSteerQueued(q.id)}
-                  >
-                    <CornerDownRight aria-hidden="true" className="size-3" />
-                    <span>插话</span>
-                  </Button>
+          {queuedTurns.map((q) => {
+            const isOptimistic = q.id.startsWith("opt-q-");
+            return (
+              <div
+                key={q.id}
+                data-testid={isOptimistic ? "queued-turn-optimistic" : undefined}
+                className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+              >
+                <ListPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate text-foreground">{q.text}</span>
+                {!isOptimistic && (
+                  <div className="flex shrink-0 items-center gap-1">
+                    {(!activeRunAction || activeRunAction === "turn" || activeRunAction === "plan") && (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        title="立即插话（Steer）"
+                        onClick={() => void handleSteerQueued(q.id)}
+                      >
+                        <CornerDownRight aria-hidden="true" className="size-3" />
+                        <span>插话</span>
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      aria-label="移除排队消息"
+                      title="移除"
+                      onClick={() => void handleRemoveQueued(q.id)}
+                    >
+                      <Trash2 aria-hidden="true" className="size-3" />
+                    </Button>
+                  </div>
                 )}
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  aria-label="移除排队消息"
-                  title="移除"
-                  onClick={() => void handleRemoveQueued(q.id)}
-                >
-                  <Trash2 aria-hidden="true" className="size-3" />
-                </Button>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

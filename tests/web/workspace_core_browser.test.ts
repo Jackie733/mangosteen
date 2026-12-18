@@ -252,6 +252,14 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         return imgBtn.getBoundingClientRect().bottom <= bubble.getBoundingClientRect().top;
       });
       expect(imageAboveMessage).toBe(true);
+      // Wait for Turn 2 (triggered by the optimistic image message above) to finish its WIP checkpoint
+      // before seeding untracked files into the worktree for Diff inspection.
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid^="msg-assistant-msg-"]').length >= 2 &&
+          !document.querySelector('[data-testid="live-run-stream"]'),
+        { timeout: 10_000 },
+      );
       const worktreePath = { cwd: editedWorktree };
       const longFile = path.join(editedWorktree, "zz docs", "中文 file.md");
       fs.writeFileSync(path.join(editedWorktree, "a-binary.dat"), Buffer.from([0, 1, 2]));

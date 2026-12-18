@@ -11,7 +11,7 @@ import {
   upsertTaskRun,
 } from "../../core/engine.ts";
 import { normalizePersistedQuestions } from "../../core/elicitation.ts";
-import { atomicWriteFile } from "../../core/fs.ts";
+import { atomicWriteFile, atomicWriteJson, readJsonStrict } from "../../core/fs.ts";
 import { isPureGitSyncAfterTurn, type GitSyncBaseline } from "../../core/git.ts";
 import {
   DEFAULT_PROJECT_AUTOMATION,
@@ -22,6 +22,7 @@ import {
   type OutputLanguage,
   type ProjectMetadata,
   type RunBillingMode,
+  type RunContextSnapshot,
   type RunFailureCategory,
   type RunHandoffMode,
   type TaskCheckResult,
@@ -54,6 +55,7 @@ export interface AttachCompletionInput {
   projectMeta: ProjectMetadata;
   target: ModelTarget;
   logPath: string;
+  contextPath?: string;
   dispatchSeq: number;
   bucketKey: string;
   canResume: boolean;
@@ -115,6 +117,7 @@ export class PostRunPipeline {
       projectMeta,
       target,
       logPath,
+      contextPath,
       dispatchSeq,
       bucketKey,
       canResume,
@@ -135,6 +138,12 @@ export class PostRunPipeline {
     const runId = handle.runId;
     const startedAt = handle.startedAt;
     const session = handle.session!;
+    let workerReleased = false;
+    const releaseWorkerOnce = (healthy: boolean, reason: string) => {
+      if (workerReleased) return;
+      workerReleased = true;
+      this.deps.supervisor.releaseWorkerForRun(runId, { healthy, reason });
+    };
 
     void session.done
       .then(async (driverResult) => {
@@ -239,6 +248,27 @@ export class PostRunPipeline {
           );
           const succeeded = baseSucceeded && !degradedEmptyReply;
           const status: AgentRunRecord["status"] = handle.cancelled ? "cancelled" : succeeded ? "succeeded" : "failed";
+
+          // Release warm worker back to pool (or destroy on error/cancel/rate-limit/overflow)
+          // BEFORE auto-check, auto-heal, or queued turn draining so the next turn can reuse it cleanly.
+          releaseWorkerOnce(
+            succeeded && driverResult.reusable !== false,
+            succeeded ? "turn_completed" : handle.cancelled ? "cancelled" : "run_failed",
+          );
+
+          if (contextPath) {
+            try {
+              const snap = readJsonStrict<RunContextSnapshot>(contextPath, 2 * 1024 * 1024);
+              const protocolSetupMs = launched.getProtocolSetupMs();
+              atomicWriteJson(contextPath, {
+                ...snap,
+                workerMode: launched.workerMode,
+                ...(protocolSetupMs !== undefined ? { protocolSetupMs } : {}),
+              } satisfies RunContextSnapshot);
+            } catch {
+              // Best-effort audit enrichment.
+            }
+          }
 
           handle.status = status;
           handle.endedAt = endedAt;
@@ -532,6 +562,7 @@ export class PostRunPipeline {
                 dispatchSeq,
                 afterCodeTreeHash,
                 afterHead,
+                afterBaseBranchHead: afterWorkspace?.currentBaseBranchHead ?? baseBranchHeadBefore ?? null,
                 action: opts.action,
                 outputLanguage,
               });
@@ -701,6 +732,7 @@ export class PostRunPipeline {
             return;
           }
         } finally {
+          releaseWorkerOnce(false, "pipeline_finally");
           this.deps.supervisor.evictRun(runId, taskKey);
           this.deps.supervisor.removePipelineBusy(taskKey, runId);
           this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
@@ -711,6 +743,7 @@ export class PostRunPipeline {
         clearInterval(watchdog);
         this.deps.elicitationBroker.clearRun(runId);
         handle.lockLease?.release();
+        releaseWorkerOnce(false, "pipeline_catch");
         const activeKey = `${base}::${opts.taskId}`;
         handle.status = "failed";
         handle.endedAt = Date.now();

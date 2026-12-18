@@ -341,8 +341,12 @@ export function buildTurnPromptWithMetrics(input: {
       );
     }
 
-    // 3b. Upstream base branch drift notice (concise State Diff; never interrupts mid-turn).
-    if (input.upstreamDrift && input.upstreamDrift.behindCommits > 0) {
+    // 3b. Upstream base branch drift notice (fifth-watermark deduplicated; injects once per base tip advance).
+    const baseTipAlreadySynced = Boolean(
+      input.upstreamDrift?.currentBaseBranchHead &&
+        cursor?.lastSyncedBaseBranchHead === input.upstreamDrift.currentBaseBranchHead,
+    );
+    if (input.upstreamDrift && input.upstreamDrift.behindCommits > 0 && !baseTipAlreadySynced) {
       const listed = input.upstreamDrift.changedFiles.slice(0, 12);
       const filePart =
         listed.length > 0
@@ -461,17 +465,9 @@ export function buildTurnPromptWithMetrics(input: {
     );
   }
 
-  // Dynamic user message at the tail.
+  // Dynamic user message at the tail (0-byte wrapper on unchanged native_resume).
   if (entries.length === 0) {
     return finalizePromptSections([makeSectionEntry("user_message", "当前用户消息", 8, input.userText)]);
-  }
-  if (
-    input.handoffMode === "native_resume" &&
-    !entries.some((e) => e.key === "mode_switch" || e.key === "language_reminder")
-  ) {
-    entries.push(
-      makeSectionEntry("language_reminder", "语言偏好提醒", 7, `[Language] ${languageDirective(effectiveOutputLanguage)}`),
-    );
   }
   entries.push(makeSectionEntry("user_message", "当前用户消息", 8, `### User Message\n${input.userText}`));
 
