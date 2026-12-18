@@ -633,7 +633,10 @@ export function GlobalSettingsModal() {
           </section>
 
           {/* Worktree Terminal Security */}
-          <section className="flex items-center justify-between gap-4 pt-3" data-testid="global-terminal-section">
+          <section
+            className={`flex items-center justify-between gap-4 ${hub?.hubMode ? "py-3" : "pt-3"}`}
+            data-testid="global-terminal-section"
+          >
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <TerminalSquare aria-hidden="true" className="size-3.5 text-muted-foreground" />
               <Label htmlFor="global-terminal-toggle" className="cursor-pointer font-medium text-foreground text-sm">

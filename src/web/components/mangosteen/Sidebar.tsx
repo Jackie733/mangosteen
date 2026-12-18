@@ -938,7 +938,7 @@ function SidebarProjectItem({
             data-testid={`new-task-btn-${key}`}
             aria-label={`在 ${proj.name} 新建任务`}
             title={proj.nodeOnline ? "新建任务" : "设备离线"}
-            className="size-6 text-muted-foreground hover:text-foreground"
+            className="size-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
             onClick={() => void handleOpenNewTask()}
           >
             <Plus aria-hidden="true" className="size-3.5" />
@@ -1057,21 +1057,19 @@ function SidebarNodeGroup({
           ) : (
             <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-75" />
           )}
-          <span className="relative flex shrink-0 items-center justify-center">
-            {node.isLocal ? (
-              <Laptop aria-hidden="true" className="size-3.5 opacity-80" />
-            ) : (
-              <Server aria-hidden="true" className="size-3.5 opacity-80" />
-            )}
-            <span
-              aria-hidden="true"
-              className={cn(
-                "absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar",
-                node.online ? "bg-success" : "bg-muted-foreground/50",
-              )}
-            />
-          </span>
+          {node.isLocal ? (
+            <Laptop aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
+          ) : (
+            <Server aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
+          )}
           <span className="truncate">{node.name}</span>
+          <span
+            aria-hidden="true"
+            className={cn(
+              "size-1.5 shrink-0 rounded-full",
+              node.online ? "bg-success" : "bg-muted-foreground/50",
+            )}
+          />
           {node.isLocal && (
             <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-normal leading-none text-muted-foreground">
               本机
