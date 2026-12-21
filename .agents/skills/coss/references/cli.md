@@ -69,21 +69,12 @@ npx shadcn@latest info --json
 
 If these are unsupported in the environment, use fallback sources below.
 
-## Discovery Fallback Matrix
+## Discovery Fallback Sources
 
-### Inside the coss repo (preferred)
-
-- `apps/ui/registry/registry-particles.ts`
-  - `https://github.com/cosscom/ui/blob/main/apps/ui/registry/registry-particles.ts`
-- `apps/ui/registry.json`
-  - `https://github.com/cosscom/ui/blob/main/apps/ui/registry.json`
-- `apps/ui/content/docs/components/*.mdx`
-  - `https://github.com/cosscom/ui/tree/main/apps/ui/content/docs/components`
-
-### Outside the coss repo
-
+- coss docs map: `https://coss.com/ui/llms.txt`
 - coss particles catalog: `https://coss.com/ui/particles`
 - coss docs catalog: `https://coss.com/ui/`
+- Upstream component docs: `https://github.com/cosscom/ui/tree/main/apps/ui/content/docs/components`
 
 ## Manual Install Path
 

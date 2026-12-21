@@ -22,12 +22,12 @@ Use this skill to:
 
 ## Source of truth
 
-- coss components docs: `apps/ui/content/docs/components/*.mdx`
+- Local primitives already installed in this repo: `src/web/components/ui/` (inspect these first — local customizations take precedence over upstream defaults)
+- Local reference guides: `./references/primitives/<name>.md` and `./references/rules/*.md`
+- Upstream coss docs & particles (when introducing a new primitive or pattern):
+  - `https://coss.com/ui/llms.txt`
+  - `https://coss.com/ui/particles`
   - `https://github.com/cosscom/ui/tree/main/apps/ui/content/docs/components`
-- coss particle examples: `apps/ui/registry/default/particles/p-*.tsx`
-  - `https://github.com/cosscom/ui/tree/main/apps/ui/registry/default/particles`
-- coss particles catalog: `https://coss.com/ui/particles`
-- docs map for agents: `https://coss.com/ui/llms.txt`
 
 ## Out of scope
 
@@ -71,12 +71,10 @@ All 55 primitives have dedicated reference guides at `./references/primitives/<n
 
 ## Usage workflow
 
-1. Identify user intent (single primitive, composed flow, form flow, overlay flow, feedback flow).
-2. Consult `references/component-registry.md` to identify candidate primitives.
-3. Select primitives from coss docs first; avoid custom fallback unless needed.
-4. Check at least one particle example for practical composition patterns. Particle files live at `apps/ui/registry/default/particles/p-<name>-<N>.tsx` (e.g. `p-dialog-1.tsx`).
-5. Write minimal code using documented imports/props.
-6. Self-check accessibility and composition invariants.
+1. Check existing primitives in `src/web/components/ui/` first and reuse local exports and conventions.
+2. When introducing an unfamiliar primitive or complex overlay/form composition, consult `./references/component-registry.md` and the relevant `./references/primitives/<name>.md` guide.
+3. Consult upstream particles (`https://coss.com/ui/particles`) only when you need a non-trivial reference pattern—not for routine edits to existing components.
+4. Keep changes minimal, accessible, and consistent with the surrounding codebase.
 
 ## Installation reference
 
