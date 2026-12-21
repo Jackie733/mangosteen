@@ -1,5 +1,5 @@
-import { Fragment, useEffect, useId, useState } from "react";
-import { RotateCcw, Wrench, X } from "lucide-react";
+import { useEffect, useId, useState } from "react";
+import { ChevronDown, ChevronRight, FileCode2, RotateCcw, Wrench, X } from "lucide-react";
 import type { ReviewFinding, ReviewFindingDisposition } from "../../../core/types.ts";
 import { classifyMarkdownHref } from "../../lib/markdownLinks.ts";
 import { cn } from "../../lib/utils.ts";
@@ -58,41 +58,58 @@ function FindingTitleRow({
   return <div className="text-sm">{content}</div>;
 }
 
+function hasFindingSupplementary(finding: ReviewFinding): boolean {
+  return Boolean(
+    finding.detail?.trim() ||
+      finding.suggestion?.trim() ||
+      (finding.files && finding.files.length > 0),
+  );
+}
+
 function FindingSupplementary({ finding }: { finding: ReviewFinding }) {
   const openFileLink = useFileLinkHandler();
   const detail = finding.detail?.trim() ?? "";
   const suggestion = finding.suggestion?.trim() ?? "";
   return (
     <>
-      {detail && <p className="mt-1 leading-relaxed text-muted-foreground">{detail}</p>}
+      {detail && <p className="mt-1.5 text-xs leading-relaxed text-foreground/80">{detail}</p>}
       {suggestion && suggestion !== detail && (
-        <p className="mt-1 leading-relaxed text-foreground/85">建议：{suggestion}</p>
+        <div className="mt-2 border-s-2 border-border ps-2.5 text-xs leading-relaxed text-muted-foreground">
+          <span className="font-medium text-foreground/85">建议：</span>
+          <span>{suggestion}</span>
+        </div>
       )}
       {finding.files && finding.files.length > 0 && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-xs text-muted-foreground">
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {finding.files.map((rawFile, idx) => {
             const classified = openFileLink ? classifyMarkdownHref(rawFile) : null;
+            if (classified?.kind === "file" && openFileLink) {
+              return (
+                <button
+                  key={`${rawFile}-${idx}`}
+                  type="button"
+                  data-file-link={classified.path}
+                  title={`在右侧边栏查看 ${rawFile}`}
+                  className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-background/85 px-2 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground transition-colors hover:border-border hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    openFileLink(classified);
+                  }}
+                >
+                  <FileCode2 aria-hidden="true" className="size-3 shrink-0 opacity-70" />
+                  <span className="truncate">{rawFile}</span>
+                </button>
+              );
+            }
             return (
-              <Fragment key={`${rawFile}-${idx}`}>
-                {idx > 0 && <span aria-hidden="true">·</span>}
-                {classified?.kind === "file" && openFileLink ? (
-                  <button
-                    type="button"
-                    data-file-link={classified.path}
-                    title={`在右侧边栏查看 ${rawFile}`}
-                    className="console-link text-left font-mono text-xs"
-                    onClick={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      openFileLink(classified);
-                    }}
-                  >
-                    {rawFile}
-                  </button>
-                ) : (
-                  <span>{rawFile}</span>
-                )}
-              </Fragment>
+              <span
+                key={`${rawFile}-${idx}`}
+                className="inline-flex max-w-full items-center gap-1 rounded-md border border-border/60 bg-background/60 px-2 py-0.5 font-mono text-[11px] leading-4 text-muted-foreground"
+              >
+                <FileCode2 aria-hidden="true" className="size-3 shrink-0 opacity-60" />
+                <span className="truncate">{rawFile}</span>
+              </span>
             );
           })}
         </div>
@@ -126,13 +143,15 @@ export function ReviewFindingsList({
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(
     () => defaultSelectedFindingIndices(findings),
   );
+  const [expandedWaivedIndices, setExpandedWaivedIndices] = useState<Set<number>>(() => new Set());
   const [submittingKey, setSubmittingKey] = useState<string | null>(null);
 
   useEffect(() => {
     setSelectedIndices(defaultSelectedFindingIndices(findings));
+    setExpandedWaivedIndices(new Set());
   }, [messageId, findings.length]);
 
-  // Drop waived findings from current selection without disturbing other manual checkboxes.
+  // Drop waived findings from current selection and collapse restored findings without disturbing other state.
   useEffect(() => {
     setSelectedIndices((prev) => {
       let changed = false;
@@ -146,7 +165,29 @@ export function ReviewFindingsList({
       }
       return changed ? next : prev;
     });
+    setExpandedWaivedIndices((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const idx of prev) {
+        if (findings[idx]?.disposition === "waived") {
+          next.add(idx);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, [findings]);
+
+  const toggleWaivedDetail = (idx: number) => {
+    setExpandedWaivedIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
 
   if (findings.length === 0) return null;
 
@@ -184,17 +225,43 @@ export function ReviewFindingsList({
   if (!isMulti) {
     const f = findings[0]!;
     const isWaived = f.disposition === "waived";
+    const hasDetails = hasFindingSupplementary(f);
+    const isWaivedExpanded = isWaived && expandedWaivedIndices.has(0);
     return (
       <div
-        className="mt-3 border-t border-border pt-3"
+        className={cn(
+          "border-t border-border/80 px-4 transition-colors",
+          isWaived ? "py-2.5" : "bg-background/55 py-3",
+        )}
         data-testid={`review-findings-${messageId}`}
       >
-        <div className="flex items-start justify-between gap-3 text-xs">
-          <div className={cn("min-w-0 flex-1 transition-opacity", isWaived && "opacity-60")}>
+        <div
+          className="flex items-start justify-between gap-3 text-xs"
+          data-waived={isWaived ? "true" : "false"}
+        >
+          <div className={cn("min-w-0 flex-1 transition-opacity", isWaived && "opacity-65")}>
             <FindingTitleRow finding={f} waived={isWaived} />
-            <FindingSupplementary finding={f} />
+            {(!isWaived || isWaivedExpanded) && <FindingSupplementary finding={f} />}
           </div>
           <div className="flex shrink-0 items-center gap-1">
+            {isWaived && hasDetails && (
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                aria-expanded={isWaivedExpanded}
+                title={isWaivedExpanded ? "收起已忽略项详情" : "展开查看已忽略项详情"}
+                data-testid={`review-waive-toggle-${messageId}-0`}
+                onClick={() => toggleWaivedDetail(0)}
+              >
+                {isWaivedExpanded ? (
+                  <ChevronDown aria-hidden="true" className="size-3" />
+                ) : (
+                  <ChevronRight aria-hidden="true" className="size-3" />
+                )}
+                <span>{isWaivedExpanded ? "收起" : "详情"}</span>
+              </Button>
+            )}
             {onUpdateFindingDisposition && (
               <Button
                 type="button"
@@ -265,10 +332,10 @@ export function ReviewFindingsList({
 
   return (
     <div
-      className="mt-3 flex flex-col gap-3 border-t border-border pt-3"
+      className="flex flex-col border-t border-border/80"
       data-testid={`review-findings-${messageId}`}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-background/45 px-4 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground select-none">
             <Checkbox
@@ -279,7 +346,7 @@ export function ReviewFindingsList({
               data-testid={`review-select-all-${messageId}`}
               onCheckedChange={(checked) => toggleAll(checked === true)}
             />
-            <span>
+            <span className="tabular-nums">
               已选 {selectedCount}/{openIndices.length} 项
               {waivedCount > 0 ? ` · 已忽略 ${waivedCount} 项` : ""}
             </span>
@@ -309,20 +376,26 @@ export function ReviewFindingsList({
       </div>
 
       {/* Flat hairline-divided finding rows (no nested cards inside reviewer surface) */}
-      <div className="divide-y divide-border">
+      <div className="divide-y divide-border/80">
         {findings.map((f, idx) => {
           const isWaived = f.disposition === "waived";
           const isSelected = !isWaived && selectedIndices.has(idx);
+          const hasDetails = hasFindingSupplementary(f);
+          const isWaivedExpanded = isWaived && expandedWaivedIndices.has(idx);
           const checkboxId = `${idPrefix}-finding-${idx}`;
           const itemKey = `item-${idx}`;
           const waiveKey = `waive-${idx}`;
           return (
             <div
               key={`${f.id}-${idx}`}
-              className="flex items-start justify-between gap-3 py-3 text-xs first:pt-1 last:pb-0"
+              className={cn(
+                "group/finding flex items-start justify-between gap-3 px-4 text-xs transition-colors",
+                isWaived ? "py-2.5" : "py-3",
+                isSelected && "bg-background/70",
+              )}
               data-waived={isWaived ? "true" : "false"}
             >
-              <div className="flex min-w-0 flex-1 items-start gap-2">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <Checkbox
                   id={checkboxId}
                   checked={isSelected}
@@ -331,12 +404,36 @@ export function ReviewFindingsList({
                   data-testid={`review-finding-checkbox-${messageId}-${idx}`}
                   onCheckedChange={(checked) => toggleOne(idx, checked === true)}
                 />
-                <div className={cn("min-w-0 flex-1 transition-opacity", (isWaived || !isSelected) && "opacity-60")}>
+                <div className={cn("min-w-0 flex-1 transition-opacity", isWaived && "opacity-65")}>
                   <FindingTitleRow finding={f} htmlFor={checkboxId} waived={isWaived} />
-                  <FindingSupplementary finding={f} />
+                  {(!isWaived || isWaivedExpanded) && <FindingSupplementary finding={f} />}
                 </div>
               </div>
-              <div className="flex shrink-0 items-center gap-1">
+              <div
+                className={cn(
+                  "flex shrink-0 items-center gap-0.5 transition-opacity",
+                  !isWaived &&
+                    "opacity-75 group-hover/finding:opacity-100 group-focus-within/finding:opacity-100 [@media(hover:none)]:opacity-100",
+                )}
+              >
+                {isWaived && hasDetails && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    aria-expanded={isWaivedExpanded}
+                    title={isWaivedExpanded ? "收起已忽略项详情" : "展开查看已忽略项详情"}
+                    data-testid={`review-waive-toggle-${messageId}-${idx}`}
+                    onClick={() => toggleWaivedDetail(idx)}
+                  >
+                    {isWaivedExpanded ? (
+                      <ChevronDown aria-hidden="true" className="size-3" />
+                    ) : (
+                      <ChevronRight aria-hidden="true" className="size-3" />
+                    )}
+                    <span>{isWaivedExpanded ? "收起" : "详情"}</span>
+                  </Button>
+                )}
                 {onUpdateFindingDisposition && (
                   <Button
                     type="button"
@@ -348,6 +445,7 @@ export function ReviewFindingsList({
                     data-testid={`review-waive-item-${messageId}-${idx}`}
                     onClick={() => void handleToggleDisposition(f, idx)}
                   >
+                    {isWaived && <RotateCcw aria-hidden="true" className="size-3" />}
                     <span>{isWaived ? "恢复" : "忽略"}</span>
                   </Button>
                 )}
@@ -362,7 +460,7 @@ export function ReviewFindingsList({
                     data-testid={`review-fix-item-${messageId}-${idx}`}
                     onClick={() => void handleDispatch([f], itemKey)}
                   >
-                    <span>修复此项</span>
+                    <span>修复</span>
                   </Button>
                 )}
               </div>

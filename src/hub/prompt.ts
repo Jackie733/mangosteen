@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
 import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
 import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
+import { stripReviewVerdictPrefix } from "../core/review_report.ts";
 import { loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskPlanPath } from "../core/task_store.ts";
 import {
@@ -1182,20 +1183,23 @@ export function buildReviewPromptWithMetrics(input: {
       9,
       [
         "### Output Format",
-        "Provide a concise review in Markdown, followed by a fenced `mangosteen-review` JSON block:",
+        "The UI renders `summary`, `findings`, and `verificationNote` directly from the `mangosteen-review` JSON block as an interactive checklist.",
+        "- Do NOT repeat individual findings (titles, explanations, suggestions, or file lists) in Markdown prose.",
+        "- Output a single fenced `mangosteen-review` JSON block (add brief Markdown before it ONLY if there is cross-cutting context not captured in the JSON fields):",
         "```mangosteen-review",
         JSON.stringify(
           {
             verdict: "pass | concern | block",
-            summary: "One-line conclusion",
+            summary: "One concise sentence summarizing the conclusion (do not prefix with 'Verdict:' or '结论 block')",
+            verificationNote: "Optional 1-line note on commands and checks verified, unverified scope, and workspace cleanliness",
             findings: [
               {
                 id: "F-1",
                 severity: "high | medium | low",
                 title: "Short issue title",
-                detail: "Why it matters",
+                detail: "Concrete failure path and why it matters",
                 files: ["path/to/file.ts"],
-                suggestion: "How to fix",
+                suggestion: "Minimal, practical fix",
               },
             ],
           },
@@ -1229,6 +1233,7 @@ export function parseReviewReportFromReply(input: {
   let verdict: ReviewVerdict = "concern";
   let parsedStructuredVerdict = false;
   let summary = "";
+  let verificationNote: string | undefined;
   let findings: ReviewFinding[] | undefined;
   let verifiedChecks: ReviewVerifiedCheck[] | undefined;
 
@@ -1240,29 +1245,41 @@ export function parseReviewReportFromReply(input: {
         parsedStructuredVerdict = true;
       }
       if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-        summary = sanitizeOutput(parsed.summary.trim(), 2000).text;
+        summary = sanitizeOutput(stripReviewVerdictPrefix(parsed.summary.trim()), 2000).text;
+      }
+      if (typeof parsed.verificationNote === "string" && parsed.verificationNote.trim()) {
+        verificationNote = sanitizeOutput(parsed.verificationNote.trim(), 1500).text;
       }
       if (Array.isArray(parsed.findings)) {
         findings = parsed.findings
           .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
           .slice(0, 32)
-          .map((item, idx) => ({
-            id: typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 32) : `F-${idx + 1}`,
-            severity:
-              item.severity === "high" || item.severity === "medium" || item.severity === "low"
-                ? item.severity
-                : "medium",
-            title: sanitizeOutput(String(item.title ?? "Review finding"), 300).text,
-            ...(typeof item.detail === "string" && item.detail.trim()
-              ? { detail: sanitizeOutput(item.detail.trim(), 2000).text }
-              : {}),
-            ...(Array.isArray(item.files)
-              ? { files: item.files.filter((f): f is string => typeof f === "string").slice(0, 12) }
-              : {}),
-            ...(typeof item.suggestion === "string" && item.suggestion.trim()
-              ? { suggestion: sanitizeOutput(item.suggestion.trim(), 1500).text }
-              : {}),
-          }));
+          .map((item, idx) => {
+            const rawId =
+              typeof item.id === "string" ? sanitizeOutput(item.id.trim(), 32).text.trim() : "";
+            const sanitizedFiles = Array.isArray(item.files)
+              ? item.files
+                  .filter((f): f is string => typeof f === "string")
+                  .map((f) => sanitizeOutput(f.trim(), 300).text.trim())
+                  .filter(Boolean)
+                  .slice(0, 12)
+              : [];
+            return {
+              id: rawId || `F-${idx + 1}`,
+              severity:
+                item.severity === "high" || item.severity === "medium" || item.severity === "low"
+                  ? item.severity
+                  : "medium",
+              title: sanitizeOutput(String(item.title ?? "Review finding"), 300).text,
+              ...(typeof item.detail === "string" && item.detail.trim()
+                ? { detail: sanitizeOutput(item.detail.trim(), 2000).text }
+                : {}),
+              ...(sanitizedFiles.length > 0 ? { files: sanitizedFiles } : {}),
+              ...(typeof item.suggestion === "string" && item.suggestion.trim()
+                ? { suggestion: sanitizeOutput(item.suggestion.trim(), 1500).text }
+                : {}),
+            };
+          });
       }
       if (Array.isArray(parsed.verifiedChecks)) {
         verifiedChecks = parsed.verifiedChecks
@@ -1283,7 +1300,11 @@ export function parseReviewReportFromReply(input: {
     }
   }
 
-  const markdown = raw.replace(blockRe, "").trim() || raw || "已完成代码审查。";
+  const strippedMarkdown = raw.replace(blockRe, "").trim();
+  const rawMarkdown = parsedStructuredVerdict
+    ? strippedMarkdown
+    : strippedMarkdown || raw || "已完成代码审查。";
+  const markdown = sanitizeOutput(rawMarkdown, 240 * 1024).text;
   if (!parsedStructuredVerdict) {
     const explicitVerdictMatch = /^\s*(?:[-*]\s*)?(?:\*\*)?(?:verdict|结论)(?:\*\*)?\s*[:：]\s*(?:\*\*)?(pass|concern|block)(?:\*\*)?\b/im.exec(
       markdown,
@@ -1297,7 +1318,7 @@ export function parseReviewReportFromReply(input: {
   }
   if (!summary) {
     const firstLine = markdown.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "已完成代码审查";
-    const cleanedFirstLine = sanitizeOutput(firstLine.replace(/^#+\s*/, "").trim(), 400).text;
+    const cleanedFirstLine = sanitizeOutput(stripReviewVerdictPrefix(firstLine.replace(/^#+\s*/, "").trim()), 400).text;
     summary = parsedStructuredVerdict
       ? cleanedFirstLine
       : sanitizeOutput(`审查结果未按结构化格式返回，请人工查看正文：${cleanedFirstLine}`, 400).text;
@@ -1312,6 +1333,7 @@ export function parseReviewReportFromReply(input: {
     verdict,
     summary,
     markdown,
+    ...(verificationNote ? { verificationNote } : {}),
     ...(findings && findings.length > 0 ? { findings } : {}),
     ...(verifiedChecks && verifiedChecks.length > 0 ? { verifiedChecks } : {}),
     reviewedCodeTreeHash: input.reviewedCodeTreeHash,

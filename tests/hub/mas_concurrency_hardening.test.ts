@@ -502,6 +502,64 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
       reviewedCodeTreeHash: "hash-1",
     });
     expect(explicit.verdict).toBe("pass");
+
+    // JSON-only reply with verificationNote and verdict-prefixed summary strips redundant prefix & leaves markdown empty.
+    const jsonOnly = parseReviewReportFromReply({
+      replyText: [
+        "```mangosteen-review",
+        JSON.stringify({
+          verdict: "block",
+          summary: "结论 block。存在权限绕过风险。",
+          verificationNote: "bun run typecheck 通过，工作树无修改。",
+          findings: [
+            {
+              id: "F-1",
+              severity: "high",
+              title: "鉴权缺失",
+              detail: "未校验用户权限",
+              suggestion: "补充鉴权校验",
+              files: ["src/auth.ts"],
+            },
+          ],
+        }),
+        "```",
+      ].join("\n"),
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      reviewedCodeTreeHash: "hash-1",
+    });
+    expect(jsonOnly.verdict).toBe("block");
+    expect(jsonOnly.summary).toBe("存在权限绕过风险。");
+    expect(jsonOnly.verificationNote).toBe("bun run typecheck 通过，工作树无修改。");
+    expect(jsonOnly.markdown).toBe("");
+    expect(jsonOnly.findings?.length).toBe(1);
+
+    // Control characters and oversized values in finding.id / finding.files are sanitized & bounded.
+    const dirtyFiles = parseReviewReportFromReply({
+      replyText: [
+        "```mangosteen-review",
+        JSON.stringify({
+          verdict: "concern",
+          summary: "路径包含控制字符",
+          findings: [
+            {
+              id: "F-\u00071",
+              severity: "medium",
+              title: "路径异常",
+              files: [`src/\u0000bad\u001b[31m.ts`, `a/${"x".repeat(500)}.ts`],
+            },
+          ],
+        }),
+        "```",
+      ].join("\n"),
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-6.2-sol",
+      reviewedCodeTreeHash: "hash-1",
+    });
+    expect(dirtyFiles.findings?.[0]?.id).toBe("F- 1");
+    expect(dirtyFiles.findings?.[0]?.files?.[0]).toBe("src/ bad.ts");
+    expect((dirtyFiles.findings?.[0]?.files?.[1]?.length ?? 0)).toBeLessThanOrEqual(300);
+    expect(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(dirtyFiles.findings?.[0]?.files?.join("") ?? "")).toBe(false);
   });
 
   test("classifyCheckInfraFailure identifies EADDRINUSE port collisions to avoid blind autoHeal loops", () => {

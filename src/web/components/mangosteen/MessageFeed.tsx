@@ -9,7 +9,6 @@ import {
   Copy,
   FileCode2,
   RotateCcw,
-  ShieldAlert,
   Square,
   Undo2,
   Wrench,
@@ -72,7 +71,7 @@ import {
 } from "./ExecutionSteps.tsx";
 import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
-import { ReviewFindingsList } from "./ReviewFindingsList.tsx";
+import { ReviewCard } from "./ReviewCard.tsx";
 
 function CopyMessageButton({
   text,
@@ -1123,74 +1122,17 @@ export function MessageFeed({
           }
 
           if (msg.role === "reviewer" && msg.reviewReport) {
-            const rev = msg.reviewReport;
-            const toneClass =
-              rev.verdict === "block"
-                ? "before:bg-destructive"
-                : rev.verdict === "concern"
-                  ? "before:bg-warning"
-                  : "before:bg-success";
             return (
-              <section
+              <ReviewCard
                 key={msg.id}
-                data-testid={`msg-reviewer-${msg.id}`}
-                className={cn(
-                  "group/msg relative flex flex-col gap-3 overflow-hidden rounded-xl border border-border bg-surface p-4 before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-0.5",
-                  toneClass,
-                )}
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs">
-                    <ShieldAlert aria-hidden="true" className="size-4 text-foreground" />
-                    <span className="font-semibold text-foreground">代码审查</span>
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {rev.reviewerHarness}/{rev.reviewerModel}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Badge
-                      size="sm"
-                      variant={rev.verdict === "block" ? "error" : rev.verdict === "concern" ? "warning" : "success"}
-                    >
-                      {rev.verdict === "block"
-                        ? "建议修复"
-                        : rev.verdict === "concern"
-                          ? "关注点"
-                          : "通过"}
-                    </Badge>
-                    <CopyMessageButton
-                      text={msg.text}
-                      testId={`msg-copy-${msg.id}`}
-                      label="复制审查报告"
-                    />
-                  </div>
-                </div>
-
-                <div className="min-w-0">
-                  {msg.stepsSummary && (
-                    <ExecutionSteps
-                      projectId={projectId}
-                      taskId={taskId}
-                      runId={msg.runId}
-                      summary={msg.stepsSummary}
-                      defaultExpanded={!hasVisibleLiveOrSettled && msgIndex === lastTurnMsgIndex}
-                    />
-                  )}
-
-                  <MarkdownContent content={msg.text} />
-
-                  {rev.findings && rev.findings.length > 0 && (
-                    <ReviewFindingsList
-                      messageId={msg.id}
-                      reviewId={rev.id}
-                      findings={rev.findings}
-                      disabled={taskClosed}
-                      onAskFixFindings={onAskFixFindings}
-                      onUpdateFindingDisposition={onUpdateFindingDisposition}
-                    />
-                  )}
-                </div>
-              </section>
+                projectId={projectId}
+                taskId={taskId}
+                msg={msg}
+                report={msg.reviewReport}
+                taskClosed={taskClosed}
+                onAskFixFindings={onAskFixFindings}
+                onUpdateFindingDisposition={onUpdateFindingDisposition}
+              />
             );
           }
 

@@ -518,8 +518,9 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       reviewerHarness: "codex",
       reviewerModel: "gpt-5.4",
       verdict: "block" as const,
-      summary: "发现 3 处需要处理的问题",
+      summary: "结论 block。发现 3 处需要处理的问题",
       markdown: "审查发现以下问题，请按优先级修复。",
+      verificationNote: "bun test 与 typecheck 均通过，工作树无修改。",
       findings: [
         {
           id: "F-1",
@@ -626,6 +627,21 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
 
       await page.waitForSelector(batchBtnSel);
 
+      // Summary strips redundant "结论 block。" prefix, raw markdown is collapsed by default, and verificationNote renders cleanly.
+      const cardTextBeforeExpand = await page.$eval(
+        `[data-testid="msg-reviewer-${reviewMsg.id}"]`,
+        (el: Element) => el.textContent ?? "",
+      );
+      expect(cardTextBeforeExpand).toContain("发现 3 处需要处理的问题");
+      expect(cardTextBeforeExpand).not.toContain("结论 block。");
+      expect(cardTextBeforeExpand).not.toContain("审查发现以下问题，请按优先级修复。");
+      const verificationNoteText = await page.$eval(
+        `[data-testid="review-verification-note-${reviewMsg.id}"]`,
+        (el: Element) => el.textContent ?? "",
+      );
+      expect(verificationNoteText).toContain("bun test 与 typecheck 均通过，工作树无修改。");
+      expect(await page.$(`[data-testid="review-raw-markdown-trigger-${reviewMsg.id}"]`)).not.toBeNull();
+
       // Default: only high-severity finding (F-1) is pre-selected; medium/low default unchecked.
       const initialBtnText = await page.$eval(batchBtnSel, (el: Element) => el.textContent?.trim() ?? "");
       expect(initialBtnText).toContain("让主程修复所选 (1)");
@@ -688,14 +704,37 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         (el: Element) => el.textContent ?? "",
       );
       expect(summaryAfterWaive).toContain("已忽略 1 项");
+      // Waiving collapses detail & suggestion for that row to reduce visual noise,
+      // while still allowing read-only expansion via the detail toggle.
+      expect(summaryAfterWaive).not.toContain("Promise rejection 未处理");
+      const item1WaiveToggleSel = `[data-testid="review-waive-toggle-${reviewMsg.id}-1"]`;
+      await page.waitForSelector(item1WaiveToggleSel);
+      await page.click(item1WaiveToggleSel);
+      await page.waitForFunction(
+        (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("Promise rejection 未处理"),
+        { timeout: 5_000 },
+        `[data-testid="review-findings-${reviewMsg.id}"]`,
+      );
+      // Toggle back to collapsed before restoring.
+      await page.click(item1WaiveToggleSel);
+      await page.waitForFunction(
+        (sel: string) => !(document.querySelector(sel)?.textContent ?? "").includes("Promise rejection 未处理"),
+        { timeout: 5_000 },
+        `[data-testid="review-findings-${reviewMsg.id}"]`,
+      );
 
-      // Restore F-2 -> open count returns to 3.
+      // Restore F-2 -> open count returns to 3 and detail reappears.
       await page.click(item1WaiveSel);
       await page.waitForFunction(
         (sel: string) => (document.querySelector(sel)?.textContent ?? "").includes("忽略"),
         { timeout: 5_000 },
         item1WaiveSel,
       );
+      const summaryAfterRestore = await page.$eval(
+        `[data-testid="review-findings-${reviewMsg.id}"]`,
+        (el: Element) => el.textContent ?? "",
+      );
+      expect(summaryAfterRestore).toContain("Promise rejection 未处理");
 
       // Clicking select-all from indeterminate selects all 3 open findings, then unchecking all disables batch button.
       await page.$eval(selectAllSel, (el: Element) => el.scrollIntoView({ block: "center", behavior: "instant" }));
@@ -1047,7 +1086,11 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
         { timeout: 10_000 },
       );
 
-      // 2. Click bare [plan.md](plan.md) in reviewer message -> opens Plan tab without opening any new browser tab.
+      // 2. Expand collapsed raw report in reviewer card, then click bare [plan.md](plan.md) -> opens Plan tab without opening any new browser tab.
+      const rawTriggerSel = `[data-testid="review-raw-markdown-trigger-${reviewMsg.id}"]`;
+      await page.waitForSelector(rawTriggerSel, { timeout: 10_000 });
+      await page.click(rawTriggerSel);
+      await page.waitForSelector('[data-testid="message-feed"] a[data-file-link="plan.md"]', { timeout: 10_000 });
       await page.evaluate(() => {
         const link = document.querySelector<HTMLElement>(
           '[data-testid="message-feed"] a[data-file-link="plan.md"]',

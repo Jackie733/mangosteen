@@ -31,6 +31,7 @@ import {
   type TaskDiffResponse,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
+import { formatReviewReportMarkdown } from "../../core/review_report.ts";
 import type {
   AgentRunRecord,
   AttachmentMeta,
@@ -4013,12 +4014,12 @@ export function createChannelController(deps: ChannelControllerDeps) {
       }
     }
 
+    const reviewReport = isReview ? (message?.reviewReport ?? state.latestReview) : undefined;
     const rawBody = status === "cancelled" ? "⏹ 运行已停止"
       : status === "failed" ? `❌ 运行失败${run.errorSummary ? `：${run.errorSummary.slice(0, 300)}` : ""}\n请在 MGS 查看详情`
-      : message?.text.trim() || "本轮运行已完成";
+      : message?.text.trim() || (isReview && reviewReport ? formatReviewReportMarkdown(reviewReport) : "本轮运行已完成");
     const body = status === "succeeded" ? sanitizeMarkdownForFeishu(rawBody, codeRoot) : rawBody;
     const images = status === "succeeded" ? await uploadResultImages(ws, taskId, message) : [];
-    const reviewReport = isReview ? (message?.reviewReport ?? state.latestReview) : undefined;
     const isGeneral = isGeneralWorkspace(ws);
     const hasChanges = Boolean(!isGeneral && (run.codeChanged || state.worktree.enabled && state.latestChecks));
 

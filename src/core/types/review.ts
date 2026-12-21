@@ -41,6 +41,8 @@ export interface ReviewReport {
   verdict: ReviewVerdict;
   summary: string;
   markdown: string;
+  /** Optional concise note on verification commands run, unverified scope, and workspace cleanliness. */
+  verificationNote?: string;
   findings?: ReviewFinding[];
   verifiedChecks?: ReviewVerifiedCheck[];
   reviewedCodeTreeHash: string | null;

@@ -13,6 +13,7 @@ import {
 import { normalizePersistedQuestions } from "../../core/elicitation.ts";
 import { atomicWriteFile, atomicWriteJson, readJsonStrict } from "../../core/fs.ts";
 import { isPureGitSyncAfterTurn, type GitSyncBaseline } from "../../core/git.ts";
+import { formatReviewReportMarkdown } from "../../core/review_report.ts";
 import {
   MAX_RUN_LOG_BYTES,
   type AgentRunRecord,
@@ -455,7 +456,7 @@ export class PostRunPipeline {
             await recordTaskReview(base, opts.taskId, report);
             const { message } = await appendTaskMessage(base, opts.taskId, {
               role: "reviewer",
-              text: report.markdown,
+              text: sanitizeOutput(formatReviewReportMarkdown(report), 256 * 1024).text,
               runId,
               harness: target.harness,
               model: target.model,

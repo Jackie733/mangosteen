@@ -75,6 +75,7 @@ export function validateReviewReport(raw: unknown): ReviewReport {
     !(REVIEW_VERDICTS as readonly string[]).includes(String(raw.verdict)) ||
     !isSafeText(raw.summary, 4000) ||
     !isSafeText(raw.markdown, 256 * 1024, true) ||
+    (raw.verificationNote !== undefined && !isSafeText(raw.verificationNote, 2000, true)) ||
     (raw.reviewedCodeTreeHash !== null &&
       raw.reviewedCodeTreeHash !== undefined &&
       !isSafeText(raw.reviewedCodeTreeHash, 128)) ||
