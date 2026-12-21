@@ -46,6 +46,7 @@ import type {
   TaskState,
 } from "../../core/types.ts";
 import type { HubExecutor } from "../executor.ts";
+import { orchestratePromoteGeneralTask } from "../promote.ts";
 import type {
   ChannelCardActionResult,
   ChannelCardPayload,
@@ -57,6 +58,7 @@ import type {
   PlanCardPayload,
   ProgressCardPayload,
   ProjectsCardPayload,
+  PromoteCardPayload,
   ResultCardImage,
   StatusCardPayload,
   TasksCardPayload,
@@ -389,6 +391,41 @@ export function createChannelController(deps: ChannelControllerDeps) {
       await closeTaskCore(ws.root, taskId);
       return { closed: true, worktreeCleaned: cleanup.cleaned };
     },
+    async promoteGeneralTask(sourceWs, sourceTaskId, targetWs, opts = {}) {
+      const result = await orchestratePromoteGeneralTask(
+        {
+          sourceRoot: sourceWs.root,
+          sourceTaskId,
+          targetProjectId: targetWs.id,
+          title: opts.title,
+          closeSource: opts.closeSource,
+        },
+        {
+          executor,
+          resolveLocalProject: (projectId) => {
+            if (projectId === targetWs.id) {
+              return { id: targetWs.id, name: targetWs.name, root: targetWs.root };
+            }
+            const found = deps.projects().find((p) => p.id === projectId);
+            return found ? { id: found.id, name: found.name, root: found.root } : undefined;
+          },
+        },
+      );
+      return {
+        projectId: result.projectId,
+        projectName: result.projectName,
+        targetRoot: result.targetRoot,
+        ...(result.nodeId ? { nodeId: result.nodeId } : {}),
+        taskId: result.taskId,
+        taskTitle: result.taskTitle,
+        copiedPlan: result.copiedPlan,
+        copiedAttachmentsCount: result.copiedAttachmentsCount,
+        hasSummary: result.hasSummary,
+        sourceClosed: result.sourceClosed,
+        ...(result.sourceCloseSkippedReason ? { sourceCloseSkippedReason: result.sourceCloseSkippedReason } : {}),
+        ...(result.sourceUpdateError ? { sourceUpdateError: result.sourceUpdateError } : {}),
+      };
+    },
     async readAttachment(ws, taskId, attachment) {
       try {
         return serveTaskAttachment(ws.root, taskId, attachment.id).bytes;
@@ -409,6 +446,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
   const latestSuggestedDelivery = new Map<string, { subject: string; prBody: string }>();
   /** Latest submitted commit message per task when local merge fails so switching to PR preserves user edits. */
   const failedDeliverCommitMessages = new Map<string, string>();
+  /** In-flight promotion guard keyed by source general task id to prevent duplicate project tasks on rapid clicks. */
+  const inFlightPromotes = new Set<string>();
 
   function resolveHasOriginRemote(diff: { hasOriginRemote?: boolean; remoteProvider?: string | null } | null | undefined): boolean {
     if (!diff) return false;
@@ -613,6 +652,191 @@ export function createChannelController(deps: ChannelControllerDeps) {
         ws.name.toLowerCase() === lower ||
         workspaceLabel(ws).toLowerCase() === lower,
     );
+  }
+
+  function resolveTargetProjectForPromote(token: string): ChannelWorkspace | undefined {
+    const matched = resolveProject(token);
+    if (matched) return matched;
+    if (/^\d+$/.test(token) && store.state.projectList.length === 0) {
+      return deps.projects()[Number(token) - 1];
+    }
+    return undefined;
+  }
+
+  function countUniqueTaskAttachments(state: TaskState): number {
+    const ids = new Set<string>();
+    for (const att of state.attachments) ids.add(att.id);
+    for (const msg of state.messages) {
+      for (const att of msg.attachments ?? []) ids.add(att.id);
+    }
+    return ids.size;
+  }
+
+  async function buildPromoteView(
+    ref: TaskRef,
+    opts: { closeSource?: boolean } = {},
+  ): Promise<{ text: string; card: PromoteCardPayload }> {
+    const ws = workspaceOfRef(ref);
+    if (!ws || !isGeneralWorkspace(ws)) {
+      throw new MangosteenError("invalid_input", "仅支持将通用会话转入项目");
+    }
+    const state = await readTaskStrict(ref);
+    if (!state) throw new MangosteenError("not_found", "找不到该通用会话");
+
+    const planMd = await backend.readTaskPlan?.(ws, ref.taskId).catch(() => null);
+    const hasPlan = Boolean(planMd?.trim());
+    const hasDiscussion = state.messages.length > 0 || Boolean(state.compactedSummary?.trim());
+    const attachmentCount = countUniqueTaskAttachments(state);
+    const carrySummary = [
+      hasPlan ? "方案文档 plan.md" : null,
+      hasDiscussion ? "讨论交接摘要" : null,
+      attachmentCount > 0 ? `${attachmentCount} 个附件` : null,
+    ].filter((item): item is string => Boolean(item));
+
+    let sourceCloseNote: string | undefined;
+    let closeSource = opts.closeSource !== false;
+    const isRunning =
+      Boolean(deps.executor.isTaskBusy?.(ref.root, ref.taskId)) || Boolean((await summaryOf(ref))?.isRunning);
+    if (state.status === "closed") {
+      sourceCloseNote = "原通用会话已关闭，本次转入不会修改其状态。";
+      closeSource = false;
+    } else if (isRunning) {
+      sourceCloseNote = "原通用会话正在运行，转入后将保持打开。";
+      closeSource = false;
+    } else if (state.queuedTurns.length > 0) {
+      sourceCloseNote = "原通用会话有排队中的消息，转入后将保持打开。";
+      closeSource = false;
+    }
+
+    const projects = deps.projects().map((p, i) => ({
+      index: i + 1,
+      id: p.id,
+      name: workspaceLabel(p),
+      online: p.online !== false,
+    }));
+    const previousPromotions = (state.promotedTo ?? []).map((item) => ({
+      projectId: item.projectId,
+      projectName: item.projectName,
+      taskId: item.taskId,
+      taskTitle: item.taskTitle,
+    }));
+    const openUrl = taskOpenUrl(ws, ref.taskId);
+    const card: PromoteCardPayload = {
+      type: "promote",
+      sourceProjectId: ws.id,
+      sourceTaskId: ref.taskId,
+      workspaceName: workspaceLabel(ws),
+      title: state.title,
+      index: taskIndexOf(ref),
+      phase: "select",
+      closeSource,
+      ...(sourceCloseNote ? { sourceCloseNote } : {}),
+      ...(carrySummary.length > 0 ? { carrySummary } : {}),
+      ...(previousPromotions.length > 0 ? { previousPromotions } : {}),
+      projects,
+      ...(openUrl ? { openUrl } : {}),
+    };
+    const projectLines =
+      projects.length === 0
+        ? "当前没有可转入的项目，请先在 MGS 中添加项目。"
+        : projects.map((p) => `- ${p.name}（${p.id}）${p.online ? "" : " [离线]"}`).join("\n");
+    const text = [
+      `${header(ref, state)} · 转入项目`,
+      carrySummary.length > 0 ? `将携带：${carrySummary.join(" · ")}` : null,
+      projectLines,
+      projects.length > 0 ? "\n用法：/promote 项目名称 [首条指令]" : null,
+    ]
+      .filter(Boolean)
+      .join("\n");
+    return { text, card };
+  }
+
+  async function runPromoteToTarget(
+    sourceRef: TaskRef,
+    sourceWs: ChannelWorkspace,
+    sourceState: TaskState,
+    targetWs: ChannelWorkspace,
+    opts: { closeSource: boolean; dispatchedPrompt?: boolean },
+  ): Promise<{
+    targetRef: TaskRef;
+    message: ChannelOutboundMessage;
+    targetTitle: string;
+    projectName: string;
+  }> {
+    if (!backend.promoteGeneralTask) {
+      throw new MangosteenError("invalid_input", "当前后端不支持将通用会话转入项目");
+    }
+    const wasAlreadyClosed = sourceState.status === "closed";
+    const res = await backend.promoteGeneralTask(sourceWs, sourceRef.taskId, targetWs, {
+      closeSource: opts.closeSource,
+    });
+    const targetRef = makeRef(targetWs, res.taskId);
+    focus(targetRef, res.taskTitle);
+    if (normalizeTaskRefNodeId(sourceWs.nodeId) === "local") {
+      deps.onTaskUpdated({ root: sourceRef.root, id: sourceRef.taskId });
+    }
+    if (normalizeTaskRefNodeId(targetWs.nodeId) === "local") {
+      deps.onTaskUpdated({ root: res.targetRoot, id: res.taskId, projectUpdated: true });
+    }
+
+    const carryParts = [
+      res.copiedPlan ? "方案文档 `plan.md`" : null,
+      res.hasSummary ? "讨论交接摘要" : null,
+      res.copiedAttachmentsCount > 0 ? `${res.copiedAttachmentsCount} 个附件` : null,
+    ].filter(Boolean);
+    const sourceLine = res.sourceUpdateError
+      ? `⚠️ 原通用会话未能自动更新/关闭（${res.sourceUpdateError}），可稍后手动关闭。`
+      : res.sourceCloseSkippedReason === "running"
+        ? "原通用会话仍在运行，已保持打开。"
+        : res.sourceCloseSkippedReason === "queued_turns"
+          ? "原通用会话存在排队中的消息，已保持打开。"
+          : res.sourceCloseSkippedReason === "size_limit"
+            ? "原通用会话记录接近容量上限，已保留原样。"
+            : res.sourceClosed && !wasAlreadyClosed
+              ? "原通用会话已自动归档关闭。"
+              : wasAlreadyClosed
+                ? "原通用会话保持已关闭状态。"
+                : "原通用会话已保持打开。";
+    const nextLine = opts.dispatchedPrompt
+      ? "已自动切换为当前任务，并开始执行你附带的指令。"
+      : "已自动切换为当前任务，直接发送消息即可基于前序讨论开始工作。";
+    const statusLines = [
+      `✅ 已转入项目 **${res.projectName}** 的新任务「${res.taskTitle}」。`,
+      carryParts.length > 0 ? `**已携带内容**：${carryParts.join(" · ")}` : null,
+      `<font color='grey'>${sourceLine}</font>`,
+      `<font color='grey'>${nextLine}</font>`,
+    ].filter(Boolean);
+    const openUrl = taskOpenUrl(targetWs, res.taskId);
+    const card: PromoteCardPayload = {
+      type: "promote",
+      sourceProjectId: sourceWs.id,
+      sourceTaskId: sourceRef.taskId,
+      workspaceName: workspaceLabel(sourceWs),
+      title: sourceState.title,
+      index: taskIndexOf(sourceRef),
+      phase: "succeeded",
+      closeSource: opts.closeSource,
+      projects: [],
+      targetProjectId: targetWs.id,
+      targetProjectName: res.projectName,
+      targetTaskId: res.taskId,
+      targetTaskTitle: res.taskTitle,
+      targetHasPlan: res.copiedPlan,
+      statusMessage: statusLines.join("\n"),
+      ...(openUrl ? { openUrl } : {}),
+    };
+    const plainLines = [
+      `[${res.projectName}] ${res.taskTitle}`,
+      `已从通用会话「${sourceState.title}」转入项目${carryParts.length > 0 ? `（${carryParts.join(" · ").replace(/`/g, "")}）` : ""}。`,
+      sourceLine,
+      nextLine,
+    ];
+    return {
+      targetRef,
+      message: { text: plainLines.join("\n"), card },
+      targetTitle: res.taskTitle,
+      projectName: res.projectName,
+    };
   }
 
   async function pendingElicitationsForTask(ref: TaskRef): Promise<PendingElicitationItem[]> {
@@ -2107,6 +2331,55 @@ export function createChannelController(deps: ChannelControllerDeps) {
       }
       case "projects":
         return reply(buildProjectsView());
+      case "promote": {
+        if (hasUnresolvedQuote) return reply(unresolvedQuoteMsg);
+        const ref = quoted ?? current;
+        if (!ref) {
+          return reply("当前没有进行中的任务。请先在通用会话中发消息，或引用某条通用会话消息再发送 /promote。");
+        }
+        const ws = workspaceOfRef(ref);
+        if (!ws || !isGeneralWorkspace(ws)) {
+          return reply(`当前任务已属于项目「${ws ? workspaceLabel(ws) : ref.root}」，无需转入。`, ref);
+        }
+        const state = await readTask(ref);
+        if (!state) return reply("找不到该通用会话。");
+        if (!intent.target) {
+          return reply(await buildPromoteView(ref), ref);
+        }
+        const targetWs = resolveTargetProjectForPromote(intent.target);
+        if (!targetWs) {
+          return reply(`找不到项目「${intent.target}」。发送 /promote 打开项目选择卡片，或发送 /projects 查看项目列表。`, ref);
+        }
+        if (isGeneralWorkspace(targetWs)) {
+          return reply("不能转入通用会话，请选择具体的代码项目。", ref);
+        }
+        if (targetWs.online === false) return reply(offlineMessage(targetWs), ref);
+        if (inFlightPromotes.has(ref.taskId)) {
+          return reply("该通用会话正在转入项目中，请稍候。", ref);
+        }
+        const hasInitialTurn = Boolean(intent.prompt || msg.resources?.length);
+        inFlightPromotes.add(ref.taskId);
+        try {
+          const { targetRef, message } = await runPromoteToTarget(ref, ws, state, targetWs, {
+            closeSource: true,
+            dispatchedPrompt: hasInitialTurn,
+          });
+          await reply(message, targetRef);
+          if (hasInitialTurn) {
+            await dispatch(targetRef, intent.prompt, id, {
+              mode: "auto",
+              slot: "lead",
+              ...(msg.resources?.length ? { resources: msg.resources } : {}),
+            });
+          }
+          return;
+        } catch (err) {
+          const msgText = err instanceof MangosteenError ? err.message : "转入项目失败，请在 MGS 查看详情";
+          return reply(`${header(ref, state)}\n❌ ${msgText}`, ref);
+        } finally {
+          inFlightPromotes.delete(ref.taskId);
+        }
+      }
       case "tasks":
         return reply(await buildTasksView());
       case "model": {
@@ -3328,6 +3601,163 @@ export function createChannelController(deps: ChannelControllerDeps) {
             deletions: 0,
             commitMessage: state.title,
             statusMessage: "⏹ 已取消交付，任务与 Worktree 保持原状。",
+          },
+        };
+      }
+      case "open_promote": {
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        if (!ref || !ws || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
+        if (!isGeneralWorkspace(ws)) return { toast: { type: "warning", content: "仅支持将通用会话转入项目" } };
+        if (str("inplace") === "1") {
+          const view = await buildPromoteView(ref);
+          return { toast: { type: "info", content: "请选择目标项目" }, card: view.card };
+        }
+        void buildPromoteView(ref)
+          .then((view) => send(view, `promote:${ref.taskId}:${Date.now()}`, ref, "info"))
+          .catch((err) => {
+            const msg = err instanceof MangosteenError ? err.message : "打开转入项目卡片失败";
+            void send(`${header(ref)}\n${msg}`, `promote-err:${ref.taskId}:${Date.now()}`, ref, "info").catch(() => {});
+          });
+        return { toast: { type: "info", content: "正在打开转入项目卡片…" } };
+      }
+      case "toggle_promote_close": {
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        if (!ref || !ws || !(await readTask(ref))) return { toast: { type: "error", content: "找不到该任务" } };
+        if (!isGeneralWorkspace(ws)) return { toast: { type: "warning", content: "仅支持将通用会话转入项目" } };
+        const closeSource = str("closeSource") === "true";
+        const view = await buildPromoteView(ref, { closeSource });
+        return {
+          toast: {
+            type: "info",
+            content: view.card.closeSource ? "已设为转入后归档原会话" : "已设为保持原会话打开",
+          },
+          card: view.card,
+        };
+      }
+      case "promote_to_project":
+      case "promote_to_project_form": {
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const sourceWs = ref ? workspaceOfRef(ref) : undefined;
+        const sourceState = ref ? await readTask(ref) : null;
+        if (!ref || !sourceWs || !sourceState) return { toast: { type: "error", content: "找不到该通用会话" } };
+        if (!isGeneralWorkspace(sourceWs)) return { toast: { type: "warning", content: "仅支持将通用会话转入项目" } };
+        const targetProjectId = action === "promote_to_project_form" ? formStr("targetProjectId") : str("targetProjectId");
+        if (!targetProjectId) {
+          return { toast: { type: "warning", content: "请先选择要转入的目标项目" } };
+        }
+        const targetWs = workspaceById(targetProjectId);
+        if (!targetWs || isGeneralWorkspace(targetWs)) {
+          return {
+            toast: { type: "error", content: "目标项目不存在或已移除" },
+            card: (await buildPromoteView(ref, { closeSource: str("closeSource") !== "false" })).card,
+          };
+        }
+        if (targetWs.online === false) {
+          return {
+            toast: { type: "warning", content: offlineMessage(targetWs) },
+            card: (await buildPromoteView(ref, { closeSource: str("closeSource") !== "false" })).card,
+          };
+        }
+        if (!backend.promoteGeneralTask) {
+          return { toast: { type: "error", content: "当前后端不支持将通用会话转入项目" } };
+        }
+        if (inFlightPromotes.has(ref.taskId)) {
+          return { toast: { type: "info", content: "正在转入项目中，请稍候…" } };
+        }
+        const closeSource = str("closeSource") !== "false";
+        const targetLabel = workspaceLabel(targetWs);
+        inFlightPromotes.add(ref.taskId);
+        const submittingCard: PromoteCardPayload = {
+          type: "promote",
+          sourceProjectId: sourceWs.id,
+          sourceTaskId: ref.taskId,
+          workspaceName: workspaceLabel(sourceWs),
+          title: sourceState.title,
+          index: taskIndexOf(ref),
+          phase: "submitting",
+          closeSource,
+          projects: [],
+          targetProjectId: targetWs.id,
+          targetProjectName: targetLabel,
+          statusMessage: `⏳ 正在转入项目 **${targetLabel}** 并迁移方案、讨论摘要与附件…`,
+        };
+
+        void (async () => {
+          try {
+            const { targetRef, message } = await runPromoteToTarget(ref, sourceWs, sourceState, targetWs, {
+              closeSource,
+            });
+            await patchOrSend(
+              ctx.messageId,
+              message,
+              `promote-ok:${ref.taskId}:${Date.now()}`,
+              targetRef,
+              "info",
+            );
+            if (ctx.messageId && !stopped) {
+              store.recordMessage(ctx.messageId, {
+                root: targetRef.root,
+                taskId: targetRef.taskId,
+                ...(targetRef.nodeId && targetRef.nodeId !== "local" ? { nodeId: targetRef.nodeId } : {}),
+                kind: "info",
+              });
+              store.save();
+            }
+          } catch (err) {
+            const errMsg = err instanceof MangosteenError ? err.message : "转入项目失败，请在 MGS 查看详情";
+            const openUrl = taskOpenUrl(sourceWs, ref.taskId);
+            const failedCard: PromoteCardPayload = {
+              type: "promote",
+              sourceProjectId: sourceWs.id,
+              sourceTaskId: ref.taskId,
+              workspaceName: workspaceLabel(sourceWs),
+              title: sourceState.title,
+              index: taskIndexOf(ref),
+              phase: "failed",
+              closeSource,
+              projects: [],
+              targetProjectId: targetWs.id,
+              targetProjectName: targetLabel,
+              statusMessage: `❌ 转入项目「${targetLabel}」失败：${errMsg}`,
+              ...(openUrl ? { openUrl } : {}),
+            };
+            await patchOrSend(
+              ctx.messageId,
+              { text: `${header(ref, sourceState)}\n❌ 转入项目「${targetLabel}」失败：${errMsg}`, card: failedCard },
+              `promote-fail:${ref.taskId}:${Date.now()}`,
+              ref,
+              "info",
+            );
+          } finally {
+            inFlightPromotes.delete(ref.taskId);
+          }
+        })();
+
+        return {
+          toast: { type: "info", content: `正在转入「${targetLabel}」…` },
+          card: submittingCard,
+        };
+      }
+      case "promote_cancel": {
+        const ref = await resolveTask(str("taskId"), str("projectId") || undefined);
+        const ws = ref ? workspaceOfRef(ref) : undefined;
+        const state = ref ? await readTask(ref) : null;
+        if (!ref || !ws || !state) return { toast: { type: "info", content: "已取消转入" } };
+        return {
+          toast: { type: "info", content: "已取消转入" },
+          card: {
+            type: "promote",
+            sourceProjectId: ws.id,
+            sourceTaskId: ref.taskId,
+            workspaceName: workspaceLabel(ws),
+            title: state.title,
+            index: taskIndexOf(ref),
+            phase: "cancelled",
+            closeSource: true,
+            projects: [],
+            statusMessage: "⏹ 已取消转入，通用会话保持不变。",
           },
         };
       }

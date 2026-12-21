@@ -27,6 +27,7 @@ export type ChannelIntent =
   | { type: "go"; text: string }
   | { type: "auto" }
   | { type: "close"; target: string | null; force?: boolean }
+  | { type: "promote"; target: string | null; prompt: string }
   | { type: "agent_slash"; command: CoreAgentSlashCommand; text: string }
   | { type: "unknown_command"; command: string; args: string; rawText: string }
   | { type: "text"; text: string };
@@ -50,6 +51,7 @@ export const CHANNEL_HELP = [
   "/stop [编号] · 停止运行",
   "/model [review] [编号|名称|auto] · 查看或切换主程 / 审查模型",
   "/projects · 项目列表（可点按钮选定新建任务的项目）",
+  "/promote [项目] [首条指令] · 将当前通用会话转入项目（不填项目则弹出选择卡片）",
   "",
   "规划与工程指令：/plan [需求|show] · /go [补充]（批准方案并实施）· /auto（退出 Plan）· /review · /check · /compact · /<技能名>",
 ].join("\n");
@@ -134,6 +136,13 @@ export function parseChannelText(input: string): ChannelIntent {
       const target = tokens.find((tok) => !/^(--force|-f|force|强制)$/i.test(tok)) ?? null;
       return { type: "close", target, ...(force ? { force: true } : {}) };
     }
+    case "promote":
+    case "to":
+      return {
+        type: "promote",
+        target: optionalTarget,
+        prompt: optionalTarget ? dropFirstToken(args) : "",
+      };
     case "review":
     case "check":
     case "compact":
