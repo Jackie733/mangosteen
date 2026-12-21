@@ -46,6 +46,8 @@ export {
   getTask,
   createTask,
   updateTaskMeta,
+  isTaskAutoTitleEligible,
+  applyHarnessTaskTitle,
   resolvePasteBlocksFromHints,
   appendTaskMessage,
   removeTaskMessage,

@@ -25,6 +25,7 @@ import {
   TASK_INTERACTION_MODES,
   TASK_STATUSES,
   TASK_TIERS,
+  TASK_TITLE_SOURCES,
   type QueuedTurn,
   type SlashCommandKind,
   type TaskChecksSnapshot,
@@ -347,6 +348,12 @@ export function validateTaskState(raw: unknown): TaskState {
     !isSafeInt(raw.updatedAt, 0)
   ) {
     throw new MangosteenError("corrupt_record", "task.json 字段损坏或缺失");
+  }
+  if (
+    raw.titleSource !== undefined &&
+    !(TASK_TITLE_SOURCES as readonly string[]).includes(String(raw.titleSource))
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json titleSource 字段损坏");
   }
   if (
     raw.worktree.branchMode !== undefined &&

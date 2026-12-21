@@ -62,6 +62,7 @@ function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOpti
     externalSandboxActive: options.osSandboxActive === true && options.permissionPolicy !== "active_review",
     onActivity: options.onActivity,
     onSessionId: options.onSessionId,
+    ...(options.onSessionTitle ? { onSessionTitle: options.onSessionTitle } : {}),
     onDelta: options.onDelta,
     onTraceEvent: options.onTraceEvent,
     ...(options.onContextUsage ? { onContextUsage: options.onContextUsage } : {}),

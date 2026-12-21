@@ -44,7 +44,6 @@ import {
   type TaskState,
   type TaskSummary,
 } from "../../core/types.ts";
-import { deriveTitleFromPrompt } from "../../core/validate.ts";
 import type { HubExecutor } from "../executor.ts";
 import { getVisibleModelsForHarness, isHarnessDisabled } from "../model_visibility.ts";
 import type { NodeTunnelServer } from "../nodes/node_tunnel_server.ts";
@@ -324,7 +323,6 @@ export function createHubChannelBackend(options: {
         "POST",
         `/api/tasks?${remoteProjectQuery(ws)}`,
         {
-          title: deriveTitleFromPrompt(input.initialPrompt),
           ...(input.mode ? { mode: input.mode } : {}),
           useWorktree: input.useWorktree,
         },

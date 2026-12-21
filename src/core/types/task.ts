@@ -7,6 +7,9 @@ import type { AttachmentMeta, SCHEMA_VERSION } from "./shared.ts";
 export const TASK_STATUSES = ["open", "closed"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
+export const TASK_TITLE_SOURCES = ["default", "derived", "harness", "user"] as const;
+export type TaskTitleSource = (typeof TASK_TITLE_SOURCES)[number];
+
 export const TASK_INTERACTION_MODES = ["auto", "plan"] as const;
 export type TaskInteractionMode = (typeof TASK_INTERACTION_MODES)[number];
 
@@ -235,6 +238,8 @@ export interface TaskState {
   schemaVersion: typeof SCHEMA_VERSION;
   id: string;
   title: string;
+  /** Origin of `title` so harness-native auto-titles never overwrite user edits. */
+  titleSource?: TaskTitleSource;
   status: TaskStatus;
   pinned?: boolean;
   revision: number;

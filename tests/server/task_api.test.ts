@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -724,5 +725,61 @@ describe("Mangosteen v7 Server Task API", () => {
     expect(goneBranchRes.status).toBe(404);
     const goneBranchJson = (await goneBranchRes.json()) as { error?: { message?: string } };
     expect(goneBranchJson.error?.message).toContain("分支快照均不可用");
+  });
+
+  test("POST /api/tasks uses pasteBlockHints when deriving the initial task title", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot);
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([]),
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      executor,
+    });
+    handles.push(server);
+
+    // Prevent dispatchTaskTurn from needing a real runner while still running appendTaskMessage.
+    const originalDispatch = executor.dispatchTaskTurn.bind(executor);
+    executor.dispatchTaskTurn = async (root, taskId, opts) => {
+      await appendTaskMessage(root, taskId, {
+        role: "user",
+        text: opts.text,
+        attachments: opts.attachments,
+        mentions: opts.mentions,
+        pasteBlockHints: opts.pasteBlockHints,
+      });
+      return { kind: "dispatched", runId: "mock-run" };
+    };
+    void originalDispatch;
+
+    const pastedLog = "npm ERR! code ERESOLVE\nnpm ERR! ERESOLVE unable to resolve dependency tree";
+    const promptWithPastedLogFirst = `${pastedLog}\n\nImport these dependencies into the project`;
+    const hint = {
+      length: pastedLog.length,
+      prefix: pastedLog.slice(0, 24),
+      sha256: createHash("sha256").update(pastedLog, "utf8").digest("hex"),
+      lineCount: 2,
+      kind: "text" as const,
+    };
+
+    const res = await fetch(`${server.url}/api/tasks`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        initialPrompt: promptWithPastedLogFirst,
+        pasteBlockHints: [hint],
+        useWorktree: false,
+      }),
+    });
+    expect(res.status).toBe(201);
+    const payload = (await res.json()) as {
+      detail: { state: { title: string; titleSource?: string } };
+    };
+    expect(payload.detail.state.title).toBe("Import these dependencies into the...");
+    expect(payload.detail.state.titleSource).toBe("derived");
   });
 });

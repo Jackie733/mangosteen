@@ -103,6 +103,10 @@ export interface DriverAttachOptions {
   onPhase?(phase: RunExecutionPhase): void;
   onProtocolSetupMs?(ms: number): void;
   onSessionId(sessionId: string): void;
+  /** True when the task title is still eligible for a harness-native auto-title upgrade. */
+  collectSessionTitle?: boolean;
+  /** Protocol-native session title emitted by harnesses that auto-name conversations (e.g. AGY, OpenCode). */
+  onSessionTitle?(title: string): void;
   onDelta(channel: "text" | "thinking", delta: string): void;
   onTraceEvent(event: PartialTraceEvent): void;
   /** 运行中的上下文用量通知（ACP usage_update / Codex tokenUsage），用于实时指标与峰值。 */

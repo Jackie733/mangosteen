@@ -400,8 +400,8 @@ describe("Feishu ChannelController multi-node dispatch", () => {
       mode: "plan",
     });
     expect(created.id).toBe("task-remplan1");
+    // Omit `title` so the remote node derives the title from the first message and keeps `titleSource` auto-upgradeable.
     expect(calls[0]!.body).toEqual({
-      title: "规划远端交付流程",
       mode: "plan",
       useWorktree: true,
     });

@@ -56,6 +56,7 @@ import {
   type TaskStatus,
   type TaskSummary,
   type TaskTier,
+  type TaskTitleSource,
   type TaskWorktreeState,
 } from "./types.ts";
 import {
@@ -77,7 +78,9 @@ import {
 import {
   assertTaskId,
   deriveTitleFromPrompt,
+  isDefaultTaskTitle,
   normalizeTitle,
+  sanitizeHarnessSessionTitle,
   sanitizeOutput,
 } from "./validate.ts";
 
@@ -410,6 +413,8 @@ export async function createTask(
   input: {
     title?: string;
     initialPrompt?: string;
+    mentions?: TaskFileMention[];
+    pasteBlockHints?: TaskPasteBlockHint[];
     mode?: TaskInteractionMode;
     tier?: TaskTier;
     worktree?: Partial<TaskWorktreeState>;
@@ -422,18 +427,31 @@ export async function createTask(
   const isGeneral = isGeneralWorkspace(base);
   const now = Date.now();
   const id = generateTaskId();
-  const title = input.title?.trim()
-    ? normalizeTitle(input.title)
-    : input.initialPrompt?.trim()
-      ? deriveTitleFromPrompt(input.initialPrompt)
-      : isGeneral
-        ? "新对话"
-        : "新任务";
+  const defaultTitle = isGeneral ? "新对话" : "新任务";
+  let title: string;
+  let titleSource: TaskTitleSource;
+  if (input.title?.trim()) {
+    title = normalizeTitle(input.title);
+    titleSource = "user";
+  } else if (input.initialPrompt?.trim()) {
+    const normalizedPrompt = input.initialPrompt.trim();
+    const resolvedPasteBlocks = resolvePasteBlocksFromHints(normalizedPrompt, input.pasteBlockHints);
+    title = deriveTitleFromPrompt(normalizedPrompt, {
+      fallback: defaultTitle,
+      mentions: input.mentions,
+      pasteBlocks: resolvedPasteBlocks,
+    });
+    titleSource = isDefaultTaskTitle(title) ? "default" : "derived";
+  } else {
+    title = defaultTitle;
+    titleSource = "default";
+  }
 
   const state: TaskState = {
     schemaVersion: SCHEMA_VERSION,
     id,
     title,
+    titleSource,
     status: "open",
     revision: 1,
     mode: input.mode ?? "auto",
@@ -509,7 +527,7 @@ export async function updateTaskMeta(
   return mutateTask(root, taskId, expectedRevision, (current) => {
     const nextState: TaskState = {
       ...current,
-      ...(patch.title !== undefined ? { title: normalizeTitle(patch.title) } : {}),
+      ...(patch.title !== undefined ? { title: normalizeTitle(patch.title), titleSource: "user" as const } : {}),
       ...(patch.mode !== undefined ? { mode: patch.mode } : {}),
       ...(patch.tier !== undefined ? { tier: patch.tier } : {}),
       ...(patch.worktree !== undefined ? { worktree: { ...current.worktree, ...patch.worktree } } : {}),
@@ -525,6 +543,55 @@ export async function updateTaskMeta(
     }
     return { state: nextState, preserveUpdatedAt };
   });
+}
+
+/** Returns true when a task's title is still eligible to be upgraded by a harness-native session title. */
+export function isTaskAutoTitleEligible(state: Pick<TaskState, "title" | "titleSource">): boolean {
+  if (state.titleSource === "default" || state.titleSource === "derived") return true;
+  if (state.titleSource === "user" || state.titleSource === "harness") return false;
+  // Backward compatibility for legacy task.json records without `titleSource`.
+  return isDefaultTaskTitle(state.title);
+}
+
+/**
+ * Applies a protocol-native session title reported by an upstream agent harness (e.g. AGY / OpenCode).
+ * Never overwrites user-edited titles or previously applied harness titles, and preserves `updatedAt`.
+ */
+export async function applyHarnessTaskTitle(
+  root: string,
+  taskId: string,
+  rawTitle: string,
+): Promise<{ updated: boolean; state: TaskState | null }> {
+  const cleanTitle = sanitizeHarnessSessionTitle(rawTitle);
+  if (!cleanTitle) {
+    return { updated: false, state: null };
+  }
+  let updated = false;
+  const state = await mutateTask(root, taskId, undefined, (current) => {
+    if (!isTaskAutoTitleEligible(current)) {
+      return { state: current, preserveUpdatedAt: true };
+    }
+    if (current.title === cleanTitle) {
+      if (current.titleSource === "harness") {
+        return { state: current, preserveUpdatedAt: true };
+      }
+      updated = true;
+      return {
+        state: { ...current, titleSource: "harness" },
+        preserveUpdatedAt: true,
+      };
+    }
+    updated = true;
+    return {
+      state: {
+        ...current,
+        title: cleanTitle,
+        titleSource: "harness",
+      },
+      preserveUpdatedAt: true,
+    };
+  });
+  return { updated, state };
 }
 
 const PASTE_SHA256_RE = /^[a-f0-9]{64}$/i;
@@ -670,16 +737,37 @@ export async function appendTaskMessage(
       const preserve = oldest.role === "user" && (!oldest.slashCommand || oldest.slashCommand === "plan");
       nextMessages.splice(preserve ? 1 : 0, nextMessages.length - MAX_TASK_MESSAGES);
     }
+    const hasTitleSignal =
+      input.text.trim().length > 0 ||
+      (input.attachments?.length ?? 0) > 0 ||
+      (input.mentions?.length ?? 0) > 0;
+    const isDefaultUnsetTitle =
+      current.titleSource === "default" ||
+      (current.titleSource === undefined && isDefaultTaskTitle(current.title));
     const shouldAutoTitle =
       input.autoTitle !== false &&
       input.role === "user" &&
       current.messages.length === 0 &&
-      (current.title === "新任务" || current.title === "New Task") &&
-      input.text.trim().length > 0;
+      isDefaultUnsetTitle &&
+      hasTitleSignal;
+    const derivedTitle = shouldAutoTitle
+      ? deriveTitleFromPrompt(input.text, {
+          fallback: current.title,
+          attachments: input.attachments,
+          mentions: input.mentions,
+          pasteBlocks: resolvedPasteBlocks,
+        })
+      : current.title;
+    const nextTitleSource = shouldAutoTitle
+      ? isDefaultTaskTitle(derivedTitle)
+        ? "default"
+        : "derived"
+      : current.titleSource;
     return {
       state: {
         ...current,
-        title: shouldAutoTitle ? deriveTitleFromPrompt(input.text) : current.title,
+        title: derivedTitle,
+        ...(nextTitleSource ? { titleSource: nextTitleSource } : {}),
         messages: nextMessages,
         attentionReason: input.role === "user" ? null : current.attentionReason,
       },

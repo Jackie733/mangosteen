@@ -6,6 +6,7 @@ import {
   getTaskDiff,
   inspectTaskWorktree,
   isGeneralWorkspaceMeta,
+  isTaskAutoTitleEligible,
   listRecentCommitSubjects,
   listUpstreamChangedFiles,
   makeRunId,
@@ -949,6 +950,8 @@ export class HubExecutor {
           }
         : {}),
       trackedCheckCommands,
+      collectSessionTitle:
+        (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
     });
 
     this.pipeline.attach({

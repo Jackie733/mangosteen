@@ -127,6 +127,7 @@ export {
   CHECK_OUTCOMES,
   MAX_PASTE_BLOCKS,
   TASK_STATUSES,
+  TASK_TITLE_SOURCES,
   TASK_INTERACTION_MODES,
   TASK_BRANCH_MODES,
   BRANCH_REF_SOURCES,
@@ -139,6 +140,7 @@ export {
 export type {
   CheckOutcome,
   TaskStatus,
+  TaskTitleSource,
   TaskInteractionMode,
   TaskBranchMode,
   BranchRefSource,

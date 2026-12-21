@@ -24,6 +24,8 @@ export interface AcpHarnessProfile {
   protocolOnly?: boolean;
   /** true 表示建会话/续聊必须返回可用模型配置（防止上游网络/鉴权异常导致静默假成功）。 */
   requireModelConfig?: boolean;
+  /** true 表示该 harness 会在服务端自动生成精炼的语义会话标题，可通过 ACP 事件或 session/list 采集。 */
+  autoGeneratesSessionTitle?: boolean;
   /** 启动期模型 / 思考深度参数；opencode / agy 不声明，改走会话配置。 */
   launchModelArgs?(target: ModelTarget, modelInfo?: DiscoveredModel): string[];
   /** 启动期附加可重复参数（如 AGY `--add-dir <dir>`），追加在去重标志之后。 */
@@ -93,6 +95,7 @@ export const OPENCODE_ACP_PROFILE: AcpHarnessProfile = {
   defaultExecutable: "opencode",
   spawnArgs: ["acp"],
   supportedActions: ALL_ACTIONS,
+  autoGeneratesSessionTitle: true,
 };
 
 export const QODERCN_ACP_PROFILE: AcpHarnessProfile = {
@@ -127,6 +130,7 @@ export const AGY_ACP_PROFILE: AcpHarnessProfile = {
   supportedActions: FULL_PROTOCOL_ACTIONS,
   protocolOnly: true,
   requireModelConfig: true,
+  autoGeneratesSessionTitle: true,
   extraSpawnArgs: (ctx) => {
     const out: string[] = [];
     for (const dir of Array.from(new Set(ctx.extraDirs ?? []))) {

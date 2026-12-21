@@ -20,7 +20,7 @@ import {
   type RunTokenUsage,
 } from "../../core/types.ts";
 import { createReplySegmentTracker } from "../../core/reply_segments.ts";
-import { sanitizeOutput } from "../../core/validate.ts";
+import { sanitizeHarnessSessionTitle, sanitizeOutput } from "../../core/validate.ts";
 import {
   parseCustomAcpModelId,
   readAcpConfigFile,
@@ -72,6 +72,8 @@ export interface AcpSessionOptions {
   onPhase?: (phase: RunExecutionPhase) => void;
   onProtocolSetupMs?: (ms: number) => void;
   onSessionId?: (sessionId: string) => void;
+  collectSessionTitle?: boolean;
+  onSessionTitle?: (title: string) => void;
   onEffectiveModel?: (update: { model?: string; fallback?: boolean }) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
   onTraceEvent?: (event: PartialTraceEvent) => void;
@@ -110,6 +112,8 @@ export interface AcpClientConnection {
   isReusable(): boolean;
   markTainted(): void;
   executeTurn(options: AcpSessionOptions): AcpHandle;
+  /** Returns the in-flight initial session/list title lookup promise (if any) so one-shot drivers can settle before closing. */
+  getPendingTitleLookup(): Promise<void> | null;
   disposeAsync(graceMs?: number, onSettled?: () => void): void;
 }
 
@@ -748,11 +752,48 @@ export function createAcpClientConnection(
   let initialized = false;
   let supportsAdditionalDirs = false;
   let supportsPromptImage = false;
+  let supportsSessionList = false;
   let lineBuf = "";
   let activeSession: AcpActiveSessionState | null = null;
   let currentTurn: AcpTurnBinding | null = null;
+  let titleWatch: {
+    sessionId: string;
+    cwd: string;
+    callback: (title: string) => void;
+    resolved: boolean;
+    retryTimer?: ReturnType<typeof setTimeout>;
+  } | null = null;
+  let pendingInitialTitleLookup: Promise<void> | null = null;
   const pending = new Map<number, PendingRpc>();
   const terminator = createAcpProcessTerminator(child);
+
+  const clearTitleWatch = () => {
+    if (titleWatch?.retryTimer) {
+      clearTimeout(titleWatch.retryTimer);
+      titleWatch.retryTimer = undefined;
+    }
+    titleWatch = null;
+  };
+
+  const emitSessionTitle = (rawTitle: unknown, eventSessionId?: string): boolean => {
+    if (!profile.autoGeneratesSessionTitle || !titleWatch || titleWatch.resolved) return false;
+    if (eventSessionId && eventSessionId !== titleWatch.sessionId) return false;
+    if (typeof rawTitle !== "string") return false;
+    const clean = sanitizeHarnessSessionTitle(rawTitle);
+    if (!clean) return false;
+    const watch = titleWatch;
+    watch.resolved = true;
+    if (watch.retryTimer) {
+      clearTimeout(watch.retryTimer);
+      watch.retryTimer = undefined;
+    }
+    try {
+      watch.callback(clean);
+    } catch {
+      // Title reporting is best-effort and must never disturb connection health.
+    }
+    return true;
+  };
 
   // Ignore async EPIPE/broken-pipe errors when writing to a concurrently exiting child stdin.
   child.stdin?.on("error", () => {});
@@ -766,7 +807,11 @@ export function createAcpClientConnection(
     }
   };
 
-  const sendRequest = <T = unknown>(method: string, params: Record<string, unknown>): Promise<T> => {
+  const sendRequest = <T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> => {
     const id = nextId++;
     return new Promise<T>((resolve, reject) => {
       // 已关闭的传输必须立即失败，避免在进程退出后继续等待永不返回的响应。
@@ -774,13 +819,63 @@ export function createAcpClientConnection(
         reject(new Error(`${profile.logName} 传输已关闭`));
         return;
       }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cleanupTimer = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      if (timeoutMs && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (!pending.delete(id)) return;
+          reject(new Error(`${profile.logName} ${method} 超时`));
+        }, timeoutMs);
+        timer.unref?.();
+      }
       pending.set(id, {
         method,
-        resolve: (res) => resolve(res as T),
-        reject,
+        resolve: (res) => {
+          cleanupTimer();
+          resolve(res as T);
+        },
+        reject: (err) => {
+          cleanupTimer();
+          reject(err);
+        },
       });
       writeJsonLine({ jsonrpc: "2.0", id, method, params });
     });
+  };
+
+  const querySessionListTitle = async (sessionId: string, cwd: string, timeoutMs = 2000): Promise<boolean> => {
+    if (
+      closed ||
+      childExited ||
+      tainted ||
+      !initialized ||
+      !supportsSessionList ||
+      !profile.autoGeneratesSessionTitle ||
+      !titleWatch ||
+      titleWatch.resolved ||
+      titleWatch.sessionId !== sessionId
+    ) {
+      return false;
+    }
+    try {
+      const res = await sendRequest<Record<string, unknown> | null>("session/list", { cwd }, timeoutMs);
+      const sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+      for (const item of sessions) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as Record<string, unknown>;
+        if (rec.sessionId !== sessionId) continue;
+        return emitSessionTitle(rec.title, sessionId);
+      }
+      return false;
+    } catch {
+      return false;
+    }
   };
 
   const clearSyntheticTimers = (turn: AcpTurnBinding, targetCallId?: string) => {
@@ -1122,6 +1217,12 @@ export function createAcpClientConnection(
       return;
     }
 
+    if (kind === "session_info_update") {
+      const eventSessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+      emitSessionTitle(update.title, eventSessionId);
+      return;
+    }
+
     const turn = currentTurn;
     if (!turn) return;
 
@@ -1439,6 +1540,7 @@ export function createAcpClientConnection(
     childExited = true;
     closed = true;
     tainted = true;
+    clearTitleWatch();
     const expectedShutdown = !currentTurn || currentTurn.runFinished;
     if (currentTurn) {
       currentTurn.runFinished = true;
@@ -1452,6 +1554,7 @@ export function createAcpClientConnection(
     childExited = true;
     closed = true;
     tainted = true;
+    clearTitleWatch();
     if (currentTurn) {
       currentTurn.runFinished = true;
       currentTurn.promptActive = false;
@@ -1462,6 +1565,7 @@ export function createAcpClientConnection(
   child.once("error", onChildError);
 
   const disposeAsync = (graceMs = 300, onSettled?: () => void) => {
+    clearTitleWatch();
     const turn = currentTurn;
     if (turn) {
       clearSyntheticTimers(turn);
@@ -1529,6 +1633,7 @@ export function createAcpClientConnection(
               : undefined;
           supportsAdditionalDirs = Boolean(sessionCaps && "additionalDirectories" in sessionCaps);
           supportsPromptImage = promptCaps?.image === true;
+          supportsSessionList = Boolean(sessionCaps && "list" in sessionCaps);
           initialized = true;
         }
 
@@ -1630,6 +1735,22 @@ export function createAcpClientConnection(
           if (profile.requireModelConfig && !hasAvailableModels && !resumedReturnedMinimalEmpty) {
             throw new Error(`${profile.logName} 无法加载可用模型目录，请检查登录状态或网络代理连接`);
           }
+        }
+
+        if (profile.autoGeneratesSessionTitle && options.collectSessionTitle && options.onSessionTitle) {
+          if (!titleWatch || titleWatch.sessionId !== sessionId) {
+            clearTitleWatch();
+            titleWatch = {
+              sessionId,
+              cwd: options.cwd,
+              callback: options.onSessionTitle,
+              resolved: false,
+            };
+          } else {
+            titleWatch.callback = options.onSessionTitle;
+          }
+        } else if (titleWatch && titleWatch.sessionId !== sessionId) {
+          clearTitleWatch();
         }
 
         const currentConfigOptions = activeSession.currentConfigOptions;
@@ -1952,11 +2073,30 @@ export function createAcpClientConnection(
 
         // Unbind turn immediately (0ms settlement; caller decides whether to pool or disposeAsync).
         if (currentTurn === turn) currentTurn = null;
+        const reusable = isReusable();
+        if (reusable && profile.autoGeneratesSessionTitle && supportsSessionList && titleWatch && !titleWatch.resolved) {
+          const watch = titleWatch;
+          const initialLookup = querySessionListTitle(watch.sessionId, watch.cwd, 2000).then((found) => {
+            if (found || watch.resolved || titleWatch !== watch || closed || childExited || tainted) return;
+            watch.retryTimer = setTimeout(() => {
+              watch.retryTimer = undefined;
+              if (watch.resolved || titleWatch !== watch || closed || childExited || tainted) return;
+              void querySessionListTitle(watch.sessionId, watch.cwd, 2000);
+            }, 2500);
+            watch.retryTimer.unref?.();
+          });
+          const tracked = initialLookup.finally(() => {
+            if (pendingInitialTitleLookup === tracked) {
+              pendingInitialTitleLookup = null;
+            }
+          });
+          pendingInitialTitleLookup = tracked;
+        }
         return {
           exitCode: 0,
           sessionId,
           ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
-          reusable: isReusable(),
+          reusable,
         };
       } catch (err) {
         flushBuffers(turn);
@@ -2054,12 +2194,13 @@ export function createAcpClientConnection(
       tainted = true;
     },
     executeTurn,
+    getPendingTitleLookup: () => pendingInitialTitleLookup,
     disposeAsync,
   };
 }
 
 /**
- * 一次性 ACP 驱动封装：执行单轮后立即结算（0ms），并在后台异步关闭子进程。
+ * 一次性 ACP 驱动封装：执行单轮后立即结算（0ms），并在首次标题查询完成或超时后异步关闭子进程。
  */
 export function driveAcpProcess(
   child: ChildProcess,
@@ -2069,7 +2210,14 @@ export function driveAcpProcess(
   const conn = createAcpClientConnection(child, profile);
   const handle = conn.executeTurn(options);
   const done = handle.done.then((result) => {
-    conn.disposeAsync(300);
+    const pendingTitle = result.exitCode === 0 ? conn.getPendingTitleLookup() : null;
+    if (pendingTitle) {
+      void pendingTitle.finally(() => {
+        conn.disposeAsync(300);
+      });
+    } else {
+      conn.disposeAsync(300);
+    }
     return result;
   });
   return {
@@ -2242,6 +2390,8 @@ export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOpt
     ...(options.onPhase ? { onPhase: options.onPhase } : {}),
     ...(options.onProtocolSetupMs ? { onProtocolSetupMs: options.onProtocolSetupMs } : {}),
     onSessionId: options.onSessionId,
+    ...(options.collectSessionTitle ? { collectSessionTitle: true } : {}),
+    ...(options.onSessionTitle ? { onSessionTitle: options.onSessionTitle } : {}),
     ...(options.onEffectiveModel ? { onEffectiveModel: options.onEffectiveModel } : {}),
     onDelta: options.onDelta,
     onTraceEvent: options.onTraceEvent,

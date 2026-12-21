@@ -14,11 +14,14 @@ export {
 
 export {
   deriveTitleFromPrompt,
+  isDefaultTaskTitle,
+  sanitizeHarnessSessionTitle,
   normalizeTitle,
   normalizeReason,
   validateMarkdownContent,
   sanitizeOutput,
   clipHeadTailUtf8,
+  type DeriveTitleOptions,
 } from "./validate/input.ts";
 
 export {

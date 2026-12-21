@@ -164,6 +164,8 @@ export async function handleTaskRoutes(
       const created = await createTask(base, {
         title: body.title,
         initialPrompt: body.initialPrompt,
+        mentions: body.mentions,
+        pasteBlockHints: body.pasteBlockHints,
         mode: body.mode,
         tier: body.tier,
         worktree: useWorktree

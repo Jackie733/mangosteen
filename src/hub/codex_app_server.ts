@@ -46,6 +46,7 @@ export interface CodexAppServerOptions {
   externalSandboxActive: boolean;
   onActivity?: () => void;
   onSessionId?: (sessionId: string) => void;
+  onSessionTitle?: (title: string) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
   onTraceEvent?: (event: PartialTraceEvent) => void;
   onContextUsage?: (update: { contextTokens?: number; usage?: RunTokenUsage }) => void;
@@ -1168,6 +1169,15 @@ export function driveCodexAppServerProcess(
           activeServerElicitations.delete(reqKey);
           options.onCancelElicitation?.(eid, "server_resolved");
         }
+      }
+      return;
+    }
+
+    if (method === "thread/name/updated") {
+      const eventThreadId = typeof params.threadId === "string" ? params.threadId : undefined;
+      const rawName = typeof params.threadName === "string" ? params.threadName.trim() : "";
+      if (rawName && (!eventThreadId || !threadId || eventThreadId === threadId)) {
+        options.onSessionTitle?.(rawName);
       }
       return;
     }

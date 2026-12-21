@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireCodeRootLock } from "../../core/code_lock.ts";
 import {
+  applyHarnessTaskTitle,
   finalizeRunStartCommit,
   generalScratchRoot,
   readTaskState,
@@ -15,6 +16,7 @@ import {
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot, isProcessAlive, readBoundedText, readJsonlTraceIncremental } from "../../core/fs.ts";
+import { sanitizeHarnessSessionTitle } from "../../core/validate.ts";
 import type { ReusableCheckResult } from "../../core/task_delivery.ts";
 import {
   MAX_RUN_LOG_BYTES,
@@ -102,6 +104,8 @@ export interface LaunchRunInput {
   worktreeBaseRef?: string | null;
   /** Project check commands tracked for codeTreeHash-verified passive claiming on coding runs. */
   trackedCheckCommands?: ProjectCheckCommand[];
+  /** True when the task title may still be upgraded by a harness-native auto-title. */
+  collectSessionTitle?: boolean;
 }
 
 export interface LaunchedRunContext {
@@ -995,6 +999,34 @@ export class RunSupervisor {
         onSessionId: (sid) => {
           if (sid) capturedSessionId = sid;
         },
+        ...(input.collectSessionTitle
+          ? {
+              collectSessionTitle: true,
+              onSessionTitle: (() => {
+                let applied = false;
+                let inFlight = false;
+                return (rawTitle: string) => {
+                  if (applied || inFlight) return;
+                  const clean = sanitizeHarnessSessionTitle(rawTitle);
+                  if (!clean) return;
+                  inFlight = true;
+                  void applyHarnessTaskTitle(input.base, input.taskId, clean)
+                    .then((res) => {
+                      if (res.updated) {
+                        applied = true;
+                        this.deps.emit({ type: "task.updated", root: input.base, taskId: input.taskId });
+                      } else if (res.state && res.state.titleSource === "user") {
+                        applied = true;
+                      }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                      inFlight = false;
+                    });
+                };
+              })(),
+            }
+          : {}),
         onEffectiveModel: (upd) => {
           if (upd.model) handle.effectiveModel = upd.model;
           if (upd.fallback) handle.modelFallback = true;
