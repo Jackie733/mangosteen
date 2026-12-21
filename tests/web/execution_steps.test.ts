@@ -1,12 +1,17 @@
 import { describe, expect, test } from "bun:test";
+import { createReplySegmentTracker, partitionTraceAssistantMessages } from "../../src/core/reply_segments.ts";
 import type { RunTraceEvent } from "../../src/core/types.ts";
 import {
   buildProcessTimeline,
   buildStepSummaryLine,
+  deriveLiveTimelineActivity,
   extractExecutionSteps,
+  extractRenderedProseTexts,
   formatShortFileLabels,
   getStepCategoryLabel,
+  selectVisibleTimelineEntries,
 } from "../../src/web/components/mangosteen/ExecutionSteps.tsx";
+import { resolveTrailingLiveText, stripRenderedProsePrefix } from "../../src/web/lib/toolShape.ts";
 import {
   computeRepoFileWindow,
   REPO_FILE_LINE_WINDOW,
@@ -227,6 +232,169 @@ describe("ExecutionSteps helpers", () => {
 
     const timeline = buildProcessTimeline(events);
     expect(timeline.map((n) => n.kind)).toEqual(["commentary", "thinking", "tool"]);
+  });
+
+  test("merges alternating thinking + read exploration cycles into one explore_group while keeping live thinking visible", () => {
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "thinking", turnIndex: 1, text: "分析模块 A", durationMs: 2000 },
+      { seq: 2, ts: 1100, type: "tool.start", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts" },
+      { seq: 3, ts: 1200, type: "tool.end", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts", durationMs: 100 },
+      { seq: 4, ts: 1300, type: "thinking", turnIndex: 1, text: "继续分析模块 B", durationMs: 3000 },
+      { seq: 5, ts: 1400, type: "tool.start", turnIndex: 1, callId: "r2", toolName: "read_file", category: "read", summary: "读取 b.ts" },
+      { seq: 6, ts: 1500, type: "tool.end", turnIndex: 1, callId: "r2", toolName: "read_file", category: "read", summary: "读取 b.ts", durationMs: 150 },
+    ];
+
+    const timeline = buildProcessTimeline(events, "分析模块 A\n继续分析模块 B\n正在综合设计方案");
+    expect(timeline.map((n) => n.kind)).toEqual(["explore_group", "thinking"]);
+    const group = timeline[0]!;
+    if (group.kind === "explore_group") {
+      expect(group.steps.map((s) => s.id)).toEqual(["r1", "r2"]);
+      expect(group.thinkingCount).toBe(2);
+      expect(group.thinkingMs).toBe(5000);
+      expect(group.items.map((it) => it.kind)).toEqual(["thinking", "tool", "thinking", "tool"]);
+    }
+    const liveNode = timeline[1]!;
+    if (liveNode.kind === "thinking") {
+      expect(liveNode.status).toBe("running");
+      expect(liveNode.text).toBe("正在综合设计方案");
+    }
+    expect(deriveLiveTimelineActivity(timeline, false)).toBe("思考中…");
+  });
+
+  test("keeps substantial pre-tool markdown prose strictly chronological without duplicating persisted msg.text", () => {
+    const substantial = "## 根因定位\n\n- 路由未隔离\n- 缺少鉴权检查";
+    const finalSummary = "已修复路由隔离并通过全部测试。";
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: substantial },
+      { seq: 2, ts: 1100, type: "tool.start", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 router.ts" },
+      { seq: 3, ts: 1200, type: "tool.end", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 router.ts", durationMs: 80 },
+      { seq: 4, ts: 1300, type: "assistant.message", turnIndex: 1, text: finalSummary },
+    ];
+
+    const timeline = buildProcessTimeline(events);
+    expect(timeline.map((n) => n.kind)).toEqual(["commentary", "tool"]);
+    expect(extractRenderedProseTexts(timeline)).toEqual([substantial]);
+
+    // Live trailing text contains ONLY post-tool text (zero chronological inversion!)
+    expect(resolveTrailingLiveText(events)).toBe(finalSummary);
+
+    // Persisted msg.text (which retained both substantial + finalSummary) strips already-rendered prefix when expanded
+    const persisted = `${substantial}\n\n${finalSummary}`;
+    expect(stripRenderedProsePrefix(persisted, extractRenderedProseTexts(timeline))).toBe(finalSummary);
+  });
+
+  test("respects explicit protocol phase (commentary vs final_answer) in reply segment tracking", () => {
+    const tracker = createReplySegmentTracker();
+    // Long markdown explicitly tagged as commentary before a tool should NOT pollute final msg.text
+    tracker.pushAssistantMessage("## 中途分析\n\n- 正在核对 3 个文件", "commentary");
+    tracker.onToolCall("read_file");
+    tracker.pushAssistantMessage("最终简短结论。", "final_answer");
+    expect(tracker.buildReply()).toBe("最终简短结论。");
+
+    const partitioned = partitionTraceAssistantMessages([
+      { seq: 1, ts: 100, type: "assistant.message", turnIndex: 1, text: "## 中途分析\n\n- 正在核对", phase: "commentary" },
+      { seq: 2, ts: 110, type: "tool.start", turnIndex: 1, callId: "c1", toolName: "read_file", category: "read", summary: "read" },
+      { seq: 3, ts: 120, type: "assistant.message", turnIndex: 1, text: "最终结论", phase: "final_answer" },
+    ]);
+    expect(partitioned.commentaryNotes).toEqual(["## 中途分析\n\n- 正在核对"]);
+    expect(partitioned.answerSegments).toEqual(["最终结论"]);
+  });
+
+  test("preserves prose between tool.start and tool.end, and flushes prose before orphan tool.end (Codex fileChange)", () => {
+    // 1. assistant.message emitted between tool.start and matching tool.end stays in trailing live text (never dropped!)
+    const pairedEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 100, type: "tool.start", turnIndex: 1, callId: "t1", toolName: "bash", category: "bash", summary: "run test" },
+      { seq: 2, ts: 110, type: "assistant.message", turnIndex: 1, text: "命令执行中，先给出初步说明。" },
+      { seq: 3, ts: 120, type: "tool.end", turnIndex: 1, callId: "t1", toolName: "bash", category: "bash", summary: "run test", durationMs: 20 },
+    ];
+    expect(buildProcessTimeline(pairedEvents).map((n) => n.kind)).toEqual(["tool"]);
+    expect(resolveTrailingLiveText(pairedEvents)).toBe("命令执行中，先给出初步说明。");
+
+    // 2. Orphan tool.end (no prior tool.start, e.g. Codex fileChange) flushes preceding prose into timeline cleanly
+    const orphanEndEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 100, type: "assistant.message", turnIndex: 1, text: "正在应用补丁修改。" },
+      { seq: 2, ts: 120, type: "tool.end", turnIndex: 1, callId: "fc-1", toolName: "apply_patch", category: "write", summary: "编辑 a.ts", filesTouched: ["a.ts"] },
+    ];
+    const orphanTimeline = buildProcessTimeline(orphanEndEvents);
+    expect(orphanTimeline.map((n) => n.kind)).toEqual(["commentary", "tool"]);
+    expect(extractRenderedProseTexts(orphanTimeline)).toEqual(["正在应用补丁修改。"]);
+    expect(resolveTrailingLiveText(orphanEndEvents)).toBe("");
+  });
+
+  test("renders distinct preToolText alongside pending assistant.message and reconstructs evicted prose after 400-event rollover", () => {
+    // 1. Completed assistant.message + extra streamed delta before tool.start -> both rendered without losing either
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 100, type: "assistant.message", turnIndex: 1, text: "第一句已完成消息。" },
+      { seq: 2, ts: 120, type: "tool.start", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 a.ts" },
+    ];
+    const timelineWithExtraDelta = buildProcessTimeline(events, undefined, {
+      text: "第一句已完成消息。\n\n紧接着的额外流式补充。",
+      trackedBoundaries: [
+        { seq: 1, kind: "assistant.message", text: "第一句已完成消息。" },
+        { seq: 2, kind: "tool.start", toolName: "edit_file", preToolText: "紧接着的额外流式补充。" },
+      ],
+    });
+    expect(extractRenderedProseTexts(timelineWithExtraDelta)).toEqual([
+      "第一句已完成消息。",
+      "紧接着的额外流式补充。",
+    ]);
+
+    // 2. After 400-event trace ring rollover evicts seq=1, buildProcessTimeline reconstructs it from trackedBoundaries
+    const rolledOverEvents: RunTraceEvent[] = [
+      { seq: 405, ts: 500, type: "tool.start", turnIndex: 2, callId: "w405", toolName: "edit_file", category: "write", summary: "编辑 b.ts" },
+    ];
+    const rolledTimeline = buildProcessTimeline(rolledOverEvents, undefined, {
+      text: "早期正文已被环形缓冲淘汰。",
+      trackedBoundaries: [
+        { seq: 1, kind: "assistant.message", text: "早期正文已被环形缓冲淘汰。" },
+        { seq: 2, kind: "tool.start", toolName: "read_file" },
+        { seq: 405, kind: "tool.start", toolName: "edit_file" },
+      ],
+    });
+    expect(rolledTimeline.map((n) => n.kind)).toEqual(["commentary", "tool"]);
+    expect(extractRenderedProseTexts(rolledTimeline)).toEqual(["早期正文已被环形缓冲淘汰。"]);
+  });
+
+  test("exempts prose nodes from timeline compaction while folding older non-prose steps", () => {
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 100, type: "assistant.message", turnIndex: 1, text: "## 第一阶段结论\n\n- 根因 A" },
+    ];
+    // Append 20 write tools so total timeline nodes = 21 > COMPACT_NODE_THRESHOLD (18)
+    let seq = 2;
+    for (let i = 1; i <= 20; i++) {
+      events.push({
+        seq: seq++,
+        ts: 100 + seq,
+        type: "tool.start",
+        turnIndex: 1,
+        callId: `w-${i}`,
+        toolName: "edit_file",
+        category: "write",
+        summary: `编辑 f${i}.ts`,
+      });
+      events.push({
+        seq: seq++,
+        ts: 100 + seq,
+        type: "tool.end",
+        turnIndex: 1,
+        callId: `w-${i}`,
+        toolName: "edit_file",
+        category: "write",
+        summary: `编辑 f${i}.ts`,
+        durationMs: 10,
+      });
+    }
+
+    const timeline = buildProcessTimeline(events);
+    expect(timeline.length).toBe(21);
+    const compacted = selectVisibleTimelineEntries(timeline, false);
+    expect(compacted.totalHidden).toBe(6);
+    // The early prose at index 0 MUST stay visible right at the top, followed by the compacted steps marker
+    expect(compacted.entries[0]?.kind).toBe("node");
+    if (compacted.entries[0]?.kind === "node") {
+      expect(compacted.entries[0].node.kind).toBe("commentary");
+    }
+    expect(compacted.entries[1]).toMatchObject({ kind: "compacted", hiddenCount: 6 });
   });
 
   test("formats short edited file basenames, disambiguates duplicates, and uses real editedFilesCount", () => {

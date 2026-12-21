@@ -504,9 +504,18 @@ export function inferToolShape(step: ToolShapeInput): ToolShape {
 
 export interface LiveReplyDeltaInput {
   text: string;
+  thinking?: string;
   segmentText?: string;
   retainedSegments?: string[];
   pendingSegments?: string[];
+  trackedBoundaries?: readonly {
+    seq: number;
+    kind: "assistant.message" | "tool.start";
+    text?: string;
+    phase?: "commentary" | "final_answer";
+    toolName?: string;
+    preToolText?: string;
+  }[];
   hasTrackedSegments?: boolean;
 }
 
@@ -563,6 +572,149 @@ export function resolveLiveReplyText(
   }
 
   return parts.join("\n\n").trim();
+}
+
+/**
+ * Compute the highest trace sequence number of any event that creates a timeline step
+ * (`thinking`, `tool.start`, or an orphan `tool.end` whose `callId` never had a prior
+ * `tool.start`, such as Codex `fileChange`).
+ * Shared between `buildProcessTimeline` and `resolveTrailingLiveText` so that no
+ * `assistant.message` can ever fall through the cracks between both views.
+ */
+export function findLastTimelineStepSeq(
+  events: readonly RunTraceEvent[],
+  delta?: LiveReplyDeltaInput,
+): number {
+  const startedCallIds = new Set<string>();
+  let lastStepSeq = -1;
+
+  for (const ev of events) {
+    if (ev.type === "thinking") {
+      if (ev.text.trim() && ev.seq > lastStepSeq) lastStepSeq = ev.seq;
+    } else if (ev.type === "tool.start") {
+      startedCallIds.add(ev.callId);
+      if (ev.seq > lastStepSeq) lastStepSeq = ev.seq;
+    } else if (ev.type === "tool.end") {
+      // Only an orphan tool.end (no prior tool.start for this callId) creates a new timeline node.
+      if (!startedCallIds.has(ev.callId)) {
+        startedCallIds.add(ev.callId);
+        if (ev.seq > lastStepSeq) lastStepSeq = ev.seq;
+      }
+    }
+  }
+
+  if (delta?.trackedBoundaries) {
+    for (const b of delta.trackedBoundaries) {
+      if (b.kind === "tool.start" && b.seq > lastStepSeq) {
+        lastStepSeq = b.seq;
+      }
+    }
+  }
+
+  return lastStepSeq;
+}
+
+/**
+ * Resolve ONLY the trailing live prose that occurs AFTER the last timeline step
+ * (`thinking`, `tool.start`, or orphan `tool.end`), for the flat append-only interleaved timeline.
+ * Earlier intermediate prose (whether brief commentary or substantial markdown) stays
+ * chronologically in place inside the timeline above the tools/thinking that followed it—
+ * never teleporting or inverting order.
+ */
+export function resolveTrailingLiveText(
+  events: readonly RunTraceEvent[],
+  delta?: LiveReplyDeltaInput,
+  hasLiveThinking = false,
+): string {
+  const lastStepSeq = findLastTimelineStepSeq(events, delta);
+
+  // Build map of untruncated assistant.message text by seq from trackedBoundaries.
+  const untruncatedBySeq = new Map<number, string>();
+  if (delta?.trackedBoundaries) {
+    for (const b of delta.trackedBoundaries) {
+      if (b.kind === "assistant.message" && b.text?.trim()) {
+        untruncatedBySeq.set(b.seq, b.text.trim());
+      }
+    }
+  }
+
+  // Collect assistant.message segments emitted strictly AFTER the last step.
+  const trailingParts: string[] = [];
+  const seenSeqs = new Set<number>();
+  for (const ev of events) {
+    if (ev.type === "assistant.message" && ev.seq > lastStepSeq) {
+      const clean = (untruncatedBySeq.get(ev.seq) ?? ev.text).trim();
+      if (clean) {
+        trailingParts.push(clean);
+        seenSeqs.add(ev.seq);
+      }
+    }
+  }
+  if (delta?.trackedBoundaries) {
+    for (const b of delta.trackedBoundaries) {
+      if (b.kind === "assistant.message" && b.seq > lastStepSeq && !seenSeqs.has(b.seq)) {
+        const clean = b.text?.trim() ?? "";
+        if (clean) {
+          trailingParts.push(clean);
+          seenSeqs.add(b.seq);
+        }
+      }
+    }
+  }
+
+  // If live thinking is actively streaming AFTER flushed prose, those flushed prose items
+  // belong inside the timeline ABOVE live-thinking (only unflushed delta after thinking stays trailing).
+  const baseParts = hasLiveThinking ? [] : trailingParts;
+  const lastFlushed = baseParts[baseParts.length - 1] ?? "";
+
+  const hasAnyHistory = lastStepSeq >= 0 || seenSeqs.size > 0 || Boolean(delta?.hasTrackedSegments);
+  const rawTrailing = (
+    delta?.segmentText ?? (hasAnyHistory ? "" : (delta?.text ?? ""))
+  ).trim();
+
+  if (rawTrailing) {
+    const alreadyFlushed =
+      Boolean(lastFlushed) &&
+      (lastFlushed === rawTrailing || lastFlushed.endsWith(rawTrailing));
+    if (!alreadyFlushed) {
+      baseParts.push(rawTrailing);
+    }
+  }
+
+  if (baseParts.length === 0 && !hasAnyHistory && !hasLiveThinking && delta?.text.trim()) {
+    return delta.text.trim();
+  }
+
+  return baseParts.join("\n\n").trim();
+}
+
+/**
+ * Strip leading paragraphs from a persisted `msg.text` that were already rendered inline
+ * as chronological prose blocks inside an expanded timeline, avoiding duplicate display
+ * while keeping full `msg.text` intact whenever the timeline is collapsed.
+ */
+export function stripRenderedProsePrefix(
+  fullText: string,
+  renderedProseTexts: readonly string[],
+): string {
+  let remaining = fullText.trim();
+  if (!remaining || renderedProseTexts.length === 0) return remaining;
+
+  for (const seg of renderedProseTexts) {
+    const cleanSeg = seg.trim();
+    if (!cleanSeg) continue;
+    if (remaining === cleanSeg) {
+      remaining = "";
+      break;
+    }
+    if (remaining.startsWith(cleanSeg)) {
+      const after = remaining.slice(cleanSeg.length);
+      if (after.startsWith("\n") || after.trim() === "") {
+        remaining = after.trimStart();
+      }
+    }
+  }
+  return remaining;
 }
 
 export { isBriefPreToolCommentary };

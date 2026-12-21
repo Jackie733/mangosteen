@@ -1,4 +1,4 @@
-import type { RunTraceEvent } from "./types.ts";
+import type { AssistantMessagePhase, RunTraceEvent } from "./types.ts";
 
 const USER_INTERACTION_TOOL_RE =
   /^(?:run\s+)?(?:question|ask_question|ask_user|ask_user_question|askuserquestion|request_user_input|elicitation)(?:$|\b|[_-])/i;
@@ -20,13 +20,20 @@ export function isUserInteractionTool(toolName?: string): boolean {
 
 /**
  * 判断一段出现在工具调用之前的 `assistant.message` 是否仅为简短过渡旁白（如「我先核对文档和代码。」）。
- * 只有满足「简短、单段、无 Markdown 结构且后续并非交互提问工具」时才归入折叠步骤区；
- * 具备正文长度或 Markdown 结构的输出始终保留在正式回复区，避免把完整回答隐藏进思考/调研折叠框。
+ * 若底层协议已显式提供 `phase`（如 Codex App Server 的 `commentary` / `final_answer`），优先尊重协议语义；
+ * 否则在「简短、单段、无 Markdown 结构且后续并非交互提问工具」时归入过程旁白；
+ * 具备正文长度或 Markdown 结构的输出始终保留在正式回复区，避免把完整回答隐藏进折叠摘要。
  */
-export function isBriefPreToolCommentary(text: string, nextToolName?: string): boolean {
+export function isBriefPreToolCommentary(
+  text: string,
+  nextToolName?: string,
+  phase?: AssistantMessagePhase,
+): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
   if (isUserInteractionTool(nextToolName)) return false;
+  if (phase === "final_answer") return false;
+  if (phase === "commentary") return true;
   if (trimmed.length > BRIEF_COMMENTARY_MAX_CHARS) return false;
   if (/\n\s*\n/.test(trimmed)) return false;
   if (trimmed.split(/\r?\n/).length > 2) return false;
@@ -35,42 +42,57 @@ export function isBriefPreToolCommentary(text: string, nextToolName?: string): b
 }
 
 export interface ReplySegmentTracker {
-  pushAssistantMessage: (text: string) => void;
+  pushAssistantMessage: (text: string, phase?: AssistantMessagePhase) => void;
   onToolCall: (toolName?: string) => void;
   buildReply: () => string;
   reset: () => void;
 }
 
+interface PendingAssistantSegment {
+  text: string;
+  phase?: AssistantMessagePhase;
+}
+
 /**
  * 统一的驱动层回复分段收集器：
- * - 简短工具前过渡旁白不混入最终正式答复（仍保留在 trace 供折叠步骤查看）；
- * - 实质性正文或交互提问工具前的回答会被提升保留，不会被后续工具调用清空。
+ * - 简短工具前过渡旁白（或显式 `phase: "commentary"`）不混入最终正式答复（仍保留在 trace 供时间线展示）；
+ * - 实质性正文、`phase: "final_answer"` 或交互提问工具前的回答会被提升保留，不会被后续工具调用清空。
  */
 export function createReplySegmentTracker(): ReplySegmentTracker {
-  const allSegments: string[] = [];
-  const retainedSegments: string[] = [];
-  let pendingSegments: string[] = [];
+  const allSegments: PendingAssistantSegment[] = [];
+  const retainedSegments: PendingAssistantSegment[] = [];
+  let pendingSegments: PendingAssistantSegment[] = [];
 
   return {
-    pushAssistantMessage(text: string) {
+    pushAssistantMessage(text: string, phase?: AssistantMessagePhase) {
       const clean = text.trim();
       if (!clean) return;
-      allSegments.push(clean);
-      pendingSegments.push(clean);
+      const entry: PendingAssistantSegment = phase ? { text: clean, phase } : { text: clean };
+      allSegments.push(entry);
+      pendingSegments.push(entry);
     },
     onToolCall(toolName?: string) {
       if (pendingSegments.length === 0) return;
       for (const seg of pendingSegments) {
-        if (!isBriefPreToolCommentary(seg, toolName)) {
+        if (!isBriefPreToolCommentary(seg.text, toolName, seg.phase)) {
           retainedSegments.push(seg);
         }
       }
       pendingSegments = [];
     },
     buildReply() {
-      const combined = [...retainedSegments, ...pendingSegments].join("\n\n").trim();
+      const hasExplicitFinal =
+        retainedSegments.some((s) => s.phase === "final_answer") ||
+        pendingSegments.some((s) => s.phase === "final_answer");
+      const effectivePending = hasExplicitFinal
+        ? pendingSegments.filter((s) => s.phase !== "commentary")
+        : pendingSegments;
+      const combined = [...retainedSegments, ...effectivePending]
+        .map((s) => s.text)
+        .join("\n\n")
+        .trim();
       if (combined) return combined;
-      return allSegments[allSegments.length - 1]?.trim() ?? "";
+      return allSegments[allSegments.length - 1]?.text.trim() ?? "";
     },
     reset() {
       allSegments.length = 0;
@@ -82,8 +104,8 @@ export function createReplySegmentTracker(): ReplySegmentTracker {
 
 /**
  * 在前端按与后端一致的规则，将 trace 中的 `assistant.message` 划分为：
- * - `commentaryNotes`: 仅属于工具前简短过渡旁白的片段（展示于折叠调研步骤内）；
- * - `answerSegments`: 正式正文片段（持续展示在主回复气泡中，不因工具调用被收进折叠框）；
+ * - `commentaryNotes`: 仅属于工具前过程旁白的片段；
+ * - `answerSegments`: 正式正文片段；
  * - `allAssistantMessages`: 所有非空 assistant.message 原文。
  */
 export function partitionTraceAssistantMessages(events: readonly RunTraceEvent[]): {
@@ -92,20 +114,20 @@ export function partitionTraceAssistantMessages(events: readonly RunTraceEvent[]
   allAssistantMessages: string[];
 } {
   const commentaryNotes: string[] = [];
-  const retainedAnswers: string[] = [];
+  const retainedAnswers: PendingAssistantSegment[] = [];
   const allAssistantMessages: string[] = [];
-  let pendingMsgs: string[] = [];
+  let pendingMsgs: PendingAssistantSegment[] = [];
 
   for (const ev of events) {
     if (ev.type === "assistant.message" && ev.text.trim()) {
       const clean = ev.text.trim();
       allAssistantMessages.push(clean);
-      pendingMsgs.push(clean);
+      pendingMsgs.push(ev.phase ? { text: clean, phase: ev.phase } : { text: clean });
     } else if (ev.type === "tool.start") {
       if (pendingMsgs.length > 0) {
         for (const msg of pendingMsgs) {
-          if (isBriefPreToolCommentary(msg, ev.toolName)) {
-            commentaryNotes.push(msg);
+          if (isBriefPreToolCommentary(msg.text, ev.toolName, msg.phase)) {
+            commentaryNotes.push(msg.text);
           } else {
             retainedAnswers.push(msg);
           }
@@ -115,9 +137,22 @@ export function partitionTraceAssistantMessages(events: readonly RunTraceEvent[]
     }
   }
 
+  const hasExplicitFinal =
+    retainedAnswers.some((s) => s.phase === "final_answer") ||
+    pendingMsgs.some((s) => s.phase === "final_answer");
+  const effectivePending = hasExplicitFinal
+    ? pendingMsgs.filter((s) => {
+        if (s.phase === "commentary") {
+          commentaryNotes.push(s.text);
+          return false;
+        }
+        return true;
+      })
+    : pendingMsgs;
+
   return {
     commentaryNotes,
-    answerSegments: [...retainedAnswers, ...pendingMsgs],
+    answerSegments: [...retainedAnswers, ...effectivePending].map((s) => s.text),
     allAssistantMessages,
   };
 }

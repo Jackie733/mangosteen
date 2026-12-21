@@ -189,4 +189,271 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await browser.close();
     }
   });
+
+  runTest("renders append-only interleaved timeline without mid-turn commentary teleportation, merges alternating exploration, and shows accurate live activity", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "InterleavedTimelineDemo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+
+    const gates: {
+      releaseToolAfterMidProse?: () => void;
+      releaseFinalAnswer?: () => void;
+    } = {};
+    let turnNumber = 0;
+
+    const midProse = "我已经梳理完核心模块，接下来修改路由隔离配置。";
+    const finalReply = "路由隔离配置已更新完成。";
+
+    const mockDriver: HarnessRunDriver = {
+      id: "acp",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-acp", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const myTurn = ++turnNumber;
+        const done = (async () => {
+          if (myTurn === 1) {
+            options.onPhase?.("awaiting_first_token");
+            // Alternating thinking + read cycles (should merge into 1 explore_group!)
+            options.onTraceEvent({ type: "thinking", turnIndex: 1, text: "先分析核心模块 A", durationMs: 2100 });
+            options.onTraceEvent({
+              type: "tool.start",
+              turnIndex: 1,
+              callId: "r1",
+              toolName: "read_file",
+              category: "read",
+              summary: "读取 a.ts",
+            });
+            options.onTraceEvent({
+              type: "tool.end",
+              turnIndex: 1,
+              callId: "r1",
+              toolName: "read_file",
+              category: "read",
+              summary: "读取 a.ts",
+              durationMs: 120,
+            });
+            options.onTraceEvent({ type: "thinking", turnIndex: 1, text: "再检查路由模块 B", durationMs: 1900 });
+            options.onTraceEvent({
+              type: "tool.start",
+              turnIndex: 1,
+              callId: "r2",
+              toolName: "read_file",
+              category: "read",
+              summary: "读取 b.ts",
+            });
+            options.onTraceEvent({
+              type: "tool.end",
+              turnIndex: 1,
+              callId: "r2",
+              toolName: "read_file",
+              category: "read",
+              summary: "读取 b.ts",
+              durationMs: 140,
+            });
+
+            // Stream mid-turn prose as raw ACP delta ONLY (matching real acp_driver, which flushes
+            // assistant.message right before tool.start!)
+            options.onDelta("text", midProse);
+
+            // Pause so the browser can verify delta-only midProse is visible and record its position
+            await new Promise<void>((resolve) => {
+              gates.releaseToolAfterMidProse = resolve;
+            });
+
+            // Flush assistant.message right before tool.start (exact ACP flushBuffers order)
+            options.onTraceEvent({ type: "assistant.message", turnIndex: 1, text: midProse });
+            options.onTraceEvent({
+              type: "tool.start",
+              turnIndex: 1,
+              callId: "w1",
+              toolName: "edit_file",
+              category: "write",
+              summary: "编辑 src/router.ts",
+              filesTouched: ["src/router.ts"],
+            });
+
+            await new Promise<void>((resolve) => {
+              gates.releaseFinalAnswer = resolve;
+            });
+
+            options.onTraceEvent({
+              type: "tool.end",
+              turnIndex: 1,
+              callId: "w1",
+              toolName: "edit_file",
+              category: "write",
+              summary: "编辑 src/router.ts",
+              filesTouched: ["src/router.ts"],
+              durationMs: 90,
+            });
+            options.onDelta("text", finalReply);
+            options.onTraceEvent({ type: "assistant.message", turnIndex: 1, text: finalReply });
+            options.onReplyText(finalReply);
+          } else {
+            options.onDelta("text", "第二轮已完成。");
+            options.onReplyText("第二轮已完成。");
+          }
+          return { exitCode: 0, sessionId: "sess-interleaved-1", reusable: true };
+        })();
+        return {
+          driverId: "acp",
+          capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: false, mode: "cancel_and_continue" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 840 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "重构路由隔离边界");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      // 1. Wait for merged exploration group + mid-turn prose to appear
+      await page.waitForSelector('[data-testid="execution-explore-group-explore-r1"]', { timeout: 10_000 });
+      await page.waitForFunction(
+        (expected) => (document.querySelector('[data-testid="live-run-stream"]')?.textContent ?? "").includes(expected),
+        { timeout: 10_000 },
+        midProse,
+      );
+
+      // Verify exploration group merged both reads and both thinking blocks into 1 compact row
+      const exploreText = await page.$eval(
+        '[data-testid="execution-explore-group-explore-r1"]',
+        (el) => el.textContent ?? "",
+      );
+      expect(exploreText).toContain("查阅 2 个文件");
+      expect(exploreText).toContain("思考");
+
+      // Record Y coordinate of midProse BEFORE tool.start arrives
+      const topBeforeTool = await page.evaluate((text) => {
+        const live = document.querySelector('[data-testid="live-run-stream"]');
+        if (!live) return -1;
+        const p = Array.from(live.querySelectorAll("p")).find((el) => (el.textContent ?? "").includes(text));
+        return p ? Math.round(p.getBoundingClientRect().top) : -1;
+      }, midProse);
+      expect(topBeforeTool).toBeGreaterThan(0);
+
+      // 2. Trigger edit_file tool call AFTER midProse
+      gates.releaseToolAfterMidProse?.();
+      await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
+
+      // Verify footer shows accurate live activity ("编辑文件…"), NOT "等待响应…"
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "").includes("编辑文件"),
+        { timeout: 5_000 },
+      );
+
+      // Verify midProse stayed at the SAME position (no teleportation!) and edit_file sits strictly BELOW it
+      const layoutAfterTool = await page.evaluate((text) => {
+        const live = document.querySelector('[data-testid="live-run-stream"]');
+        if (!live) return null;
+        const proseEl = Array.from(live.querySelectorAll("p")).find((el) => (el.textContent ?? "").includes(text));
+        const editEl = live.querySelector('[data-testid="execution-step-w1"]');
+        if (!proseEl || !editEl) return null;
+        return {
+          proseTop: Math.round(proseEl.getBoundingClientRect().top),
+          proseBottom: Math.round(proseEl.getBoundingClientRect().bottom),
+          editTop: Math.round(editEl.getBoundingClientRect().top),
+        };
+      }, midProse);
+      expect(layoutAfterTool).not.toBeNull();
+      expect(Math.abs(layoutAfterTool!.proseTop - topBeforeTool)).toBeLessThanOrEqual(8);
+      expect(layoutAfterTool!.editTop).toBeGreaterThanOrEqual(layoutAfterTool!.proseBottom - 2);
+
+      // 3. Finish turn -> verify chronological order (explore -> midProse -> edit -> finalReply) with zero duplication
+      gates.releaseFinalAnswer?.();
+      await page.waitForFunction(
+        (expected) =>
+          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes(expected) &&
+          !document.querySelector('[data-testid="live-run-stream"]'),
+        { timeout: 10_000 },
+        finalReply,
+      );
+
+      const completedOrder = await page.evaluate(
+        ({ mid, fin }) => {
+          const msg = document.querySelector('[data-testid^="msg-assistant-"]');
+          if (!msg) return null;
+          const explore = msg.querySelector('[data-testid="execution-explore-group-explore-r1"]');
+          const edit = msg.querySelector('[data-testid="execution-step-w1"]');
+          const paragraphs = Array.from(msg.querySelectorAll("p"));
+          const midMatches = paragraphs.filter((p) => (p.textContent ?? "").includes(mid));
+          const finMatches = paragraphs.filter((p) => (p.textContent ?? "").includes(fin));
+          if (!explore || !edit || midMatches.length !== 1 || finMatches.length !== 1) {
+            return { ok: false, midCount: midMatches.length, finCount: finMatches.length };
+          }
+          return {
+            ok: true,
+            exploreTop: explore.getBoundingClientRect().top,
+            midTop: midMatches[0]!.getBoundingClientRect().top,
+            editTop: edit.getBoundingClientRect().top,
+            finTop: finMatches[0]!.getBoundingClientRect().top,
+          };
+        },
+        { mid: midProse, fin: finalReply },
+      );
+      expect(completedOrder?.ok).toBe(true);
+      if (completedOrder && "exploreTop" in completedOrder) {
+        expect(completedOrder.exploreTop).toBeLessThan(completedOrder.midTop!);
+        expect(completedOrder.midTop!).toBeLessThan(completedOrder.editTop!);
+        expect(completedOrder.editTop!).toBeLessThan(completedOrder.finTop!);
+      }
+
+      // 4. Send Turn 2 -> Strategy A auto-collapses Turn 1's process steps into its 1-line summary
+      await page.waitForSelector('[data-testid="composer-send-btn"]', { timeout: 10_000 });
+      await page.type('[data-testid="composer-input"]', "继续下一轮");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("第二轮已完成。"),
+        { timeout: 10_000 },
+      );
+      await page.waitForFunction(
+        () => {
+          const trigger = document.querySelector('[data-testid="message-execution-steps-trigger"]');
+          return trigger?.getAttribute("aria-expanded") === "false";
+        },
+        { timeout: 10_000 },
+      );
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
 });

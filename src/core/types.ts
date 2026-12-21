@@ -51,6 +51,7 @@ export type {
   DriverOsSandboxMode,
   DriverCapabilities,
   RunDispatchReason,
+  AssistantMessagePhase,
   RunToolCategory,
   RunTokenUsage,
   RunCostSummary,

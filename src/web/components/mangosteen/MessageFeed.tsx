@@ -32,7 +32,11 @@ import { isFailedCheckResult } from "../../lib/checkFixPrompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
-import { resolveLiveReplyText } from "../../lib/toolShape.ts";
+import {
+  resolveLiveReplyText,
+  resolveTrailingLiveText,
+  stripRenderedProsePrefix,
+} from "../../lib/toolShape.ts";
 import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
@@ -58,7 +62,14 @@ import { Spinner } from "../ui/spinner.tsx";
 import { AttachmentPreview } from "./AttachmentPreview.tsx";
 import { ChatTypingIndicator } from "./ChatTypingIndicator.tsx";
 import { ConversationTurnRail } from "./ConversationTurnRail.tsx";
-import { ExecutionSteps } from "./ExecutionSteps.tsx";
+import {
+  buildProcessTimeline,
+  deriveLiveTimelineActivity,
+  ExecutionSteps,
+  extractRenderedProseTexts,
+  resolveTrailingLiveThinking,
+  useRunTraceEvents,
+} from "./ExecutionSteps.tsx";
 import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
 import { ReviewFindingsList } from "./ReviewFindingsList.tsx";
@@ -189,7 +200,6 @@ function UserMessageContent({ text, pasteBlocks }: { text: string; pasteBlocks?:
   );
 }
 
-const EMPTY_TRACE_EVENTS: never[] = [];
 const EMPTY_SETTLED_RUNS: SettledRunSnapshot[] = [];
 
 function ElapsedSeconds({ startedAt }: { startedAt: number }) {
@@ -273,15 +283,63 @@ function AssistantMessageItem({
   const runId = msg?.runId ?? liveRun?.id;
   const liveDelta = useStreamStore((s) => (streaming && runId ? s.deltasByRun[runId] : undefined));
   const runPhase = useStreamStore((s) => (streaming && runId ? s.runPhaseByRun[runId] : undefined));
-  const traceEvents = useStreamStore((s) => (!msg && runId ? (s.tracesByRun[runId] ?? EMPTY_TRACE_EVENTS) : EMPTY_TRACE_EVENTS));
+
+  const [stepsExpanded, setStepsExpanded] = useState(() => defaultExpandedSteps);
+  const [userToggledSteps, setUserToggledSteps] = useState(false);
+
+  // Strategy A: keep latest turn's flat interleaved timeline open; auto-collapse once a newer turn starts
+  // unless the user manually toggled this turn's steps disclosure.
+  useEffect(() => {
+    if (streaming || userToggledSteps) return;
+    setStepsExpanded(defaultExpandedSteps);
+  }, [defaultExpandedSteps, streaming, userToggledSteps]);
 
   const effectiveDelta = streaming ? liveDelta : settledDelta;
-  const liveReplyText = useMemo(
-    () => (msg ? "" : resolveLiveReplyText(traceEvents, effectiveDelta)),
-    [msg, traceEvents, effectiveDelta],
+  const {
+    events: traceEvents,
+    loading: traceLoading,
+    trackedStepCount,
+  } = useRunTraceEvents({
+    projectId,
+    taskId,
+    runId,
+    live: streaming,
+    enabled: Boolean(runId) && (streaming || stepsExpanded),
+  });
+
+  const timelineNodes = useMemo(
+    () => buildProcessTimeline(traceEvents, streaming ? liveDelta?.thinking : undefined, effectiveDelta),
+    [traceEvents, streaming, liveDelta?.thinking, effectiveDelta],
   );
+  const renderedProseTexts = useMemo(() => extractRenderedProseTexts(timelineNodes), [timelineNodes]);
+  const hasLiveThinking = useMemo(
+    () => Boolean(streaming && resolveTrailingLiveThinking(traceEvents, liveDelta?.thinking)),
+    [streaming, traceEvents, liveDelta?.thinking],
+  );
+
+  const liveReplyText = useMemo(() => {
+    if (msg) return "";
+    if (!stepsExpanded) {
+      return resolveLiveReplyText(traceEvents, effectiveDelta);
+    }
+    return resolveTrailingLiveText(traceEvents, effectiveDelta, hasLiveThinking);
+  }, [msg, stepsExpanded, traceEvents, effectiveDelta, hasLiveThinking]);
   const smoothedLiveReplyText = useSmoothedStreamText(liveReplyText, streaming && !msg);
-  const contentText = msg ? msg.text : smoothedLiveReplyText;
+  const contentText = useMemo(() => {
+    if (!msg) return smoothedLiveReplyText;
+    if (stepsExpanded && renderedProseTexts.length > 0) {
+      return stripRenderedProsePrefix(msg.text, renderedProseTexts);
+    }
+    return msg.text;
+  }, [msg, smoothedLiveReplyText, stepsExpanded, renderedProseTexts]);
+
+  const liveActivityLabel = useMemo(() => {
+    if (!streaming) return "";
+    if (runPhase && timelineNodes.length === 0 && !contentText) {
+      return formatRunPhaseLabel(runPhase);
+    }
+    return deriveLiveTimelineActivity(timelineNodes, Boolean(contentText)) ?? formatRunPhaseLabel(runPhase);
+  }, [streaming, runPhase, timelineNodes, contentText]);
 
   const isFailed = runRecord?.status === "failed";
   const isCancelled = runRecord?.status === "cancelled";
@@ -316,70 +374,79 @@ function AssistantMessageItem({
 
   return (
     <div className="group/msg min-w-0" data-testid={rootTestId}>
-      {(runId || msg?.stepsSummary) && (
-        <ExecutionSteps
-          projectId={projectId}
-          taskId={taskId}
-          runId={runId}
-          runAction={liveRun?.action ?? runRecord?.action}
-          summary={msg?.stepsSummary}
-          live={streaming}
-          liveThinking={streaming ? liveDelta?.thinking : undefined}
-          defaultExpanded={defaultExpandedSteps}
-        />
-      )}
-
-      <div
-        data-testid={showStatusFrame ? `msg-status-${runRecord!.status}` : undefined}
-        className={cn(
-          "min-w-0",
-          showStatusFrame && "rounded-xl border p-3",
-          isFailed && "border-destructive/30 bg-destructive/10",
-          isCancelled && "border-border bg-surface",
+      <MarkdownMediaProvider value={mediaContextValue}>
+        {(runId || msg?.stepsSummary) && (
+          <ExecutionSteps
+            projectId={projectId}
+            taskId={taskId}
+            runId={runId}
+            runAction={liveRun?.action ?? runRecord?.action}
+            summary={msg?.stepsSummary}
+            live={streaming}
+            liveThinking={streaming ? liveDelta?.thinking : undefined}
+            liveDelta={effectiveDelta}
+            defaultExpanded={defaultExpandedSteps}
+            expanded={stepsExpanded}
+            onExpandedChange={(next) => {
+              setUserToggledSteps(true);
+              setStepsExpanded(next);
+            }}
+            externalEvents={traceEvents}
+            externalLoading={traceLoading}
+            externalTrackedStepCount={trackedStepCount}
+          />
         )}
-      >
-        {showStatusFrame && msg && (
-          <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-2 font-medium">
-              {isFailed ? (
-                <>
-                  <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
-                  <span className="text-destructive">运行失败</span>
-                </>
-              ) : (
-                <>
-                  <Square aria-hidden="true" className="size-3 text-muted-foreground" />
-                  <span className="text-muted-foreground">已停止</span>
-                </>
+
+        <div
+          data-testid={showStatusFrame ? `msg-status-${runRecord!.status}` : undefined}
+          className={cn(
+            "min-w-0",
+            showStatusFrame && "rounded-xl border p-3",
+            isFailed && "border-destructive/30 bg-destructive/10",
+            isCancelled && "border-border bg-surface",
+          )}
+        >
+          {showStatusFrame && msg && (
+            <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 font-medium">
+                {isFailed ? (
+                  <>
+                    <XCircle aria-hidden="true" className="size-3.5 text-destructive" />
+                    <span className="text-destructive">运行失败</span>
+                  </>
+                ) : (
+                  <>
+                    <Square aria-hidden="true" className="size-3 text-muted-foreground" />
+                    <span className="text-muted-foreground">已停止</span>
+                  </>
+                )}
+              </span>
+              {prevUserMsg && !taskClosed && onRetryAssistant && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  disabled={isBusy}
+                  data-testid={`msg-status-retry-${msg.id}`}
+                  title={
+                    isBusy
+                      ? "运行中请先停止"
+                      : hasLaterMessages
+                        ? "回退并重试此轮（将预览后续消息截断）"
+                        : "重试"
+                  }
+                  onClick={() => void onRetryAssistant(msg, prevUserMsg, runRecord)}
+                >
+                  <RotateCcw aria-hidden="true" className="size-3" />
+                  <span>重试</span>
+                </Button>
               )}
-            </span>
-            {prevUserMsg && !taskClosed && onRetryAssistant && (
-              <Button
-                type="button"
-                size="xs"
-                variant="outline"
-                disabled={isBusy}
-                data-testid={`msg-status-retry-${msg.id}`}
-                title={
-                  isBusy
-                    ? "运行中请先停止"
-                    : hasLaterMessages
-                      ? "回退并重试此轮（将预览后续消息截断）"
-                      : "重试"
-                }
-                onClick={() => void onRetryAssistant(msg, prevUserMsg, runRecord)}
-              >
-                <RotateCcw aria-hidden="true" className="size-3" />
-                <span>重试</span>
-              </Button>
-            )}
-          </div>
-        )}
+            </div>
+          )}
 
-        <MarkdownMediaProvider value={mediaContextValue}>
           {contentText ? <MarkdownContent content={contentText} streaming={streaming} /> : null}
-        </MarkdownMediaProvider>
-      </div>
+        </div>
+      </MarkdownMediaProvider>
 
       {unreferencedAttachments.length > 0 && (
         <AttachmentPreview
@@ -407,9 +474,9 @@ function AssistantMessageItem({
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
               <Spinner className="size-3.5 text-brand" />
               <span className="font-medium text-foreground">{runActionLabel(liveRun.action)}</span>
-              {!contentText && (
+              {liveActivityLabel && (
                 <span data-testid="live-run-phase" className="text-muted-foreground">
-                  {formatRunPhaseLabel(runPhase)}
+                  {liveActivityLabel}
                 </span>
               )}
             </div>

@@ -122,6 +122,8 @@ export type RunDispatchReason =
   | "sota_escalate"
   | "delivery_suggest";
 
+export type AssistantMessagePhase = "commentary" | "final_answer";
+
 export type RunToolCategory =
   | "read"
   | "write"
@@ -301,6 +303,7 @@ export type RunTraceEvent =
       type: "assistant.message";
       turnIndex: number;
       text: string;
+      phase?: AssistantMessagePhase;
       truncated?: boolean;
     }
   | {

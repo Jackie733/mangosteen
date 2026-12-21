@@ -17,16 +17,17 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { isBriefPreToolCommentary, isUserInteractionTool } from "../../../core/reply_segments.ts";
+import { isUserInteractionTool } from "../../../core/reply_segments.ts";
 import {
   GENERAL_WORKSPACE_ID,
+  type AssistantMessagePhase,
   type RunToolCategory,
   type RunTraceEvent,
   type TaskMessageStepSummary,
 } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
-import { inferToolShape } from "../../lib/toolShape.ts";
+import { findLastTimelineStepSeq, inferToolShape, type LiveReplyDeltaInput } from "../../lib/toolShape.ts";
 import { cn } from "../../lib/utils.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -54,6 +55,19 @@ export interface ExecutionStepItem {
   startedAt?: number;
 }
 
+export type ExploreGroupItem =
+  | {
+      kind: "thinking";
+      id: string;
+      text: string;
+      durationMs?: number;
+      startedAt?: number;
+    }
+  | {
+      kind: "tool";
+      step: ExecutionStepItem;
+    };
+
 export type ProcessTimelineNode =
   | {
       kind: "thinking";
@@ -67,6 +81,7 @@ export type ProcessTimelineNode =
       kind: "commentary";
       id: string;
       text: string;
+      phase?: AssistantMessagePhase;
     }
   | {
       kind: "tool";
@@ -78,13 +93,17 @@ export type ProcessTimelineNode =
       kind: "explore_group";
       id: string;
       steps: ExecutionStepItem[];
+      items: ExploreGroupItem[];
+      thinkingCount: number;
+      thinkingMs: number;
       status: "running" | "done";
       durationMs?: number;
     };
 
-const COMPACT_VISIBLE_NODES = 12;
-const COMPACT_NODE_THRESHOLD = 14;
+const COMPACT_VISIBLE_NODES = 14;
+const COMPACT_NODE_THRESHOLD = 18;
 const EMPTY_EDITED_FILES: string[] = [];
+const EMPTY_EVENTS: RunTraceEvent[] = [];
 
 export function formatShortFileLabels(paths: readonly string[]): string[] {
   const normalized = paths.map((p) => p.replace(/\\/g, "/").replace(/^\.\//, ""));
@@ -197,7 +216,7 @@ function formatDurationMs(ms?: number): string | null {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-function resolveTrailingLiveThinking(
+export function resolveTrailingLiveThinking(
   events: readonly RunTraceEvent[],
   liveThinking?: string,
 ): string {
@@ -324,33 +343,148 @@ function isExploreCategory(category?: RunToolCategory): boolean {
   return category === "read" || category === "search" || category === "web";
 }
 
+function isQuietExplorationNode(
+  node: ProcessTimelineNode,
+): node is
+  | Extract<ProcessTimelineNode, { kind: "thinking" }>
+  | Extract<ProcessTimelineNode, { kind: "tool" }> {
+  if (node.kind === "thinking") {
+    return node.status === "done";
+  }
+  if (node.kind === "tool") {
+    return (
+      node.children.length === 0 &&
+      node.step.status !== "error" &&
+      isExploreCategory(node.step.category)
+    );
+  }
+  return false;
+}
+
 /**
- * Route A chronological process timeline builder:
- * - Preserves thinking blocks with accurate durationMs
- * - Interleaves brief pre-tool commentary notes (from `assistant.message` before `tool.start`)
+ * Append-only chronological interleaved timeline builder:
+ * - Preserves ALL intermediate `assistant.message` blocks emitted before subsequent tools or thinking
+ *   in exact chronological order (never dropping or teleporting text across zones!)
+ * - Prefers untruncated live delta text from `delta.trackedBoundaries` when trace events are bounded
  * - Nests child tool calls under their parent subagent (`parentCallId`)
- * - Aggregates 2+ consecutive successful read-only exploration steps (`read`/`search`/`web`)
- *   into a single expandable group while keeping single steps, writes, commands, and errors prominent.
+ * - Merges consecutive quiet exploration cycles (completed `thinking` + non-error `read`/`search`/`web`
+ *   when >= 2 explore tools or >= 2 thinking blocks) into a single compact expandable group while
+ *   keeping live thinking, prose, writes, commands, subagents, questions, and errors prominent.
  */
 export function buildProcessTimeline(
   events: readonly RunTraceEvent[],
   liveThinking?: string,
+  delta?: LiveReplyDeltaInput,
 ): ProcessTimelineNode[] {
+  const untruncatedMsgBySeq = new Map<number, { text: string; phase?: AssistantMessagePhase }>();
+  const preToolTextBySeq = new Map<number, string>();
+  if (delta?.trackedBoundaries) {
+    for (const b of delta.trackedBoundaries) {
+      if (b.kind === "assistant.message" && b.text?.trim()) {
+        untruncatedMsgBySeq.set(b.seq, {
+          text: b.text.trim(),
+          ...(b.phase ? { phase: b.phase } : {}),
+        });
+      } else if (b.kind === "tool.start" && b.preToolText?.trim()) {
+        preToolTextBySeq.set(b.seq, b.preToolText.trim());
+      }
+    }
+  }
+
   const rawEntries: Array<{ seq: number; node: ProcessTimelineNode }> = [];
   const toolNodeByCallId = new Map<string, Extract<ProcessTimelineNode, { kind: "tool" }>>();
   const childStepByCallId = new Map<string, { parent: Extract<ProcessTimelineNode, { kind: "tool" }>; idx: number }>();
-  let pendingMsgs: Array<{ seq: number; text: string }> = [];
+  let pendingMsgs: Array<{ seq: number; text: string; phase?: AssistantMessagePhase }> = [];
+
+  const flushPendingMsgs = () => {
+    if (pendingMsgs.length === 0) return;
+    for (const msg of pendingMsgs) {
+      rawEntries.push({
+        seq: msg.seq,
+        node: {
+          kind: "commentary",
+          id: `commentary-${msg.seq}`,
+          text: msg.text,
+          ...(msg.phase ? { phase: msg.phase } : {}),
+        },
+      });
+    }
+    pendingMsgs = [];
+  };
+
+  // Reconstruct earlier prose evicted from the 400-event trace ring buffer using trackedBoundaries,
+  // provided those prose entries occurred strictly before a later timeline step or live thinking.
+  const trailing = resolveTrailingLiveThinking(events, liveThinking);
+  if (delta?.trackedBoundaries && delta.trackedBoundaries.length > 0) {
+    let earliestEventSeq = Number.POSITIVE_INFINITY;
+    for (const ev of events) {
+      if (ev.seq < earliestEventSeq) earliestEventSeq = ev.seq;
+    }
+    const lastStepSeq = findLastTimelineStepSeq(events, delta);
+    const hasLaterLiveThinking = Boolean(trailing);
+    let lastEvictedProse = "";
+
+    for (const b of delta.trackedBoundaries) {
+      if (b.seq >= earliestEventSeq) continue;
+      if (b.kind === "assistant.message") {
+        const clean = b.text?.trim() ?? "";
+        if (clean && (b.seq < lastStepSeq || hasLaterLiveThinking)) {
+          rawEntries.push({
+            seq: b.seq,
+            node: {
+              kind: "commentary",
+              id: `commentary-${b.seq}`,
+              text: clean,
+              ...(b.phase ? { phase: b.phase } : {}),
+            },
+          });
+          lastEvictedProse = clean;
+        }
+      } else if (b.kind === "tool.start") {
+        const preTool = b.preToolText?.trim() ?? "";
+        if (
+          preTool &&
+          preTool !== lastEvictedProse &&
+          !lastEvictedProse.endsWith(preTool) &&
+          (b.seq <= lastStepSeq || hasLaterLiveThinking)
+        ) {
+          rawEntries.push({
+            seq: b.seq - 0.5,
+            node: {
+              kind: "commentary",
+              id: `commentary-pre-${b.seq}`,
+              text: preTool,
+            },
+          });
+          lastEvictedProse = preTool;
+        }
+      }
+    }
+  }
 
   for (const ev of events) {
     if (ev.type === "assistant.message") {
-      const clean = ev.text.trim();
-      if (clean) pendingMsgs.push({ seq: ev.seq, text: clean });
+      const untruncated = untruncatedMsgBySeq.get(ev.seq);
+      const clean = (untruncated && untruncated.text.length >= ev.text.trim().length
+        ? untruncated.text
+        : ev.text
+      ).trim();
+      const phase = ev.phase ?? untruncated?.phase;
+      if (clean) {
+        pendingMsgs.push({
+          seq: ev.seq,
+          text: clean,
+          ...(phase ? { phase } : {}),
+        });
+      }
       continue;
     }
 
     if (ev.type === "thinking") {
       const trimmed = ev.text.trim();
       if (!trimmed) continue;
+      // Keep any preceding assistant text strictly ABOVE this thinking block.
+      flushPendingMsgs();
       rawEntries.push({
         seq: ev.seq,
         node: {
@@ -366,20 +500,18 @@ export function buildProcessTimeline(
     }
 
     if (ev.type === "tool.start") {
-      if (pendingMsgs.length > 0) {
-        for (const msg of pendingMsgs) {
-          if (isBriefPreToolCommentary(msg.text, ev.toolName)) {
-            rawEntries.push({
-              seq: msg.seq,
-              node: {
-                kind: "commentary",
-                id: `commentary-${msg.seq}`,
-                text: msg.text,
-              },
-            });
-          }
-        }
-        pendingMsgs = [];
+      const lastPendingText = pendingMsgs.length > 0 ? pendingMsgs[pendingMsgs.length - 1]!.text : "";
+      flushPendingMsgs();
+      const preTool = preToolTextBySeq.get(ev.seq);
+      if (preTool && preTool !== lastPendingText && !lastPendingText.endsWith(preTool)) {
+        rawEntries.push({
+          seq: ev.seq - 0.5,
+          node: {
+            kind: "commentary",
+            id: `commentary-pre-${ev.seq}`,
+            text: preTool,
+          },
+        });
       }
 
       const item: ExecutionStepItem = {
@@ -483,6 +615,10 @@ export function buildProcessTimeline(
         continue;
       }
 
+      // Orphan tool.end (no prior tool.start, e.g. Codex fileChange) creates a new timeline node,
+      // so flush any preceding assistant prose to stay symmetric with findLastTimelineStepSeq().
+      flushPendingMsgs();
+
       const item: ExecutionStepItem = {
         id: ev.callId,
         kind: "tool",
@@ -514,12 +650,15 @@ export function buildProcessTimeline(
     }
   }
 
-  // Sort strictly by original trace event sequence so commentary buffered before a thinking block
-  // stays in true chronological order rather than moving behind the thinking block.
+  if (trailing) {
+    // If live thinking starts after a flushed assistant message, keep that message above live thinking.
+    flushPendingMsgs();
+  }
+
+  // Sort strictly by original trace event sequence so all prose, thinking, and tools stay chronological.
   rawEntries.sort((a, b) => a.seq - b.seq);
   const rawNodes = rawEntries.map((entry) => entry.node);
 
-  const trailing = resolveTrailingLiveThinking(events, liveThinking);
   if (trailing) {
     rawNodes.push({
       kind: "thinking",
@@ -529,52 +668,200 @@ export function buildProcessTimeline(
     });
   }
 
-  // Group 2+ consecutive non-error read/search/web tool nodes into compact explore groups
+  // Group consecutive quiet exploration cycles (completed thinking + read/search/web tools)
+  // when there are >= 2 explore tools or >= 2 thinking blocks, eliminating alternating zebra stripes.
   const grouped: ProcessTimelineNode[] = [];
-  let exploreRun: Extract<ProcessTimelineNode, { kind: "tool" }>[] = [];
+  let quietRun: Array<
+    Extract<ProcessTimelineNode, { kind: "thinking" }> | Extract<ProcessTimelineNode, { kind: "tool" }>
+  > = [];
 
-  const flushExploreRun = () => {
-    if (exploreRun.length === 0) return;
-    if (exploreRun.length === 1) {
-      grouped.push(exploreRun[0]!);
-    } else {
-      const steps = exploreRun.map((n) => n.step);
+  const flushQuietRun = () => {
+    if (quietRun.length === 0) return;
+    let toolCount = 0;
+    let thinkingCount = 0;
+    for (const n of quietRun) {
+      if (n.kind === "tool") toolCount += 1;
+      else thinkingCount += 1;
+    }
+
+    if (toolCount >= 2 || thinkingCount >= 2) {
+      const steps: ExecutionStepItem[] = [];
+      const items: ExploreGroupItem[] = [];
+      let thinkingMs = 0;
+      let toolDurationMs = 0;
+
+      for (const n of quietRun) {
+        if (n.kind === "tool") {
+          steps.push(n.step);
+          items.push({ kind: "tool", step: n.step });
+          toolDurationMs += n.step.durationMs ?? 0;
+        } else {
+          items.push({
+            kind: "thinking",
+            id: n.id,
+            text: n.text,
+            durationMs: n.durationMs,
+            startedAt: n.startedAt,
+          });
+          thinkingMs += n.durationMs ?? 0;
+        }
+      }
+
       const anyRunning = steps.some((s) => s.status === "running");
-      const totalMs = steps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+      const totalMs = toolDurationMs + thinkingMs;
+      const firstItem = items[0]!;
+      const fallbackId = firstItem.kind === "thinking" ? firstItem.id : firstItem.step.id;
+      const groupId = steps.length > 0 ? `explore-${steps[0]!.id}` : `explore-${fallbackId}`;
       grouped.push({
         kind: "explore_group",
-        id: `explore-${steps[0]!.id}`,
+        id: groupId,
         steps,
+        items,
+        thinkingCount,
+        thinkingMs,
         status: anyRunning ? "running" : "done",
         ...(totalMs > 0 ? { durationMs: totalMs } : {}),
       });
+    } else {
+      for (const n of quietRun) {
+        grouped.push(n);
+      }
     }
-    exploreRun = [];
+    quietRun = [];
   };
 
   for (const node of rawNodes) {
-    if (
-      node.kind === "tool" &&
-      node.children.length === 0 &&
-      node.step.status !== "error" &&
-      isExploreCategory(node.step.category)
-    ) {
-      exploreRun.push(node);
+    if (isQuietExplorationNode(node)) {
+      quietRun.push(node);
     } else {
-      flushExploreRun();
+      flushQuietRun();
       grouped.push(node);
     }
   }
-  flushExploreRun();
+  flushQuietRun();
 
   return grouped;
 }
 
-function buildExploreGroupLabel(steps: readonly ExecutionStepItem[]): string {
+export type RenderableTimelineEntry =
+  | { kind: "node"; node: ProcessTimelineNode }
+  | { kind: "compacted"; id: string; hiddenCount: number };
+
+/**
+ * Compacts older non-prose steps when a long timeline exceeds `COMPACT_NODE_THRESHOLD`,
+ * while keeping EVERY `commentary` (prose) node visible in exact chronological position
+ * so persisted answer text stripped from the bottom is never hidden by compaction.
+ */
+export function selectVisibleTimelineEntries(
+  nodes: readonly ProcessTimelineNode[],
+  showAll: boolean,
+): { entries: RenderableTimelineEntry[]; totalHidden: number } {
+  if (showAll || nodes.length <= COMPACT_NODE_THRESHOLD) {
+    return {
+      entries: nodes.map((node) => ({ kind: "node", node })),
+      totalHidden: 0,
+    };
+  }
+
+  const cutoff = nodes.length - COMPACT_VISIBLE_NODES;
+  const entries: RenderableTimelineEntry[] = [];
+  let hiddenRunCount = 0;
+  let hiddenRunStart = 0;
+  let totalHidden = 0;
+
+  const flushHiddenRun = () => {
+    if (hiddenRunCount === 0) return;
+    entries.push({
+      kind: "compacted",
+      id: `compacted-${hiddenRunStart}`,
+      hiddenCount: hiddenRunCount,
+    });
+    hiddenRunCount = 0;
+  };
+
+  for (let i = 0; i < cutoff; i++) {
+    const node = nodes[i]!;
+    if (node.kind === "commentary") {
+      flushHiddenRun();
+      entries.push({ kind: "node", node });
+    } else {
+      if (hiddenRunCount === 0) hiddenRunStart = i;
+      hiddenRunCount += 1;
+      totalHidden += 1;
+    }
+  }
+  flushHiddenRun();
+
+  for (let i = cutoff; i < nodes.length; i++) {
+    entries.push({ kind: "node", node: nodes[i]! });
+  }
+
+  return { entries, totalHidden };
+}
+
+export function extractRenderedProseTexts(nodes: readonly ProcessTimelineNode[]): string[] {
+  const texts: string[] = [];
+  for (const node of nodes) {
+    if (node.kind === "commentary" && node.text.trim()) {
+      texts.push(node.text.trim());
+    }
+  }
+  return texts;
+}
+
+export function deriveLiveTimelineActivity(
+  nodes: readonly ProcessTimelineNode[],
+  hasTrailingText: boolean,
+): string | null {
+  if (hasTrailingText) return "生成回复…";
+
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]!;
+    if (node.kind === "thinking" && node.status === "running") {
+      return "思考中…";
+    }
+    if (node.kind === "tool" && node.step.status === "running") {
+      if (isUserInteractionTool(node.step.toolName)) return "等待你的回答…";
+      switch (node.step.category) {
+        case "read":
+          return "查阅文件…";
+        case "search":
+          return "搜索代码…";
+        case "web":
+          return "联网检索…";
+        case "write":
+          return "编辑文件…";
+        case "bash":
+        case "mgs_cli":
+          return "运行命令…";
+        case "subagent":
+          return "子代理执行中…";
+        default:
+          return "执行工具…";
+      }
+    }
+    if (node.kind === "explore_group" && node.status === "running") {
+      const running = node.steps.find((s) => s.status === "running");
+      if (running?.category === "search") return "搜索代码…";
+      if (running?.category === "web") return "联网检索…";
+      return "查阅文件…";
+    }
+  }
+
+  if (nodes.length > 0) {
+    return "思考下一步…";
+  }
+
+  return null;
+}
+
+function buildExploreGroupLabel(
+  node: Extract<ProcessTimelineNode, { kind: "explore_group" }>,
+): string {
   let reads = 0;
   let searches = 0;
   let webs = 0;
-  for (const s of steps) {
+  for (const s of node.steps) {
     if (s.category === "read") reads += 1;
     else if (s.category === "search") searches += 1;
     else if (s.category === "web") webs += 1;
@@ -583,7 +870,138 @@ function buildExploreGroupLabel(steps: readonly ExecutionStepItem[]): string {
   if (reads > 0) parts.push(`查阅 ${reads} 个文件`);
   if (searches > 0) parts.push(`搜索 ${searches} 次`);
   if (webs > 0) parts.push(`联网 ${webs} 次`);
-  return parts.join(" · ") || `探索 ${steps.length} 步`;
+  if (node.thinkingCount > 0) {
+    if (node.thinkingMs > 0) {
+      parts.push(`思考 ${Math.max(1, Math.round(node.thinkingMs / 1000))}s`);
+    } else if (parts.length === 0) {
+      parts.push(`思考 ${node.thinkingCount} 次`);
+    } else {
+      parts.push("思考");
+    }
+  }
+  return parts.join(" · ") || `探索 ${node.steps.length} 步`;
+}
+
+/**
+ * Shared run trace hook used by both AssistantMessageItem and standalone ExecutionSteps.
+ * Handles live gap hydration via WS+HTTP merge and lazy HTTP fetch for persisted runs.
+ */
+export function useRunTraceEvents({
+  projectId,
+  taskId,
+  runId,
+  live,
+  enabled,
+}: {
+  projectId: string | null;
+  taskId: string;
+  runId?: string;
+  live: boolean;
+  enabled: boolean;
+}): {
+  events: RunTraceEvent[];
+  loading: boolean;
+  trackedStepCount: number;
+} {
+  const storeEvents = useStreamStore((s) => (runId ? s.tracesByRun[runId] : undefined));
+  const trackedStepCount = useStreamStore((s) => (runId ? (s.stepCountByRun[runId] ?? 0) : 0));
+  const mergeRunTraces = useStreamStore((s) => s.mergeRunTraces);
+
+  const [loading, setLoading] = useState(false);
+  const [fetchedEvents, setFetchedEvents] = useState<RunTraceEvent[] | null>(null);
+  const activeHydrationTargetRef = useRef("");
+  const currentHydrationKey = `${projectId ?? "__local__"}:${taskId}:${runId ?? ""}`;
+  activeHydrationTargetRef.current = currentHydrationKey;
+  const isUnmountedRef = useRef(false);
+  const inFlightHydrationKeyRef = useRef<string | null>(null);
+  const completedEmptyHydrationKeyRef = useRef<string | null>(null);
+  const completedGapHydrationKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+    };
+  }, []);
+
+  // Reset fetchedEvents when runId/taskId changes
+  useEffect(() => {
+    setFetchedEvents(null);
+    setLoading(false);
+  }, [currentHydrationKey]);
+
+  const storeEventCount = storeEvents?.length ?? 0;
+  const hasStoreEvents = storeEventCount > 0;
+  const hasLeadingSeqGap = Boolean(
+    storeEvents && storeEvents.length > 0 && storeEvents.length < 400 && storeEvents[0]!.seq > 1,
+  );
+  const needsEmptyHydration = !hasStoreEvents && completedEmptyHydrationKeyRef.current !== currentHydrationKey;
+  const needsGapHydration = hasLeadingSeqGap && completedGapHydrationKeyRef.current !== currentHydrationKey;
+  const needsLiveHydration = Boolean(
+    live &&
+      runId &&
+      inFlightHydrationKeyRef.current !== currentHydrationKey &&
+      (needsEmptyHydration || needsGapHydration),
+  );
+
+  useEffect(() => {
+    if (!needsLiveHydration || !runId) return;
+    const reqKey = currentHydrationKey;
+    if (inFlightHydrationKeyRef.current === reqKey) return;
+    const launchedForGap = hasLeadingSeqGap;
+    inFlightHydrationKeyRef.current = reqKey;
+    api
+      .getRunTrace(taskId, runId, projectId)
+      .then((res) => {
+        if (inFlightHydrationKeyRef.current === reqKey) {
+          inFlightHydrationKeyRef.current = null;
+        }
+        if (isUnmountedRef.current || activeHydrationTargetRef.current !== reqKey) {
+          return;
+        }
+        completedEmptyHydrationKeyRef.current = reqKey;
+        if (res.events.length > 0) {
+          completedGapHydrationKeyRef.current = reqKey;
+          mergeRunTraces(runId, res.events);
+        } else if (launchedForGap) {
+          completedGapHydrationKeyRef.current = reqKey;
+        }
+      })
+      .catch(() => {
+        if (inFlightHydrationKeyRef.current === reqKey) {
+          inFlightHydrationKeyRef.current = null;
+        }
+      });
+  }, [currentHydrationKey, hasLeadingSeqGap, mergeRunTraces, needsLiveHydration, projectId, runId, storeEventCount, taskId]);
+
+  useEffect(() => {
+    if (live || !enabled || !runId || hasStoreEvents || fetchedEvents !== null) return;
+    let cancelled = false;
+    setLoading(true);
+    api
+      .getRunTrace(taskId, runId, projectId)
+      .then((res) => {
+        if (!cancelled) {
+          setFetchedEvents(res.events);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFetchedEvents([]);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, fetchedEvents, hasStoreEvents, live, projectId, runId, taskId]);
+
+  const events = hasStoreEvents ? storeEvents! : (fetchedEvents ?? EMPTY_EVENTS);
+  return { events, loading, trackedStepCount };
 }
 
 function StepIcon({ step }: { step: ExecutionStepItem }) {
@@ -594,29 +1012,29 @@ function StepIcon({ step }: { step: ExecutionStepItem }) {
     return <XCircle aria-hidden="true" className="size-3.5 shrink-0 text-destructive" />;
   }
   if (step.kind === "thinking") {
-    return <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-brand/85" />;
+    return <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/80" />;
   }
   if (isUserInteractionTool(step.toolName)) {
     return <HelpCircle aria-hidden="true" className="size-3.5 shrink-0 text-brand" />;
   }
   switch (step.category) {
     case "read":
-      return <FileText aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      return <FileText aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/80" />;
     case "search":
-      return <Search aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      return <Search aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/80" />;
     case "write":
       return <FilePenLine aria-hidden="true" className="size-3.5 shrink-0 text-success-foreground" />;
     case "bash":
     case "mgs_cli":
-      return <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      return <Terminal aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/85" />;
     case "web":
-      return <Globe aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      return <Globe aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/80" />;
     case "subagent":
       return <Bot aria-hidden="true" className="size-3.5 shrink-0 text-brand/85" />;
     case "media":
       return <ImageIcon aria-hidden="true" className="size-3.5 shrink-0 text-brand/85" />;
     default:
-      return <Wrench aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+      return <Wrench aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/80" />;
   }
 }
 
@@ -633,6 +1051,7 @@ function ThinkingBlock({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [liveSec, setLiveSec] = useState(0);
   const [hasTopOverflow, setHasTopOverflow] = useState(false);
+  const [fullLiveView, setFullLiveView] = useState(false);
   const startedRef = useRef<number>(Date.now());
 
   useEffect(() => {
@@ -645,14 +1064,14 @@ function ThinkingBlock({
   }, [isLive]);
 
   useEffect(() => {
-    if (!isLive || !viewportRef.current) {
+    if (!isLive || fullLiveView || !viewportRef.current) {
       setHasTopOverflow(false);
       return;
     }
     const el = viewportRef.current;
     el.scrollTop = el.scrollHeight;
     setHasTopOverflow(el.scrollTop > 4);
-  }, [isLive, node.text]);
+  }, [isLive, fullLiveView, node.text]);
 
   const durationText = isLive
     ? liveSec > 0
@@ -660,8 +1079,8 @@ function ThinkingBlock({
       : ""
     : formatDurationMs(node.durationMs);
   const preview = collapseOneLine(node.text, 96);
-  // Live streaming thinking stays visible in a compact bounded viewport unless user collapses it;
-  // completed thinking auto-collapses cleanly to a single subtle row unless user expands it.
+  // Live streaming thinking stays visible in a compact scrollbar-free ticker unless user collapses it;
+  // completed thinking auto-collapses cleanly to a single quiet row unless user expands it.
   const isOpen = isLive ? !open : open;
 
   return (
@@ -669,39 +1088,39 @@ function ThinkingBlock({
       open={isOpen}
       onOpenChange={onToggle}
       data-testid={`execution-step-${node.id}`}
-      className="min-w-0 py-0.5"
+      className="min-w-0"
     >
       <CollapsibleTrigger
         render={
           <button
             type="button"
             data-testid={`execution-step-toggle-${node.id}`}
-            className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
         {isLive ? (
           <Spinner className="size-3 shrink-0 text-brand" />
         ) : (
-          <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+          <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/75" />
         )}
-        <span className="shrink-0 font-medium text-foreground">
+        <span className={cn("shrink-0 font-medium", isLive ? "text-foreground" : "text-muted-foreground")}>
           {isLive ? "思考中" : "思考"}
         </span>
         {durationText && (
-          <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">
+          <span className="shrink-0 font-mono text-xs text-muted-foreground/85 tabular-nums">
             {durationText}
           </span>
         )}
         {!isOpen && preview && (
-          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground/80">
             · {preview}
           </span>
         )}
         <ChevronRight
           aria-hidden="true"
           className={cn(
-            "ms-auto size-3 shrink-0 text-muted-foreground transition-transform duration-150",
+            "ms-auto size-3 shrink-0 text-muted-foreground/70 transition-transform duration-150",
             isOpen && "rotate-90",
           )}
         />
@@ -710,19 +1129,25 @@ function ThinkingBlock({
         <div
           ref={viewportRef}
           data-testid={`execution-step-detail-${node.id}`}
-          onScroll={(e) => {
-            if (!isLive) return;
-            setHasTopOverflow(e.currentTarget.scrollTop > 4);
-          }}
+          data-overflow-top={isLive && !fullLiveView && hasTopOverflow ? "true" : undefined}
+          onClick={
+            isLive && hasTopOverflow && !fullLiveView
+              ? () => setFullLiveView(true)
+              : undefined
+          }
+          title={isLive && hasTopOverflow && !fullLiveView ? "点击展开完整思考" : undefined}
           className={cn(
-            "ms-4 me-2 mt-1 mb-2 overflow-auto border-s-2 border-brand ps-3 pe-1 py-1 text-xs leading-relaxed text-muted-foreground",
-            isLive ? "max-h-36" : "max-h-72",
-            isLive && hasTopOverflow && "mgs-thinking-live-viewport",
+            "ms-3 me-1 mt-1 mb-1.5 border-s-2 ps-3 pe-1 py-0.5 text-xs leading-relaxed text-muted-foreground",
+            isLive
+              ? fullLiveView
+                ? "max-h-72 overflow-y-auto border-brand/55"
+                : "mgs-thinking-live-viewport max-h-[4.75rem] cursor-pointer overflow-y-auto border-brand/45"
+              : "max-h-72 overflow-y-auto border-border",
           )}
         >
           <MarkdownContent
             content={node.text}
-            className="gap-2 text-xs leading-relaxed text-muted-foreground"
+            className="gap-1.5 text-xs leading-relaxed text-muted-foreground"
           />
         </div>
       </CollapsiblePanel>
@@ -804,6 +1229,13 @@ function StepRow({
   );
   const categoryLabel = getStepCategoryLabel(step);
   const durationLabel = formatDurationMs(step.durationMs);
+  const isHighSignal =
+    step.status === "error" ||
+    step.category === "write" ||
+    step.category === "bash" ||
+    step.category === "mgs_cli" ||
+    step.category === "subagent" ||
+    isUserInteractionTool(step.toolName);
   const displayTitle =
     shape.kind === "question"
       ? step.status === "running"
@@ -820,14 +1252,18 @@ function StepRow({
   const rowContent = (
     <>
       <StepIcon step={step} />
-      <span className="shrink-0 text-xs font-medium text-muted-foreground">
+      <span className={cn("shrink-0 text-xs", isHighSignal ? "font-medium text-foreground/85" : "text-muted-foreground")}>
         {categoryLabel}
       </span>
       <span
         className={cn(
-          "min-w-0 flex-1 truncate text-xs text-foreground",
+          "min-w-0 flex-1 truncate text-xs",
           shape.kind !== "question" && "font-mono",
-          step.status === "error" && "text-destructive-foreground",
+          step.status === "error"
+            ? "text-destructive-foreground"
+            : isHighSignal
+              ? "text-foreground"
+              : "text-muted-foreground",
         )}
         title={displayTitle}
       >
@@ -879,12 +1315,12 @@ function StepRow({
         {step.status === "done" && !durationLabel && step.kind === "tool" && shape.kind !== "command" && (
           <Check aria-hidden="true" className="size-3 text-success-foreground" />
         )}
-        {durationLabel && <span className="font-mono tabular-nums">{durationLabel}</span>}
+        {durationLabel && <span className="font-mono text-muted-foreground/85 tabular-nums">{durationLabel}</span>}
         {hasDetail && (
           <ChevronRight
             aria-hidden="true"
             className={cn(
-              "size-3 text-muted-foreground/80 transition-transform duration-150",
+              "size-3 text-muted-foreground/70 transition-transform duration-150",
               open && "rotate-90",
             )}
           />
@@ -899,8 +1335,8 @@ function StepRow({
         <div data-testid={`execution-step-${step.id}`} className="min-w-0">
           <div
             className={cn(
-              "flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left text-xs",
-              step.status === "error" && "bg-destructive/6",
+              "flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs",
+              step.status === "error" && "bg-destructive/8",
             )}
           >
             {rowContent}
@@ -919,8 +1355,8 @@ function StepRow({
                 type="button"
                 data-testid={`execution-step-toggle-${step.id}`}
                 className={cn(
-                  "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs transition-colors hover:bg-background/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
-                  step.status === "error" && "bg-destructive/6 hover:bg-destructive/10",
+                  "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors hover:bg-surface/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  step.status === "error" && "bg-destructive/8 hover:bg-destructive/12",
                 )}
               />
             }
@@ -931,10 +1367,10 @@ function StepRow({
           <CollapsiblePanel>
             <div
               data-testid={`execution-step-detail-${step.id}`}
-              className="ms-4 me-2 mt-1 mb-2 min-w-0 overflow-hidden rounded-e-lg border-s-2 border-border bg-background"
+              className="ms-3 me-1 mt-1 mb-1.5 min-w-0 overflow-hidden rounded-lg border border-border/80 bg-surface/50"
             >
               {shape.kind === "command" ? (
-                <div className="divide-y divide-border">
+                <div className="divide-y divide-border/80">
                   <div className="flex items-center justify-between gap-2 px-3 py-2 font-mono text-xs">
                     <span className="min-w-0 flex-1 truncate text-foreground" title={shape.command}>
                       $ {shape.command}
@@ -983,7 +1419,7 @@ function StepRow({
                   )}
                 </div>
               ) : shape.kind === "patch" ? (
-                <div className="divide-y divide-border">
+                <div className="divide-y divide-border/80">
                   <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                     {shape.filePath ? (
                       <button
@@ -1036,7 +1472,7 @@ function StepRow({
                   )}
                 </div>
               ) : shape.kind === "write" ? (
-                <div className="divide-y divide-border">
+                <div className="divide-y divide-border/80">
                   <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                     {shape.filePath ? (
                       <button
@@ -1063,7 +1499,7 @@ function StepRow({
                   )}
                 </div>
               ) : shape.kind === "question" ? (
-                <div className="divide-y divide-border text-xs">
+                <div className="divide-y divide-border/80 text-xs">
                   {shape.questions.length > 0 && (
                     <div className="flex flex-col gap-2 p-3">
                       {shape.questions.map((q, idx) => (
@@ -1140,7 +1576,7 @@ function StepRow({
                   ))}
                 </div>
               ) : (
-                <div className="divide-y divide-border">
+                <div className="divide-y divide-border/80">
                   {step.detail?.trim() && (
                     <div className="p-3">
                       <div className="mb-1 flex items-center justify-between text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -1179,7 +1615,7 @@ function StepRow({
       )}
 
       {hasChildren && (
-        <div className="ms-4 mt-0.5 flex flex-col gap-0.5 border-s border-border/70 ps-2">
+        <div className="ms-3 mt-0.5 flex flex-col gap-0.5 border-s border-border/70 ps-2.5">
           {nestedChildren!.map((child) => (
             <StepRow
               key={child.id}
@@ -1207,7 +1643,7 @@ function ExploreGroupRow({
   openStepIds: ReadonlySet<string>;
   onToggleStepId: (id: string) => void;
 }) {
-  const summaryLabel = buildExploreGroupLabel(node.steps);
+  const summaryLabel = buildExploreGroupLabel(node);
   const runningStep = node.steps.find((s) => s.status === "running");
   const durationLabel = formatDurationMs(node.durationMs);
 
@@ -1222,42 +1658,58 @@ function ExploreGroupRow({
         render={
           <button
             type="button"
-            className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
         {node.status === "running" ? (
           <Spinner className="size-3 shrink-0 text-brand" />
         ) : (
-          <Layers aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/85" />
+          <Layers aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/75" />
         )}
-        <span className="shrink-0 font-medium text-foreground">{summaryLabel}</span>
+        <span className="shrink-0 font-medium text-muted-foreground">{summaryLabel}</span>
         {runningStep && (
-          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground">
+          <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted-foreground/80">
             {runningStep.title}
           </span>
         )}
-        <span className="ms-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+        <span className="ms-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground/85">
           {durationLabel && <span className="font-mono tabular-nums">{durationLabel}</span>}
           <ChevronRight
             aria-hidden="true"
             className={cn(
-              "size-3 transition-transform duration-150",
+              "size-3 text-muted-foreground/70 transition-transform duration-150",
               open && "rotate-90",
             )}
           />
         </span>
       </CollapsibleTrigger>
       <CollapsiblePanel>
-        <div className="ms-4 mt-1 mb-1 flex flex-col gap-1 border-s border-border ps-2">
-          {node.steps.map((step) => (
-            <StepRow
-              key={step.id}
-              step={step}
-              open={openStepIds.has(step.id)}
-              onToggle={() => onToggleStepId(step.id)}
-            />
-          ))}
+        <div className="ms-3 mt-1 mb-1 flex flex-col gap-0.5 border-s border-border/70 ps-2.5">
+          {node.items.map((item) =>
+            item.kind === "thinking" ? (
+              <ThinkingBlock
+                key={item.id}
+                node={{
+                  kind: "thinking",
+                  id: item.id,
+                  text: item.text,
+                  status: "done",
+                  durationMs: item.durationMs,
+                  startedAt: item.startedAt,
+                }}
+                open={openStepIds.has(item.id)}
+                onToggle={() => onToggleStepId(item.id)}
+              />
+            ) : (
+              <StepRow
+                key={item.step.id}
+                step={item.step}
+                open={openStepIds.has(item.step.id)}
+                onToggle={() => onToggleStepId(item.step.id)}
+              />
+            ),
+          )}
         </div>
       </CollapsiblePanel>
     </Collapsible>
@@ -1272,7 +1724,13 @@ export function ExecutionSteps({
   summary,
   live = false,
   liveThinking,
+  liveDelta,
   defaultExpanded,
+  expanded: controlledExpanded,
+  onExpandedChange,
+  externalEvents,
+  externalLoading,
+  externalTrackedStepCount,
 }: {
   projectId: string | null;
   taskId: string;
@@ -1281,122 +1739,52 @@ export function ExecutionSteps({
   summary?: TaskMessageStepSummary;
   live?: boolean;
   liveThinking?: string;
+  liveDelta?: LiveReplyDeltaInput;
   defaultExpanded?: boolean;
+  expanded?: boolean;
+  onExpandedChange?: (next: boolean) => void;
+  externalEvents?: RunTraceEvent[];
+  externalLoading?: boolean;
+  externalTrackedStepCount?: number;
 }) {
-  const storeEvents = useStreamStore((s) => (runId ? s.tracesByRun[runId] : undefined));
-  const trackedStepCount = useStreamStore((s) => (runId ? (s.stepCountByRun[runId] ?? 0) : 0));
-  const mergeRunTraces = useStreamStore((s) => s.mergeRunTraces);
   const fileLinkHandler = useFileLinkHandler();
 
-  const [expanded, setExpanded] = useState(() => defaultExpanded ?? live);
+  const [internalExpanded, setInternalExpanded] = useState(() => defaultExpanded ?? live);
   const [userToggled, setUserToggled] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [showAllEditedFiles, setShowAllEditedFiles] = useState(false);
   const [openStepIds, setOpenStepIds] = useState<Set<string>>(() => new Set());
-  const [loading, setLoading] = useState(false);
-  const [fetchedEvents, setFetchedEvents] = useState<RunTraceEvent[] | null>(null);
-  const activeHydrationTargetRef = useRef("");
-  const currentHydrationKey = `${projectId ?? "__local__"}:${taskId}:${runId ?? ""}`;
-  activeHydrationTargetRef.current = currentHydrationKey;
-  const isUnmountedRef = useRef(false);
-  const inFlightHydrationKeyRef = useRef<string | null>(null);
-  const completedEmptyHydrationKeyRef = useRef<string | null>(null);
-  const completedGapHydrationKeyRef = useRef<string | null>(null);
+  const [closedErrorIds, setClosedErrorIds] = useState<Set<string>>(() => new Set());
 
-  useEffect(() => {
-    isUnmountedRef.current = false;
-    return () => {
-      isUnmountedRef.current = true;
-    };
-  }, []);
+  const isControlled = controlledExpanded !== undefined;
+  const expanded = isControlled ? controlledExpanded : internalExpanded;
 
   // Sync automatic collapse when a newer turn starts unless the user manually toggled this block.
   useEffect(() => {
-    if (live || userToggled || defaultExpanded === undefined) return;
-    setExpanded(defaultExpanded);
-  }, [defaultExpanded, live, userToggled]);
+    if (isControlled || live || userToggled || defaultExpanded === undefined) return;
+    setInternalExpanded(defaultExpanded);
+  }, [defaultExpanded, isControlled, live, userToggled]);
 
-  const storeEventCount = storeEvents?.length ?? 0;
-  const hasStoreEvents = storeEventCount > 0;
-  const hasLeadingSeqGap = Boolean(
-    storeEvents && storeEvents.length > 0 && storeEvents.length < 400 && storeEvents[0]!.seq > 1,
-  );
-  const needsEmptyHydration = !hasStoreEvents && completedEmptyHydrationKeyRef.current !== currentHydrationKey;
-  const needsGapHydration = hasLeadingSeqGap && completedGapHydrationKeyRef.current !== currentHydrationKey;
-  const needsLiveHydration = Boolean(
-    live &&
-      runId &&
-      inFlightHydrationKeyRef.current !== currentHydrationKey &&
-      (needsEmptyHydration || needsGapHydration),
-  );
+  const useExternal = externalEvents !== undefined;
+  const hookResult = useRunTraceEvents({
+    projectId,
+    taskId,
+    runId: useExternal ? undefined : runId,
+    live,
+    enabled: !useExternal && (live || expanded),
+  });
 
-  useEffect(() => {
-    if (!needsLiveHydration || !runId) return;
-    const reqKey = currentHydrationKey;
-    if (inFlightHydrationKeyRef.current === reqKey) return;
-    const launchedForGap = hasLeadingSeqGap;
-    inFlightHydrationKeyRef.current = reqKey;
-    api
-      .getRunTrace(taskId, runId, projectId)
-      .then((res) => {
-        if (inFlightHydrationKeyRef.current === reqKey) {
-          inFlightHydrationKeyRef.current = null;
-        }
-        // Only discard if unmounted or switched to a different task/run — never let
-        // a newly arrived live WS event cancel an in-flight gap hydration fetch.
-        if (isUnmountedRef.current || activeHydrationTargetRef.current !== reqKey) {
-          return;
-        }
-        completedEmptyHydrationKeyRef.current = reqKey;
-        if (res.events.length > 0) {
-          completedGapHydrationKeyRef.current = reqKey;
-          mergeRunTraces(runId, res.events);
-        } else if (launchedForGap) {
-          completedGapHydrationKeyRef.current = reqKey;
-        }
-      })
-      .catch(() => {
-        if (inFlightHydrationKeyRef.current === reqKey) {
-          inFlightHydrationKeyRef.current = null;
-        }
-        // Leave completed refs unset so subsequent live events can retry.
-      });
-  }, [currentHydrationKey, hasLeadingSeqGap, mergeRunTraces, needsLiveHydration, projectId, runId, storeEventCount, taskId]);
+  const effectiveEvents = useExternal ? externalEvents! : hookResult.events;
+  const loading = useExternal ? Boolean(externalLoading) : hookResult.loading;
+  const trackedStepCount = useExternal ? (externalTrackedStepCount ?? 0) : hookResult.trackedStepCount;
 
-  useEffect(() => {
-    if (live || !expanded || !runId || hasStoreEvents || fetchedEvents !== null) return;
-    let cancelled = false;
-    setLoading(true);
-    api
-      .getRunTrace(taskId, runId, projectId)
-      .then((res) => {
-        if (!cancelled) {
-          setFetchedEvents(res.events);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setFetchedEvents([]);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false);
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [expanded, fetchedEvents, hasStoreEvents, live, projectId, runId, taskId]);
-
-  const effectiveEvents = hasStoreEvents ? storeEvents! : (fetchedEvents ?? []);
   const flatSteps = useMemo(
     () => extractExecutionSteps(effectiveEvents, live ? liveThinking : undefined),
     [effectiveEvents, live, liveThinking],
   );
   const timelineNodes = useMemo(
-    () => buildProcessTimeline(effectiveEvents, live ? liveThinking : undefined),
-    [effectiveEvents, live, liveThinking],
+    () => buildProcessTimeline(effectiveEvents, live ? liveThinking : undefined, liveDelta),
+    [effectiveEvents, live, liveThinking, liveDelta],
   );
 
   const editedFilesList = summary?.editedFiles ?? EMPTY_EDITED_FILES;
@@ -1414,7 +1802,7 @@ export function ExecutionSteps({
 
   const headerText = live
     ? displayStepCount === 0
-      ? "等待响应…"
+      ? "执行过程"
       : runningCount > 0
         ? `${displayStepCount} 步 · ${runningCount} 进行中`
         : `${displayStepCount} 步`
@@ -1423,13 +1811,29 @@ export function ExecutionSteps({
   const visibleEditedFiles = showAllEditedFiles ? editedFilesList : editedFilesList.slice(0, 6);
   const hiddenEditedFilesCount = Math.max(0, editedFilesTotal - visibleEditedFiles.length);
 
-  const hiddenCount =
-    !showAll && timelineNodes.length > COMPACT_NODE_THRESHOLD
-      ? timelineNodes.length - COMPACT_VISIBLE_NODES
-      : 0;
-  const visibleNodes = hiddenCount > 0 ? timelineNodes.slice(-COMPACT_VISIBLE_NODES) : timelineNodes;
+  const { entries: visibleEntries, totalHidden: hiddenCount } = useMemo(
+    () => selectVisibleTimelineEntries(timelineNodes, showAll),
+    [timelineNodes, showAll],
+  );
+  let renderedFirstCompacted = false;
 
-  const toggleStep = (id: string) => {
+  const isStepOpen = (step: ExecutionStepItem): boolean => {
+    if (step.status === "error") {
+      return !closedErrorIds.has(step.id);
+    }
+    return openStepIds.has(step.id);
+  };
+
+  const toggleStep = (id: string, isErrorStep = false) => {
+    if (isErrorStep) {
+      setClosedErrorIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+      return;
+    }
     setOpenStepIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -1438,51 +1842,57 @@ export function ExecutionSteps({
     });
   };
 
+  const handleOpenChange = (next: boolean) => {
+    if (isControlled) {
+      onExpandedChange?.(next);
+    } else {
+      setUserToggled(true);
+      setInternalExpanded(next);
+    }
+  };
+
   return (
     <Collapsible
       open={expanded}
-      onOpenChange={(next) => {
-        setUserToggled(true);
-        setExpanded(next);
-      }}
+      onOpenChange={handleOpenChange}
       data-testid={live ? "live-execution-steps" : "message-execution-steps"}
-      className="mb-3 min-w-0 overflow-hidden rounded-xl border border-border bg-muted"
+      className="mb-2 min-w-0"
     >
       <CollapsibleTrigger
         render={
           <button
             type="button"
             data-testid={live ? "live-execution-steps-trigger" : "message-execution-steps-trigger"}
-            className="flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+            className="group/steps inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
           />
         }
       >
-        <span className="flex min-w-0 flex-1 items-center gap-2">
-          {expanded ? (
-            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
-          ) : (
-            <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-75" />
-          )}
-          <span className="min-w-0 truncate font-medium text-foreground">{headerText}</span>
-          {live && runAction === "heal" && (
-            <Badge size="sm" variant="info" className="h-5 shrink-0 px-2 text-xs">
-              自动修复
-            </Badge>
-          )}
-          {errorCount > 0 && (
-            <Badge size="sm" variant="error" className="h-5 shrink-0 px-2 text-xs">
-              {errorCount} 失败
-            </Badge>
-          )}
+        {expanded ? (
+          <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-65 transition-transform" />
+        ) : (
+          <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-65 transition-transform" />
+        )}
+        <span className="min-w-0 truncate font-medium text-muted-foreground group-hover/steps:text-foreground">
+          {headerText}
         </span>
+        {live && runAction === "heal" && (
+          <Badge size="sm" variant="info" className="h-5 shrink-0 px-1.5 text-[11px]">
+            自动修复
+          </Badge>
+        )}
+        {errorCount > 0 && (
+          <Badge size="sm" variant="error" className="h-5 shrink-0 px-1.5 text-[11px]">
+            {errorCount} 失败
+          </Badge>
+        )}
       </CollapsibleTrigger>
 
       <CollapsiblePanel>
-        <div className="min-w-0 border-t border-border p-2">
+        <div className="mt-1 min-w-0">
           {!live && editedFilesList.length > 0 && (
             <div
               data-testid="execution-steps-edited-files"
-              className="mb-2 flex flex-wrap items-center gap-1.5 border-b border-border/70 pb-2 text-xs"
+              className="mb-2 flex flex-wrap items-center gap-1.5 ps-1 text-xs"
             >
               <span className="inline-flex items-center gap-1 text-muted-foreground">
                 <FilePenLine aria-hidden="true" className="size-3 shrink-0" />
@@ -1502,7 +1912,7 @@ export function ExecutionSteps({
                         isAbsolute: filePath.startsWith("/") || /^[a-zA-Z]:\//.test(filePath),
                       })
                     }
-                    className="max-w-44 cursor-pointer truncate rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-brand/50 hover:text-brand focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                    className="max-w-44 cursor-pointer truncate rounded-md border border-border/80 bg-surface/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:border-brand/50 hover:text-brand focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                   >
                     {shortLabel}
                   </button>
@@ -1510,7 +1920,7 @@ export function ExecutionSteps({
                   <span
                     key={filePath}
                     title={filePath}
-                    className="max-w-44 truncate rounded-md border border-border bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground"
+                    className="max-w-44 truncate rounded-md border border-border/80 bg-surface/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground"
                   >
                     {shortLabel}
                   </span>
@@ -1520,7 +1930,7 @@ export function ExecutionSteps({
                 <button
                   type="button"
                   onClick={() => setShowAllEditedFiles(true)}
-                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface hover:text-foreground"
                 >
                   +{hiddenEditedFilesCount} 个文件
                 </button>
@@ -1529,7 +1939,7 @@ export function ExecutionSteps({
                 <button
                   type="button"
                   onClick={() => setShowAllEditedFiles(false)}
-                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+                  className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-surface hover:text-foreground"
                 >
                   收起
                 </button>
@@ -1537,34 +1947,16 @@ export function ExecutionSteps({
             </div>
           )}
           {loading ? (
-            <div className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
+            <div className="flex items-center gap-2 px-1.5 py-1 text-xs text-muted-foreground">
               <Spinner className="size-3" />
               <span>加载中…</span>
             </div>
           ) : timelineNodes.length === 0 ? (
-            live ? (
-              <div className="flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
-                <Spinner className="size-3 text-brand" />
-                <span>等待响应…</span>
-              </div>
-            ) : (
-              <div className="px-2 py-1 text-xs text-muted-foreground">无明细</div>
+            live ? null : (
+              <div className="px-1.5 py-1 text-xs text-muted-foreground">无明细</div>
             )
           ) : (
             <div className="flex min-w-0 flex-col gap-1">
-              {hiddenCount > 0 && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  data-testid="execution-steps-show-all"
-                  onClick={() => setShowAll(true)}
-                  className="w-full justify-start text-xs font-normal text-muted-foreground"
-                >
-                  <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
-                  <span>展开更早 {hiddenCount} 项</span>
-                </Button>
-              )}
               {showAll && timelineNodes.length > COMPACT_NODE_THRESHOLD && (
                 <Button
                   type="button"
@@ -1572,13 +1964,34 @@ export function ExecutionSteps({
                   variant="ghost"
                   data-testid="execution-steps-show-recent"
                   onClick={() => setShowAll(false)}
-                  className="w-full justify-start text-xs font-normal text-muted-foreground"
+                  className="w-full justify-start px-1.5 text-xs font-normal text-muted-foreground"
                 >
                   <ChevronDown aria-hidden="true" className="size-3 shrink-0" />
                   <span>仅显示最近 {COMPACT_VISIBLE_NODES} 项</span>
                 </Button>
               )}
-              {visibleNodes.map((node) => {
+              {visibleEntries.map((entry) => {
+                if (entry.kind === "compacted") {
+                  const testId = !renderedFirstCompacted ? "execution-steps-show-all" : undefined;
+                  renderedFirstCompacted = true;
+                  return (
+                    <Button
+                      key={entry.id}
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      data-testid={testId}
+                      onClick={() => setShowAll(true)}
+                      className="w-full justify-start px-1.5 text-xs font-normal text-muted-foreground"
+                    >
+                      <ChevronRight aria-hidden="true" className="size-3 shrink-0" />
+                      <span>
+                        展开更早 {entry.hiddenCount} 项{hiddenCount > entry.hiddenCount ? `（共 ${hiddenCount} 项）` : ""}
+                      </span>
+                    </Button>
+                  );
+                }
+                const node = entry.node;
                 if (node.kind === "thinking") {
                   return (
                     <ThinkingBlock
@@ -1594,9 +2007,9 @@ export function ExecutionSteps({
                     <div
                       key={node.id}
                       data-testid={`execution-commentary-${node.id}`}
-                      className="mx-2 my-1 border-s border-border ps-3 text-xs leading-relaxed text-muted-foreground"
+                      className="my-1.5 min-w-0"
                     >
-                      {node.text}
+                      <MarkdownContent content={node.text} />
                     </div>
                   );
                 }
@@ -1608,7 +2021,7 @@ export function ExecutionSteps({
                       open={openStepIds.has(node.id)}
                       onToggle={() => toggleStep(node.id)}
                       openStepIds={openStepIds}
-                      onToggleStepId={toggleStep}
+                      onToggleStepId={(id) => toggleStep(id)}
                     />
                   );
                 }
@@ -1616,11 +2029,11 @@ export function ExecutionSteps({
                   <StepRow
                     key={node.id}
                     step={node.step}
-                    open={openStepIds.has(node.id)}
-                    onToggle={() => toggleStep(node.id)}
+                    open={isStepOpen(node.step)}
+                    onToggle={() => toggleStep(node.step.id, node.step.status === "error")}
                     nestedChildren={node.children}
                     openStepIds={openStepIds}
-                    onToggleStepId={toggleStep}
+                    onToggleStepId={(id) => toggleStep(id)}
                   />
                 );
               })}

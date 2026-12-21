@@ -789,6 +789,9 @@ export function driveCodexAppServerProcess(
       const asyncQuestions = parseCodexAsyncQuestions(item.questions);
       const rawText = typeof item.text === "string" ? item.text : agentMessageDeltas.get(callId) ?? "";
       agentMessageDeltas.delete(callId);
+      const rawPhase = typeof item.phase === "string" ? item.phase : undefined;
+      const phase =
+        rawPhase === "commentary" || rawPhase === "final_answer" ? rawPhase : undefined;
       const clean = rawText.trim();
       if (asyncQuestions.length > 0) {
         options.onStructuredQuestions?.(asyncQuestions);
@@ -803,10 +806,11 @@ export function driveCodexAppServerProcess(
         type: "assistant.message",
         turnIndex: turn,
         text: bounded.text,
+        ...(phase ? { phase } : {}),
         ...(bounded.truncated ? { truncated: true } : {}),
       });
       options.onDisplayText?.(`${clean}\n`);
-      replyTracker.pushAssistantMessage(clean);
+      replyTracker.pushAssistantMessage(clean, phase);
       return;
     }
 

@@ -1,6 +1,11 @@
 import { create } from "zustand";
 import { isBriefPreToolCommentary } from "../../core/reply_segments.ts";
-import type { PendingElicitationItem, RunTraceEvent, RunWorkerMode } from "../../core/types.ts";
+import type {
+  AssistantMessagePhase,
+  PendingElicitationItem,
+  RunTraceEvent,
+  RunWorkerMode,
+} from "../../core/types.ts";
 import type { LiveRunInfo } from "../api.ts";
 
 export type RunExecutionPhase = "spawning" | "initializing" | "resuming_session" | "awaiting_first_token";
@@ -12,7 +17,7 @@ export interface RunPhaseInfo {
 }
 
 export type TrackedReplyBoundary =
-  | { seq: number; kind: "assistant.message"; text: string }
+  | { seq: number; kind: "assistant.message"; text: string; phase?: AssistantMessagePhase }
   | { seq: number; kind: "tool.start"; toolName?: string; preToolText?: string };
 
 export interface LiveDeltaState {
@@ -86,24 +91,33 @@ function foldTrackedBoundaries(boundaries: readonly TrackedReplyBoundary[]): {
   retainedSegments: string[];
   pendingSegments: string[];
 } {
-  const retainedSegments: string[] = [];
-  let pendingSegments: string[] = [];
+  const retained: Array<{ text: string; phase?: AssistantMessagePhase }> = [];
+  let pending: Array<{ text: string; phase?: AssistantMessagePhase }> = [];
   for (const b of boundaries) {
     if (b.kind === "assistant.message") {
       const clean = b.text.trim();
-      if (clean) pendingSegments.push(clean);
+      if (clean) pending.push(b.phase ? { text: clean, phase: b.phase } : { text: clean });
     } else {
       const preTool = b.preToolText?.trim();
-      const candidates = preTool ? [...pendingSegments, preTool] : pendingSegments;
+      const candidates = preTool ? [...pending, { text: preTool }] : pending;
       for (const seg of candidates) {
-        if (!isBriefPreToolCommentary(seg, b.toolName)) {
-          retainedSegments.push(seg);
+        if (!isBriefPreToolCommentary(seg.text, b.toolName, seg.phase)) {
+          retained.push(seg);
         }
       }
-      pendingSegments = [];
+      pending = [];
     }
   }
-  return { retainedSegments, pendingSegments };
+  const hasExplicitFinal =
+    retained.some((s) => s.phase === "final_answer") ||
+    pending.some((s) => s.phase === "final_answer");
+  const effectivePending = hasExplicitFinal
+    ? pending.filter((s) => s.phase !== "commentary")
+    : pending;
+  return {
+    retainedSegments: retained.map((s) => s.text),
+    pendingSegments: effectivePending.map((s) => s.text),
+  };
 }
 
 function boundariesFromTraceEvents(events: readonly RunTraceEvent[]): TrackedReplyBoundary[] {
@@ -111,7 +125,14 @@ function boundariesFromTraceEvents(events: readonly RunTraceEvent[]): TrackedRep
   for (const ev of events) {
     if (ev.type === "assistant.message") {
       const clean = ev.text.trim();
-      if (clean) out.push({ seq: ev.seq, kind: "assistant.message", text: clean });
+      if (clean) {
+        out.push({
+          seq: ev.seq,
+          kind: "assistant.message",
+          text: clean,
+          ...(ev.phase ? { phase: ev.phase } : {}),
+        });
+      }
     } else if (ev.type === "tool.start") {
       out.push({ seq: ev.seq, kind: "tool.start", toolName: ev.toolName });
     }
@@ -131,7 +152,13 @@ function mergeTrackedBoundaries(
       bySeq.set(item.seq, item);
     } else if (prev.kind === "assistant.message" && item.kind === "assistant.message") {
       // Keep the longer (untruncated live delta) version when the same trace seq arrives from both WS and HTTP hydration.
-      bySeq.set(item.seq, item.text.length > prev.text.length ? item : prev);
+      const phase = item.phase ?? prev.phase;
+      bySeq.set(item.seq, {
+        seq: item.seq,
+        kind: "assistant.message",
+        text: item.text.length > prev.text.length ? item.text : prev.text,
+        ...(phase ? { phase } : {}),
+      });
     } else if (prev.kind === "tool.start" && item.kind === "tool.start") {
       const preToolText =
         (item.preToolText?.length ?? 0) > (prev.preToolText?.length ?? 0) ? item.preToolText : prev.preToolText;
@@ -635,7 +662,12 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           // Prefer untruncated delta text over bounded trace text so long replies never clip mid-stream.
           const chosen = segTrimmed.length >= evTrimmed.length ? segTrimmed : evTrimmed;
           if (chosen) {
-            incoming.push({ seq: event.seq, kind: "assistant.message", text: chosen });
+            incoming.push({
+              seq: event.seq,
+              kind: "assistant.message",
+              text: chosen,
+              ...(event.phase ? { phase: event.phase } : {}),
+            });
           }
         } else if (event.type === "tool.start") {
           incoming.push({

@@ -897,10 +897,16 @@ body:has(.right-panel-resizer[data-dragging]) {
   50% { opacity: 0.85; }
 }
 
-/* Thinking live viewport (no gradient mask) */
+/* Thinking live viewport: hidden scrollbar + soft top fade when overflowing */
 .mgs-thinking-live-viewport {
-  border-top: 1px solid var(--border);
-  padding-top: var(--space-1);
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.mgs-thinking-live-viewport::-webkit-scrollbar {
+  display: none;
+}
+.mgs-thinking-live-viewport[data-overflow-top="true"] {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%);
 }
 
 .console-msg-table-wrap {
