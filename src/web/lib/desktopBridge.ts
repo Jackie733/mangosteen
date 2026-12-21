@@ -102,14 +102,6 @@ export interface DesktopOpenInEditorRequest {
   wslDistro?: string | null;
 }
 
-export interface DesktopScreenshotResult {
-  cancelled: boolean;
-  fileName?: string | null;
-  mimeType?: string | null;
-  base64?: string | null;
-  byteSize?: number | null;
-}
-
 interface TauriGlobalWindow {
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
@@ -342,7 +334,7 @@ export function setDesktopQuickBarShortcut(shortcut: string): Promise<string | n
   return invokeDesktop<string>("desktop_set_quickbar_shortcut", { shortcut });
 }
 
-// ---------- M2: Native Dialog, Clipboard & Screenshot ----------
+// ---------- M2: Native Dialog & Clipboard ----------
 
 export function pickDesktopDirectory(defaultPath?: string): Promise<string | null> {
   return invokeDesktop<string | null>("desktop_pick_directory", {
@@ -358,22 +350,6 @@ export function writeDesktopClipboardText(text: string): Promise<boolean> {
   return invokeDesktop<void>("desktop_write_clipboard_text", { text })
     .then((res) => res !== undefined)
     .catch(() => false);
-}
-
-export function captureDesktopScreenshot(): Promise<DesktopScreenshotResult | null> {
-  return invokeDesktop<DesktopScreenshotResult>("desktop_capture_screenshot");
-}
-
-export function screenshotResultToFile(shot: DesktopScreenshotResult | null | undefined): File | null {
-  if (!shot || shot.cancelled || !shot.base64) return null;
-  const binary = atob(shot.base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const mimeType = shot.mimeType || "image/png";
-  const fileName = shot.fileName || `screenshot-${Date.now()}.png`;
-  return new File([bytes], fileName, { type: mimeType });
 }
 
 // ---------- Window Controls & Events ----------

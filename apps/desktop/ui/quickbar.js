@@ -11,7 +11,6 @@
   const sendBtn = $("qb-send");
   const openMainBtn = $("qb-open-main");
   const closeBtn = $("qb-close");
-  const screenshotBtn = $("qb-screenshot");
   const attBox = $("qb-attachment");
   const attImg = $("qb-att-preview");
   const attName = $("qb-att-name");
@@ -154,31 +153,6 @@
   closeBtn.onclick = () => void invoke?.("desktop_hide_quickbar");
   openMainBtn.onclick = () => void invoke?.("desktop_open_workspace", { route: "/" });
   sendBtn.onclick = () => void dispatch(false);
-
-  screenshotBtn.onclick = async () => {
-    if (!invoke || busy) return;
-    setStatus("请框选屏幕区域…");
-    try {
-      await invoke("desktop_hide_quickbar");
-      const shot = await invoke("desktop_capture_screenshot");
-      await invoke("desktop_open_quickbar");
-      if (!shot || shot.cancelled || !shot.base64) {
-        setStatus("");
-        return;
-      }
-      attachment = {
-        fileName: shot.fileName || "screenshot.png",
-        mimeType: shot.mimeType || "image/png",
-        base64: shot.base64,
-      };
-      renderAttachment();
-      setStatus("");
-      promptInput.focus();
-    } catch (err) {
-      await invoke("desktop_open_quickbar");
-      setStatus(String(err), "err");
-    }
-  };
 
   promptInput.addEventListener("paste", async (e) => {
     const items = Array.from(e.clipboardData?.items || []);

@@ -1,5 +1,4 @@
 use crate::bridge::BridgeTarget;
-use crate::capture::{capture_region_screenshot, ScreenshotResult};
 use crate::deeplink::DeepLinkTarget;
 use crate::editors::{
     detect_installed_editors, detect_wsl_distros, launch_in_editor, launch_in_file_manager,
@@ -1157,11 +1156,6 @@ pub fn desktop_write_clipboard_text(app: AppHandle, text: String) -> Result<(), 
     app.clipboard()
         .write_text(text)
         .map_err(|e| format!("写入剪贴板失败: {e}"))
-}
-
-#[tauri::command]
-pub async fn desktop_capture_screenshot(app: AppHandle) -> Result<ScreenshotResult, String> {
-    capture_region_screenshot(&app).await
 }
 
 #[derive(Debug, Clone, Deserialize)]

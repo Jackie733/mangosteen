@@ -1,5 +1,4 @@
 pub mod bridge;
-pub mod capture;
 pub mod commands;
 pub mod deeplink;
 pub mod editors;
@@ -207,11 +206,10 @@ pub fn run() {
             commands::desktop_quick_dispatch_task,
             commands::desktop_tray_snapshot,
             commands::desktop_tray_answer_elicitation,
-            // M2: Native Dialog, Clipboard & Screenshot
+            // M2: Native Dialog & Clipboard
             commands::desktop_pick_directory,
             commands::desktop_read_clipboard_text,
             commands::desktop_write_clipboard_text,
-            commands::desktop_capture_screenshot,
             // Unified Provisioning, SSH Tunnel & Auto-Update
             commands::desktop_detect_environment,
             commands::desktop_provision_local_hub,

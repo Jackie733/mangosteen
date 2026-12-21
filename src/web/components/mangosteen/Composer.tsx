@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   Brain,
-  Camera,
   Check,
   ChevronDown,
   CornerDownRight,
@@ -36,7 +35,6 @@ import { hasActiveModelVisibilityFilter } from "../../../hub/model_visibility.ts
 import { resolveQuotaPool } from "../../../hub/pricing.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type LiveRunInfo } from "../../api.ts";
-import { captureDesktopScreenshot, isDesktopApp, screenshotResultToFile } from "../../lib/desktopBridge.ts";
 import {
   collectModelOptions,
   effortLabel,
@@ -1074,30 +1072,6 @@ export function Composer({
               >
                 {uploading ? <Spinner className="size-3.5" /> : <Paperclip className="size-3.5" />}
               </Button>
-              {isDesktopApp() && (
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  data-testid="composer-screenshot-btn"
-                  aria-label="区域截屏并附加"
-                  title="区域截屏并附加"
-                  disabled={uploading || taskClosed || nodeOffline}
-                  onClick={async () => {
-                    try {
-                      const shot = await captureDesktopScreenshot();
-                      const file = screenshotResultToFile(shot);
-                      if (file) {
-                        await handleUploadFiles([file]);
-                      }
-                    } catch (err) {
-                      showToast(err instanceof Error ? err.message : "截屏失败", "error");
-                    }
-                  }}
-                >
-                  <Camera className="size-3.5" />
-                </Button>
-              )}
 
               {/* Current Project / Directory Indicator (and Switcher in multi-project Hub new-task mode) */}
               {projectName && (

@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   canOpenPathLocally,
-  captureDesktopScreenshot,
   checkDesktopAppUpdate,
   desktopWindowControl,
   detectDesktopEnvironment,
@@ -21,7 +20,6 @@ import {
   provisionDesktopLocalNode,
   provisionDesktopSshNode,
   provisionDesktopWslNode,
-  screenshotResultToFile,
   setDesktopBadgeCount,
   subscribeDesktopFullscreen,
   subscribeDesktopMenuAction,
@@ -185,23 +183,9 @@ describe("desktopBridge", () => {
     ]);
   });
 
-  test("handles M2 desktop path joins, screenshot PNG conversion, and editor/dialog IPCs", async () => {
+  test("handles M2 desktop path joins and editor/dialog IPCs", async () => {
     expect(joinDesktopPath("/home/tsien/code/app/", "src/main.ts")).toBe("/home/tsien/code/app/src/main.ts");
     expect(joinDesktopPath("C:\\work\\app\\", "src/ui/App.tsx")).toBe("C:\\work\\app\\src\\ui\\App.tsx");
-
-    expect(screenshotResultToFile(null)).toBeNull();
-    expect(screenshotResultToFile({ cancelled: true })).toBeNull();
-    const file = screenshotResultToFile({
-      cancelled: false,
-      fileName: "shot.png",
-      mimeType: "image/png",
-      base64: btoa("PNGDATA"),
-      byteSize: 7,
-    });
-    expect(file).not.toBeNull();
-    expect(file?.name).toBe("shot.png");
-    expect(file?.type).toBe("image/png");
-    expect(await file?.text()).toBe("PNGDATA");
 
     const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
     setMockWindow({
@@ -214,7 +198,6 @@ describe("desktopBridge", () => {
             if (cmd === "desktop_list_editors") {
               return { editors: [], preferredEditor: null, wslDistros: ["Ubuntu"], nodeWslMap: {} };
             }
-            if (cmd === "desktop_capture_screenshot") return { cancelled: true };
             return null;
           },
         },
@@ -224,12 +207,10 @@ describe("desktopBridge", () => {
     expect(await pickDesktopDirectory("/tmp")).toBe("/tmp/demo");
     expect(await openInDesktopEditor({ path: "/home/dev/a.ts", line: 10 })).toBe("Cursor");
     expect((await listDesktopEditors())?.wslDistros).toEqual(["Ubuntu"]);
-    expect((await captureDesktopScreenshot())?.cancelled).toBe(true);
     expect(invoked.map((i) => i.cmd)).toEqual([
       "desktop_pick_directory",
       "desktop_open_in_editor",
       "desktop_list_editors",
-      "desktop_capture_screenshot",
     ]);
   });
 
