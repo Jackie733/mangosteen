@@ -2359,26 +2359,29 @@ export function createChannelController(deps: ChannelControllerDeps) {
         }
         const hasInitialTurn = Boolean(intent.prompt || msg.resources?.length);
         inFlightPromotes.add(ref.taskId);
+        let promoted: Awaited<ReturnType<typeof runPromoteToTarget>>;
         try {
-          const { targetRef, message } = await runPromoteToTarget(ref, ws, state, targetWs, {
+          promoted = await runPromoteToTarget(ref, ws, state, targetWs, {
             closeSource: true,
             dispatchedPrompt: hasInitialTurn,
           });
-          await reply(message, targetRef);
-          if (hasInitialTurn) {
-            await dispatch(targetRef, intent.prompt, id, {
-              mode: "auto",
-              slot: "lead",
-              ...(msg.resources?.length ? { resources: msg.resources } : {}),
-            });
-          }
-          return;
         } catch (err) {
           const msgText = err instanceof MangosteenError ? err.message : "转入项目失败，请在 MGS 查看详情";
           return reply(`${header(ref, state)}\n❌ ${msgText}`, ref);
         } finally {
           inFlightPromotes.delete(ref.taskId);
         }
+        await reply(promoted.message, promoted.targetRef).catch(() => {
+          console.warn("[mangosteen] 转入项目结果卡片发送失败");
+        });
+        if (hasInitialTurn) {
+          await dispatch(promoted.targetRef, intent.prompt, id, {
+            mode: "auto",
+            slot: "lead",
+            ...(msg.resources?.length ? { resources: msg.resources } : {}),
+          });
+        }
+        return;
       }
       case "tasks":
         return reply(await buildTasksView());

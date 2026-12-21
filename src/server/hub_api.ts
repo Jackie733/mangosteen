@@ -1218,6 +1218,7 @@ export function createHubApiHandler(context: HubApiContext) {
             } else {
               setActiveHubProject(pid);
               ensureWatcherFor(targetRoot);
+              projectSnapshotCache.delete(targetRoot);
             }
             broadcastUi({
               type: "task.updated",

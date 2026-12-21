@@ -3175,3 +3175,77 @@ test("/promote forwards inbound image resources using original Feishu messageId 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("/promote does not report promotion failure if reply fails after promotion succeeds", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mgs-channel-promote-reply-err-"));
+  process.env.MANGOSTEEN_HUB_DIR = dir;
+  const { root: generalRoot } = ensureGeneralWorkspaceInitializedSync();
+  const projectRoot = join(dir, "repo-reply-err");
+  mkdirSync(projectRoot, { recursive: true });
+  await initProject(projectRoot);
+
+  const listeners = new Set<(event: Record<string, unknown>) => void>();
+  const sent: Array<{ id: string; msg: ChannelOutboundMessage }> = [];
+  const dispatches: Array<{ root: string; taskId: string; text: string }> = [];
+  const store = createChannelStore(join(dir, "feishu.json"));
+  const general = { id: "__general__", name: "通用会话", root: generalRoot };
+  const project = { id: "proj-reply-err", name: "后端", root: projectRoot };
+  let failedPromoteCardOnce = false;
+
+  const controller = createChannelController({
+    general,
+    projects: () => [project],
+    store,
+    executor: {
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async dispatchTaskTurn(base, taskId, { text }) {
+        dispatches.push({ root: base, taskId, text });
+        const runId = `run-${dispatches.length}`;
+        await appendTaskMessage(base, taskId, { role: "assistant", text: `完成：${text}`, runId });
+        listeners.forEach((l) => l({ type: "run.ended", root: base, taskId, run: { id: runId, status: "succeeded", action: "turn" } }));
+        return { kind: "dispatched", runId };
+      },
+      getRuntimeSignalsForRoot: () => new Map(),
+      async cancelTaskRun() {
+        return true;
+      },
+      listPendingElicitations: () => [],
+      resolveElicitation: () => ({}) as never,
+    },
+    async send(msg) {
+      if (!failedPromoteCardOnce && msg.card?.type === "promote" && msg.card.phase === "succeeded") {
+        failedPromoteCardOnce = true;
+        throw new Error("transient send failure");
+      }
+      const id = `msg-${sent.length + 1}`;
+      sent.push({ id, msg });
+      return id;
+    },
+    onTaskUpdated() {},
+  });
+
+  try {
+    await controller.accept({ messageId: "pe-1", text: "先聊一下重试机制" });
+    await Bun.sleep(25);
+    const generalTaskId = store.state.focus!.taskId;
+
+    await controller.accept({ messageId: "pe-2", text: "/promote proj-reply-err 补上退避重试" });
+    await Bun.sleep(30);
+
+    expect(failedPromoteCardOnce).toBe(true);
+    expect(store.state.focus?.root).toBe(projectRoot);
+    expect(store.state.focus?.taskId).not.toBe(generalTaskId);
+    expect(dispatches.at(-1)).toEqual({
+      root: projectRoot,
+      taskId: store.state.focus!.taskId,
+      text: "补上退避重试",
+    });
+    expect(sent.some((item) => item.msg.text.includes("转入项目失败"))).toBe(false);
+  } finally {
+    controller.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
