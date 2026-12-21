@@ -1790,6 +1790,10 @@ export function ExecutionSteps({
   const editedFilesList = summary?.editedFiles ?? EMPTY_EDITED_FILES;
   const editedFilesTotal = Math.max(summary?.editedFilesCount ?? 0, editedFilesList.length);
   const editedFileLabels = useMemo(() => formatShortFileLabels(editedFilesList), [editedFilesList]);
+  const { entries: visibleEntries, totalHidden: hiddenCount } = useMemo(
+    () => selectVisibleTimelineEntries(timelineNodes, showAll),
+    [timelineNodes, showAll],
+  );
 
   const summaryLabel = summary ? buildStepSummaryLine(summary) : "";
   if (timelineNodes.length === 0 && !summaryLabel) {
@@ -1811,10 +1815,6 @@ export function ExecutionSteps({
   const visibleEditedFiles = showAllEditedFiles ? editedFilesList : editedFilesList.slice(0, 6);
   const hiddenEditedFilesCount = Math.max(0, editedFilesTotal - visibleEditedFiles.length);
 
-  const { entries: visibleEntries, totalHidden: hiddenCount } = useMemo(
-    () => selectVisibleTimelineEntries(timelineNodes, showAll),
-    [timelineNodes, showAll],
-  );
   let renderedFirstCompacted = false;
 
   const isStepOpen = (step: ExecutionStepItem): boolean => {

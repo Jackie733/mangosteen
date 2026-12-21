@@ -198,6 +198,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     });
 
     const gates: {
+      releaseFirstTrace?: () => void;
       releaseToolAfterMidProse?: () => void;
       releaseFinalAnswer?: () => void;
     } = {};
@@ -216,6 +217,12 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         const done = (async () => {
           if (myTurn === 1) {
             options.onPhase?.("awaiting_first_token");
+            // Wait until the browser has rendered the empty live-run-stream (0 timelineNodes)
+            // before emitting the first trace event, ensuring ExecutionSteps transitions cleanly
+            // from empty -> populated without violating React hook ordering (React error #310).
+            await new Promise<void>((resolve) => {
+              gates.releaseFirstTrace = resolve;
+            });
             // Alternating thinking + read cycles (should merge into 1 explore_group!)
             options.onTraceEvent({ type: "thinking", turnIndex: 1, text: "先分析核心模块 A", durationMs: 2100 });
             options.onTraceEvent({
@@ -343,6 +350,16 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await page.waitForSelector('[data-testid="composer-input"]');
       await page.type('[data-testid="composer-input"]', "重构路由隔离边界");
       await page.click('[data-testid="composer-send-btn"]');
+
+      // 0. Wait for live-run-stream to mount with 0 timeline nodes, then emit the first trace events
+      await page.waitForSelector('[data-testid="live-run-stream"]', { timeout: 10_000 });
+      await page.waitForFunction(
+        () =>
+          Boolean(document.querySelector('[data-testid="live-run-phase"]')) &&
+          !document.querySelector('[data-testid="live-execution-steps"]'),
+        { timeout: 10_000 },
+      );
+      gates.releaseFirstTrace?.();
 
       // 1. Wait for merged exploration group + mid-turn prose to appear
       await page.waitForSelector('[data-testid="execution-explore-group-explore-r1"]', { timeout: 10_000 });
