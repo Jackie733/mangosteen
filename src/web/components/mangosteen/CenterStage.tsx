@@ -20,6 +20,7 @@ import {
   type AttachmentMeta,
   type ReviewFinding,
   type ReviewFindingDisposition,
+  type TaskCheckResult,
   type TaskMessage,
   type TaskRewindMode,
   type TaskRewindResult,
@@ -33,6 +34,7 @@ import {
   getQuickNewTaskShortcutHint,
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
+import { formatCheckFixPrompt } from "../../lib/checkFixPrompt.ts";
 import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
 import {
   applyAuthoritativeTaskDetail,
@@ -358,6 +360,31 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const handleAskFixFindings = async (findings: ReviewFinding[]) => {
     if (!selectedTaskId || findings.length === 0) return;
     const text = formatReviewFixPrompt(findings);
+    if (!text) return;
+    try {
+      const res = await api.dispatchTurn(
+        selectedTaskId,
+        { text, mode: "auto", dispatch: "send" },
+        activeProjectId,
+      );
+      dismissRewindToast(selectedTaskId);
+      applyAuthoritativeTaskDetail(activeProjectId, res.detail, {
+        preserveWorkspaceDerivedStats: true,
+        upsertTaskList: true,
+      });
+      void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
+      if (res.result.kind === "queued") {
+        showToast("修复指令已加入待发队列，本轮结束后自动执行", "info");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
+    }
+  };
+
+  const handleAskFixChecks = async (failedResults: TaskCheckResult[]) => {
+    if (!selectedTaskId || failedResults.length === 0) return;
+    const text = formatCheckFixPrompt(failedResults);
     if (!text) return;
     try {
       const res = await api.dispatchTurn(
@@ -853,36 +880,54 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                     </Button>
                   )}
 
-                  {latestChecks && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-testid="header-checks-pill"
-                      className="hidden sm:inline-flex"
-                      onClick={() => openRightPanelTab("checks")}
-                    >
-                      {latestChecks.allPassed ? (
-                        <CheckCircle2
-                          aria-hidden="true"
-                          className={`size-3.5 opacity-100 ${detail.checksStale ? "text-warning" : "text-success"}`}
-                        />
-                      ) : (
-                        <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
-                      )}
-                      <span
-                        className={
-                          !latestChecks.allPassed
-                            ? "text-destructive"
-                            : detail.checksStale
-                              ? "text-warning-foreground"
-                              : "text-muted-foreground"
-                        }
+                  {latestChecks && (() => {
+                    const isPartial = Boolean(latestChecks.allPassed && latestChecks.partial && !detail.checksStale);
+                    const verifiedCount = latestChecks.results.filter(
+                      (r) => r.passed && !r.skipped && !r.cancelled && r.outcome !== "cancelled",
+                    ).length;
+                    const totalApplicable =
+                      isPartial && typeof latestChecks.applicableCount === "number"
+                        ? latestChecks.applicableCount
+                        : latestChecks.results.filter((r) => !r.skipped).length;
+                    return (
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        data-testid="header-checks-pill"
+                        className="hidden sm:inline-flex"
+                        onClick={() => openRightPanelTab("checks")}
                       >
-                        Checks{detail.checksStale ? " · 已过期" : ""}
-                      </span>
-                    </Button>
-                  )}
+                        {latestChecks.allPassed ? (
+                          <CheckCircle2
+                            aria-hidden="true"
+                            className={`size-3.5 opacity-100 ${
+                              detail.checksStale
+                                ? "text-warning"
+                                : isPartial
+                                  ? "text-muted-foreground"
+                                  : "text-success"
+                            }`}
+                          />
+                        ) : (
+                          <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
+                        )}
+                        <span
+                          className={
+                            !latestChecks.allPassed
+                              ? "text-destructive"
+                              : detail.checksStale
+                                ? "text-warning-foreground"
+                                : "text-muted-foreground"
+                          }
+                        >
+                          {isPartial
+                            ? `Checks ${verifiedCount}/${totalApplicable}`
+                            : `Checks${detail.checksStale ? " · 已过期" : ""}`}
+                        </span>
+                      </Button>
+                    );
+                  })()}
 
                   {isGeneral && scratchFileCount > 0 && (
                     <Button
@@ -970,8 +1015,11 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         <TaskDeliveryBar
           view={delivery.view}
           busyAction={delivery.busyAction}
+          checksRunning={delivery.checksRunning}
+          checksRunningDetail={delivery.checksRunningDetail}
           diffFetching={delivery.diffFetching}
           onOpenForm={delivery.openForm}
+          onRunChecks={delivery.runChecks}
           onSyncPr={delivery.syncPr}
           onPushDelivery={delivery.pushDelivery}
           onRetryDiff={delivery.retryDiff}
@@ -1067,6 +1115,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             backgroundBusy={backgroundBusy}
             taskClosed={detail?.state.status === "closed"}
             onAskFixFindings={handleAskFixFindings}
+            onAskFixChecks={handleAskFixChecks}
             onUpdateFindingDisposition={handleUpdateFindingDisposition}
             onRequestRewind={(msg) => setRewindMessage(msg)}
             onRetryAssistant={handleRetryAssistant}

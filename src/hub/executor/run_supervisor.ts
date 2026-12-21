@@ -100,8 +100,8 @@ export interface LaunchRunInput {
   worktreeBaseBranch?: string | null;
   /** Optional explicit worktree baseRef (e.g. `origin/main` or `refs/heads/release`) for remote-first or disambiguated bases. */
   worktreeBaseRef?: string | null;
-  /** Project `runOnAutoCheck` commands tracked for codeTreeHash-verified result reuse on coding runs. */
-  autoCheckCommands?: ProjectCheckCommand[];
+  /** Project check commands tracked for codeTreeHash-verified passive claiming on coding runs. */
+  trackedCheckCommands?: ProjectCheckCommand[];
 }
 
 export interface LaunchedRunContext {
@@ -837,11 +837,11 @@ export class RunSupervisor {
       const checkReuseTracker =
         !isGeneral &&
         (input.action === "turn" || input.action === "heal") &&
-        input.autoCheckCommands &&
-        input.autoCheckCommands.length > 0
+        input.trackedCheckCommands &&
+        input.trackedCheckCommands.length > 0
           ? new AgentVerifiedCheckTracker(
               input.codeRoot,
-              input.autoCheckCommands,
+              input.trackedCheckCommands,
               undefined,
               undefined,
               input.worktreeBaseBranch !== undefined

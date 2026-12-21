@@ -7,7 +7,6 @@ import {
   type HarnessId,
   type ModelTarget,
   type OutputLanguage,
-  type ProjectAutomationConfig,
   type ProjectCheckCommand,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
@@ -56,21 +55,17 @@ function validateProjectGiteeConfig(raw: unknown): ProjectGiteeConfig | undefine
   return raw as unknown as ProjectGiteeConfig;
 }
 
-function validateProjectAutomationConfig(raw: unknown): ProjectAutomationConfig | undefined {
-  if (raw === undefined) return undefined;
+function validateLegacyProjectAutomationConfig(raw: unknown): void {
+  if (raw === undefined) return;
   if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json automation 配置必须是对象");
   assertSafeExtensionKeys(raw, "project.automation");
   if (
-    typeof raw.autoCheck !== "boolean" ||
-    typeof raw.autoHeal !== "boolean" ||
+    (raw.autoCheck !== undefined && typeof raw.autoCheck !== "boolean") ||
+    (raw.autoHeal !== undefined && typeof raw.autoHeal !== "boolean") ||
     (raw.autoReview !== undefined && typeof raw.autoReview !== "boolean")
   ) {
     throw new MangosteenError("corrupt_record", "project.automation 字段必须是布尔值");
   }
-  return {
-    autoCheck: raw.autoCheck,
-    autoHeal: raw.autoHeal,
-  };
 }
 
 function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefined {
@@ -105,7 +100,6 @@ function validateProjectChecksConfig(raw: unknown): ProjectChecksConfig | undefi
       id: entry.id,
       name: entry.name.trim(),
       command: entry.command.trim(),
-      ...(entry.runOnAutoCheck !== undefined ? { runOnAutoCheck: entry.runOnAutoCheck } : {}),
       ...(Array.isArray(entry.matchPaths) ? { matchPaths: entry.matchPaths.map((p) => String(p).trim()) } : {}),
     });
   }
@@ -194,17 +188,18 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
   ) {
     throw new MangosteenError("corrupt_record", "project.json outputLanguage 格式不合法");
   }
-  // Tolerate legacy `routing` on disk while stripping it from the normalized metadata view.
-  const automation = validateProjectAutomationConfig(raw.automation);
-  validateProjectChecksConfig(raw.checks);
+  // Tolerate legacy `routing`, `automation`, and `checks.commands[*].runOnAutoCheck` on disk
+  // while stripping them from the normalized metadata view.
+  validateLegacyProjectAutomationConfig(raw.automation);
+  const checks = validateProjectChecksConfig(raw.checks);
   validateProjectGitHubConfig(raw.github);
   validateProjectGiteeConfig(raw.gitee);
   validateProjectWorktreeConfig(raw.worktree);
-  const { routing: _legacyRouting, ...rest } = raw;
+  const { routing: _legacyRouting, automation: _legacyAutomation, ...rest } = raw;
   return {
     ...(rest as unknown as ProjectMetadata),
     ...(raw.kind !== undefined ? { kind: raw.kind as WorkspaceKind } : {}),
-    ...(automation ? { automation } : {}),
+    ...(checks !== undefined ? { checks } : {}),
     ...(raw.outputLanguage !== undefined ? { outputLanguage: raw.outputLanguage as OutputLanguage } : {}),
   };
 }

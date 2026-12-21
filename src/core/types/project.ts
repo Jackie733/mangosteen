@@ -32,24 +32,10 @@ export interface ModelTarget {
   reasoningEffort?: ReasoningEffort;
 }
 
-export interface ProjectAutomationConfig {
-  /** Automatically run configured project checks after a coding turn changes code (defaults to true). */
-  autoCheck: boolean;
-  /** Automatically heal failing compilation/test checks up to 2 rounds (defaults to true). */
-  autoHeal: boolean;
-}
-
-export const DEFAULT_PROJECT_AUTOMATION: ProjectAutomationConfig = {
-  autoCheck: true,
-  autoHeal: true,
-};
-
 export interface ProjectCheckCommand {
   id: string;
   name: string;
   command: string;
-  /** Run automatically after code-modifying turns when autoCheck is enabled (defaults to true). */
-  runOnAutoCheck?: boolean;
   /** Optional glob patterns (e.g. ["src/web/**"]); when set, skip unless a task changed file matches. */
   matchPaths?: string[];
 }
@@ -91,7 +77,6 @@ export interface ProjectMetadata {
   name: string;
   privacyMode: PrivacyMode;
   outputLanguage?: OutputLanguage;
-  automation?: ProjectAutomationConfig;
   checks?: ProjectChecksConfig;
   github?: ProjectGitHubConfig;
   gitee?: ProjectGiteeConfig;

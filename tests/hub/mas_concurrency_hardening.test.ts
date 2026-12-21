@@ -119,12 +119,11 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     await initProject(repo, {
       checks: {
         commands: [
-          { id: "ok", name: "Clean check", command: "true", runOnAutoCheck: true },
+          { id: "ok", name: "Clean check", command: "true" },
           {
             id: "mutating",
             name: "Mutating check",
             command: "echo mutated >> feature.ts",
-            runOnAutoCheck: false,
           },
         ],
       },
@@ -206,7 +205,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     const repo = makeTempGitRepo();
     await initProject(repo, {
       checks: {
-        commands: [{ id: "echo", name: "Echo", command: "echo fresh-exec", runOnAutoCheck: true }],
+        commands: [{ id: "echo", name: "Echo", command: "echo fresh-exec" }],
       },
     });
     const task = await createTask(repo, { title: "Check reuse OCC baseHead test" });
@@ -226,7 +225,6 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
 
     // 1. Stale baseBranchHead must NOT be reused -> command executes fresh.
     const staleBaseReuse = await runTaskChecks(repo, task.id, {
-      onlyAutoCheck: true,
       postSystemMessage: false,
       reusableResults: new Map([
         [
@@ -246,7 +244,6 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
 
     // 2. Missing baseBranchHead must NOT be reused when base branch is active.
     const missingBaseReuse = await runTaskChecks(repo, task.id, {
-      onlyAutoCheck: true,
       postSystemMessage: false,
       reusableResults: new Map([
         [
@@ -264,7 +261,6 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
 
     // 3. Matching codeTreeHash AND matching current baseBranchHead IS reused.
     const matchingReuse = await runTaskChecks(repo, task.id, {
-      onlyAutoCheck: true,
       postSystemMessage: false,
       reusableResults: new Map([
         [
@@ -287,7 +283,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     const repo = makeTempGitRepo();
     await initProject(repo, {
       checks: {
-        commands: [{ id: "ok", name: "Typecheck", command: "true", runOnAutoCheck: true }],
+        commands: [{ id: "ok", name: "Typecheck", command: "true" }],
       },
     });
     const taskA = await createTask(repo, { title: "Task A" });
@@ -343,7 +339,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     const repo = makeTempGitRepo();
     await initProject(repo, {
       checks: {
-        commands: [{ id: "ok", name: "Pass", command: "true", runOnAutoCheck: true }],
+        commands: [{ id: "ok", name: "Pass", command: "true" }],
       },
     });
 
@@ -543,16 +539,15 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     ).toBe("none");
   });
 
-  test("buildSteerPromptText preserves mentions/attachments and TurnDispatcher allows steering heal runs", async () => {
+  test("buildSteerPromptText preserves mentions/attachments and TurnDispatcher allows steering active coding runs", async () => {
     const repo = makeTempGitRepo();
     await initProject(repo, {
-      automation: { autoCheck: true, autoHeal: true },
       checks: {
-        commands: [{ id: "fail", name: "Failing check", command: "exit 1", runOnAutoCheck: true }],
+        commands: [{ id: "fail", name: "Failing check", command: "exit 1" }],
       },
     });
-    const task = await createTask(repo, { title: "Steer heal + mentions test" });
-    const wt = await createTaskWorktree(repo, task.id);
+    const task = await createTask(repo, { title: "Steer coding + mentions test" });
+    await createTaskWorktree(repo, task.id);
 
     const formatted = buildSteerPromptText({
       projectRoot: repo,
@@ -575,13 +570,12 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     expect(formatted).toContain("### Attached Files");
     expect(formatted).toContain("spec.png");
 
-    // Verify steering works during an active heal run and delivers mentions into session.steer.
+    // Verify steering works during an active coding turn and delivers mentions into session.steer.
     const steeredPayloads: string[] = [];
-    let runCounter = 0;
-    let releaseHeal!: () => void;
-    let healStarted!: () => void;
-    const healStartedPromise = new Promise<void>((r) => {
-      healStarted = r;
+    let releaseTurn!: () => void;
+    let turnStarted!: () => void;
+    const turnStartedPromise = new Promise<void>((r) => {
+      turnStarted = r;
     });
 
     const mockDriver: HarnessRunDriver = {
@@ -600,31 +594,10 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
         stdioPipe: false,
       }),
       attach: (_child, options) => {
-        runCounter += 1;
-        if (runCounter === 1) {
-          // Mutate a file so autoCheck runs, fails, and launches autoHeal.
-          fs.writeFileSync(path.join(wt.path!, "feature.ts"), "export const feature = 'broken';\n", "utf8");
-          options.onReplyText("wrote edit");
-          return {
-            driverId: "codex_app_server",
-            capabilities: {
-              steerMode: "native_mid_turn",
-              tokenStreaming: true,
-              nativeResume: true,
-              osSandbox: "none",
-            },
-            done: Promise.resolve({ exitCode: 0, sessionId: "sess-1" }),
-            cancel: () => {},
-            flush: () => {},
-            readReplyTail: () => "wrote edit",
-          };
-        }
-
-        // Heal run stays alive until we steer it and release.
-        healStarted();
+        turnStarted();
         const done = new Promise<{ exitCode: number; sessionId: string }>((resolve) => {
-          releaseHeal = () => {
-            options.onReplyText("healed after steer");
+          releaseTurn = () => {
+            options.onReplyText("completed after steer");
             resolve({ exitCode: 0, sessionId: "sess-1" });
           };
         });
@@ -641,9 +614,9 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
             steeredPayloads.push(input.text);
             return { accepted: true, mode: "native_mid_turn", turnIndex: 1 };
           },
-          cancel: () => releaseHeal(),
+          cancel: () => releaseTurn(),
           flush: () => {},
-          readReplyTail: () => "healed after steer",
+          readReplyTail: () => "completed after steer",
         };
       },
     };
@@ -659,8 +632,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
       runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
     });
 
-    // Wait for autoCheck to fail and launch autoHeal.
-    await healStartedPromise;
+    await turnStartedPromise;
 
     const steerResult = await executor.dispatchTaskTurn(repo, task.id, {
       text: "别改共享文件，只修 feature.ts",
@@ -672,7 +644,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     expect(steeredPayloads[0]).toContain("别改共享文件");
     expect(steeredPayloads[0]).toContain("`feature.ts:1`");
 
-    releaseHeal();
+    releaseTurn();
     await executor.shutdownAll();
   });
 
@@ -680,7 +652,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     const repo = makeTempGitRepo();
     await initProject(repo, {
       checks: {
-        commands: [{ id: "ok", name: "Pass", command: "true", runOnAutoCheck: true }],
+        commands: [{ id: "ok", name: "Pass", command: "true" }],
       },
     });
     const taskA = await createTask(repo, { title: "Task A" });

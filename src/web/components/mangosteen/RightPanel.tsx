@@ -22,10 +22,11 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import { GENERAL_WORKSPACE_ID } from "../../../core/types.ts";
+import { GENERAL_WORKSPACE_ID, type TaskCheckResult } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
-import { invalidateProjectTasks, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
+import { applyAuthoritativeTaskDetail, invalidateProjectTasks, qk, queryClient, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
+import { formatCheckFixPrompt } from "../../lib/checkFixPrompt.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";
@@ -260,13 +261,24 @@ export function RightPanel({
   const hasChanges = diffStats.filesChanged > 0;
   const hasDiff = hasChanges || diffStats.additions > 0 || diffStats.deletions > 0;
   const latestChecks = state.latestChecks ?? null;
+  const checksPartial = Boolean(latestChecks?.allPassed && latestChecks?.partial && !detail.checksStale);
+  const checksVerifiedCount = latestChecks
+    ? latestChecks.results.filter((r) => r.passed && !r.skipped && !r.cancelled && r.outcome !== "cancelled").length
+    : 0;
+  const checksApplicableCount = latestChecks
+    ? latestChecks.partial && typeof latestChecks.applicableCount === "number"
+      ? latestChecks.applicableCount
+      : latestChecks.results.filter((r) => !r.skipped).length
+    : 0;
   const checksTabStatus = !latestChecks
     ? "none"
     : !latestChecks.allPassed
       ? "failed"
       : detail.checksStale
         ? "stale"
-        : "passed";
+        : checksPartial
+          ? "partial"
+          : "passed";
   const checksTabTitle = !latestChecks
     ? "Checks"
     : !latestChecks.allPassed
@@ -275,7 +287,9 @@ export function RightPanel({
         : "Checks · 存在失败项"
       : detail.checksStale
         ? "Checks · 已过期"
-        : "Checks · 已通过";
+        : checksPartial
+          ? `Checks · 已验证 ${checksVerifiedCount}/${checksApplicableCount}`
+          : "Checks · 已通过";
   const diffTabTitle = hasDiff
     ? `Diff（${diffStats.filesChanged} 个文件，+${diffStats.additions}${diffStats.deletions > 0 ? ` -${diffStats.deletions}` : ""}）`
     : "Diff";
@@ -324,13 +338,40 @@ export function RightPanel({
         "info",
       );
     });
-  const handleRunChecks = () =>
+  const handleRunChecks = (opts?: { forceFresh?: boolean }) =>
     runAction("checks", async () => {
-      const res = await api.runTaskChecks(selectedTaskId, { postSystemMessage: false }, activeProjectId);
+      const res = await api.runTaskChecks(
+        selectedTaskId,
+        { postSystemMessage: false, forceFresh: opts?.forceFresh === true },
+        activeProjectId,
+      );
       invalidateProjectTasks(activeProjectId, selectedTaskId);
       showToast(
         res.snapshot.allPassed ? "所有 Checks 已通过" : "存在失败的 Check",
         res.snapshot.allPassed ? "success" : "error",
+      );
+    });
+
+  const handleAskFixChecks = (failedResults: TaskCheckResult[]) =>
+    runAction("fix-checks", async () => {
+      const text = formatCheckFixPrompt(failedResults);
+      if (!text) return;
+      const res = await api.dispatchTurn(
+        selectedTaskId,
+        { text, mode: "auto", dispatch: "send" },
+        activeProjectId,
+      );
+      applyAuthoritativeTaskDetail(activeProjectId, res.detail, {
+        preserveWorkspaceDerivedStats: true,
+        upsertTaskList: true,
+      });
+      void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
+      showToast(
+        res.result.kind === "queued"
+          ? "修复指令已加入待发队列，本轮结束后自动执行"
+          : "已发送给主程修复失败的 Checks",
+        "info",
       );
     });
 
@@ -819,6 +860,7 @@ export function RightPanel({
               isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
               busyAction={busyAction}
               onRunChecks={handleRunChecks}
+              onAskFixChecks={handleAskFixChecks}
               onRunReview={handleRunReview}
               onChangeReviewer={(next) => rememberReviewerModel(projectKey, next)}
               onConfigureChecks={() => setSettingsOpen(true, activeProjectId, "checks")}

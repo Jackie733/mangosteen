@@ -10,6 +10,7 @@ import {
   buildDeterministicDeliveryDraft,
   deriveTaskDeliveryView,
   hasDiffChanges,
+  mergeVerificationSectionIntoPrBody,
   type TaskDeliveryViewModel,
 } from "../../lib/taskDelivery.ts";
 import {
@@ -18,6 +19,7 @@ import {
   queryClient,
   useHubStateQuery,
   useProjectBranchesQuery,
+  useProjectQuery,
   useTaskDetailQuery,
   useTaskDiffQuery,
 } from "../../queries.ts";
@@ -83,9 +85,12 @@ export interface WorkspaceDiffQueryState {
 export interface WorkspaceDeliveryController {
   view: TaskDeliveryViewModel;
   busyAction: DeliveryBusyAction;
+  checksRunning: boolean;
+  checksRunningDetail: string | null;
   isSubmitting: boolean;
   diffFetching: boolean;
   openForm: (mode: "merge" | "pr" | "commit", triggerEl: HTMLElement | null) => void;
+  runChecks: () => void;
   syncPr: (triggerEl: HTMLElement | null) => void;
   pushDelivery: () => void;
   retryDiff: () => void;
@@ -189,7 +194,7 @@ export function MangosteenWorkspace() {
   const [suggesting, setSuggesting] = useState(false);
   const [suggestDone, setSuggestDone] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [busyByTask, setBusyByTask] = useState<Record<string, "merge" | "pr" | "commit" | "sync-pr" | "push">>({});
+  const [busyByTask, setBusyByTask] = useState<Record<string, "merge" | "pr" | "commit" | "sync-pr" | "push" | "checks">>({});
   const [postSyncFocusToken, setPostSyncFocusToken] = useState(0);
   const [diffTarget, setDiffTarget] = useState<DiffFileTarget | null>(null);
   const [repoFileTarget, setRepoFileTarget] = useState<RepoFileTarget | null>(null);
@@ -237,8 +242,15 @@ export function MangosteenWorkspace() {
     (rightPanelOpen || dialogMode !== null || needsLocalPushCheck || (!isRunning && !waitingForUser && hasDetailDeliveryCandidate));
 
   const diffQuery = useTaskDiffQuery(activeProjectId, selectedTaskId, diffQueryEnabled);
+  const projectQuery = useProjectQuery(activeProjectId, !isGeneralWorkspace && Boolean(selectedTaskId));
+  const configuredCheckCommands = projectQuery.data?.project?.checks?.commands;
+  const checksConfigured = Boolean(configuredCheckCommands?.length);
   const metadataEnabled = Boolean(selectedTaskId) && (rightPanelOpen || dialogMode !== null);
   const { data: hubData } = useHubStateQuery(metadataEnabled);
+  const isManualChecksRunning = Boolean(
+    (taskKey && busyByTask[taskKey] === "checks") || (!liveRun && pipelinePhase?.phase === "checks"),
+  );
+  const checksRunningDetail = pipelinePhase?.phase === "checks" ? (pipelinePhase.checkName ?? null) : null;
 
   // Opening the right panel must always re-read live git even if diff was already prefetched while closed.
   const prevDiffOpenStateRef = useRef({ rightPanelOpen, diffQueryEnabled, taskKey });
@@ -266,6 +278,9 @@ export function MangosteenWorkspace() {
         diffFailed: diffQuery.isError,
         isRunning,
         waitingForUser,
+        checksConfigured,
+        configuredCheckCommands,
+        checksRunning: isManualChecksRunning,
       }),
     [
       detail,
@@ -275,6 +290,9 @@ export function MangosteenWorkspace() {
       diffQuery.isError,
       isRunning,
       waitingForUser,
+      checksConfigured,
+      configuredCheckCommands,
+      isManualChecksRunning,
     ],
   );
 
@@ -737,6 +755,78 @@ export function MangosteenWorkspace() {
     }
   };
 
+  const handleRunChecksFromDelivery = async () => {
+    if (!selectedTaskId || !taskKey || isManualChecksRunning || isSubmitting) return;
+    if (inFlightTasksRef.current.has(taskKey)) return;
+
+    const originProjectId = activeProjectId;
+    const originTaskId = selectedTaskId;
+    const originTaskKey = taskKey;
+
+    inFlightTasksRef.current.add(originTaskKey);
+    setBusyByTask((prev) => ({ ...prev, [originTaskKey]: "checks" }));
+    setSubmitError(null);
+
+    try {
+      const res = await api.runTaskChecks(originTaskId, { postSystemMessage: false }, originProjectId);
+      updateTaskDetailCache(originProjectId, originTaskId, res.detail);
+      invalidateProjectTasks(originProjectId, originTaskId);
+
+      if (currentTaskKeyRef.current === originTaskKey && dialogMode !== null) {
+        const nextDetail = res.detail;
+        const nextFingerprint = diffQuery.data?.observation.fingerprint ?? nextDetail.currentCodeTreeHash ?? null;
+        const nextChecksBaseDrifted = Boolean(
+          nextDetail.checksBaseDrifted ||
+            (nextDetail.currentBaseBranchHead &&
+              nextDetail.state.latestChecks?.baseBranchHead &&
+              nextDetail.state.latestChecks.baseBranchHead !== nextDetail.currentBaseBranchHead),
+        );
+        const nextReviewBaseDrifted = Boolean(
+          nextDetail.reviewBaseDrifted ||
+            (nextDetail.currentBaseBranchHead &&
+              nextDetail.state.latestReview?.reviewedBaseBranchHead &&
+              nextDetail.state.latestReview.reviewedBaseBranchHead !== nextDetail.currentBaseBranchHead),
+        );
+        const draft = buildDeterministicDeliveryDraft({
+          title: nextDetail.state.title,
+          suggestedCommitMessage: diffQuery.data?.suggestedCommitMessage,
+          files: diffQuery.data?.observation.files,
+          fingerprint: nextFingerprint,
+          latestChecks: nextDetail.state.latestChecks,
+          latestReview: nextDetail.state.latestReview,
+          checksBaseDrifted: nextChecksBaseDrifted,
+          reviewBaseDrifted: nextReviewBaseDrifted,
+        });
+        if (!userEditedFieldsRef.current.has("prBody")) {
+          if (suggestDone || suggestEditedFieldsRef.current.has("prBody")) {
+            setDeliveryPrBody((prev) => mergeVerificationSectionIntoPrBody(prev, draft.prBody));
+          } else {
+            setDeliveryPrBody(draft.prBody);
+          }
+        }
+      }
+      showToast(
+        res.snapshot.allPassed ? "所有 Checks 已通过" : "存在失败的 Check，可在右侧 Checks 查看或让主程修复",
+        res.snapshot.allPassed ? "success" : "error",
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "运行 Checks 失败";
+      if (currentTaskKeyRef.current === originTaskKey && dialogMode !== null) {
+        setSubmitError(message);
+      } else {
+        showToast(message, "error");
+      }
+    } finally {
+      inFlightTasksRef.current.delete(originTaskKey);
+      setBusyByTask((prev) => {
+        if (prev[originTaskKey] !== "checks") return prev;
+        const next = { ...prev };
+        delete next[originTaskKey];
+        return next;
+      });
+    }
+  };
+
   const handlePushDelivery = async () => {
     if (!selectedTaskId || !taskKey) return;
     if (inFlightTasksRef.current.has(taskKey)) return;
@@ -1045,9 +1135,14 @@ export function MangosteenWorkspace() {
   const deliveryController: WorkspaceDeliveryController = {
     view: deliveryView,
     busyAction: currentBusyAction,
+    checksRunning: isManualChecksRunning,
+    checksRunningDetail,
     isSubmitting,
     diffFetching: diffQuery.isFetching,
     openForm: openDeliveryForm,
+    runChecks: () => {
+      void handleRunChecksFromDelivery();
+    },
     syncPr: (triggerEl) => {
       void handleSyncPr(triggerEl);
     },
@@ -1103,7 +1198,10 @@ export function MangosteenWorkspace() {
         diffFetching={diffQuery.isFetching}
         hasDiffData={Boolean(diffQuery.data)}
         syncingMain={syncingMain}
+        runningChecks={isManualChecksRunning}
+        checksRunningDetail={checksRunningDetail}
         onSyncMain={() => void handleSyncMainFromDialog()}
+        onRunChecks={() => void handleRunChecksFromDelivery()}
         onSwitchToPr={() => {
           setSubmitError(null);
           setDialogMode("pr");

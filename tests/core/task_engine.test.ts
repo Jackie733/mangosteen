@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   appendTaskMessage,
+  claimVerifiedTaskChecks,
   cleanupTaskWorktree,
   closeTask,
   commitTaskWipCheckpoint,
@@ -230,7 +231,7 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     expect(JSON.parse(fs.readFileSync(taskFile, "utf8"))).not.toHaveProperty("permissionMode");
   });
 
-  test("tolerates legacy project.json routing and automation.autoReview on read and strips them on save", async () => {
+  test("tolerates legacy project.json routing, automation, and runOnAutoCheck on read and strips them on save", async () => {
     const { repoRoot } = makeTempGitRepo();
     const project = await initProject(repoRoot);
     const projectFile = path.join(repoRoot, ".mangosteen", "project.json");
@@ -244,19 +245,24 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
         summarizer: { harness: "codex", model: "summary-model" },
       },
       automation: { autoCheck: true, autoHeal: false, autoReview: true },
+      checks: {
+        commands: [{ id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true }],
+      },
     };
     fs.writeFileSync(projectFile, JSON.stringify(legacyDisk));
 
     const loaded = readProjectMeta(repoRoot);
     expect("routing" in loaded).toBe(false);
-    expect(loaded.automation).toEqual({ autoCheck: true, autoHeal: false });
+    expect("automation" in loaded).toBe(false);
+    expect(loaded.checks?.commands).toEqual([{ id: "tc", name: "Typecheck", command: "bun run typecheck" }]);
 
     await updateProjectConfig(repoRoot, { name: "Cleaned project" });
 
     const diskMeta = JSON.parse(fs.readFileSync(projectFile, "utf8"));
     expect(diskMeta.name).toBe("Cleaned project");
     expect(diskMeta.routing).toBeUndefined();
-    expect(diskMeta.automation).toEqual({ autoCheck: true, autoHeal: false });
+    expect(diskMeta.automation).toBeUndefined();
+    expect(diskMeta.checks.commands[0]?.runOnAutoCheck).toBeUndefined();
   });
 
   test("provisions worktree directly, recycles idle clean worktrees, and remounts seamlessly", async () => {
@@ -304,7 +310,7 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
       checks: {
-        commands: [{ id: "failcheck", name: "Failing Check", command: "exit 1", runOnAutoCheck: true }],
+        commands: [{ id: "failcheck", name: "Failing Check", command: "exit 1" }],
       },
     });
 
@@ -369,7 +375,7 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
       checks: {
-        commands: [{ id: "okcheck", name: "Pass Check", command: "exit 0", runOnAutoCheck: true }],
+        commands: [{ id: "okcheck", name: "Pass Check", command: "exit 0" }],
       },
     });
 
@@ -779,5 +785,158 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     expect(unpinnedState.pinned).toBeUndefined();
     expect(unpinnedState.updatedAt).toBe(first.updatedAt);
     expect(listTasks(repoRoot).map((t) => t.id)).toEqual([second.id, first.id]);
+  });
+
+  test("claimVerifiedTaskChecks marks partial snapshots cleanly and runTaskChecks reuses verified items on the same tree", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const tcCountFile = path.join(repoRoot, ".tc-count");
+    const tfCountFile = path.join(repoRoot, ".tf-count");
+    const tcCmd = `echo tc >> ${JSON.stringify(tcCountFile)}`;
+    const tfCmd = `echo tf >> ${JSON.stringify(tfCountFile)}`;
+    await updateProjectConfig(repoRoot, {
+      checks: {
+        commands: [
+          { id: "tc", name: "Typecheck", command: tcCmd },
+          { id: "tf", name: "Fast Tests", command: tfCmd },
+          { id: "ui", name: "UI Smoke", command: "echo ui-ran", matchPaths: ["src/web/**"] },
+        ],
+      },
+    });
+
+    const task = await createTask(repoRoot, { title: "Partial claim & smart completion" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+    fs.writeFileSync(path.join(wt.path!, "src.ts"), "export const value = 7;\n", "utf8");
+    const insp = await inspectTaskWorktree(repoRoot, task.id, { syncIndex: true });
+
+    // Claim only `tc` (ui is skipped by matchPaths, tf is not yet verified) -> partial: true, applicableCount: 2.
+    const claimed = await claimVerifiedTaskChecks(
+      repoRoot,
+      task.id,
+      new Map([
+        [
+          "tc",
+          {
+            codeTreeHash: insp.codeTreeHash!,
+            baseBranchHead: insp.currentBaseBranchHead,
+            durationMs: 120,
+            output: "tc-verified-in-turn",
+            ranAt: Date.now(),
+          },
+        ],
+      ]),
+      {
+        codeTreeHash: insp.codeTreeHash,
+        baseBranchHead: insp.currentBaseBranchHead,
+        changedFiles: insp.changedFiles,
+        diffStats: insp.diffStats,
+      },
+    );
+    expect(claimed).not.toBeNull();
+    expect(claimed!.allPassed).toBe(true);
+    expect(claimed!.partial).toBe(true);
+    expect(claimed!.applicableCount).toBe(2);
+    expect(claimed!.results.map((r) => ({ id: r.checkId, passed: r.passed, skipped: r.skipped, reused: r.reusedFromRun }))).toEqual([
+      { id: "tc", passed: true, skipped: undefined, reused: true },
+      { id: "ui", passed: true, skipped: true, reused: undefined },
+    ]);
+
+    // Partial snapshot must NOT flag task as checks_failed; checksAllPassed in index stays null.
+    const summaryAfterClaim = listTasks(repoRoot).find((t) => t.id === task.id)!;
+    expect(summaryAfterClaim.checksAllPassed).toBeNull();
+    expect(summaryAfterClaim.derivedStatus).toBe("ready_to_deliver");
+
+    // Manual runTaskChecks on the same tree reuses `tc` (tcCountFile untouched!) and runs only `tf`.
+    const completed = await runTaskChecks(repoRoot, task.id, { postSystemMessage: false });
+    expect(completed.allPassed).toBe(true);
+    expect(completed.partial).toBeUndefined();
+    expect(fs.existsSync(tcCountFile)).toBe(false);
+    expect(fs.readFileSync(tfCountFile, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(completed.results.find((r) => r.checkId === "tc")?.reusedFromRun).toBe(true);
+    expect(completed.results.find((r) => r.checkId === "tf")?.reusedFromRun).toBeUndefined();
+
+    // Now that snapshot is full green on the same tree, clicking Re-run again actually runs fresh commands!
+    const rerun = await runTaskChecks(repoRoot, task.id, { postSystemMessage: false });
+    expect(rerun.allPassed).toBe(true);
+    expect(fs.readFileSync(tcCountFile, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(fs.readFileSync(tfCountFile, "utf8").trim().split("\n")).toHaveLength(2);
+
+    // Subset run via checkIds marks partial: true so delivery never misreports full-suite pass.
+    const subset = await runTaskChecks(repoRoot, task.id, { checkIds: ["tc"], postSystemMessage: false });
+    expect(subset.allPassed).toBe(true);
+    expect(subset.partial).toBe(true);
+    expect(subset.applicableCount).toBe(3);
+
+    // Passive claim rejects mismatched command strings (edited check command after run).
+    const rejected = await claimVerifiedTaskChecks(
+      repoRoot,
+      task.id,
+      new Map([
+        [
+          "tc",
+          {
+            codeTreeHash: insp.codeTreeHash!,
+            baseBranchHead: insp.currentBaseBranchHead,
+            command: "echo old-command-that-changed",
+            durationMs: 50,
+            output: "old",
+            ranAt: Date.now(),
+          },
+        ],
+      ]),
+      {
+        codeTreeHash: insp.codeTreeHash,
+        baseBranchHead: insp.currentBaseBranchHead,
+        changedFiles: insp.changedFiles,
+      },
+    );
+    expect(rejected).toBeNull();
+  });
+
+  test("claimVerifiedTaskChecks preserves existing same-tree failures instead of erasing them", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    await updateProjectConfig(repoRoot, {
+      checks: {
+        commands: [
+          { id: "a", name: "Check A", command: "exit 1" },
+          { id: "b", name: "Check B", command: "echo b-ok" },
+        ],
+      },
+    });
+    const task = await createTask(repoRoot, { title: "Preserve failure on partial claim" });
+    await createTaskWorktree(repoRoot, task.id);
+
+    const failedSnap = await runTaskChecks(repoRoot, task.id, { postSystemMessage: false });
+    expect(failedSnap.allPassed).toBe(false);
+    const insp = await inspectTaskWorktree(repoRoot, task.id, { syncIndex: false });
+
+    // Passive claim for Check B on the same tree must preserve Check A's failure (allPassed stays false!).
+    const claimed = await claimVerifiedTaskChecks(
+      repoRoot,
+      task.id,
+      new Map([
+        [
+          "b",
+          {
+            codeTreeHash: insp.codeTreeHash!,
+            baseBranchHead: insp.currentBaseBranchHead,
+            command: "echo b-ok",
+            durationMs: 20,
+            output: "b-ok",
+            ranAt: Date.now(),
+          },
+        ],
+      ]),
+      {
+        codeTreeHash: insp.codeTreeHash,
+        baseBranchHead: insp.currentBaseBranchHead,
+        changedFiles: insp.changedFiles,
+      },
+    );
+    expect(claimed).not.toBeNull();
+    expect(claimed!.allPassed).toBe(false);
+    expect(claimed!.results.find((r) => r.checkId === "a")?.passed).toBe(false);
+    expect(claimed!.results.find((r) => r.checkId === "b")?.passed).toBe(true);
   });
 });

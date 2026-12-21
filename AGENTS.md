@@ -6,7 +6,7 @@ Mangosteen v7 is a single-machine, multi-project **Conversational Async Worktree
 
 ## Architecture & Data Flow
 
-- **Project state lives on disk (Schema v7).** Each repo owns `.mangosteen/project.json` (routing, automation, checks, worktree config) and `.mangosteen/tasks/task-*/` (`task.json`, optional `plan.md`, `handoff.md`, `attachments/`, `checks/`, and `runs/`). `~/.mangosteen-hub/` holds the cross-project registry, worktrees, and telemetry.
+- **Project state lives on disk (Schema v7).** Each repo owns `.mangosteen/project.json` (checks, worktree, and remote repo config) and `.mangosteen/tasks/task-*/` (`task.json`, optional `plan.md`, `handoff.md`, `attachments/`, `checks/`, and `runs/`). `~/.mangosteen-hub/` holds the cross-project registry, worktrees, and telemetry.
 - **All transports share the domain engine.** CLI and HTTP handlers call `src/core/engine.ts` (`task_store.ts`, `task_engine.ts`, `task_worktree.ts`, `task_delivery.ts`, `skills.ts`). Keep state transitions, worktree lifecycle rules, and delivery safety checks in `src/core/`, not in routes or React components.
 - **Browser sync.** Mutations call the project API handler, core validates and persists under a project lock, and the server broadcasts WebSocket updates. The browser invalidates TanStack Query caches and refetches; live streaming deltas/traces update `streamStore` directly with timestamp guards.
 
@@ -48,6 +48,9 @@ There is no standalone build or lint script. The server bundles the browser entr
 
 ## Testing & QA
 
-Use `bun:test`. During iteration, run only affected `tests/<area>/*.test.ts` (when running inside Mangosteen, `autoCheck` automatically executes `bun run typecheck`, `bun run test:fast`, and `bun run test:browser:smoke` after code-changing turns, so do not redundantly re-run those full auto-check commands right before finishing; outside Mangosteen or before manual merging, run `bun run typecheck` and `bun run test:fast`). For UI changes (`src/web/**`, `src/server/web_assets.ts`), scale browser verification to the change size and confirm Chromium actually ran (not skipped):
+Use `bun:test`. Verification is agent-driven (Mangosteen does not run heavy post-turn auto-checks; any configured check command that passes on the final working tree is passively claimed without re-running). Scale verification proportionally to the change size:
+- Trivial tweaks (copy, single CSS color/spacing, comments): skip heavy test suites.
+- Code/logic changes: run affected `tests/<area>/*.test.ts` and `bun run typecheck` (or `bun run test:fast` before manual merging).
+- UI changes (`src/web/**`, `src/server/web_assets.ts`): scale browser verification to the change size and confirm Chromium actually ran (not skipped):
 - Small UI tweaks (copy, styles, minor layout/component adjustments): run `bun run test:browser:smoke` (and optionally a targeted test via `bun test tests/web/<domain>_browser.test.ts -t "<pattern>"`).
 - Core UI interaction changes (`workspace_core`, `conversation_scroll`, `diff_review`, `plan`, `delivery`), asset bundling (`src/server/web_assets.ts`), or pre-merge full verification: run the affected `tests/web/*_browser.test.ts` suite(s) or full parallel `bun run test:browser`.

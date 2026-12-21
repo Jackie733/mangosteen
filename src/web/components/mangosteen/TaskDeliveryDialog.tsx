@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowRight, GitBranch, RefreshCw, Sparkles } from "lucide-react";
+import { AlertTriangle, ArrowRight, GitBranch, Play, RefreshCw, Sparkles } from "lucide-react";
 import type { ModelTarget } from "../../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
 import {
@@ -48,7 +48,10 @@ export interface TaskDeliveryDialogProps {
   diffFetching: boolean;
   hasDiffData: boolean;
   syncingMain?: boolean;
+  runningChecks?: boolean;
+  checksRunningDetail?: string | null;
   onSyncMain?: () => void;
+  onRunChecks?: () => void;
   onSwitchToPr?: () => void;
   onSubjectChange: (value: string) => void;
   onBodyChange: (value: string) => void;
@@ -87,7 +90,10 @@ export function TaskDeliveryDialog({
   diffFetching,
   hasDiffData,
   syncingMain = false,
+  runningChecks = false,
+  checksRunningDetail = null,
   onSyncMain,
+  onRunChecks,
   onSwitchToPr,
   onSubjectChange,
   onBodyChange,
@@ -120,6 +126,25 @@ export function TaskDeliveryDialog({
       text: noticeText,
     });
   }
+  if (view.checksStatus === "passed") {
+    signalNotices.push({
+      key: "checks-passed",
+      variant: "secondary",
+      text: "Checks 已通过",
+    });
+  } else if (view.checksStatus === "partial") {
+    signalNotices.push({
+      key: "checks-partial",
+      variant: "secondary",
+      text: `Checks 已验证 ${view.checksVerifiedCount}/${view.checksApplicableCount} 项`,
+    });
+  } else if (view.checksStatus === "not_run") {
+    signalNotices.push({
+      key: "checks-not-run",
+      variant: "secondary",
+      text: "尚未运行项目 Checks",
+    });
+  }
   if (view.checksFailed) {
     signalNotices.push({
       key: "checks-failed",
@@ -134,6 +159,16 @@ export function TaskDeliveryDialog({
       text: view.checksBaseDrifted ? `Checks 基于旧 ${targetLabel}（已过期）` : "Checks 已过期",
     });
   }
+  const showDialogRunChecks = Boolean(onRunChecks && view.checksConfigured && view.checksStatus !== "passed");
+  const dialogRunChecksLabel = runningChecks
+    ? checksRunningDetail
+      ? `检查中：${checksRunningDetail}`
+      : "检查中…"
+    : view.checksStatus === "partial"
+      ? "补全剩余 Checks"
+      : view.checksStatus === "stale" || view.checksStatus === "failed"
+        ? "重新运行 Checks"
+        : "运行 Checks";
 
   const title =
     mode === "commit"
@@ -183,7 +218,7 @@ export function TaskDeliveryDialog({
           className="contents"
           onSubmit={(event) => {
             event.preventDefault();
-            if (!submitting && !suggesting && !syncingMain) onSubmit();
+            if (!submitting && !suggesting && !syncingMain && !runningChecks) onSubmit();
           }}
         >
           <DialogPanel className="flex flex-col gap-4">
@@ -328,13 +363,29 @@ export function TaskDeliveryDialog({
               </Alert>
             )}
 
-            {signalNotices.length > 0 && (
-              <div className="flex flex-wrap gap-2" data-testid="delivery-dialog-signals">
-                {signalNotices.map((notice) => (
-                  <Badge key={notice.key} size="sm" variant={notice.variant}>
-                    {notice.text}
-                  </Badge>
-                ))}
+            {(signalNotices.length > 0 || showDialogRunChecks) && (
+              <div className="flex flex-wrap items-center justify-between gap-2" data-testid="delivery-dialog-signals">
+                <div className="flex flex-wrap items-center gap-2">
+                  {signalNotices.map((notice) => (
+                    <Badge key={notice.key} size="sm" variant={notice.variant}>
+                      {notice.text}
+                    </Badge>
+                  ))}
+                </div>
+                {showDialogRunChecks && (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    disabled={submitting || syncingMain || runningChecks}
+                    loading={runningChecks}
+                    data-testid="delivery-dialog-run-checks-btn"
+                    onClick={onRunChecks}
+                  >
+                    {!runningChecks && <Play className="size-3" aria-hidden="true" />}
+                    <span>{dialogRunChecksLabel}</span>
+                  </Button>
+                )}
               </div>
             )}
 
@@ -465,7 +516,7 @@ export function TaskDeliveryDialog({
             </DialogClose>
             <Button
               type="submit"
-              disabled={submitting || suggesting || syncingMain}
+              disabled={submitting || suggesting || syncingMain || runningChecks}
               loading={submitting}
               data-testid="deliver-confirm-btn"
             >

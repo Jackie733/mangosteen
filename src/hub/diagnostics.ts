@@ -329,9 +329,23 @@ export async function collectDiagnostics(
             if ("routing" in rawObj && rawObj.routing !== undefined) {
               legacyConfigFields.push("routing");
             }
-            const rawAuto = rawObj.automation;
-            if (rawAuto && typeof rawAuto === "object" && "autoReview" in rawAuto) {
-              legacyConfigFields.push("automation.autoReview");
+            if ("automation" in rawObj && rawObj.automation !== undefined) {
+              legacyConfigFields.push("automation");
+              const rawAuto = rawObj.automation;
+              if (rawAuto && typeof rawAuto === "object" && "autoReview" in rawAuto) {
+                legacyConfigFields.push("automation.autoReview");
+              }
+            }
+            const rawChecks = rawObj.checks;
+            if (
+              rawChecks &&
+              typeof rawChecks === "object" &&
+              Array.isArray((rawChecks as { commands?: unknown }).commands) &&
+              (rawChecks as { commands: Array<Record<string, unknown>> }).commands.some(
+                (c) => c && typeof c === "object" && "runOnAutoCheck" in c,
+              )
+            ) {
+              legacyConfigFields.push("checks.commands.runOnAutoCheck");
             }
           }
         }

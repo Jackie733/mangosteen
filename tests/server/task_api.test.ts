@@ -270,10 +270,10 @@ describe("Mangosteen v7 Server Task API", () => {
     const payload = (await res.json()) as { project: Record<string, unknown> };
     expect(payload.project.name).toBe("Renamed");
     expect(payload.project.routing).toBeUndefined();
-    expect(payload.project.automation).toEqual({ autoCheck: true, autoHeal: false });
+    expect(payload.project.automation).toBeUndefined();
     const disk = JSON.parse(fs.readFileSync(projectFile, "utf8"));
     expect(disk.routing).toBeUndefined();
-    expect(disk.automation).toEqual({ autoCheck: true, autoHeal: false });
+    expect(disk.automation).toBeUndefined();
   });
 
   test("GET /api/project returns currentBranch and defaultBranch for git repos and null for non-git dirs", async () => {

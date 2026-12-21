@@ -12,7 +12,7 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/ta
 
 ```text
 .mangosteen/
-├── project.json                  # schemaVersion: 7（automation、checks、worktree、github/gitee）
+├── project.json                  # schemaVersion: 7（checks、worktree、github/gitee）
 └── tasks/
     ├── index.json                # 轻量任务索引缓存（缺失/损坏时可由各 task.json 自动重建）
     └── task-<id>/
@@ -24,7 +24,7 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/ta
         └── runs/                 # Agent 运行日志与结构化 Trace（run-*.log / .events.jsonl / .context.json）
 ```
 
-项目配置不再保存模型路由（旧版 `project.json` 中的 `routing` 与 `automation.autoReview` 字段在读取时宽容忽略，再次保存时自动清理）。历史任务的档位字段仍可读取，对话、手动代码审查和交付总结均按用户执行时选择的模型或最近一次对话运行决定；新任务、手动审查与交付总结各自记住该项目上次显式选择的模型（仅存于浏览器 `localStorage`，不写入项目配置）。
+项目配置不再保存模型路由与自动检查开关（旧版 `project.json` 中的 `routing`、`automation` 及 `checks.commands[*].runOnAutoCheck` 字段在读取时宽容忽略，再次保存时自动清理）。历史任务的档位与 `heal` 运行记录仍可读取，对话、手动代码审查和交付总结均按用户执行时选择的模型或最近一次对话运行决定；新任务、手动审查与交付总结各自记住该项目上次显式选择的模型（仅存于浏览器 `localStorage`，不写入项目配置）。
 
 ### 1.2 全局 Hub 存储（`~/.mangosteen-hub/`）
 

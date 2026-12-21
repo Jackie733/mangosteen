@@ -248,10 +248,9 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     expect(snap.results[0]?.outcome).toBe("cancelled");
   });
 
-  test("HubExecutor.cancelTaskRun aborts post-run checks, skips autoHeal, and does not drain queued turns", async () => {
+  test("HubExecutor.cancelTaskRun aborts manual /check and does not drain queued turns", async () => {
     const repo = makeTempGitRepo("mgs-v71-cancel-pipeline-");
     await initProject(repo, {
-      automation: { autoCheck: true, autoHeal: true },
       checks: {
         commands: [{ id: "slow", name: "Slow Check", command: "sleep 8" }],
       },
@@ -270,8 +269,7 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
         capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
         done: (async () => {
           runCount += 1;
-          fs.writeFileSync(path.join(options.cwd, "src", "shared.ts"), `export const x = ${runCount + 10};\n`, "utf8");
-          options.onReplyText("done edit");
+          options.onReplyText("should not run");
           return { exitCode: 0 };
         })(),
         cancel: () => {},
@@ -289,10 +287,10 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
       if (ev.type === "pipeline.phase") phases.push(String(ev.phase));
     });
 
-    await executor.dispatchTaskTurn(repo, task.id, { text: "make a change" });
+    const checkPromise = executor.dispatchTaskTurn(repo, task.id, { text: "/check" });
     await enqueueTurn(repo, task.id, { text: "follow up turn that must wait", mode: "auto" });
 
-    // Wait until pipeline enters checks phase, then cancel via cancelTaskRun.
+    // Wait until /check enters checks phase, then cancel via cancelTaskRun.
     const deadline = Date.now() + 5_000;
     while (!phases.includes("checks") && Date.now() < deadline) {
       await Bun.sleep(20);
@@ -302,11 +300,12 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     const t0 = Date.now();
     const cancelled = await executor.cancelTaskRun(repo, task.id);
     expect(cancelled).toBe(true);
+    await checkPromise;
     await waitForIdle(executor, repo, task.id, 4_000);
     expect(Date.now() - t0).toBeLessThan(3_000);
 
     const finalState = readTaskState(repo, task.id);
-    expect(runCount).toBe(1); // autoHeal did NOT start and queued turn did NOT auto-drain!
+    expect(runCount).toBe(0); // queued turn did NOT auto-drain after cancellation!
     expect(finalState.latestChecks?.results[0]?.outcome).toBe("cancelled");
     expect(finalState.queuedTurns.length).toBe(1);
     executor.shutdownAll();

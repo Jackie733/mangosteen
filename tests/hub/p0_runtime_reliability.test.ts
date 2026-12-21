@@ -410,7 +410,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
     const repo = makeTempGitRepo("mgs-p03-slash-");
     await initProject(repo, {
       automation: { autoCheck: false, autoHeal: false },
-      checks: { commands: [{ id: "smoke", name: "Smoke", command: "echo ok", runOnAutoCheck: true }] },
+      checks: { commands: [{ id: "smoke", name: "Smoke", command: "echo ok" }] },
     });
     const task = await createTask(repo, { title: "Queue with slash commands" });
     await createTaskWorktree(repo, task.id);
@@ -552,7 +552,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
     await initProject(repo, {
       automation: { autoCheck: false, autoHeal: false },
       checks: {
-        commands: [{ id: "slow-check", name: "Slow Check", command: "sleep 0.25 && echo ok", runOnAutoCheck: true }],
+        commands: [{ id: "slow-check", name: "Slow Check", command: "sleep 0.25 && echo ok" }],
       },
     });
     const task = await createTask(repo, { title: "Interactive /check busy guard" });
@@ -604,8 +604,8 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
       automation: { autoCheck: false, autoHeal: false },
       checks: {
         commands: [
-          { id: "core", name: "Core Unit", command: "echo core-ok", runOnAutoCheck: true },
-          { id: "e2e", name: "E2E", command: "echo e2e-ok", runOnAutoCheck: true, matchPaths: ["src/web/**"] },
+          { id: "core", name: "Core Unit", command: "echo core-ok" },
+          { id: "e2e", name: "E2E", command: "echo e2e-ok", matchPaths: ["src/web/**"] },
         ],
       },
     });

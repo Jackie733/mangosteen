@@ -676,6 +676,10 @@ export function formatWorkspaceStatusSection(
         .map((r) => `\`${r.name}\` (log: \`${path.join(checksDir, path.basename(r.logPath))}\`)`)
         .join(", ");
       lines.push(`- Latest checks${staleTag}: FAILED — ${failDesc}`);
+    } else if (checks.allPassed && checks.partial) {
+      const verifiedCount = checks.results.filter((r) => r.passed && !r.skipped).length;
+      const totalApplicable = checks.applicableCount ?? verifiedCount;
+      lines.push(`- Latest checks${staleTag}: partially verified (${verifiedCount}/${totalApplicable} applicable commands)`);
     } else if (checks.allPassed) {
       lines.push(`- Latest checks${staleTag}: all passed (${checks.results.length} commands)`);
     }

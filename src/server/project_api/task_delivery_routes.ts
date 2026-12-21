@@ -15,7 +15,6 @@ import {
   readTaskState,
   resolveTaskCodeRoot,
   rollbackTaskToWipCheckpoint,
-  runTaskChecks,
   serveTaskDiffImage,
   syncTaskPrStatus,
   syncTaskWorktreeWithMain,
@@ -53,17 +52,12 @@ export async function handleTaskDeliveryRoutes(
   }
 
   if (method === "POST" && sub === "checks") {
-    const body = await readBody<{ checkIds?: string[]; postSystemMessage?: boolean }>(req);
-    const snapshot = await ctx.executor.withExclusiveTaskLock(
-      base,
-      taskId,
-      "当前任务正在运行，请等待当前运行结束后再执行检查",
-      () =>
-        runTaskChecks(base, taskId, {
-          checkIds: body.checkIds,
-          postSystemMessage: body.postSystemMessage === true,
-        }),
-    );
+    const body = await readBody<{ checkIds?: string[]; postSystemMessage?: boolean; forceFresh?: boolean }>(req);
+    const snapshot = await ctx.executor.runManualTaskChecks(base, taskId, {
+      checkIds: body.checkIds,
+      postSystemMessage: body.postSystemMessage === true,
+      forceFresh: body.forceFresh === true,
+    });
     const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse({

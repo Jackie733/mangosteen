@@ -598,6 +598,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click('[data-testid^="project-menu-settings-"]');
       await page.waitForSelector('[data-testid="project-settings-modal"]');
       expect(await page.$('[data-testid="project-settings-modal"] [data-testid="settings-sidebar-nav"]')).not.toBeNull();
+      expect(await page.$('[data-testid="project-settings-modal"] [data-testid="settings-nav-automation"]')).toBeNull();
       expect(await page.$('[data-testid="project-settings-modal"] [data-slot="tabs-list"]')).toBeNull();
       expect(await page.$('[data-testid="route-select-reviewer-trigger"]')).toBeNull();
       expect(await page.$('[data-testid="route-select-summarizer-trigger"]')).toBeNull();
@@ -614,7 +615,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.waitForSelector('[data-testid="project-settings-modal"]', { hidden: true });
       const savedDisk = JSON.parse(fs.readFileSync(path.join(repoRoot, ".mangosteen/project.json"), "utf8"));
       expect(savedDisk.routing).toBeUndefined();
-      expect(savedDisk.automation).toEqual({ autoCheck: true, autoHeal: true });
+      expect(savedDisk.automation).toBeUndefined();
 
       // The Composer lists concrete models directly.
       await page.click('[data-testid="composer-model-btn"]');

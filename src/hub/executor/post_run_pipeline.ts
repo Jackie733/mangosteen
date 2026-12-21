@@ -1,11 +1,11 @@
 import {
   appendTaskMessage,
+  claimVerifiedTaskChecks,
   commitTaskWipCheckpoint,
   inspectTaskWorktree,
   isGeneralWorkspaceMeta,
   readTaskState,
   recordTaskReview,
-  runTaskChecks,
   taskHandoffPath,
   updateTaskMeta,
   upsertTaskRun,
@@ -14,7 +14,6 @@ import { normalizePersistedQuestions } from "../../core/elicitation.ts";
 import { atomicWriteFile, atomicWriteJson, readJsonStrict } from "../../core/fs.ts";
 import { isPureGitSyncAfterTurn, type GitSyncBaseline } from "../../core/git.ts";
 import {
-  DEFAULT_PROJECT_AUTOMATION,
   MAX_RUN_LOG_BYTES,
   type AgentRunRecord,
   type AttachmentMeta,
@@ -26,6 +25,7 @@ import {
   type RunFailureCategory,
   type RunHandoffMode,
   type TaskCheckResult,
+  type TaskChecksSnapshot,
   type TaskState,
 } from "../../core/types.ts";
 import { sanitizeOutput } from "../../core/validate.ts";
@@ -228,7 +228,7 @@ export class PostRunPipeline {
               }
             }
           }
-          const shouldRunAutoCheck = codeChanged && !pureGitSync;
+          const shouldNotifyReady = codeChanged && !pureGitSync;
 
           // Degraded empty-completion guard (excludes Plan runs which may legitimately write plan.md only).
           const rawReplyText = replyParts.join("\n\n").trim() || session.readReplyTail().trim();
@@ -332,16 +332,8 @@ export class PostRunPipeline {
             ...(costSummary ? { apiCostUsd: costSummary.apiCostUsd, equivalentCostUsd: costSummary.equivalentCostUsd } : {}),
           });
 
-          // Establish the post-run phase before run.ended so the UI never falls back to idle
-          // between the main run card disappearing and Checks starting.
           if (succeeded && isCodingRun) {
-            const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
-            const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
-            if (shouldRunAutoCheck && automation.autoCheck && autoCheckCmds.length > 0) {
-              this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
-            } else {
-              this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-            }
+            this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
           }
 
           const finalRecord: AgentRunRecord = {
@@ -605,113 +597,46 @@ export class PostRunPipeline {
           this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
           this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
 
-          // L1 background async post-run pipeline (only for successful authored code-changing turn/heal).
-          let pipelineCancelled = false;
-          if (succeeded && isCodingRun && shouldRunAutoCheck) {
-            const automation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
-            const autoCheckCmds = (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false);
-
-            if (automation.autoCheck && autoCheckCmds.length > 0) {
-              const pipelineController = this.deps.supervisor.beginPipelineCancellationScope(taskKey);
-              try {
-                this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks");
-                const reusableResults = await launched.resolveReusableChecks(afterCodeTreeHash).catch(() => undefined);
-                const snap = await runTaskChecks(base, opts.taskId, {
-                  onlyAutoCheck: true,
-                  postSystemMessage: true,
-                  signal: pipelineController.signal,
-                  ...(reusableResults && reusableResults.size > 0 ? { reusableResults } : {}),
-                  onCheckStart: (info) =>
-                    this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "checks", info.name),
+          // Zero-overhead passive check claiming: if the agent executed any configured check
+          // commands that passed on the exact final `codeTreeHash`, silently claim them into
+          // `task.latestChecks` without launching any post-turn subprocesses or auto-heal loops.
+          if (succeeded && isCodingRun) {
+            let claimedSnap: TaskChecksSnapshot | null = null;
+            try {
+              const verifiedResults = await launched.resolveReusableChecks(afterCodeTreeHash).catch(() => undefined);
+              if (verifiedResults && verifiedResults.size > 0) {
+                claimedSnap = await claimVerifiedTaskChecks(base, opts.taskId, verifiedResults, {
+                  codeTreeHash: afterCodeTreeHash,
+                  baseBranchHead: afterWorkspace?.currentBaseBranchHead ?? baseBranchHeadBefore ?? null,
+                  changedFiles: afterWorkspace?.changedFiles,
+                  diffStats: afterWorkspace?.diffStats,
                 });
-                // Refresh living handoff archive after autoCheck completes so checks status
-                // and system check messages are up to date (never left stale).
-                try {
-                  const postCheckTask = readTaskState(base, opts.taskId);
-                  atomicWriteFile(
-                    taskHandoffPath(base, opts.taskId),
-                    buildLivingHandoffMarkdown({
-                      projectRoot: base,
-                      task: postCheckTask,
-                      workspace: afterWorkspace,
-                    }),
-                  );
-                } catch {
-                  // Living handoff archive write is best-effort.
-                }
-                this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-
-                if (pipelineController.signal.aborted || snap.results.some((r) => r.cancelled)) {
-                  pipelineCancelled = true;
-                } else if (!snap.allPassed) {
-                  const infraFailureKind = classifyCheckInfraFailure(snap.results);
-                  const isInfraFailure = infraFailureKind !== "none";
-                  const nextHealAttempt = (opts.healAttempt ?? 0) + 1;
-                  if (!isInfraFailure && automation.autoHeal && nextHealAttempt <= 2 && !pipelineController.signal.aborted) {
-                    this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "heal_prepare");
-                    await this.deps.startRun({
-                      root: base,
-                      taskId: opts.taskId,
-                      action: "heal",
-                      dispatchReason: "auto_heal",
-                      userText: "自动修复失败的 Checks",
-                      mode: "auto",
-                      healAttempt: nextHealAttempt,
-                      runnerOverride: target,
-                      forceFreshHandoff: nextHealAttempt >= 2,
-                      parentRunId: runId,
-                    });
-                    return;
-                  }
-                  const attentionText =
-                    infraFailureKind === "resource_conflict"
-                      ? "项目检查遇到端口占用（EADDRINUSE）等外部资源冲突，已跳过自动修复，请人工确认"
-                      : infraFailureKind === "infra"
-                        ? "项目检查执行环境异常或超时"
-                        : "自动修复已达上限，检查仍未通过";
-                  await updateTaskMeta(base, opts.taskId, {
-                    attentionReason: attentionText,
-                  });
-                  this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-                  const attTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
-                  this.deps.emit({
-                    type: "task.attention",
-                    kind: "attention",
-                    root: base,
-                    taskId: opts.taskId,
-                    taskTitle: attTaskTitle,
-                    title: "Mangosteen · 检查未通过，需人工介入",
-                    body: attentionText,
-                    at: Date.now(),
-                  });
-                } else {
-                  const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
-                  const checkLines = snap.results.map((r) => {
-                    const icon = r.skipped ? "⊘" : "✓";
-                    const detail = r.skipped
-                      ? "跳过"
-                      : `${(r.durationMs / 1000).toFixed(1)}s${r.reusedFromRun ? " · 复用" : ""}`;
-                    return `- ${icon} ${r.name} · ${detail}`;
-                  });
-                  const readyBody = checkLines.length > 0
-                    ? `代码改动与项目 Checks 已全部通过：\n${checkLines.join("\n")}\n\n可以查看 Diff、发起审查或直接合并交付。`
-                    : "代码改动与项目 Checks 已全部通过，可以查看 Diff、发起审查或直接合并交付。";
-                  this.deps.emit({
-                    type: "task.attention",
-                    kind: "ready_to_deliver",
-                    root: base,
-                    taskId: opts.taskId,
-                    taskTitle: readyTaskTitle,
-                    title: "Mangosteen · 检查已通过，待交付",
-                    body: readyBody,
-                    at: Date.now(),
-                  });
-                }
-              } finally {
-                this.deps.supervisor.endPipelineCancellationScope(taskKey, pipelineController);
               }
-            } else {
+            } catch {
+              // Passive check claiming is best-effort and must never block turn settlement.
+            }
+            if (claimedSnap) {
+              try {
+                const postClaimTask = readTaskState(base, opts.taskId);
+                atomicWriteFile(
+                  taskHandoffPath(base, opts.taskId),
+                  buildLivingHandoffMarkdown({
+                    projectRoot: base,
+                    task: postClaimTask,
+                    workspace: afterWorkspace,
+                  }),
+                );
+              } catch {
+                // Living handoff archive write is best-effort.
+              }
+              this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+            }
+            if (shouldNotifyReady) {
               const readyTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
+              const readyBody =
+                claimedSnap && !claimedSnap.partial
+                  ? "本轮代码改动已完成，轮内已覆盖全部项目 Checks，可以查看 Diff、发起审查或直接合并交付。"
+                  : "本轮代码改动已完成，可以查看 Diff、按需运行 Checks / 审查或直接合并交付。";
               this.deps.emit({
                 type: "task.attention",
                 kind: "ready_to_deliver",
@@ -719,14 +644,14 @@ export class PostRunPipeline {
                 taskId: opts.taskId,
                 taskTitle: readyTaskTitle,
                 title: "Mangosteen · 产码已完成，待审查或交付",
-                body: "本轮代码改动已提交 WIP 检查点，可以查看 Diff 或触发审查。",
+                body: readyBody,
                 at: Date.now(),
               });
             }
           }
 
           // Finally, automatically drain the next queued turn if present.
-          if (!handle.cancelled && !pipelineCancelled) {
+          if (!handle.cancelled) {
             this.deps.supervisor.removePipelineBusy(taskKey, runId);
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
             return;

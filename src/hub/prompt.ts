@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
+import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
 import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
 import { loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskPlanPath } from "../core/task_store.ts";
@@ -9,7 +10,6 @@ import {
   type ChangedFile,
   type HandoffSectionMetric,
   type OutputLanguage,
-  type ProjectAutomationConfig,
   type ProjectChecksConfig,
   type ProviderSessionCursor,
   type ReviewFinding,
@@ -184,7 +184,6 @@ function buildRolePrefix(input: {
   mode: "auto" | "plan";
   workspaceKind?: WorkspaceKind;
   outputLanguage?: OutputLanguage;
-  automation?: ProjectAutomationConfig;
   checks?: ProjectChecksConfig;
 }): string {
   if (input.workspaceKind === "general") {
@@ -213,23 +212,16 @@ function buildRolePrefix(input: {
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
-  const autoCheckEnabled = input.automation?.autoCheck === true;
-  const autoCheckCmds = autoCheckEnabled
-    ? (input.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false)
-    : [];
+  const configuredChecks = input.checks?.commands ?? [];
   const verificationLine =
-    autoCheckCmds.length > 0
+    configuredChecks.length > 0
       ? [
           `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly.`,
-          `- Platform Auto-Check is enabled: right after a code-changing turn ends, Mangosteen automatically runs ${autoCheckCmds
+          `- Verification is agent-driven (Mangosteen does not force heavy post-turn auto-checks). Available project check commands: ${configuredChecks
             .map((c) => `\`${c.command}\`${c.matchPaths?.length ? ` (when matching ${c.matchPaths.join(", ")})` : ""}`)
-            .join(", ")}${
-            input.automation?.autoHeal !== false
-              ? " and feeds failures back automatically for repair"
-              : " (auto-heal is disabled, so failing checks stop for manual review)"
-          }. During iteration, run fast targeted checks or standalone typecheck directly affected by your edits (standalone configured checks that pass on the final tree are reused automatically without re-running); leave heavy full test suites to Platform Auto-Check right after your turn ends.`,
+            .join(", ")}. Scale verification proportionally to the risk and blast radius of your edits (following repository guidance such as \`AGENTS.md\`): skip heavy suites for trivial copy/style/comment tweaks, and run fast targeted tests or relevant checks for logic/state/UI behavior changes. Any configured check command that passes on your final working tree is automatically claimed by Mangosteen without re-running.`,
         ].join("\n")
-      : `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests.`;
+      : `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests proportional to the change.`;
   return [
     `You are working inside Mangosteen task \`${input.taskId}\` in an isolated workspace.`,
     `- Working directory: \`${input.codeRoot}\``,
@@ -261,7 +253,6 @@ export function buildTurnPromptWithMetrics(input: {
   attachments?: AttachmentMeta[];
   skillName?: string;
   outputLanguage?: OutputLanguage;
-  automation?: ProjectAutomationConfig;
   checks?: ProjectChecksConfig;
   /** Exclude the just-appended user message from history delta when building prompt. */
   excludeMessageId?: string;
@@ -392,7 +383,6 @@ export function buildTurnPromptWithMetrics(input: {
           mode: input.mode,
           workspaceKind: input.workspaceKind,
           outputLanguage: input.outputLanguage,
-          automation: input.automation,
           checks: input.checks,
         }),
       ),
@@ -1049,7 +1039,7 @@ export function buildReviewPromptWithMetrics(input: {
   // Exclude auto-generated review-fix batch prompts so re-reviews don't snowball old findings as scope creep.
   const recentClarifications = userRequests
     .slice(1)
-    .filter((m) => !isGeneratedReviewFixPrompt(m.text));
+    .filter((m) => !isGeneratedReviewFixPrompt(m.text) && !isGeneratedCheckFixPrompt(m.text));
   const recentRequests = recentClarifications
     .slice(-4)
     .map((m) => clipHeadTailUtf8(m.text, 3000, 2000).text);
@@ -1129,12 +1119,15 @@ export function buildReviewPromptWithMetrics(input: {
     );
   }
   if (input.codeTreeHash && checks?.codeTreeHash === input.codeTreeHash) {
+    const partialNote = checks.partial
+      ? ` — PARTIALLY VERIFIED (${checks.results.filter((r) => r.passed && !r.skipped).length}/${checks.applicableCount ?? checks.results.length} applicable checks run)`
+      : "";
     entries.push(
       makeSectionEntry(
         "checks_snapshot",
         "当前快照 Checks 结果",
         6,
-        `### Checks on This Code Snapshot (not proof of coverage)\n${checks.results
+        `### Checks on This Code Snapshot (not proof of coverage${partialNote})\n${checks.results
           .map((r) => `- ${r.name}: ${r.skipped ? "skipped" : r.cancelled ? "cancelled" : r.timedOut ? "timed_out" : r.passed ? "passed" : "failed"}`)
           .join("\n")}`,
       ),
@@ -1392,12 +1385,15 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
 
   const checks = input.task.latestChecks;
   if (input.codeTreeHash && checks?.codeTreeHash === input.codeTreeHash) {
+    const partialNote = checks.partial
+      ? `; partially verified (${checks.results.filter((r) => r.passed && !r.skipped).length}/${checks.applicableCount ?? checks.results.length} applicable)`
+      : "";
     entries.push(
       makeSectionEntry(
         "checks_snapshot",
         "当前快照 Checks 结果",
         4,
-        `### Checks on This Code Snapshot (name/pass-fail only; do not invent commands)\n${checks.results
+        `### Checks on This Code Snapshot (name/pass-fail only; do not invent commands${partialNote})\n${checks.results
           .map((r) => `- ${r.name}: ${r.skipped ? "skipped" : r.cancelled ? "cancelled" : r.timedOut ? "timed_out" : r.passed ? "passed" : "failed"}`)
           .join("\n")}`,
       ),

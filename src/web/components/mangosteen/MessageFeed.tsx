@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   Square,
   Undo2,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import {
@@ -20,12 +21,14 @@ import {
   type AttachmentMeta,
   type ReviewFinding,
   type ReviewFindingDisposition,
+  type TaskCheckResult,
   type TaskMessage,
   type TaskPasteBlock,
 } from "../../../core/types.ts";
 import { api, stagedAttachmentUrl, taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
 import { useSmoothedStreamText } from "../../hooks/useSmoothedStreamText.ts";
+import { isFailedCheckResult } from "../../lib/checkFixPrompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
@@ -46,7 +49,7 @@ import {
   type SettledRunSnapshot,
 } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Alert, AlertDescription, AlertTitle } from "../ui/alert.tsx";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
@@ -604,6 +607,7 @@ export function MessageFeed({
   backgroundBusy = false,
   taskClosed = false,
   onAskFixFindings,
+  onAskFixChecks,
   onUpdateFindingDisposition,
   onRequestRewind,
   onRetryAssistant,
@@ -619,6 +623,7 @@ export function MessageFeed({
   backgroundBusy?: boolean;
   taskClosed?: boolean;
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
+  onAskFixChecks?: (failedResults: TaskCheckResult[]) => Promise<void> | void;
   onUpdateFindingDisposition?: (input: {
     messageId: string;
     reviewId?: string;
@@ -1126,29 +1131,35 @@ export function MessageFeed({
             const snap = msg.checksSnapshot;
             const passedCount = snap ? snap.results.filter((r) => r.passed && !r.skipped).length : 0;
             const skippedCount = snap ? snap.results.filter((r) => r.skipped).length : 0;
-            const failedCount = snap ? snap.results.filter((r) => !r.passed).length : 0;
+            const cancelledCount = snap ? snap.results.filter((r) => r.cancelled || r.outcome === "cancelled").length : 0;
+            const failedItems = snap ? snap.results.filter((r) => isFailedCheckResult(r)) : [];
+            const failedCount = failedItems.length;
             const checksTitle = snap
               ? failedCount > 0
-                ? `Checks：${failedCount} 失败${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}`
-                : skippedCount > 0
-                  ? passedCount > 0
-                    ? `Checks：${passedCount} 通过 · ${skippedCount} 跳过`
-                    : `Checks：${skippedCount} 跳过`
-                  : "Checks：全部通过"
+                ? `Checks：${failedCount} 失败${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}${cancelledCount > 0 ? ` · ${cancelledCount} 取消` : ""}`
+                : cancelledCount > 0
+                  ? `Checks：已取消${passedCount > 0 ? ` · ${passedCount} 通过` : ""}${skippedCount > 0 ? ` · ${skippedCount} 跳过` : ""}`
+                  : skippedCount > 0
+                    ? passedCount > 0
+                      ? `Checks：${passedCount} 通过 · ${skippedCount} 跳过`
+                      : `Checks：${skippedCount} 跳过`
+                    : "Checks：全部通过"
               : null;
             return (
               <Alert
                 key={msg.id}
                 variant={
-                  snap ? (snap.allPassed ? "success" : "error") : "default"
+                  snap ? (snap.allPassed ? "success" : failedCount > 0 ? "error" : "default") : "default"
                 }
                 className="text-xs"
               >
                 {snap ? (
                   snap.allPassed ? (
                     <CheckCircle2 aria-hidden="true" />
-                  ) : (
+                  ) : failedCount > 0 ? (
                     <XCircle aria-hidden="true" />
+                  ) : (
+                    <Square aria-hidden="true" />
                   )
                 ) : (
                   <AlertTriangle aria-hidden="true" />
@@ -1178,6 +1189,20 @@ export function MessageFeed({
                     <span>{msg.text}</span>
                   )}
                 </AlertDescription>
+                {!taskClosed && failedCount > 0 && onAskFixChecks && (
+                  <AlertAction>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      data-testid="message-checks-ask-fix-btn"
+                      onClick={() => void onAskFixChecks(failedItems)}
+                    >
+                      <Wrench aria-hidden="true" className="size-3" />
+                      <span>让主程修复</span>
+                    </Button>
+                  </AlertAction>
+                )}
               </Alert>
             );
           }

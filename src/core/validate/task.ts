@@ -131,6 +131,8 @@ export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
     (raw.codeTreeHash !== null && !isSafeText(raw.codeTreeHash, 128)) ||
     (raw.baseBranchHead !== undefined && raw.baseBranchHead !== null && !isSafeText(raw.baseBranchHead, 128)) ||
     typeof raw.allPassed !== "boolean" ||
+    (raw.partial !== undefined && typeof raw.partial !== "boolean") ||
+    (raw.applicableCount !== undefined && !isSafeInt(raw.applicableCount, 0)) ||
     !Array.isArray(raw.results)
   ) {
     throw new MangosteenError("corrupt_record", "checksSnapshot 字段损坏");

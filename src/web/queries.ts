@@ -166,7 +166,13 @@ function buildTaskSummaryFromDetail(detail: TaskDetail): TaskSummary {
     hasPlan: Boolean(detail.planMarkdown),
     messageCount: s.messages.length,
     queuedCount: s.queuedTurns.length,
-    checksAllPassed: s.latestChecks ? s.latestChecks.allPassed : null,
+    checksAllPassed: s.latestChecks
+      ? s.latestChecks.allPassed
+        ? s.latestChecks.partial
+          ? null
+          : true
+        : false
+      : null,
     reviewVerdict: s.latestReview ? s.latestReview.verdict : null,
     hasDelivery: Boolean(s.delivery),
     attentionReason: s.attentionReason ?? null,

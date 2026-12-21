@@ -420,6 +420,7 @@ export class AgentVerifiedCheckTracker {
             this.verifiedByCheckId.set(cmd.id, {
               codeTreeHash: hash,
               ...(baseBranchHead ? { baseBranchHead } : {}),
+              command: cmd.command.trim(),
               durationMs,
               output,
               ranAt,

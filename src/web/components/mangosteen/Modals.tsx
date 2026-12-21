@@ -9,10 +9,8 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
-  Zap,
 } from "lucide-react";
 import {
-  DEFAULT_PROJECT_AUTOMATION,
   type OutputLanguage,
   type PrivacyMode,
   type ProjectCheckCommand,
@@ -325,8 +323,6 @@ export function ProjectSettingsModal() {
   const { data: projectData, isLoading: projectLoading, refetch: refetchProject } = useProjectQuery(targetProjectId, open);
   const project = projectData?.project ?? null;
 
-  const [autoCheck, setAutoCheck] = useState(true);
-  const [autoHeal, setAutoHeal] = useState(true);
   const [checks, setChecks] = useState<ProjectCheckCommand[]>([]);
   const [matchPathsRaw, setMatchPathsRaw] = useState<Record<string, string>>({});
   const [setupScript, setSetupScript] = useState("");
@@ -339,9 +335,6 @@ export function ProjectSettingsModal() {
 
   useEffect(() => {
     if (!project) return;
-    const auto = project.automation ?? DEFAULT_PROJECT_AUTOMATION;
-    setAutoCheck(auto.autoCheck);
-    setAutoHeal(auto.autoHeal);
     const nextChecks = project.checks?.commands ?? [];
     setChecks(nextChecks);
     setMatchPathsRaw(
@@ -357,8 +350,6 @@ export function ProjectSettingsModal() {
   const hubProjectMeta = hub?.projects.find((p) => p.id === targetProjectId);
   const displayName = project?.name ?? hubProjectMeta?.name ?? "当前项目";
 
-  const savedAuto = project?.automation ?? DEFAULT_PROJECT_AUTOMATION;
-  const automationDirty = Boolean(project && (autoCheck !== savedAuto.autoCheck || autoHeal !== savedAuto.autoHeal));
   const checksDirty = Boolean(
     project && JSON.stringify(checks) !== JSON.stringify(project.checks?.commands ?? []),
   );
@@ -397,7 +388,6 @@ export function ProjectSettingsModal() {
         {
           privacyMode,
           outputLanguage: outputLanguage === "inherit" ? null : (outputLanguage as OutputLanguage),
-          automation: { autoCheck, autoHeal },
           checks: {
             commands: checks
               .filter((c) => c.name.trim() && c.command.trim())
@@ -407,7 +397,6 @@ export function ProjectSettingsModal() {
                   id: c.id,
                   name: c.name.trim(),
                   command: c.command.trim(),
-                  runOnAutoCheck: c.runOnAutoCheck !== false,
                   ...(matchPaths.length > 0 ? { matchPaths } : {}),
                 };
               }),
@@ -435,12 +424,6 @@ export function ProjectSettingsModal() {
     {
       items: [
         {
-          id: "automation",
-          label: "自动化",
-          icon: Zap,
-          dirty: automationDirty,
-        },
-        {
           id: "checks",
           label: "Checks",
           icon: ShieldCheck,
@@ -465,7 +448,7 @@ export function ProjectSettingsModal() {
   const appendCheck = () =>
     setChecks((prev) => [
       ...prev,
-      { id: `chk-${Date.now().toString(36)}`, name: "Check", command: "", runOnAutoCheck: true },
+      { id: `chk-${Date.now().toString(36)}`, name: "Check", command: "" },
     ]);
 
   const bodyOverride = projectLoading ? (
@@ -524,34 +507,6 @@ export function ProjectSettingsModal() {
         </>
       }
     >
-      {section === "automation" && (
-        <div className="divide-y divide-border text-sm" data-testid="project-pane-automation">
-          <div className="flex items-center justify-between gap-4 pb-3">
-            <Label htmlFor="proj-auto-check" className="cursor-pointer font-medium text-foreground text-sm">
-              产码后自动运行 Checks
-            </Label>
-            <Switch
-              id="proj-auto-check"
-              checked={autoCheck}
-              onCheckedChange={(v) => setAutoCheck(Boolean(v))}
-              className="shrink-0"
-            />
-          </div>
-
-          <div className="flex items-center justify-between gap-4 pt-3">
-            <Label htmlFor="proj-auto-heal" className="cursor-pointer font-medium text-foreground text-sm">
-              Checks 失败时自动修复
-            </Label>
-            <Switch
-              id="proj-auto-heal"
-              checked={autoHeal}
-              onCheckedChange={(v) => setAutoHeal(Boolean(v))}
-              className="shrink-0"
-            />
-          </div>
-        </div>
-      )}
-
       {section === "checks" && (
         <div className="flex flex-col gap-3 text-xs" data-testid="project-pane-checks">
           {checks.length === 0 ? (
@@ -617,18 +572,6 @@ export function ProjectSettingsModal() {
                       </Button>
                     </div>
                     <div className="flex flex-wrap items-center gap-3">
-                      <Label className="cursor-pointer gap-2 text-xs font-normal text-muted-foreground">
-                        <Switch
-                          size="sm"
-                          checked={c.runOnAutoCheck !== false}
-                          onCheckedChange={(v) =>
-                            setChecks((prev) =>
-                              prev.map((item, i) => (i === idx ? { ...item, runOnAutoCheck: Boolean(v) } : item)),
-                            )
-                          }
-                        />
-                        <span>自动运行</span>
-                      </Label>
                       <Input
                         size="sm"
                         aria-label={`触发路径 #${idx + 1}`}
@@ -646,7 +589,7 @@ export function ProjectSettingsModal() {
                             ),
                           );
                         }}
-                        placeholder="路径过滤，如 src/web/**"
+                        placeholder="路径过滤（可选），如 src/web/**"
                         className="min-w-[200px] flex-1 font-mono text-xs"
                       />
                     </div>

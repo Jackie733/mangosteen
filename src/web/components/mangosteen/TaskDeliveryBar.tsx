@@ -6,6 +6,7 @@ import {
   GitCommitHorizontal,
   GitMerge,
   GitPullRequest,
+  Play,
   RefreshCw,
   Upload,
 } from "lucide-react";
@@ -18,13 +19,16 @@ import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 
-export type DeliveryBusyAction = "merge" | "pr" | "commit" | "sync-pr" | "push" | null;
+export type DeliveryBusyAction = "merge" | "pr" | "commit" | "sync-pr" | "push" | "checks" | null;
 
 export interface TaskDeliveryBarProps {
   view: TaskDeliveryViewModel;
   busyAction: DeliveryBusyAction;
+  checksRunning?: boolean;
+  checksRunningDetail?: string | null;
   diffFetching: boolean;
   onOpenForm: (mode: "merge" | "pr" | "commit", triggerEl: HTMLElement | null) => void;
+  onRunChecks?: () => void;
   onSyncPr: (triggerEl: HTMLElement | null) => void;
   onPushDelivery?: () => void;
   onRetryDiff: () => void;
@@ -63,8 +67,11 @@ function SignalDot() {
 export function TaskDeliveryBar({
   view,
   busyAction,
+  checksRunning = false,
+  checksRunningDetail = null,
   diffFetching,
   onOpenForm,
+  onRunChecks,
   onSyncPr,
   onPushDelivery,
   onRetryDiff,
@@ -73,7 +80,8 @@ export function TaskDeliveryBar({
 }: TaskDeliveryBarProps) {
   if (!view.visible) return null;
 
-  const isSubmitting = busyAction !== null;
+  const isRunningChecks = checksRunning || busyAction === "checks";
+  const isSubmitting = busyAction !== null || isRunningChecks;
   const reviewBadge = formatDeliveryReviewBadge(view.reviewStatus);
   const pr = view.pr;
   const delivery = view.delivery;
@@ -85,8 +93,74 @@ export function TaskDeliveryBar({
         ? `合入 ${view.targetBranch}`
         : "合入主干";
 
+  const showRunChecksBtn = Boolean(
+    onRunChecks &&
+      view.canDeliverLocal &&
+      view.checksConfigured &&
+      view.checksStatus !== "passed",
+  );
+  const runChecksLabel = isRunningChecks
+    ? checksRunningDetail
+      ? `检查中：${checksRunningDetail}`
+      : "检查中…"
+    : view.checksStatus === "partial"
+      ? "补全 Checks"
+      : view.checksStatus === "stale" || view.checksStatus === "failed"
+        ? "重跑 Checks"
+        : "运行 Checks";
+
+  const renderRunChecksButton = () =>
+    showRunChecksBtn ? (
+      <Button
+        key="run-checks"
+        type="button"
+        size="xs"
+        variant="outline"
+        disabled={isSubmitting}
+        loading={isRunningChecks}
+        data-testid="delivery-bar-run-checks-btn"
+        onClick={onRunChecks}
+      >
+        {!isRunningChecks && <Play aria-hidden="true" className="size-3" />}
+        <span>{runChecksLabel}</span>
+      </Button>
+    ) : null;
+
   const renderCheckSignals = () => (
     <>
+      {view.checksStatus === "passed" && (
+        <>
+          <SignalDot />
+          <span
+            data-testid="delivery-bar-checks-passed"
+            className="font-medium text-success-foreground"
+          >
+            Checks 已通过
+          </span>
+        </>
+      )}
+      {view.checksStatus === "partial" && (
+        <>
+          <SignalDot />
+          <span
+            data-testid="delivery-bar-checks-partial"
+            className="text-muted-foreground tabular-nums"
+          >
+            Checks 已验证 {view.checksVerifiedCount}/{view.checksApplicableCount}
+          </span>
+        </>
+      )}
+      {view.checksStatus === "not_run" && (
+        <>
+          <SignalDot />
+          <span
+            data-testid="delivery-bar-checks-not-run"
+            className="text-muted-foreground"
+          >
+            Checks 未运行
+          </span>
+        </>
+      )}
       {view.checksFailed && (
         <>
           <SignalDot />
@@ -331,6 +405,7 @@ export function TaskDeliveryBar({
               <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>同步 PR 状态</span>
             </Button>
+            {renderRunChecksButton()}
             {view.canCreateOrUpdatePr && (
               <Button
                 key="update-pr"
@@ -422,7 +497,8 @@ export function TaskDeliveryBar({
               <RefreshCw aria-hidden="true" className="size-3.5" />
               <span>同步 PR 状态</span>
             </Button>
-            {view.canCommitBranch && (
+            {renderRunChecksButton()}
+          {view.canCommitBranch && (
               <Button
                 key="commit-branch"
                 type="button"
@@ -516,6 +592,7 @@ export function TaskDeliveryBar({
               <span>重试远程检测</span>
             </Button>
           )}
+          {renderRunChecksButton()}
           {view.canCommitBranch && (
             <Button
               key="commit-branch"

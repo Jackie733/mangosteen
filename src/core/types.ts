@@ -86,7 +86,6 @@ export {
   GIT_REMOTE_PROVIDERS,
   HARNESS_IDS,
   REASONING_EFFORTS,
-  DEFAULT_PROJECT_AUTOMATION,
 } from "./types/project.ts";
 
 export type {
@@ -97,7 +96,6 @@ export type {
   HarnessId,
   ReasoningEffort,
   ModelTarget,
-  ProjectAutomationConfig,
   ProjectCheckCommand,
   ProjectChecksConfig,
   ProjectGitHubConfig,

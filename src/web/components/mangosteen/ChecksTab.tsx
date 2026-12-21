@@ -11,11 +11,13 @@ import {
   ShieldCheck,
   SkipForward,
   Square,
+  Wrench,
   XCircle,
 } from "lucide-react";
-import type { ModelTarget, TaskDetail } from "../../../core/types.ts";
+import type { ModelTarget, TaskCheckResult, TaskDetail } from "../../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
 import { api, type SandboxPreviewInfo } from "../../api.ts";
+import { isFailedCheckResult } from "../../lib/checkFixPrompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { cn } from "../../lib/utils.ts";
 import { Alert, AlertDescription } from "../ui/alert.tsx";
@@ -43,6 +45,7 @@ export function ChecksTab({
   isRunning = false,
   busyAction,
   onRunChecks,
+  onAskFixChecks,
   onRunReview,
   onChangeReviewer,
   onConfigureChecks,
@@ -62,7 +65,8 @@ export function ChecksTab({
   isClosed: boolean;
   isRunning?: boolean;
   busyAction: string | null;
-  onRunChecks: () => Promise<void> | void;
+  onRunChecks: (opts?: { forceFresh?: boolean }) => Promise<void> | void;
+  onAskFixChecks?: (failedResults: TaskCheckResult[]) => Promise<void> | void;
   onRunReview: () => Promise<void> | void;
   onChangeReviewer: (target: ModelTarget) => void;
   onConfigureChecks?: () => void;
@@ -103,9 +107,16 @@ export function ChecksTab({
     }, 1500);
   };
 
-  const results = state.latestChecks?.results ?? [];
-  const passedCount = results.filter((r) => r.passed && !r.skipped).length;
-  const failedCount = results.filter((r) => !r.passed && !r.skipped && !r.cancelled && r.outcome !== "cancelled").length;
+  const latestChecks = state.latestChecks;
+  const results = latestChecks?.results ?? [];
+  const passedCount = results.filter((r) => r.passed && !r.skipped && !r.cancelled && r.outcome !== "cancelled").length;
+  const failedResults = results.filter((r) => isFailedCheckResult(r));
+  const failedCount = failedResults.length;
+  const isPartial = Boolean(latestChecks?.allPassed && latestChecks?.partial && !detail.checksStale);
+  const totalApplicable =
+    isPartial && typeof latestChecks?.applicableCount === "number" ? latestChecks.applicableCount : results.length;
+  const isAlreadyFullGreen = Boolean(latestChecks && latestChecks.allPassed && !latestChecks.partial && !detail.checksStale);
+  const runButtonLabel = isPartial ? "补全运行" : isAlreadyFullGreen ? "重新运行" : "运行";
 
   return (
     <div className="flex flex-col gap-6 text-xs">
@@ -116,23 +127,43 @@ export function ChecksTab({
             <h3 className="text-sm font-semibold text-foreground">Checks</h3>
             {results.length > 0 && (
               <span className="text-xs text-muted-foreground tabular-nums">
-                {failedCount > 0 ? `${failedCount} 失败` : `${passedCount}/${results.length} 通过`}
+                {failedCount > 0
+                  ? `${failedCount} 失败`
+                  : isPartial
+                    ? `已验证 ${passedCount}/${totalApplicable}`
+                    : `${passedCount}/${results.length} 通过`}
               </span>
             )}
           </div>
-          {(checksConfigured || results.length > 0) && (
-            <Button
-              size="xs"
-              variant="outline"
-              disabled={busyAction !== null || isRunning}
-              loading={busyAction === "checks"}
-              title={isRunning ? "任务正在运行中，请等待结束后再执行检查" : undefined}
-              onClick={() => void onRunChecks()}
-            >
-              <Play aria-hidden="true" className="size-3" />
-              <span>运行</span>
-            </Button>
-          )}
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!isClosed && failedCount > 0 && onAskFixChecks && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busyAction !== null || isRunning}
+                data-testid="checks-tab-ask-fix-btn"
+                title={isRunning ? "任务正在运行中，请等待结束后再发起修复" : "将失败项与错误摘要发送给主程修复"}
+                onClick={() => void onAskFixChecks(failedResults)}
+              >
+                <Wrench aria-hidden="true" className="size-3" />
+                <span>让主程修复</span>
+              </Button>
+            )}
+            {(checksConfigured || results.length > 0) && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busyAction !== null || isRunning}
+                loading={busyAction === "checks"}
+                data-testid="checks-tab-run-btn"
+                title={isRunning ? "任务正在运行中，请等待结束后再执行检查" : undefined}
+                onClick={() => void onRunChecks({ forceFresh: isAlreadyFullGreen })}
+              >
+                <Play aria-hidden="true" className="size-3" />
+                <span>{runButtonLabel}</span>
+              </Button>
+            )}
+          </div>
         </div>
 
         {results.length > 0 ? (
@@ -188,6 +219,11 @@ export function ChecksTab({
                             已取消
                           </Badge>
                         )}
+                        {r.reusedFromRun && r.passed && !r.skipped && (
+                          <Badge size="sm" variant="secondary" className="shrink-0 font-normal">
+                            轮内已验证
+                          </Badge>
+                        )}
                         <span className="truncate font-mono text-xs font-normal text-muted-foreground">
                           {r.command}
                         </span>
@@ -212,7 +248,20 @@ export function ChecksTab({
 
                     <CollapsiblePanel>
                       <div className="my-2 overflow-hidden rounded-lg border border-border bg-surface">
-                        <div className="flex items-center justify-end px-2 pt-2 pb-1">
+                        <div className="flex items-center justify-end gap-1 px-2 pt-2 pb-1">
+                          {!isClosed && isFailedCheckResult(r) && onAskFixChecks && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              disabled={busyAction !== null || isRunning}
+                              data-testid={`checks-item-ask-fix-${r.checkId}`}
+                              onClick={() => void onAskFixChecks([r])}
+                            >
+                              <Wrench aria-hidden="true" className="size-3" />
+                              <span>让主程修复</span>
+                            </Button>
+                          )}
                           <Button
                             type="button"
                             size="xs"

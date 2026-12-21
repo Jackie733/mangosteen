@@ -68,11 +68,14 @@ export class TurnDispatcher {
       checkpoint,
     });
     const key = makeTaskKey(base, taskId);
+    const phaseRunId = `chk-${Date.now().toString(36)}`;
     const controller = this.deps.supervisor.beginPipelineCancellationScope(key);
+    this.deps.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks");
     try {
       const snapshot = await runTaskChecks(base, taskId, {
         postSystemMessage: true,
         signal: controller.signal,
+        onCheckStart: (info) => this.deps.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks", info.name),
       });
       try {
         const latestState = readTaskState(base, taskId);
@@ -99,6 +102,7 @@ export class TurnDispatcher {
       return { snapshot, cancelled: controller.signal.aborted || snapshot.results.some((r) => r.cancelled) };
     } finally {
       this.deps.supervisor.endPipelineCancellationScope(key, controller);
+      this.deps.supervisor.clearPipelinePhase(base, taskId, phaseRunId);
     }
   }
 

@@ -152,6 +152,10 @@ export interface TaskChecksSnapshot {
   /** Base branch tip commit hash captured when checks executed (for OCC baseline drift detection). */
   baseBranchHead?: string | null;
   allPassed: boolean;
+  /** True when snapshot only covers a subset of applicable project checks passively claimed from a coding run. */
+  partial?: boolean;
+  /** Total number of applicable (non-skipped) project checks when `partial` is true. */
+  applicableCount?: number;
   results: TaskCheckResult[];
 }
 

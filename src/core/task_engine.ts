@@ -15,7 +15,6 @@ import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
 import { deleteGitRefsWithPrefixSync } from "./git/commands.ts";
 import { isGeneralWorkspace, removeGeneralTaskScratchDir } from "./general_workspace.ts";
 import {
-  DEFAULT_PROJECT_AUTOMATION,
   MAX_AGENT_RUNS,
   MAX_ATTACHMENTS_PER_ITEM,
   MAX_PASTE_BLOCKS,
@@ -28,7 +27,6 @@ import {
   type ModelTarget,
   type OutputLanguage,
   type PrivacyMode,
-  type ProjectAutomationConfig,
   type ProjectCheckCommand,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
@@ -99,13 +97,13 @@ export function autoDetectProjectChecks(root: string): ProjectCheckCommand[] {
     const runner = useBun ? "bun run" : "npm run";
     const commands: ProjectCheckCommand[] = [];
     if (scripts.typecheck) {
-      commands.push({ id: "typecheck", name: "Typecheck", command: `${runner} typecheck`, runOnAutoCheck: true });
+      commands.push({ id: "typecheck", name: "Typecheck", command: `${runner} typecheck` });
     }
     if (scripts.test) {
-      commands.push({ id: "test", name: "Tests", command: `${runner} test`, runOnAutoCheck: true });
+      commands.push({ id: "test", name: "Tests", command: `${runner} test` });
     }
     if (scripts.lint && commands.length < 3) {
-      commands.push({ id: "lint", name: "Lint", command: `${runner} lint`, runOnAutoCheck: false });
+      commands.push({ id: "lint", name: "Lint", command: `${runner} lint` });
     }
     return commands;
   } catch {
@@ -133,7 +131,8 @@ export async function initProject(
     name?: string;
     privacyMode?: PrivacyMode;
     outputLanguage?: OutputLanguage;
-    automation?: ProjectAutomationConfig;
+    /** @deprecated Legacy field accepted as no-op for caller compatibility and never persisted. */
+    automation?: Record<string, unknown>;
     checks?: ProjectChecksConfig;
     worktree?: ProjectWorktreeConfig;
   } = {},
@@ -152,7 +151,6 @@ export async function initProject(
       name: normalizeTitle(input.name?.trim() || path.basename(base) || "project"),
       privacyMode,
       ...(input.outputLanguage ? { outputLanguage: input.outputLanguage } : {}),
-      automation: input.automation ?? DEFAULT_PROJECT_AUTOMATION,
       checks: {
         commands: detectedChecks,
         ...(input.checks?.failFast !== undefined ? { failFast: input.checks.failFast } : {}),
@@ -179,7 +177,8 @@ export async function updateProjectConfig(
     name?: string;
     privacyMode?: PrivacyMode;
     outputLanguage?: OutputLanguage | null;
-    automation?: Partial<ProjectAutomationConfig>;
+    /** @deprecated Legacy field accepted as no-op for caller compatibility and never persisted. */
+    automation?: Record<string, unknown>;
     checks?: ProjectChecksConfig;
     github?: ProjectGitHubConfig | null;
     gitee?: ProjectGiteeConfig | null;
@@ -198,15 +197,6 @@ export async function updateProjectConfig(
         : patch.outputLanguage !== undefined
           ? { outputLanguage: patch.outputLanguage }
           : {}),
-      ...(patch.automation !== undefined
-        ? {
-            automation: {
-              ...(current.automation ?? DEFAULT_PROJECT_AUTOMATION),
-              ...(patch.automation.autoCheck !== undefined ? { autoCheck: patch.automation.autoCheck } : {}),
-              ...(patch.automation.autoHeal !== undefined ? { autoHeal: patch.automation.autoHeal } : {}),
-            },
-          }
-        : {}),
       ...(patch.checks !== undefined ? { checks: patch.checks } : {}),
       ...(patch.github === null
         ? { github: undefined }
@@ -335,7 +325,14 @@ export function computeTaskDetail(
       status: state.status,
       attentionReason: state.attentionReason,
       hasPendingQuestions,
-      checksAllPassed: state.latestChecks && !checksStale ? state.latestChecks.allPassed : null,
+      checksAllPassed:
+        state.latestChecks && !checksStale
+          ? state.latestChecks.allPassed
+            ? state.latestChecks.partial
+              ? null
+              : true
+            : false
+          : null,
       reviewVerdict: state.latestReview && !reviewStale ? state.latestReview.verdict : null,
       hasCodeChanges,
     },

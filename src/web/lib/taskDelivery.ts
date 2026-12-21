@@ -1,6 +1,7 @@
 import type {
   ChangedFile,
   GitRemoteProvider,
+  ProjectCheckCommand,
   ReviewVerdict,
   TaskBranchMode,
   TaskDeliveryState,
@@ -11,6 +12,8 @@ import type {
 import type { TaskDiffResponse } from "../api.ts";
 
 export type DeliveryReviewStatus = "passed" | "none" | "stale" | "unverified" | "concern" | "block";
+
+export type DeliveryChecksStatus = "unconfigured" | "not_run" | "partial" | "stale" | "failed" | "passed";
 
 export type TaskDeliveryBarKind =
   | "hidden"
@@ -29,6 +32,12 @@ export interface TaskDeliveryViewInput {
   diffFailed: boolean;
   isRunning: boolean;
   waitingForUser: boolean;
+  /** Whether the active project has at least one configured Check command. */
+  checksConfigured?: boolean;
+  /** Configured check commands on the active project, used to detect newly added or modified checks not covered by `latestChecks`. */
+  configuredCheckCommands?: readonly Pick<ProjectCheckCommand, "id" | "command">[];
+  /** True while manual Checks are running so the Delivery Bar remains visible instead of vanishing. */
+  checksRunning?: boolean;
 }
 
 export interface TaskDeliveryViewModel {
@@ -56,6 +65,10 @@ export interface TaskDeliveryViewModel {
   currentCodeTreeHash: string | null;
   reviewStatus: DeliveryReviewStatus;
   latestReviewVerdict: ReviewVerdict | null;
+  checksConfigured: boolean;
+  checksStatus: DeliveryChecksStatus;
+  checksVerifiedCount: number;
+  checksApplicableCount: number;
   checksFailed: boolean;
   checksStale: boolean;
   checksBaseDrifted: boolean;
@@ -83,7 +96,18 @@ export function hasDiffChanges(stats: TaskDiffStats | null | undefined): boolean
 }
 
 export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDeliveryViewModel {
-  const { detail, detailUpdatedAt, diffData, diffUpdatedAt, diffFailed, isRunning, waitingForUser } = input;
+  const {
+    detail,
+    detailUpdatedAt,
+    diffData,
+    diffUpdatedAt,
+    diffFailed,
+    isRunning,
+    waitingForUser,
+    checksConfigured = false,
+    configuredCheckCommands,
+    checksRunning = false,
+  } = input;
   if (!detail) {
     return {
       barKind: "hidden",
@@ -110,6 +134,10 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       currentCodeTreeHash: null,
       reviewStatus: "none",
       latestReviewVerdict: null,
+      checksConfigured: false,
+      checksStatus: "unconfigured",
+      checksVerifiedCount: 0,
+      checksApplicableCount: 0,
       checksFailed: false,
       checksStale: false,
       checksBaseDrifted: false,
@@ -142,7 +170,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       ? state.worktree.branchOwned
       : branchMode === "spawn");
 
-  const effectiveRunning = isRunning || detail.isRunning || detail.derivedStatus === "running";
+  const effectiveRunning = !checksRunning && (isRunning || detail.isRunning || detail.derivedStatus === "running");
   const effectiveWaiting =
     waitingForUser ||
     detail.waitingElicitationCount > 0 ||
@@ -241,6 +269,51 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       (checksHashMismatch || checksBaseDrifted || (detail.checksStale && !diffConfirmsChecksMatch)),
   );
   const checksFailed = Boolean(latestChecks && !latestChecks.allPassed);
+  const checksVerifiedCount = latestChecks
+    ? latestChecks.results.filter((r) => r.passed && !r.skipped && !r.cancelled).length
+    : 0;
+  const checksIdentityUnproven = Boolean(!isClosed && latestChecks && (!checksHash || !currentCodeTreeHash));
+  const missingConfiguredChecks = Boolean(
+    !isClosed &&
+      latestChecks &&
+      configuredCheckCommands &&
+      configuredCheckCommands.length > 0 &&
+      configuredCheckCommands.some((cmd) => {
+        const match = latestChecks.results.find((r) => r.checkId === cmd.id);
+        if (!match) return true;
+        if (match.skipped) return false;
+        return match.command.trim() !== cmd.command.trim();
+      }),
+  );
+  const checksApplicableCount = latestChecks
+    ? latestChecks.partial && typeof latestChecks.applicableCount === "number"
+      ? Math.max(latestChecks.applicableCount, configuredCheckCommands?.length ?? 0)
+      : missingConfiguredChecks && configuredCheckCommands
+        ? configuredCheckCommands.length
+        : latestChecks.results.filter((r) => !r.skipped).length
+    : 0;
+  const checksPartial = Boolean(
+    latestChecks &&
+      latestChecks.allPassed &&
+      !checksStale &&
+      !checksIdentityUnproven &&
+      (latestChecks.partial || missingConfiguredChecks),
+  );
+  const effectiveChecksConfigured = checksConfigured || Boolean(configuredCheckCommands && configuredCheckCommands.length > 0);
+  const hasAnyChecksContext = effectiveChecksConfigured || Boolean(latestChecks);
+  const checksStatus: DeliveryChecksStatus = !hasAnyChecksContext
+    ? "unconfigured"
+    : !latestChecks
+      ? "not_run"
+      : checksFailed
+        ? "failed"
+        : checksStale || (!isClosed && !checksHash)
+          ? "stale"
+          : checksIdentityUnproven
+            ? "not_run"
+            : checksPartial
+              ? "partial"
+              : "passed";
 
   const remoteProvider = diffData?.remoteProvider ?? null;
   const remoteRepo = diffData?.remoteRepo ?? pr?.repo ?? null;
@@ -329,6 +402,10 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
     currentCodeTreeHash,
     reviewStatus,
     latestReviewVerdict: latestReview?.verdict ?? null,
+    checksConfigured: effectiveChecksConfigured,
+    checksStatus,
+    checksVerifiedCount,
+    checksApplicableCount,
     checksFailed,
     checksStale,
     checksBaseDrifted,
@@ -388,6 +465,25 @@ export function buildDeterministicDeliveryDraft(input: {
   }
   const prBody = `## 变更\n${body || "- 见 Diff"}${verificationLines.length ? `\n\n## 验证\n${verificationLines.join("\n")}` : ""}`;
   return { subject, body, prBody };
+}
+
+/**
+ * Updates only the `## 验证` section of an existing PR body (preserving AI-generated
+ * change summaries when checks complete after delivery text generation).
+ */
+export function mergeVerificationSectionIntoPrBody(existingPrBody: string, deterministicPrBody: string): string {
+  const verMatch = /\n\n(## 验证\n[\s\S]*)$/.exec(deterministicPrBody);
+  const nextVerification = verMatch?.[1]?.trim() ?? "";
+  if (!nextVerification) return existingPrBody;
+  const existingTrimmed = existingPrBody.trimEnd();
+  if (!existingTrimmed) return deterministicPrBody;
+  const existingHeadingRe = /(?:^|\n)## 验证\n[\s\S]*$/;
+  if (existingHeadingRe.test(existingTrimmed)) {
+    return existingTrimmed.replace(existingHeadingRe, (match) =>
+      match.startsWith("\n") ? `\n${nextVerification}` : nextVerification,
+    );
+  }
+  return `${existingTrimmed}\n\n${nextVerification}`;
 }
 
 export function formatDeliveryReviewBadge(status: DeliveryReviewStatus): {

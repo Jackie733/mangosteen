@@ -33,7 +33,7 @@ export type { ResolvedTheme, ThemeMode };
 
 export type RightPanelTab = "diff" | "file" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
 export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "workspace";
-export type ProjectSettingsSection = "automation" | "checks" | "worktree" | "general";
+export type ProjectSettingsSection = "checks" | "worktree" | "general";
 export type TaskListFilter = "open" | "closed";
 
 export type ToastTone = "info" | "success" | "error" | "warning";
@@ -176,7 +176,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   globalSettingsSection: "general",
   settingsOpen: false,
   settingsProjectId: null,
-  settingsSection: "automation",
+  settingsSection: "checks",
   addProjectOpen: false,
   addProjectNodeId: null,
   sidebarCollapsed: readStoredSidebarCollapsed(),
@@ -276,7 +276,7 @@ export const useUiStore = create<UiState>((set, get) => ({
           ? projectId
           : prev.activeProjectId
         : prev.settingsProjectId,
-      ...(settingsOpen ? { settingsSection: section ?? "automation" } : {}),
+      ...(settingsOpen ? { settingsSection: section ?? "checks" } : {}),
     })),
   setSettingsSection: (settingsSection) => set({ settingsSection }),
   setAddProjectOpen: (addProjectOpen, nodeId) =>

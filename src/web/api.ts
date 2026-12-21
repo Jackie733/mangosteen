@@ -14,7 +14,6 @@ import type {
   OutputLanguage,
   PendingElicitationItem,
   PrivacyMode,
-  ProjectAutomationConfig,
   ProjectBranchItem,
   ProjectBranchesResponse,
   ProjectChecksConfig,
@@ -562,7 +561,6 @@ export const api = {
       name?: string;
       privacyMode?: PrivacyMode;
       outputLanguage?: OutputLanguage | null;
-      automation?: Partial<ProjectAutomationConfig>;
       checks?: ProjectChecksConfig;
       github?: ProjectGitHubConfig | null;
       gitee?: ProjectGiteeConfig | null;
@@ -774,7 +772,11 @@ export const api = {
     reqJson<RepoFilePreviewResponse>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/repo-file?path=${encodeURIComponent(relPath)}`, projectId),
     ),
-  runTaskChecks: (taskId: string, opts: { checkIds?: string[]; postSystemMessage?: boolean } = {}, projectId?: string | null) =>
+  runTaskChecks: (
+    taskId: string,
+    opts: { checkIds?: string[]; postSystemMessage?: boolean; forceFresh?: boolean } = {},
+    projectId?: string | null,
+  ) =>
     reqJson<{ snapshot: TaskChecksSnapshot; detail: TaskDetail }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/checks`, projectId),
       { method: "POST", body: JSON.stringify(opts) },

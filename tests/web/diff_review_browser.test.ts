@@ -165,7 +165,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       const afterSave = JSON.parse(fs.readFileSync(projectFile, "utf8"));
       expect(afterSave.checks.commands.some((c: { command: string }) => c.command === "echo ok")).toBe(true);
       expect(afterSave.routing).toBeUndefined();
-      expect(afterSave.automation).toEqual({ autoCheck: false, autoHeal: false });
+      expect(afterSave.automation).toBeUndefined();
 
       // Select task, open RightPanel Checks tab, pick codex/gpt-6.1-terra, and trigger manual review.
       await page.waitForSelector(`[data-testid="sidebar-task-${created.id}"]`);

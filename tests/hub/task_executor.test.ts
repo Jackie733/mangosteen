@@ -286,14 +286,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     },
   );
 
-  test("runs auto-heal without auto-review after checks pass, and uses the selected model for manual /review", async () => {
+  test("completes coding turns without automatic checks/heal/review, and supports manual /check and /review with selected models", async () => {
     const repoRoot = makeTempGitRepo();
     const reviewer = { harness: "agy", model: "review-model", reasoningEffort: "medium" } as const;
     const conversationModel = { harness: "codex", model: "chosen-model", reasoningEffort: "high" } as const;
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "check", name: "Check x", command: "grep -q 'x = 3' app.ts", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: true },
+      checks: { commands: [{ id: "check", name: "Check x", command: "grep -q 'x = 2' app.ts" }] },
     });
 
     let codingRuns = 0;
@@ -347,19 +346,23 @@ for await (const line of createInterface({ input: process.stdin })) {
       runnerOverride: conversationModel,
     });
     expect(res.kind).toBe("dispatched");
-    await waitForIdle(executor, repoRoot, () => Boolean(getTask(repoRoot, task.id).state.latestChecks?.allPassed));
+    await waitForIdle(executor, repoRoot);
 
-    // The failed check triggers one heal, then hands control back to the user without auto-review.
-    const afterHeal = getTask(repoRoot, task.id);
-    expect(afterHeal.state.runs.map(({ action, harness, model, reasoningEffort }) => ({
+    // Coding turn hands control back immediately without launching post-turn checks, heal, or auto-review.
+    const afterCoding = getTask(repoRoot, task.id);
+    expect(afterCoding.state.runs.map(({ action, harness, model, reasoningEffort }) => ({
       action, harness, model, reasoningEffort,
     }))).toEqual([
       { action: "turn", ...conversationModel },
-      { action: "heal", ...conversationModel },
     ]);
-    expect(afterHeal.state.latestChecks?.allPassed).toBe(true);
-    expect(afterHeal.state.latestReview).toBeNull();
-    expect(afterHeal.state.messages.some((m) => m.role === "assistant" && m.text.includes("更新为"))).toBe(true);
+    expect(afterCoding.state.latestChecks).toBeNull();
+    expect(afterCoding.state.latestReview).toBeNull();
+    expect(afterCoding.state.messages.some((m) => m.role === "assistant" && m.text.includes("更新为"))).toBe(true);
+
+    // Manual /check runs project checks on demand.
+    const checkRes = await executor.dispatchTaskTurn(repoRoot, task.id, { text: "/check" });
+    expect(checkRes.kind).toBe("checks");
+    expect(getTask(repoRoot, task.id).state.latestChecks?.allPassed).toBe(true);
 
     // Manual /review with an explicit model uses that exact selected model and never auto-fixes on block.
     await executor.dispatchTaskTurn(repoRoot, task.id, {
@@ -673,7 +676,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "ok", name: "Smoke", command: "echo hi", runOnAutoCheck: true }] },
+      checks: { commands: [{ id: "ok", name: "Smoke", command: "echo hi" }] },
       automation: { autoCheck: false, autoHeal: false },
     });
 
@@ -740,76 +743,35 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(Object.keys(afterCompact.state.providerSessions)).toEqual([]);
   });
 
-  test("broadcasts pipeline phases before run.ended and finishes cleanly after checks pass (no auto-review)", async () => {
+  test("broadcasts per-check pipeline phases during manual /check and clears cleanly afterwards", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
       checks: {
         commands: [
-          { id: "slow-one", name: "SlowOne", command: "sleep 0.3 && echo one", runOnAutoCheck: true },
-          { id: "slow-two", name: "SlowTwo", command: "sleep 0.3 && echo two", runOnAutoCheck: true },
+          { id: "slow-one", name: "SlowOne", command: "sleep 0.2 && echo one" },
+          { id: "slow-two", name: "SlowTwo", command: "sleep 0.2 && echo two" },
         ],
       },
-      automation: { autoCheck: true, autoHeal: false },
     });
-
-    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
-    const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-      capabilities: () => capabilities,
-      attach: (_child, options) => {
-        const done = (async () => {
-          fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const x = 2;\n", "utf8");
-          options.onReplyText("已修改。");
-          return { exitCode: 0 };
-        })();
-        return {
-          driverId: "headless_cli",
-          capabilities,
-          done,
-          cancel: () => {},
-          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
 
     const events: Array<Record<string, unknown>> = [];
     const executor = new HubExecutor({
       initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([mockDriver]),
+      driverRegistry: new RunDriverRegistry([makeNoopMockDriver()]),
       onBroadcast: (ev) => events.push(ev),
     });
-    const task = await createTask(repoRoot, { title: "Pipeline phases" });
+    const task = await createTask(repoRoot, { title: "Manual check phases" });
     await createTaskWorktree(repoRoot, task.id);
 
-    await executor.dispatchTaskTurn(repoRoot, task.id, { text: "把 x 改成 2" });
-    await waitForIdle(executor, repoRoot, () => Boolean(getTask(repoRoot, task.id).state.latestChecks));
+    const res = await executor.dispatchTaskTurn(repoRoot, task.id, { text: "/check" });
+    expect(res.kind).toBe("checks");
 
-    const firstRun = (events.find((e) => e.type === "run.started")!.run as { id: string }).id;
-    const endedIdx = events.findIndex((e) => e.type === "run.ended");
-    const phaseIdx = (pred: (e: Record<string, unknown>) => boolean) => events.findIndex(pred);
-    const isPhase = (phase: string) => (e: Record<string, unknown>) =>
-      e.type === "pipeline.phase" && e.phase === phase && e.sourceRunId === firstRun;
-
-    // WIP and the checks phase are already announced before the main run.ended;
-    // the per-check name arrives when the first check command actually starts.
-    expect(phaseIdx(isPhase("wip"))).toBeGreaterThanOrEqual(0);
-    expect(phaseIdx(isPhase("wip"))).toBeLessThan(endedIdx);
-    expect(phaseIdx(isPhase("checks"))).toBeLessThan(endedIdx);
-    expect(phaseIdx((e) => isPhase("checks")(e) && e.checkName === "SlowOne")).toBeGreaterThan(endedIdx);
-    // Per-check names follow actual execution order.
     const checkNames = events
-      .filter((e) => isPhase("checks")(e) && typeof e.checkName === "string")
+      .filter((e) => e.type === "pipeline.phase" && e.phase === "checks" && typeof e.checkName === "string")
       .map((e) => e.checkName);
     expect(checkNames).toEqual(["SlowOne", "SlowTwo"]);
-    // No automatic review run is launched after checks pass.
-    expect(events.some((e) => e.type === "run.started" && (e.run as { action?: string })?.action === "review")).toBe(false);
-    expect(events.some((e) => e.type === "pipeline.phase" && e.phase === null && e.sourceRunId === firstRun)).toBe(true);
-
+    expect(events.some((e) => e.type === "pipeline.phase" && e.phase === null)).toBe(true);
     expect(executor.getPipelinePhase(repoRoot, task.id)).toBeNull();
     expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
     expect(executor.getRuntimeSignalsForRoot(repoRoot).get(task.id)).toBeUndefined();
@@ -817,43 +779,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(getTask(repoRoot, task.id).state.latestReview).toBeNull();
   });
 
-  test("keeps a checks phase visible while slow checks run and clears it afterwards (checks-only)", async () => {
+  test("keeps a checks phase visible while runManualTaskChecks executes slow checks and clears it afterwards", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "slow", name: "SlowOnly", command: "sleep 1.2 && echo ok", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: false },
+      checks: { commands: [{ id: "slow", name: "SlowOnly", command: "sleep 0.8 && echo ok" }] },
     });
-    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
-    const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-      capabilities: () => capabilities,
-      attach: (_child, options) => ({
-        driverId: "headless_cli",
-        capabilities,
-        done: (async () => {
-          fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const x = 5;\n", "utf8");
-          options.onReplyText("已修改。");
-          return { exitCode: 0 };
-        })(),
-        cancel: () => {},
-        steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-        flush: () => {},
-        readReplyTail: () => "",
-      }),
-    };
     const events: Array<Record<string, unknown>> = [];
     const executor = new HubExecutor({
       initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([mockDriver]),
+      driverRegistry: new RunDriverRegistry([makeNoopMockDriver()]),
       onBroadcast: (ev) => events.push(ev),
     });
-    const task = await createTask(repoRoot, { title: "Checks only" });
+    const task = await createTask(repoRoot, { title: "Manual Checks API phase" });
     await createTaskWorktree(repoRoot, task.id);
 
-    await executor.dispatchTaskTurn(repoRoot, task.id, { text: "修改" });
+    const checkPromise = executor.runManualTaskChecks(repoRoot, task.id, { postSystemMessage: false });
     const deadline = Date.now() + 5000;
     while (
       Date.now() < deadline &&
@@ -869,56 +810,25 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(midPhase?.checkName).toBe("SlowOnly");
     expect(executor.isTaskBusy(repoRoot, task.id)).toBe(true);
 
-    await waitForIdle(executor, repoRoot, () => Boolean(getTask(repoRoot, task.id).state.latestChecks));
-    const firstRun = (events.find((e) => e.type === "run.started")!.run as { id: string }).id;
-    expect(
-      events.some((e) => e.type === "pipeline.phase" && e.phase === null && e.sourceRunId === firstRun),
-    ).toBe(true);
+    const snap = await checkPromise;
+    expect(snap.allPassed).toBe(true);
+    expect(events.some((e) => e.type === "pipeline.phase" && e.phase === null)).toBe(true);
     expect(executor.getPipelinePhase(repoRoot, task.id)).toBeNull();
     expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
     expect(executor.getRuntimeSignalsForRoot(repoRoot).get(task.id)).toBeUndefined();
   });
 
-  test("shows no checks phase when the run changed no code", async () => {
+  test("shows no checks or heal_prepare phase after a coding turn edits files (zero per-turn autoCheck)", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "ok", name: "Ok", command: "echo ok", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: false },
-    });
-    const events: Array<Record<string, unknown>> = [];
-    const executor = new HubExecutor({
-      initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([makeNoopMockDriver()]),
-      onBroadcast: (ev) => events.push(ev),
-    });
-    const task = await createTask(repoRoot, { title: "No change" });
-    await createTaskWorktree(repoRoot, task.id);
-
-    await executor.dispatchTaskTurn(repoRoot, task.id, { text: "只聊聊" });
-    await waitForIdle(executor, repoRoot);
-
-    const phases = events.filter((e) => e.type === "pipeline.phase").map((e) => e.phase);
-    expect(phases).not.toContain("checks");
-    expect(executor.getPipelinePhase(repoRoot, task.id)).toBeNull();
-    expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
-  });
-
-  test("clears the phase when heal preparation throws", async () => {
-    const repoRoot = makeTempGitRepo();
-    await initProject(repoRoot);
-    await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "fail", name: "Fail", command: "exit 1", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: true },
+      checks: { commands: [{ id: "fail", name: "Fail", command: "exit 1" }] },
     });
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
       id: "headless_cli",
       canHandle: () => true,
-      resolveSpawn: (ctx) => {
-        if (ctx.action === "heal") throw new Error("heal prepare boom");
-        return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
-      },
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => ({
         driverId: "headless_cli",
@@ -940,113 +850,17 @@ for await (const line of createInterface({ input: process.stdin })) {
       driverRegistry: new RunDriverRegistry([mockDriver]),
       onBroadcast: (ev) => events.push(ev),
     });
-    const task = await createTask(repoRoot, { title: "Heal boom" });
+    const task = await createTask(repoRoot, { title: "No per-turn checks" });
     await createTaskWorktree(repoRoot, task.id);
 
     await executor.dispatchTaskTurn(repoRoot, task.id, { text: "修改" });
     await waitForIdle(executor, repoRoot);
 
-    const firstRun = (events.find((e) => e.type === "run.started")!.run as { id: string }).id;
-    expect(events.some((e) => e.type === "pipeline.phase" && e.phase === "heal_prepare" && e.sourceRunId === firstRun)).toBe(true);
-    expect(events.some((e) => e.type === "pipeline.phase" && e.phase === null && e.sourceRunId === firstRun)).toBe(true);
-    expect(executor.getPipelinePhase(repoRoot, task.id)).toBeNull();
-    expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
-  });
-
-  test("keeps a heal_prepare phase visible during auto-heal preparation until the heal run starts", async () => {
-    const repoRoot = makeTempGitRepo();
-    await initProject(repoRoot);
-    await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "healed", name: "Healed", command: "grep -q healed app.ts", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: true },
-    });
-
-    const healLockGate = Promise.withResolvers<void>();
-    const healPrepareEntered = Promise.withResolvers<void>();
-    let holdLockPromise: Promise<void> | undefined;
-    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
-    let attachCount = 0;
-    const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-      capabilities: () => capabilities,
-      attach: (_child, options) => {
-        attachCount += 1;
-        const isHeal = attachCount > 1;
-        return {
-          driverId: "headless_cli",
-          capabilities,
-          done: (async () => {
-            fs.writeFileSync(
-              path.join(options.cwd, "app.ts"),
-              isHeal ? "export const x = 'healed';\n" : "export const x = 2;\n",
-              "utf8",
-            );
-            options.onReplyText(isHeal ? "已修复。" : "已修改。");
-            return { exitCode: 0 };
-          })(),
-          cancel: () => {},
-          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
-    const events: Array<Record<string, unknown>> = [];
-    const executor = new HubExecutor({
-      initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([mockDriver]),
-      onBroadcast: (ev) => {
-        events.push(ev);
-        if (ev.type === "pipeline.phase" && ev.phase === "heal_prepare" && !holdLockPromise) {
-          // Hold the project write lock synchronously as heal_prepare is broadcast so the
-          // heal run pauses inside upsertTaskRun before emitting run.started.
-          holdLockPromise = withProjectWriteLock(repoRoot, async () => {
-            healPrepareEntered.resolve();
-            await healLockGate.promise;
-          });
-        }
-      },
-    });
-    const task = await createTask(repoRoot, { title: "Heal prepare" });
-    await createTaskWorktree(repoRoot, task.id);
-
-    await executor.dispatchTaskTurn(repoRoot, task.id, { text: "修改" });
-    await Promise.race([
-      healPrepareEntered.promise,
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Timed out waiting for heal preparation")), 8000)),
-    ]);
-
-    // While heal preparation is held open there is no active run, yet the task
-    // must still report busy through the heal_prepare phase.
-    const firstRun = (events.find((e) => e.type === "run.started")!.run as { id: string }).id;
-    const midPhase = executor.getPipelinePhase(repoRoot, task.id);
-    expect(midPhase?.phase).toBe("heal_prepare");
-    expect(midPhase?.sourceRunId).toBe(firstRun);
-    expect(executor.isTaskBusy(repoRoot, task.id)).toBe(true);
-    expect(events.some((e) => e.type === "pipeline.phase" && e.phase === null && e.sourceRunId === firstRun)).toBe(false);
-
-    healLockGate.resolve();
-    await holdLockPromise;
-    await waitForIdle(executor, repoRoot, () => Boolean(getTask(repoRoot, task.id).state.latestChecks?.allPassed));
-
-    const healPrepareIdx = events.findIndex(
-      (e) => e.type === "pipeline.phase" && e.phase === "heal_prepare" && e.sourceRunId === firstRun,
-    );
-    const healStartedIdx = events.findIndex(
-      (e) => e.type === "run.started" && (e.run as { action?: string })?.action === "heal",
-    );
-    const clearIdx = events.findIndex(
-      (e) => e.type === "pipeline.phase" && e.phase === null && e.sourceRunId === firstRun,
-    );
-    expect(healPrepareIdx).toBeGreaterThanOrEqual(0);
-    expect(healStartedIdx).toBeGreaterThan(healPrepareIdx);
-    // No null-clear for the source run may precede the heal run.started. The
-    // heal run's own wip phase supersedes heal_prepare, so the source run's
-    // finally cleanup may be a no-op without any clear event for it at all.
-    expect(clearIdx === -1 || clearIdx > healStartedIdx).toBe(true);
-    expect(getTask(repoRoot, task.id).state.runs.map((r) => r.action)).toEqual(["turn", "heal"]);
+    const phases = events.filter((e) => e.type === "pipeline.phase").map((e) => e.phase);
+    expect(phases).not.toContain("checks");
+    expect(phases).not.toContain("heal_prepare");
+    expect(getTask(repoRoot, task.id).state.runs.map((r) => r.action)).toEqual(["turn"]);
+    expect(getTask(repoRoot, task.id).state.latestChecks).toBeNull();
     expect(executor.getPipelinePhase(repoRoot, task.id)).toBeNull();
     expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
   });

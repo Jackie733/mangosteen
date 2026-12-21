@@ -816,34 +816,108 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     }
   }, 30_000);
 
-  runTest("keeps background status visible from main run exit through slow checks and settles without auto-review", async () => {
+  runTest("keeps background status visible during manual /check and settles cleanly without auto-review", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "slow", name: "SlowCheck", command: "sleep 2 && echo ok", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: false },
+      checks: { commands: [{ id: "slow", name: "SlowCheck", command: "sleep 1.5 && echo ok" }] },
     });
     const task = await seedLongConversation(repoRoot, "Pipeline visibility", "PIPE-MARKER");
     await createTaskWorktree(repoRoot, task.id);
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([]) }),
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    try {
+      const page = await browser.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      await page.setViewport({ width: 1360, height: 860 });
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.click(`[data-testid="sidebar-task-${task.id}"]`);
+      await page.waitForSelector(FEED_VIEWPORT);
+      await page.type('[data-testid="composer-input"]', "/check");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      // Manual /check displays the checks phase banner with the check name.
+      await page.waitForFunction(
+        () =>
+          document.querySelector('[data-testid="pipeline-phase-stream"]')?.textContent?.includes("SlowCheck"),
+        { timeout: 10_000 },
+      );
+      expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
+      const stopTitle = await page.$eval(
+        '[data-testid="composer-stop-btn"]',
+        (el: Element) => el.getAttribute("title") ?? "",
+      );
+      expect(stopTitle).toBe("停止后台检查/自愈");
+      const placeholder = await page.$eval(
+        '[data-testid="composer-input"]',
+        (el: Element) => el.getAttribute("placeholder") ?? "",
+      );
+      expect(placeholder).toContain("待发队列");
+
+      // Once checks complete, the phase banner clears and the system Checks card appears.
+      await page.waitForFunction(
+        () =>
+          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("Checks："),
+        { timeout: 15_000 },
+      );
+      await page.waitForFunction(() => !document.querySelector('[data-testid="pipeline-phase-stream"]'), {
+        timeout: 10_000,
+      });
+      expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
+      expect(getTask(repoRoot, task.id).state.latestReview).toBeNull();
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
+
+  runTest("supports one-click '让主程修复' on failed checks and Delivery Bar '运行 Checks' verification", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot);
+    await updateProjectConfig(repoRoot, {
+      checks: { commands: [{ id: "healed", name: "HealedCheck", command: "grep -q healed hello.ts" }] },
+    });
+    const task = await seedLongConversation(repoRoot, "Check fix & delivery verify", "CHECKFIX-MARKER");
+    const wt = await createTaskWorktree(repoRoot, task.id);
+    fs.writeFileSync(path.join(wt.path!, "hello.ts"), "export const greeting = 'broken';\n", "utf8");
+
+    const promptsSeen: string[] = [];
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
       id: "headless_cli",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
-      attach: (_child, options) => ({
-        driverId: "headless_cli",
-        capabilities,
-        done: (async () => {
-          fs.writeFileSync(path.join(options.cwd, "hello.ts"), "export const greeting = 'v7';\n", "utf8");
-          options.onReplyText("已更新。");
-          return { exitCode: 0 };
-        })(),
-        cancel: () => {},
-        steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-        flush: () => {},
-        readReplyTail: () => "",
-      }),
+      attach: (_child, options) => {
+        promptsSeen.push(options.prompt);
+        return {
+          driverId: "headless_cli",
+          capabilities,
+          done: (async () => {
+            fs.writeFileSync(path.join(options.cwd, "hello.ts"), "export const greeting = 'healed';\n", "utf8");
+            options.onReplyText("已修复失败的检查项。");
+            return { exitCode: 0 };
+          })(),
+          cancel: () => {},
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
     };
     const server = await startMangosteenServer({
       root: repoRoot,
@@ -868,206 +942,54 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
       await page.waitForSelector(FEED_VIEWPORT);
-      await page.type('[data-testid="composer-input"]', "更新 greeting");
-      await page.click('[data-testid="composer-send-btn"]');
-      await page.waitForSelector('[data-testid="live-run-stream"]');
 
-      // Main run exits: the checks phase banner takes over with no idle gap.
+      // Delivery bar shows "Checks 未运行" and one-click "运行 Checks" without blocking merge.
+      await page.waitForSelector('[data-testid="delivery-bar-checks-not-run"]');
+      await page.waitForSelector('[data-testid="delivery-bar-run-checks-btn"]');
+      expect(await page.$('[data-testid="delivery-bar-merge-btn"]')).not.toBeNull();
+
+      // Run /check -> fails (no automatic auto-heal!) and shows one-click "让主程修复" button on the system card.
+      await page.type('[data-testid="composer-input"]', "/check");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="message-checks-ask-fix-btn"]', { timeout: 10_000 });
+      expect(promptsSeen).toHaveLength(0);
+
+      // Click "让主程修复" on the conversation card -> dispatches fix prompt to lead agent, which fixes hello.ts (and finishes without autoCheck).
+      await page.click('[data-testid="message-checks-ask-fix-btn"]');
       await page.waitForFunction(
-        () =>
-          document.querySelector('[data-testid="pipeline-phase-stream"]')?.textContent?.includes("SlowCheck"),
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("已修复失败的检查项"),
         { timeout: 10_000 },
       );
-      expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
-      // Composer reflects the busy-but-not-running state: queue hint and background cancel button.
-      const stopTitle = await page.$eval(
-        '[data-testid="composer-stop-btn"]',
-        (el: Element) => el.getAttribute("title") ?? "",
-      );
-      expect(stopTitle).toBe("停止后台检查/自愈");
-      const placeholder = await page.$eval(
-        '[data-testid="composer-input"]',
-        (el: Element) => el.getAttribute("placeholder") ?? "",
-      );
-      expect(placeholder).toContain("待发队列");
+      expect(promptsSeen).toHaveLength(1);
+      expect(promptsSeen[0]).toContain("HealedCheck");
+      expect(promptsSeen[0]).toContain("grep -q healed hello.ts");
 
-      // Once checks complete, the phase banner clears and no automatic review starts.
+      // Open ChecksTab and confirm one-click "让主程修复" is also rendered for the failed snapshot.
+      await page.click('[data-testid="header-checks-pill"]');
+      await page.waitForSelector('[data-testid="checks-tab-ask-fix-btn"]', { timeout: 5_000 });
+      await page.waitForFunction(
+        () => {
+          const panel = document.getElementById("mgs-right-panel");
+          return Boolean(panel && panel.getBoundingClientRect().width >= 300 && panel.getAnimations().length === 0);
+        },
+        { timeout: 5_000 },
+      );
+
+      // Open Delivery Dialog -> run Checks right inside the dialog -> passes without blocking merge!
+      await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]');
+      await page.click('[data-testid="delivery-bar-merge-btn"]');
+      await page.waitForSelector('[data-testid="delivery-dialog-run-checks-btn"]', { timeout: 5_000 });
+      await page.click('[data-testid="delivery-dialog-run-checks-btn"]');
       await page.waitForFunction(
         () =>
-          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("Checks："),
-        { timeout: 15_000 },
+          (document.querySelector('[data-testid="delivery-dialog-signals"]')?.textContent ?? "").includes("Checks 已通过"),
+        { timeout: 10_000 },
       );
-      await page.waitForFunction(() => !document.querySelector('[data-testid="pipeline-phase-stream"]'), {
-        timeout: 10_000,
-      });
-      expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
-      expect(getTask(repoRoot, task.id).state.latestReview).toBeNull();
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="delivery-bar-checks-passed"]', { timeout: 5_000 });
+      expect(getTask(repoRoot, task.id).state.latestChecks?.allPassed).toBe(true);
       expect(pageErrors).toEqual([]);
     } finally {
-      await browser.close();
-    }
-  }, 30_000);
-
-  runTest("keeps heal preparation visible with a stale task detail until the heal run card takes over", async () => {
-    const repoRoot = makeTempGitRepo();
-    await initProject(repoRoot);
-    await updateProjectConfig(repoRoot, {
-      checks: { commands: [{ id: "healed", name: "HealedCheck", command: "grep -q healed hello.ts", runOnAutoCheck: true }] },
-      automation: { autoCheck: true, autoHeal: true },
-    });
-    const task = await seedLongConversation(repoRoot, "Heal preparation visibility", "HEAL-MARKER");
-    await createTaskWorktree(repoRoot, task.id);
-
-    const healProbeGate = Promise.withResolvers<void>();
-    const healProbeEntered = Promise.withResolvers<void>();
-    const finishHeal = Promise.withResolvers<void>();
-    let holdLockPromise: Promise<void> | undefined;
-    let attachCount = 0;
-    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
-    const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-      capabilities: () => capabilities,
-      attach: (_child, options) => {
-        attachCount += 1;
-        const isHeal = attachCount > 1;
-        return {
-          driverId: "headless_cli",
-          capabilities,
-          done: (async () => {
-            if (isHeal) {
-              await finishHeal.promise;
-              fs.writeFileSync(path.join(options.cwd, "hello.ts"), "export const greeting = 'healed';\n", "utf8");
-              options.onReplyText("已修复。");
-            } else {
-              fs.writeFileSync(path.join(options.cwd, "hello.ts"), "export const greeting = 'broken';\n", "utf8");
-              options.onReplyText("已更新。");
-            }
-            return { exitCode: 0 };
-          })(),
-          cancel: finishHeal.resolve,
-          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
-    const executor = new HubExecutor({
-      initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([mockDriver]),
-      onBroadcast: (ev) => {
-        if (ev.type === "pipeline.phase" && ev.phase === "heal_prepare" && !holdLockPromise) {
-          holdLockPromise = withProjectWriteLock(repoRoot, async () => {
-            healProbeEntered.resolve();
-            await healProbeGate.promise;
-          });
-        }
-      },
-    });
-    const server = await startMangosteenServer({
-      root: repoRoot,
-      port: 0,
-      writeDiscovery: false,
-      hubMode: false,
-      executor,
-    });
-    handles.push(server);
-
-    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
-    const browser = await puppeteer.launch({
-      executablePath: browserEnv!.chromePath,
-      headless: browserEnv!.headless,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
-    });
-    // Held detail responses keep the cached detail at its pre-run idle snapshot
-    // (isRunning: false), so the heal_prepare phase alone must signal busy.
-    let holdDetail = false;
-    const heldDetailRequests: HTTPRequest[] = [];
-    const releaseHeldDetails = () => {
-      holdDetail = false;
-      for (const request of heldDetailRequests.splice(0)) {
-        void request.continue().catch(() => {});
-      }
-    };
-    try {
-      const page = await browser.newPage();
-      const pageErrors: string[] = [];
-      page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
-      await page.setViewport({ width: 1360, height: 860 });
-      await page.setRequestInterception(true);
-      page.on("request", (request: HTTPRequest) => {
-        const url = new URL(request.url());
-        if (holdDetail && request.method() === "GET" && url.pathname === `/api/tasks/${task.id}`) {
-          heldDetailRequests.push(request);
-          return;
-        }
-        void request.continue();
-      });
-      await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.click(`[data-testid="sidebar-task-${task.id}"]`);
-      await page.waitForSelector(FEED_VIEWPORT);
-      await page.waitForFunction(
-        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("HEAL-MARKER"),
-        { timeout: 10_000 },
-      );
-
-      holdDetail = true;
-      await page.type('[data-testid="composer-input"]', "更新 greeting");
-      await page.click('[data-testid="composer-send-btn"]');
-      await page.waitForSelector('[data-testid="live-run-stream"]');
-
-      // Failing Checks trigger auto-heal; preparation is held open here.
-      await Promise.race([
-        healProbeEntered.promise,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Timed out waiting for heal preparation")), 10_000)),
-      ]);
-
-      // No active run and the cached detail still says idle, yet the busy
-      // phase must stay visible and the Composer must stay in queue mode.
-      await page.waitForFunction(
-        () =>
-          document.querySelector('[data-testid="pipeline-phase-stream"]')?.textContent?.includes("准备修复"),
-        { timeout: 10_000 },
-      );
-      expect(await page.$('[data-testid="live-run-stream"]')).toBeNull();
-      const healStopTitle = await page.$eval(
-        '[data-testid="composer-stop-btn"]',
-        (el: Element) => el.getAttribute("title") ?? "",
-      );
-      expect(healStopTitle).toBe("停止后台检查/自愈");
-      const placeholder = await page.$eval(
-        '[data-testid="composer-input"]',
-        (el: Element) => el.getAttribute("placeholder") ?? "",
-      );
-      expect(placeholder).toContain("待发队列");
-
-      // Releasing preparation lets the heal run card take over from the phase.
-      healProbeGate.resolve();
-      await page.waitForFunction(
-        () => document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("自动修复中"),
-        { timeout: 10_000 },
-      );
-      await page.waitForFunction(() => !document.querySelector('[data-testid="pipeline-phase-stream"]'), {
-        timeout: 5000,
-      });
-
-      releaseHeldDetails();
-      finishHeal.resolve();
-      await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true });
-      await page.waitForFunction(
-        () =>
-          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("HealedCheck"),
-        { timeout: 10_000 },
-      );
-      await page.waitForFunction(() => !document.querySelector('[data-testid="pipeline-phase-stream"]'), {
-        timeout: 10_000,
-      });
-      expect(pageErrors).toEqual([]);
-    } finally {
-      healProbeGate.resolve();
-      finishHeal.resolve();
-      releaseHeldDetails();
       await browser.close();
     }
   }, 30_000);

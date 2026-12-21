@@ -129,7 +129,6 @@ export function ensureGeneralWorkspaceInitializedSync(): { root: string; project
     kind: "general",
     name: GENERAL_WORKSPACE_NAME,
     privacyMode: "local",
-    automation: { autoCheck: false, autoHeal: false },
     checks: { commands: [] },
     worktree: { enabled: false, autoCleanupIdleHours: 0 },
     createdAt: now,

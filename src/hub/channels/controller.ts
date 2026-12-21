@@ -984,11 +984,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
     let checksSummary: string | undefined;
     if (state?.latestChecks) {
       const stale = Boolean(fingerprint && state.latestChecks.codeTreeHash !== fingerprint);
-      const passed = state.latestChecks.results.filter((r) => r.passed || r.skipped).length;
+      const passedOrSkipped = state.latestChecks.results.filter((r) => r.passed || r.skipped).length;
+      const verified = state.latestChecks.results.filter((r) => r.passed && !r.skipped && !r.cancelled).length;
       const total = state.latestChecks.results.length;
       checksSummary = state.latestChecks.allPassed
-        ? `✓ ${passed}/${total} 通过${stale ? "（已过期）" : ""}`
-        : `✗ 存在失败项（${passed}/${total} 通过）${stale ? "（已过期）" : ""}`;
+        ? state.latestChecks.partial
+          ? `◐ 已验证 ${verified}/${state.latestChecks.applicableCount ?? total}${stale ? "（已过期）" : ""}`
+          : `✓ ${passedOrSkipped}/${total} 通过${stale ? "（已过期）" : ""}`
+        : `✗ 存在失败项（${passedOrSkipped}/${total} 通过）${stale ? "（已过期）" : ""}`;
     }
     let reviewSummary: string | undefined;
     if (state?.latestReview) {

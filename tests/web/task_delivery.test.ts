@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { SCHEMA_VERSION, type TaskDetail } from "../../src/core/types.ts";
 import type { TaskDiffResponse } from "../../src/web/api.ts";
-import { buildDeterministicDeliveryDraft, deriveTaskDeliveryView } from "../../src/web/lib/taskDelivery.ts";
+import {
+  buildDeterministicDeliveryDraft,
+  deriveTaskDeliveryView,
+  mergeVerificationSectionIntoPrBody,
+} from "../../src/web/lib/taskDelivery.ts";
 
 function makeDetail(overrides: Omit<Partial<TaskDetail>, "state"> & { state?: Partial<TaskDetail["state"]> } = {}): TaskDetail {
   const baseState: TaskDetail["state"] = {
@@ -697,5 +701,182 @@ describe("deriveTaskDeliveryView", () => {
     });
     expect(legacyClosed.reviewStatus).toBe("stale");
     expect(legacyClosed.latestReviewVerdict).toBe("block");
+  });
+
+  test("derives checksStatus across unconfigured, not_run, partial, passed, and keeps bar visible while manual checks run", () => {
+    const unconfigured = deriveTaskDeliveryView({
+      detail: makeDetail(),
+      detailUpdatedAt: 3000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+      checksConfigured: false,
+    });
+    expect(unconfigured.checksStatus).toBe("unconfigured");
+
+    const notRun = deriveTaskDeliveryView({
+      detail: makeDetail(),
+      detailUpdatedAt: 3000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+      checksConfigured: true,
+    });
+    expect(notRun.checksStatus).toBe("not_run");
+    expect(notRun.barKind).toBe("ready");
+
+    const partial = deriveTaskDeliveryView({
+      detail: makeDetail({
+        currentCodeTreeHash: "hash-v1",
+        state: {
+          latestChecks: {
+            id: "chk-p",
+            ranAt: 2000,
+            codeTreeHash: "hash-v1",
+            allPassed: true,
+            partial: true,
+            applicableCount: 3,
+            results: [
+              {
+                id: "chk-p-tc",
+                checkId: "tc",
+                name: "Typecheck",
+                command: "bun run typecheck",
+                passed: true,
+                outcome: "passed",
+                reusedFromRun: true,
+                exitCode: 0,
+                timedOut: false,
+                durationMs: 500,
+                outputPreview: "",
+                logPath: "checks/chk-p-tc.log",
+                ranAt: 2000,
+              },
+            ],
+          },
+        },
+      }),
+      detailUpdatedAt: 3000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+      checksConfigured: true,
+    });
+    expect(partial.checksStatus).toBe("partial");
+    expect(partial.checksVerifiedCount).toBe(1);
+    expect(partial.checksApplicableCount).toBe(3);
+
+    // While manual checks run, bar stays visible instead of vanishing.
+    const duringManualChecks = deriveTaskDeliveryView({
+      detail: makeDetail(),
+      detailUpdatedAt: 3000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: true,
+      waitingForUser: false,
+      checksConfigured: true,
+      checksRunning: true,
+    });
+    expect(duringManualChecks.barKind).toBe("ready");
+    expect(duringManualChecks.visible).toBe(true);
+
+    // Unmatched identity (missing currentCodeTreeHash) or newly added configured checks must NOT show green "passed".
+    const unproven = deriveTaskDeliveryView({
+      detail: makeDetail({
+        currentCodeTreeHash: null,
+        state: {
+          latestChecks: {
+            id: "chk-1",
+            ranAt: 2000,
+            codeTreeHash: "hash-v1",
+            allPassed: true,
+            results: [
+              {
+                id: "chk-1-tc",
+                checkId: "tc",
+                name: "Typecheck",
+                command: "bun run typecheck",
+                passed: true,
+                outcome: "passed",
+                exitCode: 0,
+                timedOut: false,
+                durationMs: 100,
+                outputPreview: "",
+                logPath: "checks/chk-1-tc.log",
+                ranAt: 2000,
+              },
+            ],
+          },
+        },
+      }),
+      detailUpdatedAt: 3000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+      checksConfigured: true,
+    });
+    expect(unproven.checksStatus).toBe("not_run");
+
+    const newlyAddedCheck = deriveTaskDeliveryView({
+      detail: makeDetail({
+        currentCodeTreeHash: "hash-v1",
+        state: {
+          latestChecks: {
+            id: "chk-1",
+            ranAt: 2000,
+            codeTreeHash: "hash-v1",
+            allPassed: true,
+            results: [
+              {
+                id: "chk-1-tc",
+                checkId: "tc",
+                name: "Typecheck",
+                command: "bun run typecheck",
+                passed: true,
+                outcome: "passed",
+                exitCode: 0,
+                timedOut: false,
+                durationMs: 100,
+                outputPreview: "",
+                logPath: "checks/chk-1-tc.log",
+                ranAt: 2000,
+              },
+            ],
+          },
+        },
+      }),
+      detailUpdatedAt: 3000,
+      diffData: undefined,
+      diffUpdatedAt: 0,
+      diffFailed: false,
+      isRunning: false,
+      waitingForUser: false,
+      checksConfigured: true,
+      configuredCheckCommands: [
+        { id: "tc", command: "bun run typecheck" },
+        { id: "new-test", command: "bun test" },
+      ],
+    });
+    expect(newlyAddedCheck.checksStatus).toBe("partial");
+    expect(newlyAddedCheck.checksApplicableCount).toBe(2);
+
+    // mergeVerificationSectionIntoPrBody preserves AI-generated summary while refreshing `## 验证`.
+    const aiPr = "## 变更\n- AI 总结的改动说明\n\n## 验证\n- Typecheck：失败";
+    const detPr = "## 变更\n- `src/a.ts`\n\n## 验证\n- Typecheck：通过\n- Fast Tests：通过";
+    expect(mergeVerificationSectionIntoPrBody(aiPr, detPr)).toBe(
+      "## 变更\n- AI 总结的改动说明\n\n## 验证\n- Typecheck：通过\n- Fast Tests：通过",
+    );
+    expect(mergeVerificationSectionIntoPrBody("## 变更\n- AI 总结", detPr)).toBe(
+      "## 变更\n- AI 总结\n\n## 验证\n- Typecheck：通过\n- Fast Tests：通过",
+    );
   });
 });

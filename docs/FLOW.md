@@ -17,16 +17,12 @@ flowchart TD
   LEAD --> DIFF{"本轮是否修改代码？"}
   DIFF -->|"否"| Q{"队列有待发消息？"}
   DIFF -->|"是"| WIP["Worktree 自动提交 WIP 检查点"]
-  WIP --> AC{"autoCheck 且有检查命令？"}
-  AC -->|"是"| RUNCK["自动运行 Checks"]
-  AC -->|"否"| Q
-  RUNCK -->|"通过"| Q
-  RUNCK -->|"断言/编译失败 & autoHeal ≤ 2"| HEAL["主程自动修复（第 1 轮增量续聊，第 2 轮新会话 + Hot Brief 破局）"]
-  HEAL --> WIP
-  RUNCK -->|"环境异常或自愈耗尽"| ATT["左栏亮红点提醒人类"]
+  WIP --> CLAIM["零耗时被动认领轮内通过的 Check\n（部分命中记 partial，全命中直出绿灯）"]
+  CLAIM --> Q
   RV -->|"pass / concern / block（均不自动修）"| Q
+  CK -->|"全部通过 / 失败（人类按需一键让主程修复）"| IDLE
   Q -->|"有"| R
-  Q -->|"无"| IDLE["空闲待命：人类手动触发审查、看 Diff 一键合入或提 PR"]
+  Q -->|"无"| IDLE["空闲待命：查看 Diff、在交付栏一键补跑 Checks / 触发审查，或直接合入/提 PR"]
 ```
 
 ### 关键规则
@@ -51,6 +47,6 @@ flowchart TD
 
 ## 3. 交付透明化、并发治理与精准通知
 
-- **Checks 分层与全局并发队列**：每条 Check 支持 `runOnAutoCheck` 区分内循环快速检查与交付前重型回归，并支持可选 `matchPaths`（未命中改动路径时标记 `skipped` 且视为通过）；Hub 对并发执行的 `runTaskChecks` 施加全局信号量（默认并发 `1`，可通过 `MANGOSTEEN_CHECK_CONCURRENCY` 调整），避免多 Worktree 同时运行全量测试或 Chromium 导致假 Flaky。
+- **模型自主验证 + 平台被动认领 + 交付边界一键补跑**：每轮写码结束后不再由平台强制拉起 Checks 或自动自愈循环；模型按改动风险自主决定轮内验证，平台零耗时静默认领在最终 `codeTreeHash` 上跑通的已配置 Check（部分命中标为 `partial`，全部命中直接绿灯）。在交付栏、交付弹窗、右侧 `Checks` 页签或 `/check` 按需运行 Checks 时，自动复用同一快照上已通过项并仅补跑未检/失败项；存在失败项时提供一键「让主程修复」交由人类拍板触发。每条 Check 支持可选 `matchPaths`（未命中改动路径时标记 `skipped` 且视为通过）；Hub 对并发执行的 `runTaskChecks` 施加全局信号量（默认并发 `1`，可通过 `MANGOSTEEN_CHECK_CONCURRENCY` 调整），避免多 Worktree 同时运行全量测试或 Chromium 导致假 Flaky。
 - **零官僚门禁**：项目 Checks 仅作为客观信号展示绿 / 红 / 过期 / 跳过状态，**不阻断本地合入主干或创建 PR**；交付仅守住最基础的 Git 安全性（禁止覆盖主仓库脏工作区、冲突自动中止合并、禁止路径穿越与越界符号链接）。
 - **精准人工介入通知**：仅在 4 类需要人类拍板的节点发出 `task.attention`（浏览器后台桌面通知 + 可选 Webhook 推送）：Elicitation 提问确认、运行失败或自愈耗尽、异构审查出现 `block`、以及产码与 Checks 绿灯等待交付。

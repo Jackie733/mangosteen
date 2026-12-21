@@ -26,7 +26,6 @@ import { normalizeOutputLanguage } from "../../core/language.ts";
 import {
   type BranchRefSource,
   type PrivacyMode,
-  type ProjectAutomationConfig,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
   type ProjectGiteeConfig,
@@ -103,7 +102,8 @@ export async function handleProjectRoutes(
       name?: string;
       privacyMode?: PrivacyMode;
       outputLanguage?: string | null;
-      automation?: Partial<ProjectAutomationConfig>;
+      /** @deprecated Legacy field tolerated for compatibility and stripped on save. */
+      automation?: Record<string, unknown>;
       checks?: ProjectChecksConfig;
       github?: ProjectGitHubConfig | null;
       gitee?: ProjectGiteeConfig | null;
@@ -117,7 +117,6 @@ export async function handleProjectRoutes(
         : body.outputLanguage !== undefined
           ? { outputLanguage: normalizeOutputLanguage(body.outputLanguage) }
           : {}),
-      ...(body.automation !== undefined ? { automation: body.automation } : {}),
       ...(body.checks !== undefined ? { checks: body.checks } : {}),
       ...(body.github !== undefined ? { github: body.github } : {}),
       ...(body.gitee !== undefined ? { gitee: body.gitee } : {}),

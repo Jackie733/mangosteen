@@ -14,6 +14,7 @@ import {
   getTask,
   getTaskDiff,
   initProject,
+  inspectTaskWorktree,
   mergeTaskToMain,
   readTaskState,
   recordTaskDelivery,
@@ -507,54 +508,51 @@ describe("AGY ACP protocol-only routing, config selection & usage normalization"
   });
 });
 
-describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, failFast, and handoff sync", () => {
-  test("buildTurnPromptWithMetrics injects Platform Auto-Check split contract when enabled", async () => {
+describe("Agent-driven verification: prompt contract, passive claiming, failFast, and pure-sync detection", () => {
+  test("buildTurnPromptWithMetrics injects agent-driven proportional verification contract with configured checks", async () => {
     const repo = makeTempGitRepo();
     await initProject(repo, {
-      automation: { autoCheck: true, autoHeal: true },
       checks: {
         commands: [
-          { id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true },
-          { id: "e2e", name: "E2E", command: "bun run test:browser", runOnAutoCheck: false },
+          { id: "tc", name: "Typecheck", command: "bun run typecheck" },
+          { id: "e2e", name: "E2E", command: "bun run test:browser", matchPaths: ["src/web/**"] },
         ],
       },
     });
     const task = await createTask(repo, { title: "Feature" });
     const state = getTask(repo, task.id).state;
 
-    const withAutoCheck = buildTurnPromptWithMetrics({
+    const withChecks = buildTurnPromptWithMetrics({
       projectRoot: repo,
       codeRoot: repo,
       task: state,
       userText: "Implement X",
       mode: "auto",
       handoffMode: "first_run",
-      automation: { autoCheck: true, autoHeal: true },
       checks: {
         commands: [
-          { id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true },
-          { id: "e2e", name: "E2E", command: "bun run test:browser", runOnAutoCheck: false },
+          { id: "tc", name: "Typecheck", command: "bun run typecheck" },
+          { id: "e2e", name: "E2E", command: "bun run test:browser", matchPaths: ["src/web/**"] },
         ],
       },
     });
-    expect(withAutoCheck.prompt).toContain("Platform Auto-Check is enabled");
-    expect(withAutoCheck.prompt).toContain("`bun run typecheck`");
-    expect(withAutoCheck.prompt).not.toContain("`bun run test:browser`");
+    expect(withChecks.prompt).toContain("Verification is agent-driven");
+    expect(withChecks.prompt).not.toContain("Platform Auto-Check is enabled");
+    expect(withChecks.prompt).toContain("`bun run typecheck`");
+    expect(withChecks.prompt).toContain("`bun run test:browser` (when matching src/web/**)");
+    expect(withChecks.prompt).toContain("automatically claimed by Mangosteen");
 
-    const withoutAutoCheck = buildTurnPromptWithMetrics({
+    const withoutChecks = buildTurnPromptWithMetrics({
       projectRoot: repo,
       codeRoot: repo,
       task: state,
       userText: "Implement X",
       mode: "auto",
       handoffMode: "first_run",
-      automation: { autoCheck: false, autoHeal: false },
-      checks: {
-        commands: [{ id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true }],
-      },
+      checks: { commands: [] },
     });
-    expect(withoutAutoCheck.prompt).not.toContain("Platform Auto-Check is enabled");
-    expect(withoutAutoCheck.prompt).toContain("run relevant checks/tests");
+    expect(withoutChecks.prompt).not.toContain("Platform Auto-Check is enabled");
+    expect(withoutChecks.prompt).toContain("run relevant checks/tests proportional to the change");
   });
 
   test("matchAutoCheckCommands conservatively matches exact commands and pure && chains only", () => {
@@ -674,17 +672,16 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(Object.keys(passedState.providerSessions).some((k) => k.startsWith("review::"))).toBe(false);
   });
 
-  test("autoCheck reuses exact command verified on final codeTreeHash and refreshes handoff.md, but re-runs when edited afterward", async () => {
+  test("passively claims exact command verified on final codeTreeHash without system spam, and never auto-runs or falsely claims after post-check edits", async () => {
     const repo = makeTempGitRepo();
     const counterFile = path.join(repo, ".check-counter");
     const checkCmd = `echo run >> ${JSON.stringify(counterFile)}`;
     await initProject(repo, {
-      automation: { autoCheck: true, autoHeal: false },
       checks: {
-        commands: [{ id: "cnt", name: "Counter Check", command: checkCmd, runOnAutoCheck: true }],
+        commands: [{ id: "cnt", name: "Counter Check", command: checkCmd }],
       },
     });
-    const task = await createTask(repo, { title: "Reuse test" });
+    const task = await createTask(repo, { title: "Passive claim test" });
     await createTaskWorktree(repo, task.id);
 
     let editAfterCheck = false;
@@ -736,7 +733,7 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
 
-    // Turn 1: agent edits then verifies checkCmd with zero subsequent edits -> autoCheck MUST reuse (counterFile untouched!).
+    // Turn 1: agent edits then verifies checkCmd with zero subsequent edits -> silently claimed (counterFile untouched, no system spam).
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "Update value to 2",
       runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
@@ -746,17 +743,16 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(fs.existsSync(counterFile)).toBe(false);
     const state1 = getTask(repo, task.id).state;
     expect(state1.latestChecks?.allPassed).toBe(true);
+    expect(state1.latestChecks?.partial).toBeUndefined();
     expect(state1.latestChecks?.results[0]?.reusedFromRun).toBe(true);
-    const sysMsg1 = state1.messages.at(-1);
-    expect(sysMsg1?.role).toBe("system");
-    expect(sysMsg1?.text).toContain("复用本轮验证");
+    expect(state1.messages.at(-1)?.role).toBe("assistant");
 
-    // Verify handoff.md was refreshed AFTER autoCheck (not stale, includes latest check message).
+    // Verify handoff.md was refreshed AFTER passive claim (not stale).
     const handoff1 = fs.readFileSync(taskHandoffPath(repo, task.id), "utf8");
     expect(handoff1).toContain("Latest checks: all passed");
     expect(handoff1).not.toContain("Latest checks (stale)");
 
-    // Turn 2: agent runs checkCmd then edits app.ts AFTERWARD -> codeTreeHash changed -> autoCheck MUST NOT reuse and MUST execute!
+    // Turn 2: agent runs checkCmd then edits app.ts AFTERWARD -> codeTreeHash changed -> MUST NOT claim AND MUST NOT auto-execute!
     editAfterCheck = true;
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "Update value to 4",
@@ -764,29 +760,37 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     });
     await waitForIdle(executor, repo, task.id);
 
-    expect(fs.existsSync(counterFile)).toBe(true);
+    expect(fs.existsSync(counterFile)).toBe(false);
+    const inspAfterTurn2 = await inspectTaskWorktree(repo, task.id, { syncIndex: false });
+    const detailAfterTurn2 = getTask(repo, task.id, {
+      diffStats: inspAfterTurn2.diffStats,
+      currentCodeTreeHash: inspAfterTurn2.codeTreeHash,
+    });
+    expect(detailAfterTurn2.checksStale).toBe(true);
+
+    // Manual runTaskChecks executes fresh on the updated tree.
+    const manualSnap = await runTaskChecks(repo, task.id, { postSystemMessage: false });
+    expect(manualSnap.allPassed).toBe(true);
+    expect(manualSnap.results[0]?.reusedFromRun).toBeUndefined();
     expect(fs.readFileSync(counterFile, "utf8").trim().split("\n")).toHaveLength(1);
-    const state2 = getTask(repo, task.id).state;
-    expect(state2.latestChecks?.results[0]?.reusedFromRun).toBeUndefined();
   });
 
   test("runTaskChecks honors checks.failFast by short-circuiting subsequent checks after first failure", async () => {
     const repo = makeTempGitRepo();
     const secondMarker = path.join(repo, ".second-ran");
     await initProject(repo, {
-      automation: { autoCheck: false, autoHeal: false },
       checks: {
         failFast: true,
         commands: [
-          { id: "first", name: "First Check", command: "exit 1", runOnAutoCheck: true },
-          { id: "second", name: "Second Check", command: `echo ran > ${JSON.stringify(secondMarker)}`, runOnAutoCheck: true },
+          { id: "first", name: "First Check", command: "exit 1" },
+          { id: "second", name: "Second Check", command: `echo ran > ${JSON.stringify(secondMarker)}` },
         ],
       },
     });
     const task = await createTask(repo, { title: "Fail-fast test" });
     await createTaskWorktree(repo, task.id);
 
-    const snap = await runTaskChecks(repo, task.id, { onlyAutoCheck: true });
+    const snap = await runTaskChecks(repo, task.id);
     expect(snap.allPassed).toBe(false);
     expect(snap.results[0]?.outcome).toBe("failed");
     expect(snap.results[1]?.outcome).toBe("skipped");
@@ -794,7 +798,7 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(fs.existsSync(secondMarker)).toBe(false);
   });
 
-  test("pure upstream git pull skips autoCheck and autoHeal, while authored edits still trigger autoCheck", async () => {
+  test("pure upstream git pull emits no ready_to_deliver alert, while authored edits finish immediately without autoCheck or autoHeal", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-pull-autocheck-"));
     tempDirs.push(root);
     const origin = path.join(root, "origin.git");
@@ -827,7 +831,6 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
 
     const checkMarker = path.join(root, "check-ran.log");
     await initProject(repo, {
-      automation: { autoCheck: true, autoHeal: true },
       worktree: { enabled: false },
       checks: {
         commands: [
@@ -835,7 +838,6 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
             id: "test",
             name: "Tests",
             command: `echo ran >> ${JSON.stringify(checkMarker)} && exit 1`,
-            runOnAutoCheck: true,
           },
         ],
       },
@@ -865,17 +867,13 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
           capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
           done: (async () => {
             runActions.push(action);
-            if (action === "turn") {
-              if (mode === "pull") {
-                execFileSync("git", ["-C", options.cwd, "fetch", "origin"], { stdio: "ignore" });
-                execFileSync("git", ["-C", options.cwd, "merge", "--ff-only", "@{upstream}"], { stdio: "ignore" });
-                options.onReplyText("已拉取最新代码。");
-              } else {
-                fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const v = 3;\n", "utf8");
-                options.onReplyText("已修改 app.ts。");
-              }
+            if (mode === "pull") {
+              execFileSync("git", ["-C", options.cwd, "fetch", "origin"], { stdio: "ignore" });
+              execFileSync("git", ["-C", options.cwd, "merge", "--ff-only", "@{upstream}"], { stdio: "ignore" });
+              options.onReplyText("已拉取最新代码。");
             } else {
-              options.onReplyText("Heal attempted.");
+              fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const v = 3;\n", "utf8");
+              options.onReplyText("已修改 app.ts。");
             }
             return { exitCode: 0 };
           })(),
@@ -887,17 +885,20 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     };
 
     const emittedPhases: Array<string | null> = [];
+    const attentionKinds: string[] = [];
     const executor = new HubExecutor({
       initialHarnesses: makeHarnesses(),
       driverRegistry: new RunDriverRegistry([mockDriver]),
       onBroadcast: (ev) => {
         if (ev.type === "pipeline.phase") {
           emittedPhases.push((ev.phase as string | null) ?? null);
+        } else if (ev.type === "task.attention") {
+          attentionKinds.push(String(ev.kind));
         }
       },
     });
 
-    // Turn 1: pure upstream pull in place -> MUST succeed, advance HEAD, and NOT run autoCheck or autoHeal.
+    // Turn 1: pure upstream pull in place -> succeeds, advances HEAD, emits no checks and no ready_to_deliver alert.
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "拉取最新代码",
       runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
@@ -912,9 +913,10 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(fs.existsSync(checkMarker)).toBe(false);
     expect(runActions).toEqual(["turn"]);
     expect(emittedPhases).not.toContain("checks");
+    expect(attentionKinds).not.toContain("ready_to_deliver");
     expect(stateAfterPull.latestChecks).toBeNull();
 
-    // Turn 2: real authored file edit -> MUST run autoCheck (and autoHeal on failure).
+    // Turn 2: real authored file edit -> emits ready_to_deliver immediately without running post-turn autoCheck or autoHeal.
     mode = "edit";
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "把 v 改成 3",
@@ -922,12 +924,14 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     });
     await waitForIdle(executor, repo, task.id);
 
-    expect(fs.existsSync(checkMarker)).toBe(true);
-    expect(getTask(repo, task.id).state.latestChecks?.allPassed).toBe(false);
-    expect(emittedPhases).toContain("checks");
+    expect(fs.existsSync(checkMarker)).toBe(false);
+    expect(runActions).toEqual(["turn", "turn"]);
+    expect(emittedPhases).not.toContain("checks");
+    expect(attentionKinds).toContain("ready_to_deliver");
+    expect(getTask(repo, task.id).state.latestChecks).toBeNull();
   });
 
-  test("linked worktree pure fast-forward with unchanged pre-existing dirty files skips autoCheck even after WIP checkpoint", async () => {
+  test("linked worktree pure fast-forward with unchanged pre-existing dirty files emits no ready_to_deliver alert even after WIP checkpoint", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-wt-pull-autocheck-"));
     tempDirs.push(root);
     const origin = path.join(root, "origin.git");
@@ -958,14 +962,12 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
 
     const checkMarker = path.join(root, "wt-check-ran.log");
     await initProject(repo, {
-      automation: { autoCheck: true, autoHeal: true },
       checks: {
         commands: [
           {
             id: "test",
             name: "Tests",
             command: `echo ran >> ${JSON.stringify(checkMarker)} && exit 1`,
-            runOnAutoCheck: true,
           },
         ],
       },
@@ -1004,12 +1006,15 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     };
 
     const emittedPhases: Array<string | null> = [];
+    const attentionKinds: string[] = [];
     const executor = new HubExecutor({
       initialHarnesses: makeHarnesses(),
       driverRegistry: new RunDriverRegistry([mockDriver]),
       onBroadcast: (ev) => {
         if (ev.type === "pipeline.phase") {
           emittedPhases.push((ev.phase as string | null) ?? null);
+        } else if (ev.type === "task.attention") {
+          attentionKinds.push(String(ev.kind));
         }
       },
     });
@@ -1027,6 +1032,7 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
     expect(fs.readFileSync(path.join(wt.path!, "app.ts"), "utf8")).toBe("export const v = 2;\n");
     expect(fs.existsSync(checkMarker)).toBe(false);
     expect(emittedPhases).not.toContain("checks");
+    expect(attentionKinds).not.toContain("ready_to_deliver");
     expect(state.latestChecks).toBeNull();
   });
 
@@ -1211,7 +1217,7 @@ describe("Platform autoCheck: prompt contract, codeTreeHash-verified reuse, fail
 
     const bundle = await collectDiagnostics({ root: repo, harnesses: [] });
     const projEntry = bundle.hub.projects.find((p) => p.id === "cli-root");
-    expect(projEntry?.legacyConfigFields).toEqual(["routing", "automation.autoReview"]);
+    expect(projEntry?.legacyConfigFields).toEqual(["routing", "automation", "automation.autoReview"]);
   });
 
   test("buildTieredDiffForPrompt enforces maxBytes on a 2,000-hunk file without starving a small second file", () => {

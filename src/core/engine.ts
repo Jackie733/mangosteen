@@ -128,6 +128,7 @@ export {
   buildFallbackDeliveryText,
   composePrBody,
   matchesCheckPathPatterns,
+  claimVerifiedTaskChecks,
   runTaskChecks,
   mergeTaskToMain,
   commitTaskAttachedBranch,

@@ -63,12 +63,11 @@ describe("runTaskChecks matchPaths & global queue + worktree overlap radar", () 
     await updateProjectConfig(repoDir, {
       checks: {
         commands: [
-          { id: "fast", name: "Fast", command: "echo fast-ok", runOnAutoCheck: true },
+          { id: "fast", name: "Fast", command: "echo fast-ok" },
           {
             id: "ui",
             name: "UI E2E",
             command: "echo ui-ok",
-            runOnAutoCheck: true,
             matchPaths: ["src/web/**"],
           },
         ],
@@ -114,7 +113,6 @@ describe("runTaskChecks matchPaths & global queue + worktree overlap radar", () 
             id: "slow",
             name: "Slow",
             command: "sleep 0.15 && echo done",
-            runOnAutoCheck: true,
           },
         ],
       },

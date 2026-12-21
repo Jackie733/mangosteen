@@ -15,11 +15,12 @@ import {
   resolveBaseBranchTipAsync,
   resolveTaskCodeRoot,
   resolveWorkspaceKind,
+  runTaskChecks,
   taskHandoffPath,
   taskRunsDir,
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
-import { atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
+import { atomicWriteFile, atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
 import {
   captureGitSyncBaseline,
   hasMergeCommitsBetween,
@@ -29,7 +30,6 @@ import {
 } from "../core/git.ts";
 import { resolveEffectiveOutputLanguage } from "../core/language.ts";
 import {
-  DEFAULT_PROJECT_AUTOMATION,
   MAX_HANDOFF_BYTES,
   type AgentAction,
   type AttachmentMeta,
@@ -43,6 +43,7 @@ import {
   type RunContextSnapshot,
   type RunHandoffMode,
   type RunTraceEvent,
+  type TaskChecksSnapshot,
   type TaskInteractionMode,
 } from "../core/types.ts";
 import {
@@ -63,6 +64,7 @@ import { SessionCoordinator } from "./executor/session_coordinator.ts";
 import { TurnDispatcher } from "./executor/turn_queue.ts";
 import {
   IDLE_WORKTREE_SWEEP_MS,
+  makeTaskKey,
   type DispatchTurnInput,
   type DispatchTurnResult,
   type HubExecutorOptions,
@@ -285,6 +287,70 @@ export class HubExecutor {
     return this.supervisor.withExclusiveTaskLock(root, taskId, busyMessage, fn);
   }
 
+  /**
+   * Runs project checks manually (from Delivery Bar / Dialog / Checks Tab / API) under the
+   * exclusive task lock with live `checks` pipeline phase broadcasting and cancellation support.
+   */
+  async runManualTaskChecks(
+    root: string,
+    taskId: string,
+    opts: {
+      checkIds?: string[];
+      postSystemMessage?: boolean;
+      forceFresh?: boolean;
+    } = {},
+  ): Promise<TaskChecksSnapshot> {
+    const base = canonicalRoot(root);
+    const taskKey = makeTaskKey(base, taskId);
+    const phaseRunId = `chk-${Date.now().toString(36)}`;
+    return this.supervisor.withExclusiveTaskLock(
+      base,
+      taskId,
+      "当前任务正在运行，请等待当前运行结束后再执行检查",
+      async () => {
+        const controller = this.supervisor.beginPipelineCancellationScope(taskKey);
+        this.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks");
+        try {
+          const snapshot = await runTaskChecks(base, taskId, {
+            checkIds: opts.checkIds,
+            postSystemMessage: opts.postSystemMessage === true,
+            forceFresh: opts.forceFresh === true,
+            signal: controller.signal,
+            onCheckStart: (info) => this.supervisor.setPipelinePhase(base, taskId, phaseRunId, "checks", info.name),
+          });
+          try {
+            const latestState = readTaskState(base, taskId);
+            const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+            atomicWriteFile(
+              taskHandoffPath(base, taskId),
+              buildLivingHandoffMarkdown({
+                projectRoot: base,
+                task: latestState,
+                workspace: insp
+                  ? {
+                      branch: insp.branch,
+                      baseBranch: latestState.worktree.baseBranch,
+                      diffStats: insp.diffStats,
+                      changedFiles: insp.changedFiles,
+                      codeTreeHash: insp.codeTreeHash,
+                      behindCommits: insp.behindCommits,
+                      currentBaseBranchHead: insp.currentBaseBranchHead,
+                    }
+                  : undefined,
+              }),
+            );
+          } catch {
+            // Best-effort handoff refresh after manual checks.
+          }
+          return snapshot;
+        } finally {
+          this.supervisor.endPipelineCancellationScope(taskKey, controller);
+          this.supervisor.clearPipelinePhase(base, taskId, phaseRunId);
+        }
+      },
+    );
+  }
+
   getLiveRunCount(): number {
     return this.supervisor.getLiveRunCount();
   }
@@ -421,7 +487,6 @@ export class HubExecutor {
       externalCodeChanges,
       upstreamDrift,
       outputLanguage,
-      automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
       checks: projectMeta.checks,
     });
 
@@ -737,7 +802,6 @@ export class HubExecutor {
         attachments: opts.attachments,
         skillName: opts.skillName,
         outputLanguage,
-        automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
         checks: projectMeta.checks,
         excludeMessageId: opts.userMessageId,
       });
@@ -759,7 +823,6 @@ export class HubExecutor {
             attachments: opts.attachments,
             skillName: opts.skillName,
             outputLanguage,
-            automation: projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION,
             checks: projectMeta.checks,
             excludeMessageId: opts.userMessageId,
           });
@@ -849,11 +912,7 @@ export class HubExecutor {
         })
       : undefined;
 
-    const effectiveAutomation = projectMeta.automation ?? DEFAULT_PROJECT_AUTOMATION;
-    const autoCheckCommands =
-      !isGeneral && effectiveAutomation.autoCheck
-        ? (projectMeta.checks?.commands ?? []).filter((c) => c.runOnAutoCheck !== false)
-        : [];
+    const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
 
     const launched = await this.supervisor.launchRun({
       base,
@@ -889,7 +948,7 @@ export class HubExecutor {
             worktreeBaseRef: task.worktree.baseRef,
           }
         : {}),
-      autoCheckCommands,
+      trackedCheckCommands,
     });
 
     this.pipeline.attach({

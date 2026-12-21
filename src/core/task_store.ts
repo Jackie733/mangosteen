@@ -245,7 +245,13 @@ export function toTaskIndexEntry(
     hasPlan,
     messageCount: state.messages.length,
     queuedCount: state.queuedTurns.length,
-    checksAllPassed: state.latestChecks ? state.latestChecks.allPassed : null,
+    checksAllPassed: state.latestChecks
+      ? state.latestChecks.allPassed
+        ? state.latestChecks.partial
+          ? null
+          : true
+        : false
+      : null,
     reviewVerdict: state.latestReview ? state.latestReview.verdict : null,
     hasDelivery: Boolean(state.delivery),
     attentionReason: state.attentionReason ?? null,
