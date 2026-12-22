@@ -119,6 +119,22 @@ function revealActiveMenuItem(viewport: HTMLElement | null, item: HTMLElement | 
   }
 }
 
+export function shouldFocusCreatedTask(input: {
+  stayNewAfterCreate?: boolean;
+  initialProjectId: string | null;
+  initialSelectionVersion: number;
+  currentProjectId: string | null;
+  currentSelectedTaskId: string | null;
+  currentSelectionVersion: number;
+}): boolean {
+  if (input.stayNewAfterCreate) return false;
+  return (
+    input.currentSelectionVersion === input.initialSelectionVersion &&
+    input.currentSelectedTaskId === null &&
+    (input.currentProjectId ?? null) === (input.initialProjectId ?? null)
+  );
+}
+
 interface SlashEntry {
   kind: "command" | "skill";
   id: string;
@@ -233,7 +249,25 @@ export function Composer({
   const branchSelectionError = effectiveBranchState.error;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingCounts, setSubmittingCounts] = useState<Record<string, number>>({});
+  const submittingCountsRef = useRef<Record<string, number>>({});
+  const submitting = (submittingCounts[draftKey] ?? 0) > 0;
+  const beginSubmit = (key: string): boolean => {
+    if ((submittingCountsRef.current[key] ?? 0) > 0) return false;
+    submittingCountsRef.current = { ...submittingCountsRef.current, [key]: 1 };
+    setSubmittingCounts(submittingCountsRef.current);
+    return true;
+  };
+  const endSubmit = (key: string) => {
+    const current = submittingCountsRef.current[key] ?? 0;
+    if (current <= 1) {
+      const { [key]: _, ...rest } = submittingCountsRef.current;
+      submittingCountsRef.current = rest;
+    } else {
+      submittingCountsRef.current = { ...submittingCountsRef.current, [key]: current - 1 };
+    }
+    setSubmittingCounts(submittingCountsRef.current);
+  };
   const [reopening, setReopening] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
@@ -452,6 +486,7 @@ export function Composer({
     const sentMentions = [...draft.mentions];
     const sentSkillName = draft.skillName;
     const sentRunnerOverride = draft.runnerOverride;
+    const sentBranchSelection = draft.branchSelection;
     const clearSnapshot: ClearAfterSendSnapshot = {
       text: draft.text,
       attachmentIds: stagedAttachments.map((a) => a.id),
@@ -473,7 +508,7 @@ export function Composer({
     const queuedTempId = `opt-q-${sentAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const optimisticStore = useOptimisticStore.getState();
 
-    setSubmitting(true);
+    if (!beginSubmit(draftKey)) return;
     setSlashQuery(null);
     setMentionQuery(null);
     // Immediately clear composer input (< 16ms) before awaiting network; restore losslessly on error.
@@ -482,6 +517,7 @@ export function Composer({
     try {
       const stagedAttachmentIds = stagedAttachments.map((a) => a.id);
       if (!taskId) {
+        const { taskSelectionVersion: initialSelectionVersion } = useUiStore.getState();
         const branchMode = isGeneral
           ? "main_dir"
           : (effectiveBranchSelection?.branchMode ?? (draft.useWorktree ? "spawn" : "main_dir"));
@@ -530,9 +566,19 @@ export function Composer({
         if (!opts.stayNewAfterCreate) {
           optimisticStore.removeMessage(projectId, null, tempId);
         }
-        // The blank-canvas draft is reused by later new tasks: drop its one-off override so
-        // they follow the project's latest remembered model instead of this task's stale pick.
-        patchDraft(draftKey, { runnerOverride: null, branchSelection: null });
+        // The blank-canvas draft is reused by later new tasks: drop this task's one-off overrides
+        // only if the user has not already picked new ones while creation was in flight.
+        const latestDraft = useDraftStore.getState().getDraft(draftKey);
+        const draftResetPatch: Partial<typeof latestDraft> = {};
+        if (latestDraft.runnerOverride === sentRunnerOverride) {
+          draftResetPatch.runnerOverride = null;
+        }
+        if (latestDraft.branchSelection === sentBranchSelection) {
+          draftResetPatch.branchSelection = null;
+        }
+        if (Object.keys(draftResetPatch).length > 0) {
+          patchDraft(draftKey, draftResetPatch);
+        }
         const dispatched = res.dispatch;
         const matchedActiveRun = dispatched?.runId
           ? (useStreamStore.getState().activeRuns[dispatched.runId] ?? null)
@@ -549,8 +595,17 @@ export function Composer({
           void queryClient.invalidateQueries({ queryKey: qk.worktreeOverlaps(projectId) });
           void queryClient.invalidateQueries({ queryKey: qk.projectBranches(projectId) });
         }
+        const selection = useUiStore.getState();
+        const shouldAutoSelect = shouldFocusCreatedTask({
+          stayNewAfterCreate: opts.stayNewAfterCreate,
+          initialProjectId: projectId,
+          initialSelectionVersion,
+          currentProjectId: selection.activeProjectId,
+          currentSelectedTaskId: selection.selectedTaskId,
+          currentSelectionVersion: selection.taskSelectionVersion,
+        });
         if (
-          !opts.stayNewAfterCreate &&
+          shouldAutoSelect &&
           planIntent &&
           dispatched?.kind === "dispatched" &&
           dispatched.runId
@@ -564,9 +619,21 @@ export function Composer({
           });
         }
         if (opts.stayNewAfterCreate) {
-          showToast(`已在后台启动：${res.detail.state.title}`, "success");
-        } else {
+          showToast(`已在后台启动：${res.detail.state.title}`, "success", {
+            action: {
+              label: "查看",
+              onClick: () => selectTask(res.detail.state.id, projectId),
+            },
+          });
+        } else if (shouldAutoSelect) {
           selectTask(res.detail.state.id, projectId);
+        } else {
+          showToast(`已创建并启动新会话：${res.detail.state.title}`, "success", {
+            action: {
+              label: "查看",
+              onClick: () => selectTask(res.detail.state.id, projectId),
+            },
+          });
         }
       } else {
         const dispatchMode = opts.dispatch ?? (isBusy ? "queue" : "send");
@@ -668,7 +735,7 @@ export function Composer({
       restoreAfterSendFailure(draftKey, rollbackSnapshot);
       showToast(err instanceof Error ? err.message : "发送失败", "error");
     } finally {
-      setSubmitting(false);
+      endSubmit(draftKey);
     }
   };
 
@@ -678,6 +745,7 @@ export function Composer({
     const tempId = `opt-${sentAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const baselineLastMessageId = taskMessages[taskMessages.length - 1]?.id ?? null;
     const optimisticStore = useOptimisticStore.getState();
+    if (!beginSubmit(draftKey)) return;
     optimisticStore.addMessage({
       tempId,
       projectId,
@@ -688,7 +756,6 @@ export function Composer({
       mode: "auto",
       baselineLastMessageId,
     });
-    setSubmitting(true);
     try {
       const res = await api.dispatchTurn(
         taskId,
@@ -713,7 +780,7 @@ export function Composer({
       optimisticStore.removeMessage(projectId, taskId, tempId);
       showToast(err instanceof Error ? err.message : "发送回答失败", "error");
     } finally {
-      setSubmitting(false);
+      endSubmit(draftKey);
     }
   };
 

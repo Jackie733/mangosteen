@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { TaskDetail, TaskMessage } from "../../src/core/types.ts";
+import { shouldFocusCreatedTask } from "../../src/web/components/mangosteen/Composer.tsx";
 import { mergeFeedItems } from "../../src/web/components/mangosteen/MessageFeed.tsx";
 import { advanceSmoothCursor } from "../../src/web/hooks/useSmoothedStreamText.ts";
 import { applyAuthoritativeTaskDetail, qk, queryClient } from "../../src/web/queries.ts";
@@ -237,5 +238,67 @@ describe("Phase 1 & Phase 4 frontend state invariants", () => {
 
     // Non-prefix reset jumps straight to target
     expect(advanceSmoothCursor("old text", "completely different")).toBe("completely different");
+  });
+
+  test("shouldFocusCreatedTask only auto-selects when the user stayed on the same new-task canvas", () => {
+    // Still on the same new-task canvas with unchanged selection version -> focus created task
+    expect(
+      shouldFocusCreatedTask({
+        stayNewAfterCreate: false,
+        initialProjectId: "proj-1",
+        initialSelectionVersion: 3,
+        currentProjectId: "proj-1",
+        currentSelectedTaskId: null,
+        currentSelectionVersion: 3,
+      }),
+    ).toBe(true);
+
+    // Explicit background create (Cmd/Ctrl+Alt+Enter) -> stay put
+    expect(
+      shouldFocusCreatedTask({
+        stayNewAfterCreate: true,
+        initialProjectId: "proj-1",
+        initialSelectionVersion: 3,
+        currentProjectId: "proj-1",
+        currentSelectedTaskId: null,
+        currentSelectionVersion: 3,
+      }),
+    ).toBe(false);
+
+    // Switched to an existing conversation while createTask was in flight -> must NOT yank back
+    expect(
+      shouldFocusCreatedTask({
+        stayNewAfterCreate: false,
+        initialProjectId: "proj-1",
+        initialSelectionVersion: 3,
+        currentProjectId: "proj-1",
+        currentSelectedTaskId: "task-existing",
+        currentSelectionVersion: 4,
+      }),
+    ).toBe(false);
+
+    // Switched to another project's new-task canvas -> must NOT yank back
+    expect(
+      shouldFocusCreatedTask({
+        stayNewAfterCreate: false,
+        initialProjectId: "proj-1",
+        initialSelectionVersion: 3,
+        currentProjectId: "proj-2",
+        currentSelectedTaskId: null,
+        currentSelectionVersion: 4,
+      }),
+    ).toBe(false);
+
+    // Switched away and later returned to the new-task canvas -> selection version bumped, must NOT yank
+    expect(
+      shouldFocusCreatedTask({
+        stayNewAfterCreate: false,
+        initialProjectId: "proj-1",
+        initialSelectionVersion: 3,
+        currentProjectId: "proj-1",
+        currentSelectedTaskId: null,
+        currentSelectionVersion: 5,
+      }),
+    ).toBe(false);
   });
 });

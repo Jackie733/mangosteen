@@ -102,6 +102,42 @@ const COMMAND_APPROVAL_METHODS = new Set([
 ]);
 const FILE_CHANGE_APPROVAL_METHODS = new Set(["item/fileChange/requestApproval", "applyPatchApproval"]);
 
+const CODEX_BACKEND_CONNECT_STDERR_RE =
+  /Connection failed:\s*error sending request|error sending request for url \(https:\/\/(?:chatgpt\.com|api\.openai\.com)\//i;
+const CODEX_WORKSPACE_ROUTING_ERR_RE = /workspace routing discovery failed/i;
+const CODEX_CONNECTION_ERR_RE =
+  /Connection failed:\s*error sending request|error sending request for url \(https:\/\/(?:chatgpt\.com|api\.openai\.com)\//i;
+
+export function formatCodexTurnError(
+  rawMessage: string,
+  opts: {
+    additionalDetails?: string | null;
+    sawBackendConnectionError?: boolean;
+  } = {},
+): string {
+  let base = sanitizeOutput(rawMessage, 1200).text.trim() || "Codex turn failed";
+  const details =
+    typeof opts.additionalDetails === "string"
+      ? sanitizeOutput(opts.additionalDetails, 300).text.trim()
+      : "";
+  if (details && !base.toLowerCase().includes(details.toLowerCase())) {
+    base = `${base}: ${details}`;
+  }
+  if (CODEX_WORKSPACE_ROUTING_ERR_RE.test(base)) {
+    const hint = opts.sawBackendConnectionError
+      ? "Codex 无法连接后端服务 chatgpt.com，通常为当前网络或代理出口节点异常所致，请检查代理节点连通性或稍后重试"
+      : "Codex 后端路由发现失败，通常由网络/代理到 chatgpt.com 连通异常或上游服务短暂故障引起，请检查网络代理或稍后重试";
+    return sanitizeOutput(`${base}（${hint}）`, 1500).text;
+  }
+  if (CODEX_CONNECTION_ERR_RE.test(base)) {
+    return sanitizeOutput(
+      `${base}（Codex 无法连接 OpenAI/ChatGPT 后端服务，请检查网络或代理出口节点连通性后重试）`,
+      1500,
+    ).text;
+  }
+  return sanitizeOutput(base, 1500).text;
+}
+
 export type CodexNativeSandboxMode = "read-only" | "danger-full-access";
 export type CodexNativeApprovalPolicy =
   | "never"
@@ -444,6 +480,7 @@ interface CodexTurnBinding {
   turnActive: boolean;
   turnCompleted: boolean;
   turnIndex: number;
+  sawBackendConnectionError: boolean;
   actuallyResumedSession: boolean;
   threadUsageBaseline: RunTokenUsage | null;
   latestReportedTotal: RunTokenUsage | undefined;
@@ -480,6 +517,7 @@ function createCodexTurnBinding(options: CodexAppServerOptions): CodexTurnBindin
     turnActive: false,
     turnCompleted: false,
     turnIndex: 0,
+    sawBackendConnectionError: false,
     actuallyResumedSession: false,
     threadUsageBaseline: null,
     latestReportedTotal: undefined,
@@ -1528,6 +1566,20 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
   };
 
   const utf8Decoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
+  let stderrTail = "";
+  const onStderrData = (buf: Buffer) => {
+    if (!currentTurn || currentTurn.sawBackendConnectionError) return;
+    const chunk = stderrDecoder.write(buf);
+    if (!chunk) return;
+    const combined = stderrTail + chunk;
+    if (CODEX_BACKEND_CONNECT_STDERR_RE.test(combined)) {
+      currentTurn.sawBackendConnectionError = true;
+      stderrTail = "";
+      return;
+    }
+    stderrTail = combined.length > 512 ? combined.slice(-512) : combined;
+  };
   const onStdoutData = (buf: Buffer) => {
     if (buf.length > 0) currentTurn?.options.onActivity?.();
     const chunk = utf8Decoder.write(buf);
@@ -1604,7 +1656,9 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     tainted = true;
     rejectAllPending(new Error("codex app-server disposed"));
     currentTurn = null;
+    stderrTail = "";
     child.stdout?.off("data", onStdoutData);
+    child.stderr?.off("data", onStderrData);
     child.off("close", onExitOrClose);
     child.off("error", onChildError);
     try {
@@ -1621,8 +1675,10 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     if (currentTurn !== null) {
       throw new Error("codex app-server connection already has an active turn");
     }
+    stderrTail = "";
     const turn = createCodexTurnBinding(options);
     currentTurn = turn;
+    child.stderr?.on("data", onStderrData);
 
     const runProtocol = async (): Promise<{
       exitCode: number;
@@ -1856,10 +1912,14 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             completedTurn.error && typeof completedTurn.error === "object"
               ? (completedTurn.error as Record<string, unknown>)
               : null;
-          const errMsg = sanitizeOutput(
+          const errMsg = formatCodexTurnError(
             typeof errObj?.message === "string" ? errObj.message : "Codex turn failed",
-            1500,
-          ).text;
+            {
+              additionalDetails:
+                typeof errObj?.additionalDetails === "string" ? errObj.additionalDetails : undefined,
+              sawBackendConnectionError: turn.sawBackendConnectionError,
+            },
+          );
           options.onTraceEvent?.({ type: "run.error", message: errMsg });
           options.onDisplayText?.(`❌ ${errMsg}\n`);
           return {
@@ -1890,7 +1950,9 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       } catch (err) {
         tainted = true;
         turn.runFinished = true;
-        const errMsg = sanitizeOutput(err instanceof Error ? err.message : String(err), 1500).text;
+        const errMsg = formatCodexTurnError(err instanceof Error ? err.message : String(err), {
+          sawBackendConnectionError: turn.sawBackendConnectionError,
+        });
         if (!turn.cancelled) {
           options.onTraceEvent?.({ type: "run.error", message: errMsg });
           options.onDisplayText?.(`❌ ${errMsg}\n`);
@@ -1904,6 +1966,9 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
           reusable: false,
         };
+      } finally {
+        child.stderr?.off("data", onStderrData);
+        stderrTail = "";
       }
     };
 

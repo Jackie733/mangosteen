@@ -1,6 +1,8 @@
 import { describe, expect } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { Page } from "puppeteer-core";
-import { initProject } from "../../src/core/engine.ts";
+import { appendTaskMessage, createTask, initProject } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
@@ -470,6 +472,156 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
 
       expect(pageErrors).toEqual([]);
     } finally {
+      await browser.close();
+    }
+  }, 45_000);
+
+  runTest("does not yank the user back to a newly created task when they switched to another task while creation was in flight", async () => {
+    const repoRoot = makeTempGitRepo();
+    const gateFile = path.join(repoRoot, ".create-gate");
+    await initProject(repoRoot, {
+      name: "SwitchDuringCreateDemo",
+      automation: { autoCheck: false, autoHeal: false },
+      worktree: {
+        enabled: true,
+        setupScript: `while [ ! -f ${JSON.stringify(gateFile)} ]; do sleep 0.05; done`,
+      },
+    });
+
+    const existingTask = await createTask(repoRoot, {
+      title: "已有会话 A",
+      worktree: { enabled: false, branchMode: "main_dir", branchOwned: false },
+    });
+    await appendTaskMessage(repoRoot, existingTask.id, {
+      role: "user",
+      text: "已有会话 A 的历史消息",
+    });
+    await appendTaskMessage(repoRoot, existingTask.id, {
+      role: "assistant",
+      text: "已有会话 A 的历史回复",
+    });
+
+    const newTaskReply = "新会话 B 已启动并完成输出。";
+    const mockDriver: HarnessRunDriver = {
+      id: "acp",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-acp", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          options.onPhase?.("awaiting_first_token");
+          await Bun.sleep(40);
+          options.onDelta("text", newTaskReply);
+          options.onReplyText(newTaskReply);
+          return { exitCode: 0, sessionId: "sess-bg-create", reusable: true };
+        })();
+        return {
+          driverId: "acp",
+          capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: false, mode: "cancel_and_continue" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 840 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="new-task-canvas"]');
+      await page.waitForSelector(`[data-testid="sidebar-task-${existingTask.id}"]`);
+
+      // 1. Submit a new conversation on the blank canvas; POST /api/tasks pauses inside worktree setupScript.
+      await page.type('[data-testid="composer-input"]', "后台创建的新会话 B");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      // Confirm optimistic creating state appeared while createTask is in flight.
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("正在准备隔离工作区"),
+        { timeout: 5_000 },
+      );
+
+      // 2. Immediately switch to existing task A while the new task is still being created.
+      await page.click(`[data-testid="sidebar-task-${existingTask.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("已有会话 A 的历史回复"),
+        { timeout: 5_000 },
+      );
+
+      // Verify Composer on task A is NOT blocked by task B's in-flight creation submitting state.
+      await page.type('[data-testid="composer-input"]', "检查输入框可用");
+      const taskASendDisabled = await page.$eval(
+        '[data-testid="composer-send-btn"]',
+        (el) => (el as HTMLButtonElement).disabled,
+      );
+      expect(taskASendDisabled).toBe(false);
+
+      // 3. Release worktree setupScript so POST /api/tasks finishes, launches the agent, and streams output.
+      fs.writeFileSync(gateFile, "ok\n", "utf8");
+
+      // Wait until the new task appears in the sidebar AND its background toast notifies the user.
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid^="sidebar-task-"]').length >= 2 &&
+          (document.body.textContent ?? "").includes("已创建并启动新会话"),
+        { timeout: 15_000 },
+      );
+
+      // Allow any streaming deltas / run.ended invalidations to settle.
+      await Bun.sleep(400);
+
+      // 4. User MUST still be on existing task A — never yanked to the newly created task B!
+      const currentFeed = await page.$eval('[data-testid="message-feed"]', (el) => el.textContent ?? "");
+      expect(currentFeed).toContain("已有会话 A 的历史回复");
+      expect(currentFeed).not.toContain(newTaskReply);
+      expect(page.url()).toContain(`task=${existingTask.id}`);
+
+      // 5. Navigating to the newly created task via the sidebar shows its streamed output cleanly.
+      const newTaskTestId = await page.evaluate((existingId) => {
+        const nodes = Array.from(document.querySelectorAll('[data-testid^="sidebar-task-"]'));
+        const other = nodes.find((n) => n.getAttribute("data-testid") !== `sidebar-task-${existingId}`);
+        return other?.getAttribute("data-testid") ?? null;
+      }, existingTask.id);
+      expect(newTaskTestId).not.toBeNull();
+      await page.click(`[data-testid="${newTaskTestId}"]`);
+      await page.waitForFunction(
+        (expected) => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes(expected),
+        { timeout: 10_000 },
+        newTaskReply,
+      );
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      fs.rmSync(gateFile, { force: true });
       await browser.close();
     }
   }, 45_000);
