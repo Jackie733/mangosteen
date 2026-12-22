@@ -556,9 +556,14 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click('[data-testid="composer-send-btn"]');
       await page.waitForSelector('[data-testid="live-run-stream"]');
       const emit = await stream.promise;
-      emit("Initial streamed text");
+      // Under Strategy A, sending a turn anchors it to the top of the viewport.
+      // Stream enough initial content to overflow one screen, then explicitly jump to the bottom
+      // to enter live bottom-following before verifying wheel-up pause and bottom resume.
+      emit("Initial streamed text.\n\n".repeat(28) + "Initial overflow marker");
       await page.waitForFunction(() =>
-        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("Initial streamed text"));
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("Initial overflow marker"));
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      await page.click('[data-testid="scroll-to-bottom-btn"]');
       await waitForFeedBottom(page);
 
       const { x, y } = await page.$eval(FEED_VIEWPORT, (el: Element) => {
@@ -570,7 +575,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.waitForFunction((selector: string) => {
         const viewport = document.querySelector<HTMLElement>(selector)!;
         const distance = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
-        return distance >= 39 && distance <= 41;
+        return distance >= 38 && distance <= 43;
       }, { timeout: 2000 }, FEED_VIEWPORT);
       const readingTop = await readFeedScrollTop(page);
       expect(await page.$('[data-testid="scroll-to-bottom-btn"]')).toBeNull();
@@ -690,21 +695,19 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.waitForFunction(() =>
         document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("STREAM-COMPLETION-TAIL-MARKER"),
       );
-      await waitForFeedBottom(page);
-
-      // Scroll up via wheel so the user is actively reading ANCHOR-PARAGRAPH-MARKER well above the bottom.
-      const { x, y } = await page.$eval(FEED_VIEWPORT, (el: Element) => {
-        const rect = el.getBoundingClientRect();
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-      });
-      await page.mouse.move(x, y);
-      await page.mouse.wheel({ deltaY: -650 });
+      // Strategy A keeps the viewport pinned at the top of the new turn while the long reply overflows below,
+      // leaving ANCHOR-PARAGRAPH-MARKER in view well above the bottom.
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
       await page.waitForFunction(
         (selector: string) => {
           const vp = document.querySelector<HTMLElement>(selector)!;
-          return vp.scrollHeight - vp.scrollTop - vp.clientHeight > 250;
+          const users = Array.from(vp.querySelectorAll<HTMLElement>('[data-testid^="msg-user-"]'));
+          const lastUser = users[users.length - 1];
+          if (!lastUser) return false;
+          const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+          return Math.abs(offsetFromTop - 24) <= 2 && vp.scrollHeight - vp.scrollTop - vp.clientHeight > 250;
         },
-        { timeout: 3000 },
+        { timeout: 5000 },
         FEED_VIEWPORT,
       );
 
@@ -955,6 +958,21 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       expect(promptsSeen).toHaveLength(0);
 
       // Click "让主程修复" on the conversation card -> dispatches fix prompt to lead agent, which fixes hello.ts (and finishes without autoCheck).
+      // Wait for the turn-top smooth scroll triggered by `/check` to settle so the button is stationary before clicking.
+      await page.waitForFunction(
+        () => {
+          const vp = document.querySelector<HTMLElement>(
+            '[data-testid="message-feed"] [data-slot="scroll-area-viewport"]',
+          );
+          const users = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="msg-user-"]'));
+          const lastUser = users[users.length - 1];
+          const btn = document.querySelector<HTMLElement>('[data-testid="message-checks-ask-fix-btn"]');
+          if (!vp || !lastUser || !btn) return false;
+          const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+          return Math.abs(offsetFromTop - 24) <= 2;
+        },
+        { timeout: 5_000 },
+      );
       await page.click('[data-testid="message-checks-ask-fix-btn"]');
       await page.waitForFunction(
         () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("已修复失败的检查项"),
@@ -1945,4 +1963,216 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await browser.close();
     }
   }, 60_000);
+
+  runTest("anchors newly sent turns to the top of the viewport with a shrinking bottom spacer and clears spacer on task switch", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const taskA = await seedLongConversation(repoRoot, "Top-anchor task", "ANCHOR-HIST");
+    const taskB = await seedLongConversation(repoRoot, "Other task", "OTHER-HIST", 12);
+
+    const turn1Stream = Promise.withResolvers<(text: string) => void>();
+    const turn1Finish = Promise.withResolvers<void>();
+    const turn2Stream = Promise.withResolvers<(text: string) => void>();
+    const turn2Finish = Promise.withResolvers<void>();
+    let turnCounter = 0;
+
+    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
+    const mockDriver: HarnessRunDriver = {
+      id: "headless_cli",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => capabilities,
+      attach: (_child, options) => {
+        const myTurn = ++turnCounter;
+        if (myTurn === 1) {
+          turn1Stream.resolve((text) => options.onDelta("text", text));
+          return {
+            driverId: "headless_cli",
+            capabilities,
+            done: turn1Finish.promise.then(() => {
+              options.onReplyText("第一轮长输出完成。");
+              return { exitCode: 0 };
+            }),
+            cancel: turn1Finish.resolve,
+            steer: async () => ({ accepted: true, mode: "native_mid_turn" }),
+            flush: () => {},
+            readReplyTail: () => "",
+          };
+        }
+        turn2Stream.resolve((text) => options.onDelta("text", text));
+        return {
+          driverId: "headless_cli",
+          capabilities,
+          done: turn2Finish.promise.then(() => {
+            options.onReplyText("简短回答，不足一屏。");
+            return { exitCode: 0 };
+          }),
+          cancel: turn2Finish.resolve,
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) }),
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      await page.setViewport({ width: 1360, height: 860 });
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      // Opening a historical task starts at the bottom with zero spacer.
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForSelector(FEED_VIEWPORT);
+      await waitForFeedBottom(page);
+      const initialSpacer = await page.$eval('[data-testid="feed-turn-spacer"]', (el: Element) => el.getBoundingClientRect().height);
+      expect(initialSpacer).toBe(0);
+
+      // Turn 1: send a prompt on the long conversation -> user bubble moves to top of viewport with dynamic spacer.
+      await page.type('[data-testid="composer-input"]', "请展示顶部锚定与留白收缩效果");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="live-run-stream"]');
+
+      await page.waitForFunction(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]');
+        const users = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="msg-user-"]'));
+        const lastUser = users[users.length - 1];
+        if (!vp || !lastUser) return false;
+        const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+        return Math.abs(offsetFromTop - 24) <= 1.5;
+      }, { timeout: 5_000 });
+
+      const afterSendState = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        return {
+          scrollTop: vp.scrollTop,
+          spacerHeight: spacer.getBoundingClientRect().height,
+          hasJumpBtn: Boolean(document.querySelector('[data-testid="scroll-to-bottom-btn"]')),
+        };
+      });
+      expect(afterSendState.spacerHeight).toBeGreaterThan(200);
+      expect(afterSendState.hasJumpBtn).toBe(false);
+
+      // Stream a short chunk -> spacer shrinks while scrollTop remains steady at the turn top.
+      const emit1 = await turn1Stream.promise;
+      emit1("第一段较短的流式输出。\n\n第二段较短的流式输出。");
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("第二段较短的流式输出"),
+      );
+      await page.waitForFunction((prevSpacer: number) => {
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]');
+        return Boolean(spacer && spacer.getBoundingClientRect().height < prevSpacer - 20);
+      }, { timeout: 3_000 }, afterSendState.spacerHeight);
+
+      const midStreamState = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        return {
+          scrollTop: vp.scrollTop,
+          spacerHeight: spacer.getBoundingClientRect().height,
+          hasJumpBtn: Boolean(document.querySelector('[data-testid="scroll-to-bottom-btn"]')),
+        };
+      });
+      expect(Math.abs(midStreamState.scrollTop - afterSendState.scrollTop)).toBeLessThanOrEqual(2);
+      expect(midStreamState.spacerHeight).toBeGreaterThan(0);
+      expect(midStreamState.hasJumpBtn).toBe(false);
+
+      // Stream beyond one viewport height -> spacer drops to 0, viewport stays pinned at turn top, jump button appears.
+      emit1("\n\n" + "超出单屏高度的长篇分析段落内容，用于验证策略A保持在提问顶部不动。\n\n".repeat(26) + "LONG-OVERFLOW-END");
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("LONG-OVERFLOW-END"),
+      );
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+
+      const overflowState = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        return {
+          scrollTop: vp.scrollTop,
+          spacerHeight: spacer.getBoundingClientRect().height,
+          distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight,
+        };
+      });
+      expect(overflowState.spacerHeight).toBe(0);
+      expect(overflowState.distance).toBeGreaterThan(200);
+      expect(Math.abs(overflowState.scrollTop - afterSendState.scrollTop)).toBeLessThanOrEqual(2);
+
+      turn1Finish.resolve();
+      await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true });
+      await page.waitForSelector('[data-testid="composer-send-btn"]', { timeout: 10_000 });
+
+      // Turn 2: send a short turn, let it finish -> spacer remains intact on completion (no jarring jump).
+      await page.type('[data-testid="composer-input"]', "第二轮简短提问");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="live-run-stream"]');
+      const emit2 = await turn2Stream.promise;
+      emit2("简短回答，不足一屏。");
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("简短回答，不足一屏。"),
+      );
+      await page.waitForFunction(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]');
+        const users = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="msg-user-"]'));
+        const lastUser = users[users.length - 1];
+        if (!vp || !lastUser) return false;
+        const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+        return Math.abs(offsetFromTop - 24) <= 1.5;
+      }, { timeout: 5_000 });
+
+      const beforeFinishTop = await readFeedScrollTop(page);
+      turn2Finish.resolve();
+      await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true });
+      await new Promise((r) => setTimeout(r, 150));
+
+      const afterFinishState = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        return {
+          scrollTop: vp.scrollTop,
+          spacerHeight: spacer.getBoundingClientRect().height,
+          hasJumpBtn: Boolean(document.querySelector('[data-testid="scroll-to-bottom-btn"]')),
+        };
+      });
+      expect(Math.abs(afterFinishState.scrollTop - beforeFinishTop)).toBeLessThanOrEqual(4);
+      expect(afterFinishState.spacerHeight).toBeGreaterThan(200);
+      expect(afterFinishState.hasJumpBtn).toBe(false);
+
+      // Switching away and returning to taskA clears the transient spacer and opens cleanly at the bottom.
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("OTHER-HIST"),
+        { timeout: 10_000 },
+      );
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("第二轮简短提问"),
+        { timeout: 10_000 },
+      );
+      await waitForFeedBottom(page);
+      const returnedSpacer = await page.$eval('[data-testid="feed-turn-spacer"]', (el: Element) => el.getBoundingClientRect().height);
+      expect(returnedSpacer).toBe(0);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      turn1Finish.resolve();
+      turn2Finish.resolve();
+      await browser.close();
+    }
+  }, 45_000);
 });
