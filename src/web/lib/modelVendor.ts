@@ -2,10 +2,10 @@
  * Resolve which vendor a catalog model belongs to.
  *
  * Harness discovery data is inconsistent: `agy` reports every model under
- * `google-antigravity`, `qodercn` reports no provider at all, and `opencode`
- * exposes `provider/model` ids without a separate provider field. Bare model
- * names are therefore the primary signal, followed by provider aliases (the
- * explicit field, then the id prefix), and finally the harness as fallback.
+ * `google-antigravity`, while multi-provider catalogs (such as `omp` or custom
+ * ACP agents) may expose `provider/model` ids without a separate provider field.
+ * Bare model names are therefore the primary signal, followed by provider aliases
+ * (the explicit field, then the id prefix), and finally the harness as fallback.
  */
 export type ModelVendorId =
   | "openai"
@@ -25,9 +25,7 @@ export type ModelVendorId =
   | "xai"
   | "mistral"
   | "cohere"
-  | "qoder"
   | "antigravity"
-  | "opencode"
   | "openrouter"
   | "generic";
 
@@ -55,9 +53,7 @@ export const MODEL_VENDOR_LABELS: Record<ModelVendorId, string> = {
   xai: "xAI",
   mistral: "Mistral",
   cohere: "Cohere",
-  qoder: "Qoder",
   antigravity: "Antigravity",
-  opencode: "OpenCode",
   openrouter: "OpenRouter",
   generic: "模型",
 };
@@ -128,20 +124,14 @@ const PROVIDER_ALIASES: Record<string, ModelVendorId> = {
   mistral: "mistral",
   "mistral-ai": "mistral",
   cohere: "cohere",
-  qoder: "qoder",
-  "qoder-cn": "qoder",
   antigravity: "antigravity",
   "google-antigravity": "antigravity",
-  opencode: "opencode",
-  "opencode-go": "opencode",
   openrouter: "openrouter",
 };
 
 const HARNESS_FALLBACKS: Record<string, ModelVendorId> = {
   codex: "openai",
   agy: "google",
-  qodercn: "qoder",
-  opencode: "opencode",
 };
 
 const PROVIDER_PREFIX_ALIASES: ReadonlyArray<[prefix: string, vendor: ModelVendorId]> = [
@@ -154,7 +144,6 @@ const PROVIDER_PREFIX_ALIASES: ReadonlyArray<[prefix: string, vendor: ModelVendo
   ["zai-org", "zhipu"],
   ["zhipu", "zhipu"],
   ["openrouter", "openrouter"],
-  ["opencode", "opencode"],
   ["anthropic", "anthropic"],
   ["cohere", "cohere"],
   ["nvidia", "nvidia"],
@@ -188,7 +177,7 @@ function normalizeProvider(provider: string): string {
 }
 
 /**
- * OpenCode discovery exposes ids such as `openrouter/auto` without a separate
+ * Aggregator catalogs expose ids such as `openrouter/auto` without a separate
  * provider field. Use the leading path segment as a provider signal once the
  * bare model name has failed to identify a vendor.
  */
@@ -220,21 +209,12 @@ export function resolveModelVendor(input: ModelVendorInput): ModelVendorId {
     }
   }
 
-  // QoderCN's only vendor-neutral routing models are the exact names Auto / Fast.
-  // Keep them harness/provider-scoped so `openrouter/auto` is not mistaken for Qoder.
-  if (
-    (bare === "auto" || bare === "fast") &&
-    (input.harnessId === "qodercn" || (input.provider && normalizeProvider(input.provider) === "qoder-cn"))
-  ) {
-    return "qoder";
-  }
-
   if (input.provider) {
     const vendor = resolveProviderVendor(input.provider);
     if (vendor) return vendor;
   }
 
-  // OpenCode ids carry the provider as a path prefix and omit the field itself.
+  // Some multi-provider catalogs carry the provider as a path prefix and omit the field itself.
   const prefix = modelIdProviderPrefix(input.modelId);
   if (prefix) {
     const vendor = resolveProviderVendor(prefix);

@@ -179,24 +179,6 @@ const HARNESS_ENV_RULES: Readonly<Record<HarnessId, HarnessEnvRule>> = {
     ],
     prefixes: ["AGY_", "ANTIGRAVITY_", "GEMINI_"],
   },
-  opencode: {
-    exact: [
-      "OPENAI_API_KEY",
-      "OPENAI_BASE_URL",
-      "ANTHROPIC_API_KEY",
-      "ANTHROPIC_BASE_URL",
-      "GEMINI_API_KEY",
-      "GOOGLE_API_KEY",
-      "OPENROUTER_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "XAI_API_KEY",
-      "GROQ_API_KEY",
-    ],
-    prefixes: ["OPENCODE_"],
-  },
-  qodercn: {
-    prefixes: ["QODER_", "DASHSCOPE_"],
-  },
   omp: {
     exact: [
       "OPENAI_API_KEY",

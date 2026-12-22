@@ -5,7 +5,7 @@ import { atomicWriteFile } from "../core/fs.ts";
 import type { AgentAction, HarnessId } from "../core/types.ts";
 import { clipHeadTailUtf8 } from "../core/validate.ts";
 import { resolveHubDir } from "./registry.ts";
-import type { DiscoveredModel, HarnessInfo, ModelTarget, ReasoningEffort } from "./types.ts";
+import type { HarnessInfo, ModelTarget } from "./types.ts";
 
 /** Conservative per-argv byte ceiling (Linux MAX_ARG_STRLEN=128KiB, Windows CreateProcess=32KiB). */
 export const MAX_ARGV_PROMPT_BYTES = process.platform === "win32" ? 24 * 1024 : 96 * 1024;
@@ -52,22 +52,6 @@ export const HARNESS_ISOLATION_MATRIX: Readonly<Record<HarnessId, HarnessIsolati
     envOverrides: {},
     note: "AGY runs exclusively via `agy acp`; workspace writes and shell commands are governed by Mangosteen's OS sandbox and native ACP permission policy.",
   },
-  qodercn: {
-    harness: "qodercn",
-    supported: true,
-    cliFlags: ["--setting-sources", "project,local"],
-    envOverrides: {},
-    note: "Loads project and local setting sources only, isolating unrelated user-global skills and hooks.",
-  },
-  opencode: {
-    harness: "opencode",
-    supported: true,
-    cliFlags: [],
-    envOverrides: {
-      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
-    },
-    note: "Disables external Claude Code user-global skill auto-loading via env while preserving OPENCODE_CONFIG_CONTENT tool guards.",
-  },
   codex: {
     harness: "codex",
     supported: false,
@@ -100,36 +84,6 @@ export function buildHarnessIsolationArgs(
 ): string[] {
   if (!isolateGlobalConfig) return [];
   return [...HARNESS_ISOLATION_MATRIX[harness].cliFlags];
-}
-
-export interface QoderModelSelection {
-  launchModel?: string;
-  launchEffort?: ReasoningEffort;
-}
-
-/**
- * qoder 系（qodercn）模型与思考深度选择规则，headless 与 ACP 共用。
- * `default` / `Auto` / `Fast` 等特殊选项不作为具体模型 ID 下发；`Auto` / `Fast`、
- * 锁定或不受支持的思考深度也不下发。
- */
-export function resolveQoderModelSelection(
-  model: string,
-  effort: ReasoningEffort | undefined,
-  modelInfo?: DiscoveredModel,
-): QoderModelSelection {
-  const isSpecialModel = model === "default" || model === "Auto" || model === "Fast";
-  const launchModel = model && !isSpecialModel ? model : undefined;
-  const effortAllowed =
-    Boolean(effort) &&
-    model !== "Auto" &&
-    model !== "Fast" &&
-    !modelInfo?.effortLocked &&
-    (!modelInfo?.supportedEfforts || modelInfo.supportedEfforts.length > 0) &&
-    (!modelInfo?.supportedEfforts || modelInfo.supportedEfforts.includes(effort!));
-  return {
-    ...(launchModel ? { launchModel } : {}),
-    ...(effortAllowed ? { launchEffort: effort } : {}),
-  };
 }
 
 export type TimeoutReason = "idle" | "max_duration";
@@ -187,9 +141,6 @@ export function ensureMgsShim(cliEntryPath: string): string {
   return binDir;
 }
 
-const QODER_PRINT_MODE_GUARD =
-  "Non-interactive -p print mode: NEVER run Bash/shell commands in the background (never set run_in_background=true, never trail commands with &), and NEVER end your turn waiting for a background notification (ending the turn immediately exits the CLI and kills running child processes). Execute checks synchronously and output the complete final response in this turn.";
-
 export const NON_FATAL_FORM_CANCEL_RE = /Cancelled a request for input this run cannot answer:/i;
 
 const SESSION_EXPIRED_RE =
@@ -199,56 +150,6 @@ export function isSessionExpiredError(rawLog: string, exitCode: number | null): 
   if (exitCode === 0) return false;
   const tail = rawLog.length > 4096 ? rawLog.slice(-4096) : rawLog;
   return SESSION_EXPIRED_RE.test(tail);
-}
-
-/**
- * Builds OPENCODE_CONFIG_CONTENT for headless runs.
- * Preserves websearch capability while enforcing read-only tool guards on ask/review actions.
- */
-export function buildOpencodeNonInteractiveConfig(
-  existingRaw?: string,
-  options: { readOnly?: boolean } = {},
-): string {  let baseObj: Record<string, unknown> = {};
-  if (existingRaw?.trim()) {
-    try {
-      const parsed = JSON.parse(existingRaw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        baseObj = { ...(parsed as Record<string, unknown>) };
-      }
-    } catch {
-      // Ignore malformed inherited JSON.
-    }
-  }
-  const existingTools =
-    baseObj.tools && typeof baseObj.tools === "object" && !Array.isArray(baseObj.tools)
-      ? (baseObj.tools as Record<string, unknown>)
-      : {};
-  const tools: Record<string, unknown> = {
-    ...existingTools,
-    ...(options.readOnly ? { write: false, edit: false, patch: false } : {}),
-  };
-  return JSON.stringify({
-    ...baseObj,
-    ...(Object.keys(tools).length > 0 ? { tools } : {}),
-  });
-}
-
-/**
- * harness 级会话环境：headless 与协议驱动共用。
- * 目前仅 OpenCode 需要注入非交互配置（只读时关闭写入类工具），其余 harness 无额外要求。
- */
-export function buildHarnessSessionEnv(
-  harness: HarnessId,
-  options: { readOnly?: boolean } = {},
-): Record<string, string> {
-  if (harness === "opencode") {
-    return {
-      OPENCODE_CONFIG_CONTENT: buildOpencodeNonInteractiveConfig(process.env.OPENCODE_CONFIG_CONTENT, {
-        readOnly: options.readOnly,
-      }),
-    };
-  }
-  return {};
 }
 
 export function buildHarnessCommand(
@@ -327,53 +228,6 @@ export function buildHarnessCommand(
         args,
         stdinPrompt: ctx.prompt,
         displayCommand: `${bin} exec ${structuredJson ? "--json " : ""}-C ${ctx.root} ${safetyFlags.join(" ")} - ${summarySelection}`,
-      };
-    }
-
-    case "qodercn": {
-      const bin = exe || "qodercn";
-      const modelInfo = info?.models.find((m) => m.id === model);
-      const selection = resolveQoderModelSelection(model, effort, modelInfo);
-      const permissionFlags = isReadOnly ? ["--permission-mode", "auto"] : ["--dangerously-skip-permissions"];
-      const partialFlags = structuredJson && (ctx.action === "turn" || ctx.action === "plan") ? ["--include-partial-messages"] : [];
-      const args = [
-        "-w",
-        ctx.root,
-        ...(structuredJson ? ["-o", "stream-json"] : []),
-        ...partialFlags,
-        ...permissionFlags,
-        ...isolationFlags,
-        "--append-system-prompt",
-        QODER_PRINT_MODE_GUARD,
-        ...(selection.launchModel ? ["-m", selection.launchModel] : []),
-        ...(selection.launchEffort ? ["--reasoning-effort", selection.launchEffort] : []),
-        ...(effectiveSessionId ? ["-r", effectiveSessionId] : []),
-        "-p",
-        clipArgvPromptSafe(ctx.prompt),
-      ];
-      return {
-        command: bin,
-        args,
-        displayCommand: `${bin} -p${structuredJson ? " -o stream-json" : ""}${partialFlags.length > 0 ? " --include-partial-messages" : ""} ${permissionFlags.join(" ")} -m ${model}${effectiveSessionId ? ` -r ${effectiveSessionId}` : ""}`,
-      };
-    }
-
-    case "opencode": {
-      const bin = exe || "opencode";
-      const args = [
-        "run",
-        ...(structuredJson ? ["--format", "json"] : []),
-        "--standalone",
-        ...(isReadOnly ? [] : ["--auto"]),
-        ...(model && model !== "default" ? ["--model", model] : []),
-        ...(effort && effort !== "minimal" ? ["--thinking"] : []),
-        ...(effectiveSessionId ? ["--session", effectiveSessionId] : []),
-        clipArgvPromptSafe(ctx.prompt),
-      ];
-      return {
-        command: bin,
-        args,
-        displayCommand: `${bin} run${structuredJson ? " --format json" : ""} --standalone${isReadOnly ? "" : " --auto"} --model ${model}`,
       };
     }
 

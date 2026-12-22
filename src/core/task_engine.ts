@@ -557,7 +557,7 @@ export function isTaskAutoTitleEligible(state: Pick<TaskState, "title" | "titleS
 }
 
 /**
- * Applies a protocol-native session title reported by an upstream agent harness (e.g. AGY / OpenCode).
+ * Applies a protocol-native session title reported by an upstream agent harness (e.g. AGY / Codex / Custom ACP).
  * Never overwrites user-edited titles or previously applied harness titles, and preserves `updatedAt`.
  */
 export async function applyHarnessTaskTitle(

@@ -32,22 +32,6 @@ const HARNESS_STATE_REL_DIRS: Readonly<Record<HarnessId, readonly string[]>> = {
     path.join(".local", "share", "antigravity"),
     path.join(".local", "state", "antigravity"),
   ],
-  opencode: [
-    ".opencode",
-    path.join(".config", "opencode"),
-    path.join(".cache", "opencode"),
-    path.join(".local", "share", "opencode"),
-    path.join(".local", "state", "opencode"),
-  ],
-  qodercn: [
-    ".qodercn",
-    ".qoder",
-    ".qoder-cn",
-    path.join(".config", "qoder"),
-    path.join(".config", "qodercn"),
-    path.join(".local", "share", "qoder"),
-    path.join(".local", "state", "qoder"),
-  ],
   omp: [".omp", ".pi", path.join(".config", "omp"), path.join(".local", "share", "omp")],
   acp: [path.join(".config", "acp"), path.join(".cache", "acp")],
 };

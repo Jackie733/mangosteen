@@ -286,7 +286,7 @@ describe("Feishu ChannelController multi-node dispatch", () => {
         async resolveElicitation() {},
         listModelsForNode(nodeId) {
           if (nodeId === "wsl") {
-            return [{ harness: "opencode", harnessLabel: "OpenCode", model: "wsl-only-model", label: "WSL Model" }];
+            return [{ harness: "agy", harnessLabel: "Antigravity (agy)", model: "wsl-only-model", label: "WSL Model" }];
           }
           return [{ harness: "codex", harnessLabel: "Codex", model: "local-only-model", label: "Local Model" }];
         },
@@ -314,7 +314,7 @@ describe("Feishu ChannelController multi-node dispatch", () => {
     await controller.accept({ messageId: "n5", text: "继续 WSL" });
     expect(dispatchedOverrides.at(-1)).toEqual({
       nodeId: "wsl",
-      override: { harness: "opencode", model: "wsl-only-model" },
+      override: { harness: "agy", model: "wsl-only-model" },
     });
 
     // Switch back to local task — local model override MUST still be preserved!
@@ -334,23 +334,39 @@ describe("Feishu ChannelController multi-node dispatch", () => {
     controller.stop();
   });
 
-  test("migrates legacy runnerOverride to persisted remote focus node rather than local", async () => {
+  test("migrates legacy runnerOverride to persisted remote focus node and drops retired harnesses", async () => {
     const { parseChannelState } = await import("../../src/hub/channels/channel_store.ts");
     const migrated = parseChannelState({
       version: 1,
       focus: { root: "/home/wsl/app", taskId: "task-wslm01", nodeId: "wsl" },
       focusAt: Date.now(),
       pendingProjectId: null,
-      runnerOverride: { harness: "opencode", model: "wsl-only-model" },
+      runnerOverride: { harness: "agy", model: "wsl-only-model" },
       taskList: [],
       projectList: [],
       messages: {},
       seen: {},
       tracked: {},
     });
-    expect(migrated.runnerOverridesByNode?.wsl).toEqual({ harness: "opencode", model: "wsl-only-model" });
+    expect(migrated.runnerOverridesByNode?.wsl).toEqual({ harness: "agy", model: "wsl-only-model" });
     expect(migrated.runnerOverridesByNode?.local).toBeUndefined();
     expect(migrated.runnerOverride).toBeNull();
+
+    const retired = parseChannelState({
+      version: 1,
+      focus: { root: "/home/wsl/app", taskId: "task-wslm01", nodeId: "wsl" },
+      focusAt: Date.now(),
+      pendingProjectId: null,
+      runnerOverride: { harness: "retired-cli", model: "legacy-model" },
+      runnerOverridesByNode: { wsl: { harness: "retired-cli", model: "legacy-model" } },
+      taskList: [],
+      projectList: [],
+      messages: {},
+      seen: {},
+      tracked: {},
+    });
+    expect(retired.runnerOverridesByNode).toEqual({});
+    expect(retired.runnerOverride).toBeNull();
   });
 
   test("createHubChannelBackend forwards remote plan, mode, delivery merge+push, and strips /plan from remote task title", async () => {

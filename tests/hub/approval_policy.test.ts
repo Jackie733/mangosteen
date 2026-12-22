@@ -56,8 +56,6 @@ test("AGY uses ACP exclusively without --dangerously-skip-permissions and reject
 
 test.each<[HarnessId, string]>([
   ["codex", "--dangerously-bypass-approvals-and-sandbox"],
-  ["qodercn", "--dangerously-skip-permissions"],
-  ["opencode", "--auto"],
   ["omp", "--yolo"],
 ])("%s headless Auto and Hub-sandboxed Plan avoid native restrictions that would block plan.md", (harness, flag) => {
   const target = { harness, model: "default" };

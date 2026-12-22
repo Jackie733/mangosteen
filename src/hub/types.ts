@@ -78,7 +78,7 @@ export type HarnessModelVisibilityMode = "all" | "allowlist";
 export interface HarnessVisibilityRule {
   /** Whether this entire CLI harness is disabled in model pickers and fallback routing. */
   disabled?: boolean;
-  /** Disabled sub-provider ids inside multi-provider CLIs (e.g. "qoder-cn", "openrouter"). */
+  /** Disabled sub-provider ids inside multi-provider CLIs (e.g. "anthropic", "openrouter"). */
   disabledProviders?: string[];
   /**
    * Model visibility mode:

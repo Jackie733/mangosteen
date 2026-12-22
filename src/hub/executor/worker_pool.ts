@@ -14,8 +14,6 @@ export const DEFAULT_WARM_WORKER_HARNESSES: ReadonlySet<HarnessId> = new Set<Har
 export const DEFAULT_MAX_IDLE_PER_HARNESS: Readonly<Partial<Record<HarnessId, number>>> = {
   agy: 2,
   codex: 2,
-  opencode: 2,
-  qodercn: 2,
 };
 export const DEFAULT_MAX_IDLE_GLOBAL = 4;
 export const DEFAULT_IDLE_TTL_MS = 20 * 60_000;
@@ -168,7 +166,7 @@ export function resolveEnabledWarmHarnessesFromEnv(
   const allowed = new Set<HarnessId>();
   for (const part of trimmed.split(",")) {
     const id = part.trim() as HarnessId;
-    if (id === "agy" || id === "codex" || id === "opencode" || id === "qodercn") {
+    if (id === "agy" || id === "codex") {
       allowed.add(id);
     }
   }

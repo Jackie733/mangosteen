@@ -131,7 +131,7 @@ function isValidEmptyFormSchema(schema?: Record<string, unknown>): boolean {
 
 /**
  * 将 ACP `elicitation/create` / MCP 表单的 JSON Schema（`requestedSchema`）解析为统一的交互字段列表。
- * 兼容 OpenCode ACP 约定：仅当父选项字段本身不是必填（`!required`）且伴随 `${key}_custom` 为无额外约束的
+ * 兼容通用 ACP 约定：仅当父选项字段本身不是必填（`!required`）且伴随 `${key}_custom` 为无额外约束的
  * 可选纯字符串字段时，自动折叠为内联自定义输入；必填原生 select 字段绝不折叠，避免可选 `_custom` 绕过 schema 必填要求。
  */
 export function parseElicitationSchema(schema: Record<string, unknown>): ElicitationField[] {
@@ -312,7 +312,7 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
 }
 
 /**
- * 管理运行中 Agent 发起的 ACP `elicitation/create` 表单提问（如 OpenCode 的 `question` 工具）。
+ * 管理运行中 Agent 发起的 ACP `elicitation/create` 表单提问。
  * 在人类通过前端交互卡片提交选择或取消前挂起对应的 JSON-RPC 请求，并配合 Executor 暂停空闲超时计时器。
  */
 export class ElicitationBroker {

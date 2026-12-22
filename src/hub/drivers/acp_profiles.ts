@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import type { AgentAction, ModelTarget, ReasoningEffort } from "../../core/types.ts";
-import { resolveQoderModelSelection } from "../harness_cmd.ts";
 import { clampEffortToModel } from "../routing.ts";
 import type { DiscoveredModel, HarnessId } from "../types.ts";
 import type { DriverResolveContext } from "./types.ts";
@@ -12,9 +11,9 @@ export interface AcpConfigSelection {
 
 export interface AcpHarnessProfile {
   harness: HarnessId;
-  /** 展示名，如 "OpenCode ACP"；用于引擎就绪提示。 */
+  /** 展示名，如 "Antigravity ACP"；用于引擎就绪提示。 */
   displayName: string;
-  /** 日志前缀，如 "opencode acp"；用于警告与错误信息，保持原文案。 */
+  /** 日志前缀，如 "agy acp"；用于警告与错误信息，保持原文案。 */
   logName: string;
   defaultExecutable: string;
   spawnArgs: readonly string[];
@@ -26,7 +25,7 @@ export interface AcpHarnessProfile {
   requireModelConfig?: boolean;
   /** true 表示该 harness 会在服务端自动生成精炼的语义会话标题，可通过 ACP 事件或 session/list 采集。 */
   autoGeneratesSessionTitle?: boolean;
-  /** 启动期模型 / 思考深度参数；opencode / agy 不声明，改走会话配置。 */
+  /** 启动期模型 / 思考深度参数；agy 不声明，改走会话配置。 */
   launchModelArgs?(target: ModelTarget, modelInfo?: DiscoveredModel): string[];
   /** 启动期附加可重复参数（如 AGY `--add-dir <dir>`），追加在去重标志之后。 */
   extraSpawnArgs?(ctx: DriverResolveContext): string[];
@@ -34,7 +33,6 @@ export interface AcpHarnessProfile {
   resolveConfigSelection?(target: ModelTarget, modelInfo?: DiscoveredModel): AcpConfigSelection;
 }
 
-const ALL_ACTIONS: readonly AgentAction[] = ["turn", "plan", "heal", "review"];
 const FULL_PROTOCOL_ACTIONS: readonly AgentAction[] = ["turn", "plan", "heal", "review", "summarize"];
 const AGY_ACP_EFFORT_VALUES: readonly ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
 const AGY_EFFORT_SUFFIX_RE = /^(.+)-(minimal|low|medium|high|xhigh|max)$/i;
@@ -88,39 +86,6 @@ export function resolveAgyAcpSelection(
   };
 }
 
-export const OPENCODE_ACP_PROFILE: AcpHarnessProfile = {
-  harness: "opencode",
-  displayName: "OpenCode ACP",
-  logName: "opencode acp",
-  defaultExecutable: "opencode",
-  spawnArgs: ["acp"],
-  supportedActions: ALL_ACTIONS,
-  autoGeneratesSessionTitle: true,
-};
-
-export const QODERCN_ACP_PROFILE: AcpHarnessProfile = {
-  harness: "qodercn",
-  displayName: "Qoder CN ACP",
-  logName: "qodercn acp",
-  defaultExecutable: "qodercn",
-  spawnArgs: ["--acp"],
-  supportedActions: ALL_ACTIONS,
-  launchModelArgs: (target, modelInfo) => {
-    const selection = resolveQoderModelSelection(target.model, target.reasoningEffort, modelInfo);
-    return [
-      ...(selection.launchModel ? ["-m", selection.launchModel] : []),
-      ...(selection.launchEffort ? ["--reasoning-effort", selection.launchEffort] : []),
-    ];
-  },
-  resolveConfigSelection: (target, modelInfo) => {
-    const selection = resolveQoderModelSelection(target.model, target.reasoningEffort, modelInfo);
-    return {
-      ...(selection.launchModel ? { model: selection.launchModel } : {}),
-      ...(selection.launchEffort ? { reasoningEffort: selection.launchEffort } : {}),
-    };
-  },
-};
-
 export const AGY_ACP_PROFILE: AcpHarnessProfile = {
   harness: "agy",
   displayName: "Antigravity ACP",
@@ -145,7 +110,5 @@ export const AGY_ACP_PROFILE: AcpHarnessProfile = {
 };
 
 export const ACP_PROFILES: readonly AcpHarnessProfile[] = [
-  OPENCODE_ACP_PROFILE,
-  QODERCN_ACP_PROFILE,
   AGY_ACP_PROFILE,
 ];

@@ -50,7 +50,7 @@ function makeTempGitRepo(prefix = "mgs-v71-"): string {
 }
 
 function makeHarness(
-  id: "codex" | "agy" | "qodercn" | "opencode",
+  id: "codex" | "agy" | "omp",
   models: Array<{ id: string; tier?: "sota" | "balanced" | "fast" }>,
 ): HarnessInfo {
   return {
@@ -203,28 +203,28 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     const now = Date.now();
     const codex = makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }, { id: "gpt-5.4-mini", tier: "balanced" }]);
     const agy = makeHarness("agy", [{ id: "gemini-3.1-pro-high", tier: "sota" }]);
-    const qoder = makeHarness("qodercn", [{ id: "qwen3-coder-plus", tier: "balanced" }]);
+    const omp = makeHarness("omp", [{ id: "deepseek/deepseek-v4-pro", tier: "balanced" }]);
 
     // Codex quota pool cooling; agy healthy -> should pick agy (different pool & sota).
     const picked = pickRecommendedFailoverTarget({
       current: { harness: "codex", model: "gpt-5.4" },
-      harnesses: [codex, agy, qoder],
+      harnesses: [codex, agy, omp],
       activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
       poolCooldowns: { openai_chatgpt: now + 60_000 },
       now,
     });
     expect(picked).toEqual({ harness: "agy", model: "gemini-3.1-pro-high" });
 
-    // If agy is disabled via modelVisibility, should pick qodercn instead.
+    // If agy is disabled via modelVisibility, should pick omp instead.
     const pickedRespectingVisibility = pickRecommendedFailoverTarget({
       current: { harness: "codex", model: "gpt-5.4" },
-      harnesses: [codex, agy, qoder],
+      harnesses: [codex, agy, omp],
       modelVisibility: { harnesses: { agy: { disabled: true } } },
       activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
       poolCooldowns: { openai_chatgpt: now + 60_000 },
       now,
     });
-    expect(pickedRespectingVisibility).toEqual({ harness: "qodercn", model: "qwen3-coder-plus" });
+    expect(pickedRespectingVisibility).toEqual({ harness: "omp", model: "deepseek/deepseek-v4-pro" });
   });
 
   test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {

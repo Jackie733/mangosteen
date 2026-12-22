@@ -18,10 +18,7 @@ export interface ResolvedModelPriceSpec {
 
 export const QUOTA_POOL_LABELS: Record<string, string> = {
   "openai-codex": "ChatGPT Plus (Codex)",
-  "qoder-cn": "QoderCN 订阅",
   "google-antigravity": "Antigravity 订阅",
-  "opencode-go": "OpenCode Go 订阅",
-  "opencode-free": "OpenCode Free",
   deepseek: "DeepSeek API",
   openai: "OpenAI API",
   anthropic: "Anthropic API",
@@ -69,22 +66,15 @@ export function formatQuotaPoolLabel(quotaPool: string): string {
 function normalizeProviderPool(rawProvider: string): string {
   const lower = rawProvider.trim().toLowerCase();
   if (lower === "codex" || lower === "openai-codex") return "openai-codex";
-  if (lower === "qoder-cn" || lower === "qodercn" || lower === "qoder") return "qoder-cn";
   if (lower === "google-antigravity" || lower === "antigravity" || lower === "agy") return "google-antigravity";
-  if (lower === "opencode-go") return "opencode-go";
   return lower || "unknown";
 }
 
 function defaultBillingForPool(pool: string, model: string, isFreeHint?: boolean): RunBillingMode {
-  if (pool === "opencode-free" || isFreeHint || /-free(?::|$)/i.test(model.trim())) {
+  if (isFreeHint || /-free(?::|$)/i.test(model.trim())) {
     return "free";
   }
-  if (
-    pool === "openai-codex" ||
-    pool === "qoder-cn" ||
-    pool === "google-antigravity" ||
-    pool === "opencode-go"
-  ) {
+  if (pool === "openai-codex" || pool === "google-antigravity") {
     return "subscription";
   }
   return "api";
@@ -92,7 +82,6 @@ function defaultBillingForPool(pool: string, model: string, isFreeHint?: boolean
 
 /**
  * Resolves the underlying provider quota pool and billing mode for a run.
- * - `opencode-go/*` resolves to subscription pool `opencode-go`.
  * - `omp` never acts as a provider pool; it always delegates to the underlying `<provider>` prefix.
  */
 export function resolveQuotaPool(
@@ -107,34 +96,20 @@ export function resolveQuotaPool(
   const m = (typeof model === "string" ? model : "").trim();
   const slashIdx = m.indexOf("/");
   const prefix = slashIdx > 0 ? m.slice(0, slashIdx) : "";
-  const isFreeModel = Boolean(options.isFreeHint) || /-free(?::|$)/i.test(m) || m === "opencode/big-pickle";
+  const isFreeModel = Boolean(options.isFreeHint) || /-free(?::|$)/i.test(m);
 
   let quotaPool: string;
   if (h === "codex") {
     quotaPool = "openai-codex";
-  } else if (h === "qodercn") {
-    quotaPool = "qoder-cn";
   } else if (h === "agy") {
     quotaPool = "google-antigravity";
-  } else if (h === "opencode") {
-    const prov = normalizeProviderPool(prefix);
-    if (prov === "opencode-go") {
-      quotaPool = "opencode-go";
-    } else if (isFreeModel || prov === "opencode" || !prefix) {
-      quotaPool = isFreeModel ? "opencode-free" : prov || "opencode";
-    } else {
-      quotaPool = prov;
-    }
   } else if (h === "omp") {
     if (prefix) {
-      const prov = normalizeProviderPool(prefix);
-      quotaPool = prov === "opencode" && isFreeModel ? "opencode-free" : prov;
+      quotaPool = normalizeProviderPool(prefix);
     } else if (/^gpt-|^codex/i.test(m)) {
       quotaPool = "openai-codex";
     } else if (/^gemini-|^claude-.*-5-5/i.test(m)) {
       quotaPool = "google-antigravity";
-    } else if (isFreeModel) {
-      quotaPool = "opencode-free";
     } else {
       quotaPool = "omp-external";
     }
@@ -319,8 +294,6 @@ export interface InferredLogMetrics {
 }
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
-const OPENCODE_STEP_LINE_RE = /^>\s+\S+\s+·\s+\S+\s*$/;
-const OPENCODE_TOOL_LINE_RE = /^(?:\u2192|\u2190|\u2731|\|)\s+([A-Z][A-Za-z0-9_-]*)\b(.*)$/;
 const SHELL_CMD_LINE_RE = /^\$\s+\S+/;
 
 /** Infer token usage and tool activity from raw harness stdout logs when structured telemetry is unavailable. */
@@ -335,7 +308,6 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
     if (Number.isFinite(parsed) && parsed > 0) codexReportedTotal = parsed;
   }
 
-  let stepCount = 0;
   let thinkingCount = 0;
   let toolCallsCount = 0;
   let toolErrorCount = 0;
@@ -353,25 +325,9 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
       continue;
     }
 
-    if (OPENCODE_STEP_LINE_RE.test(trimmed)) {
-      inMangosteenHeader = false;
-      stepCount++;
-      continue;
-    }
-
     if (trimmed === "thinking" || /^Thinking:/i.test(trimmed)) {
       inMangosteenHeader = false;
       thinkingCount++;
-      continue;
-    }
-
-    const ocTool = trimmed.match(OPENCODE_TOOL_LINE_RE);
-    if (ocTool) {
-      inMangosteenHeader = false;
-      toolCallsCount++;
-      if (/\b(error|failed|enoent|exit\s+[1-9])\b/i.test(ocTool[2] ?? "")) {
-        toolErrorCount++;
-      }
       continue;
     }
 
@@ -402,13 +358,11 @@ export function inferRunMetricsFromRawLog(rawLog: string): InferredLogMetrics {
   }
 
   const turnsCount =
-    stepCount > 0
-      ? stepCount
-      : thinkingCount > 0
-        ? thinkingCount
-        : toolCallsCount > 0
-          ? Math.min(toolCallsCount + 1, 200)
-          : 0;
+    thinkingCount > 0
+      ? thinkingCount
+      : toolCallsCount > 0
+        ? Math.min(toolCallsCount + 1, 200)
+        : 0;
 
   if (codexReportedTotal > 0) {
     const inputTokens = Math.round(codexReportedTotal * 0.82);

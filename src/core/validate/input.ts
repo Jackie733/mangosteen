@@ -192,7 +192,7 @@ export function deriveTitleFromPrompt(text: string, opts?: DeriveTitleOptions): 
 
 /**
  * Validates and cleans a protocol-native session title emitted by an upstream agent harness
- * (e.g. AGY / OpenCode). Returns `null` for placeholders, multiline/overlong raw prompts, or
+ * (e.g. AGY / Codex / Custom ACP). Returns `null` for placeholders, multiline/overlong raw prompts, or
  * Mangosteen system wrapper text so callers can safely ignore noisy harness titles.
  */
 export function sanitizeHarnessSessionTitle(raw: string): string | null {

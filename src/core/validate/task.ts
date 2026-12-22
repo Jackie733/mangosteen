@@ -1,4 +1,5 @@
 import { MangosteenError } from "../errors.ts";
+import { HARNESS_IDS } from "../types/project.ts";
 import {
   REVIEW_CHECK_STATUSES,
   REVIEW_FINDING_DISPOSITIONS,
@@ -290,14 +291,36 @@ export function validateQueuedTurn(raw: unknown): QueuedTurn {
   ) {
     throw new MangosteenError("corrupt_record", "queuedTurn 字段损坏");
   }
+  let normalizedRunnerOverride: QueuedTurn["runnerOverride"] | undefined;
+  let dropStaleRunnerOverride = false;
   if (raw.runnerOverride !== undefined) {
-    validateModelTarget(raw.runnerOverride, "queuedTurn.runnerOverride");
+    const rawTarget = raw.runnerOverride;
+    if (
+      isRecord(rawTarget) &&
+      typeof rawTarget.harness === "string" &&
+      isSafeText(rawTarget.harness.trim(), 64) &&
+      !(HARNESS_IDS as readonly string[]).includes(rawTarget.harness.trim())
+    ) {
+      assertSafeExtensionKeys(rawTarget, "queuedTurn.runnerOverride");
+      // Drop retired harness overrides instead of failing task load.
+      dropStaleRunnerOverride = true;
+    } else {
+      normalizedRunnerOverride = validateModelTarget(rawTarget, "queuedTurn.runnerOverride");
+    }
   }
   if (raw.pasteBlocks !== undefined) {
     validatePasteBlocks(raw.pasteBlocks, String(raw.text).length, "queuedTurn");
   }
   if (raw.slashCommand !== undefined && !(SLASH_COMMANDS as readonly string[]).includes(String(raw.slashCommand))) {
     throw new MangosteenError("corrupt_record", "queuedTurn.slashCommand 无效");
+  }
+  if (dropStaleRunnerOverride) {
+    const copy = { ...(raw as Record<string, unknown>) };
+    delete copy.runnerOverride;
+    return copy as unknown as QueuedTurn;
+  }
+  if (normalizedRunnerOverride !== undefined) {
+    return { ...(raw as unknown as QueuedTurn), runnerOverride: normalizedRunnerOverride };
   }
   return raw as unknown as QueuedTurn;
 }
@@ -372,7 +395,7 @@ export function validateTaskState(raw: unknown): TaskState {
     throw new MangosteenError("corrupt_record", "task.json worktree.baseRef 字段损坏");
   }
   raw.messages.forEach(validateTaskMessage);
-  raw.queuedTurns.forEach(validateQueuedTurn);
+  const queuedTurns = raw.queuedTurns.map(validateQueuedTurn);
   raw.runs.forEach(validateAgentRunRecord);
   raw.attachments.forEach(validateAttachmentMeta);
   validateProviderSessions(raw.providerSessions ?? {});
@@ -417,6 +440,7 @@ export function validateTaskState(raw: unknown): TaskState {
   const { permissionMode: _legacyPermissionMode, ...state } = raw;
   return {
     ...(state as unknown as TaskState),
+    queuedTurns,
     status: raw.status as TaskStatus,
     mode: raw.mode as TaskInteractionMode,
     tier: raw.tier as TaskTier,

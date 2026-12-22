@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Mangosteen v7 is a single-machine, multi-project **Conversational Async Worktree Control Plane** coordinating coding-agent CLIs (`codex`, `qodercn`, `opencode`, `agy`, `omp`) across isolated Git worktrees. Each task owns a single unified conversation stream and a dedicated worktree; project checks and heterogeneous reviews surface as transparent signals rather than hard blocking gates.
+Mangosteen v7 is a single-machine, multi-project **Conversational Async Worktree Control Plane** coordinating coding-agent CLIs (`codex`, `agy`, `omp`, and custom ACP agents) across isolated Git worktrees. Each task owns a single unified conversation stream and a dedicated worktree; project checks and heterogeneous reviews surface as transparent signals rather than hard blocking gates.
 
 ## Architecture & Data Flow
 

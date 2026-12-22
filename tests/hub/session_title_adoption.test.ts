@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { createTask, getTask, initProject, updateTaskMeta } from "../../src/core/engine.ts";
 import { driveCodexAppServerProcess } from "../../src/hub/codex_app_server.ts";
-import { AGY_ACP_PROFILE, OPENCODE_ACP_PROFILE, QODERCN_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
+import { AGY_ACP_PROFILE, type AcpHarnessProfile } from "../../src/hub/drivers/acp_profiles.ts";
 import { createAcpClientConnection, driveAcpProcess } from "../../src/hub/drivers/acp_driver.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
@@ -308,15 +308,19 @@ describe("Harness-native session title adoption", () => {
     }
   });
 
-  test("ignores session/list and session_info_update for harnesses without autoGeneratesSessionTitle (e.g. qodercn)", async () => {
-    const binDir = makeTempDir("mgs-title-qoder-");
-    const binPath = path.join(binDir, "mock-qoder");
+  test("ignores session/list and session_info_update for harnesses without autoGeneratesSessionTitle", async () => {
+    const binDir = makeTempDir("mgs-title-noauto-");
+    const binPath = path.join(binDir, "mock-acp");
     const traceFile = path.join(binDir, "trace.jsonl");
     writeMockAcpTitleBinary(binPath, traceFile);
     process.env.MOCK_TITLE_MODE = "push_update";
 
+    const noAutoTitleProfile: AcpHarnessProfile = {
+      ...AGY_ACP_PROFILE,
+      autoGeneratesSessionTitle: undefined,
+    };
     const child = spawn(binPath, [], { stdio: ["pipe", "pipe", "pipe"] });
-    const conn = createAcpClientConnection(child, QODERCN_ACP_PROFILE);
+    const conn = createAcpClientConnection(child, noAutoTitleProfile);
     const seenTitles: string[] = [];
     try {
       const handle = conn.executeTurn({
@@ -333,15 +337,15 @@ describe("Harness-native session title adoption", () => {
       expect(seenTitles).toEqual([]);
       expect(fs.existsSync(traceFile)).toBe(false);
       expect(AGY_ACP_PROFILE.autoGeneratesSessionTitle).toBe(true);
-      expect(QODERCN_ACP_PROFILE.autoGeneratesSessionTitle).toBeUndefined();
+      expect(noAutoTitleProfile.autoGeneratesSessionTitle).toBeUndefined();
     } finally {
       conn.disposeAsync(0);
     }
   });
 
-  test("one-shot driveAcpProcess (e.g. OpenCode) keeps transport open until async session/list returns title before closing", async () => {
+  test("one-shot driveAcpProcess keeps transport open until async session/list returns title before closing", async () => {
     const binDir = makeTempDir("mgs-title-oneshot-");
-    const binPath = path.join(binDir, "mock-opencode");
+    const binPath = path.join(binDir, "mock-acp-oneshot");
     const traceFile = path.join(binDir, "trace.jsonl");
     writeMockAcpTitleBinary(binPath, traceFile);
     process.env.MOCK_TITLE_MODE = "list_delayed";
@@ -361,7 +365,7 @@ describe("Harness-native session title adoption", () => {
         onSessionTitle: (t) => seenTitles.push(t),
         onApprovalRequest: () => true,
       },
-      OPENCODE_ACP_PROFILE,
+      AGY_ACP_PROFILE,
     );
     const res = await handle.done;
     expect(res.exitCode).toBe(0);

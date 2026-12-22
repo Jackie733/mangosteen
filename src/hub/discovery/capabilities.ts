@@ -200,8 +200,6 @@ export function mergeModels(
   return out;
 }
 
-const QODER_EFFORTS: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
 const TRUSTED_CAPABILITY_PROVIDERS = new Set([
   "openai-codex",
   "openai",
@@ -209,7 +207,6 @@ const TRUSTED_CAPABILITY_PROVIDERS = new Set([
   "google-antigravity",
   "google",
   "google-vertex",
-  "opencode-go",
   "deepseek",
   "moonshot",
   "zai",
@@ -347,18 +344,6 @@ export function normalizeAgyModels(specs: RawModelSpec[]): RawModelSpec[] {
     }
   }
   return out;
-}
-
-export function qoderSpecsFromIds(ids: string[]): RawModelSpec[] {
-  return ids.map((id) => {
-    if (id === "Auto" || id === "Fast") {
-      return { id, supportedEfforts: [] };
-    }
-    return {
-      id,
-      supportedEfforts: QODER_EFFORTS,
-    };
-  });
 }
 
 export function enrichCodexIndex(index: CapabilityIndex, codexModels: RawModelSpec[]): void {

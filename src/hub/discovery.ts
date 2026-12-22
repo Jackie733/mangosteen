@@ -12,11 +12,11 @@ import {
 } from "./acp_config.ts";
 import { HARNESS_IDS, type DiscoveredModel, type HarnessId, type HarnessInfo } from "./types.ts";
 import {
-  enrichCodexIndex, mergeModels, normalizeAgyModels, qoderSpecsFromIds,
+  enrichCodexIndex, mergeModels, normalizeAgyModels,
   type CapabilityIndex, type RawModelSpec,
 } from "./discovery/capabilities.ts";
 import {
-  AGY_DEFAULT_MODELS, OMP_EFFORTS, OPENCODE_DEFAULT_MODELS, QODER_DEFAULT_MODELS,
+  AGY_DEFAULT_MODELS, OMP_EFFORTS,
   getLocalCatalogFingerprint,
   parseAgyCliOutput, parseCodexModels, parseOmpDefaultModel, readOmpSqliteCatalog,
 } from "./discovery/catalog.ts";
@@ -37,8 +37,6 @@ function defaultWhich(cmd: string): string | null {
   if (found) return found;
   const home = os.homedir();
   const candidates = [
-    path.join(home, ".qoder-cn/entry", cmd),
-    path.join(home, ".opencode/bin", cmd),
     path.join(home, ".local/share/mise/installs/node/24.18.0/bin", cmd),
     path.join(home, ".local/share/mise/installs/github-can1357-oh-my-pi/latest", cmd),
     path.join(home, ".local/bin", cmd),
@@ -67,8 +65,6 @@ function defaultRunCmd(
   const extraDirs = [
     cmdDir,
     path.join(home, ".local/bin"),
-    path.join(home, ".opencode/bin"),
-    path.join(home, ".qoder-cn/entry"),
     "/opt/homebrew/bin",
     "/usr/local/bin",
   ].filter(Boolean);
@@ -105,8 +101,6 @@ export function harnessesSnapshotPath(hubDir?: string): string {
 }
 
 const PROBE_ARGS = {
-  qodercn: ["--list-models"],
-  opencode: ["models"],
   agy: ["models"],
 };
 type RemoteHarnessId = keyof typeof PROBE_ARGS;
@@ -216,8 +210,6 @@ function resolveSnapshotHubDir(deps: Pick<ProbeDependencies, "hubDir" | "homeDir
 function resolveExecutables(which: NonNullable<ProbeDependencies["which"]>): Executables {
   return {
     codex: which("codex"),
-    qodercn: which("qodercn"),
-    opencode: which("opencode"),
     agy: which("agy"),
     omp: which("omp"),
     acp: null,
@@ -308,12 +300,8 @@ function executionIdentity(id: RemoteHarnessId, executable: string, home: string
   } catch {
     realPath = executable;
   }
-  const providerContext = id === "agy"
-    // AGY uses a different credential store for SSH sessions.
-    ? Boolean(env.SSH_CONNECTION || env.SSH_CLIENT)
-    : id === "qodercn"
-      ? fileIdentity(path.join(home, ".qoder-cn/settings.json"))
-      : fileIdentity(path.join(dataHome, "opencode/auth.json"));
+  // AGY uses a different credential store for SSH sessions.
+  const providerContext = Boolean(env.SSH_CONNECTION || env.SSH_CLIENT);
   return createHash("sha256").update(JSON.stringify([
     id, executable, realPath, fileIdentity(realPath), process.geteuid?.(),
     home, configHome, dataHome, stateHome, providerContext,
@@ -350,28 +338,6 @@ function readLocalHarnesses(
       detectedAt: now,
     },
     {
-      id: "qodercn",
-      label: "QoderCN",
-      subscription: "QoderCN 订阅",
-      installed: Boolean(executables.qodercn),
-      executable: executables.qodercn,
-      models: mergeModels(qoderSpecsFromIds(QODER_DEFAULT_MODELS), "builtin", capIndex, "qoder-cn"),
-      defaultModel: "Qwen4-Max",
-      detectedAt: now,
-      note: PENDING_NOTE,
-    },
-    {
-      id: "opencode",
-      label: "OpenCode",
-      subscription: "OpenCode Go / Free",
-      installed: Boolean(executables.opencode),
-      executable: executables.opencode,
-      models: mergeModels(OPENCODE_DEFAULT_MODELS, "builtin", capIndex),
-      defaultModel: OPENCODE_DEFAULT_MODELS[0] ?? null,
-      detectedAt: now,
-      note: PENDING_NOTE,
-    },
-    {
       id: "agy",
       label: "Antigravity (agy)",
       subscription: "Google AI Pro / AGY",
@@ -406,24 +372,11 @@ function agyDefaultModel(models: HarnessInfo["models"]): string | null {
     models[0]?.id ?? null;
 }
 
-function parseProbeResult(id: RemoteHarnessId, stdout: string, capIndex: CapabilityIndex): ProbeResult | null {
-  if (id === "agy") {
-    const parsed = parseAgyCliOutput(stdout);
-    if (!parsed.length) return null;
-    const models = mergeModels(normalizeAgyModels(parsed), "detected", capIndex, "google-antigravity");
-    return { models, defaultModel: agyDefaultModel(models) };
-  }
-  const lines = stdout.split(/\r?\n/).map((line) => line.trim());
-  if (id === "qodercn") {
-    const ids = lines.filter((line) => line && line.toUpperCase() !== "MODEL");
-    if (!ids.length) return null;
-    return {
-      models: mergeModels(qoderSpecsFromIds(ids), "detected", capIndex, "qoder-cn"),
-      defaultModel: ids.includes("Qwen4-Max") ? "Qwen4-Max" : ids[0]!,
-    };
-  }
-  const ids = lines.filter((line) => line.includes("/") && !line.startsWith("ERROR"));
-  return ids.length ? { models: mergeModels(ids, "detected", capIndex), defaultModel: ids[0]! } : null;
+function parseProbeResult(_id: RemoteHarnessId, stdout: string, capIndex: CapabilityIndex): ProbeResult | null {
+  const parsed = parseAgyCliOutput(stdout);
+  if (!parsed.length) return null;
+  const models = mergeModels(normalizeAgyModels(parsed), "detected", capIndex, "google-antigravity");
+  return { models, defaultModel: agyDefaultModel(models) };
 }
 
 export interface HarnessProbe {

@@ -370,7 +370,7 @@ export function inferToolShape(step: ToolShapeInput): ToolShape {
   const toolName = step.toolName ?? "";
   const jsonDetail = tryParseJsonObject(step.detail);
 
-  // 0. Interactive question / elicitation tools (AGY ask_question, Codex request_user_input, OpenCode question)
+  // 0. Interactive question / elicitation tools (AGY ask_question, Codex request_user_input, ACP question/elicitation)
   if (isUserInteractionTool(toolName)) {
     const questions = parseQuestionStepItems(jsonDetail);
     return {

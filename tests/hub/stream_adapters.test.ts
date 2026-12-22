@@ -14,101 +14,6 @@ import {
 } from "../../src/hub/stream_adapters.ts";
 
 describe("stream_adapters structured JSONL parsing & bounds", () => {
-  test("parses qodercn stream-json events including thinking, tool_use/tool_result pairing, and authoritative result totals", () => {
-    const adapter = createHarnessStreamAdapter("qodercn", "Qwen4-Max-Preview", true);
-
-    const init = adapter.feedLine(
-      JSON.stringify({ type: "system", subtype: "init", session_id: "qs-1", model: "auto" }),
-    );
-    expect(init.sessionId).toBe("qs-1");
-    expect(init.modelFallback).toBe(true);
-    expect(init.effectiveModel).toBe("auto");
-    expect(init.displayText).toContain("⚡ Qoder 引擎已就绪");
-
-    const asst = adapter.feedLine(
-      JSON.stringify({
-        type: "assistant",
-        session_id: "qs-1",
-        message: {
-          content: [
-            { type: "thinking", thinking: "先检查测试命令" },
-            {
-              type: "tool_use",
-              id: "call-1",
-              name: "bash",
-              input: { command: "mgs verify REQ-001 --all" },
-            },
-          ],
-          usage: {
-            input_tokens: 1000,
-            cache_read_input_tokens: 800,
-            cache_creation_input_tokens: 100,
-            output_tokens: 120,
-          },
-        },
-      }),
-    );
-    expect(asst.events.some((e) => e.type === "thinking")).toBe(true);
-    const toolStart = asst.events.find((e) => e.type === "tool.start");
-    expect(toolStart).toBeDefined();
-    if (toolStart?.type === "tool.start") {
-      expect(toolStart.category).toBe("mgs_cli");
-      expect(toolStart.mgsCommand).toBe("mgs verify");
-    }
-
-    const userToolRes = adapter.feedLine(
-      JSON.stringify({
-        type: "user",
-        session_id: "qs-1",
-        message: {
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: "call-1",
-              content: "PASS all checks",
-              is_error: false,
-            },
-          ],
-        },
-      }),
-    );
-    const toolEnd = userToolRes.events.find((e) => e.type === "tool.end");
-    expect(toolEnd?.type).toBe("tool.end");
-    if (toolEnd?.type === "tool.end") {
-      expect(toolEnd.mgsCommand).toBe("mgs verify");
-      expect(toolEnd.output).toContain("PASS all checks");
-    }
-
-    const resultLine = adapter.feedLine(
-      JSON.stringify({
-        type: "result",
-        session_id: "qs-1",
-        result: "全部验收通过",
-        duration_ms: 1850,
-        num_turns: 2,
-        total_cost_usd: 0.042,
-        usage: {
-          input_tokens: 1200,
-          cache_read_input_tokens: 800,
-          cache_creation_input_tokens: 200,
-          output_tokens: 300,
-        },
-      }),
-    );
-    expect(resultLine.authoritativeUsage).toEqual({
-      inputTokens: 2200,
-      uncachedInputTokens: 1200,
-      cacheReadTokens: 800,
-      cacheWriteTokens: 200,
-      outputTokens: 300,
-      reasoningTokens: 0,
-      totalTokens: 2500,
-    });
-    expect(resultLine.authoritativeCostUsd).toBe(0.042);
-    expect(resultLine.authoritativeTurnsCount).toBe(2);
-    expect(resultLine.replyText).toBe("全部验收通过");
-  });
-
   test("normalizes Codex cache and reasoning as disjoint components without inflating totals", () => {
     const adapter = createHarnessStreamAdapter("codex", "gpt-5.4", true);
     const thread = adapter.feedLine(JSON.stringify({ type: "thread.started", thread_id: "codex-thread-99" }));
@@ -182,43 +87,7 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
       cacheWriteTokens: 0, outputTokens: 162, reasoningTokens: 1024, totalTokens: 1261 });
   });
 
-  test("parses OpenCode and OMP structured streams cleanly", () => {
-    const oc = createHarnessStreamAdapter("opencode", "opencode-go/glm-5", true);
-    oc.feedLine(JSON.stringify({ type: "step_start", sessionID: "oc-1" }));
-    const ocTool = oc.feedLine(
-      JSON.stringify({
-        type: "tool_use",
-        sessionID: "oc-1",
-        part: {
-          callID: "oc-call-1",
-          tool: "edit",
-          state: {
-            input: { file_path: "src/app.ts", old_string: "a", new_string: "b" },
-            output: "updated src/app.ts",
-            time: { start: 1000, end: 1120 },
-          },
-        },
-      }),
-    );
-    expect(ocTool.events.map((e) => e.type)).toEqual(["tool.start", "tool.end"]);
-    const ocFinish = oc.feedLine(
-      JSON.stringify({
-        type: "step_finish",
-        sessionID: "oc-1",
-        part: {
-          cost: 0.015,
-          tokens: { input: 300, output: 150, reasoning: 50, cache: { read: 1200, write: 100 } },
-        },
-      }),
-    );
-    const ocTurnEnd = ocFinish.events[0];
-    expect(ocTurnEnd?.type).toBe("turn.end");
-    if (ocTurnEnd?.type === "turn.end") {
-      expect(ocTurnEnd.usage?.inputTokens).toBe(1600);
-      expect(ocTurnEnd.usage?.totalTokens).toBe(1800);
-      expect(ocTurnEnd.costUsd).toBe(0.015);
-    }
-
+  test("parses OMP structured streams cleanly", () => {
     const omp = createHarnessStreamAdapter("omp", "anthropic/claude-sonnet-4", true);
     omp.feedLine(JSON.stringify({ type: "turn_start" }));
     const ompStart = omp.feedLine(
@@ -230,6 +99,15 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
       }),
     );
     expect(ompStart.events[0]?.type).toBe("tool.start");
+    const ompEnd = omp.feedLine(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "omp-1",
+        toolName: "write",
+        result: "updated src/new.ts",
+      }),
+    );
+    expect(ompEnd.events[0]?.type).toBe("tool.end");
     const ompCmp = omp.feedLine(
       JSON.stringify({ type: "auto_compaction_end", tokensBefore: 50000, tokensAfter: 12000 }),
     );
@@ -247,19 +125,26 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     const bigOutput = `HEAD_${"A".repeat(MAX_TOOL_OUTPUT_BYTES + 8192)}_TAIL`;
     const bigReply = "R".repeat(MAX_TRACE_TEXT_BYTES + 4096);
 
-    const oc = createHarnessStreamAdapter("opencode", "opencode-go/glm-5", true);
-    const bigTool = oc.feedLine(
+    const omp = createHarnessStreamAdapter("omp", "anthropic/claude-sonnet-4", true);
+    omp.feedLine(JSON.stringify({ type: "turn_start" }));
+    const bigStart = omp.feedLine(
       JSON.stringify({
-        type: "tool_use",
-        part: {
-          callID: "big-1",
-          tool: "bash",
-          state: { input: { command: bigInput }, output: bigOutput },
-        },
+        type: "tool_execution_start",
+        toolCallId: "big-1",
+        toolName: "bash",
+        args: { command: bigInput },
       }),
     );
-    const tStart = bigTool.events.find((e) => e.type === "tool.start");
-    const tEnd = bigTool.events.find((e) => e.type === "tool.end");
+    const bigEnd = omp.feedLine(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "big-1",
+        toolName: "bash",
+        result: bigOutput,
+      }),
+    );
+    const tStart = bigStart.events.find((e) => e.type === "tool.start");
+    const tEnd = bigEnd.events.find((e) => e.type === "tool.end");
     if (tStart?.type === "tool.start") {
       expect(tStart.inputTruncated).toBe(true);
       expect(Buffer.byteLength(tStart.inputText ?? "", "utf8")).toBeLessThanOrEqual(MAX_TOOL_INPUT_BYTES + 128);
@@ -271,7 +156,12 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
       expect(Buffer.byteLength(tEnd.output ?? "", "utf8")).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_BYTES + 256);
     }
 
-    const bigMsg = oc.feedLine(JSON.stringify({ type: "text", part: { text: bigReply } }));
+    const bigMsg = omp.feedLine(
+      JSON.stringify({
+        type: "message_end",
+        message: { role: "assistant", content: [{ type: "text", text: bigReply }] },
+      }),
+    );
     const aMsg = bigMsg.events[0];
     if (aMsg?.type === "assistant.message") {
       expect(aMsg.truncated).toBe(true);

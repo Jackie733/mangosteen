@@ -9,7 +9,7 @@ const MARKDOWN_BLOCK_RE =
 const BRIEF_COMMENTARY_MAX_CHARS = 220;
 
 /**
- * 识别面向人类交互提问的工具（如 OpenCode 的 `question` / ACP `elicitation`）。
+ * 识别面向人类交互提问的工具（如 `ask_question` / `request_user_input` / ACP `elicitation`）。
  * 这类工具之前输出的正文属于正式回复，绝不能归入折叠调研步骤。
  */
 export function isUserInteractionTool(toolName?: string): boolean {

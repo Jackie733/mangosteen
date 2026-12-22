@@ -996,7 +996,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         detectedAt: Date.now(),
         models: [
           { id: "anthropic/claude-opus-5-5", provider: "anthropic", tier: "sota", source: "detected" },
-          { id: "qoder-cn/Qwen4-Max", provider: "qoder-cn", tier: "sota", source: "detected" },
+          { id: "deepseek/deepseek-v4-pro", provider: "deepseek", tier: "sota", source: "detected" },
         ],
       },
     ];
@@ -1034,7 +1034,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-argon"]', { timeout: 5_000 });
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.1-terra"]', { timeout: 5_000 });
-      await page.waitForSelector('[data-testid="composer-model-option-omp::qoder-cn/Qwen4-Max"]', { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="composer-model-option-omp::deepseek/deepseek-v4-pro"]', { timeout: 5_000 });
       await page.click('[data-testid="composer-model-manage-models"]');
 
       await page.waitForSelector('[data-testid="global-pane-cli"]', { timeout: 5_000 });
@@ -1055,10 +1055,10 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         { timeout: 5_000 },
       );
 
-      // 4. Expand multi-provider omp and disable its qoder-cn sub-provider.
+      // 4. Expand multi-provider omp and disable its deepseek sub-provider.
       await page.click('[data-testid="cli-expand-omp"]');
-      await page.waitForSelector('[data-testid="cli-provider-toggle-omp-qoder-cn"]', { timeout: 5_000 });
-      await page.click('[data-testid="cli-provider-toggle-omp-qoder-cn"]');
+      await page.waitForSelector('[data-testid="cli-provider-toggle-omp-deepseek"]', { timeout: 5_000 });
+      await page.click('[data-testid="cli-provider-toggle-omp-deepseek"]');
       await page.waitForFunction(
         () => document.querySelector('[data-testid="cli-summary-omp"]')?.textContent?.includes("1/2 Provider"),
         { timeout: 5_000 },
@@ -1082,7 +1082,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       });
       expect(await page.$('[data-testid="composer-model-option-agy::gemini-4-argon"]')).toBeNull();
       expect(await page.$('[data-testid="composer-model-option-codex::gpt-6.1-terra"]')).toBeNull();
-      expect(await page.$('[data-testid="composer-model-option-omp::qoder-cn/Qwen4-Max"]')).toBeNull();
+      expect(await page.$('[data-testid="composer-model-option-omp::deepseek/deepseek-v4-pro"]')).toBeNull();
 
       // 6. Re-open Global Settings via footer link, reset all, save, and verify models are restored.
       await page.click('[data-testid="composer-model-manage-models"]');
@@ -1100,7 +1100,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-argon"]', { timeout: 5_000 });
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.1-terra"]', { timeout: 5_000 });
-      await page.waitForSelector('[data-testid="composer-model-option-omp::qoder-cn/Qwen4-Max"]', { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="composer-model-option-omp::deepseek/deepseek-v4-pro"]', { timeout: 5_000 });
 
       expect(pageErrors).toEqual([]);
     } finally {

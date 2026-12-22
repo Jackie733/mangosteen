@@ -8,23 +8,6 @@ import {
   type CapabilityIndex, type ModelCapabilityMeta, type RawModelSpec,
 } from "./capabilities.ts";
 
-export const QODER_DEFAULT_MODELS = [
-  "Auto",
-  "Fast",
-  "Qwen4-Max",
-  "Qwen4-Max-Preview",
-  "Qwen3.8-Max",
-  "Qwen3.8-Flash",
-  "DeepSeek-V4-Pro",
-  "DeepSeek-Flash",
-  "GLM-5.3",
-  "GLM-5.3-Flash",
-  "Kimi-K3.1-Pro",
-  "Kimi-K2.8-Preview",
-  "Step-5-Preview",
-  "MiniMax-M3.1-Flash",
-];
-
 export const OMP_EFFORTS: ReasoningEffort[] = ["minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 
 export const AGY_DEFAULT_MODELS: RawModelSpec[] = [
@@ -46,22 +29,6 @@ export const AGY_DEFAULT_MODELS: RawModelSpec[] = [
   { id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Medium)" },
   { id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 (Low)" },
   { id: "gpt-oss-120b-medium", label: "GPT-OSS 120B (Medium)" },
-];
-
-export const OPENCODE_DEFAULT_MODELS = [
-  "opencode/beam-free",
-  "opencode/big-pickle",
-  "opencode/deepseek-v4.1-flash-free",
-  "opencode/flint-40b-free",
-  "opencode/glm-5.3-flash-free",
-  "opencode/hy4-flash-free",
-  "opencode/iceman-free",
-  "opencode/inkling-2-small-free",
-  "opencode/longcat-2.5-free",
-  "opencode/mimo-v2.6-flash-free",
-  "opencode/minimax-m3.1-flash-free",
-  "opencode/nemotron-3.5-lightning-free",
-  "opencode/nemotron-3.5-super-vl-free",
 ];
 
 export function parseCodexModels(homeDir: string): { models: RawModelSpec[]; defaultModel: string | null; fromCache: boolean } {
@@ -221,18 +188,6 @@ export function readOmpSqliteCatalog(homeDir: string): OmpSqliteCatalog {
     ompModels.push({ id: key, provider, supportedEfforts: OMP_EFFORTS });
   }
 
-  if (activeProviders.has("qoder-cn")) {
-    for (const qId of QODER_DEFAULT_MODELS) {
-      if (qId === "Auto" || qId === "Fast") continue;
-      ompModels.push({
-        id: `qoder-cn/${qId}`,
-        label: `qoder-cn · ${qId}`,
-        provider: "qoder-cn",
-        supportedEfforts: OMP_EFFORTS,
-      });
-    }
-  }
-
   if (fs.existsSync(modelsDbPath)) {
     let modelsDb: Database | null = null;
     try {
@@ -349,8 +304,6 @@ export function getLocalCatalogFingerprint(homeDir = os.homedir()): string {
   const watchFiles = [
     path.join(homeDir, ".codex/models_cache.json"),
     path.join(homeDir, ".codex/config.toml"),
-    path.join(homeDir, ".qoder-cn/settings.json"),
-    path.join(homeDir, ".local/share/opencode/auth.json"),
     path.join(homeDir, ".omp/agent/models.db"),
     path.join(homeDir, ".omp/agent/config.yml"),
   ];

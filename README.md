@@ -2,7 +2,7 @@
 
 # Mangosteen — Local-First Agentic Development Environment (v7.0)
 
-A single-machine, resident, agent-agnostic **Conversational Async Worktree Control Plane (ADE)** for coordinating multiple local Git repositories and multiple Coding Agent CLIs (`codex`, `qodercn`, `opencode`, `agy`, `omp`) from one clean three-column web workspace.
+A single-machine, resident, agent-agnostic **Conversational Async Worktree Control Plane (ADE)** for coordinating multiple local Git repositories and multiple Coding Agent CLIs (`codex`, `agy`, `omp`, and custom ACP agents) from one clean three-column web workspace.
 
 Instead of juggling terminal windows or heavy ticket state machines, every **Task** owns one isolated **Git Worktree**, one unified **conversation stream**, optional `plan.md`, transparent Checks signals, heterogeneous review cards, and one-click local merge or GitHub/Gitee PR delivery.
 
@@ -18,7 +18,7 @@ Repository: [Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
    - Unified cross-engine slash commands (`/plan`, `/review`, `/check`, `/compact`) plus automatic repo/user `SKILL.md` discovery, live `@file` search, large-paste attachment offloading (>32 KB), persistent **Queue**, and real-time **Steer** (`Cmd/Ctrl+Enter`).
 
 2. **Multi-CLI Dispatch & Cross-Harness Continuity**
-   - Automatically discovers local `codex`, `qodercn`, `opencode`, `agy`, and `omp` CLIs and catalogs, with global model visibility controls and per-project remembered model selection.
+   - Automatically discovers local `codex`, `agy`, `omp`, and custom ACP CLIs and catalogs, with global model visibility controls and per-project remembered model selection.
    - **Quota-Pool Concurrency Awareness**: Composer surfaces live concurrent run counts per subscription pool so you can spread parallel tasks across providers and avoid rate-limit contention.
    - **Seamless Handoff**: reuses native CLI sessions on same-harness turns and synthesizes a bounded `handoff.md` when switching harnesses or recovering from failures.
 

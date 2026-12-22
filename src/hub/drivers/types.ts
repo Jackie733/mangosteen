@@ -105,7 +105,7 @@ export interface DriverAttachOptions {
   onSessionId(sessionId: string): void;
   /** True when the task title is still eligible for a harness-native auto-title upgrade. */
   collectSessionTitle?: boolean;
-  /** Protocol-native session title emitted by harnesses that auto-name conversations (e.g. AGY, OpenCode). */
+  /** Protocol-native session title emitted by harnesses that auto-name conversations (e.g. AGY, Codex, Custom ACP). */
   onSessionTitle?(title: string): void;
   onDelta(channel: "text" | "thinking", delta: string): void;
   onTraceEvent(event: PartialTraceEvent): void;

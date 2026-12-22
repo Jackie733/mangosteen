@@ -58,11 +58,11 @@ function createCatalog(): HarnessCatalog {
   return catalog;
 }
 
-function cli(id: "agy" | "qodercn", body: string, executable = path.join(bin, id)): void {
+function cli(id: "agy", body: string, executable = path.join(bin, id)): void {
   fs.writeFileSync(executable, `#!/bin/sh\nprintf '%s\\n' invoked >> "$HOME/${id}.calls"\n${body}\n`, { mode: 0o700 });
 }
 
-function invocations(id: "agy" | "qodercn"): number {
+function invocations(id: "agy"): number {
   const log = path.join(home, `${id}.calls`);
   return fs.existsSync(log) ? (fs.readFileSync(log, "utf8").match(/\n/g)?.length ?? 0) : 0;
 }
@@ -97,34 +97,29 @@ function blockAgy(model: string): string {
 }
 
 describe("harness discovery catalog", () => {
-  test("serves cold defaults, publishes and caches the fast provider, and joins in-flight probes", async () => {
+  test("serves cold defaults, joins in-flight probes, and persists durable cache", async () => {
     const gate = blockAgy("gemini-fixture-slow");
-    cli("qodercn", "printf '%s\\n' Qoder-Fixture-Fast");
     const catalog = createCatalog();
-    expect([...(await catalog.installedIds())]).toEqual(["qodercn", "agy"]);
+    expect([...(await catalog.installedIds())]).toEqual(["agy"]);
     expect(detected(catalog, "agy").models[0]?.source).toBe("builtin");
     expect(invocations("agy")).toBe(0);
-    expect(invocations("qodercn")).toBe(0);
 
     catalog.start();
     const firstRefresh = catalog.refresh();
     const secondRefresh = catalog.refresh();
-    await Promise.all([waitForModel(catalog, "qodercn", "Qoder-Fixture-Fast"), waitForAgyInvocation()]);
+    await waitForAgyInvocation();
     expect(detected(catalog, "agy").models[0]?.source).toBe("builtin");
-    expect(detected(createCatalog(), "qodercn").defaultModel).toBe("Qoder-Fixture-Fast");
 
     await fs.promises.writeFile(gate, "release\n");
     for (const snapshot of await Promise.all([firstRefresh, secondRefresh])) {
       expect(snapshot.find((harness) => harness.id === "agy")?.defaultModel).toBe("gemini-fixture-slow");
     }
     expect(invocations("agy")).toBe(1);
-    expect(invocations("qodercn")).toBe(1);
+    expect(detected(createCatalog(), "agy").defaultModel).toBe("gemini-fixture-slow");
   });
 
   test("reuses same-identity AGY across restart and expiry, but refreshes it explicitly", async () => {
     cli("agy", "printf '%s\\n' gemini-fixture-cached");
-    cli("qodercn", 'IFS= read -r model < "$HOME/qoder-model"; printf \'%s\\n\' "$model"');
-    fs.writeFileSync(path.join(home, "qoder-model"), "Qoder-First\n");
     let now = Date.now();
     const clock = spyOn(Date, "now").mockImplementation(() => now);
     try {
@@ -134,11 +129,10 @@ describe("harness discovery catalog", () => {
       first.stop();
 
       now += 31 * 60_000;
-      fs.writeFileSync(path.join(home, "qoder-model"), "Qoder-Second\n");
       const restarted = createCatalog();
       expect(detected(restarted, "agy")).toEqual(saved);
       restarted.start();
-      await waitForModel(restarted, "qodercn", "Qoder-Second");
+      await Bun.sleep(60);
       expect(detected(restarted, "agy").detectedAt).toBe(saved.detectedAt);
       expect(invocations("agy")).toBe(1);
 
@@ -193,11 +187,10 @@ describe("harness discovery catalog", () => {
       expect(stale.note).toContain("保留上次探测快照");
       catalog.stop();
 
-      cli("qodercn", "printf '%s\\n' Qoder-Available");
       const cooling = createCatalog();
       expect(detected(cooling, "agy")).toEqual(stale);
       cooling.start();
-      await waitForModel(cooling, "qodercn", "Qoder-Available");
+      await Bun.sleep(60);
       expect(invocations("agy")).toBe(2);
       cooling.stop();
 

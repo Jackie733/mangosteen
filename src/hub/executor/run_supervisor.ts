@@ -45,7 +45,7 @@ import type { RunDriverRegistry } from "../drivers/registry.ts";
 import type { DriverAttachOptions, DriverInputAttachment, HarnessRunDriver, RunDriverSession, RunPermissionPolicy } from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { buildSanitizedChildEnv } from "../env_sanitizer.ts";
-import { buildHarnessCommand, buildHarnessIsolationEnv, buildHarnessSessionEnv } from "../harness_cmd.ts";
+import { buildHarnessCommand, buildHarnessIsolationEnv } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
 import {
@@ -760,7 +760,6 @@ export class RunSupervisor {
       harness: input.target.harness,
       overrides: {
         ...buildHarnessIsolationEnv(input.target.harness),
-        ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
         ...(sandboxed.spawn.env ?? driverPlan.spawn.env ?? {}),
         ...buildAgentGitGuardEnv(process.env),
         ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),

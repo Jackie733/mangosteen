@@ -448,7 +448,7 @@ export class RunTraceCollector {
           this.toolCallsCount += 1;
         }
         if (!this.activeTools.has(input.callId)) {
-          // Adapters like opencode emit start+end back-to-back or only end when start was skipped.
+          // Some stream adapters emit start+end back-to-back or only end when start was skipped.
           if (this.toolCallsCount === 0 || typeof input.durationMs === "number") {
             if (typeof input.durationMs === "number" && input.durationMs > 0 && this.activeTools.size === 0) {
               this.accumulatedToolMs += input.durationMs;
@@ -458,7 +458,7 @@ export class RunTraceCollector {
           this.activeTools.delete(input.callId);
           if (this.activeTools.size === 0 && this.toolBusyStartedAt !== null) {
             const wallDelta = Math.max(0, now - this.toolBusyStartedAt);
-            // Stream adapters like OpenCode emit tool.start and tool.end back-to-back with an authoritative durationMs.
+            // Some stream adapters emit tool.start and tool.end back-to-back with an authoritative durationMs.
             const effectiveDelta =
               typeof input.durationMs === "number" && input.durationMs > 0 && wallDelta < 5
                 ? input.durationMs

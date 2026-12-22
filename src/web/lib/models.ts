@@ -103,14 +103,11 @@ export function getModelEffortCapability(
     }
   }
 
-  if (harnessId === "codex" || harnessId === "agy" || harnessId === "qodercn") {
+  if (harnessId === "codex" || harnessId === "agy") {
     return { mode: "configurable", efforts: ["low", "medium", "high", "xhigh", "max"] };
   }
   if (harnessId === "omp") {
     return { mode: "configurable", efforts: ["minimal", "low", "medium", "high", "xhigh", "max", "auto"] };
-  }
-  if (harnessId === "opencode") {
-    return { mode: "configurable", efforts: ["low", "medium", "high"] };
   }
   return { mode: "configurable", efforts: [...REASONING_EFFORTS] };
 }

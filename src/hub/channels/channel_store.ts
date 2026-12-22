@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { atomicWriteJson } from "../../core/fs.ts";
-import type { ModelTarget } from "../../core/types.ts";
+import { HARNESS_IDS, type ModelTarget } from "../../core/types.ts";
 
 export interface TaskRef {
   root: string;
@@ -95,7 +95,7 @@ function isModelTarget(value: unknown): value is ModelTarget {
     obj
     && typeof obj === "object"
     && typeof obj.harness === "string"
-    && obj.harness.trim()
+    && (HARNESS_IDS as readonly string[]).includes(obj.harness.trim())
     && typeof obj.model === "string"
     && obj.model.trim()
     && (obj.reasoningEffort === undefined || typeof obj.reasoningEffort === "string"),

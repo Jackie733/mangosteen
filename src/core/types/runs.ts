@@ -68,7 +68,7 @@ export interface ElicitationField {
   customPlaceholder?: string;
   /**
    * True when entering `customFieldKey` may replace a required select answer (AGY ask_question,
-   * Codex requestUserInput `isOther`, Codex async questions, optional OpenCode `_custom`).
+   * Codex requestUserInput `isOther`, Codex async questions, optional ACP `_custom`).
    * Set to `false` when `customFieldKey` is strictly supplementary and cannot satisfy `required` on `key`.
    */
   customReplacesSelection?: boolean;

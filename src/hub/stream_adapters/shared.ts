@@ -52,7 +52,7 @@ export interface AdapterLineResult {
   sessionId?: string;
   effectiveModel?: string;
   modelFallback?: boolean;
-  /** Authoritative run-level totals emitted by CLIs like qodercn `result`. */
+  /** Authoritative run-level totals emitted by CLIs that report final usage summaries. */
   authoritativeUsage?: RunTokenUsage;
   authoritativeCostUsd?: number;
   authoritativeTurnsCount?: number;

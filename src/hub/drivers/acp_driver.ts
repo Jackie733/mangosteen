@@ -274,7 +274,7 @@ function toApprovalKind(permClass: ToolPermissionClass): ApprovalKind {
 
 /**
  * 从 Agent 宣告的会话模式中选择当前操作支持的第一个候选。
- * 写入运行优先匹配 Qoder `yolo`、OpenCode `build` 或 AGY `accept-edits`
+ * 写入运行优先匹配通用 ACP 的 `yolo`、`build` 或 AGY `accept-edits`
  * （AGY 的 `accept-edits` 自动批准工作区内编辑，Shell 命令仍走 `session/request_permission` 守住审批策略）。
  */
 export function resolveAcpNativeModeCandidates(

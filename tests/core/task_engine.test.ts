@@ -941,4 +941,27 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     expect(claimed!.results.find((r) => r.checkId === "a")?.passed).toBe(false);
     expect(claimed!.results.find((r) => r.checkId === "b")?.passed).toBe(true);
   });
+
+  test("drops retired harness runnerOverride on persisted queuedTurns instead of rejecting task load", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const task = await createTask(repoRoot, { title: "Retired queued turn override" });
+    const file = path.join(repoRoot, ".mangosteen", "tasks", task.id, "task.json");
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+    raw.queuedTurns = [
+      {
+        id: "q-legacy-1",
+        text: "continue work",
+        mode: "auto",
+        runnerOverride: { harness: "retired-cli", model: "legacy-model" },
+        createdAt: Date.now(),
+      },
+    ];
+    fs.writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+
+    const loaded = getTask(repoRoot, task.id).state;
+    expect(loaded.queuedTurns).toHaveLength(1);
+    expect(loaded.queuedTurns[0]?.text).toBe("continue work");
+    expect(loaded.queuedTurns[0]?.runnerOverride).toBeUndefined();
+  });
 });

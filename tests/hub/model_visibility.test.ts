@@ -73,19 +73,7 @@ const SAMPLE_HARNESSES: HarnessInfo[] = [
     models: [
       { id: "openai-codex/gpt-6.2-sol", provider: "openai-codex", tier: "sota", source: "detected" },
       { id: "anthropic/claude-opus-5-5", provider: "anthropic", tier: "sota", source: "detected" },
-      { id: "qoder-cn/Qwen4-Max", provider: "qoder-cn", tier: "sota", source: "detected" },
-    ],
-  },
-  {
-    id: "opencode",
-    label: "OpenCode",
-    subscription: "OpenCode Go / Free",
-    installed: true,
-    executable: "/usr/local/bin/opencode",
-    defaultModel: "opencode/beam-free",
-    detectedAt: 1,
-    models: [
-      { id: "opencode/beam-free", tier: "fast", source: "detected" },
+      { id: "deepseek/deepseek-v4-pro", provider: "deepseek", tier: "sota", source: "detected" },
       { id: "openrouter/auto", tier: "balanced", source: "detected" },
     ],
   },
@@ -106,7 +94,7 @@ describe("model visibility helpers", () => {
     const normalized = normalizeModelVisibilityConfig({
       harnesses: {
         codex: { mode: "allowlist", allowedModels: [] },
-        omp: { disabledProviders: ["qoder-cn", " qoder-cn ", ""], mode: "allowlist", allowedModels: ["anthropic/claude-opus-5-5"] },
+        omp: { disabledProviders: ["deepseek", " deepseek ", ""], mode: "allowlist", allowedModels: ["anthropic/claude-opus-5-5"] },
         agy: { disabled: true },
       },
     });
@@ -115,7 +103,7 @@ describe("model visibility helpers", () => {
         codex: { mode: "allowlist", allowedModels: [] },
         agy: { disabled: true },
         omp: {
-          disabledProviders: ["qoder-cn"],
+          disabledProviders: ["deepseek"],
           mode: "allowlist",
           allowedModels: ["anthropic/claude-opus-5-5"],
         },
@@ -130,12 +118,11 @@ describe("model visibility helpers", () => {
     ).toBe(true);
   });
 
-  test("resolves sub-providers from explicit provider field and opencode prefix", () => {
+  test("resolves sub-providers from explicit provider field and model id prefix", () => {
     expect(resolveModelSubProvider({ id: "openai-codex/gpt-6.2-sol", provider: "openai-codex:oauth" })).toBe("openai-codex");
     expect(resolveModelSubProvider({ id: "openrouter/auto" })).toBe("openrouter");
-    expect(resolveModelSubProvider({ id: "Qwen4-Max" })).toBeUndefined();
-    expect(collectHarnessSubProviders(SAMPLE_HARNESSES[2]!)).toEqual(["openai-codex", "anthropic", "qoder-cn"]);
-    expect(collectHarnessSubProviders(SAMPLE_HARNESSES[3]!)).toEqual(["opencode", "openrouter"]);
+    expect(resolveModelSubProvider({ id: "gpt-6.2-sol" })).toBeUndefined();
+    expect(collectHarnessSubProviders(SAMPLE_HARNESSES[2]!)).toEqual(["openai-codex", "anthropic", "deepseek", "openrouter"]);
   });
 
   test("filters models by harness toggle, sub-provider toggle, and allowlist", () => {
@@ -143,13 +130,12 @@ describe("model visibility helpers", () => {
       harnesses: {
         codex: { mode: "allowlist", allowedModels: ["gpt-6.2-sol"] },
         agy: { disabled: true },
-        omp: { disabledProviders: ["qoder-cn"] },
-        opencode: { disabledProviders: ["openrouter"] },
+        omp: { disabledProviders: ["deepseek", "openrouter"] },
       },
     };
 
     expect(getModelVisibilityStatus(visibility, "agy", { id: "gemini-4-argon" })).toBe("harness_disabled");
-    expect(getModelVisibilityStatus(visibility, "omp", { id: "qoder-cn/Qwen4-Max", provider: "qoder-cn" })).toBe(
+    expect(getModelVisibilityStatus(visibility, "omp", { id: "deepseek/deepseek-v4-pro", provider: "deepseek" })).toBe(
       "provider_disabled",
     );
     expect(getModelVisibilityStatus(visibility, "codex", { id: "gpt-6.1-terra" })).toBe("model_hidden");
@@ -161,8 +147,7 @@ describe("model visibility helpers", () => {
       "openai-codex/gpt-6.2-sol",
       "anthropic/claude-opus-5-5",
     ]);
-    expect(getVisibleModelsForHarness(SAMPLE_HARNESSES[3]!, visibility).map((m) => m.id)).toEqual(["opencode/beam-free"]);
-    expect(countVisibleModels(SAMPLE_HARNESSES, visibility, { installedOnly: true })).toEqual({ visible: 4, total: 9 });
+    expect(countVisibleModels(SAMPLE_HARNESSES, visibility, { installedOnly: true })).toEqual({ visible: 3, total: 8 });
   });
 
   test("routing and remembered targets skip disabled/hidden defaults while preserving historical runs", () => {
@@ -218,7 +203,7 @@ describe("model visibility helpers", () => {
       harnesses: {
         codex: { mode: "allowlist", allowedModels: ["gpt-6.2-sol"] },
         agy: { disabled: true },
-        omp: { disabledProviders: ["qoder-cn"] },
+        omp: { disabledProviders: ["deepseek"] },
       },
     };
 
@@ -227,8 +212,7 @@ describe("model visibility helpers", () => {
       "codex::gpt-6.2-sol",
       "omp::openai-codex/gpt-6.2-sol",
       "omp::anthropic/claude-opus-5-5",
-      "opencode::opencode/beam-free",
-      "opencode::openrouter/auto",
+      "omp::openrouter/auto",
       "agy::gemini-4-argon",
     ]);
     const preservedAgy = composerOpts.find((o) => o.key === "agy::gemini-4-argon");
@@ -251,7 +235,7 @@ describe("hub persistence and catalog probe skipping", () => {
     updateHubPreferences({
       modelVisibility: {
         harnesses: {
-          opencode: { disabled: true },
+          agy: { disabled: true },
           codex: { mode: "allowlist", allowedModels: ["gpt-6.2-sol"] },
         },
       },
@@ -259,7 +243,7 @@ describe("hub persistence and catalog probe skipping", () => {
     expect(readHubConfig().modelVisibility).toEqual({
       harnesses: {
         codex: { mode: "allowlist", allowedModels: ["gpt-6.2-sol"] },
-        opencode: { disabled: true },
+        agy: { disabled: true },
       },
     });
 
@@ -277,46 +261,43 @@ describe("hub persistence and catalog probe skipping", () => {
     fs.mkdirSync(hubDir, { recursive: true });
     fs.mkdirSync(binDir, { recursive: true });
 
-    const fakeOpencode = path.join(binDir, "opencode");
-    const fakeQoder = path.join(binDir, "qodercn");
-    fs.writeFileSync(fakeOpencode, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    fs.writeFileSync(fakeQoder, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const fakeAgy = path.join(binDir, "agy");
+    fs.writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
     const probed: string[] = [];
-    let opencodeDisabled = true;
+    let agyDisabled = true;
 
     const catalog = new HarnessCatalog({
       discoveryDeps: {
         homeDir,
         hubDir,
-        which: (cmd) => (cmd === "opencode" ? fakeOpencode : cmd === "qodercn" ? fakeQoder : null),
+        which: (cmd) => (cmd === "agy" ? fakeAgy : null),
         runCmd: async (cmd) => {
           const name = path.basename(cmd);
           probed.push(name);
-          if (name === "opencode") return { code: 0, stdout: "opencode/beam-free\n" };
-          return { code: 0, stdout: "MODEL\nQwen4-Max\n" };
+          return { code: 0, stdout: "gemini-4-argon-high\tGemini 4 Argon (High)\n" };
         },
       },
-      isHarnessDisabled: (id) => id === "opencode" && opencodeDisabled,
+      isHarnessDisabled: (id) => id === "agy" && agyDisabled,
       onChange: () => {},
     });
 
     try {
       catalog.start();
       await new Promise((r) => setTimeout(r, 80));
-      expect(probed).toEqual(["qodercn"]);
+      expect(probed).toEqual([]);
 
       // Re-enabling triggers background probe on checkNow().
-      opencodeDisabled = false;
+      agyDisabled = false;
       catalog.checkNow();
       await new Promise((r) => setTimeout(r, 80));
-      expect(probed).toEqual(["qodercn", "opencode"]);
+      expect(probed).toEqual(["agy"]);
 
       // Manual force refresh probes even if disabled again.
-      opencodeDisabled = true;
+      agyDisabled = true;
       probed.length = 0;
       await catalog.refresh();
-      expect(probed.sort()).toEqual(["opencode", "qodercn"]);
+      expect(probed).toEqual(["agy"]);
     } finally {
       catalog.stop();
     }
