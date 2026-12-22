@@ -161,6 +161,184 @@ function isSameDirAsCodeRoot(rawTarget: string, codeRoot: string): boolean {
 
 const UNSAFE_CHAIN_STATE_CMD_RE = /^(?:pushd|popd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
 const BENIGN_POST_CHECK_SENTINEL_RE = /^(?:echo|printf|true|pwd|:)(?:\s|$)/;
+const GIT_BIN_RE = /^(?:\/(?:usr\/(?:local\/)?)?bin\/)?git$/;
+const SAFE_GIT_GLOBAL_VALUE_FLAGS = new Set(["-C"]);
+const SAFE_GIT_GLOBAL_BOOL_FLAGS = new Set([
+  "-P",
+  "--no-pager",
+  "--paginate",
+  "--no-optional-locks",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+]);
+const SAFE_GIT_READONLY_SUBCOMMANDS = new Set(["status", "diff", "rev-parse", "log", "show", "ls-files"]);
+const UNSAFE_GIT_DIFF_OR_LOG_FLAGS = new Set(["--output", "--ext-diff", "--textconv"]);
+const SAFE_GIT_BRANCH_READONLY_FLAGS = new Set([
+  "--show-current",
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "-v",
+  "-vv",
+  "--verbose",
+  "--list",
+  "-l",
+]);
+
+function tokenizeShellSegment(segment: string): string[] | null {
+  const tokens: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+  let hasToken = false;
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    const next = segment[i + 1];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      else cur += ch;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === "\\" && next !== undefined) {
+        cur += next;
+        i += 1;
+        continue;
+      }
+      if (ch === "`" || (ch === "$" && next === "(")) return null;
+      if (ch === '"') inDouble = false;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "\\" && next !== undefined) {
+      cur += next;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      hasToken = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(cur);
+        cur = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    cur += ch;
+    hasToken = true;
+  }
+  if (inSingle || inDouble) return null;
+  if (hasToken) tokens.push(cur);
+  return tokens;
+}
+
+/**
+ * Returns true if a single shell segment (already validated by `splitTopLevelAndChain` to contain
+ * no pipes, redirects, semicolons, subshells, or backgrounding) is a strictly read-only Git
+ * inspection command with no config overrides (`-c`) or file-writing flags (`--output`/`--ext-diff`).
+ */
+export function isReadOnlyGitSegment(segment: string, codeRoot: string): boolean {
+  const tokens = tokenizeShellSegment(segment.trim());
+  if (!tokens || tokens.length < 2) return false;
+  if (!GIT_BIN_RE.test(tokens[0]!)) return false;
+
+  let i = 1;
+  while (i < tokens.length && tokens[i]!.startsWith("-")) {
+    const flag = tokens[i]!;
+    if (flag === "-c" || flag.startsWith("-c") || flag === "--config-env" || flag.startsWith("--config-env=")) {
+      return false;
+    }
+    if (SAFE_GIT_GLOBAL_BOOL_FLAGS.has(flag)) {
+      i += 1;
+      continue;
+    }
+    if (SAFE_GIT_GLOBAL_VALUE_FLAGS.has(flag)) {
+      const target = tokens[i + 1];
+      if (!target || !isSameDirAsCodeRoot(target, codeRoot)) return false;
+      i += 2;
+      continue;
+    }
+    if (flag.startsWith("-C") && flag.length > 2) {
+      if (!isSameDirAsCodeRoot(flag.slice(2), codeRoot)) return false;
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+
+  const subcommand = tokens[i];
+  if (!subcommand) return false;
+  const subArgs = tokens.slice(i + 1);
+
+  if (subcommand === "branch") {
+    if (subArgs.length === 0) return true;
+    return subArgs.every((arg) => SAFE_GIT_BRANCH_READONLY_FLAGS.has(arg));
+  }
+
+  if (!SAFE_GIT_READONLY_SUBCOMMANDS.has(subcommand)) {
+    return false;
+  }
+
+  if (subcommand === "diff" || subcommand === "log" || subcommand === "show") {
+    for (const arg of subArgs) {
+      if (
+        UNSAFE_GIT_DIFF_OR_LOG_FLAGS.has(arg) ||
+        arg.startsWith("--output=") ||
+        arg.startsWith("--ext-diff=") ||
+        arg.startsWith("--textconv=")
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function isBenignPostCheckSegment(segment: string, codeRoot: string): boolean {
+  if (BENIGN_POST_CHECK_SENTINEL_RE.test(segment)) return true;
+  return isReadOnlyGitSegment(segment, codeRoot);
+}
+
+/**
+ * Returns true if the entire bash command consists solely of strictly read-only inspection
+ * segments (e.g. `git status -sb && git diff --stat`, `git diff --check`, `pwd`), so running it
+ * after a verified check will not spuriously bump `mutationEpoch` or abort in-flight snapshots.
+ */
+export function isReadOnlyInspectionBashCommand(rawCommand: string, codeRoot: string): boolean {
+  if (!rawCommand.trim()) return false;
+  const unwrapped = unwrapShellCommand(rawCommand);
+  if (!unwrapped) return false;
+  const rawSegments = splitTopLevelAndChain(unwrapped);
+  if (!rawSegments || rawSegments.length === 0) return false;
+
+  let sawInspection = false;
+  for (const seg of rawSegments) {
+    const trimmed = seg.trim();
+    if (!trimmed || UNSAFE_CHAIN_STATE_CMD_RE.test(trimmed)) return false;
+    const cdMatch = /^cd\s+(.+)$/.exec(trimmed);
+    if (cdMatch) {
+      if (!isSameDirAsCodeRoot(cdMatch[1]!, codeRoot)) return false;
+      continue;
+    }
+    if (!isBenignPostCheckSegment(trimmed, codeRoot)) return false;
+    sawInspection = true;
+  }
+  return sawInspection;
+}
 
 /**
  * Matches an executed agent shell command against configured `runOnAutoCheck` commands.
@@ -238,7 +416,7 @@ export function matchAutoCheckCommands(
     let safeTail = true;
     for (let j = i + 1; j < normalizedSegments.length; j++) {
       const after = normalizedSegments[j]!;
-      if (!cmdsByNormalized.has(after) && !BENIGN_POST_CHECK_SENTINEL_RE.test(after)) {
+      if (!cmdsByNormalized.has(after) && !isBenignPostCheckSegment(after, codeRoot)) {
         safeTail = false;
         break;
       }
@@ -353,21 +531,32 @@ export class AgentVerifiedCheckTracker {
           if (callId) this.activeMutatingCalls.add(callId);
           return;
         }
-        // Check if this bash call itself is a matched auto-check command.
+        // Match configured auto-check commands BEFORE skipping read-only inspection bash calls
+        // so standalone read-only Git checks (e.g. `git diff --check`) are still passively claimed.
+        const bashCmdStr =
+          category === "bash" && ev.inputTruncated !== true
+            ? extractCommandFromToolInput(typeof ev.inputText === "string" ? ev.inputText : undefined)
+            : null;
+        const isReadOnlyBash = Boolean(bashCmdStr && isReadOnlyInspectionBashCommand(bashCmdStr, this.codeRoot));
         const matched =
-          category === "bash" && ev.inputTruncated !== true && callId
-            ? (() => {
-                const cmdStr = extractCommandFromToolInput(typeof ev.inputText === "string" ? ev.inputText : undefined);
-                return cmdStr ? matchAutoCheckCommands(cmdStr, this.codeRoot, this.autoCheckCommands) : [];
-              })()
-            : [];
+          bashCmdStr && callId ? matchAutoCheckCommands(bashCmdStr, this.codeRoot, this.autoCheckCommands) : [];
 
         if (matched.length > 0 && this.activeMutatingCalls.size === 0) {
-          // Bump epoch before recording so any older in-flight capture from a previous tool is invalidated,
-          // while allowing this isolated check command to track cleanly.
-          this.mutationEpoch += 1;
-          this.pendingCalls.set(callId, { commands: matched, startEpoch: this.mutationEpoch });
-          this.activeMutatingCalls.add(callId);
+          if (isReadOnlyBash) {
+            // Read-only matched check cannot mutate the tree; track it without bumping `mutationEpoch`
+            // so any preceding in-flight snapshot capture stays valid.
+            this.pendingCalls.set(callId, { commands: matched, startEpoch: this.mutationEpoch });
+          } else {
+            // Bump epoch before recording so any older in-flight capture from a previous tool is invalidated,
+            // while allowing this isolated check command to track cleanly.
+            this.mutationEpoch += 1;
+            this.pendingCalls.set(callId, { commands: matched, startEpoch: this.mutationEpoch });
+            this.activeMutatingCalls.add(callId);
+          }
+        } else if (isReadOnlyBash) {
+          // Pure read-only inspection (unmatched or overlapping an active mutating call):
+          // do not track and do not bump `mutationEpoch`.
+          return;
         } else {
           // Any non-read-only concurrent or unmatched tool bumps epoch, invalidating overlapping checks
           // and any in-flight snapshot captures.

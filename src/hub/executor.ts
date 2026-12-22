@@ -76,7 +76,7 @@ import {
 } from "./executor/types.ts";
 import { HarnessCatalog } from "./harness_catalog.ts";
 import { isHarnessDisabled } from "./model_visibility.ts";
-import { resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
+import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
   buildHealPrompt,
@@ -339,6 +339,7 @@ export class HubExecutor {
                     }
                   : undefined,
               }),
+              { durable: false },
             );
           } catch {
             // Best-effort handoff refresh after manual checks.
@@ -496,6 +497,7 @@ export class HubExecutor {
       ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES)
       : buildLivingHandoffMarkdown({ projectRoot: base, task, workspace });
     const promptBytes = Buffer.byteLength(built.prompt, "utf8");
+    const promptEstTokens = estimateTokens(built.prompt);
 
     return {
       taskId,
@@ -506,7 +508,7 @@ export class HubExecutor {
       ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
       codeTreeHash: insp?.codeTreeHash ?? null,
       promptBytes,
-      promptEstTokens: Math.ceil(promptBytes / 4),
+      promptEstTokens,
       sections: built.sections,
       truncatedSections: built.truncatedSections,
       promptText: built.prompt,
@@ -835,31 +837,36 @@ export class HubExecutor {
     const handoffFile = taskHandoffPath(base, opts.taskId);
     const handoffMarkdown = fs.existsSync(handoffFile) ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES) : "";
     const promptBytes = Buffer.byteLength(prompt, "utf8");
+    const promptEstTokens = estimateTokens(prompt);
 
-    atomicWriteJson(contextPath, {
-      schemaVersion: 1,
-      runId,
-      taskId: opts.taskId,
-      action: opts.action,
-      capturedAt: Date.now(),
-      handoffMode,
-      handoffReason,
-      ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
-      ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
-      dispatchReason: opts.dispatchReason,
-      selectedTarget: target,
-      routeCandidates: [target],
-      codeTreeHashBefore: codeTreeBefore,
-      handoffTotalBytes: promptBytes,
-      handoffBudgetBytes: 64 * 1024,
-      handoffEstTokens: Math.ceil(promptBytes / 4),
-      promptBytes,
-      promptEstTokens: Math.ceil(promptBytes / 4),
-      sections: promptSections,
-      truncatedSections,
-      handoffMarkdown,
-      promptText: prompt,
-    } satisfies RunContextSnapshot);
+    atomicWriteJson(
+      contextPath,
+      {
+        schemaVersion: 1,
+        runId,
+        taskId: opts.taskId,
+        action: opts.action,
+        capturedAt: Date.now(),
+        handoffMode,
+        handoffReason,
+        ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
+        ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
+        dispatchReason: opts.dispatchReason,
+        selectedTarget: target,
+        routeCandidates: [target],
+        codeTreeHashBefore: codeTreeBefore,
+        handoffTotalBytes: promptBytes,
+        handoffBudgetBytes: 64 * 1024,
+        handoffEstTokens: promptEstTokens,
+        promptBytes,
+        promptEstTokens,
+        sections: promptSections,
+        truncatedSections,
+        handoffMarkdown,
+        promptText: prompt,
+      } satisfies RunContextSnapshot,
+      { durable: false },
+    );
 
     const quotaInfo = resolveQuotaPool(target.harness, target.model);
     const modelSpec = resolveModelSpec(target.harness, target.model, harnesses);
@@ -945,6 +952,8 @@ export class HubExecutor {
       modelSpec,
       ...(task.worktree.enabled
         ? {
+            worktreePath: task.worktree.path,
+            worktreeBranch: task.worktree.branch,
             worktreeBaseBranch: task.worktree.baseBranch,
             worktreeBaseRef: task.worktree.baseRef,
           }

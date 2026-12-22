@@ -108,6 +108,7 @@ export interface StartRunOptions {
   disableRpcStdio?: boolean;
   forceFreshHandoff?: boolean;
   retriedExpiredSession?: boolean;
+  retriedTransientHandshake?: boolean;
   parentRunId?: string;
   summarizeToken?: string;
   summarySignal?: AbortSignal;

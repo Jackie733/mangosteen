@@ -43,14 +43,31 @@ function estimateWeight(relPath: string): number {
 }
 
 function runPassthrough(args: string[]): Promise<number> {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  let tempHubDir: string | null = null;
+  if (env.MANGOSTEEN_TEST_ISOLATED_HUB !== "1" && env.MANGOSTEEN_TEST_ALLOW_REAL_HUB_DIR !== "1") {
+    tempHubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-test-passthrough-hub-"));
+    env.MANGOSTEEN_HUB_DIR = tempHubDir;
+    env.MANGOSTEEN_TEST_ISOLATED_HUB = "1";
+  }
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["test", ...args], {
       cwd: ROOT,
       stdio: "inherit",
-      env: process.env,
+      env,
     });
-    child.on("close", (code) => resolve(code ?? 1));
-    child.on("error", () => resolve(1));
+    const finish = (code: number) => {
+      if (tempHubDir) {
+        try {
+          fs.rmSync(tempHubDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      resolve(code);
+    };
+    child.on("close", (code) => finish(code ?? 1));
+    child.on("error", () => finish(1));
   });
 }
 
@@ -83,6 +100,7 @@ function runTestFile(file: string, workerTmpDir: string): Promise<FileRunResult>
       TEMP: workerTmpDir,
       TMP: workerTmpDir,
       MANGOSTEEN_HUB_DIR: workerHubDir,
+      MANGOSTEEN_TEST_ISOLATED_HUB: "1",
       MANGOSTEEN_DISABLE_VERIFY_LOCK: "1",
     };
     delete env.MANGOSTEEN_RSI_DEPTH;

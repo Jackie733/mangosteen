@@ -1,5 +1,5 @@
 export type { BaselineSnapshot, ChangedFile, CommitInfo, GitObservation } from "./types.ts";
-export { resolveGitCommitEnv } from "./git/commands.ts";
+export { resolveGitCommitEnv, resolveGitCommitEnvAsync } from "./git/commands.ts";
 export {
   observeGitDirtyStatus,
   observeGitSnapshot,

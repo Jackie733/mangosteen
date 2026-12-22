@@ -305,6 +305,12 @@ export async function handleTaskDeliveryRoutes(
         taskId,
         codeRoot,
         command,
+        ...(state.worktree.enabled
+          ? {
+              expectedWorktreePath: state.worktree.path,
+              expectedBranch: state.worktree.branch,
+            }
+          : {}),
       });
       return jsonResponse({ preview });
     }

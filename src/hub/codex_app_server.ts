@@ -17,7 +17,7 @@ import { createReplySegmentTracker } from "../core/reply_segments.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import type { RunApprovalHandler } from "./approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "./elicitation_broker.ts";
-import type { RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
+import type { RunExecutionPhase, RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
 import type { CapturedGeneratedMedia } from "./media_ingest.ts";
 import {
   classifyToolName,
@@ -45,6 +45,8 @@ export interface CodexAppServerOptions {
   permissionPolicy: RunPermissionPolicy;
   externalSandboxActive: boolean;
   onActivity?: () => void;
+  onPhase?: (phase: RunExecutionPhase) => void;
+  onProtocolSetupMs?: (ms: number) => void;
   onSessionId?: (sessionId: string) => void;
   onSessionTitle?: (title: string) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
@@ -66,9 +68,26 @@ export interface CodexAppServerOptions {
 }
 
 export interface CodexAppServerHandle {
-  done: Promise<{ exitCode: number; sessionId?: string; errorMessage?: string; handshakeFailed?: boolean; resumed?: boolean }>;
+  done: Promise<{
+    exitCode: number;
+    sessionId?: string;
+    errorMessage?: string;
+    handshakeFailed?: boolean;
+    resumed?: boolean;
+    reusable?: boolean;
+  }>;
   cancel: () => void;
   steer: (input: { text: string; steerId: string }) => Promise<SteerResult>;
+}
+
+export interface CodexClientConnection {
+  readonly child: ChildProcess;
+  readonly initialized: boolean;
+  readonly activeThreadId: string | undefined;
+  isReusable(): boolean;
+  markTainted(): void;
+  executeTurn(options: CodexAppServerOptions): CodexAppServerHandle;
+  disposeAsync(graceMs?: number, onSettled?: () => void): void;
 }
 
 interface PendingRpc {
@@ -409,46 +428,281 @@ function joinTextSegments(v: unknown): string {
   return "";
 }
 
-/**
- * Drives `codex app-server --stdio` over newline-delimited JSON-RPC 2.0 (v2 protocol),
- * emitting real-time text/thinking deltas and structured tool/turn trace events.
- */
-export function driveCodexAppServerProcess(
-  child: ChildProcess,
-  options: CodexAppServerOptions,
-): CodexAppServerHandle {
-  let nextId = 1;
-  let threadId: string | undefined;
-  let turnId: string | undefined;
-  let closed = false;
-  let cancelled = false;
-  let turnDispatched = false;
-  let turnActive = false;
-  let turnCompleted = false;
-  let turnIndex = 0;
-  let lineBuf = "";
-  let actuallyResumedSession = false;
-  let threadUsageBaseline: RunTokenUsage | null = null;
-  let latestUsage: RunTokenUsage | undefined;
-  let latestContextTokens: number | undefined;
-  const pending = new Map<number, PendingRpc>();
-  const activeServerElicitations = new Map<string, string>();
-  const startedToolItems = new Map<string, number>();
-  const startedItemsById = new Map<string, Record<string, unknown>>();
-  const agentMessageDeltas = new Map<string, string>();
-  const reasoningDeltas = new Map<string, string>();
-  const completedAgentItems = new Set<string>();
-  const completedReasoningItems = new Set<string>();
-  const replyTracker = createReplySegmentTracker();
+interface CodexActiveThreadState {
+  threadId: string;
+  cwd: string;
+  sandboxMode: CodexNativeSandboxMode;
+}
 
-  let resolveTurnCompletion: ((turn: Record<string, unknown>) => void) | null = null;
-  let rejectTurnCompletion: ((err: Error) => void) | null = null;
+interface CodexTurnBinding {
+  options: CodexAppServerOptions;
+  cancelled: boolean;
+  runFinished: boolean;
+  threadId: string | undefined;
+  turnId: string | undefined;
+  turnDispatched: boolean;
+  turnActive: boolean;
+  turnCompleted: boolean;
+  turnIndex: number;
+  actuallyResumedSession: boolean;
+  threadUsageBaseline: RunTokenUsage | null;
+  latestReportedTotal: RunTokenUsage | undefined;
+  latestUsage: RunTokenUsage | undefined;
+  latestContextTokens: number | undefined;
+  activeServerElicitations: Map<string, string>;
+  startedToolItems: Map<string, number>;
+  startedItemsById: Map<string, Record<string, unknown>>;
+  agentMessageDeltas: Map<string, string>;
+  reasoningDeltas: Map<string, string>;
+  completedAgentItems: Set<string>;
+  completedReasoningItems: Set<string>;
+  replyTracker: ReturnType<typeof createReplySegmentTracker>;
+  turnCompletionPromise: Promise<Record<string, unknown>>;
+  resolveTurnCompletion: (turn: Record<string, unknown>) => void;
+  rejectTurnCompletion: (err: Error) => void;
+}
+
+function createCodexTurnBinding(options: CodexAppServerOptions): CodexTurnBinding {
+  let resolveTurnCompletion!: (turn: Record<string, unknown>) => void;
+  let rejectTurnCompletion!: (err: Error) => void;
   const turnCompletionPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
     resolveTurnCompletion = resolve;
     rejectTurnCompletion = reject;
   });
-  // Prevent unhandled rejection if child exits or is cancelled before turnCompletionPromise is awaited.
   turnCompletionPromise.catch(() => {});
+  return {
+    options,
+    cancelled: false,
+    runFinished: false,
+    threadId: undefined,
+    turnId: undefined,
+    turnDispatched: false,
+    turnActive: false,
+    turnCompleted: false,
+    turnIndex: 0,
+    actuallyResumedSession: false,
+    threadUsageBaseline: null,
+    latestReportedTotal: undefined,
+    latestUsage: undefined,
+    latestContextTokens: undefined,
+    activeServerElicitations: new Map<string, string>(),
+    startedToolItems: new Map<string, number>(),
+    startedItemsById: new Map<string, Record<string, unknown>>(),
+    agentMessageDeltas: new Map<string, string>(),
+    reasoningDeltas: new Map<string, string>(),
+    completedAgentItems: new Set<string>(),
+    completedReasoningItems: new Set<string>(),
+    replyTracker: createReplySegmentTracker(),
+    turnCompletionPromise,
+    resolveTurnCompletion,
+    rejectTurnCompletion,
+  };
+}
+
+function isCodexProcessGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function isCodexPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function sendCodexProcessGroupSignal(child: ChildProcess, signal: NodeJS.Signals): boolean {
+  const pid = child.pid;
+  if (!pid) return false;
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ESRCH") {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill(signal);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    try {
+      child.kill(signal);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function createCodexProcessTerminator(child: ChildProcess): {
+  terminate(graceMs: number, onSettled?: () => void): void;
+} {
+  let settled = false;
+  let sigtermSent = false;
+  let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  let killTimer: ReturnType<typeof setTimeout> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let maxPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let exitListener: (() => void) | null = null;
+  const settledCallbacks = new Set<() => void>();
+
+  const clearTimers = () => {
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (maxPollTimer) {
+      clearTimeout(maxPollTimer);
+      maxPollTimer = null;
+    }
+    if (exitListener) {
+      child.off("exit", exitListener);
+      exitListener = null;
+    }
+  };
+
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    for (const cb of Array.from(settledCallbacks)) {
+      settledCallbacks.delete(cb);
+      try {
+        cb();
+      } catch {
+        // Ignore callback errors.
+      }
+    }
+  };
+
+  const isGroupGone = (pid: number) =>
+    !isCodexProcessGroupAlive(pid) && (child.exitCode !== null || child.signalCode !== null || !isCodexPidAlive(pid));
+
+  const startSigtermEscalation = (pid: number) => {
+    if (settled) return;
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (sigtermSent) return;
+    sigtermSent = true;
+
+    sendCodexProcessGroupSignal(child, "SIGTERM");
+    if (isGroupGone(pid)) {
+      finish();
+      return;
+    }
+
+    pollTimer = setInterval(() => {
+      if (isGroupGone(pid)) {
+        finish();
+      }
+    }, 50);
+    pollTimer.unref?.();
+
+    killTimer = setTimeout(() => {
+      killTimer = null;
+      if (settled) return;
+      if (isGroupGone(pid)) {
+        finish();
+        return;
+      }
+      sendCodexProcessGroupSignal(child, "SIGKILL");
+      if (isGroupGone(pid)) {
+        finish();
+        return;
+      }
+      maxPollTimer = setTimeout(() => {
+        maxPollTimer = null;
+        if (isGroupGone(pid)) {
+          finish();
+        } else if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }, 2000);
+      maxPollTimer.unref?.();
+    }, 1000);
+    killTimer.unref?.();
+  };
+
+  return {
+    terminate(graceMs: number, onSettled?: () => void) {
+      if (onSettled) {
+        if (settled) {
+          onSettled();
+          return;
+        }
+        settledCallbacks.add(onSettled);
+      }
+      if (settled) return;
+
+      const pid = child.pid;
+      if (!pid || isGroupGone(pid)) {
+        finish();
+        return;
+      }
+
+      const delay = Math.max(0, graceMs);
+      if (delay <= 0) {
+        startSigtermEscalation(pid);
+        return;
+      }
+
+      if (sigtermSent || graceTimer) return;
+
+      exitListener = () => {
+        if (isGroupGone(pid)) {
+          finish();
+        }
+      };
+      child.once("exit", exitListener);
+
+      graceTimer = setTimeout(() => {
+        graceTimer = null;
+        startSigtermEscalation(pid);
+      }, delay);
+      graceTimer.unref?.();
+    },
+  };
+}
+
+/**
+ * L1 长驻 Codex App-Server JSON-RPC 2.0 连接：维护单进程生命周期、协议握手、`activeThread`
+ * 热会话状态与每线程 Token 累计基线，并通过 L2 `CodexTurnBinding` 严格隔离每轮回调与状态。
+ */
+export function createCodexClientConnection(child: ChildProcess): CodexClientConnection {
+  let nextId = 1;
+  let closed = false;
+  let tainted = false;
+  let childExited = false;
+  let initialized = false;
+  let granularApprovalUnsupported = false;
+  let lineBuf = "";
+  let activeThread: CodexActiveThreadState | null = null;
+  let currentTurn: CodexTurnBinding | null = null;
+  const pending = new Map<number, PendingRpc>();
+  const lastTotalUsageByThread = new Map<string, RunTokenUsage>();
+  const terminator = createCodexProcessTerminator(child);
 
   // Ignore async EPIPE/broken-pipe errors when writing to a concurrently exiting child stdin.
   child.stdin?.on("error", () => {});
@@ -480,6 +734,21 @@ export function driveCodexAppServerProcess(
   };
 
   const handleServerRequest = async (id: unknown, method: string, params: Record<string, unknown>) => {
+    const turn = currentTurn;
+    if (!turn) {
+      if (COMMAND_APPROVAL_METHODS.has(method) || FILE_CHANGE_APPROVAL_METHODS.has(method)) {
+        writeJsonLine({ jsonrpc: "2.0", id, result: { decision: "decline" } });
+      } else if (method === "item/tool/requestUserInput") {
+        writeJsonLine({ jsonrpc: "2.0", id, result: { answers: {} } });
+      } else if (method === "mcpServer/elicitation/request") {
+        writeJsonLine({ jsonrpc: "2.0", id, result: { action: "cancel", content: null, _meta: null } });
+      } else {
+        writeJsonLine({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unsupported client method: ${method}` } });
+      }
+      return;
+    }
+    const { options } = turn;
+
     if (COMMAND_APPROVAL_METHODS.has(method) || FILE_CHANGE_APPROVAL_METHODS.has(method)) {
       const isCommand = COMMAND_APPROVAL_METHODS.has(method);
       const itemId =
@@ -492,10 +761,10 @@ export function driveCodexAppServerProcess(
         ? options.onApprovalRequest({
             protocol: "codex",
             kind: "command",
-            command: extractCodexCommand(params, startedItemsById.get(itemId)),
+            command: extractCodexCommand(params, turn.startedItemsById.get(itemId)),
           })
         : options.onApprovalRequest({ protocol: "codex", kind: "file_write" });
-      if (closed || cancelled) return;
+      if (closed || turn.cancelled) return;
       writeJsonLine({ jsonrpc: "2.0", id, result: { decision: allowed ? "accept" : "decline" } });
       return;
     }
@@ -508,14 +777,14 @@ export function driveCodexAppServerProcess(
       const itemId =
         typeof params.itemId === "string" && params.itemId.trim()
           ? params.itemId.trim()
-          : `codex-question-${turnIndex}-${Date.now()}`;
-      const turn = Math.max(1, turnIndex);
+          : `codex-question-${turn.turnIndex}-${Date.now()}`;
+      const turnNum = Math.max(1, turn.turnIndex);
       const startedAt = Date.now();
-      replyTracker.onToolCall("request_user_input");
+      turn.replyTracker.onToolCall("request_user_input");
       const inp = formatToolInputBounded({ questions: params.questions });
       options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId: itemId,
         toolName: "request_user_input",
         category: "other",
@@ -536,22 +805,22 @@ export function driveCodexAppServerProcess(
           message,
           fields,
           onCreated: (eid) => {
-            activeServerElicitations.set(reqKey, eid);
+            turn.activeServerElicitations.set(reqKey, eid);
           },
         });
       } catch {
         response = { action: "cancel" };
       } finally {
-        activeServerElicitations.delete(reqKey);
+        turn.activeServerElicitations.delete(reqKey);
       }
 
-      if (closed || cancelled) return;
+      if (closed || turn.cancelled) return;
       const answers = buildCodexUserInputAnswers(fields, response);
       writeJsonLine({ jsonrpc: "2.0", id, result: { answers } });
       const summary = formatElicitationAnswerSummary(fields, response);
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId: itemId,
         toolName: "request_user_input",
         category: "other",
@@ -588,15 +857,15 @@ export function driveCodexAppServerProcess(
             ...(serverName ? { serverName } : {}),
             message: message || (serverName ? `${serverName} 需要你完成网页授权` : "需要你完成网页授权"),
             onCreated: (eid) => {
-              activeServerElicitations.set(reqKey, eid);
+              turn.activeServerElicitations.set(reqKey, eid);
             },
           });
         } catch {
           response = { action: "cancel" };
         } finally {
-          activeServerElicitations.delete(reqKey);
+          turn.activeServerElicitations.delete(reqKey);
         }
-        if (closed || cancelled) return;
+        if (closed || turn.cancelled) return;
         writeJsonLine({
           jsonrpc: "2.0",
           id,
@@ -626,16 +895,16 @@ export function driveCodexAppServerProcess(
           message: message || (serverName ? `${serverName} 请求补充信息` : "需要你补充表单信息"),
           requestedSchema,
           onCreated: (eid) => {
-            activeServerElicitations.set(reqKey, eid);
+            turn.activeServerElicitations.set(reqKey, eid);
           },
         });
       } catch {
         response = { action: "cancel" };
       } finally {
-        activeServerElicitations.delete(reqKey);
+        turn.activeServerElicitations.delete(reqKey);
       }
 
-      if (closed || cancelled) return;
+      if (closed || turn.cancelled) return;
       writeJsonLine({
         jsonrpc: "2.0",
         id,
@@ -655,23 +924,24 @@ export function driveCodexAppServerProcess(
     });
   };
 
-  const handleItemStarted = (item: Record<string, unknown>) => {
+  const handleItemStarted = (turn: CodexTurnBinding, item: Record<string, unknown>) => {
+    const { options } = turn;
     const itemType = typeof item.type === "string" ? item.type : "";
-    const callId = typeof item.id === "string" ? item.id : `codex-item-${turnIndex}-${Date.now()}`;
+    const callId = typeof item.id === "string" ? item.id : `codex-item-${turn.turnIndex}-${Date.now()}`;
     if (typeof item.id === "string" && item.id) {
-      startedItemsById.set(item.id, item);
+      turn.startedItemsById.set(item.id, item);
     }
-    const turn = Math.max(1, turnIndex);
+    const turnNum = Math.max(1, turn.turnIndex);
 
     if (itemType === "commandExecution") {
-      replyTracker.onToolCall("exec");
-      startedToolItems.set(callId, Date.now());
+      turn.replyTracker.onToolCall("exec");
+      turn.startedToolItems.set(callId, Date.now());
       const command = typeof item.command === "string" ? item.command : "";
       const mgsCommand = extractMgsCommand("bash", { command });
       const inp = formatToolInputBounded({ command });
       options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "exec",
         category: mgsCommand ? "mgs_cli" : "bash",
@@ -685,15 +955,15 @@ export function driveCodexAppServerProcess(
 
     if (itemType === "mcpToolCall" || itemType === "dynamicToolCall") {
       const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool";
-      replyTracker.onToolCall(toolName);
-      startedToolItems.set(callId, Date.now());
+      turn.replyTracker.onToolCall(toolName);
+      turn.startedToolItems.set(callId, Date.now());
       const argsObj = item.arguments;
       const mgsCommand = extractMgsCommand(toolName, argsObj);
       const files = extractTouchedFiles(toolName, argsObj).all;
       const inp = formatToolInputBounded(argsObj);
       options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName,
         category: mgsCommand ? "mgs_cli" : "mcp",
@@ -707,12 +977,12 @@ export function driveCodexAppServerProcess(
     }
 
     if (itemType === "webSearch") {
-      replyTracker.onToolCall("web_search");
-      startedToolItems.set(callId, Date.now());
+      turn.replyTracker.onToolCall("web_search");
+      turn.startedToolItems.set(callId, Date.now());
       const query = typeof item.query === "string" ? item.query : "";
       options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "web_search",
         category: "web",
@@ -722,8 +992,8 @@ export function driveCodexAppServerProcess(
     }
 
     if (isImageGenerationItem(item, itemType)) {
-      replyTracker.onToolCall("image_gen");
-      startedToolItems.set(callId, Date.now());
+      turn.replyTracker.onToolCall("image_gen");
+      turn.startedToolItems.set(callId, Date.now());
       const prompt =
         typeof item.revisedPrompt === "string"
           ? item.revisedPrompt
@@ -732,7 +1002,7 @@ export function driveCodexAppServerProcess(
             : "";
       options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "image_gen",
         category: "media",
@@ -742,12 +1012,12 @@ export function driveCodexAppServerProcess(
     }
 
     if (itemType === "imageView" || itemType === "image_view") {
-      replyTracker.onToolCall("view_image");
-      startedToolItems.set(callId, Date.now());
+      turn.replyTracker.onToolCall("view_image");
+      turn.startedToolItems.set(callId, Date.now());
       const imgPath = typeof item.path === "string" ? item.path.trim() : "";
       options.onTraceEvent?.({
         type: "tool.start",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "view_image",
         category: "read",
@@ -757,13 +1027,14 @@ export function driveCodexAppServerProcess(
     }
   };
 
-  const handleItemCompleted = (item: Record<string, unknown>) => {
+  const handleItemCompleted = (turn: CodexTurnBinding, item: Record<string, unknown>) => {
+    const { options } = turn;
     const itemType = typeof item.type === "string" ? item.type : "";
-    const callId = typeof item.id === "string" ? item.id : `codex-item-${turnIndex}`;
-    startedItemsById.delete(callId);
-    const turn = Math.max(1, turnIndex);
-    const startedAt = startedToolItems.get(callId);
-    if (startedAt !== undefined) startedToolItems.delete(callId);
+    const callId = typeof item.id === "string" ? item.id : `codex-item-${turn.turnIndex}`;
+    turn.startedItemsById.delete(callId);
+    const turnNum = Math.max(1, turn.turnIndex);
+    const startedAt = turn.startedToolItems.get(callId);
+    if (startedAt !== undefined) turn.startedToolItems.delete(callId);
     const startedAtMs = typeof item.startedAtMs === "number" && Number.isFinite(item.startedAtMs) ? item.startedAtMs : undefined;
     const completedAtMs =
       typeof item.completedAtMs === "number" && Number.isFinite(item.completedAtMs) ? item.completedAtMs : undefined;
@@ -786,10 +1057,10 @@ export function driveCodexAppServerProcess(
           : rawReportedDuration ?? wallClockDuration;
 
     if (itemType === "agentMessage") {
-      completedAgentItems.add(callId);
+      turn.completedAgentItems.add(callId);
       const asyncQuestions = parseCodexAsyncQuestions(item.questions);
-      const rawText = typeof item.text === "string" ? item.text : agentMessageDeltas.get(callId) ?? "";
-      agentMessageDeltas.delete(callId);
+      const rawText = typeof item.text === "string" ? item.text : turn.agentMessageDeltas.get(callId) ?? "";
+      turn.agentMessageDeltas.delete(callId);
       const rawPhase = typeof item.phase === "string" ? item.phase : undefined;
       const phase =
         rawPhase === "commentary" || rawPhase === "final_answer" ? rawPhase : undefined;
@@ -805,27 +1076,27 @@ export function driveCodexAppServerProcess(
       const bounded = formatTraceTextBounded(clean);
       options.onTraceEvent?.({
         type: "assistant.message",
-        turnIndex: turn,
+        turnIndex: turnNum,
         text: bounded.text,
         ...(phase ? { phase } : {}),
         ...(bounded.truncated ? { truncated: true } : {}),
       });
       options.onDisplayText?.(`${clean}\n`);
-      replyTracker.pushAssistantMessage(clean, phase);
+      turn.replyTracker.pushAssistantMessage(clean, phase);
       return;
     }
 
     if (itemType === "reasoning") {
-      completedReasoningItems.add(callId);
+      turn.completedReasoningItems.add(callId);
       const summaryTxt = joinTextSegments(item.summary).trim();
       const contentTxt = joinTextSegments(item.content).trim();
-      const rawThink = contentTxt || summaryTxt || (reasoningDeltas.get(callId) ?? "").trim();
-      reasoningDeltas.delete(callId);
+      const rawThink = contentTxt || summaryTxt || (turn.reasoningDeltas.get(callId) ?? "").trim();
+      turn.reasoningDeltas.delete(callId);
       if (!rawThink) return;
       const bounded = formatTraceTextBounded(rawThink);
       options.onTraceEvent?.({
         type: "thinking",
-        turnIndex: turn,
+        turnIndex: turnNum,
         text: bounded.text,
         ...(bounded.truncated ? { truncated: true } : {}),
       });
@@ -844,7 +1115,7 @@ export function driveCodexAppServerProcess(
         const inp = formatToolInputBounded({ command });
         options.onTraceEvent?.({
           type: "tool.start",
-          turnIndex: turn,
+          turnIndex: turnNum,
           callId,
           toolName: "exec",
           category: cat,
@@ -857,7 +1128,7 @@ export function driveCodexAppServerProcess(
       const boundedOut = formatToolOutputBounded(rawOut);
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "exec",
         category: cat,
@@ -884,7 +1155,7 @@ export function driveCodexAppServerProcess(
         const inp = formatToolInputBounded(argsObj);
         options.onTraceEvent?.({
           type: "tool.start",
-          turnIndex: turn,
+          turnIndex: turnNum,
           callId,
           toolName,
           category: mgsCommand ? "mgs_cli" : "mcp",
@@ -899,7 +1170,7 @@ export function driveCodexAppServerProcess(
       const isError = Boolean(item.error) || item.status === "failed" || item.success === false;
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName,
         category: mgsCommand ? "mgs_cli" : "mcp",
@@ -921,7 +1192,7 @@ export function driveCodexAppServerProcess(
       if (startedAt === undefined) {
         options.onTraceEvent?.({
           type: "tool.start",
-          turnIndex: turn,
+          turnIndex: turnNum,
           callId,
           toolName: "web_search",
           category: "web",
@@ -930,7 +1201,7 @@ export function driveCodexAppServerProcess(
       }
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "web_search",
         category: "web",
@@ -941,7 +1212,7 @@ export function driveCodexAppServerProcess(
     }
 
     if (itemType === "fileChange") {
-      replyTracker.onToolCall("file_change");
+      turn.replyTracker.onToolCall("file_change");
       const changes = Array.isArray(item.changes) ? item.changes : [];
       const files = changes
         .map((c) => (c && typeof c === "object" ? String((c as Record<string, unknown>).path ?? "") : ""))
@@ -949,7 +1220,7 @@ export function driveCodexAppServerProcess(
       const summary = files.slice(0, 3).join(", ") + (files.length > 3 ? ` (+${files.length - 3})` : "");
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "file_change",
         category: "write",
@@ -961,7 +1232,7 @@ export function driveCodexAppServerProcess(
     }
 
     if (isImageGenerationItem(item, itemType)) {
-      replyTracker.onToolCall("image_gen");
+      turn.replyTracker.onToolCall("image_gen");
       const revisedPrompt =
         typeof item.revisedPrompt === "string"
           ? item.revisedPrompt.trim()
@@ -990,7 +1261,7 @@ export function driveCodexAppServerProcess(
       if (startedAt === undefined) {
         options.onTraceEvent?.({
           type: "tool.start",
-          turnIndex: turn,
+          turnIndex: turnNum,
           callId,
           toolName: "image_gen",
           category: "media",
@@ -1003,7 +1274,7 @@ export function driveCodexAppServerProcess(
         : savedPath || (base64Data ? "图片已生成" : fileId ? `远程图片 fileId: ${fileId}（未提供本地文件或内联图像数据）` : "图片已生成");
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "image_gen",
         category: "media",
@@ -1028,13 +1299,13 @@ export function driveCodexAppServerProcess(
     }
 
     if (itemType === "imageView" || itemType === "image_view") {
-      replyTracker.onToolCall("view_image");
+      turn.replyTracker.onToolCall("view_image");
       const imgPath = typeof item.path === "string" ? item.path.trim() : "";
       const summary = imgPath.slice(0, 90) || "查看图片";
       if (startedAt === undefined) {
         options.onTraceEvent?.({
           type: "tool.start",
-          turnIndex: turn,
+          turnIndex: turnNum,
           callId,
           toolName: "view_image",
           category: "read",
@@ -1044,7 +1315,7 @@ export function driveCodexAppServerProcess(
       }
       options.onTraceEvent?.({
         type: "tool.end",
-        turnIndex: turn,
+        turnIndex: turnNum,
         callId,
         toolName: "view_image",
         category: "read",
@@ -1059,21 +1330,25 @@ export function driveCodexAppServerProcess(
     if (itemType === "contextCompaction") {
       options.onTraceEvent?.({
         type: "context.compaction",
-        turnIndex: turn,
+        turnIndex: turnNum,
         mode: "explicit",
       });
     }
   };
 
   const handleNotification = (method: string, params: Record<string, unknown>) => {
+    const turn = currentTurn;
+    if (!turn) return;
+    const { options } = turn;
+
     if (method === "turn/started") {
-      turnIndex += 1;
+      turn.turnIndex += 1;
       const tObj = params.turn && typeof params.turn === "object" ? (params.turn as Record<string, unknown>) : null;
-      if (tObj && typeof tObj.id === "string") turnId = tObj.id;
-      if (!turnCompleted && !cancelled && !closed) {
-        turnActive = true;
+      if (tObj && typeof tObj.id === "string") turn.turnId = tObj.id;
+      if (!turn.turnCompleted && !turn.cancelled && !closed) {
+        turn.turnActive = true;
       }
-      options.onTraceEvent?.({ type: "turn.start", turnIndex });
+      options.onTraceEvent?.({ type: "turn.start", turnIndex: turn.turnIndex });
       return;
     }
 
@@ -1082,7 +1357,7 @@ export function driveCodexAppServerProcess(
       const itemId = typeof params.itemId === "string" ? params.itemId : "";
       if (!delta) return;
       if (itemId) {
-        agentMessageDeltas.set(itemId, (agentMessageDeltas.get(itemId) ?? "") + delta);
+        turn.agentMessageDeltas.set(itemId, (turn.agentMessageDeltas.get(itemId) ?? "") + delta);
       }
       options.onDelta?.("text", delta);
       return;
@@ -1093,19 +1368,19 @@ export function driveCodexAppServerProcess(
       const itemId = typeof params.itemId === "string" ? params.itemId : "";
       if (!delta) return;
       if (itemId) {
-        reasoningDeltas.set(itemId, (reasoningDeltas.get(itemId) ?? "") + delta);
+        turn.reasoningDeltas.set(itemId, (turn.reasoningDeltas.get(itemId) ?? "") + delta);
       }
       options.onDelta?.("thinking", delta);
       return;
     }
 
     if (method === "item/started" && params.item && typeof params.item === "object") {
-      handleItemStarted(params.item as Record<string, unknown>);
+      handleItemStarted(turn, params.item as Record<string, unknown>);
       return;
     }
 
     if (method === "item/completed" && params.item && typeof params.item === "object") {
-      handleItemCompleted(params.item as Record<string, unknown>);
+      handleItemCompleted(turn, params.item as Record<string, unknown>);
       return;
     }
 
@@ -1116,21 +1391,25 @@ export function driveCodexAppServerProcess(
       const normalizedTotal = total ? normalizeCodexTokenUsage(total) : undefined;
       const normalizedLast = last ? normalizeCodexTokenUsage(last) : undefined;
 
+      if (normalizedTotal) {
+        turn.latestReportedTotal = normalizedTotal;
+      }
+
       // thread/resume 可能在 turn/start 之前先推送历史累计 total；将其记作本轮基线而不计入本轮用量。
-      if (!turnDispatched) {
+      if (!turn.turnDispatched) {
         if (normalizedTotal) {
-          threadUsageBaseline = normalizedTotal;
+          turn.threadUsageBaseline = normalizedTotal;
         }
         return;
       }
 
       let runUsage: RunTokenUsage | undefined;
       if (normalizedTotal) {
-        if (threadUsageBaseline === null) {
-          if (actuallyResumedSession && normalizedLast && normalizedTotal.totalTokens >= normalizedLast.totalTokens) {
-            threadUsageBaseline = subtractCodexTokenUsage(normalizedTotal, normalizedLast);
+        if (turn.threadUsageBaseline === null) {
+          if (turn.actuallyResumedSession && normalizedLast && normalizedTotal.totalTokens >= normalizedLast.totalTokens) {
+            turn.threadUsageBaseline = subtractCodexTokenUsage(normalizedTotal, normalizedLast);
           } else {
-            threadUsageBaseline = {
+            turn.threadUsageBaseline = {
               inputTokens: 0,
               uncachedInputTokens: 0,
               cacheReadTokens: 0,
@@ -1141,17 +1420,17 @@ export function driveCodexAppServerProcess(
             };
           }
         }
-        runUsage = subtractCodexTokenUsage(normalizedTotal, threadUsageBaseline);
+        runUsage = subtractCodexTokenUsage(normalizedTotal, turn.threadUsageBaseline);
       } else if (normalizedLast) {
-        runUsage = addCodexTokenUsage(latestUsage, normalizedLast);
+        runUsage = addCodexTokenUsage(turn.latestUsage, normalizedLast);
       }
 
       if (runUsage && runUsage.totalTokens > 0) {
-        latestUsage = runUsage;
-        options.onUsage?.(runUsage, Math.max(1, turnIndex));
+        turn.latestUsage = runUsage;
+        options.onUsage?.(runUsage, Math.max(1, turn.turnIndex));
       }
       const lastInput = last ? toSafeCount(last.inputTokens ?? last.input_tokens) : 0;
-      if (lastInput > 0) latestContextTokens = lastInput;
+      if (lastInput > 0) turn.latestContextTokens = lastInput;
       if (lastInput > 0 || (runUsage && runUsage.totalTokens > 0)) {
         options.onContextUsage?.({
           ...(lastInput > 0 ? { contextTokens: lastInput } : {}),
@@ -1164,9 +1443,9 @@ export function driveCodexAppServerProcess(
     if (method === "serverRequest/resolved") {
       if (params.requestId !== undefined && params.requestId !== null) {
         const reqKey = String(params.requestId);
-        const eid = activeServerElicitations.get(reqKey);
+        const eid = turn.activeServerElicitations.get(reqKey);
         if (eid) {
-          activeServerElicitations.delete(reqKey);
+          turn.activeServerElicitations.delete(reqKey);
           options.onCancelElicitation?.(eid, "server_resolved");
         }
       }
@@ -1176,17 +1455,17 @@ export function driveCodexAppServerProcess(
     if (method === "thread/name/updated") {
       const eventThreadId = typeof params.threadId === "string" ? params.threadId : undefined;
       const rawName = typeof params.threadName === "string" ? params.threadName.trim() : "";
-      if (rawName && (!eventThreadId || !threadId || eventThreadId === threadId)) {
+      if (rawName && (!eventThreadId || !turn.threadId || eventThreadId === turn.threadId)) {
         options.onSessionTitle?.(rawName);
       }
       return;
     }
 
     if (method === "turn/completed") {
-      turnCompleted = true;
-      turnActive = false;
+      turn.turnCompleted = true;
+      turn.turnActive = false;
       const tObj = (params.turn && typeof params.turn === "object" ? params.turn : {}) as Record<string, unknown>;
-      resolveTurnCompletion?.(tObj);
+      turn.resolveTurnCompletion(tObj);
       return;
     }
 
@@ -1214,7 +1493,7 @@ export function driveCodexAppServerProcess(
       return;
     }
     if (!msg || typeof msg !== "object") return;
-    options.onActivity?.();
+    currentTurn?.options.onActivity?.();
 
     const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined && msg.id !== null;
     const hasMethod = typeof msg.method === "string";
@@ -1250,7 +1529,7 @@ export function driveCodexAppServerProcess(
 
   const utf8Decoder = new StringDecoder("utf8");
   const onStdoutData = (buf: Buffer) => {
-    if (buf.length > 0) options.onActivity?.();
+    if (buf.length > 0) currentTurn?.options.onActivity?.();
     const chunk = utf8Decoder.write(buf);
     let nlIdx = chunk.indexOf("\n");
     if (nlIdx === -1) {
@@ -1281,34 +1560,50 @@ export function driveCodexAppServerProcess(
       req.reject(err);
     }
     pending.clear();
-    rejectTurnCompletion?.(err);
+    currentTurn?.rejectTurnCompletion(err);
   };
 
   child.stdout?.on("data", onStdoutData);
 
   const onExitOrClose = (code: number | null) => {
+    childExited = true;
     closed = true;
-    turnActive = false;
-    turnCompleted = true;
-    rejectAllPending(new Error(`codex app-server exited unexpectedly (code=${code ?? "null"})`));
+    tainted = true;
+    const expectedShutdown = !currentTurn || currentTurn.runFinished;
+    if (currentTurn) {
+      currentTurn.turnActive = false;
+      currentTurn.turnCompleted = true;
+      currentTurn.runFinished = true;
+    }
+    if (!expectedShutdown) {
+      rejectAllPending(new Error(`codex app-server exited unexpectedly (code=${code ?? "null"})`));
+    }
   };
   const onChildError = (err: Error) => {
+    childExited = true;
     closed = true;
-    turnActive = false;
-    turnCompleted = true;
+    tainted = true;
+    if (currentTurn) {
+      currentTurn.turnActive = false;
+      currentTurn.turnCompleted = true;
+      currentTurn.runFinished = true;
+    }
     rejectAllPending(err);
   };
   child.once("close", onExitOrClose);
   child.once("error", onChildError);
 
-  const cleanupChild = () => {
-    closed = true;
-    turnActive = false;
-    turnCompleted = true;
-    for (const req of pending.values()) {
-      req.reject(new Error("codex app-server session finished"));
+  const disposeAsync = (graceMs = 300, onSettled?: () => void) => {
+    const turn = currentTurn;
+    if (turn) {
+      turn.turnActive = false;
+      turn.turnCompleted = true;
+      turn.runFinished = true;
     }
-    pending.clear();
+    closed = true;
+    tainted = true;
+    rejectAllPending(new Error("codex app-server disposed"));
+    currentTurn = null;
     child.stdout?.off("data", onStdoutData);
     child.off("close", onExitOrClose);
     child.off("error", onChildError);
@@ -1317,286 +1612,390 @@ export function driveCodexAppServerProcess(
     } catch {
       // Ignore stdin close errors.
     }
+    terminator.terminate(graceMs, onSettled);
   };
 
-  const runProtocol = async (): Promise<{
-    exitCode: number;
-    sessionId?: string;
-    errorMessage?: string;
-    handshakeFailed?: boolean;
-    resumed?: boolean;
-  }> => {
-    let actuallyResumed: boolean | undefined = options.resumedSessionId ? false : undefined;
-    try {
-      await sendRequest("initialize", {
-        clientInfo: { name: "mangosteen", title: "Mangosteen", version: "5.0.0" },
-        capabilities: { experimentalApi: true },
-      });
-      writeJsonLine({ jsonrpc: "2.0", method: "initialized" });
+  const isReusable = () => !closed && !childExited && !tainted && initialized && currentTurn === null;
 
-      const resolvedModel = options.model && options.model !== "default" ? options.model : undefined;
-      const {
-        sandbox: sandboxMode,
-        approvalPolicy: initialApprovalPolicy,
-        sandboxPolicy,
-      } = resolveCodexNativePolicies(
-        options.permissionPolicy,
-        options.externalSandboxActive,
-        Boolean(options.onElicitationRequest),
-      );
-      let effectiveApprovalPolicy: CodexNativeApprovalPolicy = initialApprovalPolicy;
+  const executeTurn = (options: CodexAppServerOptions): CodexAppServerHandle => {
+    if (currentTurn !== null) {
+      throw new Error("codex app-server connection already has an active turn");
+    }
+    const turn = createCodexTurnBinding(options);
+    currentTurn = turn;
 
-      const sendWithApprovalFallback = async <T>(
-        method: string,
-        buildParams: (policy: CodexNativeApprovalPolicy) => Record<string, unknown>,
-      ): Promise<T> => {
-        try {
-          return await sendRequest<T>(method, buildParams(effectiveApprovalPolicy));
-        } catch (err) {
-          if (effectiveApprovalPolicy !== "never" && !closed && isGranularApprovalRejected(err)) {
-            effectiveApprovalPolicy = "never";
-            return await sendRequest<T>(method, buildParams("never"));
-          }
-          throw err;
+    const runProtocol = async (): Promise<{
+      exitCode: number;
+      sessionId?: string;
+      errorMessage?: string;
+      handshakeFailed?: boolean;
+      resumed?: boolean;
+      reusable?: boolean;
+    }> => {
+      const setupStartedAt = Date.now();
+      let actuallyResumed: boolean | undefined = options.resumedSessionId ? false : undefined;
+      try {
+        if (!initialized) {
+          options.onPhase?.("initializing");
+          await sendRequest("initialize", {
+            clientInfo: { name: "mangosteen", title: "Mangosteen", version: "5.0.0" },
+            capabilities: { experimentalApi: true },
+          });
+          writeJsonLine({ jsonrpc: "2.0", method: "initialized" });
+          initialized = true;
         }
-      };
 
-      let threadResult: Record<string, unknown> | null = null;
-      if (options.resumedSessionId) {
-        try {
-          const resumed = await sendWithApprovalFallback<Record<string, unknown>>("thread/resume", (policy) => ({
-            threadId: options.resumedSessionId,
+        const resolvedModel = options.model && options.model !== "default" ? options.model : undefined;
+        const {
+          sandbox: sandboxMode,
+          approvalPolicy: initialApprovalPolicy,
+          sandboxPolicy,
+        } = resolveCodexNativePolicies(
+          options.permissionPolicy,
+          options.externalSandboxActive,
+          Boolean(options.onElicitationRequest),
+        );
+        let effectiveApprovalPolicy: CodexNativeApprovalPolicy =
+          granularApprovalUnsupported ? "never" : initialApprovalPolicy;
+
+        const sendWithApprovalFallback = async <T>(
+          method: string,
+          buildParams: (policy: CodexNativeApprovalPolicy) => Record<string, unknown>,
+        ): Promise<T> => {
+          try {
+            return await sendRequest<T>(method, buildParams(effectiveApprovalPolicy));
+          } catch (err) {
+            if (effectiveApprovalPolicy !== "never" && !closed && isGranularApprovalRejected(err)) {
+              effectiveApprovalPolicy = "never";
+              granularApprovalUnsupported = true;
+              return await sendRequest<T>(method, buildParams("never"));
+            }
+            throw err;
+          }
+        };
+
+        // Acquire-Time Thread Fencing:
+        // - Hot hit ONLY when `resumedSessionId` matches the live `activeThread` (same threadId, cwd, sandboxMode).
+        // - When `resumedSessionId` is absent (`first_run`, `fresh_handoff`, `review`, `summarize`), ALWAYS call `thread/start`
+        //   so read-only reviews and fresh sessions have zero cross-turn context bleed.
+        const hotThreadHit = Boolean(
+          options.resumedSessionId &&
+            activeThread &&
+            activeThread.threadId === options.resumedSessionId &&
+            activeThread.cwd === options.cwd &&
+            activeThread.sandboxMode === sandboxMode,
+        );
+
+        let resolvedThreadId: string | undefined;
+        if (hotThreadHit && activeThread) {
+          resolvedThreadId = activeThread.threadId;
+          actuallyResumed = true;
+          turn.actuallyResumedSession = true;
+          turn.threadUsageBaseline = lastTotalUsageByThread.get(resolvedThreadId) ?? null;
+        } else {
+          activeThread = null;
+          let threadResult: Record<string, unknown> | null = null;
+          if (options.resumedSessionId) {
+            options.onPhase?.("resuming_session");
+            try {
+              const resumed = await sendWithApprovalFallback<Record<string, unknown>>("thread/resume", (policy) => ({
+                threadId: options.resumedSessionId,
+                cwd: options.cwd,
+                approvalPolicy: policy,
+                sandbox: sandboxMode,
+                ...(resolvedModel ? { model: resolvedModel } : {}),
+              }));
+              if (resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string") {
+                threadResult = resumed;
+                actuallyResumed = true;
+                turn.actuallyResumedSession = true;
+              }
+            } catch (err) {
+              // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
+              if (closed) throw err;
+            }
+          }
+
+          if (!threadResult) {
+            if (options.resumedSessionId) {
+              actuallyResumed = false;
+              options.onWarning?.("[mangosteen] ⚠️ Codex 原生会话已失效，已自动切换为完整交接上下文重建会话\n");
+            }
+            threadResult = await sendWithApprovalFallback<Record<string, unknown>>("thread/start", (policy) => ({
+              cwd: options.cwd,
+              approvalPolicy: policy,
+              sandbox: sandboxMode,
+              ...(resolvedModel ? { model: resolvedModel } : {}),
+            }));
+          }
+
+          const threadObj = (threadResult?.thread && typeof threadResult.thread === "object"
+            ? threadResult.thread
+            : {}) as Record<string, unknown>;
+          resolvedThreadId = typeof threadObj.id === "string" ? threadObj.id : undefined;
+          if (!resolvedThreadId) {
+            throw new Error("codex app-server thread/start did not return thread.id");
+          }
+          activeThread = {
+            threadId: resolvedThreadId,
             cwd: options.cwd,
-            approvalPolicy: policy,
-            sandbox: sandboxMode,
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-          }));
-          if (resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string") {
-            threadResult = resumed;
-            actuallyResumed = true;
-            actuallyResumedSession = true;
-          }
-        } catch (err) {
-          // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
-          if (closed) throw err;
+            sandboxMode,
+          };
         }
-      }
 
-      if (!threadResult) {
-        if (options.resumedSessionId) {
-          actuallyResumed = false;
-          options.onWarning?.("[mangosteen] ⚠️ Codex 原生会话已失效，已自动切换为完整交接上下文重建会话\n");
+        turn.threadId = resolvedThreadId;
+        options.onSessionId?.(resolvedThreadId);
+
+        const protocolSetupMs = Math.max(0, Date.now() - setupStartedAt);
+        options.onProtocolSetupMs?.(protocolSetupMs);
+
+        const approvalDisplay =
+          typeof effectiveApprovalPolicy === "string" ? effectiveApprovalPolicy : "granular(mcp_elicitations)";
+        options.onDisplayText?.(
+          `⚡ Codex App-Server 引擎已就绪${hotThreadHit ? " (热复用)" : ""} (model: ${resolvedModel ?? "default"}, thread: ${resolvedThreadId}, sandbox: ${sandboxPolicy.type === "externalSandbox" ? "mangosteen" : sandboxMode}, approval: ${approvalDisplay})\n`,
+        );
+
+        options.onPhase?.("awaiting_first_token");
+        const resolvedFallbackPrompt =
+          actuallyResumed === false && options.fallbackFreshPrompt
+            ? typeof options.fallbackFreshPrompt === "function"
+              ? options.fallbackFreshPrompt()
+              : options.fallbackFreshPrompt
+            : undefined;
+        const usingFreshFallback = Boolean(resolvedFallbackPrompt);
+        const effectivePrompt = resolvedFallbackPrompt ?? options.prompt;
+        const effectiveInputImages =
+          usingFreshFallback && options.fallbackInputImages ? options.fallbackInputImages : (options.inputImages ?? []);
+        const turnInput: Array<Record<string, unknown>> = [{ type: "text", text: effectivePrompt }];
+        for (const imgPath of effectiveInputImages) {
+          if (!imgPath || !fs.existsSync(imgPath)) continue;
+          turnInput.push({ type: "localImage", path: imgPath });
         }
-        threadResult = await sendWithApprovalFallback<Record<string, unknown>>("thread/start", (policy) => ({
+        turn.turnDispatched = true;
+        const turnRes = await sendWithApprovalFallback<Record<string, unknown>>("turn/start", (policy) => ({
+          threadId: resolvedThreadId,
           cwd: options.cwd,
           approvalPolicy: policy,
-          sandbox: sandboxMode,
+          sandboxPolicy,
           ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
+          input: turnInput,
         }));
-      }
-
-      const threadObj = (threadResult?.thread && typeof threadResult.thread === "object"
-        ? threadResult.thread
-        : {}) as Record<string, unknown>;
-      const resolvedThreadId = typeof threadObj.id === "string" ? threadObj.id : undefined;
-      if (!resolvedThreadId) {
-        throw new Error("codex app-server thread/start did not return thread.id");
-      }
-      threadId = resolvedThreadId;
-      options.onSessionId?.(threadId);
-
-      const approvalDisplay =
-        typeof effectiveApprovalPolicy === "string" ? effectiveApprovalPolicy : "granular(mcp_elicitations)";
-      options.onDisplayText?.(
-        `⚡ Codex App-Server 引擎已就绪 (model: ${resolvedModel ?? "default"}, thread: ${threadId}, sandbox: ${sandboxPolicy.type === "externalSandbox" ? "mangosteen" : sandboxMode}, approval: ${approvalDisplay})\n`,
-      );
-
-      turnDispatched = true;
-      const resolvedFallbackPrompt =
-        actuallyResumed === false && options.fallbackFreshPrompt
-          ? typeof options.fallbackFreshPrompt === "function"
-            ? options.fallbackFreshPrompt()
-            : options.fallbackFreshPrompt
-          : undefined;
-      const usingFreshFallback = Boolean(resolvedFallbackPrompt);
-      const effectivePrompt = resolvedFallbackPrompt ?? options.prompt;
-      const effectiveInputImages =
-        usingFreshFallback && options.fallbackInputImages ? options.fallbackInputImages : (options.inputImages ?? []);
-      const turnInput: Array<Record<string, unknown>> = [{ type: "text", text: effectivePrompt }];
-      for (const imgPath of effectiveInputImages) {
-        if (!imgPath || !fs.existsSync(imgPath)) continue;
-        turnInput.push({ type: "localImage", path: imgPath });
-      }
-      const turnRes = await sendWithApprovalFallback<Record<string, unknown>>("turn/start", (policy) => ({
-        threadId,
-        cwd: options.cwd,
-        approvalPolicy: policy,
-        sandboxPolicy,
-        ...(resolvedModel ? { model: resolvedModel } : {}),
-        ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
-        input: turnInput,
-      }));
-      const startedTurnObj = (turnRes?.turn && typeof turnRes.turn === "object"
-        ? turnRes.turn
-        : {}) as Record<string, unknown>;
-      if (typeof startedTurnObj.id === "string") {
-        turnId = startedTurnObj.id;
-        if (!turnCompleted && !cancelled && !closed) {
-          turnActive = true;
+        const startedTurnObj = (turnRes?.turn && typeof turnRes.turn === "object"
+          ? turnRes.turn
+          : {}) as Record<string, unknown>;
+        if (typeof startedTurnObj.id === "string") {
+          turn.turnId = startedTurnObj.id;
+          if (!turn.turnCompleted && !turn.cancelled && !closed) {
+            turn.turnActive = true;
+          }
         }
-      }
 
-      const completedTurn = await turnCompletionPromise;
-      if (lineBuf.trim()) {
-        handleLine(lineBuf);
-        lineBuf = "";
-      }
+        const completedTurn = await turn.turnCompletionPromise;
+        if (lineBuf.trim()) {
+          handleLine(lineBuf);
+          lineBuf = "";
+        }
 
-      // Flush any trailing deltas if item/completed was skipped for an item.
-      for (const [itemId, text] of agentMessageDeltas.entries()) {
-        if (completedAgentItems.has(itemId)) continue;
-        const clean = text.trim();
-        if (!clean) continue;
-        const bounded = formatTraceTextBounded(clean);
+        // Flush any trailing deltas if item/completed was skipped for an item.
+        for (const [itemId, text] of turn.agentMessageDeltas.entries()) {
+          if (turn.completedAgentItems.has(itemId)) continue;
+          const clean = text.trim();
+          if (!clean) continue;
+          const bounded = formatTraceTextBounded(clean);
+          options.onTraceEvent?.({
+            type: "assistant.message",
+            turnIndex: Math.max(1, turn.turnIndex),
+            text: bounded.text,
+            ...(bounded.truncated ? { truncated: true } : {}),
+          });
+          options.onDisplayText?.(`${clean}\n`);
+          turn.replyTracker.pushAssistantMessage(clean);
+        }
+        turn.agentMessageDeltas.clear();
+
+        for (const [itemId, text] of turn.reasoningDeltas.entries()) {
+          if (turn.completedReasoningItems.has(itemId)) continue;
+          const clean = text.trim();
+          if (!clean) continue;
+          const bounded = formatTraceTextBounded(clean);
+          options.onTraceEvent?.({
+            type: "thinking",
+            turnIndex: Math.max(1, turn.turnIndex),
+            text: bounded.text,
+            ...(bounded.truncated ? { truncated: true } : {}),
+          });
+        }
+        turn.reasoningDeltas.clear();
+
+        const fullReply = turn.replyTracker.buildReply();
+        if (fullReply) {
+          options.onReplyText?.(fullReply);
+        }
+
         options.onTraceEvent?.({
-          type: "assistant.message",
-          turnIndex: Math.max(1, turnIndex),
-          text: bounded.text,
-          ...(bounded.truncated ? { truncated: true } : {}),
+          type: "turn.end",
+          turnIndex: Math.max(1, turn.turnIndex),
+          ...(turn.latestContextTokens !== undefined ? { contextTokens: turn.latestContextTokens } : {}),
+          ...(turn.latestUsage ? { usage: turn.latestUsage } : {}),
         });
-        options.onDisplayText?.(`${clean}\n`);
-        replyTracker.pushAssistantMessage(clean);
-      }
-      agentMessageDeltas.clear();
 
-      for (const [itemId, text] of reasoningDeltas.entries()) {
-        if (completedReasoningItems.has(itemId)) continue;
-        const clean = text.trim();
-        if (!clean) continue;
-        const bounded = formatTraceTextBounded(clean);
-        options.onTraceEvent?.({
-          type: "thinking",
-          turnIndex: Math.max(1, turnIndex),
-          text: bounded.text,
-          ...(bounded.truncated ? { truncated: true } : {}),
-        });
-      }
-      reasoningDeltas.clear();
+        if (turn.latestReportedTotal) {
+          lastTotalUsageByThread.set(resolvedThreadId, turn.latestReportedTotal);
+        }
 
-      const fullReply = replyTracker.buildReply();
-      if (fullReply) {
-        options.onReplyText?.(fullReply);
-      }
+        turn.runFinished = true;
+        const status = typeof completedTurn.status === "string" ? completedTurn.status : "completed";
+        if (status === "failed" || status === "interrupted") {
+          tainted = true;
+        }
+        if (currentTurn === turn) currentTurn = null;
 
-      options.onTraceEvent?.({
-        type: "turn.end",
-        turnIndex: Math.max(1, turnIndex),
-        ...(latestContextTokens !== undefined ? { contextTokens: latestContextTokens } : {}),
-        ...(latestUsage ? { usage: latestUsage } : {}),
-      });
+        if (status === "failed") {
+          const errObj =
+            completedTurn.error && typeof completedTurn.error === "object"
+              ? (completedTurn.error as Record<string, unknown>)
+              : null;
+          const errMsg = sanitizeOutput(
+            typeof errObj?.message === "string" ? errObj.message : "Codex turn failed",
+            1500,
+          ).text;
+          options.onTraceEvent?.({ type: "run.error", message: errMsg });
+          options.onDisplayText?.(`❌ ${errMsg}\n`);
+          return {
+            exitCode: 1,
+            sessionId: resolvedThreadId,
+            errorMessage: errMsg,
+            ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+            reusable: false,
+          };
+        }
 
-      const status = typeof completedTurn.status === "string" ? completedTurn.status : "completed";
-      cleanupChild();
+        if (status === "interrupted") {
+          return {
+            exitCode: 130,
+            sessionId: resolvedThreadId,
+            errorMessage: "Codex turn interrupted",
+            ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+            reusable: false,
+          };
+        }
 
-      if (status === "failed") {
-        const errObj =
-          completedTurn.error && typeof completedTurn.error === "object"
-            ? (completedTurn.error as Record<string, unknown>)
-            : null;
-        const errMsg = sanitizeOutput(
-          typeof errObj?.message === "string" ? errObj.message : "Codex turn failed",
-          1500,
-        ).text;
-        options.onTraceEvent?.({ type: "run.error", message: errMsg });
-        options.onDisplayText?.(`❌ ${errMsg}\n`);
+        return {
+          exitCode: 0,
+          sessionId: resolvedThreadId,
+          ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+          reusable: isReusable(),
+        };
+      } catch (err) {
+        tainted = true;
+        turn.runFinished = true;
+        const errMsg = sanitizeOutput(err instanceof Error ? err.message : String(err), 1500).text;
+        if (!turn.cancelled) {
+          options.onTraceEvent?.({ type: "run.error", message: errMsg });
+          options.onDisplayText?.(`❌ ${errMsg}\n`);
+        }
+        if (currentTurn === turn) currentTurn = null;
         return {
           exitCode: 1,
-          sessionId: threadId,
+          sessionId: turn.threadId,
           errorMessage: errMsg,
+          handshakeFailed: !turn.turnDispatched && !turn.cancelled,
           ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+          reusable: false,
         };
       }
+    };
 
-      if (status === "interrupted") {
+    const steer = async (input: { text: string; steerId: string }): Promise<SteerResult> => {
+      if (closed || turn.cancelled || turn.runFinished || currentTurn !== turn) {
+        return { accepted: false, mode: "native_mid_turn", reason: "not_running" };
+      }
+      if (!turn.turnDispatched || ((!turn.threadId || !turn.turnId) && !turn.turnCompleted)) {
+        return { accepted: false, mode: "native_mid_turn", reason: "initializing" };
+      }
+      if (!turn.turnActive || turn.turnCompleted || !turn.threadId || !turn.turnId) {
+        return { accepted: false, mode: "native_mid_turn", reason: "turn_completed" };
+      }
+      try {
+        await sendRequest("turn/steer", {
+          threadId: turn.threadId,
+          expectedTurnId: turn.turnId,
+          clientUserMessageId: input.steerId,
+          input: [{ type: "text", text: input.text }],
+        });
         return {
-          exitCode: 130,
-          sessionId: threadId,
-          errorMessage: "Codex turn interrupted",
-          ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
+          accepted: true,
+          mode: "native_mid_turn",
+          turnIndex: Math.max(1, turn.turnIndex),
+        };
+      } catch (err) {
+        return {
+          accepted: false,
+          mode: "native_mid_turn",
+          reason: closed || turn.cancelled ? "not_running" : "turn_completed",
+          detail: err instanceof Error ? err.message : String(err),
         };
       }
+    };
 
-      return {
-        exitCode: 0,
-        sessionId: threadId,
-        ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
-      };
-    } catch (err) {
-      const errMsg = sanitizeOutput(err instanceof Error ? err.message : String(err), 1500).text;
-      if (!cancelled) {
-        options.onTraceEvent?.({ type: "run.error", message: errMsg });
-        options.onDisplayText?.(`❌ ${errMsg}\n`);
-      }
-      cleanupChild();
-      return {
-        exitCode: 1,
-        sessionId: threadId,
-        errorMessage: errMsg,
-        handshakeFailed: !turnDispatched && !cancelled,
-        ...(actuallyResumed !== undefined ? { resumed: actuallyResumed } : {}),
-      };
-    }
-  };
-
-  const steer = async (input: { text: string; steerId: string }): Promise<SteerResult> => {
-    if (closed || cancelled) {
-      return { accepted: false, mode: "native_mid_turn", reason: "not_running" };
-    }
-    if (!turnDispatched || ((!threadId || !turnId) && !turnCompleted)) {
-      return { accepted: false, mode: "native_mid_turn", reason: "initializing" };
-    }
-    if (!turnActive || turnCompleted || !threadId || !turnId) {
-      return { accepted: false, mode: "native_mid_turn", reason: "turn_completed" };
-    }
-    try {
-      await sendRequest("turn/steer", {
-        threadId,
-        expectedTurnId: turnId,
-        clientUserMessageId: input.steerId,
-        input: [{ type: "text", text: input.text }],
-      });
-      return {
-        accepted: true,
-        mode: "native_mid_turn",
-        turnIndex: Math.max(1, turnIndex),
-      };
-    } catch (err) {
-      return {
-        accepted: false,
-        mode: "native_mid_turn",
-        reason: closed || cancelled ? "not_running" : "turn_completed",
-        detail: err instanceof Error ? err.message : String(err),
-      };
-    }
+    return {
+      done: runProtocol(),
+      steer,
+      cancel: () => {
+        turn.cancelled = true;
+        turn.turnActive = false;
+        turn.turnCompleted = true;
+        tainted = true;
+        if (turn.threadId && turn.turnId) {
+          const id = nextId++;
+          writeJsonLine({
+            jsonrpc: "2.0",
+            id,
+            method: "turn/interrupt",
+            params: { threadId: turn.threadId, turnId: turn.turnId },
+          });
+        }
+        rejectAllPending(new Error("cancelled"));
+      },
+    };
   };
 
   return {
-    done: runProtocol(),
-    steer,
+    child,
+    get initialized() {
+      return initialized;
+    },
+    get activeThreadId() {
+      return activeThread?.threadId;
+    },
+    isReusable,
+    markTainted: () => {
+      tainted = true;
+    },
+    executeTurn,
+    disposeAsync,
+  };
+}
+
+/**
+ * Drives a one-shot `codex app-server --stdio` process over newline-delimited JSON-RPC 2.0 (v2 protocol),
+ * emitting real-time text/thinking deltas and structured tool/turn trace events.
+ */
+export function driveCodexAppServerProcess(
+  child: ChildProcess,
+  options: CodexAppServerOptions,
+): CodexAppServerHandle {
+  const conn = createCodexClientConnection(child);
+  const handle = conn.executeTurn(options);
+  return {
+    done: handle.done.finally(() => {
+      conn.disposeAsync(150);
+    }),
+    steer: handle.steer,
     cancel: () => {
-      cancelled = true;
-      turnActive = false;
-      turnCompleted = true;
-      if (threadId && turnId) {
-        const id = nextId++;
-        writeJsonLine({
-          jsonrpc: "2.0",
-          id,
-          method: "turn/interrupt",
-          params: { threadId, turnId },
-        });
-      }
-      rejectAllPending(new Error("cancelled"));
+      handle.cancel();
+      conn.disposeAsync(0);
     },
   };
 }

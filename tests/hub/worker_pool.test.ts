@@ -6,7 +6,13 @@ import { createTask, createTaskWorktree, getTask, initProject, taskRunsDir } fro
 import { isProcessAlive } from "../../src/core/fs.ts";
 import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { computeSandboxSignature, ProtocolWorkerPool } from "../../src/hub/executor/worker_pool.ts";
+import {
+  computeSandboxSignature,
+  DEFAULT_IDLE_TTL_MS,
+  DEFAULT_WARM_WORKER_HARNESSES,
+  ProtocolWorkerPool,
+  resolveIdleTtlMsFromEnv,
+} from "../../src/hub/executor/worker_pool.ts";
 import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 
@@ -852,5 +858,203 @@ process.stdin.on("data", (chunk: string) => {
     const fallbackSentPrompt = String(prompts[2]!.promptText || "");
     expect(fallbackSentPrompt).toContain("src/lazy_marker.ts");
     expect(fallbackSentPrompt).toContain("Third turn resume fails");
+  });
+
+  test("Slice 2.1-2.2: defaults to 20min TTL with env override, pools codex app-server (lead + isolated readonly review/summarize), and records protocolSetupMs", async () => {
+    expect(DEFAULT_IDLE_TTL_MS).toBe(20 * 60_000);
+    expect(DEFAULT_WARM_WORKER_HARNESSES.has("agy")).toBe(true);
+    expect(DEFAULT_WARM_WORKER_HARNESSES.has("codex")).toBe(true);
+    expect(resolveIdleTtlMsFromEnv("90000")).toBe(90_000);
+    expect(resolveIdleTtlMsFromEnv(undefined)).toBe(DEFAULT_IDLE_TTL_MS);
+
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-codex-pool-");
+    const tracePath = path.join(binDir, "codex-trace.jsonl");
+    const codexBin = path.join(binDir, "mock-codex");
+    const codexScript = `#!${process.execPath}
+import * as fs from "node:fs";
+
+const traceFile = ${JSON.stringify(tracePath)};
+function record(entry: Record<string, unknown>) {
+  fs.appendFileSync(traceFile, JSON.stringify({ pid: process.pid, ...entry }) + "\\n", "utf8");
+}
+record({ event: "spawn", argv: process.argv.slice(2) });
+
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let threadCounter = 0;
+let turnCounter = 0;
+let cumulativeInput = 0;
+let cumulativeOutput = 0;
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const { id, method, params = {} } = msg;
+    if (method === "initialize") {
+      record({ event: "initialize" });
+      send({ jsonrpc: "2.0", id, result: { serverInfo: { name: "mock-codex" } } });
+      continue;
+    }
+    if (method === "thread/start") {
+      threadCounter += 1;
+      const tid = "codex-th-" + process.pid + "-" + threadCounter;
+      record({ event: "thread/start", threadId: tid, sandbox: params.sandbox });
+      send({ jsonrpc: "2.0", id, result: { thread: { id: tid } } });
+      continue;
+    }
+    if (method === "thread/resume") {
+      record({ event: "thread/resume", threadId: params.threadId });
+      send({ jsonrpc: "2.0", id, result: { thread: { id: params.threadId } } });
+      continue;
+    }
+    if (method === "turn/start") {
+      turnCounter += 1;
+      const tid = String(params.threadId || "codex-th-0");
+      const turnId = "turn-" + turnCounter;
+      const promptText = String((params.input && params.input[0] && params.input[0].text) || "");
+      record({ event: "turn/start", threadId: tid, turnId, sandboxType: params.sandboxPolicy && params.sandboxPolicy.type });
+      send({ jsonrpc: "2.0", id, result: { turn: { id: turnId } } });
+      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: tid, turn: { id: turnId } } });
+      cumulativeInput += 1000;
+      cumulativeOutput += 100;
+      send({
+        jsonrpc: "2.0",
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: tid,
+          tokenUsage: {
+            total: { inputTokens: cumulativeInput, cachedInputTokens: 600, outputTokens: cumulativeOutput, totalTokens: cumulativeInput + cumulativeOutput },
+            last: { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 100, totalTokens: 1100 },
+          },
+        },
+      });
+      const reply = promptText.includes("mangosteen-review")
+        ? 'Review ok.\\n\`\`\`mangosteen-review\\n{"verdict":"pass","summary":"Looks solid","findings":[]}\\n\`\`\`'
+        : promptText.includes("mangosteen-delivery")
+          ? '\`\`\`mangosteen-delivery\\n{"subject":"feat: demo change","body":"- demo"}\\n\`\`\`'
+          : "CODEX_OK_" + turnCounter;
+      send({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: { item: { type: "agentMessage", id: "msg-" + turnCounter, text: reply } },
+      });
+      send({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+      continue;
+    }
+  }
+});
+`;
+    fs.writeFileSync(codexBin, codexScript, { mode: 0o755 });
+
+    await initProject(repo, { privacyMode: "local", checks: { commands: [] } });
+    const task = await createTask(repo, { title: "Codex warm pool test", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+    const wtPath = getTask(repo, task.id).state.worktree.path!;
+
+    const codexHarnesses: HarnessInfo[] = [
+      {
+        id: "codex",
+        label: "Codex",
+        subscription: "ChatGPT Plus",
+        detectedAt: Date.now(),
+        installed: true,
+        executable: codexBin,
+        defaultModel: "gpt-6.2-sol",
+        models: [{ id: "gpt-6.2-sol", label: "GPT-6.2 Sol", tier: "balanced", source: "detected" }],
+      },
+    ];
+
+    const executor = new HubExecutor({
+      initialHarnesses: codexHarnesses,
+      workerPoolOptions: { registryFilePath: null },
+    });
+    activeExecutors.push(executor);
+
+    // 1. Lead Turn 1 (cold_spawn) -> Lead Turn 2 (warm_reuse on same PID + hot thread, zero extra initialize/thread/resume!)
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Lead turn 1",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Lead turn 2",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const afterLead = getTask(repo, task.id).state;
+    expect(afterLead.runs).toHaveLength(2);
+    // Token delta on Turn 2 must NOT double-count Turn 1's cumulative tokens!
+    expect(afterLead.runs[0]?.usage?.totalTokens).toBe(1100);
+    expect(afterLead.runs[1]?.usage?.totalTokens).toBe(1100);
+    const ctx1 = executor.readRunContext(repo, task.id, afterLead.runs[0]!.id);
+    const ctx2 = executor.readRunContext(repo, task.id, afterLead.runs[1]!.id);
+    expect(ctx1?.workerMode).toBe("cold_spawn");
+    expect(typeof ctx1?.protocolSetupMs).toBe("number");
+    expect(ctx2?.workerMode).toBe("warm_reuse");
+    expect(typeof ctx2?.protocolSetupMs).toBe("number");
+
+    // 2. Read-only Review #1 -> Read-only Review #2 -> Summarize reuse a single readonly worker
+    //    with fresh `thread/start` every time (zero context bleed) AND without evicting the warm lead worker!
+    fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 2;\n", "utf8");
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "/review",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "/review check again",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const summary = await executor.summarizeDelivery(repo, task.id, {
+      target: { harness: "codex", model: "gpt-6.2-sol" },
+      force: true,
+    });
+    expect(summary.source).toBe("model");
+
+    // Lead Turn 3 should STILL hit the original warm lead worker!
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "Lead turn 3 after readonly runs",
+      mode: "auto",
+      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+    });
+    await waitForIdle(executor, repo, task.id);
+
+    const events = readTrace(tracePath);
+    const spawns = events.filter((e) => e.event === "spawn");
+    const inits = events.filter((e) => e.event === "initialize");
+    const threadStarts = events.filter((e) => e.event === "thread/start");
+    const threadResumes = events.filter((e) => e.event === "thread/resume");
+
+    // Only 2 Codex processes total: 1 lead worker + 1 readonly worker!
+    expect(spawns).toHaveLength(2);
+    expect(inits).toHaveLength(2);
+    expect(threadResumes).toHaveLength(0);
+    // 1 thread/start for lead + 3 separate fresh thread/starts for review #1, review #2, summarize!
+    expect(threadStarts).toHaveLength(4);
+    const readonlyThreads = threadStarts.filter((e) => e.sandbox === "read-only").map((e) => e.threadId);
+    expect(new Set(readonlyThreads).size).toBe(3);
+
+    const finalState = getTask(repo, task.id).state;
+    const rev1Ctx = executor.readRunContext(repo, task.id, finalState.runs[2]!.id);
+    const rev2Ctx = executor.readRunContext(repo, task.id, finalState.runs[3]!.id);
+    const lead3Ctx = executor.readRunContext(repo, task.id, finalState.runs[5]!.id);
+    expect(rev1Ctx?.workerMode).toBe("cold_spawn");
+    expect(rev2Ctx?.workerMode).toBe("warm_reuse");
+    expect(lead3Ctx?.workerMode).toBe("warm_reuse");
   });
 });

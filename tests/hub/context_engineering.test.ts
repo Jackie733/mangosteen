@@ -13,7 +13,13 @@ import {
   upsertTaskRun,
 } from "../../src/core/engine.ts";
 import type { ProviderSessionCursor, RunTraceEvent } from "../../src/core/types.ts";
-import { buildHotBriefEntries, foldNoisyInfraFailuresForDigest } from "../../src/hub/context_brief.ts";
+import {
+  buildHotBriefEntries,
+  buildLivingHandoffMarkdown,
+  foldNoisyInfraFailuresForDigest,
+  mergeCompactedFileOps,
+  resolveWorkingSetFileOps,
+} from "../../src/hub/context_brief.ts";
 import { buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 
 const tempDirs: string[] = [];
@@ -269,5 +275,44 @@ describe("Context Engineering Best Practices (Phase 2)", () => {
     });
     expect(built.prompt).toContain("核心结论：使用 maxIdle=2 的 LRU 池");
     expect(built.prompt).toContain("3 transient infra/rate-limit failure(s) omitted");
+  });
+
+  test("Slice 2.3: resolves persisted compactedFiles in O(1) without scanning trace JSONL and appends recent command outcomes to handoff.md", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, { privacyMode: "local" });
+    const created = await createTask(repo, { title: "O(1) working set test", mode: "auto" });
+    const merged = mergeCompactedFileOps(null, {
+      modified: ["src/hub/executor.ts"],
+      read: ["src/hub/prompt.ts", "src/hub/executor.ts"],
+    });
+    expect(merged.modified).toEqual(["src/hub/executor.ts"]);
+    expect(merged.read).toEqual(["src/hub/prompt.ts"]);
+
+    // Even if a noisy trace file sits on disk, resolveWorkingSetFileOps uses persisted compactedFiles in O(1).
+    fs.mkdirSync(taskRunsDir(repo, created.id), { recursive: true });
+    fs.writeFileSync(
+      path.join(taskRunsDir(repo, created.id), "run-should-not-read.events.jsonl"),
+      JSON.stringify({ type: "tool.end", category: "write", filesTouched: ["src/disk_only.ts"] }) + "\n",
+      "utf8",
+    );
+    const resolved = resolveWorkingSetFileOps(repo, created.id, merged);
+    expect(resolved.modified).toEqual(["src/hub/executor.ts"]);
+    expect(resolved.read).toEqual(["src/hub/prompt.ts"]);
+
+    const task = readTaskState(repo, created.id);
+    const handoffMd = buildLivingHandoffMarkdown({
+      projectRoot: repo,
+      task,
+      recentCommands: [
+        { command: "bun run typecheck", exitCode: 0, failed: false },
+        { command: "bun test tests/hub/worker_pool.test.ts", exitCode: 1, failed: true, errorTail: "Expected 2, got 1" },
+      ],
+    });
+    expect(handoffMd).toContain("## Recent Command Outcomes");
+    expect(handoffMd).toContain("[OK] `bun run typecheck`");
+    expect(handoffMd).toContain("[FAIL exit=1] `bun test tests/hub/worker_pool.test.ts` — Expected 2, got 1");
+    // Timestamp footer moved to bottom for prefix stability.
+    expect(handoffMd.split("\n")[1]).not.toContain("_Updated:");
+    expect(handoffMd).toContain("\n_Updated:");
   });
 });

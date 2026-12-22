@@ -94,6 +94,7 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
     !isSafeInt(raw.durationMs, 0) ||
     (raw.failureCategory !== undefined &&
       !(RUN_FAILURE_CATEGORIES as readonly string[]).includes(String(raw.failureCategory))) ||
+    (raw.handshakeFailed !== undefined && typeof raw.handshakeFailed !== "boolean") ||
     typeof raw.logPath !== "string" ||
     (raw.quotaPool !== undefined && !isSafeText(raw.quotaPool, 128)) ||
     (raw.billingMode !== undefined && !RUN_BILLING_MODES.includes(raw.billingMode as RunBillingMode)) ||

@@ -411,6 +411,7 @@ export interface AgentRunRecord {
   exitCode: number | null;
   durationMs: number;
   rateLimited?: boolean;
+  handshakeFailed?: boolean;
   failureCategory?: RunFailureCategory;
   errorSummary?: string;
   logPath: string;

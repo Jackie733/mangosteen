@@ -28,6 +28,7 @@ import {
   type WorkspaceKind,
 } from "../core/types.ts";
 import { clipHeadTailUtf8, sanitizeOutput } from "../core/validate.ts";
+import { estimateTokens } from "./pricing.ts";
 import {
   buildHotBriefEntries,
   computePlanHash,
@@ -58,7 +59,7 @@ function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPrompt
       priority: entry.priority,
       rawBytes: Math.max(entry.rawBytes, finalBytes),
       finalBytes,
-      estTokens: Math.ceil(finalBytes / 4),
+      estTokens: estimateTokens(entry.text),
       truncated: entry.truncated,
     });
     if (entry.truncated) truncatedSections.push(entry.key);
@@ -178,10 +179,11 @@ function formatOriginalRequest(request: TaskMessage): string {
   return `### Original Task Request\n${clipHeadTailUtf8(request.text, 6000, 4000).text}`;
 }
 
+/**
+ * Builds the task-invariant static role prefix (Token 0) so KV caches can be shared across
+ * tasks of the same project. Per-task paths/IDs are emitted separately in `buildTaskWorkspaceSection`.
+ */
 function buildRolePrefix(input: {
-  taskId: string;
-  codeRoot: string;
-  planFile: string;
   mode: "auto" | "plan";
   workspaceKind?: WorkspaceKind;
   outputLanguage?: OutputLanguage;
@@ -190,26 +192,25 @@ function buildRolePrefix(input: {
   if (input.workspaceKind === "general") {
     if (input.mode === "plan") {
       return [
-        `You are collaborating in Mangosteen general conversation \`${input.taskId}\` in **Plan / Document Mode** (not attached to a code repository).`,
-        `- Focus on structured analysis, architecture, or specification drafting. Write or update the optional document at \`${input.planFile}\` when producing a concrete plan or spec.`,
-        `- Do not modify files outside \`${input.planFile}\`.`,
+        `You are collaborating in a Mangosteen general conversation in **Plan / Document Mode** (not attached to a code repository).`,
+        `- Focus on structured analysis, architecture, or specification drafting. Write or update the optional document at the task's Plan file path when producing a concrete plan or spec.`,
+        `- Do not modify files outside the task's Plan file.`,
         `- ${languageDirective(input.outputLanguage)}`,
       ].join("\n");
     }
     return [
-      `You are an AI assistant in Mangosteen general conversation \`${input.taskId}\` (not attached to any code repository).`,
+      `You are an AI assistant in a Mangosteen general conversation (not attached to any code repository).`,
       `- Help the user discuss, research, analyze, write, or brainstorm naturally. Do not assume there is a codebase to inspect unless the user provides files, attachments, or explicit paths.`,
-      `- A clean scratch directory is available at \`${input.codeRoot}\` if you need to run calculations, test snippets, or save temporary files.`,
-      `- When generating images, charts, reports, or downloadable deliverables, save them in \`${input.codeRoot}\` (or use built-in image generation tools); Mangosteen automatically surfaces generated images inline and lists scratch files in the Files panel.`,
+      `- A clean scratch directory is available if you need to run calculations, test snippets, or save temporary files.`,
+      `- When generating images, charts, reports, or downloadable deliverables, save them in the task's scratch directory (or use built-in image generation tools); Mangosteen automatically surfaces generated images inline and lists scratch files in the Files panel.`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
   if (input.mode === "plan") {
     return [
-      `You are working inside Mangosteen task \`${input.taskId}\` in **Plan Mode**.`,
-      `- Working directory: \`${input.codeRoot}\``,
+      `You are working inside Mangosteen in **Plan Mode**.`,
       `- Project source and Git metadata are read-only. Do not modify source, run destructive commands, or run \`git push\`.`,
-      `- Inspect the codebase as needed, align on requirements/architecture with the user, and write or update the optional plan document at \`${input.planFile}\` when producing a concrete plan.`,
+      `- Inspect the codebase as needed, align on requirements/architecture with the user, and write or update the optional plan document at the task's Plan file path when producing a concrete plan.`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
@@ -224,13 +225,35 @@ function buildRolePrefix(input: {
         ].join("\n")
       : `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests proportional to the change.`;
   return [
-    `You are working inside Mangosteen task \`${input.taskId}\` in an isolated workspace.`,
-    `- Working directory: \`${input.codeRoot}\``,
+    `You are working inside Mangosteen in an isolated workspace.`,
     verificationLine,
     `- Prefer the simplest, minimal, reversible implementation that solves the task cleanly; avoid introducing new persistent stores, endpoints, or cross-lock coordination unless genuinely required. If a fix suggestion would disproportionately expand complexity, propose a simpler fallback or trade-off rather than piling patches on patches.`,
     `- Never run \`git push\`, never modify branches outside this worktree, and never touch \`.git/\` metadata directly.`,
     `- ${languageDirective(input.outputLanguage)}`,
   ].join("\n");
+}
+
+function buildTaskWorkspaceSection(input: {
+  taskId: string;
+  codeRoot: string;
+  planFile: string;
+  mode: "auto" | "plan";
+  workspaceKind?: WorkspaceKind;
+}): string {
+  const lines = [`### Task Workspace`, `- Task ID: \`${input.taskId}\``];
+  if (input.workspaceKind === "general") {
+    if (input.mode === "plan") {
+      lines.push(`- Plan file: \`${input.planFile}\``);
+    } else {
+      lines.push(`- Scratch directory: \`${input.codeRoot}\``);
+    }
+  } else {
+    lines.push(`- Working directory: \`${input.codeRoot}\``);
+    if (input.mode === "plan") {
+      lines.push(`- Plan file: \`${input.planFile}\``);
+    }
+  }
+  return lines.join("\n");
 }
 
 export function buildTurnPromptWithMetrics(input: {
@@ -371,16 +394,13 @@ export function buildTurnPromptWithMetrics(input: {
       );
     }
   } else {
-    // first_run / fresh_handoff: static role prefix + Hot Brief.
+    // first_run / fresh_handoff: static role prefix -> Hot Brief -> dynamic per-task workspace paths.
     entries.push(
       makeSectionEntry(
         "role_prefix",
         "角色与工作区指令",
         0,
         buildRolePrefix({
-          taskId: input.task.id,
-          codeRoot: input.codeRoot,
-          planFile,
           mode: input.mode,
           workspaceKind: input.workspaceKind,
           outputLanguage: input.outputLanguage,
@@ -397,6 +417,21 @@ export function buildTurnPromptWithMetrics(input: {
         excludeMessageId: input.excludeMessageId,
         workspace: input.workspace,
       }),
+    );
+
+    entries.push(
+      makeSectionEntry(
+        "task_workspace",
+        "任务工作区路径",
+        4,
+        buildTaskWorkspaceSection({
+          taskId: input.task.id,
+          codeRoot: input.codeRoot,
+          planFile,
+          mode: input.mode,
+          workspaceKind: input.workspaceKind,
+        }),
+      ),
     );
   }
 
@@ -817,7 +852,7 @@ export interface TieredDiffResult {
 export function buildTieredDiffForPrompt(
   diffText: string,
   maxBytes: number,
-  opts: { collapseLockfiles?: boolean } = {},
+  opts: { collapseLockfiles?: boolean; primaryWeight?: number } = {},
 ): TieredDiffResult {
   const raw = diffText ?? "";
   if (!raw.trim()) {
@@ -867,10 +902,14 @@ export function buildTieredDiffForPrompt(
       rendered[sec.index] = sec.raw;
     }
   } else {
+    const primaryWeight =
+      typeof opts.primaryWeight === "number" && opts.primaryWeight > 0 && opts.primaryWeight <= 1
+        ? opts.primaryWeight
+        : 0.72;
     let primaryBudget = 0;
     let secondaryBudget = 0;
     if (primary.length > 0 && secondary.length > 0) {
-      primaryBudget = Math.min(primaryNeed, Math.max(Math.floor(avail * 0.72), avail - secondaryNeed));
+      primaryBudget = Math.min(primaryNeed, Math.max(Math.floor(avail * primaryWeight), avail - secondaryNeed));
       secondaryBudget = Math.max(0, avail - primaryBudget);
     } else if (primary.length > 0) {
       primaryBudget = avail;
@@ -1031,9 +1070,11 @@ export function buildReviewPromptWithMetrics(input: {
   const isReReview = reviewRound > 1;
   const hasIncrementalDiff = Boolean(isReReview && input.incrementalDiffText?.trim());
   const incrementalDiffResult = hasIncrementalDiff
-    ? buildTieredDiffForPrompt(input.incrementalDiffText ?? "", 32_000)
+    ? buildTieredDiffForPrompt(input.incrementalDiffText ?? "", 28_000)
     : null;
-  const diffResult = buildTieredDiffForPrompt(input.diffText || "", hasIncrementalDiff ? 28_000 : 52_000);
+  // On re-reviews with incremental diff, keep cumulative diff compact (14KB) so the reviewer focuses on
+  // the incremental delta and reads files on demand instead of ingesting 60KB of duplicated patches.
+  const diffResult = buildTieredDiffForPrompt(input.diffText || "", hasIncrementalDiff ? 14_000 : 52_000);
 
   const userRequests = input.task.messages.filter(isUserRequest);
   const originalRequest = userRequests[0];
@@ -1358,7 +1399,7 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
   outputLanguage?: OutputLanguage;
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const diffResult = buildTieredDiffForPrompt(input.diffText || "", 52_000);
+  const diffResult = buildTieredDiffForPrompt(input.diffText || "", 20_000, { primaryWeight: 0.85 });
   const entries: BuiltPromptSectionEntry[] = [
     makeSectionEntry(
       "delivery_role",

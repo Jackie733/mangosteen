@@ -28,6 +28,8 @@ import {
 } from "./task_worktree.ts";
 import {
   TASK_REWIND_MODES,
+  type AgentRunRecord,
+  type ProviderSessionCursor,
   type TaskDiffStats,
   type TaskMessage,
   type TaskMessageCheckpoint,
@@ -39,6 +41,60 @@ import {
 import { assertTaskId, TOKEN_ID_RE } from "./validate.ts";
 
 const MAX_REWIND_BACKUPS = 5;
+
+/**
+ * Only treats a failed run as pre-dispatch when the driver explicitly confirmed
+ * `handshakeFailed: true` (before dispatching prompt/turn to the remote session),
+ * never guessing from error message strings that can also occur after dispatch.
+ */
+function isPreDispatchFailureRun(run: AgentRunRecord): boolean {
+  return (
+    run.handshakeFailed === true &&
+    run.status === "failed" &&
+    !run.codeChanged &&
+    run.usage === undefined &&
+    run.turnsCount === undefined &&
+    run.toolCallsCount === undefined &&
+    run.ttftMs === undefined
+  );
+}
+
+function runTouchesProviderCursor(run: AgentRunRecord, cursor: ProviderSessionCursor): boolean {
+  if (run.id === cursor.lastSyncedRunId || run.id === cursor.lastDispatchId) return true;
+  if (run.nativeSessionId && run.nativeSessionId === cursor.sessionId) return true;
+  if (run.harness === cursor.harness && run.model === cursor.model) return true;
+  return false;
+}
+
+/**
+ * Selectively preserves healthy native session cursors whose state strictly predates
+ * the rewound message and whose remote session was never mutated during the truncated
+ * suffix (e.g. rewinding a user message whose only attempt failed before prompt dispatch),
+ * provided the post-rewind worktree codeTreeHash has not diverged from the cursor's hash.
+ */
+function resolvePreservedProviderSessions(input: {
+  providerSessions: Record<string, ProviderSessionCursor>;
+  keptMessageIds: ReadonlySet<string>;
+  rewoundRuns: readonly AgentRunRecord[];
+  postCodeTreeHash: string | null;
+}): Record<string, ProviderSessionCursor> {
+  const preserved: Record<string, ProviderSessionCursor> = {};
+  for (const [bucketKey, cursor] of Object.entries(input.providerSessions)) {
+    if (!cursor?.healthy || !cursor.sessionId) continue;
+    if (!cursor.lastSyncedMessageId || !input.keptMessageIds.has(cursor.lastSyncedMessageId)) continue;
+    if (cursor.lastSyncedCodeTreeHash) {
+      if (!input.postCodeTreeHash || input.postCodeTreeHash !== cursor.lastSyncedCodeTreeHash) {
+        continue;
+      }
+    }
+    const touchedByMutatingRun = input.rewoundRuns.some(
+      (run) => runTouchesProviderCursor(run, cursor) && !isPreDispatchFailureRun(run),
+    );
+    if (touchedByMutatingRun) continue;
+    preserved[bucketKey] = cursor;
+  }
+  return preserved;
+}
 
 interface PersistedRewindBackup {
   backupId: string;
@@ -536,6 +592,9 @@ export async function rewindTaskToMessage(
     nextDiffStats = gitRes.diffStats;
     postCodeTreeHash = gitRes.codeTreeHash;
     postIndexTreeOid = gitRes.indexTreeOid;
+  } else if (wantsConversationTruncate && !isGeneralWorkspace(base) && current.worktree.enabled) {
+    const fp = await inspectWorktreeStateFingerprint(base, taskId).catch(() => null);
+    postCodeTreeHash = fp?.codeTreeHash ?? null;
   }
 
   // Step 4: Atomically mutate task.json (and plan.md when restored).
@@ -580,13 +639,22 @@ export async function rewindTaskToMessage(
       removedMessages = removedSlice.length;
 
       const removedRunIds = new Set(removedSlice.map((m) => m.runId).filter((id): id is string => Boolean(id)));
-      const nextRuns = latest.runs.map((run) =>
-        removedRunIds.has(run.id) || run.startedAt >= targetMsg.at
-          ? { ...run, rewound: true }
-          : run,
-      );
+      const rewoundRuns: AgentRunRecord[] = [];
+      const nextRuns = latest.runs.map((run) => {
+        if (removedRunIds.has(run.id) || run.startedAt >= targetMsg.at) {
+          rewoundRuns.push(run);
+          return { ...run, rewound: true };
+        }
+        return run;
+      });
 
       const keptIds = new Set(keptMessages.map((m) => m.id));
+      const preservedProviderSessions = resolvePreservedProviderSessions({
+        providerSessions: latest.providerSessions,
+        keptMessageIds: keptIds,
+        rewoundRuns,
+        postCodeTreeHash,
+      });
       const compactionSurvives = Boolean(
         latest.compactedUpToMessageId && keptIds.has(latest.compactedUpToMessageId),
       );
@@ -610,8 +678,9 @@ export async function rewindTaskToMessage(
           messages: keptMessages,
           queuedTurns: [],
           runs: nextRuns,
-          // Critical: invalidate all multi-CLI native session cursors so next turn cleanly rebuilds context.
-          providerSessions: {},
+          // Preserve untouched native sessions strictly before the rewind boundary when code tree hash matches;
+          // invalidate any session touched by a dispatched/succeeded rewound run.
+          providerSessions: preservedProviderSessions,
           latestChecks: nextChecks,
           latestReview: nextReview,
           attentionReason: null,

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
+import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
 
 export const MAX_TERMINAL_SCROLLBACK_CHARS = 64 * 1024;
 export const MAX_TERMINAL_INPUT_BYTES = 1024 * 1024;
@@ -142,38 +143,20 @@ function resolveDefaultShell(override?: string): { cmd: string; args: string[] }
   return { cmd: "/bin/sh", args: [] };
 }
 
-const ALLOWED_ENV_PREFIXES = ["XDG_", "LC_", "GIT_", "NVM_", "FNM_", "BUN_", "CARGO_", "RUSTUP_", "GOPATH", "GOROOT", "PYENV_", "VOLTA_", "PNPM_", "HOMEBREW_"];
-const ALLOWED_ENV_KEYS = new Set([
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "PATH",
-  "SHELL",
-  "LANG",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
-  "SSH_AUTH_SOCK",
-  "EDITOR",
-  "VISUAL",
-  "PAGER",
-  "TZ",
-  "DISPLAY",
-  "WAYLAND_DISPLAY",
-]);
-
 function buildCleanShellEnv(taskId: string, shellPath: string): Record<string, string> {
+  const sanitized = buildSanitizedChildEnv({
+    purpose: "terminal",
+    overrides: {
+      SHELL: shellPath,
+      TERM: "xterm-256color",
+      COLORTERM: "truecolor",
+      MANGOSTEEN_TASK_ID: taskId,
+    },
+  });
   const env: Record<string, string> = {};
-  for (const [key, val] of Object.entries(process.env)) {
-    if (val === undefined) continue;
-    if (ALLOWED_ENV_KEYS.has(key) || ALLOWED_ENV_PREFIXES.some((p) => key.startsWith(p))) {
-      env[key] = val;
-    }
+  for (const [key, val] of Object.entries(sanitized)) {
+    if (val !== undefined) env[key] = val;
   }
-  env.SHELL = shellPath;
-  env.TERM = "xterm-256color";
-  env.COLORTERM = "truecolor";
-  env.MANGOSTEEN_TASK_ID = taskId;
   return env;
 }
 

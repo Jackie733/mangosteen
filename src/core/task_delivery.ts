@@ -34,6 +34,13 @@ import {
   squashBranchCommitsToSingleCommit,
 } from "./git.ts";
 import { execGit, resolveGitToplevel, revParseCommit } from "./git/commands.ts";
+import { buildSanitizedChildEnv } from "../hub/env_sanitizer.ts";
+import {
+  isFullAccessUnsandboxedAllowed,
+  resolveWorktreeWriteSandboxPaths,
+  wrapSpawnWithOsSandbox,
+  wrapSpawnWithResourceLimits,
+} from "../hub/sandbox_guard.ts";
 import { createOrUpdateGiteePr, parseGiteeRepoFromRemoteUrl, viewGiteePr, type GiteeApiDeps } from "./gitee.ts";
 import { createOrUpdateGitHubPr, parseGitHubRepoFromRemoteUrl, viewGitHubPr, type GitHubCommandDeps } from "./github.ts";
 import {
@@ -946,6 +953,11 @@ function execCheckCommand(
   command: string,
   timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
   signal?: AbortSignal,
+  sandboxCtx?: {
+    projectRoot: string;
+    expectedWorktreePath?: string | null;
+    expectedBranch?: string | null;
+  },
 ): Promise<{ exitCode: number | null; timedOut: boolean; cancelled: boolean; durationMs: number; rawOutput: string }> {
   if (signal?.aborted) {
     return Promise.resolve({
@@ -958,9 +970,39 @@ function execCheckCommand(
   }
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    const child = spawn("sh", ["-lc", command], {
+    const childEnv = buildSanitizedChildEnv({
+      purpose: "check",
+      overrides: {
+        CI: process.env.CI ?? "1",
+        FORCE_COLOR: "0",
+      },
+    });
+    let spawnSpec = {
+      command: "sh",
+      args: ["-lc", command],
+      displayCommand: command,
+      stdioPipe: false,
+    };
+    if (sandboxCtx && !isFullAccessUnsandboxedAllowed()) {
+      const paths = resolveWorktreeWriteSandboxPaths(sandboxCtx.projectRoot, cwd, {
+        ...(sandboxCtx.expectedWorktreePath !== undefined
+          ? { expectedWorktreePath: sandboxCtx.expectedWorktreePath }
+          : {}),
+        ...(sandboxCtx.expectedBranch !== undefined ? { expectedBranch: sandboxCtx.expectedBranch } : {}),
+      });
+      spawnSpec = wrapSpawnWithOsSandbox(spawnSpec, {
+        readOnly: false,
+        allowedWriteRoots: paths.allowedWriteRoots,
+        readOnlyRoots: paths.readOnlyRoots,
+        lockedReadOnlyPaths: paths.lockedReadOnlyPaths,
+        purpose: "check",
+      }).spawn;
+    }
+    spawnSpec = wrapSpawnWithResourceLimits(spawnSpec, { env: childEnv }).spawn;
+
+    const child = spawn(spawnSpec.command, spawnSpec.args, {
       cwd,
-      env: { ...process.env, CI: process.env.CI ?? "1", FORCE_COLOR: "0" },
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
@@ -1515,7 +1557,15 @@ export async function runTaskChecks(
         }
         opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
         executedAnyCommand = true;
-        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
+        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal, {
+          projectRoot: base,
+          ...(state.worktree.enabled
+            ? {
+                expectedWorktreePath: state.worktree.path,
+                expectedBranch: state.worktree.branch,
+              }
+            : {}),
+        });
         const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
         atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
         const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;

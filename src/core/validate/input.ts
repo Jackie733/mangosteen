@@ -30,7 +30,7 @@ const FILE_MENTION_TOKEN_RE = /(^|[\s(（【])@((?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9
 const PLACEHOLDER_HARNESS_TITLE_RE =
   /^(?:new\s+(?:session|chat|conversation|task)(?:\s*[-–—:·].*)?|empty\s+conversation|untitled(?:\s+(?:session|chat|conversation|task))?|新任务|新对话|未命名)$/i;
 const SYSTEM_WRAPPER_TITLE_RE =
-  /^(?:you are (?:working inside mangosteen|an independent heterogeneous|drafting the final)|#\s*task handoff|###\s*user message|请接力执行工作台需求)/i;
+  /^(?:you are (?:working inside mangosteen|collaborating in (?:a )?mangosteen|an ai assistant in (?:a )?mangosteen|an independent heterogeneous|drafting the final)|#\s*task handoff|###\s*user message|请接力执行工作台需求)/i;
 
 export function isDefaultTaskTitle(title: string): boolean {
   return DEFAULT_TASK_TITLES.has(title.trim());

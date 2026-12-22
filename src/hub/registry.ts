@@ -16,6 +16,7 @@ import {
   type HubNotificationsConfig,
   type HubObservabilityConfig,
   type HubProjectEntry,
+  type HubSandboxConfig,
   type HubTerminalConfig,
   type ModelPriceOverride,
   type HubFeishuConfig,
@@ -80,6 +81,15 @@ function cloneHubConfig(config: HubConfig): HubConfig {
     ...(config.modelVisibility ? { modelVisibility: structuredClone(config.modelVisibility) } : {}),
     ...(config.notifications ? { notifications: { ...config.notifications } } : {}),
     ...(config.terminal ? { terminal: { ...config.terminal } } : {}),
+    ...(config.sandbox
+      ? {
+          sandbox: {
+            ...(config.sandbox.extraEnvAllowlist
+              ? { extraEnvAllowlist: [...config.sandbox.extraEnvAllowlist] }
+              : {}),
+          },
+        }
+      : {}),
     ...(config.feishu ? { feishu: { ...config.feishu } } : {}),
     ...(config.observability ? { observability: structuredClone(config.observability) } : {}),
   };
@@ -149,6 +159,7 @@ function readHubConfigEntry(): HubConfigCacheEntry {
     const modelVisibility = normalizeModelVisibilityConfig(raw.modelVisibility);
     const notifications = normalizeNotificationsConfig(raw.notifications);
     const terminal = normalizeTerminalConfig(raw.terminal);
+    const sandbox = normalizeSandboxConfig(raw.sandbox);
     const feishu = normalizeFeishuConfig(raw.feishu);
     const observability = normalizeObservabilityConfig(raw.observability);
 
@@ -160,6 +171,7 @@ function readHubConfigEntry(): HubConfigCacheEntry {
       ...(modelVisibility ? { modelVisibility } : {}),
       ...(notifications ? { notifications } : {}),
       ...(terminal ? { terminal } : {}),
+      ...(sandbox ? { sandbox } : {}),
       ...(feishu ? { feishu } : {}),
       ...(observability ? { observability } : {}),
     };
@@ -462,6 +474,25 @@ function normalizeTerminalConfig(raw: unknown): HubTerminalConfig | undefined {
     return { allowRemote: obj.allowRemote };
   }
   return undefined;
+}
+
+const SANDBOX_ENV_ALLOWLIST_ENTRY_RE = /^[A-Za-z_][A-Za-z0-9_]*\*?$/;
+
+function normalizeSandboxConfig(raw: unknown): HubSandboxConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: HubSandboxConfig = {};
+  if (Array.isArray(obj.extraEnvAllowlist)) {
+    const clean = Array.from(
+      new Set(
+        obj.extraEnvAllowlist
+          .map((item) => (typeof item === "string" ? item.trim() : ""))
+          .filter((item) => item.length > 0 && item.length <= 128 && SANDBOX_ENV_ALLOWLIST_ENTRY_RE.test(item)),
+      ),
+    );
+    if (clean.length > 0) out.extraEnvAllowlist = clean;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function normalizeNotificationsConfig(raw: unknown): HubNotificationsConfig | undefined {

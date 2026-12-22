@@ -23,7 +23,12 @@ export interface ModelStageStats {
   lastRunAt: number;
   lastRateLimitedAt?: number;
   totalTokens?: number;
+  totalInputTokens?: number;
   totalCacheReadTokens?: number;
+  /** Paired denominator & numerator accumulated strictly from matching samples for `cacheHitRatio`. */
+  cacheHitSampleInputTokens?: number;
+  cacheHitSampleReadTokens?: number;
+  cacheHitRatio?: number;
   totalApiCostUsd?: number;
   totalEquivalentCostUsd?: number;
   totalToolCalls?: number;
@@ -180,6 +185,7 @@ export function recordModelRunOutcome(input: {
   cooldownMs?: number;
   now?: number;
   tokens?: number;
+  inputTokens?: number;
   cacheReadTokens?: number;
   apiCostUsd?: number;
   equivalentCostUsd?: number;
@@ -215,7 +221,27 @@ export function recordModelRunOutcome(input: {
     const totalDurationMs = prev.totalDurationMs + Math.max(0, Math.round(input.durationMs));
     const avgDurationMs = Math.round(totalDurationMs / totalRuns);
     const totalTokens = (prev.totalTokens ?? 0) + (typeof input.tokens === "number" && Number.isFinite(input.tokens) ? Math.max(0, Math.round(input.tokens)) : 0);
-    const totalCacheReadTokens = (prev.totalCacheReadTokens ?? 0) + (typeof input.cacheReadTokens === "number" && Number.isFinite(input.cacheReadTokens) ? Math.max(0, Math.round(input.cacheReadTokens)) : 0);
+    const addedCacheRead = typeof input.cacheReadTokens === "number" && Number.isFinite(input.cacheReadTokens) ? Math.max(0, Math.round(input.cacheReadTokens)) : 0;
+    const rawAddedInput = typeof input.inputTokens === "number" && Number.isFinite(input.inputTokens) ? Math.max(0, Math.round(input.inputTokens)) : 0;
+    const addedInput = rawAddedInput > 0 ? Math.max(rawAddedInput, addedCacheRead) : 0;
+    const addedSampleCacheRead = addedInput > 0 ? Math.min(addedInput, addedCacheRead) : 0;
+    const totalInputTokens = (prev.totalInputTokens ?? 0) + addedInput;
+    const totalCacheReadTokens = (prev.totalCacheReadTokens ?? 0) + addedCacheRead;
+    const hasPairedCacheSample =
+      typeof prev.cacheHitSampleInputTokens === "number" &&
+      Number.isFinite(prev.cacheHitSampleInputTokens) &&
+      prev.cacheHitSampleInputTokens >= 0 &&
+      typeof prev.cacheHitSampleReadTokens === "number" &&
+      Number.isFinite(prev.cacheHitSampleReadTokens) &&
+      prev.cacheHitSampleReadTokens >= 0;
+    const cacheHitSampleInputTokens =
+      (hasPairedCacheSample ? Math.round(prev.cacheHitSampleInputTokens!) : 0) + addedInput;
+    const cacheHitSampleReadTokens =
+      (hasPairedCacheSample ? Math.round(prev.cacheHitSampleReadTokens!) : 0) + addedSampleCacheRead;
+    const cacheHitRatio =
+      cacheHitSampleInputTokens > 0
+        ? Math.round(Math.min(1, cacheHitSampleReadTokens / cacheHitSampleInputTokens) * 10_000) / 10_000
+        : prev.cacheHitRatio;
     const totalApiCostUsd = Number(((prev.totalApiCostUsd ?? 0) + (typeof input.apiCostUsd === "number" && Number.isFinite(input.apiCostUsd) ? Math.max(0, input.apiCostUsd) : 0)).toFixed(6));
     const totalEquivalentCostUsd = Number(((prev.totalEquivalentCostUsd ?? 0) + (typeof input.equivalentCostUsd === "number" && Number.isFinite(input.equivalentCostUsd) ? Math.max(0, input.equivalentCostUsd) : 0)).toFixed(6));
     const totalToolCalls = (prev.totalToolCalls ?? 0) + (typeof input.toolCalls === "number" && Number.isFinite(input.toolCalls) ? Math.max(0, Math.round(input.toolCalls)) : 0);
@@ -232,7 +258,12 @@ export function recordModelRunOutcome(input: {
       avgDurationMs,
       lastRunAt: now,
       ...(totalTokens > 0 || prev.totalTokens !== undefined ? { totalTokens } : {}),
+      ...(totalInputTokens > 0 || prev.totalInputTokens !== undefined ? { totalInputTokens } : {}),
       ...(totalCacheReadTokens > 0 || prev.totalCacheReadTokens !== undefined ? { totalCacheReadTokens } : {}),
+      ...(cacheHitSampleInputTokens > 0 || hasPairedCacheSample
+        ? { cacheHitSampleInputTokens, cacheHitSampleReadTokens }
+        : {}),
+      ...(cacheHitRatio !== undefined ? { cacheHitRatio } : {}),
       ...(totalApiCostUsd > 0 || prev.totalApiCostUsd !== undefined ? { totalApiCostUsd } : {}),
       ...(totalEquivalentCostUsd > 0 || prev.totalEquivalentCostUsd !== undefined ? { totalEquivalentCostUsd } : {}),
       ...(totalToolCalls > 0 || prev.totalToolCalls !== undefined ? { totalToolCalls } : {}),

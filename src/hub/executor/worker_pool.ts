@@ -4,24 +4,36 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { atomicWriteJson, isProcessAlive, readJsonStrict } from "../../core/fs.ts";
 import type { HarnessId, RunWorkerMode } from "../../core/types.ts";
+import { createCodexClientConnection, type CodexClientConnection } from "../codex_app_server.ts";
 import { ACP_PROFILES, type AcpHarnessProfile } from "../drivers/acp_profiles.ts";
 import { createAcpClientConnection, type AcpClientConnection } from "../drivers/acp_driver.ts";
 import { resolveHubDir } from "../registry.ts";
 import { canonicalOrSelf, isProcessGroupAlive, terminateOrphanedProcessGroup } from "./types.ts";
 
-export const DEFAULT_WARM_WORKER_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>(["agy"]);
+export const DEFAULT_WARM_WORKER_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>(["agy", "codex"]);
 export const DEFAULT_MAX_IDLE_PER_HARNESS: Readonly<Partial<Record<HarnessId, number>>> = {
   agy: 2,
+  codex: 2,
   opencode: 2,
   qodercn: 2,
 };
 export const DEFAULT_MAX_IDLE_GLOBAL = 4;
-export const DEFAULT_IDLE_TTL_MS = 5 * 60_000;
+export const DEFAULT_IDLE_TTL_MS = 20 * 60_000;
 export const DEFAULT_MAX_TURNS_PER_WORKER = 32;
 export const DEFAULT_MAX_WORKER_AGE_MS = 60 * 60_000;
 
+export type WarmWorkerScope = "lead" | "readonly";
+export type WarmWorkerProtocol = "acp" | "codex";
+
+export interface WarmWorkerConnection {
+  isReusable(): boolean;
+  markTainted(): void;
+  disposeAsync(graceMs?: number, onSettled?: () => void): void;
+}
+
 export interface WorkerLeaseKeyComponents {
   harness: HarnessId;
+  scope?: WarmWorkerScope;
   root: string;
   taskId: string;
   codeRoot: string;
@@ -32,15 +44,16 @@ export interface WorkerLeaseKeyComponents {
 }
 
 export interface SandboxSignatureInput {
-  mode: "none" | "plan_ro" | "review_ro" | "general_auto";
+  mode: "none" | "write_scoped" | "plan_ro" | "review_ro" | "general_auto";
   wrapped: boolean;
   allowedWriteRoots?: readonly string[];
   readOnlyRoots?: readonly string[];
+  lockedReadOnlyPaths?: readonly string[];
 }
 
-export interface AcquireWorkerRequest {
+export interface AcquireWorkerBaseRequest {
   harness: HarnessId;
-  profile: AcpHarnessProfile;
+  scope?: WarmWorkerScope;
   root: string;
   taskId: string;
   codeRoot: string;
@@ -50,15 +63,27 @@ export interface AcquireWorkerRequest {
   env: Record<string, string | undefined>;
 }
 
-export interface WarmWorkerEntry {
+export interface AcquireAcpWorkerRequest extends AcquireWorkerBaseRequest {
+  protocol?: "acp";
+  profile: AcpHarnessProfile;
+}
+
+export interface AcquireCodexWorkerRequest extends AcquireWorkerBaseRequest {
+  protocol: "codex";
+  profile?: undefined;
+}
+
+export type AcquireWorkerRequest = AcquireAcpWorkerRequest | AcquireCodexWorkerRequest;
+
+interface WarmWorkerEntryBase {
   readonly id: string;
   readonly leaseKey: string;
+  readonly scope: WarmWorkerScope;
   readonly root: string;
   readonly taskId: string;
   readonly harness: HarnessId;
   readonly codeRoot: string;
   readonly child: ChildProcess;
-  readonly connection: AcpClientConnection;
   state: "leased" | "idle" | "disposed";
   readonly createdAt: number;
   lastUsedAt: number;
@@ -67,10 +92,29 @@ export interface WarmWorkerEntry {
   idleTimer: ReturnType<typeof setTimeout> | null;
 }
 
-export interface AcquireWorkerResult {
-  worker: WarmWorkerEntry;
+export interface AcpWarmWorkerEntry extends WarmWorkerEntryBase {
+  readonly protocol: "acp";
+  readonly connection: AcpClientConnection;
+}
+
+export interface CodexWarmWorkerEntry extends WarmWorkerEntryBase {
+  readonly protocol: "codex";
+  readonly connection: CodexClientConnection;
+}
+
+export type WarmWorkerEntry = AcpWarmWorkerEntry | CodexWarmWorkerEntry;
+
+export interface AcquireAcpWorkerResult {
+  worker: AcpWarmWorkerEntry;
   workerMode: Exclude<RunWorkerMode, "ephemeral">;
 }
+
+export interface AcquireCodexWorkerResult {
+  worker: CodexWarmWorkerEntry;
+  workerMode: Exclude<RunWorkerMode, "ephemeral">;
+}
+
+export type AcquireWorkerResult = AcquireAcpWorkerResult | AcquireCodexWorkerResult;
 
 export interface ProtocolWorkerPoolOptions {
   enabledHarnesses?: ReadonlySet<HarnessId>;
@@ -124,11 +168,21 @@ export function resolveEnabledWarmHarnessesFromEnv(
   const allowed = new Set<HarnessId>();
   for (const part of trimmed.split(",")) {
     const id = part.trim() as HarnessId;
-    if (id === "agy" || id === "opencode" || id === "qodercn") {
+    if (id === "agy" || id === "codex" || id === "opencode" || id === "qodercn") {
       allowed.add(id);
     }
   }
   return allowed;
+}
+
+export function resolveIdleTtlMsFromEnv(raw = process.env.MANGOSTEEN_WARM_WORKER_IDLE_TTL_MS): number {
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 100) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_IDLE_TTL_MS;
 }
 
 export function computeEnvSignature(env: Record<string, string | undefined>): string {
@@ -152,6 +206,7 @@ export function computeSandboxSignature(input: SandboxSignatureInput): string {
     wrapped: input.wrapped,
     allowedWriteRoots: Array.from(new Set((input.allowedWriteRoots ?? []).map((p) => canonicalOrSelf(p)))).sort(),
     readOnlyRoots: Array.from(new Set((input.readOnlyRoots ?? []).map((p) => canonicalOrSelf(p)))).sort(),
+    lockedReadOnlyPaths: Array.from(new Set((input.lockedReadOnlyPaths ?? []).map((p) => canonicalOrSelf(p)))).sort(),
   };
   return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
@@ -159,6 +214,7 @@ export function computeSandboxSignature(input: SandboxSignatureInput): string {
 export function computeWorkerLeaseKey(components: WorkerLeaseKeyComponents): string {
   const normalized = {
     harness: components.harness,
+    scope: components.scope ?? "lead",
     root: canonicalOrSelf(components.root),
     taskId: components.taskId,
     codeRoot: canonicalOrSelf(components.codeRoot),
@@ -187,7 +243,7 @@ export class ProtocolWorkerPool {
   private readonly workers = new Map<string, WarmWorkerEntry>();
   private readonly disposingWorkers = new Map<
     string,
-    { record: PersistedWarmWorkerRecord; connection: AcpClientConnection }
+    { record: PersistedWarmWorkerRecord; connection: WarmWorkerConnection }
   >();
   private readonly disposedWaiters = new Set<() => void>();
   private readonly stderrDrains = new Map<string, () => void>();
@@ -203,7 +259,7 @@ export class ProtocolWorkerPool {
     this.enabledHarnesses = options.enabledHarnesses ?? resolveEnabledWarmHarnessesFromEnv();
     this.maxIdlePerHarness = { ...DEFAULT_MAX_IDLE_PER_HARNESS, ...(options.maxIdlePerHarness ?? {}) };
     this.maxIdleGlobal = Math.max(0, options.maxIdleGlobal ?? DEFAULT_MAX_IDLE_GLOBAL);
-    this.idleTtlMs = Math.max(100, options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS);
+    this.idleTtlMs = Math.max(100, options.idleTtlMs ?? resolveIdleTtlMsFromEnv());
     this.maxTurnsPerWorker = Math.max(1, options.maxTurnsPerWorker ?? DEFAULT_MAX_TURNS_PER_WORKER);
     this.maxWorkerAgeMs = Math.max(1_000, options.maxWorkerAgeMs ?? DEFAULT_MAX_WORKER_AGE_MS);
     this.registryFilePath =
@@ -216,12 +272,18 @@ export class ProtocolWorkerPool {
     return this.enabledHarnesses.has(harness);
   }
 
+  acquire(req: AcquireCodexWorkerRequest): AcquireCodexWorkerResult;
+  acquire(req: AcquireAcpWorkerRequest): AcquireAcpWorkerResult;
+  acquire(req: AcquireWorkerRequest): AcquireWorkerResult;
   acquire(req: AcquireWorkerRequest): AcquireWorkerResult {
     const baseRoot = canonicalOrSelf(req.root);
     const codeRoot = canonicalOrSelf(req.codeRoot);
+    const scope: WarmWorkerScope = req.scope ?? "lead";
+    const protocol: WarmWorkerProtocol = req.protocol === "codex" ? "codex" : "acp";
     const envSignature = computeEnvSignature(req.env);
     const leaseKey = computeWorkerLeaseKey({
       harness: req.harness,
+      scope,
       root: baseRoot,
       taskId: req.taskId,
       codeRoot,
@@ -234,7 +296,7 @@ export class ProtocolWorkerPool {
     const now = Date.now();
     // 1. Check for a healthy idle worker with exact matching leaseKey.
     for (const entry of Array.from(this.workers.values())) {
-      if (entry.leaseKey !== leaseKey || entry.state !== "idle") continue;
+      if (entry.leaseKey !== leaseKey || entry.state !== "idle" || entry.protocol !== protocol) continue;
       const withinLimits =
         !entry.evictAfterTurn &&
         entry.turnsServed < this.maxTurnsPerWorker &&
@@ -249,15 +311,23 @@ export class ProtocolWorkerPool {
         entry.state = "leased";
         entry.lastUsedAt = now;
         entry.turnsServed += 1;
-        return { worker: entry, workerMode: "warm_reuse" };
+        return entry.protocol === "codex"
+          ? { worker: entry, workerMode: "warm_reuse" }
+          : { worker: entry, workerMode: "warm_reuse" };
       }
       this.disposeWorker(entry, 100);
     }
 
-    // 2. Single-slot-per-task replacement: evict any other idle worker for (root, taskId, harness)
-    //    and mark any overlapping leased worker for eviction after its turn.
+    // 2. Single-slot-per-(task, harness, scope) replacement: evict any older idle worker in the SAME scope
+    //    (e.g. Plan <-> Auto switch on `lead`) without evicting a warm `lead` worker when a `readonly`
+    //    review/summarize runs on the same harness.
     for (const entry of Array.from(this.workers.values())) {
-      if (entry.root !== baseRoot || entry.taskId !== req.taskId || entry.harness !== req.harness) {
+      if (
+        entry.root !== baseRoot ||
+        entry.taskId !== req.taskId ||
+        entry.harness !== req.harness ||
+        entry.scope !== scope
+      ) {
         continue;
       }
       if (entry.state === "idle") {
@@ -287,23 +357,44 @@ export class ProtocolWorkerPool {
       child.stderr?.off("data", stderrNoop);
     });
 
-    const connection = createAcpClientConnection(child, req.profile);
-    const entry: WarmWorkerEntry = {
-      id: workerId,
-      leaseKey,
-      root: baseRoot,
-      taskId: req.taskId,
-      harness: req.harness,
-      codeRoot,
-      child,
-      connection,
-      state: "leased",
-      createdAt: now,
-      lastUsedAt: now,
-      turnsServed: 1,
-      evictAfterTurn: false,
-      idleTimer: null,
-    };
+    const entry: WarmWorkerEntry =
+      req.protocol === "codex"
+        ? {
+            id: workerId,
+            leaseKey,
+            protocol: "codex",
+            scope,
+            root: baseRoot,
+            taskId: req.taskId,
+            harness: req.harness,
+            codeRoot,
+            child,
+            connection: createCodexClientConnection(child),
+            state: "leased",
+            createdAt: now,
+            lastUsedAt: now,
+            turnsServed: 1,
+            evictAfterTurn: false,
+            idleTimer: null,
+          }
+        : {
+            id: workerId,
+            leaseKey,
+            protocol: "acp",
+            scope,
+            root: baseRoot,
+            taskId: req.taskId,
+            harness: req.harness,
+            codeRoot,
+            child,
+            connection: createAcpClientConnection(child, req.profile),
+            state: "leased",
+            createdAt: now,
+            lastUsedAt: now,
+            turnsServed: 1,
+            evictAfterTurn: false,
+            idleTimer: null,
+          };
     this.workers.set(workerId, entry);
 
     const onUnexpectedExit = () => {
@@ -319,7 +410,9 @@ export class ProtocolWorkerPool {
     child.once("error", onUnexpectedExit);
 
     this.persistRegistrySafe();
-    return { worker: entry, workerMode: "cold_spawn" };
+    return entry.protocol === "codex"
+      ? { worker: entry, workerMode: "cold_spawn" }
+      : { worker: entry, workerMode: "cold_spawn" };
   }
 
   release(workerId: string, opts: { healthy: boolean; reason?: string }): void {

@@ -16,6 +16,7 @@ const CODEX_CAPABILITIES: DriverCapabilities = {
 
 export const codexAppServerDriver: HarnessRunDriver = {
   id: "codex_app_server",
+  warmPoolProtocol: "codex",
   canHandle: (ctx) => ctx.target.harness === "codex" && rpcEligible(ctx),
   resolveSpawn: (ctx) => {
     const bin = ctx.targetHarnessInfo?.executable || "codex";
@@ -44,7 +45,7 @@ export const codexAppServerDriver: HarnessRunDriver = {
   },
 };
 
-function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOptions {
+export function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOptions {
   const toImagePaths = (atts?: DriverAttachOptions["inputAttachments"]) =>
     (atts ?? []).filter((att) => att.mimeType.startsWith("image/") && att.path).map((att) => att.path);
   const inputImages = toImagePaths(options.inputAttachments);
@@ -61,6 +62,8 @@ function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppServerOpti
     permissionPolicy: options.permissionPolicy,
     externalSandboxActive: options.osSandboxActive === true && options.permissionPolicy !== "active_review",
     onActivity: options.onActivity,
+    ...(options.onPhase ? { onPhase: options.onPhase } : {}),
+    ...(options.onProtocolSetupMs ? { onProtocolSetupMs: options.onProtocolSetupMs } : {}),
     onSessionId: options.onSessionId,
     ...(options.onSessionTitle ? { onSessionTitle: options.onSessionTitle } : {}),
     onDelta: options.onDelta,

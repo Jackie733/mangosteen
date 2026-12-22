@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../core/fs.ts";
 import { isRecord, isSafeText } from "../core/validate.ts";
+import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
 import { resolveHubDir } from "./registry.ts";
 
 export const CUSTOM_ACP_AGENT_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -343,7 +344,10 @@ export async function testCustomAcpAgent(
     const child = spawn(bin, agent.args ?? [], {
       cwd: options.cwd ?? process.cwd(),
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...(agent.env ?? {}) },
+      env: buildSanitizedChildEnv({
+        purpose: "acp_test",
+        overrides: agent.env,
+      }),
     });
 
     const finish = (result: CustomAcpTestResult) => {

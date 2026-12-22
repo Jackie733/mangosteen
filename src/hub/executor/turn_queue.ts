@@ -95,6 +95,7 @@ export class TurnDispatcher {
                 }
               : undefined,
           }),
+          { durable: false },
         );
       } catch {
         // Best-effort handoff refresh after /check.
@@ -153,6 +154,7 @@ export class TurnDispatcher {
             }
           : undefined,
       }),
+      { durable: false },
     );
   }
 

@@ -14,6 +14,7 @@ import type {
   TaskState,
 } from "../core/types.ts";
 import { clipHeadTailUtf8 } from "../core/validate.ts";
+import type { RecentCommandOutcome } from "./trace_collector.ts";
 
 /** Industry dual-threshold for plan.md inline vs outline+pointer (~1,000 tokens). */
 export const PLAN_INLINE_MAX_LINES = 120;
@@ -342,8 +343,62 @@ function normalizeTrackedPath(rawPath: string): string | null {
 }
 
 /**
- * Deterministically extracts modified and read file paths from task trace JSONL files,
- * merging with any previously inherited compacted file set.
+ * O(1) incremental merge of newly observed file operations into the persisted task working set.
+ */
+export function mergeCompactedFileOps(
+  previous: TaskCompactedFileSet | null | undefined,
+  delta: { modified?: readonly string[]; read?: readonly string[] },
+): TaskCompactedFileSet {
+  const modified = new Set<string>();
+  const read = new Set<string>();
+  for (const p of previous?.modified ?? []) {
+    const n = normalizeTrackedPath(p);
+    if (n) modified.add(n);
+  }
+  for (const p of previous?.read ?? []) {
+    const n = normalizeTrackedPath(p);
+    if (n) read.add(n);
+  }
+  for (const p of delta.modified ?? []) {
+    const n = normalizeTrackedPath(p);
+    if (n) {
+      modified.delete(n);
+      modified.add(n);
+    }
+  }
+  for (const p of delta.read ?? []) {
+    const n = normalizeTrackedPath(p);
+    if (n && !modified.has(n)) {
+      read.delete(n);
+      read.add(n);
+    }
+  }
+  for (const m of modified) read.delete(m);
+  return {
+    modified: Array.from(modified).slice(-MAX_COMPACTED_MODIFIED_FILES),
+    read: Array.from(read).slice(-MAX_COMPACTED_READ_FILES),
+  };
+}
+
+/**
+ * Returns the task working-set file map in O(1) whenever `task.compactedFiles` is already
+ * incrementally maintained on `task.json`; falls back to a bounded trace scan only for legacy
+ * tasks whose `compactedFiles` was never populated.
+ */
+export function resolveWorkingSetFileOps(
+  projectRoot: string,
+  taskId: string,
+  persisted?: TaskCompactedFileSet | null,
+): TaskCompactedFileSet {
+  if (persisted !== undefined && persisted !== null) {
+    return mergeCompactedFileOps(persisted, {});
+  }
+  return extractTraceFileOps(projectRoot, taskId, null);
+}
+
+/**
+ * Deterministically extracts modified and read file paths from recent task trace JSONL files
+ * (bounded legacy fallback when incremental `task.compactedFiles` is absent).
  */
 export function extractTraceFileOps(
   projectRoot: string,
@@ -368,13 +423,13 @@ export function extractTraceFileOps(
         .readdirSync(runsDir)
         .filter((name) => name.endsWith(".events.jsonl"))
         .sort()
-        .slice(-24);
+        .slice(-4);
       for (const name of files) {
         const full = path.join(runsDir, name);
         let content: string;
         try {
           const stat = fs.statSync(full);
-          if (stat.size > 4 * 1024 * 1024) continue;
+          if (stat.size > 512 * 1024) continue;
           content = fs.readFileSync(full, "utf8");
         } catch {
           continue;
@@ -499,7 +554,7 @@ export function buildDeterministicCompaction(input: {
   changedFiles?: readonly string[];
 }): CompactBuildResult {
   const { projectRoot, task } = input;
-  const extracted = extractTraceFileOps(projectRoot, task.id, task.compactedFiles);
+  const extracted = resolveWorkingSetFileOps(projectRoot, task.id, task.compactedFiles);
   const modifiedSet = new Set(extracted.modified);
   for (const f of input.changedFiles ?? []) {
     const n = normalizeTrackedPath(f);
@@ -516,7 +571,6 @@ export function buildDeterministicCompaction(input: {
   const newSincePrev = sliceMessagesAfterCompaction(nonCompactMessages, task.compactedUpToMessageId);
 
   const sections: string[] = [];
-  sections.push(`Compacted ${task.messages.length} messages at ${new Date().toISOString()}.`);
   if (input.focus?.trim()) {
     sections.push(`### Focus\n${input.focus.trim().slice(0, 600)}`);
   }
@@ -570,6 +624,7 @@ export function buildDeterministicCompaction(input: {
     sections.push(`### Digested Turns (${messagesToDigest.length})\n${digestMessagesFairly(messagesToDigest, digestBudget)}`);
   }
 
+  sections.push(`_Compacted ${task.messages.length} messages at ${new Date().toISOString()}._`);
   const summary = clipHeadTailUtf8(sections.join("\n\n"), COMPACT_SUMMARY_BUDGET_CHARS, 800).text;
   return {
     summary,
@@ -715,13 +770,13 @@ export function buildLivingHandoffMarkdown(input: {
   task: TaskState;
   workspace?: WorkspaceSignalSummary;
   recentCommitSubjects?: readonly string[];
+  recentCommands?: readonly RecentCommandOutcome[];
 }): string {
   const { projectRoot, task } = input;
   const planFile = taskPlanPath(projectRoot, task.id);
   const planContent = readTaskPlanMarkdown(projectRoot, task.id);
   const sections: string[] = [
     `# Task Handoff Archive: ${task.title} (\`${task.id}\`)`,
-    `_Updated: ${new Date().toISOString()} · Mode: ${task.mode} · Messages: ${task.messages.length}_`,
   ];
 
   const nonCompactMessages = task.messages.filter((m) => m.slashCommand !== "compact");
@@ -741,6 +796,15 @@ export function buildLivingHandoffMarkdown(input: {
   const wsSection = formatWorkspaceStatusSection(projectRoot, task, input.workspace);
   if (wsSection) {
     sections.push(wsSection.replace(/^### /, "## "));
+  }
+
+  if (input.recentCommands && input.recentCommands.length > 0) {
+    const cmdLines = input.recentCommands.slice(-6).map((c) => {
+      const badge = c.failed ? `FAIL exit=${c.exitCode ?? "?"}` : "OK";
+      const tail = c.failed && c.errorTail ? ` — ${c.errorTail}` : "";
+      return `- [${badge}] \`${c.command}\`${tail}`;
+    });
+    sections.push(`## Recent Command Outcomes\n${cmdLines.join("\n")}`);
   }
 
   if (input.recentCommitSubjects && input.recentCommitSubjects.length > 0) {
@@ -790,6 +854,8 @@ export function buildLivingHandoffMarkdown(input: {
         : "";
     sections.push(`## Conversation Digest (Post-Compaction)\n${digest.text}${note}`);
   }
+
+  sections.push(`---\n_Updated: ${new Date().toISOString()} · Mode: ${task.mode} · Messages: ${task.messages.length}_`);
 
   return clipHeadTailUtf8(sections.join("\n\n"), LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
 }
@@ -875,7 +941,7 @@ export function buildHotBriefEntries(input: {
       quasiParts.push(`#### Compacted Context\n${clipped.text}`);
     }
 
-    const workingSetOps = extractTraceFileOps(projectRoot, task.id, task.compactedFiles);
+    const workingSetOps = resolveWorkingSetFileOps(projectRoot, task.id, task.compactedFiles);
     const workingSetText = formatWorkingSetSection(workingSetOps);
     if (workingSetText) {
       rawQuasiBytes += Buffer.byteLength(workingSetText, "utf8");

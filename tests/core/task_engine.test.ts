@@ -790,8 +790,10 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
   test("claimVerifiedTaskChecks marks partial snapshots cleanly and runTaskChecks reuses verified items on the same tree", async () => {
     const { repoRoot } = makeTempGitRepo();
     await initProject(repoRoot);
-    const tcCountFile = path.join(repoRoot, ".tc-count");
-    const tfCountFile = path.join(repoRoot, ".tf-count");
+    // Keep external check counters in temp dir outside read-only main repo root (write-scoped OS sandbox).
+    const counterDir = path.dirname(repoRoot);
+    const tcCountFile = path.join(counterDir, ".tc-count");
+    const tfCountFile = path.join(counterDir, ".tf-count");
     const tcCmd = `echo tc >> ${JSON.stringify(tcCountFile)}`;
     const tfCmd = `echo tf >> ${JSON.stringify(tfCountFile)}`;
     await updateProjectConfig(repoRoot, {

@@ -25,8 +25,10 @@ import {
   readCurrentGitBranch,
   resolveDefaultBaseBranch,
   resolveGitCommitEnv,
+  resolveGitCommitEnvAsync,
 } from "./git.ts";
 import { execGit, revParseCommit } from "./git/commands.ts";
+import { buildSanitizedChildEnv } from "../hub/env_sanitizer.ts";
 import {
   readProjectMetaOrNull,
   readTaskIndex,
@@ -134,7 +136,7 @@ function collectIncludeFileSpecs(base: string, projectMeta: ProjectMetadata | nu
   return Array.from(new Set(specs)).slice(0, MAX_COPY_FILES);
 }
 
-function copyGitIgnoredConfigs(base: string, wtPath: string, projectMeta: ProjectMetadata | null): string[] {
+async function copyGitIgnoredConfigsAsync(base: string, wtPath: string, projectMeta: ProjectMetadata | null): Promise<string[]> {
   const specs = collectIncludeFileSpecs(base, projectMeta);
   if (specs.length === 0) return [];
   const candidates: string[] = [];
@@ -155,17 +157,13 @@ function copyGitIgnoredConfigs(base: string, wtPath: string, projectMeta: Projec
 
   let ignored = new Set<string>();
   try {
-    const out = execFileSync("git", ["-C", base, "check-ignore", "--stdin", "-z"], {
-      input: `${candidates.join("\0")}\0`,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    ignored = new Set(out.toString("utf8").split("\0").filter(Boolean));
-  } catch (err) {
-    const stdout = (err as { stdout?: Buffer | string })?.stdout;
-    if (stdout) {
-      const text = typeof stdout === "string" ? stdout : stdout.toString("utf8");
+    const res = await execGit(base, ["check-ignore", "--stdin", "-z"], 10_000, `${candidates.join("\0")}\0`);
+    const text = res.stdout.toString("utf8");
+    if (text) {
       ignored = new Set(text.split("\0").filter(Boolean));
     }
+  } catch {
+    // Ignore check-ignore failures.
   }
 
   const copied: string[] = [];
@@ -191,11 +189,13 @@ async function runSetupScript(
   return new Promise((resolve) => {
     const child = spawn("sh", ["-lc", script], {
       cwd: wtPath,
-      env: {
-        ...process.env,
-        MANGOSTEEN_PROJECT_ROOT: projectRoot,
-        MANGOSTEEN_WORKTREE_PATH: wtPath,
-      },
+      env: buildSanitizedChildEnv({
+        purpose: "setup",
+        overrides: {
+          MANGOSTEEN_PROJECT_ROOT: projectRoot,
+          MANGOSTEEN_WORKTREE_PATH: wtPath,
+        },
+      }),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -234,9 +234,12 @@ async function runSetupScript(
   });
 }
 
-function ensureLocalWorktreeExclude(wtPath: string): void {
+async function ensureLocalWorktreeExcludeAsync(wtPath: string): Promise<void> {
   try {
-    const gitDir = gitRun(wtPath, ["rev-parse", "--git-dir"]);
+    const res = await execGit(wtPath, ["rev-parse", "--git-dir"]);
+    if (res.code !== 0) return;
+    const gitDir = res.stdout.toString("utf8").trim();
+    if (!gitDir) return;
     const resolved = path.isAbsolute(gitDir) ? gitDir : path.resolve(wtPath, gitDir);
     const excludePath = path.join(resolved, "info", "exclude");
     fs.mkdirSync(path.dirname(excludePath), { recursive: true });
@@ -410,7 +413,7 @@ export async function createTaskWorktree(
   const projectMeta = readProjectMetaOrNull(base);
   const worktreeEnabled = !isGeneralWorkspaceMeta(projectMeta) && projectMeta?.worktree?.enabled !== false;
 
-  if (!worktreeEnabled || !isGitRepoDir(base)) {
+  if (!worktreeEnabled || !(await isGitRepoDirAsync(base))) {
     const fallback: TaskWorktreeState = {
       enabled: false,
       branchMode: "main_dir",
@@ -433,20 +436,17 @@ export async function createTaskWorktree(
     fs.mkdirSync(path.dirname(wtPath), { recursive: true });
     const canonicalWtPath = path.join(canonicalRoot(path.dirname(wtPath)), path.basename(wtPath));
 
-    const prepareTargetDir = () => {
+    const prepareTargetDir = async () => {
       if (fs.existsSync(wtPath)) {
-        try {
-          execFileSync("git", ["-C", base, "worktree", "remove", "--force", wtPath], { stdio: "ignore" });
-        } catch {
+        const rmRes = await execGit(base, ["worktree", "remove", "--force", wtPath], 30_000).catch(() => null);
+        if (!rmRes || rmRes.code !== 0) {
           fs.rmSync(wtPath, { recursive: true, force: true });
         }
       }
-      try {
-        execFileSync("git", ["-C", base, "worktree", "prune"], { stdio: "ignore" });
-      } catch {
-        // Ignore prune failures.
-      }
+      await execGit(base, ["worktree", "prune"], 15_000).catch(() => {});
     };
+
+    const commitEnv = await resolveGitCommitEnvAsync(base);
 
     if (mode === "attach") {
       const targetBranchRaw = opts.branch?.trim() || "";
@@ -487,33 +487,31 @@ export async function createTaskWorktree(
         if (!remoteTip) {
           throw new MangosteenError("not_found", `未找到远端分支 ${safeRemote}/${targetBranch}`);
         }
-        prepareTargetDir();
-        try {
-          execFileSync("git", ["-C", base, "worktree", "add", "--track", "-b", targetBranch, wtPath, remoteRef], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: resolveGitCommitEnv(base),
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+        await prepareTargetDir();
+        const addRes = await execGit(
+          base,
+          ["worktree", "add", "--track", "-b", targetBranch, wtPath, remoteRef],
+          60_000,
+          undefined,
+          commitEnv,
+        );
+        if (addRes.code !== 0) {
+          const msg = addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim() || `exit ${addRes.code}`;
           throw new MangosteenError("execution_failed", `挂载远端分支 ${targetBranch} 失败: ${sanitizeOutput(msg, 600).text}`);
         }
       } else {
         if (!localTip) {
           throw new MangosteenError("not_found", `本地分支 ${targetBranch} 不存在，无法续写`);
         }
-        prepareTargetDir();
-        try {
-          execFileSync("git", ["-C", base, "worktree", "add", wtPath, targetBranch], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: resolveGitCommitEnv(base),
-          });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+        await prepareTargetDir();
+        const addRes = await execGit(base, ["worktree", "add", wtPath, targetBranch], 60_000, undefined, commitEnv);
+        if (addRes.code !== 0) {
+          const msg = addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim() || `exit ${addRes.code}`;
           throw new MangosteenError("execution_failed", `挂载已有分支 ${targetBranch} 失败: ${sanitizeOutput(msg, 600).text}`);
         }
       }
 
-      const mountedHead = gitRun(wtPath, ["rev-parse", "HEAD"]);
+      const mountedHead = (await revParseCommit(wtPath, "HEAD")) ?? "";
       const defaultBranch =
         projectMeta?.github?.defaultBaseBranch?.trim() ||
         projectMeta?.gitee?.defaultBaseBranch?.trim() ||
@@ -534,8 +532,8 @@ export async function createTaskWorktree(
         }
       }
 
-      ensureLocalWorktreeExclude(wtPath);
-      const copiedFiles = copyGitIgnoredConfigs(base, wtPath, projectMeta);
+      await ensureLocalWorktreeExcludeAsync(wtPath);
+      const copiedFiles = await copyGitIgnoredConfigsAsync(base, wtPath, projectMeta);
 
       let setupStatus: "ok" | "failed" | "skipped" = "skipped";
       let setupError: string | undefined;
@@ -601,35 +599,19 @@ export async function createTaskWorktree(
     const shortId = taskId.replace(/^task-/, "");
     const branch = `task/${shortId}`;
 
-    prepareTargetDir();
+    await prepareTargetDir();
 
-    let branchExists = false;
-    try {
-      execFileSync("git", ["-C", base, "rev-parse", "--verify", `refs/heads/${branch}`], { stdio: "ignore" });
-      branchExists = true;
-    } catch {
-      branchExists = false;
-    }
-
-    try {
-      if (branchExists) {
-        execFileSync("git", ["-C", base, "worktree", "add", wtPath, branch], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(base),
-        });
-      } else {
-        execFileSync("git", ["-C", base, "worktree", "add", "-b", branch, wtPath, baseHead], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(base),
-        });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+    const branchExists = Boolean(await revParseCommit(base, `refs/heads/${branch}`));
+    const addRes = branchExists
+      ? await execGit(base, ["worktree", "add", wtPath, branch], 60_000, undefined, commitEnv)
+      : await execGit(base, ["worktree", "add", "-b", branch, wtPath, baseHead], 60_000, undefined, commitEnv);
+    if (addRes.code !== 0) {
+      const msg = addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim() || `exit ${addRes.code}`;
       throw new MangosteenError("execution_failed", `创建 Worktree 失败: ${sanitizeOutput(msg, 600).text}`);
     }
 
-    ensureLocalWorktreeExclude(wtPath);
-    const copiedFiles = copyGitIgnoredConfigs(base, wtPath, projectMeta);
+    await ensureLocalWorktreeExcludeAsync(wtPath);
+    const copiedFiles = await copyGitIgnoredConfigsAsync(base, wtPath, projectMeta);
 
     let setupStatus: "ok" | "failed" | "skipped" = "skipped";
     let setupError: string | undefined;
@@ -1332,20 +1314,35 @@ export async function commitTaskWipCheckpoint(
     wt,
     "write",
     { kind: "worktree:wip", taskId },
-    () => {
+    async () => {
       try {
-        execFileSync("git", ["-C", wt, "add", "-A", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(wt),
-        });
-        const staged = gitRun(wt, ["diff", "--cached", "--name-only"]);
-        if (!staged) return { committed: false };
+        const commitEnv = await resolveGitCommitEnvAsync(wt);
+        const addRes = await execGit(
+          wt,
+          ["add", "-A", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"],
+          30_000,
+          undefined,
+          commitEnv,
+        );
+        if (addRes.code !== 0) {
+          throw new Error(addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim() || `git add exited ${addRes.code}`);
+        }
+        const stagedRes = await execGit(wt, ["diff", "--cached", "--name-only"], 15_000, undefined, commitEnv);
+        if (stagedRes.code !== 0) {
+          throw new Error(stagedRes.stderr.toString("utf8").trim() || `git diff --cached exited ${stagedRes.code}`);
+        }
+        if (!stagedRes.stdout.toString("utf8").trim()) return { committed: false };
         const msg = `wip(${taskId}): ${label}`;
-        execFileSync("git", ["-C", wt, "commit", "-m", msg, "--no-verify"], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(wt),
-        });
-        const commitHash = gitRun(wt, ["rev-parse", "HEAD"]);
+        const commitRes = await execGit(wt, ["commit", "-m", msg, "--no-verify"], 30_000, undefined, commitEnv);
+        if (commitRes.code !== 0) {
+          throw new Error(
+            commitRes.stderr.toString("utf8").trim() ||
+              commitRes.stdout.toString("utf8").trim() ||
+              `git commit exited ${commitRes.code}`,
+          );
+        }
+        const headRes = await execGit(wt, ["rev-parse", "HEAD"], 10_000, undefined, commitEnv);
+        const commitHash = headRes.code === 0 ? headRes.stdout.toString("utf8").trim() : undefined;
         return { committed: true, commitHash };
       } catch (err) {
         const errObj = err as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string } | null;

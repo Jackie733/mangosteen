@@ -3,6 +3,12 @@ import * as net from "node:net";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
 import { sanitizeOutput } from "../core/validate.ts";
+import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
+import {
+  isFullAccessUnsandboxedAllowed,
+  resolveWorktreeWriteSandboxPaths,
+  wrapSpawnWithOsSandbox,
+} from "./sandbox_guard.ts";
 
 export type SandboxPreviewState = "idle" | "starting" | "running" | "failed" | "stopped";
 
@@ -273,6 +279,8 @@ export class PreviewManager {
     taskId: string;
     codeRoot: string;
     command: string;
+    expectedWorktreePath?: string | null;
+    expectedBranch?: string | null;
     idleTimeoutMs?: number;
     readyTimeoutMs?: number;
   }): Promise<SandboxPreviewInfo> {
@@ -367,34 +375,55 @@ export class PreviewManager {
         throw new MangosteenError("invalid_transition", "预览启动已被取消");
       }
 
+      const childEnv = buildSanitizedChildEnv({
+        purpose: "preview",
+        overrides: {
+          PORT: String(port),
+          HOST: this.bindHost,
+          MANGOSTEEN_PREVIEW_PORT: String(port),
+          MANGOSTEEN_PREVIEW_HOST: this.bindHost,
+          MANGOSTEEN_ROOT: base,
+          MANGOSTEEN_TASK_ID: input.taskId,
+        },
+      });
+      const posixSpawn =
+        process.platform === "win32"
+          ? null
+          : (() => {
+              const baseSpawn = {
+                command: "bash",
+                args: ["-lc", cleanCommand],
+                displayCommand: cleanCommand,
+                stdioPipe: false,
+              };
+              if (isFullAccessUnsandboxedAllowed()) return baseSpawn;
+              const paths = resolveWorktreeWriteSandboxPaths(base, resolvedCodeRoot, {
+                ...(input.expectedWorktreePath !== undefined
+                  ? { expectedWorktreePath: input.expectedWorktreePath }
+                  : {}),
+                ...(input.expectedBranch !== undefined ? { expectedBranch: input.expectedBranch } : {}),
+              });
+              return wrapSpawnWithOsSandbox(baseSpawn, {
+                readOnly: false,
+                allowedWriteRoots: paths.allowedWriteRoots,
+                readOnlyRoots: paths.readOnlyRoots,
+                lockedReadOnlyPaths: paths.lockedReadOnlyPaths,
+                purpose: "preview",
+              }).spawn;
+            })();
+
       const child =
         process.platform === "win32"
           ? spawn("cmd", ["/c", cleanCommand], {
               cwd: resolvedCodeRoot,
               stdio: ["ignore", "pipe", "pipe"],
-              env: {
-                ...process.env,
-                PORT: String(port),
-                HOST: this.bindHost,
-                MANGOSTEEN_PREVIEW_PORT: String(port),
-                MANGOSTEEN_PREVIEW_HOST: this.bindHost,
-                MANGOSTEEN_ROOT: base,
-                MANGOSTEEN_TASK_ID: input.taskId,
-              },
+              env: childEnv,
             })
-          : spawn("bash", ["-lc", cleanCommand], {
+          : spawn(posixSpawn!.command, posixSpawn!.args, {
               cwd: resolvedCodeRoot,
               detached: true,
               stdio: ["ignore", "pipe", "pipe"],
-              env: {
-                ...process.env,
-                PORT: String(port),
-                HOST: this.bindHost,
-                MANGOSTEEN_PREVIEW_PORT: String(port),
-                MANGOSTEEN_PREVIEW_HOST: this.bindHost,
-                MANGOSTEEN_ROOT: base,
-                MANGOSTEEN_TASK_ID: input.taskId,
-              },
+              env: childEnv,
             });
 
       entry.port = port;

@@ -513,6 +513,7 @@ export async function updateTaskMeta(
     worktree?: Partial<TaskWorktreeState>;
     attentionReason?: string | null;
     compactedSummary?: string | null;
+    compactedFiles?: TaskCompactedFileSet | null;
   },
   expectedRevision?: number,
 ): Promise<TaskState> {
@@ -523,7 +524,8 @@ export async function updateTaskMeta(
     patch.tier === undefined &&
     patch.worktree === undefined &&
     patch.attentionReason === undefined &&
-    patch.compactedSummary === undefined;
+    patch.compactedSummary === undefined &&
+    patch.compactedFiles === undefined;
   return mutateTask(root, taskId, expectedRevision, (current) => {
     const nextState: TaskState = {
       ...current,
@@ -533,6 +535,7 @@ export async function updateTaskMeta(
       ...(patch.worktree !== undefined ? { worktree: { ...current.worktree, ...patch.worktree } } : {}),
       ...(patch.attentionReason !== undefined ? { attentionReason: patch.attentionReason } : {}),
       ...(patch.compactedSummary !== undefined ? { compactedSummary: patch.compactedSummary } : {}),
+      ...(patch.compactedFiles !== undefined ? { compactedFiles: patch.compactedFiles } : {}),
     };
     if (patch.pinned !== undefined) {
       if (patch.pinned) {

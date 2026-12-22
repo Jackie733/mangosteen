@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,6 +25,7 @@ import {
   updateTaskProviderSession,
   upsertTaskRun,
 } from "../../src/core/engine.ts";
+import { driveCodexAppServerProcess } from "../../src/hub/codex_app_server.ts";
 import { summarizeTraceSteps } from "../../src/hub/prompt.ts";
 import { RunTraceCollector } from "../../src/hub/trace_collector.ts";
 import type { ResolvedModelPriceSpec } from "../../src/hub/pricing.ts";
@@ -700,5 +701,306 @@ describe("Task Checkpoints & Rewind Engine", () => {
     });
     expect(nocpConv.restoredCode).toBe(false);
     expect(fs.readFileSync(path.join(nocpWt, "nocp.ts"), "utf8")).toBe("export const v = 99;\n");
+  });
+
+  test("preserves untouched native providerSessions when rewinding a pre-dispatch handshake failure with matching codeTreeHash", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Rewind preserve hot session" });
+    await createTaskWorktree(repoRoot, created.id);
+    const wtPath = readTaskState(repoRoot, created.id).worktree.path!;
+
+    // Turn 1 succeeds and establishes a healthy hot AGY session anchored to msg-asst1 + post-turn1 codeTreeHash.
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-u1");
+    await appendTaskMessage(repoRoot, created.id, { id: "msg-u1", role: "user", text: "Turn 1", checkpoint: cp1 });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 2;\n", "utf8");
+    const wip1 = await commitTaskWipCheckpoint(repoRoot, created.id, "turn");
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-1",
+      taskId: created.id,
+      action: "turn",
+      harness: "agy",
+      model: "gemini-4-neon",
+      nativeSessionId: "agy-hot-sess",
+      status: "succeeded",
+      startedAt: Date.now() - 5000,
+      endedAt: Date.now() - 4000,
+      exitCode: 0,
+      durationMs: 1000,
+      logPath: "runs/run-1.log",
+      codeChanged: true,
+      wipCommitHash: wip1.commitHash,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-a1",
+      role: "assistant",
+      text: "Updated version to 2",
+      runId: "run-1",
+    });
+    const cp2 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-u2");
+    await updateTaskProviderSession(repoRoot, created.id, "lead::agy::gemini-4-neon", {
+      harness: "agy",
+      model: "gemini-4-neon",
+      sessionId: "agy-hot-sess",
+      lastSyncedMessageId: "msg-a1",
+      lastSyncedRunId: "run-1",
+      lastSyncedAt: Date.now() - 4000,
+      lastDispatchId: "run-1",
+      lastSyncedCodeTreeHash: cp2.codeTreeHash ?? null,
+      healthy: true,
+    });
+
+    // Turn 2 fails BEFORE prompt dispatch (transient handshake catalog error), leaving code untouched.
+    const u2 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-u2",
+        role: "user",
+        text: "Turn 2 failed handshake",
+        checkpoint: cp2,
+      })
+    ).message;
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-2-handshake-fail",
+      taskId: created.id,
+      action: "turn",
+      harness: "agy",
+      model: "gemini-4-neon",
+      nativeSessionId: "agy-hot-sess",
+      status: "failed",
+      handshakeFailed: true,
+      failureCategory: "execution_error",
+      errorSummary: "agy acp 无法加载可用模型目录，请检查登录状态或网络代理连接",
+      startedAt: u2.at + 10,
+      endedAt: u2.at + 1200,
+      exitCode: 1,
+      durationMs: 1190,
+      logPath: "runs/run-2-handshake-fail.log",
+      codeChanged: false,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-a2",
+      role: "assistant",
+      text: "agy acp 无法加载可用模型目录",
+      runId: "run-2-handshake-fail",
+    });
+
+    await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: u2.id,
+      mode: "conversation_only",
+    });
+    const afterPreserve = readTaskState(repoRoot, created.id);
+    expect(afterPreserve.providerSessions["lead::agy::gemini-4-neon"]?.sessionId).toBe("agy-hot-sess");
+    expect(afterPreserve.providerSessions["lead::agy::gemini-4-neon"]?.healthy).toBe(true);
+
+    // If a subsequent run ACTUALLY dispatches (not handshakeFailed), rewinding it MUST invalidate the cursor.
+    const u3 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-u3",
+        role: "user",
+        text: "Turn 3 dispatched and failed mid-turn",
+        checkpoint: cp2,
+      })
+    ).message;
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-3-dispatched-fail",
+      taskId: created.id,
+      action: "turn",
+      harness: "agy",
+      model: "gemini-4-neon",
+      nativeSessionId: "agy-hot-sess",
+      status: "failed",
+      failureCategory: "execution_error",
+      errorSummary: "mid-turn error",
+      startedAt: u3.at + 10,
+      endedAt: u3.at + 5000,
+      exitCode: 1,
+      durationMs: 4990,
+      logPath: "runs/run-3-dispatched-fail.log",
+      turnsCount: 1,
+      codeChanged: false,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-a3",
+      role: "assistant",
+      text: "mid-turn error",
+      runId: "run-3-dispatched-fail",
+    });
+
+    await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: u3.id,
+      mode: "conversation_only",
+    });
+    const afterInvalidate = readTaskState(repoRoot, created.id);
+    expect(afterInvalidate.providerSessions).toEqual({});
+  });
+
+  test("F-3: invalidates Codex providerSession when turn/start was dispatched and server exited before turn/started or usage", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const created = await createTask(repoRoot, { title: "Rewind after Codex post-dispatch crash" });
+    const wt = await createTaskWorktree(repoRoot, created.id);
+    const wtPath = wt.path!;
+
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-u1");
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-u1",
+      role: "user",
+      text: "Turn 1",
+      checkpoint: cp1,
+    });
+    fs.writeFileSync(path.join(wtPath, "app.ts"), "export const version = 2;\n", "utf8");
+    const wip1 = await commitTaskWipCheckpoint(repoRoot, created.id, "turn");
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-codex-1",
+      taskId: created.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      nativeSessionId: "codex-thread-hot",
+      status: "succeeded",
+      startedAt: Date.now() - 5000,
+      endedAt: Date.now() - 4000,
+      exitCode: 0,
+      durationMs: 1000,
+      logPath: "runs/run-codex-1.log",
+      codeChanged: true,
+      wipCommitHash: wip1.commitHash,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-a1",
+      role: "assistant",
+      text: "Done turn 1",
+      runId: "run-codex-1",
+    });
+    const cp2 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-u2");
+    await updateTaskProviderSession(repoRoot, created.id, "lead::codex::gpt-6.2-sol", {
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      sessionId: "codex-thread-hot",
+      lastSyncedMessageId: "msg-a1",
+      lastSyncedRunId: "run-codex-1",
+      lastSyncedAt: Date.now() - 4000,
+      lastDispatchId: "run-codex-1",
+      lastSyncedCodeTreeHash: cp2.codeTreeHash ?? null,
+      healthy: true,
+    });
+
+    // Spawn a mock codex app-server that accepts initialize + thread/resume, receives turn/start,
+    // and exits immediately BEFORE emitting turn/started or token usage.
+    const crashAfterTurnStartScript = `
+      const rl = require("node:readline").createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "mock" } }) + "\\n");
+        } else if (msg.method === "thread/resume") {
+          process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "codex-thread-hot" } } }) + "\\n");
+        } else if (msg.method === "turn/start") {
+          // Server already received turn/start, then crashes before any turn/started or usage notification.
+          process.exit(1);
+        }
+      });
+    `;
+    const child = spawn(process.execPath, ["-e", crashAfterTurnStartScript], {
+      cwd: wtPath,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const codexHandle = driveCodexAppServerProcess(child, {
+      cwd: wtPath,
+      prompt: "Turn 2 message that server received before crashing",
+      model: "gpt-6.2-sol",
+      resumedSessionId: "codex-thread-hot",
+      permissionPolicy: "write",
+      externalSandboxActive: false,
+      onApprovalRequest: () => true,
+    });
+    const driverResult = await codexHandle.done;
+    expect(driverResult.exitCode).toBe(1);
+    expect(driverResult.handshakeFailed).toBe(false);
+    expect(driverResult.errorMessage).toContain("exited unexpectedly");
+
+    const u2 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-u2",
+        role: "user",
+        text: "Turn 2 message that server received before crashing",
+        checkpoint: cp2,
+      })
+    ).message;
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-codex-2-post-dispatch-crash",
+      taskId: created.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      nativeSessionId: driverResult.sessionId,
+      status: "failed",
+      handshakeFailed: driverResult.handshakeFailed,
+      failureCategory: "execution_error",
+      errorSummary: driverResult.errorMessage,
+      startedAt: u2.at + 10,
+      endedAt: u2.at + 500,
+      exitCode: 1,
+      durationMs: 490,
+      logPath: "runs/run-codex-2-post-dispatch-crash.log",
+      codeChanged: false,
+    });
+    await appendTaskMessage(repoRoot, created.id, {
+      id: "msg-a2",
+      role: "assistant",
+      text: driverResult.errorMessage ?? "failed",
+      runId: "run-codex-2-post-dispatch-crash",
+    });
+
+    await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: u2.id,
+      mode: "conversation_only",
+    });
+    // Native Codex thread may already contain Turn 2's prompt, so rewind MUST invalidate the cursor.
+    expect(readTaskState(repoRoot, created.id).providerSessions).toEqual({});
+
+    // Even if an older/unmarked run record omits `handshakeFailed` while containing "exited unexpectedly",
+    // rewind MUST fail closed and invalidate the cursor unless `handshakeFailed === true` was explicitly recorded.
+    await updateTaskProviderSession(repoRoot, created.id, "lead::codex::gpt-6.2-sol", {
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      sessionId: "codex-thread-hot",
+      lastSyncedMessageId: "msg-a1",
+      lastSyncedRunId: "run-codex-1",
+      lastSyncedAt: Date.now() - 4000,
+      lastDispatchId: "run-codex-1",
+      lastSyncedCodeTreeHash: cp2.codeTreeHash ?? null,
+      healthy: true,
+    });
+    const u3 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-u3",
+        role: "user",
+        text: "Turn 3 unmarked crash",
+        checkpoint: cp2,
+      })
+    ).message;
+    await upsertTaskRun(repoRoot, created.id, {
+      id: "run-codex-3-unmarked",
+      taskId: created.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      nativeSessionId: "codex-thread-hot",
+      status: "failed",
+      failureCategory: "execution_error",
+      errorSummary: "codex app-server exited unexpectedly (code=1)",
+      startedAt: u3.at + 10,
+      endedAt: u3.at + 500,
+      exitCode: 1,
+      durationMs: 490,
+      logPath: "runs/run-codex-3-unmarked.log",
+      codeChanged: false,
+    });
+    await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: u3.id,
+      mode: "conversation_only",
+    });
+    expect(readTaskState(repoRoot, created.id).providerSessions).toEqual({});
   });
 });

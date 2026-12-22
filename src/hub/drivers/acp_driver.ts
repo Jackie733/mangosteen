@@ -410,8 +410,10 @@ function extractLocations(locations: unknown): string[] {
 }
 
 export function normalizeAcpUsage(raw: Record<string, unknown>): RunTokenUsage | undefined {
-  // ACP 契约：inputTokens 是输入总量，cachedRead/Write 为其子集，不能重复相加。
-  const inputTokens = toSafeCount(raw.inputTokens ?? raw.input_tokens);
+  // 兼容两种 ACP 用量契约：
+  // 1) 包含式（标准 ACP）：rawInput 已包含 cachedRead/Write；
+  // 2) 非包含式（如 AGY/Gemini）：rawInput 仅表示未缓存输入，totalTokens = rawInput + cachedRead + cachedWrite + rawOutput。
+  const rawInput = toSafeCount(raw.inputTokens ?? raw.input_tokens);
   const cacheRead = toSafeCount(
     raw.cachedReadTokens ?? raw.cached_read_tokens ?? raw.cacheReadTokens ?? raw.cache_read_input_tokens,
   );
@@ -423,12 +425,33 @@ export function normalizeAcpUsage(raw: Record<string, unknown>): RunTokenUsage |
     raw.thoughtTokens ?? raw.thought_tokens ?? raw.reasoningTokens ?? raw.reasoning_tokens,
   );
   const reportedTotal = toSafeCount(raw.totalTokens ?? raw.total_tokens);
-  // AGY/Gemini ACP 返回的 outputTokens 已包含 thoughtTokens（totalTokens === inputTokens + outputTokens），
-  // 需拆出净输出 token，避免总 token 与费用双倍累加。
+
+  const cacheTotal = cacheRead + cacheWrite;
+  const disjointInputTotal = rawInput + cacheTotal;
+  const inclusiveMatchesTotal =
+    reportedTotal > 0 &&
+    (reportedTotal === rawInput + rawOutput ||
+      (reasoning > 0 && reportedTotal === rawInput + rawOutput + reasoning));
+  const disjointMatchesTotal =
+    cacheTotal > 0 &&
+    reportedTotal > 0 &&
+    (reportedTotal === disjointInputTotal + rawOutput ||
+      (reasoning > 0 && reportedTotal === disjointInputTotal + rawOutput + reasoning));
+  const cacheDisjoint =
+    cacheTotal > 0 &&
+    (cacheTotal > rawInput || (disjointMatchesTotal && !inclusiveMatchesTotal));
+
+  const inputTokens = cacheDisjoint ? disjointInputTotal : rawInput;
+  const uncachedInputTokens = cacheDisjoint ? rawInput : Math.max(0, rawInput - cacheTotal);
+
+  // AGY/Gemini ACP 返回的 outputTokens 已包含 thoughtTokens（totalTokens === inputTokens + rawOutput），
+  // 需按归一化后的总 inputTokens 判定并拆出净输出 token，避免总 token 与费用双倍累加。
   const thoughtIncludedInOutput =
-    reasoning > 0 && reportedTotal > 0 && reportedTotal === inputTokens + rawOutput && reasoning <= rawOutput;
+    reasoning > 0 &&
+    reasoning <= rawOutput &&
+    reportedTotal > 0 &&
+    reportedTotal === inputTokens + rawOutput;
   const output = thoughtIncludedInOutput ? Math.max(0, rawOutput - reasoning) : rawOutput;
-  const uncachedInputTokens = Math.max(0, inputTokens - cacheRead - cacheWrite);
   const totalTokens = Math.max(reportedTotal, inputTokens + output + reasoning);
   if (totalTokens === 0 && inputTokens === 0 && output === 0) return undefined;
   return {
@@ -2251,6 +2274,7 @@ function dedupeArgs(args: readonly string[]): string[] {
 export function createAcpDriver(profile: AcpHarnessProfile): HarnessRunDriver {
   return {
     id: "acp",
+    warmPoolProtocol: "acp",
     canHandle: (ctx) =>
       ctx.target.harness === profile.harness &&
       profile.supportedActions.includes(ctx.action) &&

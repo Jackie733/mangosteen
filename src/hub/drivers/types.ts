@@ -156,6 +156,8 @@ export interface RunDriverSession {
 
 export interface HarnessRunDriver {
   readonly id: RunDriverId;
+  /** Declares persistent warm-pool protocol support on real drivers (unset on custom/mock drivers). */
+  readonly warmPoolProtocol?: "acp" | "codex";
   capabilities(ctx: DriverResolveContext): DriverCapabilities;
   canHandle(ctx: DriverResolveContext): boolean;
   resolveSpawn(ctx: DriverResolveContext): DriverSpawn;

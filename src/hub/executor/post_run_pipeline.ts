@@ -30,7 +30,12 @@ import {
   type TaskState,
 } from "../../core/types.ts";
 import { sanitizeOutput } from "../../core/validate.ts";
-import { buildLivingHandoffMarkdown, type WorkspaceSignalSummary } from "../context_brief.ts";
+import {
+  buildLivingHandoffMarkdown,
+  extractTraceFileOps,
+  mergeCompactedFileOps,
+  type WorkspaceSignalSummary,
+} from "../context_brief.ts";
 import { shouldFallbackToHeadless } from "../drivers/headless_driver.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { isSessionExpiredError } from "../harness_cmd.ts";
@@ -75,6 +80,66 @@ export interface AttachCompletionInput {
 }
 
 const PORT_OR_RESOURCE_CONFLICT_RE = /\bEADDRINUSE\b|address already in use/i;
+const DEFAULT_ACP_HANDSHAKE_RETRY_MS = 1500;
+const TRANSIENT_ACP_HANDSHAKE_ERROR_RE =
+  /无法加载可用模型目录|exited unexpectedly|econnreset|etimedout|econnrefused|enotfound|fetch failed|socket|network|proxy|tls|timed?\s*out|50[234]|temporar/i;
+
+function resolveAcpHandshakeRetryDelayMs(): number {
+  const raw = process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS;
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.min(10_000, Math.floor(parsed));
+    }
+  }
+  return DEFAULT_ACP_HANDSHAKE_RETRY_MS;
+}
+
+export function isTransientAcpHandshakeFailure(input: {
+  driverId: string;
+  handshakeFailed?: boolean;
+  cancelled: boolean;
+  timedOut: boolean;
+  rateLimited: boolean;
+  spawnErrorMsg?: string;
+  exitCode: number | null;
+  codeChanged: boolean;
+  retriedTransientHandshake?: boolean;
+  action: string;
+  errorSummary?: string;
+}): boolean {
+  if (input.driverId !== "acp" || input.handshakeFailed !== true) return false;
+  if (
+    input.cancelled ||
+    input.timedOut ||
+    input.rateLimited ||
+    input.spawnErrorMsg ||
+    input.codeChanged ||
+    input.retriedTransientHandshake ||
+    input.action === "summarize" ||
+    input.exitCode === 127
+  ) {
+    return false;
+  }
+  return Boolean(input.errorSummary && TRANSIENT_ACP_HANDSHAKE_ERROR_RE.test(input.errorSummary));
+}
+
+async function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return false;
+  if (ms <= 0) return true;
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export function classifyCheckInfraFailure(
   results: readonly Pick<TaskCheckResult, "passed" | "skipped" | "cancelled" | "timedOut" | "exitCode" | "outputPreview">[],
@@ -261,11 +326,15 @@ export class PostRunPipeline {
             try {
               const snap = readJsonStrict<RunContextSnapshot>(contextPath, 2 * 1024 * 1024);
               const protocolSetupMs = launched.getProtocolSetupMs();
-              atomicWriteJson(contextPath, {
-                ...snap,
-                workerMode: launched.workerMode,
-                ...(protocolSetupMs !== undefined ? { protocolSetupMs } : {}),
-              } satisfies RunContextSnapshot);
+              atomicWriteJson(
+                contextPath,
+                {
+                  ...snap,
+                  workerMode: launched.workerMode,
+                  ...(protocolSetupMs !== undefined ? { protocolSetupMs } : {}),
+                } satisfies RunContextSnapshot,
+                { durable: false },
+              );
             } catch {
               // Best-effort audit enrichment.
             }
@@ -317,21 +386,71 @@ export class PostRunPipeline {
           const costSummary = computeRunCost(effectiveUsage, modelSpec, billingMode, quotaPool);
           atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
 
-          recordModelRunOutcome({
+          const willFallbackHeadless = shouldFallbackToHeadless({
             harness: target.harness,
-            model: target.model,
-            action: opts.action,
-            status,
-            durationMs,
-            quotaPool,
-            rateLimited,
-            timedOut,
-            ...(handle.modelFallback ? { modelFallback: true } : {}),
-            ...(traceFinal.toolCallsCount !== undefined ? { toolCalls: traceFinal.toolCallsCount } : {}),
-            ...(rateLimited ? { cooldownMs: 5 * 60_000 } : {}),
-            ...(effectiveUsage ? { tokens: effectiveUsage.totalTokens, cacheReadTokens: effectiveUsage.cacheReadTokens } : {}),
-            ...(costSummary ? { apiCostUsd: costSummary.apiCostUsd, equivalentCostUsd: costSummary.equivalentCostUsd } : {}),
+            rpcStdio: driver.id !== "headless_cli",
+            disableRpcStdio: opts.disableRpcStdio,
+            cancelled: handle.cancelled,
+            timedOut: isTimedOut(),
+            spawnErr: spawnErrorMsg,
+            exitCode,
+            handshakeFailed: driverResult.handshakeFailed,
           });
+          const willRetryTransientHandshake =
+            !willFallbackHeadless &&
+            isTransientAcpHandshakeFailure({
+              driverId: driver.id,
+              handshakeFailed: driverResult.handshakeFailed,
+              cancelled: handle.cancelled,
+              timedOut: isTimedOut(),
+              rateLimited,
+              spawnErrorMsg,
+              exitCode,
+              codeChanged,
+              retriedTransientHandshake: opts.retriedTransientHandshake,
+              action: opts.action,
+              errorSummary,
+            });
+          const willRetryExpiredSession =
+            !willFallbackHeadless &&
+            !willRetryTransientHandshake &&
+            driver.id === "headless_cli" &&
+            canResume &&
+            !handle.cancelled &&
+            !succeeded &&
+            !codeChanged &&
+            !opts.retriedExpiredSession &&
+            isSessionExpiredError(handle.rawLog, exitCode);
+
+          if (!willRetryTransientHandshake) {
+            const normalizedInputTokens = effectiveUsage
+              ? Math.max(
+                  effectiveUsage.inputTokens,
+                  effectiveUsage.uncachedInputTokens + effectiveUsage.cacheReadTokens + effectiveUsage.cacheWriteTokens,
+                )
+              : undefined;
+            recordModelRunOutcome({
+              harness: target.harness,
+              model: target.model,
+              action: opts.action,
+              status,
+              durationMs,
+              quotaPool,
+              rateLimited,
+              timedOut,
+              ...(handle.modelFallback ? { modelFallback: true } : {}),
+              ...(traceFinal.toolCallsCount !== undefined ? { toolCalls: traceFinal.toolCallsCount } : {}),
+              ...(rateLimited ? { cooldownMs: 5 * 60_000 } : {}),
+              ...(effectiveUsage
+                ? {
+                    tokens: effectiveUsage.totalTokens,
+                    inputTokens: normalizedInputTokens,
+                    cacheReadTokens: effectiveUsage.cacheReadTokens,
+                  }
+                : {}),
+              ...(costSummary ? { apiCostUsd: costSummary.apiCostUsd, equivalentCostUsd: costSummary.equivalentCostUsd } : {}),
+            });
+          }
 
           if (succeeded && isCodingRun) {
             this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
@@ -348,6 +467,9 @@ export class PostRunPipeline {
             ...(handle.modelFallback ? { modelFallback: true } : {}),
             ...(capturedSessionId ? { nativeSessionId: capturedSessionId } : {}),
             ...(rateLimited ? { rateLimited: true } : {}),
+            ...(typeof driverResult.handshakeFailed === "boolean"
+              ? { handshakeFailed: driverResult.handshakeFailed }
+              : {}),
             ...(failureCategory ? { failureCategory } : {}),
             ...(errorSummary ? { errorSummary } : {}),
             ...(effectiveUsage ? { usage: effectiveUsage, usageSource: "reported" } : {}),
@@ -373,18 +495,7 @@ export class PostRunPipeline {
           await upsertTaskRun(base, opts.taskId, finalRecord);
 
           // Handshake failure single-hop downgrade to Headless CLI (disabled for protocol-only harnesses like AGY/ACP).
-          if (
-            shouldFallbackToHeadless({
-              harness: target.harness,
-              rpcStdio: driver.id !== "headless_cli",
-              disableRpcStdio: opts.disableRpcStdio,
-              cancelled: handle.cancelled,
-              timedOut: isTimedOut(),
-              spawnErr: spawnErrorMsg,
-              exitCode,
-              handshakeFailed: driverResult.handshakeFailed,
-            })
-          ) {
+          if (willFallbackHeadless) {
             this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
             this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
             try {
@@ -403,16 +514,43 @@ export class PostRunPipeline {
             return;
           }
 
+          // Transient pre-dispatch ACP handshake failure single-hop short-backoff retry
+          // (e.g. cold proxy/catalog blip before promptDispatched).
+          if (willRetryTransientHandshake) {
+            const retryController = this.deps.supervisor.beginPipelineCancellationScope(taskKey);
+            let proceed = false;
+            try {
+              proceed = await waitAbortable(resolveAcpHandshakeRetryDelayMs(), retryController.signal);
+            } finally {
+              this.deps.supervisor.endPipelineCancellationScope(taskKey, retryController);
+            }
+            if (proceed && !handle.cancelled) {
+              this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
+              this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
+              await this.deps.startRun({
+                ...opts,
+                runnerOverride: target,
+                retriedTransientHandshake: true,
+                parentRunId: runId,
+                consumeQueuedTurnId: undefined,
+              });
+              return;
+            }
+            handle.cancelled = true;
+            const cancelledRecord: AgentRunRecord = {
+              ...finalRecord,
+              status: "cancelled",
+              endedAt: Date.now(),
+              errorSummary: "已手动停止",
+            };
+            await upsertTaskRun(base, opts.taskId, cancelledRecord);
+            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: cancelledRecord });
+            this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+            return;
+          }
+
           // Headless CLI expired-session single-hop recovery: invalidate dead cursor and re-run with fresh_handoff.
-          if (
-            driver.id === "headless_cli" &&
-            canResume &&
-            !handle.cancelled &&
-            !succeeded &&
-            !codeChanged &&
-            !opts.retriedExpiredSession &&
-            isSessionExpiredError(handle.rawLog, exitCode)
-          ) {
+          if (willRetryExpiredSession) {
             await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey);
             this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
             this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
@@ -578,17 +716,41 @@ export class PostRunPipeline {
             });
           }
 
-          // Refresh deterministic living handoff archive after every non-summarize run.
+          // Incrementally merge touched working-set files into task.compactedFiles in O(1)
+          // and refresh deterministic living handoff archive (non-durable mirror, no fsync stall).
           if (opts.action !== "summarize") {
             try {
-              const latestTaskForHandoff = readTaskState(base, opts.taskId);
+              let latestTaskForHandoff = readTaskState(base, opts.taskId);
+              const seedFiles =
+                latestTaskForHandoff.compactedFiles === undefined || latestTaskForHandoff.compactedFiles === null
+                  ? extractTraceFileOps(base, opts.taskId, null)
+                  : latestTaskForHandoff.compactedFiles;
+              const hasNewTouched =
+                traceFinal.touchedFiles.modified.length > 0 ||
+                traceFinal.touchedFiles.read.length > 0 ||
+                (afterWorkspace?.changedFiles?.length ?? 0) > 0;
+              if (
+                hasNewTouched ||
+                latestTaskForHandoff.compactedFiles === undefined ||
+                latestTaskForHandoff.compactedFiles === null
+              ) {
+                const mergedFiles = mergeCompactedFileOps(seedFiles, {
+                  modified: [...traceFinal.touchedFiles.modified, ...(afterWorkspace?.changedFiles ?? [])],
+                  read: traceFinal.touchedFiles.read,
+                });
+                latestTaskForHandoff = await updateTaskMeta(base, opts.taskId, {
+                  compactedFiles: mergedFiles,
+                });
+              }
               atomicWriteFile(
                 taskHandoffPath(base, opts.taskId),
                 buildLivingHandoffMarkdown({
                   projectRoot: base,
                   task: latestTaskForHandoff,
                   workspace: afterWorkspace,
+                  recentCommands: traceFinal.recentCommands,
                 }),
+                { durable: false },
               );
             } catch {
               // Living handoff archive write is best-effort.
@@ -625,7 +787,9 @@ export class PostRunPipeline {
                     projectRoot: base,
                     task: postClaimTask,
                     workspace: afterWorkspace,
+                    recentCommands: traceFinal.recentCommands,
                   }),
+                  { durable: false },
                 );
               } catch {
                 // Living handoff archive write is best-effort.

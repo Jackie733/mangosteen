@@ -53,6 +53,8 @@ function record(entry: Record<string, unknown>) {
 }
 
 record({ event: "spawn", argv });
+const spawnCount = fs.readFileSync(traceFile, "utf8").split("\\n").filter((l) => l.includes('"event":"spawn"')).length;
+const isMissingModelsThisSpawn = mode === "missing_models" || (mode === "missing_models_once" && spawnCount === 1);
 
 if (argv[0] !== "acp") {
   process.stderr.write("ERROR: unexpected non-ACP invocation: " + argv.join(" ") + "\\n");
@@ -76,7 +78,7 @@ let currentEffort = "high";
 let currentMode = "default";
 
 function buildConfigOptions() {
-  if (mode === "missing_models") {
+  if (isMissingModelsThisSpawn) {
     return [
       {
         id: "mode",
@@ -264,7 +266,7 @@ async function handleMessage(msg: Record<string, unknown>) {
       id: msg.id,
       result: {
         sessionId: "agy-acp-sess-1",
-        ...(mode === "missing_models"
+        ...(isMissingModelsThisSpawn
           ? {}
           : {
               models: {
@@ -1058,7 +1060,9 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
     }
   }, 20_000);
 
-  test("fails fast on missing AGY model catalog and on handshake crash with ZERO headless fallback", async () => {
+  test("retries transient AGY ACP handshake failure once with backoff and NEVER falls back to headless", async () => {
+    const prevRetryMs = process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS;
+    process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS = "10";
     const repo = makeTempGitRepo();
     const binDir = makeTempDir("mgs-agy-fail-");
     const mockBin = path.join(binDir, "mock-agy");
@@ -1073,7 +1077,7 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
 
     const executor = new HubExecutor({ initialHarnesses: [makeAgyHarness(mockBin)] });
     try {
-      // Case 1: session/new returns no model catalog (e.g. proxy/auth glitch) -> must fail fast, NOT return fake exit 0!
+      // Case 1: persistent missing model catalog -> retries once via ACP, then fails cleanly with ZERO headless fallback.
       const task1 = await createTask(repo, { title: "Missing models" });
       await createTaskWorktree(repo, task1.id);
       process.env.MOCK_AGY_MODE = "missing_models";
@@ -1084,15 +1088,18 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       await waitForIdle(executor, repo, task1.id);
 
       const state1 = getTask(repo, task1.id).state;
-      expect(state1.runs).toHaveLength(1);
+      expect(state1.runs).toHaveLength(2);
       expect(state1.runs[0]?.status).toBe("failed");
-      expect(state1.runs[0]?.errorSummary).toContain("无法加载可用模型目录");
-      // Confirmed: never fell back to headless or dispatched session/prompt.
+      expect(state1.runs[0]?.handshakeFailed).toBe(true);
+      expect(state1.runs[1]?.status).toBe("failed");
+      expect(state1.runs[1]?.handshakeFailed).toBe(true);
+      expect(state1.runs[1]?.parentRunId).toBe(state1.runs[0]?.id);
+      expect(state1.runs[1]?.errorSummary).toContain("无法加载可用模型目录");
       const recs1 = readTraceRecords(traceFile);
-      expect(recs1.filter((r) => r.event === "spawn")).toHaveLength(1);
+      expect(recs1.filter((r) => r.event === "spawn")).toHaveLength(2);
       expect(recs1.filter((r) => r.event === "session/prompt")).toHaveLength(0);
 
-      // Case 2: ACP crashes during initialize handshake -> must fail with ZERO headless fallback retry!
+      // Case 2: persistent ACP crash during initialize handshake -> retries once via ACP, ZERO headless fallback.
       const task2 = await createTask(repo, { title: "Handshake crash" });
       await createTaskWorktree(repo, task2.id);
       process.env.MOCK_AGY_MODE = "crash_handshake";
@@ -1103,13 +1110,44 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       await waitForIdle(executor, repo, task2.id);
 
       const state2 = getTask(repo, task2.id).state;
-      expect(state2.runs).toHaveLength(1);
-      expect(state2.runs[0]?.status).toBe("failed");
+      expect(state2.runs).toHaveLength(2);
+      expect(state2.runs[1]?.status).toBe("failed");
+      expect(state2.runs[1]?.handshakeFailed).toBe(true);
       const recs2 = readTraceRecords(traceFile);
-      // Only 2 total spawns across both tasks (1 per task, zero headless retries).
-      expect(recs2.filter((r) => r.event === "spawn")).toHaveLength(2);
+      expect(recs2.filter((r) => r.event === "spawn")).toHaveLength(4);
       expect(recs2.every((r) => r.event !== "spawn" || (r.argv as string[])[0] === "acp")).toBe(true);
+
+      // Case 3: transient missing_models on attempt #1 recovers transparently on retry #2 without failing the turn.
+      const traceFile3 = path.join(binDir, "trace-recover.jsonl");
+      const mockBin3 = path.join(binDir, "mock-agy-recover");
+      writeMockAgyBinary(mockBin3, traceFile3);
+      const execRecover = new HubExecutor({ initialHarnesses: [makeAgyHarness(mockBin3)] });
+      try {
+        const task3 = await createTask(repo, { title: "Transient handshake recovery" });
+        await createTaskWorktree(repo, task3.id);
+        process.env.MOCK_AGY_MODE = "missing_models_once";
+        await execRecover.dispatchTaskTurn(repo, task3.id, {
+          text: "recover smoothly",
+          runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+        });
+        await waitForIdle(execRecover, repo, task3.id);
+
+        const state3 = getTask(repo, task3.id).state;
+        expect(state3.runs).toHaveLength(2);
+        expect(state3.runs[0]?.status).toBe("failed");
+        expect(state3.runs[0]?.handshakeFailed).toBe(true);
+        expect(state3.runs[1]?.status).toBe("succeeded");
+        expect(state3.attentionReason).toBeNull();
+        expect(state3.messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+        const recs3 = readTraceRecords(traceFile3);
+        expect(recs3.filter((r) => r.event === "spawn")).toHaveLength(2);
+        expect(recs3.filter((r) => r.event === "session/prompt")).toHaveLength(1);
+      } finally {
+        await execRecover.shutdownAll();
+      }
     } finally {
+      if (prevRetryMs === undefined) delete process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS;
+      else process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS = prevRetryMs;
       await executor.shutdownAll();
     }
   }, 20_000);

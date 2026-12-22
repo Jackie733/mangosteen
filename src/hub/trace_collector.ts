@@ -27,8 +27,29 @@ export interface TraceCollectorOptions {
   onWarning?: (line: string) => void;
 }
 
+export interface RecentCommandOutcome {
+  command: string;
+  exitCode: number | null;
+  failed: boolean;
+  errorTail?: string;
+}
+
 const MAX_IN_MEMORY_EVENTS = 4000;
 const METRICS_THROTTLE_MS = 500;
+const MAX_TRACKED_TOUCHED_FILES = 120;
+const MAX_RECENT_COMMANDS = 8;
+
+function extractCommandErrorTail(output: string | undefined): string | undefined {
+  if (!output || !output.trim()) return undefined;
+  const lines = output
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return undefined;
+  const tail = lines.slice(-3).join(" | ");
+  return tail.length <= 280 ? tail : `…${tail.slice(-279)}`;
+}
 
 function emptyUsage(): RunTokenUsage {
   return {
@@ -119,6 +140,9 @@ export class RunTraceCollector {
   private warnedPureReadDrift = false;
   private warnedContextBloat = false;
   private readonly healthWarnings: string[] = [];
+  private readonly touchedModified = new Set<string>();
+  private readonly touchedRead = new Set<string>();
+  private readonly recentCommands: RecentCommandOutcome[] = [];
 
   constructor(private readonly opts: TraceCollectorOptions) {
     this.traceDir = path.dirname(opts.traceFilePath);
@@ -395,10 +419,30 @@ export class RunTraceCollector {
           this.toolBusyStartedAt = now;
         }
         this.activeTools.add(input.callId);
+        if (Array.isArray(input.filesTouched) && input.filesTouched.length > 0) {
+          this.recordTouchedFiles(input.category, input.filesTouched);
+        }
         break;
       case "tool.end":
         this.sawToolEvent = true;
         this.sawToolEnd = true;
+        if (Array.isArray(input.filesTouched) && input.filesTouched.length > 0) {
+          this.recordTouchedFiles(input.category, input.filesTouched);
+        }
+        if ((input.category === "bash" || input.category === "mgs_cli") && input.summary) {
+          const exitCode = typeof input.exitCode === "number" ? input.exitCode : null;
+          const failed = input.isError === true || (exitCode !== null && exitCode !== 0);
+          const errorTail = failed ? extractCommandErrorTail(input.output) : undefined;
+          this.recentCommands.push({
+            command: input.summary.replace(/\s+/g, " ").trim().slice(0, 120),
+            exitCode,
+            failed,
+            ...(errorTail ? { errorTail } : {}),
+          });
+          if (this.recentCommands.length > MAX_RECENT_COMMANDS) {
+            this.recentCommands.shift();
+          }
+        }
         if (!this.observedToolCalls.has(input.callId)) {
           this.observedToolCalls.add(input.callId);
           this.toolCallsCount += 1;
@@ -508,6 +552,43 @@ export class RunTraceCollector {
     };
   }
 
+  private recordTouchedFiles(category: string, files: readonly string[]): void {
+    const target = category === "write" ? this.touchedModified : category === "read" ? this.touchedRead : null;
+    if (!target) return;
+    for (const raw of files) {
+      if (typeof raw !== "string") continue;
+      const cleaned = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+      if (!cleaned || cleaned.startsWith(".git/") || cleaned === ".git" || cleaned.length > 512) continue;
+      if (category === "write") {
+        this.touchedRead.delete(cleaned);
+        this.touchedModified.delete(cleaned);
+        this.touchedModified.add(cleaned);
+        if (this.touchedModified.size > MAX_TRACKED_TOUCHED_FILES) {
+          const oldest = this.touchedModified.values().next().value;
+          if (oldest !== undefined) this.touchedModified.delete(oldest);
+        }
+      } else if (!this.touchedModified.has(cleaned)) {
+        this.touchedRead.delete(cleaned);
+        this.touchedRead.add(cleaned);
+        if (this.touchedRead.size > MAX_TRACKED_TOUCHED_FILES) {
+          const oldest = this.touchedRead.values().next().value;
+          if (oldest !== undefined) this.touchedRead.delete(oldest);
+        }
+      }
+    }
+  }
+
+  getTouchedFileOps(): { modified: string[]; read: string[] } {
+    return {
+      modified: Array.from(this.touchedModified),
+      read: Array.from(this.touchedRead),
+    };
+  }
+
+  getRecentCommandOutcomes(): RecentCommandOutcome[] {
+    return this.recentCommands.map((c) => ({ ...c }));
+  }
+
   finalizeRun(input: {
     status: "succeeded" | "failed" | "cancelled";
     exitCode: number | null;
@@ -529,6 +610,8 @@ export class RunTraceCollector {
     ttftMs?: number;
     traceTruncated: boolean;
     healthWarnings?: string[];
+    touchedFiles: { modified: string[]; read: string[] };
+    recentCommands: RecentCommandOutcome[];
   } {
     if (this.toolBusyStartedAt !== null) {
       this.accumulatedToolMs += Math.max(0, Date.now() - this.toolBusyStartedAt);
@@ -578,6 +661,8 @@ export class RunTraceCollector {
       ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}),
       traceTruncated: this.traceTruncated,
       ...(this.healthWarnings.length > 0 ? { healthWarnings: [...this.healthWarnings] } : {}),
+      touchedFiles: this.getTouchedFileOps(),
+      recentCommands: this.getRecentCommandOutcomes(),
     };
   }
 

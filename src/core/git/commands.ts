@@ -31,6 +31,22 @@ export function resolveGitCommitEnv(repoDir: string): NodeJS.ProcessEnv {
   return env;
 }
 
+/** Async non-blocking variant of `resolveGitCommitEnv` to avoid stalling the Bun event loop. */
+export async function resolveGitCommitEnvAsync(repoDir: string): Promise<NodeJS.ProcessEnv> {
+  const [nameRes, emailRes] = await Promise.all([
+    execGit(repoDir, ["config", "--get", "user.name"]).catch(() => ({ code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) })),
+    execGit(repoDir, ["config", "--get", "user.email"]).catch(() => ({ code: 1, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) })),
+  ]);
+  const cfgName = nameRes.code === 0 ? nameRes.stdout.toString("utf8").trim() : "";
+  const cfgEmail = emailRes.code === 0 ? emailRes.stdout.toString("utf8").trim() : "";
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (!env.GIT_AUTHOR_NAME && !cfgName) env.GIT_AUTHOR_NAME = "Mangosteen";
+  if (!env.GIT_COMMITTER_NAME && !cfgName) env.GIT_COMMITTER_NAME = env.GIT_AUTHOR_NAME || "Mangosteen";
+  if (!env.GIT_AUTHOR_EMAIL && !cfgEmail) env.GIT_AUTHOR_EMAIL = "mangosteen@local";
+  if (!env.GIT_COMMITTER_EMAIL && !cfgEmail) env.GIT_COMMITTER_EMAIL = env.GIT_AUTHOR_EMAIL || "mangosteen@local";
+  return env;
+}
+
 export interface ExecResult {
   code: number;
   stdout: Buffer;

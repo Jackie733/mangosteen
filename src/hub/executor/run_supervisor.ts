@@ -40,13 +40,21 @@ import {
 import { createRunApprovalPolicy } from "../approval_policy.ts";
 import { mapAcpAttachOptions } from "../drivers/acp_driver.ts";
 import { isProtocolOnlyHarness } from "../drivers/acp_profiles.ts";
+import { mapCodexAttachOptions } from "../drivers/codex_driver.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
 import type { DriverAttachOptions, DriverInputAttachment, HarnessRunDriver, RunDriverSession, RunPermissionPolicy } from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
+import { buildSanitizedChildEnv } from "../env_sanitizer.ts";
 import { buildHarnessCommand, buildHarnessIsolationEnv, buildHarnessSessionEnv } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
-import { buildAgentGitGuardEnv, wrapSpawnWithOsSandbox } from "../sandbox_guard.ts";
+import {
+  buildAgentGitGuardEnv,
+  isFullAccessUnsandboxedAllowed,
+  resolveWorktreeWriteSandboxPaths,
+  wrapSpawnWithOsSandbox,
+  wrapSpawnWithResourceLimits,
+} from "../sandbox_guard.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
 import type { HarnessInfo } from "../types.ts";
 import { AgentVerifiedCheckTracker } from "./check_reuse.ts";
@@ -54,6 +62,7 @@ import {
   computeSandboxSignature,
   ProtocolWorkerPool,
   resolveAcpProfileForHarness,
+  type AcquireWorkerResult,
   type ProtocolWorkerPoolOptions,
   type WorkerPoolStats,
 } from "./worker_pool.ts";
@@ -98,6 +107,10 @@ export interface LaunchRunInput {
   quotaPool: string;
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
+  /** Hub-confirmed worktree path (`task.worktree.path`) used to authorize linked worktree sandbox mounts. */
+  worktreePath?: string | null;
+  /** Hub-confirmed branch name (`task.worktree.branch`) used to authorize linked worktree branch ref mounts. */
+  worktreeBranch?: string | null;
   /** Task worktree base branch name (when worktree isolation is enabled), used to anchor reusable checks to OCC base tip. */
   worktreeBaseBranch?: string | null;
   /** Optional explicit worktree baseRef (e.g. `origin/main` or `refs/heads/release`) for remote-first or disambiguated bases. */
@@ -638,17 +651,30 @@ export class RunSupervisor {
 
     const isGeneral = input.workspaceKind === "general";
     // Plan needs writable task data but read-only code, even when a driver can sandbox itself.
-    // General Auto mode confines writes to the task's isolated scratch dir and task metadata dir when OS sandbox is available.
+    // General Auto mode confines writes to the task's isolated scratch dir and task metadata dir.
+    // Standard coding runs (Auto/Heal) use write-scoped OS sandbox by default (gracefully degraded if unavailable).
     const nativeReadOnlyReview = isReadOnlyAction && driverPlan.capabilities.osSandbox === "native";
     const wantsHubSandbox = isPlan || (isReadOnlyAction && !nativeReadOnlyReview);
     const wantsGeneralAutoSandbox = isGeneral && !isPlan && !isReadOnlyAction;
+    const wantsWriteScopedCodingSandbox =
+      !isGeneral && !isPlan && !isReadOnlyAction && !isFullAccessUnsandboxedAllowed();
+
+    const codingSandboxPaths = wantsWriteScopedCodingSandbox
+      ? resolveWorktreeWriteSandboxPaths(input.base, input.codeRoot, {
+          ...(input.worktreePath !== undefined ? { expectedWorktreePath: input.worktreePath } : {}),
+          ...(input.worktreeBranch !== undefined ? { expectedBranch: input.worktreeBranch } : {}),
+        })
+      : null;
+
     const sandboxAllowedWriteRoots = wantsHubSandbox
       ? isPlan
         ? [taskDir(input.base, input.taskId)]
         : []
       : wantsGeneralAutoSandbox
         ? [input.codeRoot, taskDir(input.base, input.taskId)]
-        : [];
+        : codingSandboxPaths
+          ? codingSandboxPaths.allowedWriteRoots
+          : [];
     const sandboxReadOnlyRoots = wantsHubSandbox
       ? [
           ...new Set([
@@ -659,7 +685,11 @@ export class RunSupervisor {
         ]
       : wantsGeneralAutoSandbox
         ? [input.base, generalScratchRoot()]
-        : [];
+        : codingSandboxPaths
+          ? codingSandboxPaths.readOnlyRoots
+          : [];
+    const sandboxLockedReadOnlyPaths = codingSandboxPaths ? codingSandboxPaths.lockedReadOnlyPaths : [];
+
     const sandboxed = wantsHubSandbox
       ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
           readOnly: true,
@@ -667,19 +697,43 @@ export class RunSupervisor {
           // runs must not be able to mutate task.json, handoff.md, or run artifacts.
           allowedWriteRoots: sandboxAllowedWriteRoots,
           readOnlyRoots: sandboxReadOnlyRoots,
+          harness: input.target.harness,
+          purpose: "agent",
         })
       : wantsGeneralAutoSandbox
         ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
             readOnly: false,
             allowedWriteRoots: sandboxAllowedWriteRoots,
             readOnlyRoots: sandboxReadOnlyRoots,
+            harness: input.target.harness,
+            purpose: "agent",
           })
-        : { spawn: driverPlan.spawn, wrapped: false };
+        : wantsWriteScopedCodingSandbox
+          ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
+              readOnly: false,
+              allowedWriteRoots: sandboxAllowedWriteRoots,
+              readOnlyRoots: sandboxReadOnlyRoots,
+              lockedReadOnlyPaths: sandboxLockedReadOnlyPaths,
+              harness: input.target.harness,
+              purpose: "agent",
+            })
+          : { spawn: driverPlan.spawn, wrapped: false };
+
+    const sandboxMode = wantsHubSandbox
+      ? isPlan
+        ? "plan_ro"
+        : "review_ro"
+      : wantsGeneralAutoSandbox
+        ? "general_auto"
+        : wantsWriteScopedCodingSandbox && sandboxed.wrapped
+          ? "write_scoped"
+          : "none";
     const sandboxSignature = computeSandboxSignature({
-      mode: wantsHubSandbox ? (isPlan ? "plan_ro" : "review_ro") : wantsGeneralAutoSandbox ? "general_auto" : "none",
+      mode: sandboxMode,
       wrapped: sandboxed.wrapped,
       allowedWriteRoots: sandboxAllowedWriteRoots,
       readOnlyRoots: sandboxReadOnlyRoots,
+      lockedReadOnlyPaths: sandboxLockedReadOnlyPaths,
     });
     const allowUnsandboxedGeneral = process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL === "1";
     if (wantsHubSandbox && !sandboxed.wrapped) {
@@ -694,10 +748,28 @@ export class RunSupervisor {
         "所需系统沙箱不可用，无法在隔离沙箱中启动通用会话 Auto 模式（请启用系统沙箱、切换到 Plan 模式，或显式设置 MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL=1）",
       );
     }
+    const sandboxDegradedWarning =
+      wantsWriteScopedCodingSandbox && !sandboxed.wrapped
+        ? "[sandbox] 系统沙箱不可用，写码模式已降级为非沙箱运行（建议安装 bubblewrap 或检查权限）\n"
+        : "";
 
     input.summarySignal?.throwIfAborted();
 
-    const spawnSpec = sandboxed.spawn;
+    const baseSpawnEnv = buildSanitizedChildEnv({
+      purpose: "agent",
+      harness: input.target.harness,
+      overrides: {
+        ...buildHarnessIsolationEnv(input.target.harness),
+        ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
+        ...(sandboxed.spawn.env ?? driverPlan.spawn.env ?? {}),
+        ...buildAgentGitGuardEnv(process.env),
+        ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
+        MANGOSTEEN_TASK_ID: input.taskId,
+        MANGOSTEEN_ROOT: input.base,
+      },
+    });
+    const resourceLimited = wrapSpawnWithResourceLimits(sandboxed.spawn, { env: baseSpawnEnv });
+    const spawnSpec = resourceLimited.spawn;
     const osSandboxActive = nativeReadOnlyReview || sandboxed.wrapped;
     const capabilities: DriverCapabilities = {
       ...driverPlan.capabilities,
@@ -777,7 +849,7 @@ export class RunSupervisor {
         durationMs: 0,
         capabilities,
         lockLease,
-        rawLog: `$ ${spawnSpec.displayCommand}\n`,
+        rawLog: `$ ${spawnSpec.displayCommand}\n${sandboxDegradedWarning}`,
         traceEvents: [],
         cancelled: false,
         waitingElicitationCount: 0,
@@ -785,30 +857,39 @@ export class RunSupervisor {
       this.runs.set(input.runId, handle);
       this.activeRunByTask.set(taskKey, input.runId);
 
-      // Spawn or borrow a warm ACP worker in a detached process group for clean -pgid termination.
+      // Spawn or borrow a warm protocol worker in a detached process group for clean -pgid termination.
       // Keep everything from acquire/spawn through attach/executeTurn synchronous (zero awaits)
       // so fast-exiting child processes never miss stdout/stderr/exit listeners.
-      const baseSpawnEnv: Record<string, string | undefined> = {
-        ...process.env,
-        ...buildHarnessIsolationEnv(input.target.harness),
-        ...buildHarnessSessionEnv(input.target.harness, { readOnly: isReadOnlyAction }),
-        ...(spawnSpec.env ?? driverPlan.spawn.env ?? {}),
-        ...buildAgentGitGuardEnv(process.env),
-        ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
-        MANGOSTEEN_TASK_ID: input.taskId,
-        MANGOSTEEN_ROOT: input.base,
-      };
-      const acpProfile = driver.id === "acp" ? resolveAcpProfileForHarness(input.target.harness) : undefined;
+      const acpProfile =
+        driver.warmPoolProtocol === "acp" ? resolveAcpProfileForHarness(input.target.harness) : undefined;
+      const isCodexAppServer = driver.warmPoolProtocol === "codex";
+      const workerScope = isReadOnlyAction ? "readonly" : "lead";
       const useWarmPool = Boolean(
-        acpProfile &&
-          spawnSpec.stdioPipe &&
+        spawnSpec.stdioPipe &&
           this.workerPool.isHarnessEnabled(input.target.harness) &&
-          !isReadOnlyAction,
+          (Boolean(acpProfile) || isCodexAppServer),
       );
 
-      let leasedWorker: ReturnType<ProtocolWorkerPool["acquire"]> | undefined;
-      if (useWarmPool && acpProfile) {
+      let leasedWorker: AcquireWorkerResult | undefined;
+      if (useWarmPool && isCodexAppServer) {
         leasedWorker = this.workerPool.acquire({
+          protocol: "codex",
+          scope: workerScope,
+          harness: input.target.harness,
+          root: input.base,
+          taskId: input.taskId,
+          codeRoot: input.codeRoot,
+          sandboxSignature,
+          command: spawnSpec.command,
+          args: spawnSpec.args,
+          env: baseSpawnEnv,
+        });
+        workerMode = leasedWorker.workerMode;
+        child = leasedWorker.worker.child;
+      } else if (useWarmPool && acpProfile) {
+        leasedWorker = this.workerPool.acquire({
+          protocol: "acp",
+          scope: workerScope,
           harness: input.target.harness,
           profile: acpProfile,
           root: input.base,
@@ -1083,18 +1164,35 @@ export class RunSupervisor {
       };
 
       const session: RunDriverSession = leasedWorker
-        ? (() => {
-            const acpHandle = leasedWorker.worker.connection.executeTurn(mapAcpAttachOptions(attachOptions));
-            return {
-              driverId: "acp",
-              capabilities,
-              done: acpHandle.done,
-              cancel: acpHandle.cancel,
-              steer: acpHandle.steer,
-              flush: () => {},
-              readReplyTail: () => "",
-            };
-          })()
+        ? leasedWorker.worker.protocol === "codex"
+          ? (() => {
+              const codexHandle = leasedWorker.worker.connection.executeTurn(
+                mapCodexAttachOptions(attachOptions),
+              );
+              return {
+                driverId: "codex_app_server",
+                capabilities,
+                done: codexHandle.done,
+                cancel: codexHandle.cancel,
+                steer: codexHandle.steer,
+                flush: () => {},
+                readReplyTail: () => "",
+              };
+            })()
+          : (() => {
+              const acpHandle = leasedWorker.worker.connection.executeTurn(
+                mapAcpAttachOptions(attachOptions),
+              );
+              return {
+                driverId: "acp",
+                capabilities,
+                done: acpHandle.done,
+                cancel: acpHandle.cancel,
+                steer: acpHandle.steer,
+                flush: () => {},
+                readReplyTail: () => "",
+              };
+            })()
         : driver.attach(child, attachOptions);
       handle.session = session;
 

@@ -27,7 +27,9 @@ import { buildLivingHandoffMarkdown, recencyWeightedAllocations } from "../../sr
 import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { AgentVerifiedCheckTracker, matchAutoCheckCommands } from "../../src/hub/executor/check_reuse.ts";
+import { AgentVerifiedCheckTracker, isReadOnlyInspectionBashCommand, matchAutoCheckCommands } from "../../src/hub/executor/check_reuse.ts";
+import { computeRunCost, estimateTokens } from "../../src/hub/pricing.ts";
+import { readModelTelemetry, recordModelRunOutcome } from "../../src/hub/telemetry.ts";
 import { collectDiagnostics } from "../../src/hub/diagnostics.ts";
 import { buildHarnessCommand, clipArgvPromptSafe, MAX_ARGV_PROMPT_BYTES } from "../../src/hub/harness_cmd.ts";
 import { resolveModelSpec } from "../../src/hub/pricing.ts";
@@ -505,6 +507,206 @@ describe("AGY ACP protocol-only routing, config selection & usage normalization"
       reasoningTokens: 80,
       totalTokens: 1200,
     });
+
+    // Real AGY disjoint cached payload (cacheRead > uncached rawInput, outputTokens includes thoughtTokens).
+    const agyDisjoint = normalizeAcpUsage({
+      inputTokens: 1200,
+      cachedReadTokens: 80_000,
+      outputTokens: 500,
+      thoughtTokens: 400,
+      totalTokens: 81_700,
+    })!;
+    expect(agyDisjoint).toEqual({
+      inputTokens: 81_200,
+      uncachedInputTokens: 1200,
+      cacheReadTokens: 80_000,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+      reasoningTokens: 400,
+      totalTokens: 81_700,
+    });
+    // Ensure pricing does not double-count reasoningTokens (output + reasoning === 500, not 900).
+    const spec = resolveModelSpec("agy", "gemini-4-neon");
+    const cost = computeRunCost(agyDisjoint, spec, "api", "google-antigravity");
+    const expectedUsd = Number(
+      (((1200 * spec.input) + (80_000 * spec.cacheRead) + (500 * spec.output)) / 1_000_000).toFixed(6),
+    );
+    expect(cost.apiCostUsd).toBe(expectedUsd);
+
+    // Real AGY disjoint cached payload where cacheRead <= rawInput (distinguished via reportedTotal).
+    expect(
+      normalizeAcpUsage({
+        inputTokens: 5000,
+        cachedReadTokens: 2000,
+        outputTokens: 300,
+        thoughtTokens: 200,
+        totalTokens: 7300,
+      }),
+    ).toEqual({
+      inputTokens: 7000,
+      uncachedInputTokens: 5000,
+      cacheReadTokens: 2000,
+      cacheWriteTokens: 0,
+      outputTokens: 100,
+      reasoningTokens: 200,
+      totalTokens: 7300,
+    });
+
+    // Telemetry computes normalized cacheHitRatio <= 1 and isolates inside temp MANGOSTEEN_HUB_DIR.
+    const isoHub = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-telemetry-iso-"));
+    tempDirs.push(isoHub);
+    process.env.MANGOSTEEN_HUB_DIR = isoHub;
+    const snap = recordModelRunOutcome({
+      harness: "agy",
+      model: "gemini-4-neon",
+      action: "turn",
+      status: "succeeded",
+      durationMs: 1200,
+      quotaPool: "google-antigravity",
+      tokens: agyDisjoint.totalTokens,
+      inputTokens: agyDisjoint.inputTokens,
+      cacheReadTokens: agyDisjoint.cacheReadTokens,
+    });
+    const entry = snap.entries["agy::gemini-4-neon::turn"]!;
+    expect(entry.totalInputTokens).toBe(81_200);
+    expect(entry.totalCacheReadTokens).toBe(80_000);
+    expect(entry.cacheHitSampleReadTokens).toBe(80_000);
+    expect(entry.cacheHitRatio).toBeGreaterThan(0.98);
+    expect(entry.cacheHitRatio).toBeLessThanOrEqual(1);
+    expect(readModelTelemetry().entries["agy::gemini-4-neon::turn"]?.cacheHitRatio).toBe(entry.cacheHitRatio);
+  });
+
+  test("F-5: legacy model-stats.json upgrade does not mix historical cache reads with new input-tracked cacheHitRatio", () => {
+    const isoHub = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-telemetry-upgrade-"));
+    tempDirs.push(isoHub);
+    process.env.MANGOSTEEN_HUB_DIR = isoHub;
+
+    // Seed legacy v1 model-stats.json that accumulated totalCacheReadTokens without totalInputTokens.
+    const telemetryDir = path.join(isoHub, "telemetry");
+    fs.mkdirSync(telemetryDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(telemetryDir, "model-stats.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          updatedAt: Date.now() - 10_000,
+          entries: {
+            "codex::gpt-6.2-sol::turn": {
+              harness: "codex",
+              model: "gpt-6.2-sol",
+              action: "turn",
+              totalRuns: 10,
+              succeededRuns: 10,
+              failedRuns: 0,
+              timedOutRuns: 0,
+              rateLimitedRuns: 0,
+              degradedRuns: 0,
+              totalDurationMs: 50_000,
+              avgDurationMs: 5_000,
+              lastRunAt: Date.now() - 10_000,
+              totalTokens: 500_000,
+              totalCacheReadTokens: 200_000,
+            },
+          },
+          cooldowns: {},
+          poolCooldowns: {},
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    // First post-upgrade run reports 1,000 input tokens and 0 cache read -> cacheHitRatio MUST be 0 (not 1!).
+    const snap1 = recordModelRunOutcome({
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      action: "turn",
+      status: "succeeded",
+      durationMs: 1000,
+      tokens: 1_200,
+      inputTokens: 1_000,
+      cacheReadTokens: 0,
+    });
+    const e1 = snap1.entries["codex::gpt-6.2-sol::turn"]!;
+    expect(e1.totalCacheReadTokens).toBe(200_000);
+    expect(e1.totalInputTokens).toBe(1_000);
+    expect(e1.cacheHitSampleReadTokens).toBe(0);
+    expect(e1.cacheHitRatio).toBe(0);
+
+    // Second post-upgrade run reports 3,000 input and 2,000 cache read -> ratio across matched samples = 2,000 / 4,000 = 0.5.
+    const snap2 = recordModelRunOutcome({
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      action: "turn",
+      status: "succeeded",
+      durationMs: 1000,
+      tokens: 3_500,
+      inputTokens: 3_000,
+      cacheReadTokens: 2_000,
+    });
+    const e2 = snap2.entries["codex::gpt-6.2-sol::turn"]!;
+    expect(e2.totalCacheReadTokens).toBe(202_000);
+    expect(e2.totalInputTokens).toBe(4_000);
+    expect(e2.cacheHitSampleReadTokens).toBe(2_000);
+    expect(e2.cacheHitRatio).toBe(0.5);
+
+    // Third run reporting cacheReadTokens WITHOUT inputTokens preserves totalCacheReadTokens without skewing cacheHitRatio.
+    const snap3 = recordModelRunOutcome({
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      action: "turn",
+      status: "succeeded",
+      durationMs: 1000,
+      cacheReadTokens: 5_000,
+    });
+    const e3 = snap3.entries["codex::gpt-6.2-sol::turn"]!;
+    expect(e3.totalCacheReadTokens).toBe(207_000);
+    expect(e3.totalInputTokens).toBe(4_000);
+    expect(e3.cacheHitSampleInputTokens).toBe(4_000);
+    expect(e3.cacheHitSampleReadTokens).toBe(2_000);
+    expect(e3.cacheHitRatio).toBe(0.5);
+
+    // Legacy entry that ALREADY recorded totalInputTokens (100k) and totalCacheReadTokens (80k)
+    // without paired sample fields initializes both sample counters cleanly on the first new run.
+    const rawStatsPath = path.join(telemetryDir, "model-stats.json");
+    const parsedStats = JSON.parse(fs.readFileSync(rawStatsPath, "utf8")) as { entries: Record<string, unknown> };
+    parsedStats.entries["agy::gemini-4-neon::turn"] = {
+      harness: "agy",
+      model: "gemini-4-neon",
+      action: "turn",
+      totalRuns: 5,
+      succeededRuns: 5,
+      failedRuns: 0,
+      timedOutRuns: 0,
+      rateLimitedRuns: 0,
+      degradedRuns: 0,
+      totalDurationMs: 25_000,
+      avgDurationMs: 5_000,
+      lastRunAt: Date.now() - 5_000,
+      totalTokens: 120_000,
+      totalInputTokens: 100_000,
+      totalCacheReadTokens: 80_000,
+      cacheHitRatio: 0.8,
+    };
+    fs.writeFileSync(rawStatsPath, JSON.stringify(parsedStats, null, 2), "utf8");
+
+    const snap4 = recordModelRunOutcome({
+      harness: "agy",
+      model: "gemini-4-neon",
+      action: "turn",
+      status: "succeeded",
+      durationMs: 1000,
+      tokens: 1_200,
+      inputTokens: 1_000,
+      cacheReadTokens: 800,
+    });
+    const e4 = snap4.entries["agy::gemini-4-neon::turn"]!;
+    expect(e4.totalInputTokens).toBe(101_000);
+    expect(e4.totalCacheReadTokens).toBe(80_800);
+    expect(e4.cacheHitSampleInputTokens).toBe(1_000);
+    expect(e4.cacheHitSampleReadTokens).toBe(800);
+    expect(e4.cacheHitRatio).toBe(0.8);
   });
 });
 
@@ -576,6 +778,231 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     expect(matchAutoCheckCommands("bun run typecheck | head -n 5", "/repo", cmds)).toEqual([]);
     expect(matchAutoCheckCommands("bun run typecheck; echo ok", "/repo", cmds)).toEqual([]);
     expect(matchAutoCheckCommands("bun run typecheck || true", "/repo", cmds)).toEqual([]);
+
+    // Read-only git inspection tail segments are allowed; unsafe git flags/subcommands remain rejected.
+    expect(
+      matchAutoCheckCommands("bun run typecheck && bun run test:fast && git status -sb && git diff --stat", "/repo", cmds).map(
+        (c) => c.id,
+      ),
+    ).toEqual(["tc", "tf"]);
+    expect(
+      matchAutoCheckCommands("bun run typecheck && git diff --check && git rev-parse --short HEAD && git log -n 3 --oneline", "/repo", cmds).map(
+        (c) => c.id,
+      ),
+    ).toEqual(["tc"]);
+    expect(matchAutoCheckCommands("bun run typecheck && git -c core.pager=sh diff", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("bun run typecheck && git diff --output=leak.patch", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("bun run typecheck && git diff --ext-diff", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("bun run typecheck && git checkout -- .", "/repo", cmds)).toEqual([]);
+    expect(matchAutoCheckCommands("bun run typecheck && git status > out.txt", "/repo", cmds)).toEqual([]);
+    expect(isReadOnlyInspectionBashCommand("git status -sb && git diff --stat", "/repo")).toBe(true);
+    expect(isReadOnlyInspectionBashCommand("git status > out.txt", "/repo")).toBe(false);
+    expect(isReadOnlyInspectionBashCommand("git -c core.editor=vi status", "/repo")).toBe(false);
+  });
+
+  test("AgentVerifiedCheckTracker ignores standalone read-only git inspection calls so in-flight captures survive", async () => {
+    const repo = makeTempGitRepo();
+    const cmds = [{ id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true }];
+    let releaseSnapshot!: (val: { fingerprint: string } | null) => void;
+    const delayedSnapshot = () =>
+      new Promise<{ fingerprint: string } | null>((resolve) => {
+        releaseSnapshot = resolve;
+      });
+
+    const tracker = new AgentVerifiedCheckTracker(repo, cmds, delayedSnapshot);
+    tracker.observeEvent({
+      type: "tool.start",
+      callId: "c1",
+      category: "bash",
+      inputText: JSON.stringify({ command: "bun run typecheck" }),
+    });
+    tracker.observeEvent({
+      type: "tool.end",
+      callId: "c1",
+      category: "bash",
+      exitCode: 0,
+      durationMs: 100,
+      output: "ok",
+    });
+    // Follow-up read-only git inspection while async observeSnapshot is still in flight MUST NOT abort claiming.
+    tracker.observeEvent({
+      type: "tool.start",
+      callId: "c2",
+      category: "bash",
+      inputText: JSON.stringify({ command: "git status -sb && git diff --stat" }),
+    });
+    tracker.observeEvent({
+      type: "tool.end",
+      callId: "c2",
+      category: "bash",
+      exitCode: 0,
+      durationMs: 12,
+      output: "## main",
+    });
+    releaseSnapshot({ fingerprint: "stable-hash" });
+
+    const reusable = await tracker.resolveReusableForHash("stable-hash");
+    expect(reusable.has("tc")).toBe(true);
+  });
+
+  test("F-4: standalone configured read-only Git check (`git diff --check`) is passively claimed without aborting prior captures", async () => {
+    const repo = makeTempGitRepo();
+    const cmds = [
+      { id: "tc", name: "Typecheck", command: "bun run typecheck", runOnAutoCheck: true },
+      { id: "diff-check", name: "Git Diff Check", command: "git diff --check", runOnAutoCheck: true },
+    ];
+    expect(matchAutoCheckCommands("git diff --check", repo, cmds).map((c) => c.id)).toEqual(["diff-check"]);
+
+    let releaseFirstSnapshot!: (val: { fingerprint: string } | null) => void;
+    let callCount = 0;
+    const observeSnapshot = () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise<{ fingerprint: string } | null>((resolve) => {
+          releaseFirstSnapshot = resolve;
+        });
+      }
+      return Promise.resolve({ fingerprint: "stable-hash" });
+    };
+
+    const tracker = new AgentVerifiedCheckTracker(repo, cmds, observeSnapshot);
+    // 1. Standalone `bun run typecheck` starts an in-flight snapshot capture.
+    tracker.observeEvent({
+      type: "tool.start",
+      callId: "c-tc",
+      category: "bash",
+      inputText: JSON.stringify({ command: "bun run typecheck" }),
+    });
+    tracker.observeEvent({
+      type: "tool.end",
+      callId: "c-tc",
+      category: "bash",
+      exitCode: 0,
+      durationMs: 80,
+      output: "ok",
+    });
+
+    // 2. Standalone configured `git diff --check` runs right after and exits 0.
+    tracker.observeEvent({
+      type: "tool.start",
+      callId: "c-diff",
+      category: "bash",
+      inputText: JSON.stringify({ command: "git diff --check" }),
+    });
+    tracker.observeEvent({
+      type: "tool.end",
+      callId: "c-diff",
+      category: "bash",
+      exitCode: 0,
+      durationMs: 15,
+      output: "",
+    });
+    releaseFirstSnapshot({ fingerprint: "stable-hash" });
+
+    const reusable = await tracker.resolveReusableForHash("stable-hash");
+    expect(reusable.has("tc")).toBe(true);
+    expect(reusable.has("diff-check")).toBe(true);
+    expect(reusable.get("diff-check")?.command).toBe("git diff --check");
+
+    // 3. Standalone `git diff --check` that fails (exitCode 1) or overlaps a write call MUST NOT be claimed.
+    const tracker2 = new AgentVerifiedCheckTracker(repo, cmds, async () => ({ fingerprint: "stable-hash" }));
+    tracker2.observeEvent({
+      type: "tool.start",
+      callId: "c-fail",
+      category: "bash",
+      inputText: JSON.stringify({ command: "git diff --check" }),
+    });
+    tracker2.observeEvent({
+      type: "tool.end",
+      callId: "c-fail",
+      category: "bash",
+      exitCode: 1,
+      durationMs: 10,
+      output: "trailing whitespace",
+    });
+    expect((await tracker2.resolveReusableForHash("stable-hash")).size).toBe(0);
+  });
+
+  test("Slice 1.4 trims summarize and re-review diff budgets, keeps role_prefix task-invariant, and uses CJK-aware estimateTokens", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, { checks: { commands: [] } });
+    const t1 = await createTask(repo, { title: "Task A" });
+    const t2 = await createTask(repo, { title: "Task B" });
+    const s1 = getTask(repo, t1.id).state;
+    const s2 = getTask(repo, t2.id).state;
+
+    // Task-invariant static role prefix across distinct taskIds and codeRoots.
+    const p1 = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: path.join(repo, "wt-a"),
+      task: s1,
+      userText: "分析中文需求并优化性能",
+      mode: "auto",
+      handoffMode: "first_run",
+    });
+    const p2 = buildTurnPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: path.join(repo, "wt-b"),
+      task: s2,
+      userText: "分析中文需求并优化性能",
+      mode: "auto",
+      handoffMode: "first_run",
+    });
+    const role1 = p1.sections.find((s) => s.key === "role_prefix")!;
+    const role2 = p2.sections.find((s) => s.key === "role_prefix")!;
+    expect(role1.finalBytes).toBe(role2.finalBytes);
+    expect(Buffer.from(p1.prompt, "utf8").subarray(0, role1.finalBytes).toString("utf8")).toBe(
+      Buffer.from(p2.prompt, "utf8").subarray(0, role2.finalBytes).toString("utf8"),
+    );
+    expect(p1.prompt).toContain(t1.id);
+    expect(p1.prompt).toContain(path.join(repo, "wt-a"));
+    const userSec = p1.sections.find((s) => s.key === "user_message")!;
+    expect(userSec.estTokens).toBe(estimateTokens("### User Message\n分析中文需求并优化性能"));
+
+    // Summarize diff budget trimmed to <= 20KB.
+    const hugeDiff = `diff --git a/src/a.ts b/src/a.ts\n@@ -1,1 +1,200 @@\n${"+const x = 'abcdefghij1234567890';\n".repeat(1500)}`;
+    const sumBuilt = buildDeliverySummaryPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: s1,
+      diffText: hugeDiff,
+      changedFiles: ["src/a.ts"],
+      baselineHead: "abc",
+      codeTreeHash: "hash-1",
+    });
+    const sumDiffSec = sumBuilt.sections.find((s) => s.key === "worktree_diff")!;
+    expect(sumDiffSec.finalBytes).toBeLessThanOrEqual(21_000);
+    expect(sumDiffSec.truncated).toBe(true);
+
+    // Re-review with incrementalDiffText compresses cumulative worktree_diff to <= 15KB.
+    const stateWithPrevReview = {
+      ...s1,
+      latestReview: {
+        id: "rev-1",
+        reviewerHarness: "codex",
+        reviewerModel: "gpt-6.2-sol",
+        verdict: "concern" as const,
+        summary: "Minor issue",
+        markdown: "Minor issue",
+        reviewedCodeTreeHash: "hash-0",
+        reviewedCommit: "oldcommit",
+        reviewedAt: Date.now() - 1000,
+      },
+    };
+    const reReviewBuilt = buildReviewPromptWithMetrics({
+      projectRoot: repo,
+      codeRoot: repo,
+      task: stateWithPrevReview,
+      diffText: hugeDiff,
+      changedFiles: ["src/a.ts"],
+      baselineHead: "abc",
+      codeTreeHash: "hash-1",
+      incrementalDiffText: "diff --git a/src/a.ts b/src/a.ts\n@@ -1,1 +1,2 @@\n+export const fix = 1;\n",
+      incrementalFiles: ["src/a.ts"],
+      previousReviewedCommit: "oldcommit",
+    });
+    const cumSec = reReviewBuilt.sections.find((s) => s.key === "worktree_diff")!;
+    expect(cumSec.finalBytes).toBeLessThanOrEqual(15_000);
   });
 
   test("AgentVerifiedCheckTracker rejects reuse when a post-check edit lands before async snapshot finishes (zero-delay TOCTOU)", async () => {
@@ -674,7 +1101,10 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
 
   test("passively claims exact command verified on final codeTreeHash without system spam, and never auto-runs or falsely claims after post-check edits", async () => {
     const repo = makeTempGitRepo();
-    const counterFile = path.join(repo, ".check-counter");
+    // Place check counter file in temp dir outside read-only main repo root (write-scoped OS sandbox).
+    const counterDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-check-counter-"));
+    tempDirs.push(counterDir);
+    const counterFile = path.join(counterDir, ".check-counter");
     const checkCmd = `echo run >> ${JSON.stringify(counterFile)}`;
     await initProject(repo, {
       checks: {
@@ -982,23 +1412,30 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       id: "headless_cli",
       canHandle: () => true,
       resolveSpawn: () => ({
-        command: process.execPath,
-        args: ["-e", "process.exit(0)"],
-        displayCommand: "mock",
+        command: "/bin/sh",
+        args: ["-c", `git fetch origin && git merge --ff-only origin/${defaultBranch}`],
+        displayCommand: `git fetch origin && git merge --ff-only origin/${defaultBranch}`,
         stdioPipe: false,
       }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
-      attach: (_child, options) => ({
+      attach: (child, options) => ({
         driverId: "headless_cli",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
-        done: (async () => {
-          execFileSync("git", ["-C", options.cwd, "fetch", "origin"], { stdio: "ignore" });
-          execFileSync("git", ["-C", options.cwd, "merge", "--ff-only", `origin/${defaultBranch}`], {
-            stdio: "ignore",
+        done: new Promise((resolve) => {
+          let stderr = "";
+          child.stderr?.on("data", (buf: Buffer) => {
+            stderr += buf.toString("utf8");
           });
-          options.onReplyText("已在 Worktree 快进同步上游代码。");
-          return { exitCode: 0 };
-        })(),
+          child.once("close", (code) => {
+            if (code === 0) {
+              options.onReplyText("已在 Worktree 快进同步上游代码。");
+            }
+            resolve({ exitCode: code ?? 1, ...(code !== 0 && stderr ? { errorMessage: stderr.trim() } : {}) });
+          });
+          child.once("error", (err) => {
+            resolve({ exitCode: 1, errorMessage: err.message });
+          });
+        }),
         cancel: () => {},
         flush: () => {},
         readReplyTail: () => "",
