@@ -221,7 +221,10 @@ function TaskRowsList({
       const res = await api.closeTask(task.id, {}, projectId);
       markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
-      if (selectedTaskId === task.id) selectTask(null, projectId);
+      const liveUi = useUiStore.getState();
+      if (liveUi.selectedTaskId === task.id && (liveUi.activeProjectId ?? null) === (projectId ?? null)) {
+        selectTask(null, projectId);
+      }
       showToast(
         isGeneral ? "已关闭会话" : res.worktreeCleaned ? "已关闭并自动清理空 Worktree" : "已关闭任务",
         "success",
@@ -250,7 +253,10 @@ function TaskRowsList({
       await api.deleteTask(task.id, false, projectId);
       markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
-      if (selectedTaskId === task.id) selectTask(null, projectId, { history: "replace" });
+      const liveUi = useUiStore.getState();
+      if (liveUi.selectedTaskId === task.id && (liveUi.activeProjectId ?? null) === (projectId ?? null)) {
+        selectTask(null, projectId, { history: "replace" });
+      }
       showToast(isGeneral ? "已删除会话" : "已删除任务", "success");
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
@@ -1269,7 +1275,10 @@ export function Sidebar() {
       await api.closeTask(task.id, { discardWorktree }, projectId);
       useUiStore.getState().markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
-      if (useUiStore.getState().selectedTaskId === task.id) selectTask(null, projectId);
+      const liveUi = useUiStore.getState();
+      if (liveUi.selectedTaskId === task.id && (liveUi.activeProjectId ?? null) === (projectId ?? null)) {
+        selectTask(null, projectId);
+      }
       showToast(discardWorktree ? "已关闭任务并清理沙箱" : "已关闭任务（保留沙箱）", "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "操作失败", "error");
@@ -1284,7 +1293,10 @@ export function Sidebar() {
       await api.deleteTask(task.id, true, projectId);
       useUiStore.getState().markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
       invalidateProjectTasks(projectId, task.id);
-      if (useUiStore.getState().selectedTaskId === task.id) selectTask(null, projectId, { history: "replace" });
+      const liveUi = useUiStore.getState();
+      if (liveUi.selectedTaskId === task.id && (liveUi.activeProjectId ?? null) === (projectId ?? null)) {
+        selectTask(null, projectId, { history: "replace" });
+      }
       showToast("已强制删除任务及沙箱", "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "删除失败", "error");
@@ -1298,7 +1310,7 @@ export function Sidebar() {
     try {
       const res = await api.removeHubProject(target.id);
       await queryClient.invalidateQueries({ queryKey: qk.hub });
-      if (activeProjectId === target.id) {
+      if (useUiStore.getState().activeProjectId === target.id) {
         selectTask(null, res.activeProjectId ?? null, { history: "replace" });
       }
       showToast(`已从 Hub 移除项目：${target.name}`, "success");

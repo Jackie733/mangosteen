@@ -205,4 +205,20 @@ describe("附件核心模块", () => {
     expectCode(() => normalizeAttachments([{ ...valid, extra: true }]), "corrupt_record");
     expectCode(() => normalizeAttachments([valid, { ...valid }]), "corrupt_record");
   });
+
+  test("多字节中文长文件名截断满足 UTF-8 字节上限并通过 validateAttachmentMeta", () => {
+    const cjkLong = `${"中文测试截图文档".repeat(12)}.png`;
+    expect(cjkLong.length).toBeLessThanOrEqual(120);
+    expect(Buffer.byteLength(cjkLong, "utf8")).toBeGreaterThan(120);
+
+    const normalized = normalizeAttachmentName(cjkLong);
+    expect(normalized.endsWith(".png")).toBe(true);
+    expect(Buffer.byteLength(normalized, "utf8")).toBeLessThanOrEqual(120);
+
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const staged = stageUpload([{ name: cjkLong, bytes: pngBytes }]);
+    expect(staged).toHaveLength(1);
+    expect(Buffer.byteLength(staged[0]!.name, "utf8")).toBeLessThanOrEqual(120);
+    expect(() => normalizeAttachments(staged)).not.toThrow();
+  });
 });

@@ -104,6 +104,7 @@ interface HubApiContext {
   ensureWatcherFor: (projectRoot: string) => void;
   closeWatcherFor?: (projectRoot: string) => void;
   stopProjectPreviews?: (projectRoot: string) => void;
+  onDisableRemoteTerminal?: (nodeId?: string) => void;
   handleProjectApi: (req: Request, url: URL, root: string) => Promise<Response | null>;
 }
 
@@ -131,6 +132,7 @@ export function createHubApiHandler(context: HubApiContext) {
     ensureWatcherFor,
     closeWatcherFor,
     stopProjectPreviews,
+    onDisableRemoteTerminal,
     handleProjectApi,
   } = context;
 
@@ -245,8 +247,12 @@ export function createHubApiHandler(context: HubApiContext) {
       localRunCounts.set(run.root, (localRunCounts.get(run.root) ?? 0) + 1);
     }
     return cfg.projects.map((entry) => {
-      const snap = projectSnapshotCache.get(entry.root)?.snapshot ?? buildLocalProjectSnapshot(entry.root, executor);
-      projectSnapshotCache.set(entry.root, { snapshot: snap, at: Date.now() });
+      const existing = projectSnapshotCache.get(entry.root);
+      const snap = existing?.snapshot ?? (() => {
+        const fresh = buildLocalProjectSnapshot(entry.root, executor);
+        projectSnapshotCache.set(entry.root, { snapshot: fresh, at: Date.now() });
+        return fresh;
+      })();
       return {
         ...entry,
         initialized: snap.initialized,
@@ -316,9 +322,12 @@ export function createHubApiHandler(context: HubApiContext) {
     return { cfg, projects: buildHubProjectsFast(cfg) };
   };
 
-  const handleApi = async (req: Request, url: URL): Promise<Response> => {
+  const handleApi = async (req: Request, url: URL, reqCtx?: { isLocal?: boolean }): Promise<Response> => {
     const pathname = url.pathname;
     const method = req.method.toUpperCase();
+    // Fail-closed: treat missing locality context as non-local so proxied or direct internal callers
+    // cannot accidentally inherit loopback-only privileges.
+    const isLocal = reqCtx?.isLocal === true;
 
     if (method === "GET" && pathname === "/api/health") {
       const versionInfo = getHubVersionInfo(hubDir);
@@ -390,18 +399,18 @@ export function createHubApiHandler(context: HubApiContext) {
       const restPath = `${innerPath}${url.search}`;
       if (targetNodeId === LOCAL_NODE_ID) {
         const localUrl = new URL(restPath, url.origin);
-        return handleApi(req, localUrl);
+        return handleApi(req, localUrl, reqCtx);
       }
       if (!nodeTunnel) {
         throw new MangosteenError("capability_unsupported", "仅 Hub 模式支持远端节点代理");
       }
-      return nodeTunnel.proxyHttp(targetNodeId, req, restPath);
+      return nodeTunnel.proxyHttp(targetNodeId, req, restPath, { isLocal });
     }
 
     if (method === "POST" && pathname === "/api/uploads") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       const contentLength = Number(req.headers.get("content-length") ?? "0");
       if (Number.isFinite(contentLength) && contentLength > MAX_ATTACHMENT_TOTAL_BYTES) {
@@ -433,7 +442,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "GET" && stagedAttachmentMatch) {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       const served = readStagedAttachmentForServe(decodeURIComponent(stagedAttachmentMatch[1]!));
       return new Response(new Uint8Array(served.bytes), { status: 200, headers: served.headers });
@@ -552,15 +561,34 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "PUT" && pathname === "/api/hub/preferences") {
+      const body = await readBody(req);
+      if (body.terminal !== undefined && !isLocal) {
+        throw new MangosteenError("forbidden", "仅允许在本机修改远程终端访问开关");
+      }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        const res = await nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        const forwardedReq = new Request(req.url, {
+          method: req.method,
+          headers: req.headers,
+          body: JSON.stringify(body),
+        });
+        const res = await nodeTunnel.proxyHttp(remoteNodeId, forwardedReq, stripNodeQuery(url), { isLocal });
         if (res.ok) {
+          if (body.terminal !== undefined) {
+            const allowRemote =
+              body.terminal !== null &&
+              typeof body.terminal === "object" &&
+              !Array.isArray(body.terminal) &&
+              (body.terminal as { allowRemote?: unknown }).allowRemote === true;
+            nodeTunnel.setNodeTerminalAllowed(remoteNodeId, allowRemote);
+            if (!allowRemote) {
+              onDisableRemoteTerminal?.(remoteNodeId);
+            }
+          }
           broadcastUi({ type: "hub.updated", reason: "preferences.updated", nodeId: remoteNodeId, at: Date.now() });
         }
         return res;
       }
-      const body = await readBody(req);
       const outputLanguage = body.outputLanguage !== undefined ? normalizeOutputLanguage(body.outputLanguage) : undefined;
       if (body.outputLanguage !== undefined && !outputLanguage) {
         throw new MangosteenError("invalid_input", `不支持的输出语言: ${String(body.outputLanguage)}`);
@@ -597,6 +625,9 @@ export function createHubApiHandler(context: HubApiContext) {
       }
       const prevVisibility = readHubConfig().modelVisibility;
       const cfg = updateHubPreferences({ outputLanguage, modelVisibility, notifications, terminal });
+      if (terminal !== undefined && !cfg.terminal?.allowRemote) {
+        onDisableRemoteTerminal?.();
+      }
       const reenabledAny = HARNESS_IDS.some(
         (id) => isHarnessDisabled(prevVisibility, id) && !isHarnessDisabled(cfg.modelVisibility, id),
       );
@@ -910,7 +941,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "GET" && pathname === "/api/fs/browse") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       return jsonResponse(browseDirectory(url.searchParams.get("path") ?? undefined));
     }
@@ -918,15 +949,18 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "GET" && pathname === "/api/hub/harnesses") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       return jsonResponse({ harnesses: executor.getHarnessesSnapshot() });
     }
 
     if (pathname === "/api/hub/acp-agents") {
+      if (method !== "GET" && !isLocal) {
+        throw new MangosteenError("forbidden", "仅允许在本机管理自定义 ACP Agent");
+      }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       if (method === "GET") {
         const status = tryReadAcpConfigStatus();
@@ -946,6 +980,9 @@ export function createHubApiHandler(context: HubApiContext) {
         });
       }
       if (method === "PUT") {
+        if (!isLocal) {
+          throw new MangosteenError("forbidden", "仅允许在本机管理自定义 ACP Agent");
+        }
         const body = await readBody(req);
         const updated = upsertCustomAcpAgent(body);
         executor.triggerHarnessesCheck();
@@ -959,9 +996,12 @@ export function createHubApiHandler(context: HubApiContext) {
 
     const acpAgentMatch = /^\/api\/hub\/acp-agents\/([a-z0-9][a-z0-9-]{0,31})(?:\/(test))?$/.exec(pathname);
     if (acpAgentMatch) {
+      if (!isLocal) {
+        throw new MangosteenError("forbidden", "仅允许在本机管理或测试自定义 ACP Agent");
+      }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       const agentId = acpAgentMatch[1]!;
       const subAction = acpAgentMatch[2];
@@ -992,7 +1032,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && pathname === "/api/hub/harnesses/refresh") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       const harnesses = await executor.refreshHarnesses();
       broadcastUi({ type: "hub.updated", reason: "harnesses.refreshed", at: Date.now() });
@@ -1002,7 +1042,7 @@ export function createHubApiHandler(context: HubApiContext) {
     if (method === "POST" && pathname === "/api/hub/telemetry/clear-cooldown") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url));
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       const body = await readBody(req);
       clearModelCooldown(
@@ -1265,22 +1305,29 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     // Elicitation responses may omit `?project=`, so auto-route by explicit node or live ownership.
+    // Check local ownership before consulting remote node maps so a remote node cannot hijack local elicitations.
     const elicitRespondMatch = /^\/api\/runs\/([A-Za-z0-9._-]+)\/elicitations\/([A-Za-z0-9._-]+)$/.exec(pathname);
     if (method === "POST" && elicitRespondMatch && nodeTunnel) {
       const runId = elicitRespondMatch[1]!;
       const elicitationId = elicitRespondMatch[2]!;
       const projectParam = url.searchParams.get("project") ?? req.headers.get("x-mangosteen-project") ?? "";
-      const remoteNodeId =
+      const explicitRemote =
         resolveExplicitRemoteNodeId(req, url) ??
-        (parseScopedProjectId(projectParam).isRemote ? parseScopedProjectId(projectParam).nodeId : null) ??
-        nodeTunnel.findNodeForElicitation(elicitationId) ??
-        nodeTunnel.findNodeForRun(runId);
+        (parseScopedProjectId(projectParam).isRemote ? parseScopedProjectId(projectParam).nodeId : null);
+      const isLocalPending =
+        !explicitRemote &&
+        executor.listPendingElicitations().some((item) => item.elicitationId === elicitationId && item.runId === runId);
+      const remoteNodeId = isLocalPending
+        ? null
+        : explicitRemote ??
+          nodeTunnel.findNodeForElicitation(elicitationId) ??
+          nodeTunnel.findNodeForRun(runId);
       if (remoteNodeId && remoteNodeId !== LOCAL_NODE_ID) {
         const parsedProject = parseScopedProjectId(projectParam);
         const rewrittenPath = parsedProject.isRemote
           ? rewriteScopedProjectPath(url, parsedProject.localProjectId)
           : stripNodeQuery(url);
-        return nodeTunnel.proxyHttp(remoteNodeId, req, rewrittenPath);
+        return nodeTunnel.proxyHttp(remoteNodeId, req, rewrittenPath, { isLocal });
       }
     }
 
@@ -1296,10 +1343,10 @@ export function createHubApiHandler(context: HubApiContext) {
           const isPreviewRoute = remotePreviewMatch[2] === "preview";
           if (isPreviewRoute && method === "DELETE") {
             remotePreviewProxy.closeForTask(scoped.nodeId, scoped.localProjectId, taskId);
-            return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath);
+            return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, { isLocal });
           }
           if ((isPreviewRoute && (method === "GET" || method === "POST")) || (!isPreviewRoute && method === "GET")) {
-            const upstreamRes = await nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath);
+            const upstreamRes = await nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, { isLocal });
             if (!upstreamRes.ok) return upstreamRes;
             const parsed = (await upstreamRes.json().catch(() => null)) as Record<string, unknown> | null;
             if (!parsed || typeof parsed !== "object") return upstreamRes;
@@ -1315,7 +1362,7 @@ export function createHubApiHandler(context: HubApiContext) {
             return jsonResponse(parsed, upstreamRes.status);
           }
         }
-        return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath);
+        return nodeTunnel.proxyHttp(scoped.nodeId, req, rewrittenPath, { isLocal });
       }
     }
 

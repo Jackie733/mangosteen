@@ -4,6 +4,7 @@ import type { RunTraceEvent } from "../../src/core/types.ts";
 import {
   buildProcessTimeline,
   buildStepSummaryLine,
+  computeTraceSeqGapSignature,
   deriveLiveTimelineActivity,
   extractExecutionSteps,
   extractRenderedProseTexts,
@@ -418,7 +419,13 @@ describe("ExecutionSteps helpers", () => {
   test("streamStore project-scoped syncSnapshot preserves background project runs and tracks cumulative step counts past 400 events", () => {
     useStreamStore.setState({
       lastEventAt: 0,
+      lastGlobalSnapshotAt: 0,
+      lastProjectSnapshotAt: {},
       activeRuns: {},
+      runStartedAtById: {},
+      runEndedAtById: {},
+      elicitationSeenAtById: {},
+      runPhaseByRun: {},
       deltasByRun: {},
       tracesByRun: {},
       stepCountByRun: {},
@@ -532,5 +539,163 @@ describe("ExecutionSteps helpers", () => {
     expect(hugeRange.end - hugeRange.start).toBeLessThanOrEqual(REPO_FILE_MAX_RENDERED_LINES);
     expect(hugeRange.start).toBeLessThanOrEqual(99);
     expect(hugeRange.end).toBeGreaterThan(99);
+  });
+
+  test("INV-6.1 & INV-6.2: streamStore clears zombie runs despite concurrent deltas, blocks late events after run.ended, and detects interior trace gaps", () => {
+    useStreamStore.setState({
+      lastEventAt: 0,
+      lastGlobalSnapshotAt: 0,
+      lastProjectSnapshotAt: {},
+      activeRuns: {},
+      runStartedAtById: {},
+      runEndedAtById: {},
+      elicitationSeenAtById: {},
+      runPhaseByRun: {},
+      deltasByRun: {},
+      tracesByRun: {},
+      stepCountByRun: {},
+      seenStepKeysByRun: {},
+      recentCompletedTraceRunIds: [],
+      pendingElicitations: [],
+      resolvedElicitationIds: {},
+      phasesByTask: {},
+      endedRunsByTask: {},
+      settledRunsByTask: {},
+    });
+
+    const mkRun = (id: string, taskId: string) => ({
+      id,
+      root: "/repo",
+      taskId,
+      projectId: "proj-1",
+      action: "turn" as const,
+      harness: "agy" as const,
+      model: "gemini-4-carbon",
+      status: "running" as const,
+      startedAt: 1000,
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      waitingElicitationCount: 0,
+    });
+
+    const store = useStreamStore.getState();
+    store.handleRunStarted(mkRun("run-zombie", "task-1"), 1000);
+    store.handleRunDelta("run-zombie", "text", "stale text", 1010);
+    store.handleRunStarted(mkRun("run-active", "task-2"), 1020);
+    // Simulate HTTP snapshot started at T=2000 while run-active streams a delta at T=2005
+    // and run-new starts at T=2010 and run-just-ended ends at T=2012.
+    store.handleRunStarted(mkRun("run-just-ended", "task-4"), 1030);
+    store.handleRunDelta("run-active", "text", "live token", 2005);
+    store.handleRunStarted(mkRun("run-new", "task-3"), 2010);
+    store.handleRunEnded("run-just-ended", 2012, { projectId: "proj-1", taskId: "task-4", status: "succeeded" });
+
+    // Late delta/phase for run-just-ended must NOT resurrect cleared buffers.
+    store.handleRunDelta("run-just-ended", "text", "late ghost", 2015);
+    store.handleRunPhase("run-just-ended", "initializing", undefined, 2016);
+    expect(useStreamStore.getState().deltasByRun["run-just-ended"]).toBeUndefined();
+    expect(useStreamStore.getState().runPhaseByRun["run-just-ended"]).toBeUndefined();
+
+    // Snapshot captured at T=2000 still includes run-just-ended (ended locally at 2012)
+    // and does not include run-new (started locally at 2010) or run-zombie (already ended on server).
+    store.syncSnapshot({
+      runs: [mkRun("run-active", "task-2"), mkRun("run-just-ended", "task-4")],
+      elicitations: [],
+      snapshotAt: 2000,
+    });
+
+    const after = useStreamStore.getState();
+    expect(Object.keys(after.activeRuns).sort()).toEqual(["run-active", "run-new"]);
+    // Zombie run's orphaned delta buffer must be pruned as well.
+    expect(after.deltasByRun["run-zombie"]).toBeUndefined();
+    expect(after.deltasByRun["run-active"]?.text).toBe("live token");
+
+    // Trace sequence gap detector catches leading, interior, and multiple gaps while ignoring contiguous and full 400-event ring windows.
+    const mkEvt = (seq: number): RunTraceEvent => ({
+      seq,
+      ts: 1000 + seq,
+      type: "thinking",
+      turnIndex: 1,
+      text: `s${seq}`,
+    });
+    expect(computeTraceSeqGapSignature([mkEvt(1), mkEvt(2), mkEvt(3)])).toBeNull();
+    expect(computeTraceSeqGapSignature([mkEvt(2), mkEvt(3)])).toBe("0->2");
+    expect(computeTraceSeqGapSignature([mkEvt(1), mkEvt(2), mkEvt(5), mkEvt(6)])).toBe("2->5");
+    expect(computeTraceSeqGapSignature([mkEvt(2), mkEvt(5), mkEvt(9)])).toBe("0->2,2->5,5->9");
+    const fullWindow = Array.from({ length: 400 }, (_, i) => mkEvt(51 + i));
+    expect(computeTraceSeqGapSignature(fullWindow)).toBeNull();
+  });
+
+  test("P2-2 & P2-3: older global snapshot cannot resurrect runs removed by newer project snapshot, and removed runs bridge reply state through settlement", () => {
+    useStreamStore.setState({
+      lastEventAt: 0,
+      lastGlobalSnapshotAt: 0,
+      lastProjectSnapshotAt: {},
+      activeRuns: {},
+      runStartedAtById: {},
+      runEndedAtById: {},
+      elicitationSeenAtById: {},
+      runPhaseByRun: {},
+      deltasByRun: {},
+      tracesByRun: {},
+      stepCountByRun: {},
+      seenStepKeysByRun: {},
+      recentCompletedTraceRunIds: [],
+      pendingElicitations: [],
+      resolvedElicitationIds: {},
+      phasesByTask: {},
+      endedRunsByTask: {},
+      settledRunsByTask: {},
+    });
+
+    const mkRun = (id: string, projectId: string, taskId: string) => ({
+      id,
+      root: `/repo-${projectId}`,
+      taskId,
+      projectId,
+      action: "turn" as const,
+      harness: "agy" as const,
+      model: "gemini-4-carbon",
+      status: "running" as const,
+      startedAt: 900,
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      waitingElicitationCount: 0,
+    });
+
+    const store = useStreamStore.getState();
+    store.handleRunStarted(mkRun("run-p1", "proj-1", "task-1"), 900);
+    store.handleRunDelta("run-p1", "text", "即将结算的回复文本", 950);
+    store.handleRunTrace(
+      "run-p1",
+      { seq: 1, ts: 940, type: "thinking", turnIndex: 1, text: "thinking step" },
+      940,
+    );
+
+    // Project snapshot at T=1100 observes run-p1 absent (server flipped status before emitting run.ended).
+    store.syncSnapshot({ runs: [], elicitations: [], snapshotAt: 1100, scopeProjectId: "proj-1" });
+    const bridgedState = useStreamStore.getState();
+    expect(bridgedState.activeRuns["run-p1"]).toBeUndefined();
+    // P2-3: presentation delta & trace are bridged into settledRunsByTask instead of being erased.
+    const taskKey = "proj-1::task-1";
+    expect(bridgedState.settledRunsByTask[taskKey]?.[0]?.delta?.text).toBe("即将结算的回复文本");
+    expect(bridgedState.tracesByRun["run-p1"]?.length).toBe(1);
+
+    // P2-2: slower global snapshot started earlier at T=1000 still listing run-p1 MUST NOT resurrect it!
+    store.syncSnapshot({
+      runs: [mkRun("run-p1", "proj-1", "task-1"), mkRun("run-p2", "proj-2", "task-2")],
+      elicitations: [],
+      snapshotAt: 1000,
+    });
+    const afterStaleGlobal = useStreamStore.getState();
+    expect(afterStaleGlobal.activeRuns["run-p1"]).toBeUndefined();
+    expect(afterStaleGlobal.activeRuns["run-p2"]?.id).toBe("run-p2");
+
+    // Subsequent run.ended preserves bridged delta and updates status cleanly.
+    store.handleRunEnded("run-p1", 1150, { projectId: "proj-1", taskId: "task-1", status: "succeeded" });
+    const afterEnded = useStreamStore.getState();
+    expect(afterEnded.settledRunsByTask[taskKey]?.[0]?.delta?.text).toBe("即将结算的回复文本");
+    expect(afterEnded.settledRunsByTask[taskKey]?.[0]?.run.status).toBe("succeeded");
   });
 });

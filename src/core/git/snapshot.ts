@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import type { BaselineSnapshot, ChangedFile } from "../types.ts";
 import { EXCLUDE_PATHSPECS, GIT_TIMEOUT_MS, execGit, parsePorcelainZ, resolveGitToplevel, revParseCommit, type ExecResult } from "./commands.ts";
@@ -290,8 +291,14 @@ export async function computeCommitContentTreeFingerprint(
 }
 
 /** Captures a content-tree snapshot together with parsed porcelain status entries (avoids duplicate `git status`). */
-export async function observeGitSnapshotWithEntries(root: string): Promise<GitSnapshotWithEntries | null> {
+export async function observeGitSnapshotWithEntries(
+  root: string,
+  opts: { bypassCoalesce?: boolean } = {},
+): Promise<GitSnapshotWithEntries | null> {
   const base = canonicalRoot(root);
+  if (opts.bypassCoalesce) {
+    return computeGitSnapshotUncached(base);
+  }
   const existing = inFlightSnapshots.get(base);
   if (existing) return existing;
   const promise = computeGitSnapshotUncached(base).finally(() => {
@@ -303,9 +310,12 @@ export async function observeGitSnapshotWithEntries(root: string): Promise<GitSn
   return promise;
 }
 
-/** Captures a fast, deterministic content-tree workspace snapshot excluding .mangosteen/ metadata (with in-flight coalescing). */
-export async function observeGitSnapshot(root: string): Promise<BaselineSnapshot | null> {
-  const observed = await observeGitSnapshotWithEntries(root);
+/** Captures a fast, deterministic content-tree workspace snapshot excluding .mangosteen/ metadata (with optional in-flight coalescing). */
+export async function observeGitSnapshot(
+  root: string,
+  opts: { bypassCoalesce?: boolean } = {},
+): Promise<BaselineSnapshot | null> {
+  const observed = await observeGitSnapshotWithEntries(root, opts);
   return observed ? observed.snapshot : null;
 }
 
@@ -419,20 +429,45 @@ export async function computeSelectedFilesContentTreeFingerprint(
 /**
  * Captures an in-memory Git tree OID for a worktree including uncommitted & untracked edits
  * (excluding .mangosteen, .omp/mangosteen, and node_modules) without mutating the real index or files.
+ * When `opts.strict` is true (e.g. durable rewind backup), fails closed if any dirty path cannot be staged.
  */
-export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD"): Promise<string> {
+export async function captureWorkingTreeTreeOid(
+  wtDir: string,
+  headRef = "HEAD",
+  opts: { strict?: boolean } = {},
+): Promise<string> {
   const wt = canonicalRoot(wtDir);
+  const strict = opts.strict === true;
   const [statusRes, headOid, gitRoot] = await Promise.all([
     execGit(wt, ["status", "--porcelain=v1", "-z", "-uall", "--", ".", ...EXCLUDE_PATHSPECS]),
     revParseCommit(wt, headRef),
     resolveGitToplevel(wt),
   ]);
+  if (strict && statusRes.code !== 0) {
+    throw new MangosteenError("execution_failed", "无法读取工作区状态，已中止快照以防数据丢失");
+  }
   const entries = statusRes.code === 0 ? parsePorcelainZ(statusRes.stdout) : [];
   const dirtyPaths: string[] = [];
   for (const entry of entries) {
     if (!entry.path || entry.path === "node_modules" || entry.path.startsWith("node_modules/")) continue;
+    if (
+      entry.path === ".mangosteen" ||
+      entry.path.startsWith(".mangosteen/") ||
+      entry.path === ".omp/mangosteen" ||
+      entry.path.startsWith(".omp/mangosteen/")
+    ) {
+      continue;
+    }
     dirtyPaths.push(entry.path);
-    if (entry.origPath && entry.origPath !== "node_modules" && !entry.origPath.startsWith("node_modules/")) {
+    if (
+      entry.origPath &&
+      entry.origPath !== "node_modules" &&
+      !entry.origPath.startsWith("node_modules/") &&
+      entry.origPath !== ".mangosteen" &&
+      !entry.origPath.startsWith(".mangosteen/") &&
+      entry.origPath !== ".omp/mangosteen" &&
+      !entry.origPath.startsWith(".omp/mangosteen/")
+    ) {
       dirtyPaths.push(entry.origPath);
     }
   }
@@ -442,10 +477,14 @@ export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD")
   }
 
   const dirtyContentKey = buildDirtyPathsContentKey(gitRoot, uniquePaths);
-  const wipCacheKey = dirtyContentKey ? `${gitRoot}\0${headOid ?? headRef}\0${dirtyContentKey}` : null;
+  const wipCacheKey = !strict && dirtyContentKey ? `${gitRoot}\0${headOid ?? headRef}\0${dirtyContentKey}` : null;
   if (wipCacheKey) {
     const cachedCommit = wipCommitOidCache.get(wipCacheKey);
-    if (cachedCommit) return cachedCommit;
+    if (cachedCommit) {
+      const existsRes = await execGit(wt, ["cat-file", "-e", `${cachedCommit}^{commit}`]).catch(() => null);
+      if (existsRes?.code === 0) return cachedCommit;
+      wipCommitOidCache.delete(wipCacheKey);
+    }
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-git-idx-"));
@@ -454,11 +493,46 @@ export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD")
   try {
     const readRes = await execGit(gitRoot, ["read-tree", headOid ?? headRef], GIT_TIMEOUT_MS, undefined, env);
     if (readRes.code !== 0) {
+      if (strict) {
+        throw new MangosteenError("execution_failed", "初始化临时 Git 索引失败，已中止快照以防数据丢失");
+      }
       return headOid ?? headRef;
     }
     for (let i = 0; i < uniquePaths.length; i += 100) {
       const chunk = uniquePaths.slice(i, i + 100);
-      await execGit(gitRoot, ["add", "-A", "--", ...chunk], 30_000, undefined, env);
+      const addRes = await execGit(gitRoot, ["--literal-pathspecs", "add", "-A", "--", ...chunk], 30_000, undefined, env);
+      if (addRes.code !== 0) {
+        for (const p of chunk) {
+          const fullP = path.join(gitRoot, p);
+          let existsOnDisk = false;
+          try {
+            fs.lstatSync(fullP);
+            existsOnDisk = true;
+          } catch {
+            existsOnDisk = false;
+          }
+          if (existsOnDisk) {
+            const singleRes = await execGit(gitRoot, ["--literal-pathspecs", "add", "-A", "--", p], 30_000, undefined, env);
+            if (singleRes.code !== 0) {
+              const forceRes = await execGit(gitRoot, ["--literal-pathspecs", "add", "-f", "--", p], 30_000, undefined, env);
+              if (forceRes.code !== 0 && strict) {
+                throw new MangosteenError("execution_failed", `无法快照工作区文件 ${p}，已中止回退以防数据丢失`);
+              }
+            }
+          } else {
+            const rmRes = await execGit(
+              gitRoot,
+              ["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", p],
+              30_000,
+              undefined,
+              env,
+            );
+            if (rmRes.code !== 0 && strict) {
+              throw new MangosteenError("execution_failed", `无法快照已删除文件 ${p}，已中止回退以防数据丢失`);
+            }
+          }
+        }
+      }
     }
     const treeRes = await execGit(wt, ["write-tree"], GIT_TIMEOUT_MS, undefined, env);
     if (treeRes.code === 0) {
@@ -485,6 +559,9 @@ export async function captureWorkingTreeTreeOid(wtDir: string, headRef = "HEAD")
           }
         }
       }
+    }
+    if (strict) {
+      throw new MangosteenError("execution_failed", "生成工作区快照提交对象失败，已中止回退以防数据丢失");
     }
     return headOid ?? headRef;
   } finally {

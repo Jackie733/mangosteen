@@ -69,8 +69,10 @@ import {
 import {
   canonicalOrSelf,
   DEFAULT_IDLE_TIMEOUT_MS,
+  isProcessGroupAlive,
   killProcessGroup,
   makeTaskKey,
+  readProcessIdentity,
   resolveGitCommonDirs,
   terminateOrphanedProcessGroup,
   type ExecutorEventEmitter,
@@ -156,6 +158,7 @@ export class RunSupervisor {
   private readonly pipelineBusyTasks = new Map<string, Set<string>>();
   private readonly pipelinePhases = new Map<string, PipelinePhaseState>();
   private readonly pipelineAbortControllers = new Map<string, AbortController>();
+  private readonly taskIdleWaiters = new Map<string, Set<() => void>>();
   private readonly workerPool: ProtocolWorkerPool;
   private readonly workerByRunId = new Map<string, { workerId: string; detachListeners: () => void }>();
 
@@ -200,6 +203,7 @@ export class RunSupervisor {
 
   removePendingStart(taskKey: string): void {
     this.pendingRunStarts.delete(taskKey);
+    this.notifyTaskIdleWaitersIfIdle(taskKey);
   }
 
   isExclusiveOpActive(root: string, taskId: string): boolean {
@@ -227,6 +231,7 @@ export class RunSupervisor {
     } finally {
       this.exclusiveOps.delete(key);
       this.pendingRunStarts.delete(key);
+      this.notifyTaskIdleWaitersIfIdle(key);
     }
   }
 
@@ -246,6 +251,7 @@ export class RunSupervisor {
     if (set.size === 0) {
       this.pipelineBusyTasks.delete(taskKey);
     }
+    this.notifyTaskIdleWaitersIfIdle(taskKey);
   }
 
   setPipelinePhase(
@@ -323,10 +329,12 @@ export class RunSupervisor {
       this.activeRunByTask.delete(key);
     }
     this.runs.delete(runId);
+    if (key) {
+      this.notifyTaskIdleWaitersIfIdle(key);
+    }
   }
 
-  isTaskBusy(root: string, taskId: string): boolean {
-    const key = makeTaskKey(root, taskId);
+  private isTaskKeyBusy(key: string): boolean {
     const activeId = this.activeRunByTask.get(key);
     const active = activeId ? this.runs.get(activeId) : undefined;
     return Boolean(
@@ -335,6 +343,55 @@ export class RunSupervisor {
         this.pendingRunStarts.has(key) ||
         this.exclusiveOps.has(key),
     );
+  }
+
+  private notifyTaskIdleWaitersIfIdle(key: string): void {
+    if (this.isTaskKeyBusy(key)) return;
+    const waiters = this.taskIdleWaiters.get(key);
+    if (!waiters || waiters.size === 0) return;
+    this.taskIdleWaiters.delete(key);
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {
+        // Ignore waiter errors.
+      }
+    }
+  }
+
+  async waitForTaskSettled(root: string, taskId: string, timeoutMs = 5_000): Promise<boolean> {
+    const key = makeTaskKey(canonicalOrSelf(root), taskId);
+    if (!this.isTaskKeyBusy(key)) return true;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (idle: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const set = this.taskIdleWaiters.get(key);
+        if (set) {
+          set.delete(onWake);
+          if (set.size === 0) this.taskIdleWaiters.delete(key);
+        }
+        resolve(idle);
+      };
+      const onWake = () => done(true);
+      const timer = setTimeout(() => done(!this.isTaskKeyBusy(key)), Math.max(50, timeoutMs));
+      timer.unref?.();
+      let set = this.taskIdleWaiters.get(key);
+      if (!set) {
+        set = new Set<() => void>();
+        this.taskIdleWaiters.set(key, set);
+      }
+      set.add(onWake);
+      if (!this.isTaskKeyBusy(key)) {
+        done(true);
+      }
+    });
+  }
+
+  isTaskBusy(root: string, taskId: string): boolean {
+    return this.isTaskKeyBusy(makeTaskKey(root, taskId));
   }
 
   getActiveTaskIdsForRoot(root: string): Set<string> {
@@ -468,7 +525,12 @@ export class RunSupervisor {
     }
   }
 
-  async cancelTaskRun(root: string, taskId: string, runId?: string): Promise<boolean> {
+  async cancelTaskRun(
+    root: string,
+    taskId: string,
+    runId?: string,
+    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number },
+  ): Promise<boolean> {
     const base = canonicalRoot(root);
     const key = makeTaskKey(base, taskId);
     let cancelledAny = false;
@@ -479,11 +541,22 @@ export class RunSupervisor {
       cancelledAny = true;
     }
 
+    if (opts?.skipPostRunWorktree) {
+      for (const h of this.runs.values()) {
+        if (h.root === base && h.taskId === taskId) {
+          h.skipPostRunWorktree = true;
+        }
+      }
+    }
+
     const activeId = runId ?? this.activeRunByTask.get(key);
     if (activeId) {
       const handle = this.runs.get(activeId);
       if (handle && handle.status === "running") {
         handle.cancelled = true;
+        if (opts?.skipPostRunWorktree) {
+          handle.skipPostRunWorktree = true;
+        }
         this.deps.elicitationBroker.clearRun(activeId);
         try {
           handle.session?.cancel();
@@ -497,6 +570,9 @@ export class RunSupervisor {
         }
         cancelledAny = true;
       }
+    }
+    if (opts?.waitForSettleMs && opts.waitForSettleMs > 0) {
+      await this.waitForTaskSettled(base, taskId, opts.waitForSettleMs);
     }
     return cancelledAny;
   }
@@ -545,8 +621,11 @@ export class RunSupervisor {
             let recoveredAny = false;
             for (const run of state.runs) {
               if (run.status === "running" && (!run.hubPid || !isProcessAlive(run.hubPid))) {
-                if (run.childPid && isProcessAlive(run.childPid)) {
-                  terminateOrphanedProcessGroup(run.childPid);
+                if (run.childPid && (isProcessAlive(run.childPid) || isProcessGroupAlive(run.childPid))) {
+                  terminateOrphanedProcessGroup(run.childPid, {
+                    ...(run.childIdentity ? { identity: run.childIdentity } : {}),
+                    envMarker: { key: "MANGOSTEEN_RUN_ID", value: run.id },
+                  });
                 }
                 await upsertTaskRun(base, state.id, {
                   ...run,
@@ -666,12 +745,26 @@ export class RunSupervisor {
         })
       : null;
 
+    const taskMetaDir = taskDir(input.base, input.taskId);
+    const taskControlLockedPaths =
+      isPlan || wantsGeneralAutoSandbox
+        ? [
+            path.join(taskMetaDir, "task.json"),
+            path.join(taskMetaDir, "handoff.md"),
+            path.join(taskMetaDir, "runs"),
+            path.join(taskMetaDir, "checks"),
+            path.join(taskMetaDir, "attachments"),
+            path.join(taskMetaDir, "snapshots"),
+            path.join(taskMetaDir, "rewind-backups"),
+          ]
+        : [];
+
     const sandboxAllowedWriteRoots = wantsHubSandbox
       ? isPlan
-        ? [taskDir(input.base, input.taskId)]
+        ? [taskMetaDir]
         : []
       : wantsGeneralAutoSandbox
-        ? [input.codeRoot, taskDir(input.base, input.taskId)]
+        ? [input.codeRoot, taskMetaDir]
         : codingSandboxPaths
           ? codingSandboxPaths.allowedWriteRoots
           : [];
@@ -688,15 +781,21 @@ export class RunSupervisor {
         : codingSandboxPaths
           ? codingSandboxPaths.readOnlyRoots
           : [];
-    const sandboxLockedReadOnlyPaths = codingSandboxPaths ? codingSandboxPaths.lockedReadOnlyPaths : [];
+    const sandboxLockedReadOnlyPaths = Array.from(
+      new Set([
+        ...(codingSandboxPaths ? codingSandboxPaths.lockedReadOnlyPaths : []),
+        ...taskControlLockedPaths,
+      ]),
+    );
 
     const sandboxed = wantsHubSandbox
       ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
           readOnly: true,
-          // Only Plan mode may write into taskDir (to update plan.md); read-only review/summarize
-          // runs must not be able to mutate task.json, handoff.md, or run artifacts.
+          // Plan mode may write plan.md inside taskDir, while task.json and control/audit
+          // artifacts are unconditionally locked read-only so Plan cannot escalate into Auto.
           allowedWriteRoots: sandboxAllowedWriteRoots,
           readOnlyRoots: sandboxReadOnlyRoots,
+          lockedReadOnlyPaths: sandboxLockedReadOnlyPaths,
           harness: input.target.harness,
           purpose: "agent",
         })
@@ -705,6 +804,7 @@ export class RunSupervisor {
             readOnly: false,
             allowedWriteRoots: sandboxAllowedWriteRoots,
             readOnlyRoots: sandboxReadOnlyRoots,
+            lockedReadOnlyPaths: sandboxLockedReadOnlyPaths,
             harness: input.target.harness,
             purpose: "agent",
           })
@@ -916,6 +1016,10 @@ export class RunSupervisor {
       handle.child = child;
       if (typeof child.pid === "number" && child.pid > 0) {
         initialRunRecord.childPid = child.pid;
+        const identity = readProcessIdentity(child.pid);
+        if (identity) {
+          initialRunRecord.childIdentity = identity;
+        }
       }
 
       const checkReuseTracker =
@@ -943,9 +1047,11 @@ export class RunSupervisor {
         billingMode: input.billingMode,
         quotaPool: input.quotaPool,
         modelSpec: input.modelSpec,
+        onToolLifecycle: (ev) => {
+          checkReuseTracker?.observeEvent(ev);
+        },
         onEvent: (ev) => {
           handle.traceEvents.push(ev);
-          checkReuseTracker?.observeEvent(ev as Pick<RunTraceEvent, "type"> & Record<string, unknown>);
           this.deps.emit({ type: "run.trace", root: input.base, taskId: input.taskId, runId: input.runId, event: ev });
         },
       });
@@ -1238,9 +1344,10 @@ export class RunSupervisor {
         resolveReusableChecks: async (finalCodeTreeHash: string | null) =>
           checkReuseTracker ? checkReuseTracker.resolveReusableForHash(finalCodeTreeHash) : new Map(),
         commitStartMetadata: async () => {
-          if (initialRunRecord.childPid || input.consumeQueuedTurnId) {
+          if (initialRunRecord.childPid || initialRunRecord.childIdentity || input.consumeQueuedTurnId) {
             await finalizeRunStartCommit(input.base, input.taskId, input.runId, {
               childPid: initialRunRecord.childPid,
+              childIdentity: initialRunRecord.childIdentity,
               consumeQueuedTurnId: input.consumeQueuedTurnId,
             }).catch(() => {});
           }

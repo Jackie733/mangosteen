@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { buildSelfSpawnArgs, isCompiledBinary } from "../core/runtime_binary.ts";
@@ -123,6 +123,21 @@ export async function startDaemon(options: {
   throw new Error(`启动 Mangosteen Hub 后台守护进程超时，请检查日志: ${logFile}`);
 }
 
+function isLikelyMangosteenDaemonPid(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (process.platform === "win32") return false;
+  try {
+    const cmdline = execFileSync("ps", ["-o", "args=", "-p", String(pid)], {
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+    }).trim();
+    if (!cmdline) return false;
+    return /(?:\bmangosteen\b|\bmgs\b|src[\\/]cli[\\/]index\.ts).*serve\b|\bserve\b.*--hub\b/i.test(cmdline);
+  } catch {
+    return false;
+  }
+}
+
 export async function stopDaemon(): Promise<{ stopped: boolean; pid: number | null }> {
   const info = readDaemonInfo();
   if (!info) return { stopped: false, pid: null };
@@ -137,6 +152,14 @@ export async function stopDaemon(): Promise<{ stopped: boolean; pid: number | nu
     info.pid === process.ppid ||
     (Number.isSafeInteger(parentHubPid) && parentHubPid > 0 && info.pid === parentHubPid)
   ) {
+    return { stopped: false, pid: info.pid };
+  }
+
+  // Guard against PID reuse: only signal the recorded PID if it responds as our healthy Hub
+  // or its OS command line matches a Mangosteen Hub server invocation.
+  const verifiedHub = (await isDaemonHealthy(info)) || isLikelyMangosteenDaemonPid(info.pid);
+  if (!verifiedHub) {
+    removeDaemonInfo(info.pid);
     return { stopped: false, pid: info.pid };
   }
 

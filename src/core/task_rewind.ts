@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteJson, canonicalRoot, listDirSafe, readJsonStrict, resolveSafePath } from "./fs.ts";
 import { isGeneralWorkspace } from "./general_workspace.ts";
@@ -763,90 +764,159 @@ export async function undoTaskRewind(
   const backup = readJsonStrict<PersistedRewindBackup>(backupPath, 4 * 1024 * 1024);
 
   // Guard 1: Verify task revision BEFORE touching Git or task.json.
+  // Fail closed if `postRewindRevision` is missing (e.g. incomplete backup after a mid-rewind crash).
   const current = readTaskState(base, taskId);
   if (current.status === "closed") {
     throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再撤销回退");
   }
-  if (backup.postRewindRevision !== undefined && current.revision !== backup.postRewindRevision) {
+  if (backup.postRewindRevision === undefined || current.revision !== backup.postRewindRevision) {
     throw new MangosteenError(
       "revision_conflict",
       "回退之后任务已产生新的对话或变更，为避免覆盖最新记录已拒绝撤销该次历史回退",
     );
   }
 
-  // Guard 2: Verify worktree state has not been manually modified since the rewind.
-  if (backup.restoredCode) {
-    const liveFp = await inspectWorktreeStateFingerprint(base, taskId);
-    if (backup.postRewindCodeTreeHash !== undefined && liveFp.codeTreeHash !== backup.postRewindCodeTreeHash) {
+  const executeUndo = async (parentLeaseId?: string) => {
+    // Re-verify revision inside the worktree write lease before touching Git.
+    const lockedCurrent = readTaskState(base, taskId);
+    if (lockedCurrent.status === "closed") {
+      throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再撤销回退");
+    }
+    if (backup.postRewindRevision === undefined || lockedCurrent.revision !== backup.postRewindRevision) {
       throw new MangosteenError(
-        "conflict",
-        "回退之后工作区代码已被手动修改，为避免覆盖您的改动已阻止撤销回退",
+        "revision_conflict",
+        "回退之后任务已产生新的对话或变更，为避免覆盖最新记录已拒绝撤销该次历史回退",
       );
     }
-    if (backup.postRewindIndexTreeOid !== undefined && liveFp.indexTreeOid !== backup.postRewindIndexTreeOid) {
-      throw new MangosteenError(
-        "conflict",
-        "回退之后 Git 暂存区已被修改，为避免覆盖您的改动已阻止撤销回退",
-      );
-    }
-  }
 
-  // Guard 3: Verify plan.md has not been modified since the rewind.
-  if (backup.restoredPlan && backup.postRewindPlanHash !== undefined) {
-    const livePlan = readTaskPlanMarkdown(base, taskId);
-    const livePlanHash = livePlan !== null ? computeTaskPlanSha256(livePlan) : null;
-    if (livePlanHash !== backup.postRewindPlanHash) {
-      throw new MangosteenError(
-        "conflict",
-        "回退之后 plan.md 已被修改，为避免覆盖最新方案已阻止撤销回退",
-      );
-    }
-  }
-
-  let restoredCode = false;
-  let restoredPlan = false;
-  let nextDiffStats: TaskDiffStats =
-    readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats ?? {
-      additions: 0,
-      deletions: 0,
-      filesChanged: 0,
-    };
-
-  if (backup.restoredCode && backup.previousGitSnapshot) {
-    const gitRes = await restoreTaskWorktreeToCheckpoint(base, taskId, {
-      gitCommit: backup.previousGitSnapshot,
-      baseHead: backup.previousGitHead,
-      worktreeBaseHead: backup.previousState.worktree.baseHead,
-      indexTree: backup.previousIndexTree,
-    });
-    restoredCode = true;
-    nextDiffStats = gitRes.diffStats;
-  }
-
-  let planMarkdown: string | null | undefined = undefined;
-  if (backup.restoredPlan) {
-    if (backup.previousPlanHash === null) {
-      planMarkdown = null;
-      restoredPlan = true;
-    } else {
-      const snap = readTaskPlanSnapshot(base, taskId, backup.previousPlanHash);
-      if (snap !== null) {
-        planMarkdown = snap;
-        restoredPlan = true;
+    // Guard 2: Verify worktree state has not been manually modified since the rewind.
+    if (backup.restoredCode) {
+      const liveFp = await inspectWorktreeStateFingerprint(base, taskId, { parentLeaseId });
+      if (backup.postRewindCodeTreeHash === undefined || liveFp.codeTreeHash !== backup.postRewindCodeTreeHash) {
+        throw new MangosteenError(
+          "conflict",
+          "回退之后工作区代码已被手动修改，为避免覆盖您的改动已阻止撤销回退",
+        );
+      }
+      if (backup.postRewindIndexTreeOid === undefined || liveFp.indexTreeOid !== backup.postRewindIndexTreeOid) {
+        throw new MangosteenError(
+          "conflict",
+          "回退之后 Git 暂存区已被修改，为避免覆盖您的改动已阻止撤销回退",
+        );
       }
     }
-  }
 
-  const nextState = await mutateTask(base, taskId, backup.postRewindRevision ?? current.revision, (latest) => ({
-    state: {
-      ...backup.previousState,
-      // Keep providerSessions cleared so subsequent turns rebuild via fresh_handoff without stale CLI state.
-      providerSessions: {},
-      nextDispatchSeq: Math.max(latest.nextDispatchSeq ?? 0, backup.previousState.nextDispatchSeq ?? 0),
-    },
-    ...(planMarkdown !== undefined ? { planMarkdown } : {}),
-    diffStats: nextDiffStats,
-  }));
+    // Guard 3: Verify plan.md has not been modified since the rewind.
+    if (backup.restoredPlan) {
+      const livePlan = readTaskPlanMarkdown(base, taskId);
+      const livePlanHash = livePlan !== null ? computeTaskPlanSha256(livePlan) : null;
+      if (backup.postRewindPlanHash === undefined || livePlanHash !== backup.postRewindPlanHash) {
+        throw new MangosteenError(
+          "conflict",
+          "回退之后 plan.md 已被修改，为避免覆盖最新方案已阻止撤销回退",
+        );
+      }
+    }
+
+    let preUndoBackup: Awaited<ReturnType<typeof captureWorktreeDurableBackup>> | null = null;
+    if (backup.restoredCode && backup.previousGitSnapshot) {
+      preUndoBackup = await captureWorktreeDurableBackup(base, taskId, `${backupId}-pre-undo`, { parentLeaseId });
+    }
+
+    let restoredCode = false;
+    let restoredPlan = false;
+    let nextDiffStats: TaskDiffStats =
+      readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats ?? {
+        additions: 0,
+        deletions: 0,
+        filesChanged: 0,
+      };
+
+    if (backup.restoredCode && backup.previousGitSnapshot) {
+      const gitRes = await restoreTaskWorktreeToCheckpoint(base, taskId, {
+        gitCommit: backup.previousGitSnapshot,
+        baseHead: backup.previousGitHead,
+        worktreeBaseHead: backup.previousState.worktree.baseHead,
+        indexTree: backup.previousIndexTree,
+        parentLeaseId,
+      });
+      restoredCode = true;
+      nextDiffStats = gitRes.diffStats;
+    }
+
+    let planMarkdown: string | null | undefined = undefined;
+    if (backup.restoredPlan) {
+      if (backup.previousPlanHash === null) {
+        planMarkdown = null;
+        restoredPlan = true;
+      } else {
+        const snap = readTaskPlanSnapshot(base, taskId, backup.previousPlanHash);
+        if (snap !== null) {
+          planMarkdown = snap;
+          restoredPlan = true;
+        }
+      }
+    }
+
+    let nextState: TaskState;
+    let keepPreUndoRefs = false;
+    try {
+      nextState = await mutateTask(base, taskId, backup.postRewindRevision, (latest) => ({
+        state: {
+          ...backup.previousState,
+          // Keep providerSessions cleared so subsequent turns rebuild via fresh_handoff without stale CLI state.
+          providerSessions: {},
+          nextDispatchSeq: Math.max(latest.nextDispatchSeq ?? 0, backup.previousState.nextDispatchSeq ?? 0),
+        },
+        ...(planMarkdown !== undefined ? { planMarkdown } : {}),
+        diffStats: nextDiffStats,
+      }));
+    } catch (err) {
+      const committedOnDisk = err instanceof MangosteenError && err.details?.committed === true;
+      if (committedOnDisk) {
+        // task.json has already committed the undone state; do NOT roll back the restored Git tree
+        // (which would split task state from code), and retain pre-undo backup refs for manual recovery.
+        keepPreUndoRefs = true;
+      } else if (restoredCode && preUndoBackup) {
+        // Still holding the outer worktree write lease, so no intervening edits could have landed.
+        try {
+          await restoreTaskWorktreeToCheckpoint(base, taskId, {
+            gitCommit: preUndoBackup.snapshotCommit,
+            baseHead: preUndoBackup.head,
+            worktreeBaseHead: lockedCurrent.worktree.baseHead,
+            indexTree: preUndoBackup.indexTree,
+            parentLeaseId,
+          });
+        } catch {
+          // Compensation failed: retain pre-undo backup refs so the pre-undo state stays recoverable.
+          keepPreUndoRefs = true;
+        }
+      }
+      throw err;
+    } finally {
+      if (preUndoBackup && !keepPreUndoRefs) {
+        const preRefRoot =
+          lockedCurrent.worktree.path && fs.existsSync(lockedCurrent.worktree.path)
+            ? lockedCurrent.worktree.path
+            : base;
+        if (preUndoBackup.backupRefName) deleteWorktreeSnapshotRef(preRefRoot, preUndoBackup.backupRefName);
+        if (preUndoBackup.indexBackupRefName) deleteWorktreeSnapshotRef(preRefRoot, preUndoBackup.indexBackupRefName);
+      }
+    }
+
+    return { nextState, nextDiffStats, restoredCode, restoredPlan };
+  };
+
+  const wtPath =
+    backup.restoredCode && current.worktree.enabled && current.worktree.path && fs.existsSync(current.worktree.path)
+      ? canonicalRoot(current.worktree.path)
+      : null;
+
+  const { nextState, nextDiffStats, restoredCode, restoredPlan } = wtPath
+    ? await withCodeRootLock(wtPath, "write", { kind: "worktree:undo-rewind", taskId }, (lease) =>
+        executeUndo(lease.id),
+      )
+    : await executeUndo();
 
   const refRoot =
     backup.previousState.worktree.path && fs.existsSync(backup.previousState.worktree.path)

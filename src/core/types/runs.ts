@@ -405,6 +405,8 @@ export interface AgentRunRecord {
   nativeSessionId?: string;
   hubPid?: number;
   childPid?: number;
+  /** Spawn-time OS process start identity (`linux:<starttime>` or `lstart:...`) used to prevent PID-reuse kills. */
+  childIdentity?: string;
   status: "running" | "succeeded" | "failed" | "cancelled";
   startedAt: number;
   endedAt: number | null;

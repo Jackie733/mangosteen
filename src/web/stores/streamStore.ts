@@ -196,7 +196,14 @@ export function pipelinePhaseKey(projectId: string | null | undefined, taskId: s
 interface StreamStoreState {
   wsConnected: boolean;
   lastEventAt: number;
+  /** Latest applied HTTP snapshot timestamps to prevent out-of-order snapshots from resurrecting runs. */
+  lastGlobalSnapshotAt: number;
+  lastProjectSnapshotAt: Record<string, number>;
   activeRuns: Record<string, LiveRunInfo>;
+  /** Per-run lifecycle timestamps (same clock domain as `syncSnapshot.snapshotAt`) for linearizable resync. */
+  runStartedAtById: Record<string, number>;
+  runEndedAtById: Record<string, number>;
+  elicitationSeenAtById: Record<string, number>;
   runPhaseByRun: Record<string, RunPhaseInfo>;
   deltasByRun: Record<string, LiveDeltaState>;
   tracesByRun: Record<string, RunTraceEvent[]>;
@@ -309,10 +316,27 @@ function pruneTracesByRun(
   return { tracesByRun: pruneRecordByKeys(tracesByRun, keep), keep };
 }
 
+function trimTimestampMap(map: Record<string, number>, maxEntries: number): Record<string, number> {
+  const keys = Object.keys(map);
+  if (keys.length <= maxEntries) return map;
+  const sorted = keys.sort((a, b) => (map[a] ?? 0) - (map[b] ?? 0));
+  const dropCount = keys.length - maxEntries;
+  const next = { ...map };
+  for (let i = 0; i < dropCount; i++) {
+    delete next[sorted[i]!];
+  }
+  return next;
+}
+
 export const useStreamStore = create<StreamStoreState>((set) => ({
   wsConnected: false,
   lastEventAt: 0,
+  lastGlobalSnapshotAt: 0,
+  lastProjectSnapshotAt: {},
   activeRuns: {},
+  runStartedAtById: {},
+  runEndedAtById: {},
+  elicitationSeenAtById: {},
   runPhaseByRun: {},
   deltasByRun: {},
   tracesByRun: {},
@@ -329,45 +353,190 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
 
   syncSnapshot: ({ runs, elicitations, snapshotAt = Date.now(), scopeProjectId }) =>
     set((state) => {
-      // Timestamp guard: never let an older HTTP snapshot overwrite newer WS events.
-      if (snapshotAt < state.lastEventAt) return state;
+      // Snapshot monotonicity guard across global and per-project HTTP snapshots:
+      // an older snapshot must never overwrite or resurrect state reconciled by a newer snapshot.
+      if (scopeProjectId) {
+        const latestForScope = Math.max(
+          state.lastGlobalSnapshotAt,
+          state.lastProjectSnapshotAt[scopeProjectId] ?? 0,
+        );
+        if (snapshotAt < latestForScope) return state;
+      } else if (snapshotAt < state.lastGlobalSnapshotAt) {
+        return state;
+      }
+
+      const isProjectCoveredByNewerSnapshot = (projectId?: string | null): boolean =>
+        !scopeProjectId && Boolean(projectId) && (state.lastProjectSnapshotAt[projectId!] ?? 0) > snapshotAt;
+
+      const now = Date.now();
       let nextRuns = state.activeRuns;
+      let nextDeltas = state.deltasByRun;
+      let nextRunPhases = state.runPhaseByRun;
+      let nextTraces = state.tracesByRun;
+      let nextStepCounts = state.stepCountByRun;
+      let nextSeenSteps = state.seenStepKeysByRun;
+      let nextRunStartedAt = state.runStartedAtById;
+      let nextRunEndedAt = state.runEndedAtById;
+      let nextSettled = state.settledRunsByTask;
+      let nextRecentTraceIds = state.recentCompletedTraceRunIds;
+      let settledChanged = false;
+
       if (runs) {
-        if (scopeProjectId) {
-          const merged: Record<string, LiveRunInfo> = {};
-          for (const [id, existing] of Object.entries(state.activeRuns)) {
+        const merged: Record<string, LiveRunInfo> = {};
+        for (const [id, existing] of Object.entries(state.activeRuns)) {
+          if (scopeProjectId) {
             if (existing.projectId && existing.projectId !== scopeProjectId) {
               merged[id] = existing;
             }
+          } else if (isProjectCoveredByNewerSnapshot(existing.projectId)) {
+            merged[id] = existing;
           }
-          for (const r of runs) {
-            if (r.status === "running") {
-              merged[r.id] = r.projectId ? r : { ...r, projectId: scopeProjectId };
-            }
-          }
-          nextRuns = merged;
-        } else {
-          nextRuns = Object.fromEntries(runs.filter((r) => r.status === "running").map((r) => [r.id, r]));
         }
+        for (const r of runs) {
+          if (r.status !== "running") continue;
+          const normalized = scopeProjectId && !r.projectId ? { ...r, projectId: scopeProjectId } : r;
+          if (isProjectCoveredByNewerSnapshot(normalized.projectId)) continue;
+          const endedAt = state.runEndedAtById[r.id];
+          if (endedAt !== undefined && endedAt >= snapshotAt) continue;
+          merged[r.id] = normalized;
+        }
+        const removedRuns: LiveRunInfo[] = [];
+        for (const [id, existing] of Object.entries(state.activeRuns)) {
+          if (id in merged) continue;
+          if (scopeProjectId && existing.projectId && existing.projectId !== scopeProjectId) continue;
+          if (isProjectCoveredByNewerSnapshot(existing.projectId)) continue;
+          const startedAt = state.runStartedAtById[id];
+          if (startedAt !== undefined && startedAt >= snapshotAt) {
+            merged[id] = existing;
+          } else {
+            removedRuns.push(existing);
+          }
+        }
+
+        if (removedRuns.length > 0) {
+          nextRunEndedAt = { ...state.runEndedAtById };
+          nextSettled = removeExpiredSettled(state.settledRunsByTask, now).next;
+          const recentSet = [...state.recentCompletedTraceRunIds];
+          for (const removed of removedRuns) {
+            nextRunEndedAt[removed.id] = Math.max(nextRunEndedAt[removed.id] ?? 0, snapshotAt);
+            // Bridge runs absent from activeRuns into settledRunsByTask rather than erasing
+            // their visible delta/trace before run.ended and persisted detail arrive.
+            if (removed.taskId && removed.action !== "summarize") {
+              const key = pipelinePhaseKey(removed.projectId ?? null, removed.taskId);
+              const prevDelta = state.deltasByRun[removed.id];
+              const prevSnaps = nextSettled[key] ?? [];
+              const existingSnap = prevSnaps.find((s) => s.run.id === removed.id);
+              const snapshot: SettledRunSnapshot = existingSnap ?? {
+                run: { ...removed, status: "succeeded", endedAt: snapshotAt },
+                ...(prevDelta ? { delta: prevDelta } : {}),
+                endedAt: snapshotAt,
+                settledLocalAt: now,
+              };
+              if (!existingSnap) {
+                nextSettled = {
+                  ...nextSettled,
+                  [key]: [...prevSnaps.filter((s) => s.run.id !== removed.id).slice(-3), snapshot],
+                };
+                settledChanged = true;
+              }
+            }
+            const idx = recentSet.indexOf(removed.id);
+            if (idx >= 0) recentSet.splice(idx, 1);
+            recentSet.push(removed.id);
+          }
+          nextRunEndedAt = trimTimestampMap(nextRunEndedAt, 200);
+          nextRecentTraceIds = recentSet.slice(-MAX_RETAINED_COMPLETED_TRACES);
+          if (settledChanged) {
+            scheduleSettledExpirySweep(nextSettled);
+          }
+        }
+
+        nextRuns = merged;
+        const activeKeys = new Set(Object.keys(nextRuns));
+        nextDeltas = pruneRecordByKeys(state.deltasByRun, activeKeys);
+        nextRunPhases = pruneRecordByKeys(state.runPhaseByRun, activeKeys);
+        nextRunStartedAt = pruneRecordByKeys(state.runStartedAtById, activeKeys);
+        const pruned = pruneTracesByRun(
+          state.tracesByRun,
+          nextRuns,
+          nextSettled,
+          nextRecentTraceIds,
+        );
+        nextTraces = pruned.tracesByRun;
+        nextStepCounts = pruneRecordByKeys(state.stepCountByRun, pruned.keep);
+        nextSeenSteps = pruneRecordByKeys(state.seenStepKeysByRun, pruned.keep);
       }
+
       let nextElicitations = state.pendingElicitations;
+      let nextElicitationSeenAt = state.elicitationSeenAtById;
       if (elicitations) {
         const incoming = elicitations
           .filter((e) => !(e.elicitationId in state.resolvedElicitationIds))
           .map((e) => (scopeProjectId && !e.projectId ? { ...e, projectId: scopeProjectId } : e));
-        if (scopeProjectId) {
-          const preserved = state.pendingElicitations.filter(
-            (e) => e.projectId && e.projectId !== scopeProjectId && !(e.elicitationId in state.resolvedElicitationIds),
-          );
-          const seen = new Set(preserved.map((e) => e.elicitationId));
-          nextElicitations = [...preserved, ...incoming.filter((e) => !seen.has(e.elicitationId))];
-        } else {
-          nextElicitations = incoming;
+        const seen = new Set<string>();
+        const mergedList: PendingElicitationItem[] = [];
+        const pushUnique = (item: PendingElicitationItem) => {
+          if (seen.has(item.elicitationId)) return;
+          seen.add(item.elicitationId);
+          mergedList.push(item);
+        };
+        for (const e of state.pendingElicitations) {
+          if (e.elicitationId in state.resolvedElicitationIds) continue;
+          if (scopeProjectId) {
+            if (e.projectId && e.projectId !== scopeProjectId) {
+              pushUnique(e);
+            }
+          } else if (isProjectCoveredByNewerSnapshot(e.projectId)) {
+            pushUnique(e);
+          }
         }
+        for (const e of incoming) {
+          if (isProjectCoveredByNewerSnapshot(e.projectId)) continue;
+          pushUnique(e);
+        }
+        for (const e of state.pendingElicitations) {
+          if (seen.has(e.elicitationId)) continue;
+          if (e.elicitationId in state.resolvedElicitationIds) continue;
+          if (scopeProjectId && e.projectId && e.projectId !== scopeProjectId) continue;
+          if (isProjectCoveredByNewerSnapshot(e.projectId)) continue;
+          const seenAt = state.elicitationSeenAtById[e.elicitationId];
+          if (seenAt !== undefined && seenAt >= snapshotAt) {
+            pushUnique(e);
+          }
+        }
+        nextElicitations = mergedList;
+        nextElicitationSeenAt = pruneRecordByKeys(state.elicitationSeenAtById, seen);
       }
+
+      const nextLastGlobalSnapshotAt = scopeProjectId
+        ? state.lastGlobalSnapshotAt
+        : Math.max(state.lastGlobalSnapshotAt, snapshotAt);
+      const nextLastProjectSnapshotAt = scopeProjectId
+        ? {
+            ...state.lastProjectSnapshotAt,
+            [scopeProjectId]: Math.max(state.lastProjectSnapshotAt[scopeProjectId] ?? 0, snapshotAt),
+          }
+        : state.lastProjectSnapshotAt;
+
       return {
+        lastGlobalSnapshotAt: nextLastGlobalSnapshotAt,
+        lastProjectSnapshotAt: nextLastProjectSnapshotAt,
         activeRuns: nextRuns,
-        ...(elicitations ? { pendingElicitations: nextElicitations } : {}),
+        runStartedAtById: nextRunStartedAt,
+        runEndedAtById: nextRunEndedAt,
+        runPhaseByRun: nextRunPhases,
+        deltasByRun: nextDeltas,
+        tracesByRun: nextTraces,
+        stepCountByRun: nextStepCounts,
+        seenStepKeysByRun: nextSeenSteps,
+        recentCompletedTraceRunIds: nextRecentTraceIds,
+        settledRunsByTask: nextSettled,
+        ...(elicitations
+          ? {
+              pendingElicitations: nextElicitations,
+              elicitationSeenAtById: nextElicitationSeenAt,
+            }
+          : {}),
       };
     }),
 
@@ -396,9 +565,13 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       }
       const nextRunPhases = { ...state.runPhaseByRun };
       delete nextRunPhases[run.id];
+      const nextRunEndedAt = { ...state.runEndedAtById };
+      delete nextRunEndedAt[run.id];
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: { ...state.activeRuns, [run.id]: run },
+        runStartedAtById: { ...state.runStartedAtById, [run.id]: at },
+        runEndedAtById: nextRunEndedAt,
         runPhaseByRun: nextRunPhases,
         deltasByRun: {
           ...state.deltasByRun,
@@ -421,17 +594,20 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     }),
 
   handleRunPhase: (runId, phase, workerMode, at) =>
-    set((state) => ({
-      lastEventAt: Math.max(state.lastEventAt, at),
-      runPhaseByRun: {
-        ...state.runPhaseByRun,
-        [runId]: {
-          phase,
-          ...(workerMode ? { workerMode } : {}),
-          at,
+    set((state) => {
+      if (!(runId in state.activeRuns) && runId in state.runEndedAtById) return state;
+      return {
+        lastEventAt: Math.max(state.lastEventAt, at),
+        runPhaseByRun: {
+          ...state.runPhaseByRun,
+          [runId]: {
+            phase,
+            ...(workerMode ? { workerMode } : {}),
+            at,
+          },
         },
-      },
-    })),
+      };
+    }),
 
   handleRunEnded: (runId, at, meta) =>
     set((state) => {
@@ -440,6 +616,9 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const prevDelta = state.deltasByRun[runId];
       const nextRuns = { ...state.activeRuns };
       delete nextRuns[runId];
+      const nextRunStartedAt = { ...state.runStartedAtById };
+      delete nextRunStartedAt[runId];
+      const nextRunEndedAt = trimTimestampMap({ ...state.runEndedAtById, [runId]: at }, 200);
       const nextRunPhases = { ...state.runPhaseByRun };
       delete nextRunPhases[runId];
       const nextDeltas = { ...state.deltasByRun };
@@ -455,19 +634,32 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           nextEnded = { ...state.endedRunsByTask, [key]: [...prev.slice(-7), { runId, at }] };
         }
         // Skip settled snapshots for one-shot summarize runs and ephemeral handshake/session retries
-        // that never persist a conversation message.
-        if (prevRun && prevRun.action !== "summarize" && !meta?.ephemeral) {
-          const prevSnaps = nextSettled[key] ?? [];
-          const snapshot: SettledRunSnapshot = {
-            run: { ...prevRun, status: meta?.status ?? "succeeded", endedAt: at },
-            ...(prevDelta ? { delta: prevDelta } : {}),
-            endedAt: at,
-            settledLocalAt: now,
-          };
-          nextSettled = {
-            ...nextSettled,
-            [key]: [...prevSnaps.filter((s) => s.run.id !== runId).slice(-3), snapshot],
-          };
+        // that never persist a conversation message. If syncSnapshot bridged this run early while
+        // the server was still finalizing, preserve or evict that bridged snapshot cleanly.
+        const prevSnaps = nextSettled[key] ?? [];
+        const bridgedSnap = prevSnaps.find((s) => s.run.id === runId);
+        if (meta?.ephemeral) {
+          if (bridgedSnap) {
+            const remaining = prevSnaps.filter((s) => s.run.id !== runId);
+            nextSettled = { ...nextSettled };
+            if (remaining.length > 0) nextSettled[key] = remaining;
+            else delete nextSettled[key];
+          }
+        } else {
+          const sourceRun = prevRun ?? bridgedSnap?.run;
+          const sourceDelta = prevDelta ?? bridgedSnap?.delta;
+          if (sourceRun && sourceRun.action !== "summarize") {
+            const snapshot: SettledRunSnapshot = {
+              run: { ...sourceRun, status: meta?.status ?? "succeeded", endedAt: at },
+              ...(sourceDelta ? { delta: sourceDelta } : {}),
+              endedAt: at,
+              settledLocalAt: now,
+            };
+            nextSettled = {
+              ...nextSettled,
+              [key]: [...prevSnaps.filter((s) => s.run.id !== runId).slice(-3), snapshot],
+            };
+          }
         }
       }
       scheduleSettledExpirySweep(nextSettled);
@@ -479,6 +671,8 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: nextRuns,
+        runStartedAtById: nextRunStartedAt,
+        runEndedAtById: nextRunEndedAt,
         runPhaseByRun: nextRunPhases,
         deltasByRun: nextDeltas,
         tracesByRun: pruned.tracesByRun,
@@ -580,6 +774,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
 
   handleRunDelta: (runId, kind, text, at) =>
     set((state) => {
+      if (!(runId in state.activeRuns) && runId in state.runEndedAtById) return state;
       const prev = state.deltasByRun[runId] ?? {
         thinking: "",
         text: "",
@@ -633,6 +828,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
 
   handleRunTrace: (runId, event, at) =>
     set((state) => {
+      if (!(runId in state.activeRuns) && runId in state.runEndedAtById) return state;
       const prev = state.tracesByRun[runId] ?? [];
       if (prev.length > 0 && prev[prev.length - 1]!.seq >= event.seq) {
         return state;
@@ -771,6 +967,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         resolvedElicitationIds: nextResolved,
+        elicitationSeenAtById: { ...state.elicitationSeenAtById, [item.elicitationId]: at },
         pendingElicitations: [
           ...state.pendingElicitations.filter((e) => e.elicitationId !== item.elicitationId),
           item,
@@ -790,9 +987,12 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           }
         }
       }
+      const nextSeen = { ...state.elicitationSeenAtById };
+      delete nextSeen[elicitationId];
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         resolvedElicitationIds: nextResolved,
+        elicitationSeenAtById: nextSeen,
         pendingElicitations: state.pendingElicitations.filter((e) => e.elicitationId !== elicitationId),
       };
     }),

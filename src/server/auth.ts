@@ -20,7 +20,9 @@ export const SESSION_COOKIE = "mgs_session";
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_LOGIN_FAILURES = 5;
 const LOGIN_LOCKOUT_MS = 60_000;
+const MAX_LOGIN_FAILURE_ENTRIES = 4096;
 const AUTH_FILE_MAX_BYTES = 16 * 1024;
+const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
 
 interface AuthFile {
   schemaVersion: 1;
@@ -133,31 +135,95 @@ function verifyTokenWithSecret(token: string, secretHex: string): boolean {
   if (parts.length !== 3 || parts[0] !== "v1") return false;
   const expiry = Number(parts[1]);
   if (!Number.isSafeInteger(expiry) || expiry <= Date.now()) return false;
-  const expected = signPayload(`v1.${parts[1]}`, secretHex);
   const actual = parts[2]!;
+  if (!HEX_SHA256_RE.test(actual)) return false;
+  const expected = signPayload(`v1.${parts[1]}`, secretHex);
   if (actual.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(actual, "hex"), Buffer.from(expected, "hex"));
+  const actualBuf = Buffer.from(actual, "hex");
+  const expectedBuf = Buffer.from(expected, "hex");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(actualBuf, expectedBuf);
 }
 
-/** Cached-secret verifier; reloads once on mismatch so a recreated auth.json is honored. */
-export function createSessionVerifier(hubDir: string = resolveHubDir()): (req: Request) => boolean {
-  let cached = readAuthFile(hubDir);
-  const verifyToken = (token: string): boolean => {
-    if (cached && verifyTokenWithSecret(token, cached.sessionSecret)) return true;
-    const fresh = readAuthFile(hubDir);
-    if (fresh && fresh.sessionSecret !== cached?.sessionSecret) {
-      cached = fresh;
-      return verifyTokenWithSecret(token, fresh.sessionSecret);
+function readAuthFileStatSig(hubDir: string): string | null {
+  const file = authFilePath(hubDir);
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile()) return null;
+    return `${st.dev}:${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch {
+    return null;
+  }
+}
+
+const HUB_SESSION_TOKEN_SHAPE_RE = /^v1\.\d+\.[0-9a-f]{64}$/i;
+
+/**
+ * Returns a stat-checked predicate identifying whether an HTTP `Authorization` header carries
+ * a Mangosteen Hub credential (session token or Hub password). Used by the remote preview proxy
+ * so Hub credentials are never leaked to preview servers while upstream app auth (e.g. Basic or
+ * app-specific Bearer tokens) continues to work.
+ */
+export function createHubAuthorizationMatcher(
+  hubDir: string = resolveHubDir(),
+): (authorizationHeader: string | null) => boolean {
+  let cachedSig = readAuthFileStatSig(hubDir);
+  let cached = cachedSig ? readAuthFile(hubDir) : null;
+  const getActiveAuth = (): AuthFile | null => {
+    const sig = readAuthFileStatSig(hubDir);
+    if (sig !== cachedSig) {
+      cachedSig = sig;
+      cached = sig ? readAuthFile(hubDir) : null;
     }
-    return false;
+    return cached;
   };
-  return (req) => {
+  return (authorizationHeader) => {
+    if (!authorizationHeader) return false;
+    if (!authorizationHeader.toLowerCase().startsWith("bearer ")) return false;
+    const bearer = authorizationHeader.slice(7).trim();
+    if (!bearer) return false;
+    // Strip anything matching the Hub session token format (even if expired) so Hub tokens never leak.
+    if (HUB_SESSION_TOKEN_SHAPE_RE.test(bearer)) return true;
+    const active = getActiveAuth();
+    if (!active) return false;
+    if (verifyTokenWithSecret(bearer, active.sessionSecret)) return true;
+    return verifyPasswordHash(bearer, active.passwordHash);
+  };
+}
+
+/** Stat-checked secret verifier; honors auth.json rotation/deletion and enforces login lockout on Bearer passwords. */
+export function createSessionVerifier(
+  hubDir: string = resolveHubDir(),
+): (req: Request, remoteAddress?: string | null) => boolean {
+  let cachedSig = readAuthFileStatSig(hubDir);
+  let cached = cachedSig ? readAuthFile(hubDir) : null;
+  const getActiveAuth = (): AuthFile | null => {
+    const sig = readAuthFileStatSig(hubDir);
+    if (sig !== cachedSig) {
+      cachedSig = sig;
+      cached = sig ? readAuthFile(hubDir) : null;
+    }
+    return cached;
+  };
+  const verifyToken = (token: string): boolean => {
+    const active = getActiveAuth();
+    return Boolean(active && verifyTokenWithSecret(token, active.sessionSecret));
+  };
+  return (req, remoteAddress) => {
     const cookie = parseCookieValue(req.headers.get("cookie"), SESSION_COOKIE);
     if (cookie && verifyToken(cookie)) return true;
     const authorization = req.headers.get("authorization");
     if (authorization?.toLowerCase().startsWith("bearer ")) {
       const bearer = authorization.slice(7).trim();
-      if (bearer && (verifyToken(bearer) || verifyLoginPassword(bearer, hubDir))) return true;
+      if (!bearer) return false;
+      if (verifyToken(bearer)) return true;
+      if (loginLockRemainingMs(remoteAddress) > 0) return false;
+      const active = getActiveAuth();
+      if (active && verifyPasswordHash(bearer, active.passwordHash)) {
+        clearLoginFailures(remoteAddress);
+        return true;
+      }
+      recordLoginFailure(remoteAddress);
     }
     return false;
   };
@@ -248,13 +314,20 @@ export function isCrossOriginRequest(req: Request, allowedOrigins: readonly stri
   return site === "cross-site" || site === "same-site";
 }
 
-const loginFailures = new Map<string, { count: number; lockedUntil: number }>();
+const loginFailures = new Map<string, { count: number; lockedUntil: number; lastFailureAt: number }>();
 
 export function loginLockRemainingMs(remoteAddress: string | null | undefined): number {
   const key = remoteAddress ?? "unknown";
   const entry = loginFailures.get(key);
   if (!entry) return 0;
-  const remaining = entry.lockedUntil - Date.now();
+  const now = Date.now();
+  if (entry.lockedUntil <= 0) {
+    if (now - entry.lastFailureAt > LOGIN_LOCKOUT_MS) {
+      loginFailures.delete(key);
+    }
+    return 0;
+  }
+  const remaining = entry.lockedUntil - now;
   if (remaining <= 0) {
     loginFailures.delete(key);
     return 0;
@@ -264,10 +337,29 @@ export function loginLockRemainingMs(remoteAddress: string | null | undefined): 
 
 export function recordLoginFailure(remoteAddress: string | null | undefined): void {
   const key = remoteAddress ?? "unknown";
-  const entry = loginFailures.get(key) ?? { count: 0, lockedUntil: 0 };
+  const now = Date.now();
+  const prev = loginFailures.get(key);
+  const entry =
+    prev && now - prev.lastFailureAt <= LOGIN_LOCKOUT_MS
+      ? prev
+      : { count: 0, lockedUntil: 0, lastFailureAt: now };
   entry.count += 1;
-  if (entry.count >= MAX_LOGIN_FAILURES) entry.lockedUntil = Date.now() + LOGIN_LOCKOUT_MS;
+  entry.lastFailureAt = now;
+  if (entry.count >= MAX_LOGIN_FAILURES) entry.lockedUntil = now + LOGIN_LOCKOUT_MS;
+  loginFailures.delete(key);
   loginFailures.set(key, entry);
+  if (loginFailures.size > MAX_LOGIN_FAILURE_ENTRIES) {
+    for (const [k, v] of loginFailures) {
+      if (loginFailures.size <= MAX_LOGIN_FAILURE_ENTRIES) break;
+      if (v.lockedUntil <= now && now - v.lastFailureAt > LOGIN_LOCKOUT_MS) {
+        loginFailures.delete(k);
+      }
+    }
+    if (loginFailures.size > MAX_LOGIN_FAILURE_ENTRIES) {
+      const oldestKey = loginFailures.keys().next().value;
+      if (oldestKey !== undefined) loginFailures.delete(oldestKey);
+    }
+  }
 }
 
 export function clearLoginFailures(remoteAddress: string | null | undefined): void {

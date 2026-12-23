@@ -602,7 +602,10 @@ export async function handleTaskRoutes(
         );
       }
     }
-    await ctx.executor.cancelTaskRun(base, taskId);
+    await ctx.executor.cancelTaskRun(base, taskId, undefined, {
+      skipPostRunWorktree: body.discardWorktree === true,
+      waitForSettleMs: 5_000,
+    });
     ctx.executor.evictTaskWorkers(base, taskId, "task_close");
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     const cleanup = await cleanupTaskWorktree(base, taskId, {
@@ -634,7 +637,10 @@ export async function handleTaskRoutes(
 
   if (method === "DELETE" && sub === "") {
     const force = url.searchParams.get("force") === "1";
-    await ctx.executor.cancelTaskRun(base, taskId);
+    await ctx.executor.cancelTaskRun(base, taskId, undefined, {
+      skipPostRunWorktree: force,
+      waitForSettleMs: 5_000,
+    });
     ctx.executor.evictTaskWorkers(base, taskId, "task_delete");
     ctx.previewManager.stopPreview(base, taskId, "cleanup");
     ctx.terminalManager?.closeByTask(base, taskId);

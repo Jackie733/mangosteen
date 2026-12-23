@@ -66,12 +66,28 @@ export function normalizeAttachmentName(raw: string): string {
   const suffix = ext ? `.${ext}` : "";
   let base = suffix ? name.slice(0, name.length - suffix.length) : name;
   if (!base) base = "attachment";
-  const maxBaseChars = Math.max(1, MAX_ATTACHMENT_NAME_CHARS - suffix.length);
-  const chars = Array.from(base);
-  if (chars.length > maxBaseChars) {
-    base = chars.slice(0, maxBaseChars).join("").trim() || "attachment";
+  // Match `validateAttachmentMeta` / `isSafeText` UTF-8 byte ceiling (not just UTF-16/codepoint length)
+  // so multi-byte CJK filenames never survive normalization only to crash task persistence.
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const maxBaseBytes = Math.max(1, MAX_ATTACHMENT_NAME_CHARS - suffixBytes);
+  if (Buffer.byteLength(base, "utf8") > maxBaseBytes) {
+    let usedBytes = 0;
+    let truncated = "";
+    for (const ch of base) {
+      const chBytes = Buffer.byteLength(ch, "utf8");
+      if (usedBytes + chBytes > maxBaseBytes) break;
+      truncated += ch;
+      usedBytes += chBytes;
+    }
+    base = truncated.trim() || "attachment";
   }
-  return `${base}${suffix}`;
+  const candidate = `${base}${suffix}`;
+  if (Buffer.byteLength(candidate, "utf8") > MAX_ATTACHMENT_NAME_CHARS) {
+    const safeSuffix = suffixBytes < MAX_ATTACHMENT_NAME_CHARS ? suffix : "";
+    const fallbackBudget = Math.max(1, MAX_ATTACHMENT_NAME_CHARS - Buffer.byteLength(safeSuffix, "utf8"));
+    return `${"attachment".slice(0, fallbackBudget)}${safeSuffix}`;
+  }
+  return candidate;
 }
 
 /** 通过文件魔数校验常见位图格式，拒绝伪装扩展名的损坏或非法文件。 */

@@ -98,15 +98,25 @@ function resolveMaxConcurrentChecks(): number {
 let activeCheckSlots = 0;
 const pendingCheckWaiters: Array<() => void> = [];
 
+function wakeNextCheckWaiter(): void {
+  if (activeCheckSlots >= resolveMaxConcurrentChecks()) return;
+  const next = pendingCheckWaiters.shift();
+  if (next) next();
+}
+
 async function withGlobalCheckSlot<T>(
   onWait: (() => void) | undefined,
   fn: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T | null> {
   if (signal?.aborted) return null;
-  const limit = resolveMaxConcurrentChecks();
-  if (activeCheckSlots >= limit) {
-    onWait?.();
+  let notifiedWait = false;
+  let requeueFront = false;
+  while (activeCheckSlots >= resolveMaxConcurrentChecks()) {
+    if (!notifiedWait) {
+      notifiedWait = true;
+      onWait?.();
+    }
     const acquired = await new Promise<boolean>((resolve) => {
       let settled = false;
       const wake = () => {
@@ -122,18 +132,28 @@ async function withGlobalCheckSlot<T>(
         if (idx >= 0) pendingCheckWaiters.splice(idx, 1);
         resolve(false);
       };
-      pendingCheckWaiters.push(wake);
+      if (requeueFront) {
+        pendingCheckWaiters.unshift(wake);
+      } else {
+        pendingCheckWaiters.push(wake);
+      }
       signal?.addEventListener("abort", onAbort, { once: true });
     });
-    if (!acquired || signal?.aborted) return null;
+    if (!acquired || signal?.aborted) {
+      if (acquired) wakeNextCheckWaiter();
+      return null;
+    }
+    requeueFront = true;
   }
   activeCheckSlots += 1;
+  if (activeCheckSlots < resolveMaxConcurrentChecks()) {
+    wakeNextCheckWaiter();
+  }
   try {
     return await fn();
   } finally {
     activeCheckSlots = Math.max(0, activeCheckSlots - 1);
-    const next = pendingCheckWaiters.shift();
-    if (next) next();
+    wakeNextCheckWaiter();
   }
 }
 
@@ -2647,7 +2667,9 @@ export async function syncTaskPrStatus(
     } else if (hasWorktree) {
       const deliveredSha = latestState.delivery?.commitHash ?? updatedPr.headRefOid ?? null;
 
-      const evaluateAndCleanSafely = async (): Promise<{
+      const evaluateAndCleanSafely = async (
+        parentLeaseId?: string,
+      ): Promise<{
         cleaned: boolean;
         retainReason?: PrWorktreeRetainReason;
       }> => {
@@ -2656,7 +2678,7 @@ export async function syncTaskPrStatus(
         }
         let insp: Awaited<ReturnType<typeof inspectTaskWorktree>>;
         try {
-          insp = await inspectTaskWorktree(base, taskId, { syncIndex: false });
+          insp = await inspectTaskWorktree(base, taskId, { syncIndex: false, fresh: true });
         } catch {
           return { cleaned: false, retainReason: "git_unreadable" };
         }
@@ -2723,7 +2745,11 @@ export async function syncTaskPrStatus(
           }
         }
 
-        const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
+        const cleanup = await cleanupTaskWorktree(base, taskId, {
+          force: true,
+          deleteBranch: true,
+          ...(parentLeaseId ? { parentLeaseId } : {}),
+        });
         return { cleaned: cleanup.cleaned };
       };
 
@@ -2735,7 +2761,7 @@ export async function syncTaskPrStatus(
             wtPath,
             "write",
             { kind: "delivery:sync-pr-cleanup", taskId },
-            evaluateAndCleanSafely,
+            (lease) => evaluateAndCleanSafely(lease.id),
           );
         } catch (err) {
           if (err instanceof MangosteenError && err.code === "revision_conflict") {

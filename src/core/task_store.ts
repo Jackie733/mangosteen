@@ -400,6 +400,9 @@ export async function createTaskRecord(
   return withProjectWriteLock(base, () => {
     const validated = validateTaskState(state);
     const serialized = serializeTaskStateOrThrow(validated);
+    if (initialPlanMarkdown !== undefined && initialPlanMarkdown !== null) {
+      validateMarkdownContent(initialPlanMarkdown, "plan", true);
+    }
     fs.mkdirSync(taskDir(base, validated.id), { recursive: true });
     atomicWriteFile(taskJsonPath(base, validated.id), serialized);
     if (initialPlanMarkdown !== undefined && initialPlanMarkdown !== null) {
@@ -433,6 +436,12 @@ export async function mutateTask(
     }
     const now = Date.now();
     const res = await mutator(current, now);
+    if (res.state === current && res.planMarkdown === undefined && res.diffStats === undefined) {
+      return current;
+    }
+    if (typeof res.planMarkdown === "string") {
+      validateMarkdownContent(res.planMarkdown, "plan", true);
+    }
     const next: TaskState = validateTaskState({
       ...res.state,
       revision: current.revision + 1,
@@ -440,12 +449,23 @@ export async function mutateTask(
     });
     const serialized = serializeTaskStateOrThrow(next);
     atomicWriteFile(taskJsonPath(base, taskId), serialized);
-    if (res.planMarkdown === null) {
-      deleteTaskPlanMarkdown(base, taskId);
-    } else if (typeof res.planMarkdown === "string") {
-      writeTaskPlanMarkdown(base, taskId, res.planMarkdown);
+    try {
+      if (res.planMarkdown === null) {
+        deleteTaskPlanMarkdown(base, taskId);
+      } else if (typeof res.planMarkdown === "string") {
+        writeTaskPlanMarkdown(base, taskId, res.planMarkdown);
+      }
+      upsertIndexEntryUnlocked(base, next, res.diffStats);
+    } catch (err) {
+      if (err instanceof MangosteenError) {
+        throw new MangosteenError(err.code, err.message, { ...(err.details ?? {}), committed: true });
+      }
+      throw new MangosteenError(
+        "execution_failed",
+        `任务状态已提交，但同步 plan/index 失败: ${err instanceof Error ? err.message : String(err)}`,
+        { committed: true },
+      );
     }
-    upsertIndexEntryUnlocked(base, next, res.diffStats);
     return next;
   });
 }

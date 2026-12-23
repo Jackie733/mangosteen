@@ -87,6 +87,7 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
     (raw.modelFallback !== undefined && typeof raw.modelFallback !== "boolean") ||
     (raw.hubPid !== undefined && !isSafeInt(raw.hubPid, 1)) ||
     (raw.childPid !== undefined && !isSafeInt(raw.childPid, 1)) ||
+    (raw.childIdentity !== undefined && !isSafeText(raw.childIdentity, 128)) ||
     !["running", "succeeded", "failed", "cancelled"].includes(String(raw.status)) ||
     !isSafeInt(raw.startedAt, 0) ||
     (raw.endedAt !== null && !isSafeInt(raw.endedAt, 0)) ||

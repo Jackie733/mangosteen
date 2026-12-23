@@ -36,6 +36,7 @@ import {
 } from "../hub/registry.ts";
 import {
   clearLoginFailures,
+  createHubAuthorizationMatcher,
   createSessionVerifier,
   ensureAuthCredentials,
   expiredSessionCookieHeader,
@@ -57,8 +58,8 @@ import { createWebAssets } from "./web_assets.ts";
 type WsClientData =
   | { kind: "ui" }
   | { kind: "node"; nodeId: string; nodeName: string; tokenHash: string }
-  | { kind: "terminal"; termId: string; cursor?: number; unsubscribe?: () => void }
-  | { kind: "remote_terminal"; nodeId: string; termId: string; cursor?: number; tunnelStream?: TunnelStreamHandle };
+  | { kind: "terminal"; termId: string; cursor?: number; isLocal?: boolean; unsubscribe?: () => void }
+  | { kind: "remote_terminal"; nodeId: string; termId: string; cursor?: number; isLocal?: boolean; tunnelStream?: TunnelStreamHandle };
 
 export interface MangosteenServerHandle {
   port: number;
@@ -66,6 +67,36 @@ export interface MangosteenServerHandle {
   root: string;
   stop(): void;
   waitForShutdown?(): Promise<void>;
+}
+
+/**
+ * Single authoritative terminal target-node resolver shared by the remote-terminal security guard,
+ * `/ws/terminal` upgrade, and HTTP terminal route dispatch so authorization and routing can never
+ * disagree on selector precedence. Returns `null` on malformed or nested `/api/nodes/` paths.
+ */
+export function resolveTerminalTargetNode(req: Request, url: URL): { targetNodeId: string } | null {
+  const pathname = url.pathname;
+  if (pathname === "/ws/terminal") {
+    const explicitNode = url.searchParams.get("node")?.trim();
+    const projectParam = url.searchParams.get("project")?.trim() ?? "";
+    return { targetNodeId: explicitNode || parseScopedProjectId(projectParam).nodeId };
+  }
+  if (pathname.startsWith("/api/nodes/")) {
+    const match = /^\/api\/nodes\/([a-z0-9][a-z0-9-]{0,31})(\/.*)$/.exec(pathname);
+    if (!match) return null;
+    const nodeId = match[1]!;
+    const innerPath = match[2]!;
+    if (/^\/api\/nodes\//.test(innerPath)) return null;
+    if (nodeId !== LOCAL_NODE_ID) {
+      return { targetNodeId: nodeId };
+    }
+    // `/api/nodes/local/...` recurses locally into `handleApi` with `innerPath`.
+    const projectParam = url.searchParams.get("project") ?? req.headers.get("x-mangosteen-project") ?? "";
+    return { targetNodeId: parseScopedProjectId(projectParam.trim()).nodeId };
+  }
+  // Direct HTTP terminal routes (`/api/tasks/:id/terminals...`) route strictly by scoped project.
+  const projectParam = url.searchParams.get("project") ?? req.headers.get("x-mangosteen-project") ?? "";
+  return { targetNodeId: parseScopedProjectId(projectParam.trim()).nodeId };
 }
 
 export async function startMangosteenServer(options: {
@@ -87,6 +118,7 @@ export async function startMangosteenServer(options: {
   const hubDir = resolveHubDir();
   if (!isLoopbackBind(hostname)) ensureAuthCredentials(hubDir);
   const isAuthenticated = createSessionVerifier(hubDir);
+  const isHubAuthHeader = createHubAuthorizationMatcher(hubDir);
   const allowedOrigins = options.allowedOrigins
     ? parseAllowedOrigins(options.allowedOrigins.join(","))
     : parseAllowedOrigins(process.env.MANGOSTEEN_ALLOW_ORIGINS);
@@ -98,7 +130,11 @@ export async function startMangosteenServer(options: {
     new HubExecutor({
       getHubPreferences: () => {
         const cfg = readHubConfig();
-        return { outputLanguage: cfg.outputLanguage, observability: cfg.observability };
+        return {
+          outputLanguage: cfg.outputLanguage,
+          modelVisibility: cfg.modelVisibility,
+          observability: cfg.observability,
+        };
       },
     });
 
@@ -122,6 +158,7 @@ export async function startMangosteenServer(options: {
   };
 
   const uiSockets = new Set<ServerWebSocket<WsClientData>>();
+  const remoteClientTerminalSockets = new Set<ServerWebSocket<WsClientData>>();
   const watchers = new Map<string, fs.FSWatcher>();
   const watchDebounces = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -344,6 +381,20 @@ export async function startMangosteenServer(options: {
     giteeDeps: options.giteeDeps,
   });
 
+  const closeRemoteClientTerminals = (nodeId?: string) => {
+    for (const ws of Array.from(remoteClientTerminalSockets)) {
+      if (nodeId && (ws.data.kind !== "remote_terminal" || ws.data.nodeId !== nodeId)) {
+        continue;
+      }
+      remoteClientTerminalSockets.delete(ws);
+      try {
+        ws.close(4003, "remote terminal disabled");
+      } catch {
+        // Ignore already-closed socket.
+      }
+    }
+  };
+
   let feishu: ReturnType<typeof createFeishuChannelManager> | undefined;
   let remotePreviewProxy: RemotePreviewProxyManager | undefined;
 
@@ -368,13 +419,17 @@ export async function startMangosteenServer(options: {
         onNodeStateChange: (nodeId, online) => {
           if (!online) remotePreviewProxy?.closeForNode(nodeId);
         },
+        onNodeTerminalDisabled: (nodeId) => {
+          closeRemoteClientTerminals(nodeId);
+        },
       })
     : undefined;
 
   remotePreviewProxy = nodeTunnel
     ? new RemotePreviewProxyManager(nodeTunnel, hostname, {
         authenticateRequest: (req, remoteAddress) =>
-          isLocalRequest(remoteAddress, req.headers.get("host"), hostname) || isAuthenticated(req),
+          isLocalRequest(remoteAddress, req.headers.get("host"), hostname) || isAuthenticated(req, remoteAddress),
+        isHubAuthorizationHeader: isHubAuthHeader,
       })
     : undefined;
 
@@ -441,6 +496,7 @@ export async function startMangosteenServer(options: {
       previewManager.stopProjectPreviews(projectRoot);
       terminalManager.closeByProject(projectRoot);
     },
+    onDisableRemoteTerminal: closeRemoteClientTerminals,
     handleProjectApi,
   });
 
@@ -472,7 +528,7 @@ export async function startMangosteenServer(options: {
       }
       const remoteAddress = bunServer.requestIP(req)?.address ?? null;
       const local = isLocalRequest(remoteAddress, req.headers.get("host"), hostname);
-      const authed = local || isAuthenticated(req);
+      const authed = local || isAuthenticated(req, remoteAddress);
 
       if (url.pathname === "/api/auth/status" && req.method === "GET") {
         return jsonResponse({ required: !local, authenticated: authed });
@@ -514,7 +570,17 @@ export async function startMangosteenServer(options: {
 
       if (!authed) {
         if (url.pathname.startsWith("/api/")) {
-          return jsonResponse({ error: { code: "unauthorized", message: "需要登录；请在登录页输入访问密码" } }, 401);
+          return new Response(
+            JSON.stringify({ error: { code: "unauthorized", message: "需要登录；请在登录页输入访问密码" } }),
+            {
+              status: 401,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Cache-Control": "no-store",
+                "X-Mangosteen-Auth": "session",
+              },
+            },
+          );
         }
         if (url.pathname === "/ws" || url.pathname === "/ws/terminal") {
           return new Response("Unauthorized", { status: 401 });
@@ -522,19 +588,29 @@ export async function startMangosteenServer(options: {
       }
 
       // Loopback-default security boundary for Worktree PTY terminals (remote access requires explicit opt-in).
-      if (isTerminalPath(url.pathname) && !local && !readHubConfig().terminal?.allowRemote) {
-        if (url.pathname === "/ws/terminal") {
-          return new Response("Forbidden: remote terminal disabled", { status: 403 });
-        }
-        return jsonResponse(
-          {
-            error: {
-              code: "forbidden",
-              message: "远程终端默认关闭；如需在局域网使用，请在本机全局设置中显式开启远程终端",
+      const terminalRoute = isTerminalPath(url.pathname) ? resolveTerminalTargetNode(req, url) : undefined;
+      if (terminalRoute !== undefined && !local) {
+        const targetNodeId = terminalRoute?.targetNodeId ?? null;
+        const hubAllowed = readHubConfig().terminal?.allowRemote === true;
+        const remoteNodeAllowed =
+          targetNodeId !== null &&
+          (targetNodeId === LOCAL_NODE_ID ||
+            !nodeTunnel ||
+            nodeTunnel.getNodeTerminalAllowed(targetNodeId));
+        if (!hubAllowed || !remoteNodeAllowed) {
+          if (url.pathname === "/ws/terminal") {
+            return new Response("Forbidden: remote terminal disabled", { status: 403 });
+          }
+          return jsonResponse(
+            {
+              error: {
+                code: "forbidden",
+                message: "远程终端默认关闭；如需在局域网使用，请在本机全局设置中显式开启远程终端",
+              },
             },
-          },
-          403,
-        );
+            403,
+          );
+        }
       }
 
       if (url.pathname === "/ws") {
@@ -551,9 +627,7 @@ export async function startMangosteenServer(options: {
           cursorParsed !== undefined && Number.isFinite(cursorParsed) && cursorParsed >= 0
             ? Math.floor(cursorParsed)
             : undefined;
-        const explicitNode = url.searchParams.get("node")?.trim();
-        const projectParam = url.searchParams.get("project")?.trim() ?? "";
-        const targetNodeId = explicitNode || parseScopedProjectId(projectParam).nodeId;
+        const targetNodeId = terminalRoute?.targetNodeId ?? LOCAL_NODE_ID;
 
         if (targetNodeId !== LOCAL_NODE_ID) {
           if (!termId) return new Response("Terminal session not found", { status: 404 });
@@ -561,7 +635,7 @@ export async function startMangosteenServer(options: {
             return new Response("Remote node offline", { status: 503 });
           }
           const upgraded = bunServer.upgrade(req, {
-            data: { kind: "remote_terminal", nodeId: targetNodeId, termId, cursor },
+            data: { kind: "remote_terminal", nodeId: targetNodeId, termId, cursor, isLocal: local },
           });
           if (upgraded) return undefined;
           return new Response("WebSocket upgrade failed", { status: 400 });
@@ -570,14 +644,14 @@ export async function startMangosteenServer(options: {
         if (!termId || !terminalManager.getInfo(termId)) {
           return new Response("Terminal session not found", { status: 404 });
         }
-        const upgraded = bunServer.upgrade(req, { data: { kind: "terminal", termId, cursor } });
+        const upgraded = bunServer.upgrade(req, { data: { kind: "terminal", termId, cursor, isLocal: local } });
         if (upgraded) return undefined;
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
 
       if (url.pathname.startsWith("/api/")) {
         try {
-          const response = await handleApi(req, url);
+          const response = await handleApi(req, url, { isLocal: local });
           const acceptEncoding = req.headers.get("accept-encoding") ?? "";
           const contentType = response.headers.get("content-type") ?? "";
           if (
@@ -629,6 +703,9 @@ export async function startMangosteenServer(options: {
             ws.close(1011, "node tunnel unavailable");
             return;
           }
+          if (remoteTermData.isLocal === false) {
+            remoteClientTerminalSockets.add(ws);
+          }
           try {
             remoteTermData.tunnelStream = nodeTunnel.openTerminalStream(remoteTermData.nodeId, remoteTermData.termId, remoteTermData.cursor, {
               onMessage: (text) => {
@@ -640,6 +717,7 @@ export async function startMangosteenServer(options: {
               },
               onClose: (code, reason) => {
                 remoteTermData.tunnelStream = undefined;
+                remoteClientTerminalSockets.delete(ws);
                 try {
                   ws.close(code ?? 1000, reason ?? "");
                 } catch {
@@ -648,6 +726,7 @@ export async function startMangosteenServer(options: {
               },
             });
           } catch (err) {
+            remoteClientTerminalSockets.delete(ws);
             ws.close(1011, err instanceof Error ? err.message : "remote terminal failed");
           }
           return;
@@ -658,6 +737,9 @@ export async function startMangosteenServer(options: {
           if (!replayed) {
             ws.close(1008, "terminal not found");
             return;
+          }
+          if (ws.data.isLocal === false) {
+            remoteClientTerminalSockets.add(ws);
           }
           ws.send(
             JSON.stringify({
@@ -725,11 +807,13 @@ export async function startMangosteenServer(options: {
           return;
         }
         if (ws.data.kind === "remote_terminal") {
+          remoteClientTerminalSockets.delete(ws);
           ws.data.tunnelStream?.close(code, reason);
           ws.data.tunnelStream = undefined;
           return;
         }
         if (ws.data.kind === "terminal") {
+          remoteClientTerminalSockets.delete(ws);
           ws.data.unsubscribe?.();
           ws.data.unsubscribe = undefined;
           return;

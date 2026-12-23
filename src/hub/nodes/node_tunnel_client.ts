@@ -27,7 +27,7 @@ export interface NodeTunnelClientOptions {
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   getSnapshot: () => NodeRuntimeSnapshot;
-  handleHttp: (req: Request, url: URL) => Promise<Response>;
+  handleHttp: (req: Request, url: URL, ctx: { isLocal: boolean }) => Promise<Response>;
   handlePreviewHttp?: (port: number, req: Request, path: string, taskId?: string) => Promise<Response>;
   openTerminal?: (
     termId: string,
@@ -53,6 +53,7 @@ interface IncomingHttpRequest {
   reqId: string;
   previewPort?: number;
   previewTaskId?: string;
+  isLocal: boolean;
   method: string;
   path: string;
   headers: Array<[string, string]>;
@@ -291,11 +292,13 @@ export class NodeTunnelClient {
       }
 
       case "http_req": {
+        const isLocal = frame.isLocal === true;
         if (!frame.hasBody) {
-          void this.executeHttp(frame.reqId, frame.method, frame.path, frame.headers, null);
+          void this.executeHttp(frame.reqId, frame.method, frame.path, frame.headers, null, isLocal);
         } else {
           this.incomingHttp.set(frame.reqId, {
             reqId: frame.reqId,
+            isLocal,
             method: frame.method,
             path: frame.path,
             headers: frame.headers,
@@ -309,12 +312,13 @@ export class NodeTunnelClient {
 
       case "preview_http_req": {
         if (!frame.hasBody) {
-          void this.executeHttp(frame.reqId, frame.method, frame.path, frame.headers, null, frame.port, frame.taskId);
+          void this.executeHttp(frame.reqId, frame.method, frame.path, frame.headers, null, false, frame.port, frame.taskId);
         } else {
           this.incomingHttp.set(frame.reqId, {
             reqId: frame.reqId,
             previewPort: frame.port,
             previewTaskId: frame.taskId,
+            isLocal: false,
             method: frame.method,
             path: frame.path,
             headers: frame.headers,
@@ -361,7 +365,7 @@ export class NodeTunnelClient {
         this.incomingHttp.delete(frame.reqId);
         if (entry.aborted) return;
         const body = Buffer.concat(entry.chunks);
-        void this.executeHttp(entry.reqId, entry.method, entry.path, entry.headers, body, entry.previewPort, entry.previewTaskId);
+        void this.executeHttp(entry.reqId, entry.method, entry.path, entry.headers, body, entry.isLocal, entry.previewPort, entry.previewTaskId);
         break;
       }
 
@@ -474,6 +478,7 @@ export class NodeTunnelClient {
     reqPath: string,
     headers: Array<[string, string]>,
     body: Buffer | null,
+    isLocal: boolean,
     previewPort?: number,
     previewTaskId?: string,
   ): Promise<void> {
@@ -498,7 +503,7 @@ export class NodeTunnelClient {
         ? this.options.handlePreviewHttp
           ? await this.options.handlePreviewHttp(previewPort, req, normalizedPath, previewTaskId)
           : new Response("Preview proxy unsupported", { status: 501 })
-        : await this.options.handleHttp(req, url);
+        : await this.options.handleHttp(req, url, { isLocal });
       if (this.abortedRequests.delete(reqId)) return;
 
       const resHeaders: Array<[string, string]> = [];

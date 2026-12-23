@@ -216,6 +216,8 @@ export type HubToNodeFrame =
       path: string;
       headers: Array<[string, string]>;
       hasBody: boolean;
+      /** Trusted locality propagated from the Primary Hub (absent => false / fail-closed). */
+      isLocal?: boolean;
     }
   | {
       type: "preview_http_req";

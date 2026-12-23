@@ -979,7 +979,7 @@ export async function listUpstreamChangedFiles(
 export async function inspectTaskWorktree(
   projectRoot: string,
   taskId: string,
-  opts: { syncIndex?: boolean } = {},
+  opts: { syncIndex?: boolean; fresh?: boolean } = {},
 ): Promise<TaskWorktreeInspection> {
   const base = canonicalRoot(projectRoot);
   const state = readTaskState(base, taskId);
@@ -1034,7 +1034,7 @@ export async function inspectTaskWorktree(
     exists &&
     (branchMode !== "attach" || (Boolean(wt.baseBranch) && wt.baseBranch !== wt.branch));
   const [snap, currentBaseBranchHead] = await Promise.all([
-    observeGitSnapshot(codeRoot),
+    observeGitSnapshot(codeRoot, opts.fresh ? { bypassCoalesce: true } : undefined),
     trackUpstreamTip ? resolveBaseBranchTipAsync(base, wt.baseBranch, wt.baseRef) : Promise.resolve(null),
   ]);
   const head = snap?.head || null;
@@ -1742,6 +1742,7 @@ export async function captureWorktreeDurableBackup(
   projectRoot: string,
   taskId: string,
   backupRefTag: string,
+  opts: { parentLeaseId?: string } = {},
 ): Promise<{
   head: string;
   snapshotCommit: string;
@@ -1759,14 +1760,18 @@ export async function captureWorktreeDurableBackup(
     throw new MangosteenError("not_found", "当前任务没有活跃的 Worktree 沙箱");
   }
   const wt = canonicalRoot(state.worktree.path);
-  return withCodeRootLock(wt, "read", { kind: "worktree:backup", taskId }, async () => {
-    const observed = await observeGitSnapshotWithEntries(wt);
+  return withCodeRootLock(
+    wt,
+    "read",
+    { kind: "worktree:backup", taskId },
+    async () => {
+    const observed = await observeGitSnapshotWithEntries(wt, { bypassCoalesce: true });
     const snap = observed?.snapshot ?? null;
     const curHead = gitRun(wt, ["rev-parse", "HEAD"]);
     if (!/^[0-9a-f]{7,64}$/i.test(curHead)) {
       throw new MangosteenError("execution_failed", "无法读取当前 Worktree HEAD，已中止回退以防止数据丢失");
     }
-    const snapshotCommit = await captureWorkingTreeTreeOid(wt, curHead);
+    const snapshotCommit = await captureWorkingTreeTreeOid(wt, curHead, { strict: true });
     if (!/^[0-9a-f]{7,64}$/i.test(snapshotCommit)) {
       throw new MangosteenError("execution_failed", "生成回退前工作区快照失败，已中止回退");
     }
@@ -1806,7 +1811,7 @@ export async function captureWorktreeDurableBackup(
       indexBackupRefName,
       codeTreeHash: snap?.fingerprint ?? null,
     };
-  });
+  }, opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined);
 }
 
 /**
@@ -1815,6 +1820,7 @@ export async function captureWorktreeDurableBackup(
 export async function inspectWorktreeStateFingerprint(
   projectRoot: string,
   taskId: string,
+  opts: { parentLeaseId?: string } = {},
 ): Promise<{ head: string | null; codeTreeHash: string | null; indexTreeOid: string | null }> {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base)) {
@@ -1825,16 +1831,22 @@ export async function inspectWorktreeStateFingerprint(
     return { head: null, codeTreeHash: null, indexTreeOid: null };
   }
   const wt = canonicalRoot(state.worktree.path);
-  return withCodeRootLock(wt, "read", { kind: "worktree:inspect-fp", taskId }, async () => {
-    const snap = await observeGitSnapshot(wt);
-    const wtRes = await execGit(wt, ["write-tree"]);
-    const indexTreeOid = wtRes.code === 0 ? wtRes.stdout.toString("utf8").trim() || null : null;
-    return {
-      head: snap?.head || null,
-      codeTreeHash: snap?.fingerprint ?? null,
-      indexTreeOid,
-    };
-  });
+  return withCodeRootLock(
+    wt,
+    "read",
+    { kind: "worktree:inspect-fp", taskId },
+    async () => {
+      const snap = await observeGitSnapshot(wt, { bypassCoalesce: true });
+      const wtRes = await execGit(wt, ["write-tree"]);
+      const indexTreeOid = wtRes.code === 0 ? wtRes.stdout.toString("utf8").trim() || null : null;
+      return {
+        head: snap?.head || null,
+        codeTreeHash: snap?.fingerprint ?? null,
+        indexTreeOid,
+      };
+    },
+    opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
+  );
 }
 
 /**
@@ -1849,6 +1861,7 @@ export async function restoreTaskWorktreeToCheckpoint(
     baseHead?: string | null;
     worktreeBaseHead?: string | null;
     indexTree?: string | null;
+    parentLeaseId?: string;
   },
 ): Promise<{
   head: string;
@@ -1868,7 +1881,11 @@ export async function restoreTaskWorktreeToCheckpoint(
     throw new MangosteenError("invalid_input", "无效的检查点 Commit SHA");
   }
   const wt = canonicalRoot(state.worktree.path);
-  return withCodeRootLock(wt, "write", { kind: "worktree:rewind", taskId }, async () => {
+  return withCodeRootLock(
+    wt,
+    "write",
+    { kind: "worktree:rewind", taskId },
+    async () => {
     const verify = await execGit(wt, ["cat-file", "-e", `${opts.gitCommit}^{commit}`]);
     if (verify.code !== 0) {
       throw new MangosteenError("not_found", "目标检查点对应的 Git 快照已不存在，无法恢复代码");
@@ -1926,7 +1943,7 @@ export async function restoreTaskWorktreeToCheckpoint(
       codeTreeHash: postSnap?.fingerprint ?? null,
       indexTreeOid,
     };
-  });
+  }, opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined);
 }
 
 /**
@@ -1944,6 +1961,7 @@ export async function cleanupTaskWorktree(
     allowDeleteUnownedBranch?: boolean;
     markRecycled?: boolean;
     dryRun?: boolean;
+    parentLeaseId?: string;
   } = {},
 ): Promise<{ cleaned: boolean; hadUnsavedWork: boolean; contentAlreadyLanded?: boolean; reason?: string }> {
   const base = canonicalRoot(projectRoot);
@@ -1962,17 +1980,35 @@ export async function cleanupTaskWorktree(
     return { cleaned: false, hadUnsavedWork: false, reason: "no_worktree" };
   }
 
-  const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false });
-  let contentAlreadyLanded = false;
-  // For attached user branches whose ref will NOT be deleted, committed work stays safely on the branch;
-  // only uncommitted working-tree edits (`dirty`) risk being lost when unmounting the worktree.
-  const hasAtRiskWork = isOwnedEphemeral || willDeleteBranch ? inspection.hasUnsavedWork : inspection.dirty;
+  const evaluateAtRisk = async () => {
+    const inspection = await inspectTaskWorktree(base, taskId, { syncIndex: false, fresh: true });
+    let contentAlreadyLanded = false;
+    // For attached user branches whose ref will NOT be deleted, committed work stays safely on the branch;
+    // only uncommitted working-tree edits (`dirty`) risk being lost when unmounting the worktree.
+    const hasAtRiskWork = isOwnedEphemeral || willDeleteBranch ? inspection.hasUnsavedWork : inspection.dirty;
 
-  if (hasAtRiskWork && !opts.force) {
-    if (!inspection.dirty && wt.branch && wt.baseBranch) {
-      contentAlreadyLanded = await isBranchContentLanded(base, wt.baseBranch, wt.branch);
+    if (hasAtRiskWork && !opts.force) {
+      if (!inspection.dirty && wt.branch && wt.baseBranch) {
+        contentAlreadyLanded = await isBranchContentLanded(base, wt.baseBranch, wt.branch);
+      }
+      if (!contentAlreadyLanded) {
+        return {
+          blocked: true as const,
+          hasAtRiskWork: true,
+          contentAlreadyLanded: false,
+        };
+      }
     }
-    if (!contentAlreadyLanded) {
+    return {
+      blocked: false as const,
+      hasAtRiskWork,
+      contentAlreadyLanded,
+    };
+  };
+
+  if (opts.dryRun) {
+    const pre = await evaluateAtRisk();
+    if (pre.blocked) {
       return {
         cleaned: false,
         hadUnsavedWork: true,
@@ -1980,40 +2016,78 @@ export async function cleanupTaskWorktree(
         reason: "unsaved_work",
       };
     }
-  }
-  if (opts.dryRun) {
     return {
       cleaned: false,
       hadUnsavedWork: false,
-      contentAlreadyLanded,
+      contentAlreadyLanded: pre.contentAlreadyLanded,
       reason: "dry_run_clean",
     };
   }
 
-  await withCodeRootLock(base, "write", { kind: "worktree:cleanup", taskId }, () => {
-    if (wt.path && fs.existsSync(wt.path)) {
-      try {
-        execFileSync("git", ["-C", base, "worktree", "remove", "--force", wt.path], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-      } catch {
-        fs.rmSync(wt.path, { recursive: true, force: true });
-        try {
-          execFileSync("git", ["-C", base, "worktree", "prune"], { stdio: "ignore" });
-        } catch {
-          // Ignore prune errors.
+  const wtCanonical = wt.path && fs.existsSync(wt.path) ? canonicalRoot(wt.path) : null;
+  const runRemovalLocked = async () => {
+    // Re-evaluate dirty/unmerged state inside the worktree write lock so concurrent edits
+    // landing right before cleanup can never be silently discarded on non-force cleanup.
+    const checked = await evaluateAtRisk();
+    if (checked.blocked) {
+      return {
+        cleaned: false,
+        hadUnsavedWork: true,
+        contentAlreadyLanded: false,
+        reason: "unsaved_work",
+      };
+    }
+    await withCodeRootLock(
+      base,
+      "write",
+      { kind: "worktree:cleanup", taskId },
+      () => {
+        if (wt.path && fs.existsSync(wt.path)) {
+          try {
+            execFileSync("git", ["-C", base, "worktree", "remove", "--force", wt.path], {
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+          } catch {
+            fs.rmSync(wt.path, { recursive: true, force: true });
+            try {
+              execFileSync("git", ["-C", base, "worktree", "prune"], { stdio: "ignore" });
+            } catch {
+              // Ignore prune errors.
+            }
+          }
         }
-      }
-    }
-    if (willDeleteBranch && wt.branch) {
-      try {
-        execFileSync("git", ["-C", base, "branch", "-D", wt.branch], { stdio: "ignore" });
-      } catch {
-        // Ignore if branch was already deleted.
-      }
-      deleteAllTaskSnapshotRefs(base, taskId);
-    }
-  });
+        if (willDeleteBranch && wt.branch) {
+          try {
+            execFileSync("git", ["-C", base, "branch", "-D", wt.branch], { stdio: "ignore" });
+          } catch {
+            // Ignore if branch was already deleted.
+          }
+          deleteAllTaskSnapshotRefs(base, taskId);
+        }
+      },
+      wtCanonical === base && opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
+    );
+    return {
+      cleaned: true,
+      hadUnsavedWork: checked.contentAlreadyLanded ? false : checked.hasAtRiskWork,
+      ...(checked.contentAlreadyLanded ? { contentAlreadyLanded: true } : {}),
+    };
+  };
+
+  const removal =
+    wtCanonical && wtCanonical !== base
+      ? await withCodeRootLock(
+          wtCanonical,
+          "write",
+          { kind: "worktree:cleanup", taskId },
+          runRemovalLocked,
+          opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
+        )
+      : await runRemovalLocked();
+
+  if (!removal.cleaned) {
+    return removal;
+  }
 
   await updateTaskMeta(base, taskId, {
     worktree: {
@@ -2024,11 +2098,7 @@ export async function cleanupTaskWorktree(
     },
   });
   await updateTaskIndexDiffStats(base, taskId, { additions: 0, deletions: 0, filesChanged: 0 }).catch(() => {});
-  return {
-    cleaned: true,
-    hadUnsavedWork: contentAlreadyLanded ? false : hasAtRiskWork,
-    ...(contentAlreadyLanded ? { contentAlreadyLanded: true } : {}),
-  };
+  return removal;
 }
 
 /**

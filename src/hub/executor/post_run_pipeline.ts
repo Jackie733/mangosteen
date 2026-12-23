@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import {
   appendTaskMessage,
   claimVerifiedTaskChecks,
@@ -6,6 +7,7 @@ import {
   isGeneralWorkspaceMeta,
   readTaskState,
   recordTaskReview,
+  taskDir,
   taskHandoffPath,
   updateTaskMeta,
   upsertTaskRun,
@@ -210,13 +212,25 @@ export class PostRunPipeline {
       workerReleased = true;
       this.deps.supervisor.releaseWorkerForRun(runId, { healthy, reason });
     };
+    let lockReleased = false;
+    const releaseLockOnce = () => {
+      if (lockReleased) return;
+      lockReleased = true;
+      handle.lockLease?.release();
+    };
+    const taskStillExists = () => {
+      try {
+        return fs.existsSync(taskDir(base, opts.taskId));
+      } catch {
+        return false;
+      }
+    };
 
     void session.done
       .then(async (driverResult) => {
         clearInterval(watchdog);
         session.flush();
         this.deps.elicitationBroker.clearRun(runId);
-        handle.lockLease?.release();
 
         const {
           capturedSessionId,
@@ -245,7 +259,40 @@ export class PostRunPipeline {
           // Clear active task lock before potential continuation.
           this.deps.supervisor.clearActiveTaskRun(taskKey, runId);
 
-          // Check if code changed & create automatic WIP checkpoint for worktree write turns.
+          if (!taskStillExists()) {
+            releaseLockOnce();
+            releaseWorkerOnce(false, "task_deleted");
+            handle.status = handle.cancelled ? "cancelled" : "failed";
+            handle.endedAt = endedAt;
+            handle.exitCode = exitCode;
+            handle.durationMs = durationMs;
+            if (opts.action === "summarize") {
+              this.deps.resolveSummaryWaiter(opts.summarizeToken, {
+                succeeded: false,
+                replyText: "",
+                reason: "任务已删除",
+              });
+            }
+            this.deps.emit({
+              type: "run.ended",
+              root: base,
+              taskId: opts.taskId,
+              run: {
+                ...initialRunRecord,
+                handoffMode: effectiveHandoffMode,
+                status: handle.status,
+                endedAt,
+                exitCode,
+                durationMs,
+                errorSummary: handle.cancelled ? "已手动停止" : "任务已删除",
+              },
+            });
+            return;
+          }
+
+          // Check if code changed & create automatic WIP checkpoint for worktree write turns
+          // while still holding the run's code-root write lease so concurrent delivery/cleanup
+          // cannot race between agent exit and WIP checkpointing.
           const isGeneral = isGeneralWorkspaceMeta(projectMeta);
           const isTurnOrHeal = opts.action === "turn" || opts.action === "heal";
           const isCodingRun = !isGeneral && isTurnOrHeal;
@@ -256,43 +303,79 @@ export class PostRunPipeline {
           let afterHead: string | null = headBefore;
           let afterWorkspace: WorkspaceSignalSummary | undefined = workspaceBefore;
           const baseSucceeded = !handle.cancelled && !timedOut && !spawnErrorMsg && exitCode === 0 && !rateLimited;
-          if (baseSucceeded && isCodingRun) {
-            this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "wip");
-          }
-          if (isCodingRun) {
-            const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: true });
-            afterCodeTreeHash = insp.codeTreeHash;
-            afterHead = insp.head;
-            afterWorkspace = {
-              branch: insp.branch,
-              baseBranch: task.worktree.baseBranch,
-              diffStats: insp.diffStats,
-              changedFiles: insp.changedFiles,
-              codeTreeHash: insp.codeTreeHash,
-              behindCommits: insp.behindCommits,
-              currentBaseBranchHead: insp.currentBaseBranchHead,
-            };
-            codeChanged = Boolean(afterCodeTreeHash && afterCodeTreeHash !== codeTreeBefore);
-            // Classify pure Git sync against the post-agent, pre-checkpoint state so the
-            // executor's own WIP checkpoint commit does not mask an unchanged dirty overlay.
-            if (
-              baseSucceeded &&
-              opts.action === "turn" &&
-              codeChanged &&
-              gitSyncBefore &&
-              afterHead &&
-              afterHead !== headBefore
-            ) {
-              pureGitSync = await isPureGitSyncAfterTurn(insp.codeRoot || codeRoot, gitSyncBefore, afterHead);
+          try {
+            if (baseSucceeded && isCodingRun) {
+              this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "wip");
             }
-            if (insp.dirty) {
-              const wip = await commitTaskWipCheckpoint(base, opts.taskId, opts.action);
-              if (wip.committed) {
-                codeChanged = true;
-                wipCommitHash = wip.commitHash;
-                afterHead = wip.commitHash ?? afterHead;
+            if (isCodingRun && !handle.skipPostRunWorktree && taskStillExists()) {
+              const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: true, fresh: true });
+              afterCodeTreeHash = insp.codeTreeHash;
+              afterHead = insp.head;
+              afterWorkspace = {
+                branch: insp.branch,
+                baseBranch: task.worktree.baseBranch,
+                diffStats: insp.diffStats,
+                changedFiles: insp.changedFiles,
+                codeTreeHash: insp.codeTreeHash,
+                behindCommits: insp.behindCommits,
+                currentBaseBranchHead: insp.currentBaseBranchHead,
+              };
+              codeChanged = Boolean(afterCodeTreeHash && afterCodeTreeHash !== codeTreeBefore);
+              // Classify pure Git sync against the post-agent, pre-checkpoint state so the
+              // executor's own WIP checkpoint commit does not mask an unchanged dirty overlay.
+              if (
+                baseSucceeded &&
+                opts.action === "turn" &&
+                codeChanged &&
+                gitSyncBefore &&
+                afterHead &&
+                afterHead !== headBefore
+              ) {
+                pureGitSync = await isPureGitSyncAfterTurn(insp.codeRoot || codeRoot, gitSyncBefore, afterHead);
+              }
+              if (insp.dirty && taskStillExists()) {
+                const wip = await commitTaskWipCheckpoint(base, opts.taskId, opts.action, {
+                  parentLeaseId: handle.lockLease?.id,
+                });
+                if (wip.committed) {
+                  codeChanged = true;
+                  wipCommitHash = wip.commitHash;
+                  afterHead = wip.commitHash ?? afterHead;
+                }
               }
             }
+          } finally {
+            releaseLockOnce();
+          }
+
+          if (!taskStillExists()) {
+            releaseWorkerOnce(false, "task_deleted");
+            handle.status = handle.cancelled ? "cancelled" : "failed";
+            handle.endedAt = endedAt;
+            handle.exitCode = exitCode;
+            handle.durationMs = durationMs;
+            if (opts.action === "summarize") {
+              this.deps.resolveSummaryWaiter(opts.summarizeToken, {
+                succeeded: false,
+                replyText: "",
+                reason: "任务已删除",
+              });
+            }
+            this.deps.emit({
+              type: "run.ended",
+              root: base,
+              taskId: opts.taskId,
+              run: {
+                ...initialRunRecord,
+                handoffMode: effectiveHandoffMode,
+                status: handle.status,
+                endedAt,
+                exitCode,
+                durationMs,
+                errorSummary: handle.cancelled ? "已手动停止" : "任务已删除",
+              },
+            });
+            return;
           }
           const shouldNotifyReady = codeChanged && !pureGitSync;
 
@@ -822,6 +905,7 @@ export class PostRunPipeline {
             return;
           }
         } finally {
+          releaseLockOnce();
           releaseWorkerOnce(false, "pipeline_finally");
           this.deps.supervisor.evictRun(runId, taskKey);
           this.deps.supervisor.removePipelineBusy(taskKey, runId);
@@ -832,34 +916,39 @@ export class PostRunPipeline {
       .catch(async (err) => {
         clearInterval(watchdog);
         this.deps.elicitationBroker.clearRun(runId);
-        handle.lockLease?.release();
+        releaseLockOnce();
         releaseWorkerOnce(false, "pipeline_catch");
         const activeKey = `${base}::${opts.taskId}`;
         handle.status = "failed";
         handle.endedAt = Date.now();
-        try {
-          atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
-        } catch {
-          // Best-effort log flush.
+        const stillExists = taskStillExists();
+        if (stillExists) {
+          try {
+            atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
+          } catch {
+            // Best-effort log flush.
+          }
         }
         this.deps.supervisor.evictRun(runId, activeKey);
         this.deps.supervisor.removePipelineBusy(activeKey, runId);
         this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
         const msg = err instanceof Error ? err.message : String(err);
-        await upsertTaskRun(base, opts.taskId, {
-          ...initialRunRecord,
-          status: "failed",
-          failureCategory: "execution_error",
-          endedAt: handle.endedAt,
-          errorSummary: msg,
-        }).catch(() => {});
+        if (stillExists) {
+          await upsertTaskRun(base, opts.taskId, {
+            ...initialRunRecord,
+            status: "failed",
+            failureCategory: "execution_error",
+            endedAt: handle.endedAt,
+            errorSummary: msg,
+          }).catch(() => {});
+        }
         if (opts.action === "summarize") {
           this.deps.resolveSummaryWaiter(opts.summarizeToken, {
             succeeded: false,
             replyText: "",
             reason: msg,
           });
-        } else {
+        } else if (stillExists) {
           await updateTaskMeta(base, opts.taskId, { attentionReason: msg }).catch(() => {});
         }
         this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });

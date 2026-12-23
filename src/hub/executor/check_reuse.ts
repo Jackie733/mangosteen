@@ -15,20 +15,32 @@ function normalizeSpaces(s: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
-function unquoteOuter(raw: string): string {
+function unquoteOuterStrict(raw: string): string | null {
   const s = raw.trim();
-  if (s.length >= 2 && ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"')))) {
-    const quote = s[0]!;
-    const inner = s.slice(1, -1);
-    if (quote === "'") {
-      // Only unwrap if no unescaped inner single quotes split the string.
-      if (!inner.includes("'")) return inner;
-    } else {
-      // Unwrap double-quoted shell wrapper payload (e.g. codex `/usr/bin/zsh -lc "..."`).
-      return inner.replace(/\\(["\\$`])/g, "$1");
-    }
+  if (s.length < 2) return null;
+  const quote = s[0]!;
+  if (quote !== "'" && quote !== '"') return null;
+  if (s[s.length - 1] !== quote) return null;
+  const inner = s.slice(1, -1);
+  if (quote === "'") {
+    // Only unwrap if no inner single quote splits the string.
+    return inner.includes("'") ? null : inner;
   }
-  return s;
+  // For double-quoted strings, verify no unescaped closing `"` appears before the final quote
+  // (prevents quote-flip spoofs like `sh -lc "true" || echo " && bun run test"`).
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (ch === "\\" && i + 1 < inner.length) {
+      i += 1;
+      continue;
+    }
+    if (ch === '"') return null;
+  }
+  return inner.replace(/\\(["\\$`])/g, "$1");
+}
+
+function unquoteOuter(raw: string): string {
+  return unquoteOuterStrict(raw) ?? raw.trim();
 }
 
 /**
@@ -88,7 +100,19 @@ export function splitTopLevelAndChain(body: string): string[] | null {
       current += ch;
       continue;
     }
-    if (ch === "|" || ch === ";" || ch === "<" || ch === ">" || ch === "`" || ch === "\n" || ch === "\r") {
+    if (
+      ch === "|" ||
+      ch === ";" ||
+      ch === "<" ||
+      ch === ">" ||
+      ch === "`" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === "\n" ||
+      ch === "\r"
+    ) {
       return null;
     }
     if (ch === "$" && next === "(") {
@@ -117,26 +141,44 @@ export function splitTopLevelAndChain(body: string): string[] | null {
 }
 
 /**
- * Extracts the raw shell command string from a structured `tool.start` `inputText` payload.
- * Never falls back to truncated 90-char summaries so partial commands can never false-match.
+ * Extracts the raw shell command string and optional explicit `cwd` from a structured
+ * `tool.start` `inputText` payload. Never falls back to truncated 90-char summaries.
  */
-export function extractCommandFromToolInput(inputText?: string): string | null {
+export function extractToolCommandMeta(inputText?: string): { command: string; cwd?: string } | null {
   if (!inputText || !inputText.trim()) return null;
   const trimmed = inputText.trim();
   if (trimmed.startsWith("{")) {
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      let command: string | null = null;
       for (const key of ["command", "CommandLine", "cmd"]) {
         if (typeof parsed[key] === "string" && parsed[key]!.trim()) {
-          return parsed[key]!.trim();
+          command = parsed[key]!.trim();
+          break;
         }
       }
-      return null;
+      if (!command) return null;
+      let cwd: string | undefined;
+      for (const key of ["cwd", "Cwd", "workdir", "workingDirectory", "WorkingDirectory", "working_directory"]) {
+        if (typeof parsed[key] === "string" && parsed[key]!.trim()) {
+          cwd = parsed[key]!.trim();
+          break;
+        }
+      }
+      return cwd ? { command, cwd } : { command };
     } catch {
       return null;
     }
   }
-  return trimmed;
+  return { command: trimmed };
+}
+
+/**
+ * Extracts the raw shell command string from a structured `tool.start` `inputText` payload.
+ * Never falls back to truncated 90-char summaries so partial commands can never false-match.
+ */
+export function extractCommandFromToolInput(inputText?: string): string | null {
+  return extractToolCommandMeta(inputText)?.command ?? null;
 }
 
 /** Strips outer `sh -lc '...'` / `/usr/bin/zsh -lc "..."` wrappers emitted by harnesses like Codex. */
@@ -144,7 +186,12 @@ export function unwrapShellCommand(raw: string): string {
   const trimmed = raw.trim();
   const match = SHELL_WRAPPER_RE.exec(trimmed);
   if (!match?.[1]) return trimmed;
-  return unquoteOuter(match[1]).trim();
+  const payload = match[1].trim();
+  if (payload.startsWith("'") || payload.startsWith('"')) {
+    const unwrapped = unquoteOuterStrict(payload);
+    return unwrapped !== null ? unwrapped.trim() : trimmed;
+  }
+  return payload;
 }
 
 function isSameDirAsCodeRoot(rawTarget: string, codeRoot: string): boolean {
@@ -159,7 +206,8 @@ function isSameDirAsCodeRoot(rawTarget: string, codeRoot: string): boolean {
   }
 }
 
-const UNSAFE_CHAIN_STATE_CMD_RE = /^(?:pushd|popd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
+const UNSAFE_CHAIN_STATE_CMD_RE =
+  /^(?:(?:pushd|popd|export|unset|alias|unalias|source|\.|builtin|command|declare|typeset|local|readonly|set|shopt|eval|exec|env|function|hash|trap|umask|enable)(?:\s|$)|[A-Za-z_][A-Za-z0-9_]*=)/;
 const BENIGN_POST_CHECK_SENTINEL_RE = /^(?:echo|printf|true|pwd|:)(?:\s|$)/;
 const GIT_BIN_RE = /^(?:\/(?:usr\/(?:local\/)?)?bin\/)?git$/;
 const SAFE_GIT_GLOBAL_VALUE_FLAGS = new Set(["-C"]);
@@ -437,6 +485,13 @@ export function matchAutoCheckCommands(
 export function captureQuickTreeTokenSync(codeRoot: string): string | null {
   try {
     const base = canonicalRoot(codeRoot);
+    const toplevelRaw = execFileSync("git", ["-C", base, "rev-parse", "--show-toplevel"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
+    })
+      .toString("utf8")
+      .trim();
+    const gitRoot = toplevelRaw ? canonicalRoot(toplevelRaw) : base;
     const head = execFileSync("git", ["-C", base, "rev-parse", "HEAD"], {
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5_000,
@@ -464,7 +519,8 @@ export function captureQuickTreeTokenSync(codeRoot: string): string | null {
       ) {
         continue;
       }
-      const full = path.join(base, entry.path);
+      // `git status --porcelain=v1 -z` paths are always relative to `--show-toplevel`, not `base`.
+      const full = path.join(gitRoot, entry.path);
       try {
         const st = fs.lstatSync(full);
         if (st.isSymbolicLink()) {
@@ -511,7 +567,8 @@ export class AgentVerifiedCheckTracker {
   constructor(
     private readonly codeRoot: string,
     private readonly autoCheckCommands: readonly ProjectCheckCommand[],
-    private readonly observeSnapshot: (dir: string) => Promise<{ fingerprint: string } | null> = observeGitSnapshot,
+    private readonly observeSnapshot: (dir: string) => Promise<{ fingerprint: string } | null> = (dir) =>
+      observeGitSnapshot(dir, { bypassCoalesce: true }),
     private readonly captureSyncToken: (dir: string) => string | null = captureQuickTreeTokenSync,
     private readonly resolveBaseBranchHead?: () => Promise<string | null>,
   ) {}
@@ -533,10 +590,12 @@ export class AgentVerifiedCheckTracker {
         }
         // Match configured auto-check commands BEFORE skipping read-only inspection bash calls
         // so standalone read-only Git checks (e.g. `git diff --check`) are still passively claimed.
-        const bashCmdStr =
+        const toolCmdMeta =
           category === "bash" && ev.inputTruncated !== true
-            ? extractCommandFromToolInput(typeof ev.inputText === "string" ? ev.inputText : undefined)
+            ? extractToolCommandMeta(typeof ev.inputText === "string" ? ev.inputText : undefined)
             : null;
+        const cwdMatchesCodeRoot = !toolCmdMeta?.cwd || isSameDirAsCodeRoot(toolCmdMeta.cwd, this.codeRoot);
+        const bashCmdStr = toolCmdMeta && cwdMatchesCodeRoot ? toolCmdMeta.command : null;
         const isReadOnlyBash = Boolean(bashCmdStr && isReadOnlyInspectionBashCommand(bashCmdStr, this.codeRoot));
         const matched =
           bashCmdStr && callId ? matchAutoCheckCommands(bashCmdStr, this.codeRoot, this.autoCheckCommands) : [];

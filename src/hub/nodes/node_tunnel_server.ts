@@ -157,6 +157,7 @@ export interface NodeTunnelServerOptions {
   defaultHttpTimeoutMs?: number;
   onNodeEvent?: (nodeId: string, event: Record<string, unknown>) => void;
   onNodeStateChange?: (nodeId: string, online: boolean) => void;
+  onNodeTerminalDisabled?: (nodeId: string) => void;
 }
 
 function emptySnapshot(): NodeRuntimeSnapshot {
@@ -176,27 +177,35 @@ function projectsSignature(projects: NodeProjectSnapshot[]): string {
   );
 }
 
+function scopeProjectIdForNode(nodeId: string, rawProjectId: string): string {
+  const prefix = `${nodeId}::`;
+  if (rawProjectId.startsWith(prefix)) return rawProjectId;
+  const sepIdx = rawProjectId.indexOf("::");
+  const localId = sepIdx >= 0 ? rawProjectId.slice(sepIdx + 2) : rawProjectId;
+  return formatScopedProjectId(nodeId, localId);
+}
+
 function scopeEventForNode(
   nodeId: string,
   nodeName: string,
   rawEvent: Record<string, unknown>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...rawEvent, nodeId, nodeName };
-  if (typeof out.projectId === "string" && out.projectId.length > 0 && !out.projectId.includes("::")) {
-    out.projectId = formatScopedProjectId(nodeId, out.projectId);
+  if (typeof out.projectId === "string" && out.projectId.length > 0) {
+    out.projectId = scopeProjectIdForNode(nodeId, out.projectId);
   }
   if (out.run && typeof out.run === "object" && !Array.isArray(out.run)) {
     const run = { ...(out.run as Record<string, unknown>) };
-    if (typeof run.projectId === "string" && run.projectId.length > 0 && !run.projectId.includes("::")) {
-      run.projectId = formatScopedProjectId(nodeId, run.projectId);
+    if (typeof run.projectId === "string" && run.projectId.length > 0) {
+      run.projectId = scopeProjectIdForNode(nodeId, run.projectId);
     }
     run.nodeId = nodeId;
     out.run = run;
   }
   if (out.item && typeof out.item === "object" && !Array.isArray(out.item)) {
     const item = { ...(out.item as Record<string, unknown>) };
-    if (typeof item.projectId === "string" && item.projectId.length > 0 && !item.projectId.includes("::")) {
-      item.projectId = formatScopedProjectId(nodeId, item.projectId);
+    if (typeof item.projectId === "string" && item.projectId.length > 0) {
+      item.projectId = scopeProjectIdForNode(nodeId, item.projectId);
     }
     item.nodeId = nodeId;
     out.item = item;
@@ -212,6 +221,7 @@ export class NodeTunnelServer {
   private readonly defaultHttpTimeoutMs: number;
   private readonly onNodeEvent?: (nodeId: string, event: Record<string, unknown>) => void;
   private readonly onNodeStateChange?: (nodeId: string, online: boolean) => void;
+  private readonly onNodeTerminalDisabled?: (nodeId: string) => void;
   private readonly sessions = new Map<string, ConnectedNodeSession>();
   private readonly elicitationOwner = new Map<string, string>();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -226,6 +236,7 @@ export class NodeTunnelServer {
     this.defaultHttpTimeoutMs = options.defaultHttpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS;
     this.onNodeEvent = options.onNodeEvent;
     this.onNodeStateChange = options.onNodeStateChange;
+    this.onNodeTerminalDisabled = options.onNodeTerminalDisabled;
 
     this.heartbeatTimer = setInterval(() => this.tickHeartbeat(), this.heartbeatMs);
     this.heartbeatTimer.unref?.();
@@ -378,7 +389,10 @@ export class NodeTunnelServer {
         if (scoped.type === "elicitation.pending" && frame.event.item && typeof frame.event.item === "object") {
           const rawItem = frame.event.item as PendingElicitationItem;
           if (typeof rawItem.elicitationId === "string" && rawItem.elicitationId) {
-            this.elicitationOwner.set(rawItem.elicitationId, session.nodeId);
+            const existingOwner = this.elicitationOwner.get(rawItem.elicitationId);
+            if (!existingOwner || !this.isNodeOnline(existingOwner)) {
+              this.elicitationOwner.set(rawItem.elicitationId, session.nodeId);
+            }
             const rawProjectId =
               typeof rawItem.projectId === "string" && rawItem.projectId
                 ? rawItem.projectId
@@ -697,6 +711,21 @@ export class NodeTunnelServer {
     return session.snapshot.terminal?.allowRemote === true;
   }
 
+  setNodeTerminalAllowed(nodeId: string, allowRemote: boolean): void {
+    const session = this.sessions.get(nodeId);
+    if (!session) return;
+    session.snapshot = {
+      ...session.snapshot,
+      terminal: {
+        ...(session.snapshot.terminal ?? {}),
+        allowRemote,
+      },
+    };
+    if (!allowRemote) {
+      this.onNodeTerminalDisabled?.(nodeId);
+    }
+  }
+
   private pumpRequestBody(
     session: ConnectedNodeSession,
     pending: PendingHttpRequest,
@@ -754,7 +783,7 @@ export class NodeTunnelServer {
     nodeId: string,
     req: Request,
     targetPath: string,
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; isLocal?: boolean } = {},
   ): Promise<Response> {
     const session = this.sessions.get(nodeId);
     if (!session || !session.handshaked) {
@@ -809,6 +838,7 @@ export class NodeTunnelServer {
       path: targetPath,
       headers,
       hasBody,
+      isLocal: options.isLocal === true,
     });
 
     if (hasBody && req.body) {
@@ -854,7 +884,7 @@ export class NodeTunnelServer {
     port: number,
     req: Request,
     targetPath: string,
-    options: { timeoutMs?: number; taskId?: string } = {},
+    options: { timeoutMs?: number; taskId?: string; stripAuthorization?: boolean } = {},
   ): Promise<Response> {
     const session = this.sessions.get(nodeId);
     if (!session || !session.handshaked) {
@@ -864,11 +894,13 @@ export class NodeTunnelServer {
 
     const reqId = randomUUID();
     const timeoutMs = options.timeoutMs ?? this.defaultHttpTimeoutMs;
+    const stripAuthorization = options.stripAuthorization !== false;
     const method = req.method.toUpperCase();
     const headers: Array<[string, string]> = [];
     req.headers.forEach((value, key) => {
       const lower = key.toLowerCase();
       if (PREVIEW_HOP_BY_HOP_REQUEST_HEADERS.has(lower)) return;
+      if (lower === "authorization" && stripAuthorization) return;
       if (lower === "cookie") {
         const sanitized = stripHubSessionCookieHeader(value);
         if (sanitized) headers.push([key, sanitized]);
@@ -1046,7 +1078,14 @@ export class NodeTunnelServer {
       if (owner === session.nodeId) this.elicitationOwner.delete(eid);
     }
     for (const item of session.snapshot.pendingElicitations) {
-      if (item.elicitationId) this.elicitationOwner.set(item.elicitationId, session.nodeId);
+      if (!item.elicitationId) continue;
+      const existingOwner = this.elicitationOwner.get(item.elicitationId);
+      if (!existingOwner || !this.isNodeOnline(existingOwner)) {
+        this.elicitationOwner.set(item.elicitationId, session.nodeId);
+      }
+    }
+    if (session.snapshot.terminal?.allowRemote !== true) {
+      this.onNodeTerminalDisabled?.(session.nodeId);
     }
     const sig = projectsSignature(session.snapshot.projects);
     if (persistMeta || sig !== session.cachedProjectsSig) {

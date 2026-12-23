@@ -530,8 +530,17 @@ export class HubExecutor {
     await this.supervisor.recoverOrphanedRuns(roots);
   }
 
-  async cancelTaskRun(root: string, taskId: string, runId?: string): Promise<boolean> {
-    return this.supervisor.cancelTaskRun(root, taskId, runId);
+  async cancelTaskRun(
+    root: string,
+    taskId: string,
+    runId?: string,
+    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number },
+  ): Promise<boolean> {
+    return this.supervisor.cancelTaskRun(root, taskId, runId, opts);
+  }
+
+  async waitForTaskSettled(root: string, taskId: string, timeoutMs = 5_000): Promise<boolean> {
+    return this.supervisor.waitForTaskSettled(root, taskId, timeoutMs);
   }
 
   evictTaskWorkers(root: string, taskId: string, reason?: string): number {

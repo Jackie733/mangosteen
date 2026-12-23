@@ -218,14 +218,35 @@ export function RightPanel({
   const { data: diffData, isLoading: diffLoading, isFetching: diffFetching, isError: diffFailed, refetch: refetchDiff } =
     diffQuery;
 
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const busyInvocationRef = useRef(0);
+  const [busyState, setBusyState] = useState<{ key: string; token: number } | null>(null);
+  const busyAction = busyState?.key ?? null;
   const [editingPlan, setEditingPlan] = useState(false);
   const [planDraft, setPlanDraft] = useState("");
-  const [rollbackTarget, setRollbackTarget] = useState<{ hash: string; shortHash: string } | null>(null);
-  const [forceCleanupConfirm, setForceCleanupConfirm] = useState(false);
+  const [rollbackTarget, setRollbackTarget] = useState<{
+    hash: string;
+    shortHash: string;
+    taskId: string;
+    projectId: string | null;
+  } | null>(null);
+  const [forceCleanupConfirm, setForceCleanupConfirm] = useState<{
+    taskId: string;
+    projectId: string | null;
+  } | null>(null);
   const deliveryTrigger = useRef<HTMLButtonElement>(null);
   const { isDesktop, isMac } = useDesktopRuntimeInfo();
   const showWindowControlsHere = isDesktop && !isMac && rightPanelOpen;
+
+  // Reset task-local editing and destructive confirmation state whenever the selected task or project changes
+  // so drafts or dialogs from Task A can never leak into or execute against Task B.
+  useEffect(() => {
+    busyInvocationRef.current += 1;
+    setBusyState(null);
+    setEditingPlan(false);
+    setPlanDraft("");
+    setRollbackTarget(null);
+    setForceCleanupConfirm(null);
+  }, [activeProjectId, selectedTaskId]);
 
   if (!selectedTaskId || !taskData) return <RightPanelFrame open={false} />;
 
@@ -310,62 +331,73 @@ export function RightPanel({
   const deliveryBusy = busyAction !== null || delivery.isSubmitting;
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
-    setBusyAction(key);
+    const token = ++busyInvocationRef.current;
+    setBusyState({ key, token });
     try {
       await fn();
     } catch (err) {
       showToast(err instanceof Error ? err.message : "操作失败", "error");
     } finally {
-      setBusyAction(null);
+      setBusyState((curr) => (curr?.token === token ? null : curr));
     }
   };
 
-  const handleRunReview = () =>
-    runAction("review", async () => {
-      if (!reviewerTarget) return;
+  const handleRunReview = () => {
+    const targetTaskId = selectedTaskId;
+    const targetProjectId = activeProjectId;
+    const targetReviewer = reviewerTarget;
+    const dispatch = activeRun?.status === "running" ? "queue" : "send";
+    return runAction("review", async () => {
+      if (!targetReviewer) return;
       const res = await api.dispatchTurn(
-        selectedTaskId,
+        targetTaskId,
         {
           text: "/review",
-          runnerOverride: reviewerTarget,
-          dispatch: activeRun?.status === "running" ? "queue" : "send",
+          runnerOverride: targetReviewer,
+          dispatch,
         },
-        activeProjectId,
+        targetProjectId,
       );
-      invalidateProjectTasks(activeProjectId, selectedTaskId);
+      invalidateProjectTasks(targetProjectId, targetTaskId);
       showToast(
         res.result.kind === "queued" ? "已加入队列，当前运行结束后执行代码审查" : "已开始代码审查",
         "info",
       );
     });
-  const handleRunChecks = (opts?: { forceFresh?: boolean }) =>
-    runAction("checks", async () => {
+  };
+  const handleRunChecks = (opts?: { forceFresh?: boolean }) => {
+    const targetTaskId = selectedTaskId;
+    const targetProjectId = activeProjectId;
+    return runAction("checks", async () => {
       const res = await api.runTaskChecks(
-        selectedTaskId,
+        targetTaskId,
         { postSystemMessage: false, forceFresh: opts?.forceFresh === true },
-        activeProjectId,
+        targetProjectId,
       );
-      invalidateProjectTasks(activeProjectId, selectedTaskId);
+      invalidateProjectTasks(targetProjectId, targetTaskId);
       showToast(
         res.snapshot.allPassed ? "所有 Checks 已通过" : "存在失败的 Check",
         res.snapshot.allPassed ? "success" : "error",
       );
     });
+  };
 
-  const handleAskFixChecks = (failedResults: TaskCheckResult[]) =>
-    runAction("fix-checks", async () => {
+  const handleAskFixChecks = (failedResults: TaskCheckResult[]) => {
+    const targetTaskId = selectedTaskId;
+    const targetProjectId = activeProjectId;
+    return runAction("fix-checks", async () => {
       const text = formatCheckFixPrompt(failedResults);
       if (!text) return;
       const res = await api.dispatchTurn(
-        selectedTaskId,
+        targetTaskId,
         { text, mode: "auto", dispatch: "send" },
-        activeProjectId,
+        targetProjectId,
       );
-      applyAuthoritativeTaskDetail(activeProjectId, res.detail, {
+      applyAuthoritativeTaskDetail(targetProjectId, res.detail, {
         preserveWorkspaceDerivedStats: true,
         upsertTaskList: true,
       });
-      void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: targetProjectId ? ["tasks", targetProjectId] : ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: qk.hub });
       showToast(
         res.result.kind === "queued"
@@ -374,14 +406,22 @@ export function RightPanel({
         "info",
       );
     });
+  };
 
-  const handleSavePlan = () =>
-    runAction("plan", async () => {
-      await api.saveTaskPlan(selectedTaskId, planDraft, activeProjectId);
-      setEditingPlan(false);
-      invalidateProjectTasks(activeProjectId, selectedTaskId);
+  const handleSavePlan = () => {
+    const targetTaskId = selectedTaskId;
+    const targetProjectId = activeProjectId;
+    const draftContent = planDraft;
+    return runAction("plan", async () => {
+      await api.saveTaskPlan(targetTaskId, draftContent, targetProjectId);
+      const liveUi = useUiStore.getState();
+      if (liveUi.selectedTaskId === targetTaskId && liveUi.activeProjectId === targetProjectId) {
+        setEditingPlan(false);
+      }
+      invalidateProjectTasks(targetProjectId, targetTaskId);
       showToast("已保存 plan.md", "success");
     });
+  };
 
   const overlapFileCount = Array.from(new Set(taskOverlaps.flatMap((o) => o.files))).length;
 
@@ -764,7 +804,14 @@ export function RightPanel({
                     <MenuSubPopup className="min-w-52 max-w-72">
                       {checkpoints.map((cp) => (
                         <MenuItem key={cp.hash} disabled={deliveryBusy} title={cp.subject}
-                          onClick={() => setRollbackTarget({ hash: cp.hash, shortHash: cp.shortHash })}>
+                          onClick={() =>
+                            setRollbackTarget({
+                              hash: cp.hash,
+                              shortHash: cp.shortHash,
+                              taskId: selectedTaskId,
+                              projectId: activeProjectId,
+                            })
+                          }>
                           <RotateCcw aria-hidden="true" className="size-3.5 shrink-0" />
                           <span className="shrink-0 font-mono text-xs text-muted-foreground">{cp.shortHash}</span>
                           <span className="truncate">{cp.subject}</span>
@@ -776,17 +823,22 @@ export function RightPanel({
                 {canDeliver && (
                   <>
                     <MenuSeparator />
-                    <MenuItem variant="destructive" disabled={deliveryBusy} onClick={() =>
+                    <MenuItem variant="destructive" disabled={deliveryBusy} onClick={() => {
+                      const targetTaskId = selectedTaskId;
+                      const targetProjectId = activeProjectId;
                       void runAction("cleanup-wt", async () => {
-                        const res = await api.cleanupWorktree(selectedTaskId, false, activeProjectId);
+                        const res = await api.cleanupWorktree(targetTaskId, false, targetProjectId);
                         if (!res.cleaned && res.hadUnsavedWork) {
-                          setForceCleanupConfirm(true);
+                          const liveUi = useUiStore.getState();
+                          if (liveUi.selectedTaskId === targetTaskId && liveUi.activeProjectId === targetProjectId) {
+                            setForceCleanupConfirm({ taskId: targetTaskId, projectId: targetProjectId });
+                          }
                           return;
                         }
-                        invalidateProjectTasks(activeProjectId, selectedTaskId);
+                        invalidateProjectTasks(targetProjectId, targetTaskId);
                         showToast("已清理 Worktree", "success");
-                      })
-                    }>
+                      });
+                    }}>
                       <Trash2 aria-hidden="true" className="size-3.5" /> 清理 Worktree
                     </MenuItem>
                   </>
@@ -847,6 +899,7 @@ export function RightPanel({
         <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-4" }}>
           {effectiveTab === "checks" && (
             <ChecksTab
+              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
               projectId={activeProjectId}
               taskId={selectedTaskId}
               detail={detail}
@@ -945,6 +998,7 @@ export function RightPanel({
 
           {effectiveTab === "files" && (
             <ScratchFilesTab
+              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
               projectId={activeProjectId}
               taskId={selectedTaskId}
               isClosed={isClosed}
@@ -955,6 +1009,7 @@ export function RightPanel({
 
           {effectiveTab === "context" && (
             <ContextTab
+              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
               projectId={activeProjectId}
               taskId={selectedTaskId}
               state={state}
@@ -966,6 +1021,7 @@ export function RightPanel({
 
           {effectiveTab === "runs" && (
             <RunsTab
+              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
               projectId={activeProjectId}
               taskId={selectedTaskId}
               runs={state.runs}
@@ -992,8 +1048,8 @@ export function RightPanel({
                 const target = rollbackTarget;
                 setRollbackTarget(null);
                 void runAction(`rb-${target.hash}`, async () => {
-                  await api.rollbackWorktree(selectedTaskId, target.hash, activeProjectId);
-                  invalidateProjectTasks(activeProjectId, selectedTaskId);
+                  await api.rollbackWorktree(target.taskId, target.hash, target.projectId);
+                  invalidateProjectTasks(target.projectId, target.taskId);
                   showToast(`已回滚到 ${target.shortHash}`, "success");
                 });
               }}
@@ -1005,7 +1061,10 @@ export function RightPanel({
       </AlertDialog>
 
       {/* coss AlertDialog: Force Worktree Cleanup */}
-      <AlertDialog open={forceCleanupConfirm} onOpenChange={setForceCleanupConfirm}>
+      <AlertDialog
+        open={Boolean(forceCleanupConfirm)}
+        onOpenChange={(next) => !next && setForceCleanupConfirm(null)}
+      >
         <AlertDialogPopup>
           <AlertDialogHeader>
             <AlertDialogTitle>强制清理 Worktree？</AlertDialogTitle>
@@ -1018,10 +1077,12 @@ export function RightPanel({
             <Button
               variant="destructive"
               onClick={() => {
-                setForceCleanupConfirm(false);
+                if (!forceCleanupConfirm) return;
+                const target = forceCleanupConfirm;
+                setForceCleanupConfirm(null);
                 void runAction("cleanup-wt-force", async () => {
-                  await api.cleanupWorktree(selectedTaskId, true, activeProjectId);
-                  invalidateProjectTasks(activeProjectId, selectedTaskId);
+                  await api.cleanupWorktree(target.taskId, true, target.projectId);
+                  invalidateProjectTasks(target.projectId, target.taskId);
                   showToast("已清理 Worktree", "success");
                 });
               }}

@@ -440,50 +440,102 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 function tryBreakStaleLock(lockPath: string, staleMs = LOCK_STALE_MS): boolean {
+  let preStat: fs.Stats | undefined;
+  try {
+    preStat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+  if (!preStat) return false;
+
+  let shouldBreak = false;
   try {
     const raw = fs.readFileSync(lockPath, "utf8");
     const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
-    const dead = typeof parsed.pid === "number" && !isProcessAlive(parsed.pid);
-    const expired = typeof parsed.createdAt === "number" && Date.now() - parsed.createdAt > staleMs;
-    if (dead || expired) {
-      fs.rmSync(lockPath, { force: true });
-      return true;
+    if (typeof parsed.pid === "number") {
+      // Never steal a lock owned by a live process (eliminates wall-clock jump / slow-op theft).
+      shouldBreak = !isProcessAlive(parsed.pid);
+    } else {
+      shouldBreak =
+        typeof parsed.createdAt === "number"
+          ? Date.now() - parsed.createdAt > staleMs
+          : Date.now() - preStat.mtimeMs > staleMs;
     }
   } catch {
-    const stat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
-    if (stat && Date.now() - stat.mtimeMs > staleMs) {
-      fs.rmSync(lockPath, { force: true });
-      return true;
-    }
+    shouldBreak = Date.now() - preStat.mtimeMs > staleMs;
   }
-  return false;
+  if (!shouldBreak) return false;
+
+  // Re-verify inode identity right before unlinking to narrow concurrent stale-break ABA races.
+  try {
+    const curStat = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!curStat || curStat.dev !== preStat.dev || curStat.ino !== preStat.ino) {
+      return false;
+    }
+    fs.rmSync(lockPath, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function tryCreateLockFile(lockPath: string, holderMeta?: Record<string, string>): string | null {
   const token = randomUUID();
+  const payload = JSON.stringify({
+    token,
+    pid: process.pid,
+    createdAt: Date.now(),
+    ...(holderMeta && Object.keys(holderMeta).length > 0 ? { holder: holderMeta } : {}),
+  });
+  // Write payload to a private temp file and publish via atomic `linkSync` (fails with EEXIST
+  // atomically on POSIX) so no concurrent process ever observes a zero-byte lock file.
+  const tmpPath = `${lockPath}.init-${token}`;
   try {
     const fd = fs.openSync(
-      lockPath,
+      tmpPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
       0o600,
     );
     try {
-      const payload = {
-        token,
-        pid: process.pid,
-        createdAt: Date.now(),
-        ...(holderMeta && Object.keys(holderMeta).length > 0 ? { holder: holderMeta } : {}),
-      };
-      fs.writeFileSync(fd, JSON.stringify(payload), "utf8");
+      fs.writeFileSync(fd, payload, "utf8");
     } finally {
       fs.closeSync(fd);
     }
-    return token;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-      throw error;
+    try {
+      fs.linkSync(tmpPath, lockPath);
+      return token;
+    } catch (linkErr) {
+      const code = (linkErr as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
+        return null;
+      }
+      // Fallback for filesystems that do not support hard links (e.g. FAT/certain network mounts).
+      if (code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
+        try {
+          const fallbackFd = fs.openSync(
+            lockPath,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
+            0o600,
+          );
+          try {
+            fs.writeFileSync(fallbackFd, payload, "utf8");
+          } finally {
+            fs.closeSync(fallbackFd);
+          }
+          return token;
+        } catch (fallbackErr) {
+          if ((fallbackErr as NodeJS.ErrnoException).code === "EEXIST") return null;
+          throw fallbackErr;
+        }
+      }
+      throw linkErr;
     }
-    return null;
+  } finally {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore already-removed init file.
+    }
   }
 }
 

@@ -8,7 +8,12 @@ import { createCodexClientConnection, type CodexClientConnection } from "../code
 import { ACP_PROFILES, type AcpHarnessProfile } from "../drivers/acp_profiles.ts";
 import { createAcpClientConnection, type AcpClientConnection } from "../drivers/acp_driver.ts";
 import { resolveHubDir } from "../registry.ts";
-import { canonicalOrSelf, isProcessGroupAlive, terminateOrphanedProcessGroup } from "./types.ts";
+import {
+  canonicalOrSelf,
+  isProcessGroupAlive,
+  readProcessIdentity,
+  terminateOrphanedProcessGroup,
+} from "./types.ts";
 
 export const DEFAULT_WARM_WORKER_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>(["agy", "codex"]);
 export const DEFAULT_MAX_IDLE_PER_HARNESS: Readonly<Partial<Record<HarnessId, number>>> = {
@@ -82,6 +87,7 @@ interface WarmWorkerEntryBase {
   readonly harness: HarnessId;
   readonly codeRoot: string;
   readonly child: ChildProcess;
+  readonly workerIdentity?: string;
   state: "leased" | "idle" | "disposed";
   readonly createdAt: number;
   lastUsedAt: number;
@@ -135,6 +141,7 @@ export interface WorkerPoolStats {
 interface PersistedWarmWorkerRecord {
   workerId: string;
   workerPid: number;
+  workerIdentity?: string;
   hubPid: number;
   root: string;
   taskId: string;
@@ -347,6 +354,7 @@ export class ProtocolWorkerPool {
       stdio: ["pipe", "pipe", "pipe"],
       env: spawnEnv,
     });
+    const workerIdentity = typeof child.pid === "number" && child.pid > 0 ? (readProcessIdentity(child.pid) ?? undefined) : undefined;
 
     // Keep stderr flowing while idle so kernel pipe buffers can never stall a warm worker.
     const stderrNoop = () => {};
@@ -367,6 +375,7 @@ export class ProtocolWorkerPool {
             harness: req.harness,
             codeRoot,
             child,
+            ...(workerIdentity ? { workerIdentity } : {}),
             connection: createCodexClientConnection(child),
             state: "leased",
             createdAt: now,
@@ -385,6 +394,7 @@ export class ProtocolWorkerPool {
             harness: req.harness,
             codeRoot,
             child,
+            ...(workerIdentity ? { workerIdentity } : {}),
             connection: createAcpClientConnection(child, req.profile),
             state: "leased",
             createdAt: now,
@@ -539,7 +549,12 @@ export class ProtocolWorkerPool {
         continue;
       }
       if (isProcessAlive(rec.workerPid) || isProcessGroupAlive(rec.workerPid)) {
-        if (terminateOrphanedProcessGroup(rec.workerPid)) {
+        if (
+          terminateOrphanedProcessGroup(rec.workerPid, {
+            ...(rec.workerIdentity ? { identity: rec.workerIdentity } : {}),
+            envMarker: { key: "MANGOSTEEN_WORKER_ID", value: rec.workerId },
+          })
+        ) {
           recovered += 1;
         }
       }
@@ -630,6 +645,7 @@ export class ProtocolWorkerPool {
         record: {
           workerId: entry.id,
           workerPid: pid,
+          ...(entry.workerIdentity ? { workerIdentity: entry.workerIdentity } : {}),
           hubPid: process.pid,
           root: entry.root,
           taskId: entry.taskId,
@@ -677,6 +693,7 @@ export class ProtocolWorkerPool {
         existingEntries.push({
           workerId: entry.id,
           workerPid: pid,
+          ...(entry.workerIdentity ? { workerIdentity: entry.workerIdentity } : {}),
           hubPid: process.pid,
           root: entry.root,
           taskId: entry.taskId,

@@ -576,7 +576,13 @@ export function connectMangosteenWs(): () => void {
       // detail.isRunning fallback covers us until the next phase event arrives.
       store.clearPipelinePhases();
       void queryClient.invalidateQueries({ queryKey: qk.hub });
+      void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+      void queryClient.invalidateQueries({ queryKey: ["project"] });
+      void queryClient.invalidateQueries({ queryKey: ["projectBranches"] });
+      void queryClient.invalidateQueries({ queryKey: ["worktreeOverlaps"] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
       void queryClient.invalidateQueries({ queryKey: ["task"] });
+      void queryClient.invalidateQueries({ queryKey: ["taskDiff"] });
     };
 
     ws.onmessage = (evt) => {
@@ -586,7 +592,10 @@ export function connectMangosteenWs(): () => void {
       } catch {
         return;
       }
-      const at = typeof msg.at === "number" ? msg.at : Date.now();
+      // Use browser-local clock for streamStore lifecycle ordering so server-vs-browser
+      // clock skew can never block HTTP resync snapshots.
+      const at = Date.now();
+      const serverAt = typeof msg.at === "number" ? msg.at : at;
       const store = useStreamStore.getState();
 
       switch (msg.type) {
@@ -762,7 +771,7 @@ export function connectMangosteenWs(): () => void {
               taskTitle: typeof msg.taskTitle === "string" ? msg.taskTitle : undefined,
               title: msg.title,
               body: typeof msg.body === "string" ? msg.body : "",
-              at,
+              at: serverAt,
             });
             if (notice) {
               const ui = useUiStore.getState();
@@ -843,6 +852,7 @@ export function connectMangosteenWs(): () => void {
         case "channel.updated":
           void queryClient.invalidateQueries({ queryKey: qk.feishu });
           break;
+        case "mangosteen.reload_ui":
         case "web.reload":
           window.location.reload();
           break;

@@ -34,26 +34,27 @@ export async function getLocalHubJson(host: string, port: number, pathname: stri
   const url = new URL(pathname, base);
   if (url.origin !== new URL(base).origin) throw new Error("Hub probe must use the local origin");
   const request = (token?: string) => {
-    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string }>();
+    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string; mangosteenAuth: boolean }>();
     // No proxy, redirect, or second DNS lookup may receive the session token.
     const req = get(url, { agent: false, signal, headers: token ? { Authorization: `Bearer ${token}` } : undefined }, (response) => {
       const status = response.statusCode ?? 0;
+      const mangosteenAuth = response.headers["x-mangosteen-auth"] === "session";
       if (status !== 200) {
         response.destroy();
-        resolve({ status, body: "" });
+        resolve({ status, body: "", mangosteenAuth });
         return;
       }
       response.setEncoding("utf8");
       const chunks: string[] = [];
       response.on("data", (chunk: string) => chunks.push(chunk));
       response.once("error", reject);
-      response.once("end", () => resolve({ status, body: chunks.join("") }));
+      response.once("end", () => resolve({ status, body: chunks.join(""), mangosteenAuth }));
     });
     req.once("error", reject);
     return promise;
   };
   let result = await request();
-  if (result.status === 401) result = await request(issueSessionToken(hubDir));
+  if (result.status === 401 && result.mangosteenAuth) result = await request(issueSessionToken(hubDir));
   if (result.status !== 200) throw new Error(`GET ${url.pathname} returned HTTP ${result.status}`);
   try { return JSON.parse(result.body) as unknown; } catch { throw new Error(`GET ${url.pathname} returned invalid JSON`); }
 }
@@ -83,7 +84,7 @@ export async function requestLocalHubJson<T = unknown>(
   const payload = body !== undefined ? JSON.stringify(body) : undefined;
 
   const sendOnce = (token?: string) => {
-    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string }>();
+    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string; mangosteenAuth: boolean }>();
     const headers: Record<string, string> = {};
     if (token) headers.Authorization = `Bearer ${token}`;
     if (payload !== undefined) {
@@ -92,11 +93,12 @@ export async function requestLocalHubJson<T = unknown>(
     }
     const req = httpRequest(url, { method, agent: false, signal, headers }, (response) => {
       const status = response.statusCode ?? 0;
+      const mangosteenAuth = response.headers["x-mangosteen-auth"] === "session";
       response.setEncoding("utf8");
       const chunks: string[] = [];
       response.on("data", (chunk: string) => chunks.push(chunk));
       response.once("error", reject);
-      response.once("end", () => resolve({ status, body: chunks.join("") }));
+      response.once("end", () => resolve({ status, body: chunks.join(""), mangosteenAuth }));
     });
     req.once("error", reject);
     if (payload !== undefined) req.write(payload);
@@ -105,7 +107,7 @@ export async function requestLocalHubJson<T = unknown>(
   };
 
   let result = await sendOnce();
-  if (result.status === 401) result = await sendOnce(issueSessionToken(hubDir));
+  if (result.status === 401 && result.mangosteenAuth) result = await sendOnce(issueSessionToken(hubDir));
   let parsed: unknown = null;
   if (result.body) {
     try {

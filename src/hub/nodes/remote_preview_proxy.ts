@@ -1,4 +1,5 @@
 import type { ServerWebSocket } from "bun";
+import { isCrossOriginRequest } from "../../server/auth.ts";
 import type { SandboxPreviewInfo } from "../preview.ts";
 import type { NodeTunnelServer, TunnelStreamHandle } from "./node_tunnel_server.ts";
 
@@ -68,6 +69,8 @@ function resolveProxyHost(bindHost: string, requestHostHeader?: string | null): 
 export interface RemotePreviewProxyOptions {
   /** Returns true when a request on the preview proxy port is authorized (mirrors Hub LAN auth). */
   authenticateRequest?: (req: Request, remoteAddress: string | null) => boolean;
+  /** Identifies Authorization headers carrying Hub credentials (stripped before forwarding to preview apps). */
+  isHubAuthorizationHeader?: (authorizationHeader: string | null) => boolean;
 }
 
 /**
@@ -108,12 +111,19 @@ export class RemotePreviewProxyManager {
     const { nodeId, taskId, remotePort } = input;
     const nodeTunnel = this.nodeTunnel;
     const authenticateRequest = this.options.authenticateRequest;
+    const isHubAuthorizationHeader = this.options.isHubAuthorizationHeader;
 
     const server = Bun.serve<PreviewWsData>({
       hostname: this.bindHost,
       port: 0,
       idleTimeout: 120,
       fetch: async (req, bunServer) => {
+        if (isCrossOriginRequest(req)) {
+          return new Response("Forbidden: cross-origin request rejected", {
+            status: 403,
+            headers: { "Content-Type": "text/plain; charset=utf-8" },
+          });
+        }
         if (authenticateRequest) {
           const remoteAddress = bunServer.requestIP(req)?.address ?? null;
           if (!authenticateRequest(req, remoteAddress)) {
@@ -228,7 +238,19 @@ export class RemotePreviewProxyManager {
           return new Response("WebSocket upgrade failed", { status: 400 });
         }
         try {
-          return await nodeTunnel.proxyPreviewHttp(nodeId, remotePort, req, targetPath, { taskId });
+          // Strip Authorization by default (fail-closed) or whenever it carries Hub credentials;
+          // preserve upstream app credentials (e.g. Basic / app Bearer JWT) when explicitly distinguished.
+          const authHeader = req.headers.get("authorization");
+          const stripAuthorization =
+            !authHeader
+              ? true
+              : isHubAuthorizationHeader
+                ? isHubAuthorizationHeader(authHeader)
+                : true;
+          return await nodeTunnel.proxyPreviewHttp(nodeId, remotePort, req, targetPath, {
+            taskId,
+            stripAuthorization,
+          });
         } catch (err) {
           return new Response(
             `远端沙箱预览不可用：${err instanceof Error ? err.message : String(err)}`,

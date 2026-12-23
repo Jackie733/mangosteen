@@ -232,6 +232,9 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       previewManager.stopProjectPreviews(projectRoot);
       terminalManager.closeByProject(projectRoot);
     },
+    onDisableRemoteTerminal: () => {
+      tunnelClient?.scheduleSnapshotPush(0);
+    },
     handleProjectApi,
   });
 
@@ -289,9 +292,9 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     baseReconnectMs: options.baseReconnectMs,
     maxReconnectMs: options.maxReconnectMs,
     getSnapshot: buildSnapshot,
-    handleHttp: async (req, url) => {
+    handleHttp: async (req, url, ctx) => {
       try {
-        return await handleApi(req, url);
+        return await handleApi(req, url, { isLocal: ctx.isLocal });
       } catch (error) {
         if (error instanceof MangosteenError) {
           return jsonResponse({ error: error.toJSON() }, httpStatusForError(error));

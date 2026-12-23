@@ -23,6 +23,8 @@ export interface TraceCollectorOptions {
   quotaPool: string;
   modelSpec: ResolvedModelPriceSpec;
   onEvent?: (ev: RunTraceEvent) => void;
+  /** Invoked for every `tool.start`/`tool.end` even after `MAX_RUN_TRACE_BYTES` truncation. */
+  onToolLifecycle?: (ev: Pick<RunTraceEvent, "type"> & Record<string, unknown>) => void;
   onMetrics?: (metrics: Partial<AgentRunRecord>) => void;
   onWarning?: (line: string) => void;
 }
@@ -478,6 +480,10 @@ export class RunTraceCollector {
         break;
       default:
         break;
+    }
+
+    if (eventToEmit.type === "tool.start" || eventToEmit.type === "tool.end") {
+      this.opts.onToolLifecycle?.(eventToEmit as Pick<RunTraceEvent, "type"> & Record<string, unknown>);
     }
 
     const isLightweight =

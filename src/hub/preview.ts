@@ -73,24 +73,41 @@ function isPidAlive(pid: number | null | undefined): boolean {
   }
 }
 
-function reapProcessGroup(pid: number | undefined | null): void {
+function isGroupAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function reapProcessGroup(pid: number | undefined | null, child?: ChildProcess | null): void {
   if (!pid || pid <= 0) return;
   if (process.platform === "win32") {
     try {
-      process.kill(pid, "SIGTERM");
+      if (!child || (child.exitCode === null && child.signalCode === null)) {
+        process.kill(pid, "SIGTERM");
+      }
     } catch {
       // Ignore exited process.
     }
     return;
   }
   const pgid = -pid;
+  const childAlreadyExited = Boolean(child && (child.exitCode !== null || child.signalCode !== null));
+  if (childAlreadyExited && !isGroupAlive(pid)) {
+    return;
+  }
   let alive = true;
   try {
     process.kill(pgid, "SIGTERM");
   } catch {
     alive = false;
   }
-  if (!alive) {
+  if (!alive && !childAlreadyExited) {
     try {
       process.kill(pid, "SIGTERM");
       alive = true;
@@ -100,6 +117,17 @@ function reapProcessGroup(pid: number | undefined | null): void {
   }
   if (alive) {
     const timer = setTimeout(() => {
+      const exitedNow = Boolean(child && (child.exitCode !== null || child.signalCode !== null));
+      if (exitedNow) {
+        if (isGroupAlive(pid)) {
+          try {
+            process.kill(pgid, "SIGKILL");
+          } catch {
+            // Process group already exited.
+          }
+        }
+        return;
+      }
       try {
         process.kill(pgid, "SIGKILL");
       } catch {
@@ -111,6 +139,11 @@ function reapProcessGroup(pid: number | undefined | null): void {
       }
     }, 1500);
     timer.unref?.();
+    child?.once("exit", () => {
+      if (!isGroupAlive(pid)) {
+        clearTimeout(timer);
+      }
+    });
   }
 }
 
@@ -431,7 +464,7 @@ export class PreviewManager {
       entry.child = child;
 
       if (isCancelled()) {
-        reapProcessGroup(child.pid);
+        reapProcessGroup(child.pid, child);
         destroyChildStreams(child);
         throw new MangosteenError("invalid_transition", "预览启动已被停止");
       }
@@ -471,7 +504,7 @@ export class PreviewManager {
       while (!isCancelled() && !entry.childExited && Date.now() <= deadline) {
         const open = await probeTcpPort(this.bindHost, port, 250);
         if (isCancelled()) {
-          reapProcessGroup(child.pid);
+          reapProcessGroup(child.pid, child);
           destroyChildStreams(child);
           throw new MangosteenError("invalid_transition", "预览启动已被停止");
         }
@@ -488,7 +521,7 @@ export class PreviewManager {
       }
 
       if (isCancelled()) {
-        reapProcessGroup(child.pid);
+        reapProcessGroup(child.pid, child);
         destroyChildStreams(child);
         throw new MangosteenError("invalid_transition", "预览启动已被停止");
       }
@@ -498,7 +531,7 @@ export class PreviewManager {
         : entry.childExited
           ? `预览进程在端口 ${port} 就绪前提前退出（exit code ${entry.exitCode ?? "unknown"}）`
           : `预览服务在 ${Math.round(readyTimeoutMs / 1000)}s 内未监听端口 ${port}`;
-      reapProcessGroup(child.pid);
+      reapProcessGroup(child.pid, child);
       destroyChildStreams(child);
       if (entry.idleTimer) {
         clearTimeout(entry.idleTimer);
@@ -557,7 +590,7 @@ export class PreviewManager {
     }
     const targetPid = entry.pid;
     const child = entry.child;
-    reapProcessGroup(targetPid);
+    reapProcessGroup(targetPid, child);
     try {
       child?.stdout?.destroy();
       child?.stderr?.destroy();

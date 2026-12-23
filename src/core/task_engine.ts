@@ -953,13 +953,22 @@ export async function finalizeRunStartCommit(
   root: string,
   taskId: string,
   runId: string,
-  opts: { childPid?: number; consumeQueuedTurnId?: string },
+  opts: { childPid?: number; childIdentity?: string; consumeQueuedTurnId?: string },
 ): Promise<void> {
-  if (!opts.childPid && !opts.consumeQueuedTurnId) return;
+  if (!opts.childPid && !opts.childIdentity && !opts.consumeQueuedTurnId) return;
   await mutateTask(root, taskId, undefined, (current) => {
-    const nextRuns = opts.childPid
-      ? current.runs.map((r) => (r.id === runId && r.status === "running" ? { ...r, childPid: opts.childPid } : r))
-      : current.runs;
+    const nextRuns =
+      opts.childPid || opts.childIdentity
+        ? current.runs.map((r) =>
+            r.id === runId && r.status === "running"
+              ? {
+                  ...r,
+                  ...(opts.childPid ? { childPid: opts.childPid } : {}),
+                  ...(opts.childIdentity ? { childIdentity: opts.childIdentity } : {}),
+                }
+              : r,
+          )
+        : current.runs;
     const nextQueuedTurns = opts.consumeQueuedTurnId
       ? current.queuedTurns.filter((item) => item.id !== opts.consumeQueuedTurnId)
       : current.queuedTurns;

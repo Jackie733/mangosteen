@@ -1,4 +1,5 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
 import type { CodeRootLockLease } from "../../core/code_lock.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type {
@@ -46,6 +47,8 @@ export interface LiveRunHandle {
   rawLog: string;
   traceEvents: RunTraceEvent[];
   cancelled: boolean;
+  /** When true (e.g. task delete or discard-close), post-run settlement skips WIP inspection/checkpointing and releases the worktree lease immediately. */
+  skipPostRunWorktree?: boolean;
   waitingElicitationCount: number;
 }
 
@@ -188,6 +191,26 @@ export function resolveGitCommonDirs(codeRoot: string): string[] {
 export function killProcessGroup(child: ChildProcess | undefined): void {
   if (!child?.pid) return;
   const pid = child.pid;
+  const alreadyExited = child.exitCode !== null || child.signalCode !== null;
+  if (alreadyExited) {
+    if (!isProcessGroupAlive(pid)) return;
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!isProcessGroupAlive(pid)) return;
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // Ignore.
+      }
+    }, 1500);
+    timer.unref();
+    return;
+  }
+
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
@@ -197,7 +220,17 @@ export function killProcessGroup(child: ChildProcess | undefined): void {
       // Ignore.
     }
   }
-  setTimeout(() => {
+  const timer = setTimeout(() => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      if (isProcessGroupAlive(pid)) {
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Ignore.
+        }
+      }
+      return;
+    }
     try {
       process.kill(-pid, "SIGKILL");
     } catch {
@@ -207,7 +240,13 @@ export function killProcessGroup(child: ChildProcess | undefined): void {
         // Ignore.
       }
     }
-  }, 1500).unref();
+  }, 1500);
+  timer.unref();
+  child.once("exit", () => {
+    if (!isProcessGroupAlive(pid)) {
+      clearTimeout(timer);
+    }
+  });
 }
 
 /**
@@ -224,14 +263,102 @@ export function isProcessGroupAlive(pgid: number): boolean {
   }
 }
 
+const SUBREAPER_COMM_RE = /^(?:systemd|init|launchd|tini|dumb-init|s6-svscan|docker-init|catatonit|runit|supervisord)$/i;
+
+function isOrphanSubreaperPpid(ppid: number): boolean {
+  if (ppid === 1) return true;
+  if (!Number.isSafeInteger(ppid) || ppid <= 0 || ppid === process.pid) return false;
+  try {
+    const rawComm = execFileSync("ps", ["-o", "comm=", "-p", String(ppid)], {
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+    }).trim();
+    if (!rawComm) return false;
+    const baseName = rawComm.replace(/^-/, "").split("/").pop() ?? "";
+    return SUBREAPER_COMM_RE.test(baseName);
+  } catch {
+    return false;
+  }
+}
+
+export interface OrphanProcessIdentityExpectation {
+  /** Persisted OS process start identity captured via `readProcessIdentity(pid)` at spawn time. */
+  identity?: string;
+  /** Mangosteen environment variable injected at spawn (e.g. `MANGOSTEEN_RUN_ID` or `MANGOSTEEN_WORKER_ID`). */
+  envMarker?: { key: string; value: string };
+}
+
 /**
- * Safely verifies whether a persisted detached child PID is still an orphaned
- * process-group leader (or has surviving orphaned descendants in its process group
- * after the leader exited) before attempting termination.
+ * Captures a stable OS-level start-time identity for a live process so subsequent orphan
+ * recovery can distinguish the original Mangosteen child from an unrelated process that
+ * later reused the same PID.
  */
-export function terminateOrphanedProcessGroup(childPid: number): boolean {
-  if (!Number.isSafeInteger(childPid) || childPid <= 1 || childPid === process.pid) return false;
-  if (process.platform === "win32") return false;
+export function readProcessIdentity(pid: number): string | null {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  if (process.platform === "win32") return null;
+  if (process.platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen >= 0) {
+        const fields = stat.slice(closeParen + 2).trim().split(/\s+/);
+        // Field 22 (1-indexed) is `starttime` in clock ticks since boot; index 19 after `) `.
+        const starttime = fields[19];
+        if (starttime && /^\d+$/.test(starttime)) {
+          return `linux:${starttime}`;
+        }
+      }
+    } catch {
+      // Fall through to `ps` fallback.
+    }
+  }
+  try {
+    const raw = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+    })
+      .replace(/\s+/g, " ")
+      .trim();
+    return raw ? `lstart:${raw}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasProcessEnvMarker(pid: number, marker: { key: string; value: string }): boolean | null {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  const expectedEntry = `${marker.key}=${marker.value}`;
+  if (process.platform === "linux") {
+    try {
+      const raw = fs.readFileSync(`/proc/${pid}/environ`, "utf8");
+      const entries = raw.split("\0");
+      return entries.includes(expectedEntry);
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const raw = execFileSync("ps", ["-Eww", "-o", "command=", "-p", String(pid)], {
+        stdio: ["ignore", "pipe", "ignore"],
+        encoding: "utf8",
+      });
+      if (!raw.trim()) return null;
+      return raw.split(/\s+/).includes(expectedEntry);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function isVerifiedOrphanProcessGroup(childPid: number, expected?: OrphanProcessIdentityExpectation): boolean {
+  // Fail-closed: require at least one persisted process identity or Mangosteen env marker so
+  // a reused PID under a supervisor (e.g. systemd --user, tini) can never be killed blindly.
+  if (!expected || (!expected.identity && !expected.envMarker)) {
+    return false;
+  }
+
   let verifiedOrphan = false;
   try {
     const raw = execFileSync("ps", ["-o", "pgid=,ppid=", "-p", String(childPid)], {
@@ -242,15 +369,24 @@ export function terminateOrphanedProcessGroup(childPid: number): boolean {
       const parts = raw.split(/\s+/);
       const pgid = Number(parts[0]);
       const ppid = Number(parts[1]);
-      // Detached Hub children are process-group leaders (pgid === childPid) and get reparented to init (ppid === 1)
-      // once their parent Hub dies. Requiring both guards against killing unrelated reused PIDs.
-      verifiedOrphan = pgid === childPid && ppid === 1;
+      if (pgid === childPid && isOrphanSubreaperPpid(ppid)) {
+        const idMatch = expected.identity ? readProcessIdentity(childPid) === expected.identity : null;
+        const envMatch = expected.envMarker ? hasProcessEnvMarker(childPid, expected.envMarker) : null;
+        if (idMatch === false) {
+          return false;
+        }
+        if (idMatch === true) {
+          verifiedOrphan = true;
+        } else if (envMatch === true) {
+          verifiedOrphan = true;
+        }
+      }
     }
   } catch {
     // Leader may have already exited while descendants remain in process group `-childPid`.
   }
 
-  if (!verifiedOrphan && isProcessGroupAlive(childPid)) {
+  if (!verifiedOrphan && isProcessGroupAlive(childPid) && expected.envMarker) {
     try {
       const rawGroup = execFileSync("ps", ["-o", "pid=,ppid=", "-g", String(childPid)], {
         stdio: ["ignore", "pipe", "ignore"],
@@ -266,8 +402,17 @@ export function terminateOrphanedProcessGroup(childPid: number): boolean {
         const memberPids = new Set(members.map((m) => m.pid));
         const leaderAlive = memberPids.has(childPid);
         const rootMembers = members.filter((m) => !memberPids.has(m.ppid));
-        if (!leaderAlive && rootMembers.length > 0 && rootMembers.every((m) => m.ppid === 1)) {
-          verifiedOrphan = true;
+        if (!leaderAlive && rootMembers.length > 0 && rootMembers.every((m) => isOrphanSubreaperPpid(m.ppid))) {
+          let matchedAny = false;
+          let contradicted = false;
+          for (const member of rootMembers) {
+            const match = hasProcessEnvMarker(member.pid, expected.envMarker);
+            if (match === true) matchedAny = true;
+            else if (match === false) contradicted = true;
+          }
+          if (matchedAny && !contradicted) {
+            verifiedOrphan = true;
+          }
         }
       }
     } catch {
@@ -275,7 +420,22 @@ export function terminateOrphanedProcessGroup(childPid: number): boolean {
     }
   }
 
-  if (!verifiedOrphan) return false;
+  return verifiedOrphan;
+}
+
+/**
+ * Safely verifies whether a persisted detached child PID is still an orphaned Mangosteen
+ * process-group leader (or has surviving orphaned Mangosteen descendants in its process group
+ * after the leader exited) by checking persisted process identity and/or spawn env markers
+ * before attempting termination.
+ */
+export function terminateOrphanedProcessGroup(
+  childPid: number,
+  expected?: OrphanProcessIdentityExpectation,
+): boolean {
+  if (!Number.isSafeInteger(childPid) || childPid <= 1 || childPid === process.pid) return false;
+  if (process.platform === "win32") return false;
+  if (!isVerifiedOrphanProcessGroup(childPid, expected)) return false;
 
   try {
     process.kill(-childPid, "SIGTERM");
@@ -283,6 +443,8 @@ export function terminateOrphanedProcessGroup(childPid: number): boolean {
     return false;
   }
   setTimeout(() => {
+    if (!isProcessGroupAlive(childPid)) return;
+    if (!isVerifiedOrphanProcessGroup(childPid, expected)) return;
     try {
       process.kill(-childPid, "SIGKILL");
     } catch {

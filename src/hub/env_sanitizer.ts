@@ -145,11 +145,19 @@ const TOOLCHAIN_ENV_PREFIXES: readonly string[] = [
 
 /**
  * Guard against accidental credential leaks via generic toolchain prefixes
- * (e.g. `NPM_TOKEN`, `npm_config__authToken`, `CARGO_REGISTRY_TOKEN`).
+ * (e.g. `NPM_TOKEN`, `npm_config__auth`, `POETRY_PYPI_TOKEN_PYPI`, `GIT_HTTP_EXTRAHEADER`, `GIT_ASKPASS`).
  * Explicit harness auth vars and user-configured `extraAllowlist` bypass this guard intentionally.
  */
 const GENERIC_SECRET_KEY_RE =
-  /(?:^|_)(?:TOKEN|AUTH_?TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|CREDENTIALS)$/i;
+  /(?:^|_)(?:TOKEN|AUTH_?TOKEN|AUTH|SECRET|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIAL|CREDENTIALS|ASKPASS|EXTRAHEADER)(?:$|_)/i;
+/**
+ * Git's `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` forms an atomic tuple
+ * (and `GIT_CONFIG_PARAMETERS` carries arbitrary config assignments); strip the whole group so
+ * child Git commands never fail with incomplete config entries or inherit host auth headers.
+ */
+const SENSITIVE_TOOLCHAIN_EXACT_KEYS = new Set<string>(["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"]);
+const SENSITIVE_TOOLCHAIN_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"] as const;
+const URL_WITH_EMBEDDED_CREDENTIALS_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
 
 interface HarnessEnvRule {
   exact?: readonly string[];
@@ -295,13 +303,21 @@ export function buildSanitizedChildEnv(options: SanitizeEnvOptions): Record<stri
   for (const [key, val] of Object.entries(source)) {
     if (val === undefined) continue;
     let allowed = false;
-    if (BASE_POSIX_ENV_KEYS.has(key) || PROXY_AND_TLS_ENV_KEYS.has(key) || TOOLCHAIN_EXACT_ENV_KEYS.has(key)) {
+    if (BASE_POSIX_ENV_KEYS.has(key)) {
+      allowed = true;
+    } else if (
+      (PROXY_AND_TLS_ENV_KEYS.has(key) || TOOLCHAIN_EXACT_ENV_KEYS.has(key)) &&
+      !URL_WITH_EMBEDDED_CREDENTIALS_RE.test(val)
+    ) {
       allowed = true;
     } else if (options.purpose === "terminal" && key === "SSH_AUTH_SOCK") {
       allowed = true;
     } else if (
       TOOLCHAIN_ENV_PREFIXES.some((prefix) => key.startsWith(prefix)) &&
-      !GENERIC_SECRET_KEY_RE.test(key)
+      !GENERIC_SECRET_KEY_RE.test(key) &&
+      !SENSITIVE_TOOLCHAIN_EXACT_KEYS.has(key) &&
+      !SENSITIVE_TOOLCHAIN_PREFIXES.some((prefix) => key.startsWith(prefix)) &&
+      !URL_WITH_EMBEDDED_CREDENTIALS_RE.test(val)
     ) {
       allowed = true;
     } else if (options.purpose === "agent" && options.harness && matchesHarnessRule(key, options.harness)) {
