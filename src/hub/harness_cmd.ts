@@ -117,11 +117,11 @@ export function resolveRunTimeouts(
 ): { idleTimeoutMs: number; maxDurationMs: number } {
   const defaults = ACTION_TIMEOUT_DEFAULTS[action] ?? ACTION_TIMEOUT_DEFAULTS.turn;
   const maxDurationMs =
-    typeof overrides.timeoutMs === "number" && Number.isFinite(overrides.timeoutMs) && overrides.timeoutMs > 0
+    typeof overrides.timeoutMs === "number" && Number.isFinite(overrides.timeoutMs) && overrides.timeoutMs >= 1
       ? Math.floor(overrides.timeoutMs)
       : defaults.maxDurationMs;
   const rawIdle =
-    typeof overrides.idleTimeoutMs === "number" && Number.isFinite(overrides.idleTimeoutMs) && overrides.idleTimeoutMs > 0
+    typeof overrides.idleTimeoutMs === "number" && Number.isFinite(overrides.idleTimeoutMs) && overrides.idleTimeoutMs >= 1
       ? Math.floor(overrides.idleTimeoutMs)
       : Math.min(defaults.idleTimeoutMs, maxDurationMs);
   return {

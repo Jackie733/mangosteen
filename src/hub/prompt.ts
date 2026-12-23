@@ -1539,7 +1539,7 @@ export function buildDeliverySummaryPrompt(input: Parameters<typeof buildDeliver
 function normalizeDeliverySubject(raw: string): string {
   let subject = sanitizeOutput(raw.replace(/\s+/g, " "), 2000).text.trim();
   subject = subject.replace(/^[-#>*\s]+/, "").trim();
-  subject = subject.replace(/[。.]+$/, "").trim();
+  subject = subject.replace(/[\s。.]+$/, "").trim();
   const chars = Array.from(subject);
   if (chars.length > 120) {
     const cut = chars.slice(0, 120).join("");

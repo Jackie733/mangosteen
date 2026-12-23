@@ -200,13 +200,22 @@ export function sanitizeHarnessSessionTitle(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || /[\r\n]/.test(trimmed)) return null;
 
-  let clean = trimmed
-    .replace(/^#+\s*/, "")
-    .replace(/\s+/g, " ")
-    .replace(/^["""'‘《「]+/, "")
-    .replace(/["""'’》」]+$/, "")
-    .replace(/[。；;]+$/, "")
-    .trim();
+  let clean = trimmed.replace(/\s+/g, " ");
+  for (let i = 0; i < 4; i += 1) {
+    const unquoted = clean
+      .replace(/^["""'‘《「]+/, "")
+      .replace(/["""'’》」]+$/, "")
+      .trim();
+    if (SYSTEM_WRAPPER_TITLE_RE.test(clean) || SYSTEM_WRAPPER_TITLE_RE.test(unquoted)) {
+      return null;
+    }
+    const next = unquoted
+      .replace(/^#+\s*/, "")
+      .replace(/[。；;]+$/, "")
+      .trim();
+    if (next === clean) break;
+    clean = next;
+  }
   if (!clean) return null;
 
   const chars = Array.from(clean);

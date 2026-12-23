@@ -248,11 +248,23 @@ export function createHubApiHandler(context: HubApiContext) {
     }
     return cfg.projects.map((entry) => {
       const existing = projectSnapshotCache.get(entry.root);
-      const snap = existing?.snapshot ?? (() => {
-        const fresh = buildLocalProjectSnapshot(entry.root, executor);
-        projectSnapshotCache.set(entry.root, { snapshot: fresh, at: Date.now() });
-        return fresh;
-      })();
+      let snap = existing?.snapshot;
+      if (!snap) {
+        try {
+          const fresh = buildLocalProjectSnapshot(entry.root, executor);
+          projectSnapshotCache.set(entry.root, { snapshot: fresh, at: Date.now() });
+          snap = fresh;
+        } catch {
+          // Isolate per-project corrupt/legacy metadata errors so one broken project
+          // cannot fail /api/hub/state for healthy projects.
+          snap = {
+            initialized: false,
+            openCount: 0,
+            attentionCount: 0,
+            runningCount: 0,
+          };
+        }
+      }
       return {
         ...entry,
         initialized: snap.initialized,
