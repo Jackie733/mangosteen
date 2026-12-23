@@ -24,12 +24,16 @@ import {
   type TaskMessage,
   type TaskPasteBlock,
 } from "../../../core/types.ts";
-import { api, stagedAttachmentUrl, taskAttachmentUrl, type LiveRunInfo } from "../../api.ts";
+import { api, stagedAttachmentUrl, taskAttachmentUrl, type LiveRunInfo, type ScratchFileEntry } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
 import { useSmoothedStreamText } from "../../hooks/useSmoothedStreamText.ts";
 import { isFailedCheckResult } from "../../lib/checkFixPrompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
+import {
+  findMessageScratchHtmlFiles,
+  hasInlinePreviewableHtmlBlock,
+} from "../../lib/htmlSandbox.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
 import {
   resolveLiveReplyText,
@@ -38,6 +42,7 @@ import {
 } from "../../lib/toolShape.ts";
 import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
+import { useScratchFilePreviewQuery, useScratchFilesQuery } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import {
   EMPTY_OPTIMISTIC_MESSAGES,
@@ -70,8 +75,85 @@ import {
   useRunTraceEvents,
 } from "./ExecutionSteps.tsx";
 import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
+import { HtmlSandboxPreview } from "./HtmlSandboxPreview.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
 import { ReviewCard } from "./ReviewCard.tsx";
+import { useWidgetActions } from "./WidgetActionContext.tsx";
+
+function ScratchHtmlPreviewCard({
+  projectId,
+  taskId,
+  file,
+  stateKey,
+}: {
+  projectId: string | null;
+  taskId: string;
+  file: ScratchFileEntry;
+  stateKey: string | null;
+}) {
+  const widgetActions = useWidgetActions();
+  const lastMtimeRef = useRef<number>(file.mtimeMs);
+  const { data, isLoading, isError, refetch } = useScratchFilePreviewQuery(
+    projectId,
+    taskId,
+    file.path,
+    true,
+  );
+
+  useEffect(() => {
+    if (lastMtimeRef.current !== file.mtimeMs) {
+      lastMtimeRef.current = file.mtimeMs;
+      void refetch();
+    }
+  }, [file.mtimeMs, refetch]);
+
+  if (isLoading && !data) {
+    return (
+      <div
+        data-testid="scratch-html-loading"
+        className="flex items-center gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted-foreground"
+      >
+        <Spinner className="size-3.5 text-brand" />
+        <span>正在加载交互原型 {file.name}…</span>
+      </div>
+    );
+  }
+
+  if (isError || !data?.content || data.truncated) {
+    return (
+      <div
+        data-testid="scratch-html-fallback"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted-foreground"
+      >
+        <span className="font-mono text-foreground">{file.path}</span>
+        {widgetActions?.openScratchFile && (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            onClick={() => widgetActions.openScratchFile!(file.path)}
+          >
+            在右侧文件栏查看
+          </Button>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <HtmlSandboxPreview
+      code={data.content}
+      filePath={file.path}
+      defaultMode="preview"
+      stateKey={stateKey}
+      onOpenInRightPanel={
+        widgetActions?.openScratchFile
+          ? () => widgetActions.openScratchFile!(file.path)
+          : undefined
+      }
+    />
+  );
+}
 
 function CopyMessageButton({
   text,
@@ -254,6 +336,7 @@ function AssistantMessageItem({
   isLastAssistant,
   hasLaterMessages,
   prevUserMsg,
+  scratchFiles,
   onReuseAttachment,
   onRetryAssistant,
 }: {
@@ -271,6 +354,7 @@ function AssistantMessageItem({
   isLastAssistant: boolean;
   hasLaterMessages: boolean;
   prevUserMsg?: TaskMessage;
+  scratchFiles?: readonly ScratchFileEntry[];
   onReuseAttachment: (meta: AttachmentMeta) => void;
   onRetryAssistant?: (
     assistantMsg: TaskMessage,
@@ -350,6 +434,18 @@ function AssistantMessageItem({
     () => (msg && embeddedIds ? (msg.attachments ?? []).filter((a) => !embeddedIds.has(a.id)) : []),
     [msg, embeddedIds],
   );
+  const inlineScratchHtmlFiles = useMemo(() => {
+    if (!isGeneral || !msg || streaming || !scratchFiles || scratchFiles.length === 0) return [];
+    if (hasInlinePreviewableHtmlBlock(msg.text)) return [];
+    return findMessageScratchHtmlFiles({
+      markdown: msg.text,
+      scratchFiles,
+      isLatestAssistant: isLastAssistant,
+      runStartedAt: runRecord?.startedAt,
+      runEndedAt: runRecord?.endedAt ?? undefined,
+    });
+  }, [isGeneral, msg, streaming, scratchFiles, isLastAssistant, runRecord?.startedAt, runRecord?.endedAt]);
+  const markdownScopeKey = runId ? `run-${runId}` : msg?.id ?? null;
 
   const mediaContextValue = useMemo(
     () => ({
@@ -443,7 +539,23 @@ function AssistantMessageItem({
             </div>
           )}
 
-          {contentText ? <MarkdownContent content={contentText} streaming={streaming} /> : null}
+          {contentText ? (
+            <MarkdownContent content={contentText} streaming={streaming} scopeKey={markdownScopeKey} />
+          ) : null}
+
+          {inlineScratchHtmlFiles.length > 0 && (
+            <div className="mt-3 flex flex-col gap-3" data-testid="scratch-html-inline-list">
+              {inlineScratchHtmlFiles.map((file) => (
+                <ScratchHtmlPreviewCard
+                  key={file.path}
+                  projectId={projectId}
+                  taskId={taskId}
+                  file={file}
+                  stateKey={markdownScopeKey ? `${markdownScopeKey}:scratch:${file.path}` : null}
+                />
+              ))}
+            </div>
+          )}
         </div>
       </MarkdownMediaProvider>
 
@@ -707,6 +819,7 @@ export function MessageFeed({
   const addAttachments = useDraftStore((s) => s.addAttachments);
   const showToast = useUiStore((s) => s.showToast);
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
+  const { data: scratchFilesData } = useScratchFilesQuery(projectId, taskId, isGeneral);
 
   const runsById = useMemo(() => {
     const map = new Map<string, AgentRunRecord>();
@@ -1382,6 +1495,7 @@ export function MessageFeed({
               isLastAssistant={msg.id === lastAssistantMsgId}
               hasLaterMessages={msgIndex < messages.length - 1}
               prevUserMsg={prevUserMsg}
+              scratchFiles={scratchFilesData?.files}
               onReuseAttachment={onReuseAttachmentSync}
               onRetryAssistant={onRetryAssistant}
             />

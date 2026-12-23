@@ -23,6 +23,7 @@ import {
   useTaskDetailQuery,
   useTaskDiffQuery,
 } from "../../queries.ts";
+import { useDraftStore } from "../../stores/draftStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
 import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -32,6 +33,7 @@ import { FileLinkProvider } from "./FileLinkContext.tsx";
 import { RightPanel } from "./RightPanel.tsx";
 import type { DeliveryBusyAction } from "./TaskDeliveryBar.tsx";
 import { TaskDeliveryDialog } from "./TaskDeliveryDialog.tsx";
+import { WidgetActionProvider, type WidgetActionHandlers } from "./WidgetActionContext.tsx";
 
 export interface DiffFileTarget {
   id: number;
@@ -1162,8 +1164,50 @@ export function MangosteenWorkspace() {
     refetch: retryDiff,
   };
 
+  const widgetActions = useMemo<WidgetActionHandlers>(
+    () => ({
+      fillComposer(text, opts) {
+        const clean = text.trim();
+        if (!clean) return;
+        const ctx = latestLinkContextRef.current;
+        const draftKey = ctx.selectedTaskId ?? `__new__:${ctx.activeProjectId ?? "__local__"}`;
+        const store = useDraftStore.getState();
+        const prevText = store.getDraft(draftKey).text;
+        const nextText =
+          opts?.mode === "replace" || !prevText.trim()
+            ? clean
+            : `${prevText.trimEnd()}\n\n${clean}`;
+        store.patchDraft(draftKey, { text: nextText });
+        const inputEl = document.getElementById("mgs-composer-input");
+        if (inputEl && typeof (inputEl as HTMLElement).focus === "function") {
+          (inputEl as HTMLElement).focus();
+        }
+        if (opts?.toast) {
+          ctx.showToast(opts.toast, "info");
+        }
+      },
+      openScratchFile(relPath) {
+        const clean = relPath.trim();
+        if (!clean) return;
+        handleOpenFileLink({ rawHref: clean, path: clean, isAbsolute: false });
+      },
+      openFile(filePath, line) {
+        const clean = filePath.trim();
+        if (!clean) return;
+        handleOpenFileLink({
+          rawHref: clean,
+          path: clean,
+          isAbsolute: clean.startsWith("/") || /^[a-zA-Z]:[/\\]/.test(clean),
+          ...(line !== undefined ? { line } : {}),
+        });
+      },
+    }),
+    [handleOpenFileLink],
+  );
+
   return (
     <FileLinkProvider value={handleOpenFileLink}>
+      <WidgetActionProvider value={widgetActions}>
       <div className="mangosteen-workspace flex min-w-0 flex-1">
         <CenterStage delivery={deliveryController} />
         <RightPanel
@@ -1234,6 +1278,7 @@ export function MangosteenWorkspace() {
           onOpenChange={setAttentionQueueOpen}
         />
       </div>
+      </WidgetActionProvider>
     </FileLinkProvider>
   );
 }

@@ -203,6 +203,7 @@ function buildRolePrefix(input: {
       `- Help the user discuss, research, analyze, write, or brainstorm naturally. Do not assume there is a codebase to inspect unless the user provides files, attachments, or explicit paths.`,
       `- A clean scratch directory is available if you need to run calculations, test snippets, or save temporary files.`,
       `- When generating images, charts, reports, or downloadable deliverables, save them in the task's scratch directory (or use built-in image generation tools); Mangosteen automatically surfaces generated images inline and lists scratch files in the Files panel.`,
+      `- For interactive UI prototypes, mockups, or custom visual demos, produce a self-contained single-file HTML document using inline CSS/JS/SVG (no external CDN scripts, stylesheets, or network fetches); either save it as a \`.html\` file in the scratch directory (preferred for iterative edits) or emit a complete \`html\` code block—Mangosteen renders it inline in a secure sandbox preview.`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
@@ -211,6 +212,7 @@ function buildRolePrefix(input: {
       `You are working inside Mangosteen in **Plan Mode**.`,
       `- Project source and Git metadata are read-only. Do not modify source, run destructive commands, or run \`git push\`.`,
       `- Inspect the codebase as needed, align on requirements/architecture with the user, and write or update the optional plan document at the task's Plan file path when producing a concrete plan.`,
+      `- If the user asks to preview a quick throwaway interactive UI prototype without editing repository source, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG, no external CDNs) for Mangosteen's sandbox preview.`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
@@ -229,6 +231,7 @@ function buildRolePrefix(input: {
     verificationLine,
     `- Prefer the simplest, minimal, reversible implementation that solves the task cleanly; avoid introducing new persistent stores, endpoints, or cross-lock coordination unless genuinely required. If a fix suggestion would disproportionately expand complexity, propose a simpler fallback or trade-off rather than piling patches on patches.`,
     `- Never run \`git push\`, never modify branches outside this worktree, and never touch \`.git/\` metadata directly.`,
+    `- If the user only asks to preview a quick throwaway interactive UI prototype without modifying repository code, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG, no external CDNs) instead of leaving untracked HTML files in the worktree.`,
     `- ${languageDirective(input.outputLanguage)}`,
   ].join("\n");
 }

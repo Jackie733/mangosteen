@@ -40,23 +40,173 @@ export function hasMarkdownReferenceContext(markdown: string): boolean {
   return false;
 }
 
+export interface UnclosedFenceInfo {
+  lang: string;
+  lineCount: number;
+  body: string;
+}
+
+export interface MarkdownBlockSlice {
+  content: string;
+  /** Set on the trailing slice when the markdown ends inside an unclosed fenced code block. */
+  unclosedFence?: UnclosedFenceInfo;
+}
+
+interface GenericMdastNode {
+  type: string;
+  lang?: string | null;
+  value?: string;
+  children?: GenericMdastNode[];
+  position?: {
+    start?: { offset?: number; column?: number };
+    end?: { offset?: number };
+  };
+}
+
+function stripContainerPrefixFromLine(
+  line: string,
+  bqCount: number,
+  indentWidth: number,
+): string | null {
+  let rest = line;
+  for (let i = 0; i < bqCount; i += 1) {
+    const m = /^[ ]{0,3}>[ ]?/.exec(rest);
+    if (!m) return null;
+    rest = rest.slice(m[0].length);
+  }
+  let consumedCols = 0;
+  let idx = 0;
+  while (idx < rest.length && consumedCols < indentWidth) {
+    const ch = rest[idx]!;
+    if (ch === " ") {
+      consumedCols += 1;
+      idx += 1;
+    } else if (ch === "\t") {
+      const step = 4 - (consumedCols % 4);
+      if (consumedCols + step > indentWidth) break;
+      consumedCols += step;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  return rest.slice(idx);
+}
+
+function measureVisualWidth(raw: string): number {
+  let cols = 0;
+  for (const ch of raw) {
+    if (ch === "\t") cols += 4 - (cols % 4);
+    else cols += 1;
+  }
+  return cols;
+}
+
+function detectUnclosedFenceFromTree(
+  normalized: string,
+  tree: GenericMdastNode,
+): UnclosedFenceInfo | null {
+  if (!tree.children || tree.children.length === 0) return null;
+  let node: GenericMdastNode = tree.children[tree.children.length - 1]!;
+  while (node.children && node.children.length > 0) {
+    node = node.children[node.children.length - 1]!;
+  }
+  if (node.type !== "code") return null;
+
+  const startOffset = node.position?.start?.offset;
+  const endOffset = node.position?.end?.offset;
+  if (typeof startOffset !== "number" || typeof endOffset !== "number" || endOffset <= startOffset) {
+    return null;
+  }
+  // If non-whitespace content follows this code node, it cannot be the trailing unclosed fence.
+  if (normalized.slice(endOffset).trim().length > 0) return null;
+
+  const openLineStart = normalized.lastIndexOf("\n", startOffset - 1) + 1;
+  const openLineEndRaw = normalized.indexOf("\n", startOffset);
+  const openLineEnd = openLineEndRaw === -1 ? normalized.length : openLineEndRaw;
+
+  const openerAtStart = normalized.slice(startOffset, openLineEnd);
+  const openMatch = /^([ ]{0,3})(`{3,}|~{3,})([^\n]*)$/.exec(openerAtStart);
+  if (!openMatch) return null;
+  const marker = openMatch[2]!;
+  const info = (openMatch[3] ?? "").trim();
+  if (marker[0] === "`" && info.includes("`")) return null;
+
+  const fenceChar = marker[0] as "`" | "~";
+  const fenceLen = marker.length;
+  const lang = (typeof node.lang === "string" ? node.lang : info.split(/\s+/)[0] ?? "").trim().toLowerCase();
+
+  // Analyze the CommonMark container prefix before startOffset (blockquotes + list indentation).
+  let containerPrefix = normalized.slice(openLineStart, startOffset);
+  let bqCount = 0;
+  while (true) {
+    const m = /^[ ]{0,3}>[ ]?/.exec(containerPrefix);
+    if (!m) break;
+    bqCount += 1;
+    containerPrefix = containerPrefix.slice(m[0].length);
+  }
+  const indentWidth = measureVisualWidth(containerPrefix);
+
+  const nodeLines = normalized.slice(openLineStart, endOffset).split("\n");
+  const body = typeof node.value === "string" ? node.value : "";
+  const lineCount = body ? body.split("\n").length : Math.max(0, nodeLines.length - 1);
+
+  if (nodeLines.length <= 1) {
+    return { lang, lineCount, body };
+  }
+
+  const lastLine = nodeLines[nodeLines.length - 1]!;
+  const strippedLast = stripContainerPrefixFromLine(lastLine, bqCount, indentWidth);
+  if (strippedLast !== null) {
+    const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+    if (closeRe.test(strippedLast)) {
+      return null;
+    }
+  }
+
+  return { lang, lineCount, body };
+}
+
 /**
- * Splits a Markdown document into top-level renderable blocks using CommonMark + GFM AST node
- * boundaries (`mdast-util-from-markdown`). Because each slice aligns with an exact top-level AST
- * node (preserving leading line indentation for indented lists/blocks), per-block rendering stays
- * structurally identical to full-document parsing both during streaming and after completion.
+ * Detects whether a markdown document ends inside an unclosed fenced code block,
+ * respecting CommonMark container nesting (blockquotes, lists) and 0–3 space closing indentation.
  */
-export function splitMarkdownBlocks(markdown: string): string[] {
+export function detectTrailingUnclosedFence(markdown: string): UnclosedFenceInfo | null {
+  if (!markdown) return null;
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const tree = fromMarkdown(normalized, {
+    extensions: [gfm()],
+    mdastExtensions: [gfmFromMarkdown()],
+  }) as unknown as GenericMdastNode;
+  return detectUnclosedFenceFromTree(normalized, tree);
+}
+
+/**
+ * Splits a Markdown document into top-level blocks along with streaming metadata
+ * (such as whether the trailing slice is an unclosed fenced code block).
+ */
+export function splitMarkdownBlocksWithMeta(markdown: string): MarkdownBlockSlice[] {
   if (!markdown) return [];
   const normalized = markdown.replace(/\r\n?/g, "\n");
   const tree = fromMarkdown(normalized, {
     extensions: [gfm()],
     mdastExtensions: [gfmFromMarkdown()],
-  });
+  }) as unknown as GenericMdastNode;
+
+  const blocks = sliceTopLevelBlocks(normalized, tree);
+  if (blocks.length === 0) return [];
+  const unclosed = detectUnclosedFenceFromTree(normalized, tree);
+  const lastIdx = blocks.length - 1;
+  return blocks.map((content, idx) =>
+    idx === lastIdx && unclosed ? { content, unclosedFence: unclosed } : { content },
+  );
+}
+
+function sliceTopLevelBlocks(normalized: string, tree: GenericMdastNode): string[] {
   const blocks: string[] = [];
   let prevEnd = 0;
 
-  for (const child of tree.children) {
+  for (const child of tree.children ?? []) {
     const startOffset = child.position?.start?.offset;
     const endOffset = child.position?.end?.offset;
     if (typeof startOffset !== "number" || typeof endOffset !== "number" || endOffset <= startOffset) {
@@ -78,6 +228,22 @@ export function splitMarkdownBlocks(markdown: string): string[] {
   }
 
   return blocks;
+}
+
+/**
+ * Splits a Markdown document into top-level renderable blocks using CommonMark + GFM AST node
+ * boundaries (`mdast-util-from-markdown`). Because each slice aligns with an exact top-level AST
+ * node (preserving leading line indentation for indented lists/blocks), per-block rendering stays
+ * structurally identical to full-document parsing both during streaming and after completion.
+ */
+export function splitMarkdownBlocks(markdown: string): string[] {
+  if (!markdown) return [];
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const tree = fromMarkdown(normalized, {
+    extensions: [gfm()],
+    mdastExtensions: [gfmFromMarkdown()],
+  }) as unknown as GenericMdastNode;
+  return sliceTopLevelBlocks(normalized, tree);
 }
 
 export interface MindMapNode {

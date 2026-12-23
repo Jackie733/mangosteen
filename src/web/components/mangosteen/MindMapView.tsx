@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { parseMindMapTree, type MindMapNode } from "../../lib/markdownBlocks.ts";
+import { usePersistedBlockState } from "../../lib/markdownBlockState.ts";
 import { cn } from "../../lib/utils.ts";
 import { Button } from "../ui/button.tsx";
 import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog.tsx";
@@ -413,13 +414,22 @@ function MindMapCanvas({
 export function MindMapView({
   code,
   dark = false,
+  stateKey = null,
 }: {
   code: string;
   dark?: boolean;
+  stateKey?: string | null;
 }) {
   const root = useMemo(() => parseMindMapTree(code), [code]);
-  const [viewMode, setViewMode] = useState<"diagram" | "source">("diagram");
-  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [viewMode, setViewMode] = usePersistedBlockState<"diagram" | "source">(
+    stateKey ? `${stateKey}:mindmap:mode` : null,
+    "diagram",
+  );
+  const [collapsedList, setCollapsedList] = usePersistedBlockState<string[]>(
+    stateKey ? `${stateKey}:mindmap:collapsed` : null,
+    [],
+  );
+  const collapsedIds = useMemo(() => new Set(collapsedList), [collapsedList]);
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fullscreen, setFullscreen] = useState(false);
@@ -430,20 +440,23 @@ export function MindMapView({
   const branchIds = useMemo(() => (root ? collectBranchIds(root) : []), [root]);
   const allCollapsed = branchIds.length > 0 && branchIds.every((id) => collapsedIds.has(id));
 
-  const toggleCollapse = useCallback((id: string) => {
-    setCollapsedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+  const toggleCollapse = useCallback(
+    (id: string) => {
+      setCollapsedList((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return Array.from(next);
+      });
+    },
+    [setCollapsedList],
+  );
 
   const toggleAllBranches = () => {
     if (allCollapsed) {
-      setCollapsedIds(new Set());
+      setCollapsedList([]);
     } else {
-      setCollapsedIds(new Set(branchIds));
+      setCollapsedList([...branchIds]);
     }
   };
 

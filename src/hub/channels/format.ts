@@ -61,14 +61,276 @@ export function stripLocalPathPrefix(rawPath: string, codeRoot?: string | null):
   return clean.replace(/^\/+/, "");
 }
 
+function isFeishuPreviewableHtml(code: string): boolean {
+  const trimmed = code.trim();
+  if (trimmed.length < 60) return false;
+  if (/<!doctype\s+html\b/i.test(trimmed)) return true;
+  if (/<html\b[\s\S]*<\/html>/i.test(trimmed)) return true;
+  if (/<body\b[\s\S]*<\/body>/i.test(trimmed)) return true;
+  return (
+    trimmed.length >= 160 &&
+    /<(?:style|script)\b/i.test(trimmed) &&
+    /<(?:div|main|section|article|header|nav|form|canvas|svg|table|button|input)\b/i.test(trimmed)
+  );
+}
+
+function extractHtmlTitleForFeishu(code: string): string | null {
+  const m = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(code);
+  if (!m?.[1]) return null;
+  const clean = m[1].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  return clean ? shorten(clean, 60) : null;
+}
+
+function formatFeishuChartLabel(raw: unknown, fallbackIdx: number): string | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed ? shorten(trimmed, 28) : `#${fallbackIdx + 1}`;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return String(raw);
+  }
+  return null;
+}
+
+function formatFeishuChartDatum(val: unknown, unit: string): string | null {
+  if (val === null || val === undefined) return "—";
+  if (typeof val === "number") {
+    return Number.isFinite(val) ? `${val}${unit}` : null;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return "—";
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? `${trimmed}${unit}` : null;
+  }
+  if (typeof val === "object" && !Array.isArray(val)) {
+    const pt = val as Record<string, unknown>;
+    if (
+      typeof pt.x === "number" &&
+      Number.isFinite(pt.x) &&
+      typeof pt.y === "number" &&
+      Number.isFinite(pt.y)
+    ) {
+      return `(${pt.x}, ${pt.y})`;
+    }
+  }
+  return null;
+}
+
+function degradeChartBlockForFeishu(code: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(code.trim());
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const dataObj =
+    obj.data && typeof obj.data === "object" && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : obj;
+  const datasets = Array.isArray(dataObj.datasets) ? dataObj.datasets : null;
+  if (!datasets || datasets.length === 0) return null;
+
+  const optionsObj =
+    obj.options && typeof obj.options === "object" && !Array.isArray(obj.options)
+      ? (obj.options as Record<string, unknown>)
+      : undefined;
+  const pluginsObj =
+    optionsObj?.plugins && typeof optionsObj.plugins === "object" && !Array.isArray(optionsObj.plugins)
+      ? (optionsObj.plugins as Record<string, unknown>)
+      : undefined;
+  const titlePlugin =
+    pluginsObj?.title && typeof pluginsObj.title === "object" && !Array.isArray(pluginsObj.title)
+      ? (pluginsObj.title as Record<string, unknown>)
+      : undefined;
+  const rawTitle = typeof obj.title === "string" ? obj.title : typeof titlePlugin?.text === "string" ? titlePlugin.text : "";
+  const title = rawTitle.trim() ? shorten(rawTitle, 80) : "数据图表";
+  const unit = typeof obj.unit === "string" && obj.unit.trim() ? ` ${shorten(obj.unit, 16)}` : "";
+
+  const labels: string[] = [];
+  if (dataObj.labels !== undefined) {
+    if (!Array.isArray(dataObj.labels)) return null;
+    for (let i = 0; i < dataObj.labels.length; i += 1) {
+      const formatted = formatFeishuChartLabel(dataObj.labels[i], i);
+      if (formatted === null) return null;
+      labels.push(formatted);
+    }
+  }
+
+  const dsEntries: Array<{ label: string; values: string[] }> = [];
+  for (let idx = 0; idx < Math.min(datasets.length, 6); idx += 1) {
+    const raw = datasets[idx];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const rec = raw as Record<string, unknown>;
+    const arr = Array.isArray(rec.data) ? rec.data : null;
+    if (!arr || arr.length === 0) return null;
+    const values: string[] = [];
+    for (const datum of arr) {
+      const formatted = formatFeishuChartDatum(datum, unit);
+      if (formatted === null) return null;
+      values.push(formatted);
+    }
+    const label = typeof rec.label === "string" && rec.label.trim() ? shorten(rec.label, 28) : `系列 ${idx + 1}`;
+    dsEntries.push({ label, values });
+  }
+  if (dsEntries.length === 0) return null;
+
+  const rowCount = Math.max(labels.length, ...dsEntries.map((d) => d.values.length));
+  const maxRows = Math.min(rowCount, 8);
+  const lines: string[] = [`**📊 ${title}**`];
+
+  if (dsEntries.length === 1 && labels.length > 0) {
+    const ds = dsEntries[0]!;
+    for (let i = 0; i < maxRows; i += 1) {
+      lines.push(`- ${labels[i] ?? `#${i + 1}`}：${ds.values[i] ?? "—"}`);
+    }
+  } else {
+    for (let i = 0; i < maxRows; i += 1) {
+      const cat = labels[i] ?? `#${i + 1}`;
+      const cells = dsEntries.map((ds) => `${ds.label} ${ds.values[i] ?? "—"}`);
+      lines.push(`- **${cat}**：${cells.join(" · ")}`);
+    }
+  }
+  if (rowCount > maxRows) {
+    lines.push(`- …共 ${rowCount} 项，完整交互图表请在 Mangosteen Web / Desktop 端查看`);
+  }
+  return lines.join("\n");
+}
+
+function degradeDecisionBlockForFeishu(code: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(code.trim());
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const rawItems = Array.isArray(obj.items)
+    ? obj.items
+    : Array.isArray(obj.options)
+      ? obj.options
+      : null;
+  if (!rawItems || rawItems.length < 2) return null;
+
+  const title = typeof obj.title === "string" && obj.title.trim() ? shorten(obj.title, 80) : "方案对比";
+  const lines: string[] = [`**⚖️ ${title}**`];
+
+  rawItems.slice(0, 8).forEach((entry, idx) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return;
+    const rec = entry as Record<string, unknown>;
+    const name = typeof rec.title === "string" ? rec.title.trim() : typeof rec.name === "string" ? rec.name.trim() : "";
+    if (!name) return;
+    const badge =
+      rec.recommended === true
+        ? `（${typeof rec.badge === "string" && rec.badge.trim() ? rec.badge.trim() : "推荐"}）`
+        : typeof rec.badge === "string" && rec.badge.trim()
+          ? `（${rec.badge.trim()}）`
+          : "";
+    const summary = typeof rec.summary === "string" && rec.summary.trim() ? `：${shorten(rec.summary, 120)}` : "";
+    lines.push(`${idx + 1}. **${shorten(name, 60)}**${badge}${summary}`);
+    const pros = Array.isArray(rec.pros) ? rec.pros.filter((v): v is string => typeof v === "string" && v.trim().length > 0) : [];
+    const cons = Array.isArray(rec.cons) ? rec.cons.filter((v): v is string => typeof v === "string" && v.trim().length > 0) : [];
+    if (pros.length > 0) lines.push(`   - 优势：${pros.slice(0, 3).map((p) => shorten(p, 60)).join("；")}`);
+    if (cons.length > 0) lines.push(`   - 不足：${cons.slice(0, 3).map((c) => shorten(c, 60)).join("；")}`);
+  });
+
+  return lines.length > 1 ? lines.join("\n") : null;
+}
+
+function degradeSingleRichFenceForFeishu(lang: string, body: string): string | null {
+  if ((lang === "html" || lang === "htm" || lang === "xhtml") && isFeishuPreviewableHtml(body)) {
+    const title = extractHtmlTitleForFeishu(body);
+    const lineCount = body.split(/\r?\n/).length;
+    const heading = title ? `「${title}」` : "";
+    return `> 🎨 **交互原型已生成**${heading}（${lineCount} 行自包含 HTML）— 请在 Mangosteen Web / Desktop 端查看并操作实时预览。`;
+  }
+  if (lang === "chart" || lang === "chartjs" || lang === "chart.js") {
+    return degradeChartBlockForFeishu(body);
+  }
+  if (lang === "options" || lang === "compare" || lang === "decision") {
+    return degradeDecisionBlockForFeishu(body);
+  }
+  return null;
+}
+
+/**
+ * Replaces rich Web-only fenced blocks (self-contained HTML prototypes, Chart.js JSON,
+ * and structured option-comparison JSON) with concise mobile-friendly summaries so
+ * Feishu messages stay readable and do not blow past the 6,000-char card cap.
+ * Parses CommonMark fence boundaries line-by-line so empty fences and longer closing
+ * fences are respected accurately.
+ */
+export function degradeRichFencesForFeishu(text: string): string {
+  if (!text || (!text.includes("```") && !text.includes("~~~"))) return text;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i]!;
+    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(line);
+    if (!openMatch) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+    const marker = openMatch[1]!;
+    const info = (openMatch[2] ?? "").trim();
+    if (marker[0] === "`" && info.includes("`")) {
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    const fenceChar = marker[0] as "`" | "~";
+    const fenceLen = marker.length;
+    const lang = (info.split(/\s+/)[0] ?? "").toLowerCase();
+    const closeRe = new RegExp(`^[ ]{0,3}${fenceChar}{${fenceLen},}[ \\t]*$`);
+
+    const bodyLines: string[] = [];
+    let closeIdx = -1;
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (closeRe.test(lines[j]!)) {
+        closeIdx = j;
+        break;
+      }
+      bodyLines.push(lines[j]!);
+    }
+
+    if (closeIdx === -1) {
+      // Unclosed fence at EOF: preserve verbatim
+      for (let j = i; j < lines.length; j += 1) {
+        out.push(lines[j]!);
+      }
+      break;
+    }
+
+    const degraded = degradeSingleRichFenceForFeishu(lang, bodyLines.join("\n"));
+    if (degraded !== null) {
+      out.push(degraded);
+    } else {
+      for (let j = i; j <= closeIdx; j += 1) {
+        out.push(lines[j]!);
+      }
+    }
+    i = closeIdx + 1;
+  }
+
+  return out.join("\n");
+}
+
 /**
  * Rewrites unclickable local `file://` and absolute-filesystem Markdown links
  * into crisp inline code spans with relative paths, while keeping real http(s)
- * URLs intact.
+ * URLs intact, and degrades Web-only rich widget fences into mobile-friendly summaries.
  */
 export function sanitizeMarkdownForFeishu(text: string, codeRoot?: string | null): string {
   if (!text) return text;
-  return text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, _label: string, rawHref: string) => {
+  const degraded = degradeRichFencesForFeishu(text);
+  return degraded.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, _label: string, rawHref: string) => {
     const href = rawHref.trim();
     if (/^(https?:|mailto:|tel:|#)/i.test(href)) return full;
     const isFileUrl = /^file:\/\//i.test(href);

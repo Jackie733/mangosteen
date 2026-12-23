@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  AppWindow,
   AtSign,
   Copy,
   Download,
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 import { scratchFileUrl, type ScratchFileEntry } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import { isHtmlFilePath } from "../../lib/htmlSandbox.ts";
 import { cn } from "../../lib/utils.ts";
 import { useScratchFilePreviewQuery, useScratchFilesQuery } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
@@ -20,6 +22,7 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { ImageLightbox, type LightboxImageItem } from "./AttachmentPreview.tsx";
+import { HtmlSandboxPreview } from "./HtmlSandboxPreview.tsx";
 import { MarkdownContent } from "./MarkdownContent.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
 import type { ScratchFileTarget } from "./MangosteenWorkspace.tsx";
@@ -41,6 +44,7 @@ function isSvgPath(p: string): boolean {
 
 function FileKindIcon({ file }: { file: ScratchFileEntry }) {
   if (file.isImage || isSvgPath(file.path)) return <FileImage aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
+  if (isHtmlFilePath(file.path)) return <AppWindow aria-hidden="true" className="size-3.5 shrink-0 text-brand" />;
   if (isMarkdownPath(file.path) || file.path.toLowerCase().endsWith(".txt")) {
     return <FileText aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />;
   }
@@ -70,6 +74,8 @@ export function ScratchFilesTab({
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [lightboxId, setLightboxId] = useState<string | null>(null);
   const [svgViewMode, setSvgViewMode] = useState<"preview" | "source">("preview");
+  const [htmlViewMode, setHtmlViewMode] = useState<"preview" | "source">("preview");
+  const lastPreviewMtimeRef = useRef<{ path: string; mtimeMs: number } | null>(null);
 
   useEffect(() => {
     if (files.length === 0) {
@@ -88,6 +94,7 @@ export function ScratchFilesTab({
 
   const selectedFile = files.find((f) => f.path === selectedPath) ?? files[0] ?? null;
   const selectedIsSvg = Boolean(selectedFile && isSvgPath(selectedFile.path));
+  const selectedIsHtml = Boolean(selectedFile && isHtmlFilePath(selectedFile.path));
   const needsTextPreview = Boolean(selectedFile && selectedFile.isText && (!selectedIsSvg || svgViewMode === "source"));
   const {
     data: previewData,
@@ -101,6 +108,16 @@ export function ScratchFilesTab({
     needsTextPreview && selectedFile ? selectedFile.path : null,
     needsTextPreview,
   );
+
+  // Hot-refresh preview content when the agent updates the currently selected scratch file.
+  useEffect(() => {
+    if (!selectedFile || !needsTextPreview) return;
+    const prev = lastPreviewMtimeRef.current;
+    if (prev && prev.path === selectedFile.path && prev.mtimeMs !== selectedFile.mtimeMs) {
+      void refetchPreview();
+    }
+    lastPreviewMtimeRef.current = { path: selectedFile.path, mtimeMs: selectedFile.mtimeMs };
+  }, [selectedFile, needsTextPreview, refetchPreview]);
 
   const previewableImages: LightboxImageItem[] = files
     .filter((f) => f.isImage || isSvgPath(f.path))
@@ -239,18 +256,20 @@ export function ScratchFilesTab({
               >
                 <RefreshCw aria-hidden="true" className={cn("size-3.5", (isFetching || previewFetching) && "animate-spin")} />
               </Button>
-              {selectedIsSvg && (
+              {(selectedIsSvg || selectedIsHtml) && (
                 <SegmentedControl size="sm">
                   <SegmentedControlItem
-                    data-checked={svgViewMode === "preview" ? "" : undefined}
-                    onClick={() => setSvgViewMode("preview")}
+                    data-testid={selectedIsHtml ? "scratch-html-tab-preview" : undefined}
+                    data-checked={(selectedIsHtml ? htmlViewMode : svgViewMode) === "preview" ? "" : undefined}
+                    onClick={() => (selectedIsHtml ? setHtmlViewMode("preview") : setSvgViewMode("preview"))}
                     className="text-xs"
                   >
                     预览
                   </SegmentedControlItem>
                   <SegmentedControlItem
-                    data-checked={svgViewMode === "source" ? "" : undefined}
-                    onClick={() => setSvgViewMode("source")}
+                    data-testid={selectedIsHtml ? "scratch-html-tab-source" : undefined}
+                    data-checked={(selectedIsHtml ? htmlViewMode : svgViewMode) === "source" ? "" : undefined}
+                    onClick={() => (selectedIsHtml ? setHtmlViewMode("source") : setSvgViewMode("source"))}
                     className="text-xs"
                   >
                     源码
@@ -317,6 +336,33 @@ export function ScratchFilesTab({
               </div>
             ) : previewError ? (
               <div className="py-6 text-center text-xs text-destructive-foreground">无法预览</div>
+            ) : selectedIsHtml && htmlViewMode === "preview" ? (
+              previewData?.truncated ? (
+                <div className="flex flex-col items-center gap-2 rounded-lg border border-border bg-surface px-4 py-6 text-center text-xs text-muted-foreground">
+                  <span>该 HTML 文件超过 256 KB 预览上限，为确保脚本完整暂不支持内联沙箱预览</span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    render={
+                      <a
+                        href={scratchFileUrl(taskId, selectedFile.path, { download: true }, projectId)}
+                        download={selectedFile.name}
+                      />
+                    }
+                  >
+                    <Download aria-hidden="true" className="size-3" />
+                    <span>下载 {selectedFile.name}</span>
+                  </Button>
+                </div>
+              ) : (
+                <HtmlSandboxPreview
+                  code={previewData?.content ?? ""}
+                  filePath={selectedFile.path}
+                  defaultMode="preview"
+                  embedded
+                  maxPreviewHeight={560}
+                />
+              )
             ) : isMarkdownPath(selectedFile.path) ? (
               <div className="prose-sm max-w-none text-xs">
                 <MarkdownMediaProvider

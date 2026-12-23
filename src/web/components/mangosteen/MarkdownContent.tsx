@@ -16,6 +16,7 @@ import {
 } from "react";
 import {
   AlertTriangle,
+  AppWindow,
   Check,
   ChevronDown,
   ChevronUp,
@@ -35,26 +36,53 @@ import { gfm } from "micromark-extension-gfm";
 import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { scratchFileUrl, taskAttachmentUrl, taskDiffImageUrl } from "../../api.ts";
+import { isChartLanguage } from "../../lib/chartSpec.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { getCachedHighlighter, loadCodeHighlighter } from "../../lib/codeHighlightLoader.ts";
+import { isDecisionLanguage } from "../../lib/decisionSpec.ts";
 import {
+  canManuallyPreviewHtml,
+  isHtmlLanguage,
+  isPreviewableHtmlDocument,
+} from "../../lib/htmlSandbox.ts";
+import {
+  detectTrailingUnclosedFence,
   hasMarkdownReferenceContext,
   isMermaidMindmapSyntax,
-  splitMarkdownBlocks,
+  splitMarkdownBlocksWithMeta,
+  type UnclosedFenceInfo,
 } from "../../lib/markdownBlocks.ts";
+import { usePersistedBlockState } from "../../lib/markdownBlockState.ts";
 import { classifyMarkdownHref, type ParsedFileLink } from "../../lib/markdownLinks.ts";
 import { cn } from "../../lib/utils.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Button } from "../ui/button.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { ImageLightbox, isSameOriginDownloadUrl, type LightboxImageItem } from "./AttachmentPreview.tsx";
+import { ChartBlock } from "./ChartBlock.tsx";
+import { DecisionCard } from "./DecisionCard.tsx";
 import { useFileLinkHandler, type FileLinkHandler } from "./FileLinkContext.tsx";
+import { HtmlSandboxPreview } from "./HtmlSandboxPreview.tsx";
 import { useMarkdownMediaContext, type MarkdownMediaContextValue } from "./MarkdownMediaContext.tsx";
 import { MermaidDiagram } from "./MermaidDiagram.tsx";
 import { MindMapView } from "./MindMapView.tsx";
 
 const InsideMarkdownLinkContext = createContext(false);
-const StreamingMarkdownContext = createContext(false);
+
+interface MarkdownBlockContextValue {
+  streaming: boolean;
+  unclosedFence?: UnclosedFenceInfo;
+  scopeKey: string | null;
+}
+
+const DEFAULT_MARKDOWN_BLOCK_CONTEXT: MarkdownBlockContextValue = {
+  streaming: false,
+  scopeKey: null,
+};
+
+const MarkdownBlockContext = createContext<MarkdownBlockContextValue>(
+  DEFAULT_MARKDOWN_BLOCK_CONTEXT,
+);
 
 interface MarkdownRenderContextValue {
   onOpenFileLink: FileLinkHandler | null;
@@ -218,29 +246,94 @@ function renderDiffCode(code: string) {
   );
 }
 
+function shortBlockHash(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i += 1) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(36)}-${input.length.toString(36)}`;
+}
+
 function CodeBlock({ code, lang }: { code: string; lang: string }) {
-  const streaming = useContext(StreamingMarkdownContext);
+  const blockCtx = useContext(MarkdownBlockContext);
   const theme = useUiStore((s) => s.resolvedTheme);
   const lowerLang = lang.trim().toLowerCase();
+  // Use one uniform identity scheme across both streaming block renders and historical full-document renders.
+  const stateKey = blockCtx.scopeKey
+    ? `${blockCtx.scopeKey}:${lowerLang || "text"}:${shortBlockHash(code)}`
+    : null;
+  const [manualHtmlPreview, setManualHtmlPreview] = usePersistedBlockState<boolean>(
+    stateKey ? `${stateKey}:html:manual` : null,
+    false,
+  );
 
-  // Route diagram & mindmap fences to interactive visualizers
+  const isUnclosedThisBlock =
+    blockCtx.streaming &&
+    Boolean(
+      blockCtx.unclosedFence &&
+        blockCtx.unclosedFence.lang === lowerLang &&
+        blockCtx.unclosedFence.body === code,
+    );
+
+  // Route diagram, mindmap, declarative chart/decision, and sandboxed HTML fences
   if (lowerLang === "mermaid") {
-    return <MermaidDiagram code={code} streaming={streaming} />;
+    return <MermaidDiagram code={code} streaming={blockCtx.streaming} />;
   }
   if (lowerLang === "mindmap" || lowerLang === "markmap") {
     if (isMermaidMindmapSyntax(code)) {
-      return <MermaidDiagram code={code} streaming={streaming} />;
+      return <MermaidDiagram code={code} streaming={blockCtx.streaming} />;
     }
-    return <MindMapView code={code} dark={theme === "dark"} />;
+    return <MindMapView code={code} dark={theme === "dark"} stateKey={stateKey} />;
+  }
+  if (isChartLanguage(lowerLang)) {
+    return <ChartBlock code={code} streaming={isUnclosedThisBlock} stateKey={stateKey} />;
+  }
+  if (isDecisionLanguage(lowerLang)) {
+    return <DecisionCard code={code} streaming={isUnclosedThisBlock} stateKey={stateKey} />;
+  }
+  if (isHtmlLanguage(lowerLang)) {
+    if (isUnclosedThisBlock) {
+      return <HtmlSandboxPreview code={code} streaming={true} stateKey={stateKey} />;
+    }
+    if (manualHtmlPreview || isPreviewableHtmlDocument(code)) {
+      return <HtmlSandboxPreview code={code} defaultMode="preview" stateKey={stateKey} />;
+    }
+    if (canManuallyPreviewHtml(code)) {
+      return (
+        <StandardCodeBlock
+          code={code}
+          lang={lang}
+          stateKey={stateKey}
+          onPreviewHtml={() => setManualHtmlPreview(true)}
+        />
+      );
+    }
   }
 
-  return <StandardCodeBlock code={code} lang={lang} />;
+  return <StandardCodeBlock code={code} lang={lang} stateKey={stateKey} />;
 }
 
-function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
+function StandardCodeBlock({
+  code,
+  lang,
+  stateKey = null,
+  onPreviewHtml,
+}: {
+  code: string;
+  lang: string;
+  stateKey?: string | null;
+  onPreviewHtml?: () => void;
+}) {
   const [copied, setCopied] = useState(false);
-  const [wrap, setWrap] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [wrap, setWrap] = usePersistedBlockState<boolean>(
+    stateKey ? `${stateKey}:code:wrap` : null,
+    false,
+  );
+  const [expanded, setExpanded] = usePersistedBlockState<boolean>(
+    stateKey ? `${stateKey}:code:expanded` : null,
+    false,
+  );
   const [highlighterReady, setHighlighterReady] = useState(() => getCachedHighlighter() !== null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -297,6 +390,20 @@ function StandardCodeBlock({ code, lang }: { code: string; lang: string }) {
           )}
         </span>
         <div className="flex shrink-0 items-center gap-0.5">
+          {onPreviewHtml && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="console-msg-code-copy h-6 px-2 text-xs"
+              data-testid="codeblock-preview-html-btn"
+              title="在安全沙箱中预览 HTML"
+              onClick={onPreviewHtml}
+            >
+              <AppWindow aria-hidden="true" className="size-3" />
+              <span>预览</span>
+            </Button>
+          )}
           <Button
             type="button"
             size="icon-xs"
@@ -826,12 +933,20 @@ const STATIC_MARKDOWN_COMPONENTS: Components = {
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   content,
   streaming,
+  unclosedFence,
+  scopeKey,
 }: {
   content: string;
   streaming: boolean;
+  unclosedFence?: UnclosedFenceInfo;
+  scopeKey: string | null;
 }) {
+  const blockCtx = useMemo<MarkdownBlockContextValue>(
+    () => ({ streaming, unclosedFence, scopeKey }),
+    [streaming, unclosedFence, scopeKey],
+  );
   return (
-    <StreamingMarkdownContext.Provider value={streaming}>
+    <MarkdownBlockContext.Provider value={blockCtx}>
       <ReactMarkdown
         remarkPlugins={REMARK_PLUGINS}
         urlTransform={urlTransform}
@@ -839,7 +954,7 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
       >
         {content}
       </ReactMarkdown>
-    </StreamingMarkdownContext.Provider>
+    </MarkdownBlockContext.Provider>
   );
 });
 
@@ -848,18 +963,22 @@ export const MarkdownContent = memo(function MarkdownContent({
   className,
   onOpenFileLink,
   streaming = false,
+  scopeKey = null,
 }: {
   content: string;
   className?: string;
   onOpenFileLink?: FileLinkHandler;
   streaming?: boolean;
+  /** Optional stable message/run identifier for preserving local widget states across streaming -> persisted transitions. */
+  scopeKey?: string | null;
 }) {
   const contextHandler = useFileLinkHandler();
   const mediaContext = useMarkdownMediaContext();
   const effectiveHandler = onOpenFileLink ?? contextHandler;
   const [lightboxImage, setLightboxImage] = useState<LightboxImageItem | null>(null);
   // Lock block vs full-document mode on mount so streaming -> completed never switches tree shape
-  // and remounts completed blocks, while keeping historical static messages on single-pass rendering.
+  // and remounts completed blocks, while falling back to full-document parsing when document-wide
+  // references/footnotes are present (uniform widget state keys keep local UI state intact).
   const [useBlockRendering] = useState(() => streaming);
 
   const renderContextValue = useMemo<MarkdownRenderContextValue>(
@@ -871,24 +990,47 @@ export const MarkdownContent = memo(function MarkdownContent({
     [effectiveHandler, mediaContext],
   );
 
-  const blocks = useMemo(
-    () => (useBlockRendering && !hasMarkdownReferenceContext(content) ? splitMarkdownBlocks(content) : null),
+  const blockSlices = useMemo(
+    () =>
+      useBlockRendering && !hasMarkdownReferenceContext(content)
+        ? splitMarkdownBlocksWithMeta(content)
+        : null,
     [content, useBlockRendering],
+  );
+
+  const fullDocUnclosedFence = useMemo(
+    () => (!blockSlices && streaming ? (detectTrailingUnclosedFence(content) ?? undefined) : undefined),
+    [blockSlices, streaming, content],
+  );
+
+  const fullDocBlockCtx = useMemo<MarkdownBlockContextValue>(
+    () => ({
+      streaming: !blockSlices && streaming,
+      unclosedFence: fullDocUnclosedFence,
+      scopeKey,
+    }),
+    [blockSlices, streaming, fullDocUnclosedFence, scopeKey],
   );
 
   return (
     <MarkdownRenderContext.Provider value={renderContextValue}>
       <div className={cn("console-msg-rich text-base leading-6", streaming && "is-streaming", className)}>
-        {blocks ? (
-          blocks.map((block, idx) => (
-            <MemoMarkdownBlock
-              key={idx}
-              content={block}
-              streaming={streaming && idx === blocks.length - 1}
-            />
-          ))
+        {blockSlices ? (
+          blockSlices.map((slice, idx) => {
+            const isTrailing = idx === blockSlices.length - 1;
+            const blockStreaming = streaming && isTrailing;
+            return (
+              <MemoMarkdownBlock
+                key={idx}
+                content={slice.content}
+                streaming={blockStreaming}
+                unclosedFence={blockStreaming ? slice.unclosedFence : undefined}
+                scopeKey={scopeKey}
+              />
+            );
+          })
         ) : (
-          <StreamingMarkdownContext.Provider value={false}>
+          <MarkdownBlockContext.Provider value={fullDocBlockCtx}>
             <ReactMarkdown
               remarkPlugins={REMARK_PLUGINS}
               urlTransform={urlTransform}
@@ -896,7 +1038,7 @@ export const MarkdownContent = memo(function MarkdownContent({
             >
               {content}
             </ReactMarkdown>
-          </StreamingMarkdownContext.Provider>
+          </MarkdownBlockContext.Provider>
         )}
         {streaming && content.trim().length > 0 && (
           <span className="mgs-stream-cursor" aria-hidden="true" />
