@@ -188,7 +188,7 @@ export function ModelTargetSettings({
           align="start"
           anchor={anchorRef}
           className="w-[min(380px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
-          finalFocus={triggerRef}
+          finalFocus={(closeType) => (closeType === "keyboard" ? triggerRef.current : false)}
           positionerClassName="z-[80]"
           sideOffset={6}
           viewportClassName="p-0"
@@ -204,7 +204,6 @@ export function ModelTargetSettings({
             }}
             onSelect={(option) => {
               handleSelectModelKey(option.key);
-              setOpen(false);
             }}
             footerAddon={
               <ModelEffortSection
@@ -213,16 +212,13 @@ export function ModelTargetSettings({
                 testIdPrefix={effortTestId}
                 title={effortTitle}
                 disabled={disabled}
-                onChange={(nextEffort, meta) => {
+                onChange={(nextEffort) => {
                   rememberModelEffort(currentKey, nextEffort);
                   onChange({
                     harness: value.harness,
                     model: value.model,
                     ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
                   });
-                  if (!meta?.fromArrowKey) {
-                    setOpen(false);
-                  }
                 }}
               />
             }

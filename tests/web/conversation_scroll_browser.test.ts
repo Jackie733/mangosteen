@@ -1429,20 +1429,23 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.keyboard.up("Shift");
       expect(await page.$eval('[data-testid="composer-input"]', (el: Element) => (el as HTMLTextAreaElement).value)).toBe("");
 
-      // Explicitly pick AGY + neon and an xhigh thinking depth inside the unified model+effort popover.
+      // Open unified model+effort configuration popover ONCE: pick model AND effort without premature dismissal,
+      // then light-dismiss directly into the Composer input in a single click.
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-search"]');
       await page.type('[data-testid="composer-model-search"]', "gemini-4");
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-neon"]');
       await page.click('[data-testid="composer-model-option-agy::gemini-4-neon"]');
-      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
       await modelButtonShows("agy/gemini-4-neon");
-
-      await page.click('[data-testid="composer-model-btn"]');
-      await page.waitForSelector('[data-testid="composer-effort-option-xhigh"]');
+      // Popover stays open after model selection so user can immediately adjust thinking depth.
+      await page.waitForSelector('[data-testid="composer-effort-option-xhigh"]', { visible: true });
       await page.click('[data-testid="composer-effort-option-xhigh"]');
-      await page.waitForSelector('[data-testid="composer-effort-option-xhigh"]', { hidden: true, timeout: 5_000 });
       await effortStateShows("xhigh", "极高");
+      // Popover stays open after effort selection too; clicking the visible left area of Composer input light-dismisses and focuses it in one click.
+      expect(await page.$('[data-testid="composer-effort-option-xhigh"]')).not.toBeNull();
+      await page.click('[data-testid="composer-input"]', { offset: { x: 24, y: 16 } });
+      await page.waitForSelector('[data-testid="composer-model-popover"]', { hidden: true, timeout: 5_000 });
+      expect(await page.$eval('[data-testid="composer-input"]', (el: Element) => document.activeElement === el)).toBe(true);
 
       // The first task must run the model the Composer showed.
       await page.type('[data-testid="composer-input"]', "记住模型的第一个任务");
@@ -1513,38 +1516,35 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
 
       // Coordinate clicks must wait until the Composer has reached its destination.
       await waitForComposerSettled(page);
-      // Switch to model B inside that existing task; only its own draft and project memory change.
+      // Switch to model B and adjust effort in a single popover session; only its own draft and project memory change.
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-search"]');
       await page.type('[data-testid="composer-model-search"]', "gpt-6.2");
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
       await page.click('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
-      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
       await modelButtonShows("codex/gpt-6.2-sol");
-      await page.click('[data-testid="composer-model-btn"]');
-      await page.waitForSelector('[data-testid="composer-effort-option-medium"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-medium"]', { visible: true });
       await page.click('[data-testid="composer-effort-option-medium"]');
-      await page.waitForSelector('[data-testid="composer-effort-option-medium"]', { hidden: true, timeout: 5_000 });
       await effortStateShows("medium", "中");
 
-      // Per-model effort memory: switching back to AGY neon restores its remembered xhigh, and back to Codex sol restores medium.
-      await page.click('[data-testid="composer-model-btn"]');
-      await page.waitForSelector('[data-testid="composer-model-search"]');
+      // Per-model effort memory (still inside the same open popover): switching back to AGY neon restores xhigh, and back to Codex sol restores medium.
+      await page.click('[data-testid="composer-model-search"]');
       await page.type('[data-testid="composer-model-search"]', "gemini-4");
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-neon"]');
       await page.click('[data-testid="composer-model-option-agy::gemini-4-neon"]');
-      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
       await modelButtonShows("agy/gemini-4-neon");
       await effortStateShows("xhigh", "极高");
 
-      await page.click('[data-testid="composer-model-btn"]');
-      await page.waitForSelector('[data-testid="composer-model-search"]');
+      await page.click('[data-testid="composer-model-search"]');
       await page.type('[data-testid="composer-model-search"]', "gpt-6.2");
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
       await page.click('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
-      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
       await modelButtonShows("codex/gpt-6.2-sol");
       await effortStateShows("medium", "中");
+
+      // Escape dismisses the configuration popover cleanly.
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="composer-model-popover"]', { hidden: true, timeout: 5_000 });
 
       // Keyboard shortcut Ctrl+. cycles thinking depth without opening the popover.
       await page.focus('[data-testid="composer-input"]');
@@ -1552,12 +1552,13 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.keyboard.press("Period");
       await page.keyboard.up("Control");
       await effortStateShows("high", "高");
-      // Switch back to medium inside the unified popover for the remaining assertions.
+      // Switch back to medium inside the unified popover and dismiss with Escape for the remaining assertions.
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-effort-option-medium"]');
       await page.click('[data-testid="composer-effort-option-medium"]');
-      await page.waitForSelector('[data-testid="composer-effort-option-medium"]', { hidden: true, timeout: 5_000 });
       await effortStateShows("medium", "中");
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="composer-model-popover"]', { hidden: true, timeout: 5_000 });
 
       // A fresh blank canvas must follow the project's latest pick (B), not the submitted draft A.
       await sampleComposerMotion(page, () => page.click(`[data-testid="new-task-btn-${projectAId}"]`));

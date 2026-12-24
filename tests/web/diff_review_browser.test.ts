@@ -182,13 +182,10 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.type('[data-testid="manual-review-select-search"]', "gpt-6.1-terra");
       await page.waitForSelector('[data-testid="manual-review-select-option-codex::gpt-6.1-terra"]');
       await page.click('[data-testid="manual-review-select-option-codex::gpt-6.1-terra"]');
-      await page.waitForSelector('[data-testid="manual-review-select-search"]', { hidden: true, timeout: 5_000 });
 
-      // Adjust thinking depth inside the same unified manual-review picker.
-      await page.click('[data-testid="manual-review-select-trigger"]');
-      await page.waitForSelector('[data-testid="manual-review-effort-option-high"]');
+      // Popover stays open so thinking depth can be adjusted in the same session, then light-dismissed via clicking Review.
+      await page.waitForSelector('[data-testid="manual-review-effort-option-high"]', { visible: true });
       await page.click('[data-testid="manual-review-effort-option-high"]');
-      await page.waitForSelector('[data-testid="manual-review-effort-option-high"]', { hidden: true, timeout: 5_000 });
       await page.waitForFunction(
         () => {
           const trigger = document.querySelector<HTMLElement>('[data-testid="manual-review-select-trigger"]');

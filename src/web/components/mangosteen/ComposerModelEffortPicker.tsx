@@ -172,7 +172,7 @@ export function ComposerModelEffortPicker({
         align="end"
         side="top"
         sideOffset={6}
-        finalFocus={triggerRef}
+        finalFocus={(closeType) => (closeType === "keyboard" ? triggerRef.current : false)}
         data-testid="composer-model-popover"
         className="w-[min(380px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
         viewportClassName="p-0"
@@ -190,7 +190,6 @@ export function ComposerModelEffortPicker({
           }}
           onSelect={(option) => {
             onSelectModel(option);
-            onOpenChange(false);
           }}
           footerAddon={
             <ModelEffortSection
@@ -198,11 +197,8 @@ export function ComposerModelEffortPicker({
               value={currentEffort}
               testIdPrefix="composer-effort"
               disabled={disabled}
-              onChange={(nextEffort, meta) => {
+              onChange={(nextEffort) => {
                 onSelectEffort(nextEffort);
-                if (!meta?.fromArrowKey) {
-                  onOpenChange(false);
-                }
               }}
             />
           }
