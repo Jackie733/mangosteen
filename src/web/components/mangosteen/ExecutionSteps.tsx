@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Bot,
   Check,
@@ -188,6 +188,28 @@ function collapseOneLine(text: string, maxLen = 140): string {
       .map((line) => line.trim())
       .find((line) => line.length > 0) ?? "";
   const compact = firstNonEmpty.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
+}
+
+function collapseLastLine(text: string, maxLen = 140): string {
+  const lines = text.split(/\r?\n/);
+  let fallback = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    if (!fallback) fallback = trimmed;
+    const cleaned = trimmed
+      .replace(/^#+\s+/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/\*\*/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleaned && /[\p{L}\p{N}]/u.test(cleaned)) {
+      return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, maxLen - 1)}…`;
+    }
+  }
+  const compact = fallback.replace(/\s+/g, " ").trim();
   if (compact.length <= maxLen) return compact;
   return `${compact.slice(0, maxLen - 1)}…`;
 }
@@ -855,6 +877,44 @@ export function deriveLiveTimelineActivity(
   return null;
 }
 
+export function deriveLiveStepLabel(
+  nodes: readonly ProcessTimelineNode[],
+  flatSteps: readonly ExecutionStepItem[],
+  hasTrailingText: boolean,
+): string | null {
+  const runningTools = flatSteps.filter((step) => step.kind === "tool" && step.status === "running");
+  if (runningTools.length > 0) {
+    const activeTool = runningTools[runningTools.length - 1]!;
+    const suffix = runningTools.length > 1 ? ` (+${runningTools.length - 1})` : "";
+    if (isUserInteractionTool(activeTool.toolName)) {
+      const detail = collapseOneLine(activeTool.title, 72);
+      return detail ? `等待回答 · ${detail}${suffix}` : `等待你的回答…${suffix}`;
+    }
+    const label = getStepCategoryLabel(activeTool);
+    const detail = collapseOneLine(activeTool.title, 72);
+    const base = detail ? `${label} ${detail}` : `${label}中…`;
+    return `${base}${suffix}`;
+  }
+
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]!;
+    if (node.kind === "thinking" && node.status === "running") {
+      const preview = collapseLastLine(node.text, 72);
+      return preview ? `思考中 · ${preview}` : "思考中…";
+    }
+  }
+
+  if (hasTrailingText) {
+    return "生成回复…";
+  }
+
+  if (nodes.length > 0) {
+    return "思考下一步…";
+  }
+
+  return null;
+}
+
 function buildExploreGroupLabel(
   node: Extract<ProcessTimelineNode, { kind: "explore_group" }>,
 ): string {
@@ -1142,8 +1202,6 @@ function ThinkingBlock({
   const isLive = node.status === "running";
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [liveSec, setLiveSec] = useState(0);
-  const [hasTopOverflow, setHasTopOverflow] = useState(false);
-  const [fullLiveView, setFullLiveView] = useState(false);
   const startedRef = useRef<number>(Date.now());
 
   useEffect(() => {
@@ -1156,28 +1214,21 @@ function ThinkingBlock({
   }, [isLive]);
 
   useEffect(() => {
-    if (!isLive || fullLiveView || !viewportRef.current) {
-      setHasTopOverflow(false);
-      return;
-    }
+    if (!isLive || !open || !viewportRef.current) return;
     const el = viewportRef.current;
     el.scrollTop = el.scrollHeight;
-    setHasTopOverflow(el.scrollTop > 4);
-  }, [isLive, fullLiveView, node.text]);
+  }, [isLive, open, node.text]);
 
   const durationText = isLive
     ? liveSec > 0
       ? `${liveSec}s`
       : ""
     : formatDurationMs(node.durationMs);
-  const preview = collapseOneLine(node.text, 96);
-  // Live streaming thinking stays visible in a compact scrollbar-free ticker unless user collapses it;
-  // completed thinking auto-collapses cleanly to a single quiet row unless user expands it.
-  const isOpen = isLive ? !open : open;
+  const preview = isLive ? collapseLastLine(node.text, 96) : collapseOneLine(node.text, 96);
 
   return (
     <Collapsible
-      open={isOpen}
+      open={open}
       onOpenChange={onToggle}
       data-testid={`execution-step-${node.id}`}
       className="min-w-0"
@@ -1204,7 +1255,7 @@ function ThinkingBlock({
             {durationText}
           </span>
         )}
-        {!isOpen && preview && (
+        {!open && preview && (
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground/80">
             · {preview}
           </span>
@@ -1213,7 +1264,7 @@ function ThinkingBlock({
           aria-hidden="true"
           className={cn(
             "ms-auto size-3 shrink-0 text-muted-foreground/70 transition-transform duration-150",
-            isOpen && "rotate-90",
+            open && "rotate-90",
           )}
         />
       </CollapsibleTrigger>
@@ -1221,20 +1272,9 @@ function ThinkingBlock({
         <div
           ref={viewportRef}
           data-testid={`execution-step-detail-${node.id}`}
-          data-overflow-top={isLive && !fullLiveView && hasTopOverflow ? "true" : undefined}
-          onClick={
-            isLive && hasTopOverflow && !fullLiveView
-              ? () => setFullLiveView(true)
-              : undefined
-          }
-          title={isLive && hasTopOverflow && !fullLiveView ? "点击展开完整思考" : undefined}
           className={cn(
-            "ms-3 me-1 mt-1 mb-1.5 border-s-2 ps-3 pe-1 py-0.5 text-xs leading-relaxed text-muted-foreground",
-            isLive
-              ? fullLiveView
-                ? "max-h-72 overflow-y-auto border-brand/55"
-                : "mgs-thinking-live-viewport max-h-[4.75rem] cursor-pointer overflow-y-auto border-brand/45"
-              : "max-h-72 overflow-y-auto border-border",
+            "ms-3 me-1 mt-1 mb-1.5 max-h-72 overflow-y-auto border-s-2 ps-3 pe-1 py-0.5 text-xs leading-relaxed text-muted-foreground",
+            isLive ? "border-brand/50" : "border-border",
           )}
         >
           <MarkdownContent
@@ -1817,6 +1857,11 @@ export function ExecutionSteps({
   live = false,
   liveThinking,
   liveDelta,
+  hasLiveContent = false,
+  livePhaseFallback,
+  headerTrailing,
+  allowLazyFallback = false,
+  runToolCallsCount,
   defaultExpanded,
   expanded: controlledExpanded,
   onExpandedChange,
@@ -1832,6 +1877,11 @@ export function ExecutionSteps({
   live?: boolean;
   liveThinking?: string;
   liveDelta?: LiveReplyDeltaInput;
+  hasLiveContent?: boolean;
+  livePhaseFallback?: string;
+  headerTrailing?: ReactNode;
+  allowLazyFallback?: boolean;
+  runToolCallsCount?: number;
   defaultExpanded?: boolean;
   expanded?: boolean;
   onExpandedChange?: (next: boolean) => void;
@@ -1841,7 +1891,7 @@ export function ExecutionSteps({
 }) {
   const fileLinkHandler = useFileLinkHandler();
 
-  const [internalExpanded, setInternalExpanded] = useState(() => defaultExpanded ?? live);
+  const [internalExpanded, setInternalExpanded] = useState(() => defaultExpanded ?? false);
   const [userToggled, setUserToggled] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [showAllEditedFiles, setShowAllEditedFiles] = useState(false);
@@ -1888,21 +1938,31 @@ export function ExecutionSteps({
   );
 
   const summaryLabel = summary ? buildStepSummaryLine(summary) : "";
-  if (timelineNodes.length === 0 && !summaryLabel) {
+  const hasLazyEntry = !live && Boolean(runId) && allowLazyFallback;
+  if (timelineNodes.length === 0 && !summaryLabel && !hasLazyEntry && !loading) {
     return null;
   }
 
-  const runningCount = flatSteps.filter((s) => s.status === "running").length;
   const errorCount = flatSteps.filter((s) => s.status === "error").length;
   const displayStepCount = Math.max(flatSteps.length, live ? trackedStepCount : 0);
-
-  const headerText = live
-    ? displayStepCount === 0
-      ? "执行过程"
-      : runningCount > 0
-        ? `${displayStepCount} 步 · ${runningCount} 进行中`
-        : `${displayStepCount} 步`
-    : summaryLabel || `${flatSteps.length} 步`;
+  const liveStepLabel = live
+    ? deriveLiveStepLabel(timelineNodes, flatSteps, hasLiveContent) ?? livePhaseFallback ?? null
+    : null;
+  const completedHeaderText =
+    summaryLabel ||
+    (flatSteps.length > 0
+      ? `${flatSteps.length} 步`
+      : runToolCallsCount && runToolCallsCount > 0
+        ? `执行 ${runToolCallsCount} 个步骤`
+        : "执行过程");
+  const liveActionBadge =
+    live && runAction === "heal"
+      ? "自动修复"
+      : live && runAction === "review"
+        ? "审查"
+        : live && runAction === "plan"
+          ? "规划"
+          : null;
 
   const visibleEditedFiles = showAllEditedFiles ? editedFilesList : editedFilesList.slice(0, 6);
   const hiddenEditedFilesCount = Math.max(0, editedFilesTotal - visibleEditedFiles.length);
@@ -1943,6 +2003,69 @@ export function ExecutionSteps({
     }
   };
 
+  const triggerNode = (
+    <CollapsibleTrigger
+      render={
+        <button
+          type="button"
+          data-testid={live ? "live-execution-steps-trigger" : "message-execution-steps-trigger"}
+          className="group/steps inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+        />
+      }
+    >
+      {expanded ? (
+        <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-65 transition-transform" />
+      ) : (
+        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-65 transition-transform" />
+      )}
+      {live ? (
+        <>
+          <Spinner className="size-3 shrink-0 text-brand" />
+          {displayStepCount > 0 && (
+            <span className="shrink-0 font-medium text-muted-foreground tabular-nums group-hover/steps:text-foreground">
+              {displayStepCount} 步
+            </span>
+          )}
+          {liveStepLabel ? (
+            <>
+              {displayStepCount > 0 && (
+                <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">
+                  ·
+                </span>
+              )}
+              <span
+                data-testid="live-run-phase"
+                className="min-w-0 truncate font-medium text-foreground/90"
+              >
+                {liveStepLabel}
+              </span>
+            </>
+          ) : (
+            displayStepCount === 0 && (
+              <span className="min-w-0 truncate font-medium text-muted-foreground group-hover/steps:text-foreground">
+                执行过程
+              </span>
+            )
+          )}
+        </>
+      ) : (
+        <span className="min-w-0 truncate font-medium text-muted-foreground group-hover/steps:text-foreground">
+          {completedHeaderText}
+        </span>
+      )}
+      {liveActionBadge && (
+        <Badge size="sm" variant="info" className="h-5 shrink-0 px-1.5 text-[11px]">
+          {liveActionBadge}
+        </Badge>
+      )}
+      {errorCount > 0 && (
+        <Badge size="sm" variant="error" className="h-5 shrink-0 px-1.5 text-[11px]">
+          {errorCount} 失败
+        </Badge>
+      )}
+    </CollapsibleTrigger>
+  );
+
   return (
     <Collapsible
       open={expanded}
@@ -1950,34 +2073,14 @@ export function ExecutionSteps({
       data-testid={live ? "live-execution-steps" : "message-execution-steps"}
       className="mb-2 min-w-0"
     >
-      <CollapsibleTrigger
-        render={
-          <button
-            type="button"
-            data-testid={live ? "live-execution-steps-trigger" : "message-execution-steps-trigger"}
-            className="group/steps inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          />
-        }
-      >
-        {expanded ? (
-          <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-65 transition-transform" />
-        ) : (
-          <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 opacity-65 transition-transform" />
-        )}
-        <span className="min-w-0 truncate font-medium text-muted-foreground group-hover/steps:text-foreground">
-          {headerText}
-        </span>
-        {live && runAction === "heal" && (
-          <Badge size="sm" variant="info" className="h-5 shrink-0 px-1.5 text-[11px]">
-            自动修复
-          </Badge>
-        )}
-        {errorCount > 0 && (
-          <Badge size="sm" variant="error" className="h-5 shrink-0 px-1.5 text-[11px]">
-            {errorCount} 失败
-          </Badge>
-        )}
-      </CollapsibleTrigger>
+      {headerTrailing ? (
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+          <div className="min-w-[min(12rem,100%)] max-w-full flex-1">{triggerNode}</div>
+          <div className="ms-auto max-w-full min-w-0 shrink-0">{headerTrailing}</div>
+        </div>
+      ) : (
+        triggerNode
+      )}
 
       <CollapsiblePanel>
         <div className="mt-1 min-w-0">

@@ -897,18 +897,6 @@ body:has(.right-panel-resizer[data-dragging]) {
   50% { opacity: 0.85; }
 }
 
-/* Thinking live viewport: hidden scrollbar + soft top fade when overflowing */
-.mgs-thinking-live-viewport {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-.mgs-thinking-live-viewport::-webkit-scrollbar {
-  display: none;
-}
-.mgs-thinking-live-viewport[data-overflow-top="true"] {
-  mask-image: linear-gradient(to bottom, transparent 0, #000 18px, #000 100%);
-}
-
 .console-msg-table-wrap {
   min-width: 0;
   border: 1px solid var(--border);

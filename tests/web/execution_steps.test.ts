@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { createReplySegmentTracker, partitionTraceAssistantMessages } from "../../src/core/reply_segments.ts";
 import type { RunTraceEvent } from "../../src/core/types.ts";
+import { summarizeTraceSteps } from "../../src/hub/prompt.ts";
 import {
   buildProcessTimeline,
   buildStepSummaryLine,
   computeTraceSeqGapSignature,
+  deriveLiveStepLabel,
   deriveLiveTimelineActivity,
   extractExecutionSteps,
   extractRenderedProseTexts,
@@ -260,6 +262,127 @@ describe("ExecutionSteps helpers", () => {
       expect(liveNode.text).toBe("正在综合设计方案");
     }
     expect(deriveLiveTimelineActivity(timeline, false)).toBe("思考中…");
+    expect(deriveLiveStepLabel(timeline, extractExecutionSteps(events, "分析模块 A\n继续分析模块 B\n正在综合设计方案"), false)).toBe(
+      "思考中 · 正在综合设计方案",
+    );
+  });
+
+  test("derives live collapsed header step label for running tools, parallel tools, thinking, and streaming reply", () => {
+    const editEvents: RunTraceEvent[] = [
+      {
+        seq: 1,
+        ts: 1000,
+        type: "tool.start",
+        turnIndex: 1,
+        callId: "w1",
+        toolName: "edit_file",
+        category: "write",
+        summary: "编辑 src/router.ts",
+      },
+    ];
+    expect(
+      deriveLiveStepLabel(buildProcessTimeline(editEvents), extractExecutionSteps(editEvents), false),
+    ).toBe("编辑 src/router.ts");
+
+    const parallelEvents: RunTraceEvent[] = [
+      ...editEvents,
+      {
+        seq: 2,
+        ts: 1100,
+        type: "tool.start",
+        turnIndex: 1,
+        callId: "r1",
+        toolName: "read_file",
+        category: "read",
+        summary: "读取 src/web/App.tsx",
+      },
+    ];
+    expect(
+      deriveLiveStepLabel(buildProcessTimeline(parallelEvents), extractExecutionSteps(parallelEvents), false),
+    ).toBe("读取 src/web/App.tsx (+1)");
+
+    const askEvents: RunTraceEvent[] = [
+      {
+        seq: 1,
+        ts: 1000,
+        type: "tool.start",
+        turnIndex: 1,
+        callId: "ask1",
+        toolName: "ask_user_question",
+        category: "other",
+        summary: "确认部署目标",
+      },
+    ];
+    expect(
+      deriveLiveStepLabel(buildProcessTimeline(askEvents), extractExecutionSteps(askEvents), false),
+    ).toBe("等待回答 · 确认部署目标");
+
+    const thinkingText = "第一步分析\n**检查路由隔离**\n---";
+    expect(
+      deriveLiveStepLabel(
+        buildProcessTimeline([], thinkingText),
+        extractExecutionSteps([], thinkingText),
+        false,
+      ),
+    ).toBe("思考中 · 检查路由隔离");
+
+    const doneEvents: RunTraceEvent[] = [
+      ...editEvents,
+      {
+        seq: 2,
+        ts: 1200,
+        type: "tool.end",
+        turnIndex: 1,
+        callId: "w1",
+        toolName: "edit_file",
+        category: "write",
+        summary: "编辑 src/router.ts",
+        durationMs: 200,
+      },
+    ];
+    expect(
+      deriveLiveStepLabel(buildProcessTimeline(doneEvents), extractExecutionSteps(doneEvents), true),
+    ).toBe("生成回复…");
+    expect(
+      deriveLiveStepLabel(buildProcessTimeline(doneEvents), extractExecutionSteps(doneEvents), false),
+    ).toBe("思考下一步…");
+    expect(deriveLiveStepLabel([], [], false)).toBeNull();
+
+    // F-2: Pre-tool prose before a completed tool must NOT trick live phase into "生成回复…"
+    const preToolProseEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 900, type: "assistant.message", turnIndex: 1, text: "先分析一下核心路由。" },
+      ...doneEvents.map((ev, idx) => ({ ...ev, seq: idx + 2 })),
+    ];
+    expect(
+      deriveLiveStepLabel(
+        buildProcessTimeline(preToolProseEvents),
+        extractExecutionSteps(preToolProseEvents),
+        Boolean(resolveTrailingLiveText(preToolProseEvents)),
+      ),
+    ).toBe("思考下一步…");
+
+    // F-1: Orphan tool.end (e.g. MCP / Codex fileChange without tool.start) still produces stepsSummary
+    const orphanMcpOnly: RunTraceEvent[] = [
+      {
+        seq: 1,
+        ts: 1000,
+        type: "tool.end",
+        turnIndex: 1,
+        callId: "mcp-1",
+        toolName: "mcp.ticket.lookup",
+        category: "mcp",
+        summary: "查询工单状态",
+        durationMs: 120,
+      },
+    ];
+    expect(summarizeTraceSteps(orphanMcpOnly)).toEqual({
+      readFiles: 0,
+      editedFiles: [],
+      editedFilesCount: 0,
+      commandsRun: 0,
+      commandsFailed: 0,
+      totalTools: 1,
+    });
   });
 
   test("keeps substantial pre-tool markdown prose strictly chronological without duplicating persisted msg.text", () => {

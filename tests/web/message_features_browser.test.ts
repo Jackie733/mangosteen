@@ -161,8 +161,25 @@ describe("Mangosteen v7 Message Actions, Rewind, Code Blocks & Mind Maps", () =>
         await page.click(selector);
       };
 
-      // 1. Verify Route A execution timeline (thinking + commentary + explore group + write)
+      // 1. Verify Route A execution timeline starts collapsed by default, then expand to inspect nodes
       await page.waitForSelector('[data-testid="message-execution-steps"]', { timeout: 10_000 });
+      const stepsExpandedInitially = await page.$eval(
+        '[data-testid="message-execution-steps-trigger"]',
+        (el) => el.getAttribute("aria-expanded"),
+      );
+      expect(stepsExpandedInitially).toBe("false");
+      await clickInView('[data-testid="message-execution-steps-trigger"]');
+      await page.waitForFunction(
+        () => {
+          const panel = document.querySelector('[data-testid="message-execution-steps"] [data-slot="collapsible-panel"]');
+          const btn = document.querySelector('[data-testid="execution-step-toggle-thinking-1"]');
+          if (!panel || !btn) return false;
+          const panelRect = panel.getBoundingClientRect();
+          const btnRect = btn.getBoundingClientRect();
+          return panelRect.height > 0 && panelRect.bottom >= btnRect.bottom - 1 && panel.getAnimations().length === 0;
+        },
+        { timeout: 10_000 },
+      );
       await page.waitForSelector('[data-testid="execution-step-thinking-1"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="execution-commentary-commentary-2"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="execution-explore-group-explore-r1"]', { timeout: 10_000 });
@@ -414,4 +431,111 @@ describe("Mangosteen v7 Message Actions, Rewind, Code Blocks & Mind Maps", () =>
       await browser.close();
     }
   }, 60_000);
+
+  runTest("keeps a lazy-load execution steps trigger on cold load when a persisted message has runId + trace but no stepsSummary", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repoRoot, { title: "Cold-load missing summary trace" });
+    const runId = "run-mcp-cold-1";
+    const runsDir = path.join(repoRoot, ".mangosteen", "tasks", task.id, "runs");
+    fs.mkdirSync(runsDir, { recursive: true });
+    const traceEvents = [
+      {
+        seq: 1,
+        ts: Date.now() - 2000,
+        type: "tool.end",
+        turnIndex: 1,
+        callId: "mcp-1",
+        toolName: "mcp.ticket.lookup",
+        category: "mcp",
+        summary: "查询工单状态",
+        output: "status=open",
+        durationMs: 140,
+      },
+    ];
+    fs.writeFileSync(
+      path.join(runsDir, `${runId}.events.jsonl`),
+      traceEvents.map((ev) => JSON.stringify(ev)).join("\n") + "\n",
+      "utf8",
+    );
+    await upsertTaskRun(repoRoot, task.id, {
+      id: runId,
+      taskId: task.id,
+      action: "turn",
+      harness: "codex",
+      model: "gpt-5",
+      status: "succeeded",
+      startedAt: Date.now() - 2500,
+      endedAt: Date.now() - 1000,
+      exitCode: 0,
+      durationMs: 1500,
+      logPath: `runs/${runId}.log`,
+      tracePath: `runs/${runId}.events.jsonl`,
+    });
+    await appendTaskMessage(repoRoot, task.id, {
+      id: "msg-cold-u1",
+      role: "user",
+      text: "帮我查一下工单状态",
+    });
+    await appendTaskMessage(repoRoot, task.id, {
+      id: "msg-cold-a1",
+      role: "assistant",
+      text: "工单当前处于 open 状态。",
+      runId,
+      harness: "codex",
+      model: "gpt-5",
+      // Intentionally omit stepsSummary to verify cold-load lazy trace entry (F-1).
+    });
+
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 840 });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector(`[data-testid="sidebar-task-${task.id}"]`);
+      await page.click(`[data-testid="sidebar-task-${task.id}"]`);
+
+      await page.waitForSelector('[data-testid="message-execution-steps-trigger"]', { timeout: 10_000 });
+      const initialTrigger = await page.$eval('[data-testid="message-execution-steps-trigger"]', (el) => ({
+        expanded: el.getAttribute("aria-expanded"),
+        text: el.textContent ?? "",
+      }));
+      expect(initialTrigger.expanded).toBe("false");
+      expect(initialTrigger.text).toContain("执行过程");
+
+      // Clicking the trigger lazily fetches the trace and renders the orphan MCP tool.end step.
+      await page.click('[data-testid="message-execution-steps-trigger"]');
+      await page.waitForSelector('[data-testid="execution-step-mcp-1"]', { timeout: 10_000 });
+      const stepText = await page.$eval('[data-testid="execution-step-mcp-1"]', (el) => el.textContent ?? "");
+      expect(stepText).toContain("查询工单状态");
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
 });

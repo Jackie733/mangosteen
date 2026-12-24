@@ -371,10 +371,22 @@ describe("Mangosteen v7 Browser E2E — Unified Stepped Elicitation & Codex Asyn
         expect(tabsText).toContain("归档位置");
         expect(tabsText).toContain("附加优化");
 
-        // Collapse card, then click "去回答" in ExecutionSteps to uncollapse & focus it!
+        // Collapse card, expand live steps, then click "去回答" in ExecutionSteps to uncollapse & focus it!
         await page.click('[data-testid="elicitation-collapse-btn"]');
         await page.waitForSelector('[data-testid="elicitation-tabs-list"]', { hidden: true });
-        await page.waitForSelector('[data-testid="execution-step-focus-question-step-ask-1"]', { timeout: 10_000 });
+        await page.waitForSelector('[data-testid="live-execution-steps-trigger"]', { timeout: 10_000 });
+        await page.click('[data-testid="live-execution-steps-trigger"]');
+        await page.waitForFunction(
+          () => {
+            const panel = document.querySelector('[data-testid="live-execution-steps"] [data-slot="collapsible-panel"]');
+            const btn = document.querySelector('[data-testid="execution-step-focus-question-step-ask-1"]');
+            if (!panel || !btn) return false;
+            const panelRect = panel.getBoundingClientRect();
+            const btnRect = btn.getBoundingClientRect();
+            return panelRect.height > 0 && panelRect.bottom >= btnRect.bottom - 1 && panel.getAnimations().length === 0;
+          },
+          { timeout: 10_000 },
+        );
         await page.click('[data-testid="execution-step-focus-question-step-ask-1"]');
         await page.waitForSelector('[data-testid="elicitation-tabs-list"]', { visible: true });
 
@@ -454,7 +466,19 @@ describe("Mangosteen v7 Browser E2E — Unified Stepped Elicitation & Codex Asyn
         await page.type('[data-testid="composer-input"]', "SCENARIO_MULTI_PAGER");
         await page.click('[data-testid="composer-send-btn"]');
         await page.waitForSelector('[data-testid="elicitation-input-conn"]', { timeout: 10_000 });
-        await page.waitForSelector('[data-testid="execution-step-focus-question-step-multi-2"]', { timeout: 10_000 });
+        await page.waitForSelector('[data-testid="live-execution-steps-trigger"]', { timeout: 10_000 });
+        await page.click('[data-testid="live-execution-steps-trigger"]');
+        await page.waitForFunction(
+          () => {
+            const panel = document.querySelector('[data-testid="live-execution-steps"] [data-slot="collapsible-panel"]');
+            const btn = document.querySelector('[data-testid="execution-step-focus-question-step-multi-2"]');
+            if (!panel || !btn) return false;
+            const panelRect = panel.getBoundingClientRect();
+            const btnRect = btn.getBoundingClientRect();
+            return panelRect.height > 0 && panelRect.bottom >= btnRect.bottom - 1 && panel.getAnimations().length === 0;
+          },
+          { timeout: 10_000 },
+        );
 
         // P2-11: Server instructions are rendered above the stepped tabs.
         const instructionsText = await page.$eval(

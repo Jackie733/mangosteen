@@ -311,7 +311,9 @@ function QuestionCardCore({
       setCollapsedAndCache(false);
       window.requestAnimationFrame(() => {
         cardRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        cardRef.current?.focus();
+        if (cardRef.current && !cardRef.current.contains(document.activeElement)) {
+          cardRef.current.focus();
+        }
       });
     };
     window.addEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);

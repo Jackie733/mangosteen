@@ -1639,6 +1639,7 @@ export function summarizeTraceSteps(
 ): TaskMessageStepSummary | undefined {
   let readFiles = 0;
   const editedSet = new Set<string>();
+  const startedCallIds = new Set<string>();
   let commandsRun = 0;
   let commandsFailed = 0;
   let totalTools = 0;
@@ -1655,6 +1656,7 @@ export function summarizeTraceSteps(
         thinkingMsTotal += 1500;
       }
     } else if (ev.type === "tool.start") {
+      startedCallIds.add(ev.callId);
       totalTools += 1;
       if (ev.category === "read" || ev.category === "search") {
         readFiles += 1;
@@ -1667,6 +1669,15 @@ export function summarizeTraceSteps(
         commandsRun += 1;
       }
     } else if (ev.type === "tool.end") {
+      if (!startedCallIds.has(ev.callId)) {
+        startedCallIds.add(ev.callId);
+        totalTools += 1;
+        if (ev.category === "read" || ev.category === "search") {
+          readFiles += 1;
+        } else if (ev.category === "bash") {
+          commandsRun += 1;
+        }
+      }
       if (ev.category === "write") {
         for (const f of ev.filesTouched ?? []) {
           const norm = normalizeEditedStepFilePath(f, normalizedCodeRoot);

@@ -283,15 +283,36 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.type('[data-testid="composer-input"]', "检查侧边栏状态并执行 grep 命令");
       await page.click('[data-testid="composer-send-btn"]');
 
-      // The question and live execution steps are both visible while the run waits for an answer.
+      // The question and collapsed live execution steps bar are visible while the run waits for an answer.
       const questionCard = '[data-testid^="elicitation-card-"]';
       const question = await page.waitForSelector(questionCard, { timeout: 10_000 });
       expect(await question!.evaluate((el: Element) => el.textContent)).toContain("要检查哪个侧边栏状态？");
       await page.waitForSelector('[data-testid="live-execution-steps"]', { timeout: 10_000 });
-      await page.waitForSelector('[data-testid="execution-step-step-read-1"]', { timeout: 10_000 });
-      await page.waitForSelector('[data-testid="execution-step-step-cmd-2"]', { timeout: 10_000 });
 
-      // Live rows and the block can be expanded and collapsed before answering.
+      // Execution steps start collapsed by default and deduplicate the live phase indicator into one row.
+      const initialLiveState = await page.evaluate(() => ({
+        expanded: document.querySelector('[data-testid="live-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
+        phaseCount: document.querySelectorAll('[data-testid="live-run-phase"]').length,
+        phaseText: document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "",
+      }));
+      expect(initialLiveState.expanded).toBe("false");
+      expect(initialLiveState.phaseCount).toBe(1);
+      expect(initialLiveState.phaseText.length).toBeGreaterThan(0);
+
+      // Expand live steps block to inspect individual rows, then collapse it again.
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForFunction(() => {
+        const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
+        const panel = document.querySelector('[data-testid="live-execution-steps"] [data-slot="collapsible-panel"]');
+        const readBtn = document.querySelector('[data-testid="execution-step-toggle-step-read-1"]');
+        const cmdStep = document.querySelector('[data-testid="execution-step-step-cmd-2"]');
+        if (trigger?.getAttribute("aria-expanded") !== "true" || !panel || !readBtn || !cmdStep) return false;
+        const panelRect = panel.getBoundingClientRect();
+        const btnRect = readBtn.getBoundingClientRect();
+        return panelRect.height > 0 && panelRect.bottom >= btnRect.bottom - 1 && panel.getAnimations().length === 0;
+      });
+
+      // Live rows can be expanded and collapsed before answering.
       await page.click('[data-testid="execution-step-toggle-step-read-1"]');
       await page.waitForSelector('[data-testid="execution-step-detail-step-read-1"]');
       const detailText = await page.$eval(
@@ -303,16 +324,11 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click('[data-testid="execution-step-toggle-step-read-1"]');
       await page.waitForFunction(() => !document.querySelector('[data-testid="execution-step-detail-step-read-1"]'));
 
-      // Collapse entire live steps block, then expand it again.
+      // Collapse entire live steps block before submitting the answer.
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForFunction(() => {
         const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
         return trigger?.getAttribute("aria-expanded") === "false";
-      });
-      await page.click('[data-testid="live-execution-steps-trigger"]');
-      await page.waitForFunction(() => {
-        const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
-        return trigger?.getAttribute("aria-expanded") === "true";
       });
 
       const choose = await page.waitForSelector(`${questionCard} [data-option-value="sidebarClosed"]`);
@@ -326,9 +342,22 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         { timeout: 10_000 },
       );
 
-      // Latest completed message shows independent step rows and supports expanding detail & folding block.
+      // Completed message keeps execution steps collapsed by default; expanding shows independent step rows.
       await page.waitForSelector('[data-testid="message-execution-steps"]');
-      await page.waitForSelector('[data-testid="execution-step-step-cmd-2"]');
+      const completedExpandedBefore = await page.$eval(
+        '[data-testid="message-execution-steps-trigger"]',
+        (el: Element) => el.getAttribute("aria-expanded"),
+      );
+      expect(completedExpandedBefore).toBe("false");
+      await page.click('[data-testid="message-execution-steps-trigger"]');
+      await page.waitForFunction(() => {
+        const panel = document.querySelector('[data-testid="message-execution-steps"] [data-slot="collapsible-panel"]');
+        const cmdBtn = document.querySelector('[data-testid="execution-step-toggle-step-cmd-2"]');
+        if (!panel || !cmdBtn) return false;
+        const panelRect = panel.getBoundingClientRect();
+        const btnRect = cmdBtn.getBoundingClientRect();
+        return panelRect.height > 0 && panelRect.bottom >= btnRect.bottom - 1 && panel.getAnimations().length === 0;
+      });
       await page.click('[data-testid="execution-step-toggle-step-cmd-2"]');
       await page.waitForSelector('[data-testid="execution-step-detail-step-cmd-2"]');
       const completedDetail = await page.$eval(

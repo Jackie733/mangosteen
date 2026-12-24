@@ -366,12 +366,14 @@ function AssistantMessageItem({
   const runId = msg?.runId ?? liveRun?.id;
   const liveDelta = useStreamStore((s) => (streaming && runId ? s.deltasByRun[runId] : undefined));
   const runPhase = useStreamStore((s) => (streaming && runId ? s.runPhaseByRun[runId] : undefined));
+  const observedRunEndedInSession = useStreamStore((s) =>
+    runId ? s.runEndedAtById[runId] !== undefined : false,
+  );
 
   const [stepsExpanded, setStepsExpanded] = useState(() => defaultExpandedSteps);
   const [userToggledSteps, setUserToggledSteps] = useState(false);
 
-  // Strategy A: keep latest turn's flat interleaved timeline open; auto-collapse once a newer turn starts
-  // unless the user manually toggled this turn's steps disclosure.
+  // Execution steps default to collapsed; preserve any manual user toggle across live -> completed transitions.
   useEffect(() => {
     if (streaming || userToggledSteps) return;
     setStepsExpanded(defaultExpandedSteps);
@@ -400,13 +402,21 @@ function AssistantMessageItem({
     [streaming, traceEvents, liveDelta?.thinking],
   );
 
+  // Compute trailing prose strictly after the last timeline step independent of expand/collapse state
+  // so toggling the steps disclosure never flips the live phase indicator ("思考下一步…" vs "生成回复…").
+  const trailingLiveText = useMemo(
+    () => (msg ? "" : resolveTrailingLiveText(traceEvents, effectiveDelta, hasLiveThinking)),
+    [msg, traceEvents, effectiveDelta, hasLiveThinking],
+  );
+  const hasTrailingLiveText = Boolean(trailingLiveText);
+
   const liveReplyText = useMemo(() => {
     if (msg) return "";
     if (!stepsExpanded) {
       return resolveLiveReplyText(traceEvents, effectiveDelta);
     }
-    return resolveTrailingLiveText(traceEvents, effectiveDelta, hasLiveThinking);
-  }, [msg, stepsExpanded, traceEvents, effectiveDelta, hasLiveThinking]);
+    return trailingLiveText;
+  }, [msg, stepsExpanded, traceEvents, effectiveDelta, trailingLiveText]);
   const smoothedLiveReplyText = useSmoothedStreamText(liveReplyText, streaming && !msg);
   const contentText = useMemo(() => {
     if (!msg) return smoothedLiveReplyText;
@@ -418,11 +428,11 @@ function AssistantMessageItem({
 
   const liveActivityLabel = useMemo(() => {
     if (!streaming) return "";
-    if (runPhase && timelineNodes.length === 0 && !contentText) {
+    if (runPhase && timelineNodes.length === 0 && !hasTrailingLiveText) {
       return formatRunPhaseLabel(runPhase);
     }
-    return deriveLiveTimelineActivity(timelineNodes, Boolean(contentText)) ?? formatRunPhaseLabel(runPhase);
-  }, [streaming, runPhase, timelineNodes, contentText]);
+    return deriveLiveTimelineActivity(timelineNodes, hasTrailingLiveText) ?? formatRunPhaseLabel(runPhase);
+  }, [streaming, runPhase, timelineNodes, hasTrailingLiveText]);
 
   const isFailed = runRecord?.status === "failed";
   const isCancelled = runRecord?.status === "cancelled";
@@ -466,6 +476,25 @@ function AssistantMessageItem({
 
   const displayHarness = msg?.harness ?? liveRun?.harness;
   const displayModel = msg ? msg.effectiveModel || msg.model : liveRun ? liveRun.effectiveModel || liveRun.model : undefined;
+  const hasLiveStepsBar = Boolean(streaming && liveRun && timelineNodes.length > 0);
+  const allowLazyStepsFallback = Boolean(
+    msg &&
+      runId &&
+      !msg.stepsSummary &&
+      !(observedRunEndedInSession && timelineNodes.length === 0 && trackedStepCount === 0),
+  );
+  const liveRunModelLabel = liveRun ? `${liveRun.harness}/${liveRun.effectiveModel || liveRun.model}` : "";
+  const liveRunTrailingMeta =
+    streaming && liveRun ? (
+      <div className="inline-flex max-w-full min-w-0 items-center gap-1.5 px-1.5 py-0.5 text-xs text-muted-foreground">
+        <span title={liveRunModelLabel} className="max-w-[14rem] truncate font-mono">
+          {liveRunModelLabel}
+        </span>
+        <span className="shrink-0">
+          <ElapsedSeconds startedAt={liveRun.startedAt} />
+        </span>
+      </div>
+    ) : undefined;
 
   return (
     <div className="group/msg min-w-0" data-testid={rootTestId}>
@@ -480,6 +509,11 @@ function AssistantMessageItem({
             live={streaming}
             liveThinking={streaming ? liveDelta?.thinking : undefined}
             liveDelta={effectiveDelta}
+            hasLiveContent={hasTrailingLiveText}
+            livePhaseFallback={streaming ? formatRunPhaseLabel(runPhase) : undefined}
+            headerTrailing={hasLiveStepsBar ? liveRunTrailingMeta : undefined}
+            allowLazyFallback={allowLazyStepsFallback}
+            runToolCallsCount={runRecord?.toolCallsCount}
             defaultExpanded={defaultExpandedSteps}
             expanded={stepsExpanded}
             onExpandedChange={(next) => {
@@ -568,7 +602,8 @@ function AssistantMessageItem({
         />
       )}
 
-      {/* Unified bottom status / action & metadata footer (fixed min-h-6 slot prevents layout jump on completion) */}
+      {/* Unified bottom status / action & metadata footer (deduplicated into the top steps bar once live steps exist) */}
+      {!hasLiveStepsBar && (
       <div
         data-testid={msg ? `msg-actions-${msg.id}` : undefined}
         className={cn(
@@ -591,12 +626,7 @@ function AssistantMessageItem({
                 </span>
               )}
             </div>
-            <div className="inline-flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
-              <span className="font-mono">
-                {liveRun.harness}/{liveRun.effectiveModel || liveRun.model}
-              </span>
-              <ElapsedSeconds startedAt={liveRun.startedAt} />
-            </div>
+            {liveRunTrailingMeta}
           </>
         ) : msg ? (
           <>
@@ -670,6 +700,7 @@ function AssistantMessageItem({
           </>
         )}
       </div>
+      )}
     </div>
   );
 }
@@ -880,14 +911,6 @@ export function MessageFeed({
   );
 
   const hasVisibleLiveOrSettled = Boolean(visibleActiveRun) || visibleSettledRuns.length > 0;
-
-  const lastTurnMsgIndex = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const role = messages[i]!.role;
-      if (role === "assistant" || role === "reviewer") return i;
-    }
-    return -1;
-  }, [messages]);
 
   const lastAssistantMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1143,7 +1166,7 @@ export function MessageFeed({
                 isBusy={isBusy}
                 liveRun={item.run}
                 streaming={true}
-                defaultExpandedSteps={true}
+                defaultExpandedSteps={false}
                 isLastAssistant={false}
                 hasLaterMessages={false}
                 onReuseAttachment={onReuseAttachmentSync}
@@ -1164,7 +1187,7 @@ export function MessageFeed({
                 liveRun={item.snap.run}
                 settledDelta={item.snap.delta}
                 streaming={false}
-                defaultExpandedSteps={!visibleActiveRun && item.idx === visibleSettledRuns.length - 1}
+                defaultExpandedSteps={false}
                 isLastAssistant={false}
                 hasLaterMessages={Boolean(visibleActiveRun) || item.idx < visibleSettledRuns.length - 1}
                 onReuseAttachment={onReuseAttachmentSync}
@@ -1491,7 +1514,7 @@ export function MessageFeed({
               msg={msg}
               runRecord={runRecord}
               streaming={false}
-              defaultExpandedSteps={!hasVisibleLiveOrSettled && msgIndex === lastTurnMsgIndex}
+              defaultExpandedSteps={false}
               isLastAssistant={msg.id === lastAssistantMsgId}
               hasLaterMessages={msgIndex < messages.length - 1}
               prevUserMsg={prevUserMsg}

@@ -202,6 +202,8 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     const gates: {
       releaseFirstTrace?: () => void;
       releaseToolAfterMidProse?: () => void;
+      releaseAfterEdit?: () => void;
+      releaseLiveThinking?: () => void;
       releaseFinalAnswer?: () => void;
     } = {};
     let turnNumber = 0;
@@ -285,7 +287,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
             });
 
             await new Promise<void>((resolve) => {
-              gates.releaseFinalAnswer = resolve;
+              gates.releaseAfterEdit = resolve;
             });
 
             options.onTraceEvent({
@@ -298,6 +300,20 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
               filesTouched: ["src/router.ts"],
               durationMs: 90,
             });
+
+            // Pause after tool.end with NO post-tool text yet (F-2 regression gate)
+            await new Promise<void>((resolve) => {
+              gates.releaseLiveThinking = resolve;
+            });
+
+            // Emit live streaming thinking to verify ThinkingBlock stays collapsed by default (matching tools)
+            // while surfacing the latest thinking line in the unified header row.
+            options.onDelta("thinking", "先分析核心模块 A\n再检查路由模块 B\n第一步校验\n正在核对最终改动");
+
+            await new Promise<void>((resolve) => {
+              gates.releaseFinalAnswer = resolve;
+            });
+
             options.onDelta("text", finalReply);
             options.onTraceEvent({ type: "assistant.message", turnIndex: 1, text: finalReply });
             options.onReplyText(finalReply);
@@ -363,8 +379,28 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       );
       gates.releaseFirstTrace?.();
 
-      // 1. Wait for merged exploration group + mid-turn prose to appear
-      await page.waitForSelector('[data-testid="execution-explore-group-explore-r1"]', { timeout: 10_000 });
+      // 1. Live steps bar appears collapsed by default with a single deduplicated live-run-phase indicator
+      await page.waitForSelector('[data-testid="live-execution-steps"]', { timeout: 10_000 });
+      const collapsedLiveBar = await page.evaluate(() => ({
+        expanded: document.querySelector('[data-testid="live-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
+        phaseCount: document.querySelectorAll('[data-testid="live-run-phase"]').length,
+      }));
+      expect(collapsedLiveBar.expanded).toBe("false");
+      expect(collapsedLiveBar.phaseCount).toBe(1);
+
+      // Expand the live steps bar to inspect merged exploration group + mid-turn prose chronology
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForFunction(
+        () => {
+          const panel = document.querySelector('[data-testid="live-execution-steps"] [data-slot="collapsible-panel"]');
+          const group = document.querySelector('[data-testid="execution-explore-group-explore-r1"]');
+          if (!panel || !group) return false;
+          const panelRect = panel.getBoundingClientRect();
+          const groupRect = group.getBoundingClientRect();
+          return panelRect.height > 0 && panelRect.bottom >= groupRect.bottom - 1 && panel.getAnimations().length === 0;
+        },
+        { timeout: 10_000 },
+      );
       await page.waitForFunction(
         (expected) => (document.querySelector('[data-testid="live-run-stream"]')?.textContent ?? "").includes(expected),
         { timeout: 10_000 },
@@ -392,9 +428,11 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       gates.releaseToolAfterMidProse?.();
       await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
 
-      // Verify footer shows accurate live activity ("编辑文件…"), NOT "等待响应…"
+      // Verify unified header row shows the concrete active step ("编辑 src/router.ts") with zero duplicate phase bars
       await page.waitForFunction(
-        () => (document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "").includes("编辑文件"),
+        () =>
+          document.querySelectorAll('[data-testid="live-run-phase"]').length === 1 &&
+          (document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "").includes("编辑 src/router.ts"),
         { timeout: 5_000 },
       );
 
@@ -415,7 +453,60 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       expect(Math.abs(layoutAfterTool!.proseTop - topBeforeTool)).toBeLessThanOrEqual(8);
       expect(layoutAfterTool!.editTop).toBeGreaterThanOrEqual(layoutAfterTool!.proseBottom - 2);
 
-      // 3. Finish turn -> verify chronological order (explore -> midProse -> edit -> finalReply) with zero duplication
+      // F-3: Narrow conversation viewport (~360px) must keep the active step text visible instead of crushing it to 0px
+      await page.setViewport({ width: 380, height: 840 });
+      const narrowPhaseWidth = await page.evaluate(() => {
+        const el = document.querySelector<HTMLElement>('[data-testid="live-run-phase"]');
+        return el ? Math.round(el.getBoundingClientRect().width) : 0;
+      });
+      expect(narrowPhaseWidth).toBeGreaterThanOrEqual(80);
+      await page.setViewport({ width: 1280, height: 840 });
+
+      // F-2: Collapse before w1 finishes -> post-tool idle phase must stay "思考下一步…" both collapsed and expanded
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForFunction(() => {
+        const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
+        return trigger?.getAttribute("aria-expanded") === "false";
+      });
+      gates.releaseAfterEdit?.();
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "").includes("思考下一步"),
+        { timeout: 5_000 },
+      );
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForFunction(() => {
+        const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
+        return trigger?.getAttribute("aria-expanded") === "true";
+      });
+      const expandedIdlePhase = await page.$eval(
+        '[data-testid="live-run-phase"]',
+        (el) => el.textContent ?? "",
+      );
+      expect(expandedIdlePhase).toContain("思考下一步");
+
+      // 3. Emit live thinking and verify ThinkingBlock defaults to collapsed (same as tools)
+      gates.releaseLiveThinking?.();
+      await page.waitForSelector('[data-testid="execution-step-toggle-live-thinking"]', { timeout: 10_000 });
+      const liveThinkingState = await page.evaluate(() => ({
+        phaseCount: document.querySelectorAll('[data-testid="live-run-phase"]').length,
+        phaseText: document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "",
+        toggleExpanded: document
+          .querySelector('[data-testid="execution-step-toggle-live-thinking"]')
+          ?.getAttribute("aria-expanded"),
+        toggleText: document.querySelector('[data-testid="execution-step-toggle-live-thinking"]')?.textContent ?? "",
+        detailMounted: Boolean(document.querySelector('[data-testid="execution-step-detail-live-thinking"]')),
+      }));
+      expect(liveThinkingState.phaseCount).toBe(1);
+      expect(liveThinkingState.phaseText).toContain("思考中 · 正在核对最终改动");
+      expect(liveThinkingState.toggleExpanded).toBe("false");
+      expect(liveThinkingState.toggleText).toContain("正在核对最终改动");
+      expect(liveThinkingState.detailMounted).toBe(false);
+
+      // Clicking the live thinking toggle expands it on demand
+      await page.click('[data-testid="execution-step-toggle-live-thinking"]');
+      await page.waitForSelector('[data-testid="execution-step-detail-live-thinking"]', { timeout: 5_000 });
+
+      // 4. Finish turn -> user's manual expand stays open; verify chronological order (explore -> midProse -> edit -> finalReply)
       gates.releaseFinalAnswer?.();
       await page.waitForFunction(
         (expected) =>
@@ -454,7 +545,12 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         expect(completedOrder.editTop!).toBeLessThan(completedOrder.finTop!);
       }
 
-      // 4. Send Turn 2 -> Strategy A auto-collapses Turn 1's process steps into its 1-line summary
+      // 4. Collapse Turn 1 steps, then send Turn 2 and confirm Turn 1 stays collapsed
+      await page.click('[data-testid="message-execution-steps-trigger"]');
+      await page.waitForFunction(() => {
+        const trigger = document.querySelector('[data-testid="message-execution-steps-trigger"]');
+        return trigger?.getAttribute("aria-expanded") === "false";
+      });
       await page.waitForSelector('[data-testid="composer-send-btn"]', { timeout: 10_000 });
       await page.type('[data-testid="composer-input"]', "继续下一轮");
       await page.click('[data-testid="composer-send-btn"]');
