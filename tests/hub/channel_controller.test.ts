@@ -22,9 +22,11 @@ import type { ChannelCardPayload, ChannelOutboundMessage } from "../../src/hub/c
 import { createChannelStore } from "../../src/hub/channels/channel_store.ts";
 import { createChannelController, type ChannelModelOption, type InboundResource } from "../../src/hub/channels/controller.ts";
 import {
+  createFeishuSdkLogger,
   enableCardFrameDispatch,
   extractCardActionContext,
   extractCardActionValue,
+  FEISHU_WS_PING_TIMEOUT_SEC,
   FeishuSendError,
   formatFeishuApiError,
   toInboundMessage,
@@ -673,6 +675,54 @@ test("WSClient card frame patch dispatches card.action.trigger and ACKs with typ
     toast: { type: "success", content: "ok:use_task" },
     card: { type: "raw", data: { schema: "2.0", body: { elements: [] } } },
   });
+});
+
+test("WSClient liveness watchdog terminates silent zombie sockets and sanitized SDK logger never leaks credentials", async () => {
+  const { WSClient } = await import("@larksuiteoapi/node-sdk");
+  const warnings: string[] = [];
+  const logger = createFeishuSdkLogger((msg) => warnings.push(msg));
+
+  // Raw URLs, tickets, and arbitrary errors must never be forwarded.
+  logger.debug(["[ws]", "get connect config success, ws url: wss://msg-frontier.feishu.cn/ws/v2?ticket=secret-ticket"]);
+  logger.info(["[ws]", "ws client ready"]);
+  logger.error(["[ws]", "pullConnectConfig failed: appSecret=top-secret"]);
+  expect(warnings).toEqual([]);
+
+  // Configured pingTimeout must arm the SDK's liveness watchdog and terminate a silent socket.
+  expect(FEISHU_WS_PING_TIMEOUT_SEC).toBeGreaterThan(0);
+  const ws = new WSClient({
+    appId: "cli_0123456789abcdef",
+    appSecret: "secret",
+    logger,
+    wsConfig: { pingTimeout: 0.03 },
+  });
+  let terminated = 0;
+  const wsInternal = ws as unknown as {
+    wsConfig: { setWSInstance(inst: unknown): void };
+    armLiveness(): void;
+    clearLiveness(): void;
+  };
+  wsInternal.wsConfig.setWSInstance({
+    terminate() {
+      terminated++;
+    },
+    removeAllListeners() {},
+    on() {},
+  });
+
+  // Receiving an inbound frame cancels the armed watchdog without terminating.
+  wsInternal.armLiveness();
+  wsInternal.clearLiveness();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  expect(terminated).toBe(0);
+  expect(warnings).toEqual([]);
+
+  // When no pong/inbound arrives before pingTimeout, the socket is terminated and a safe warning is logged.
+  wsInternal.armLiveness();
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  expect(terminated).toBe(1);
+  expect(warnings).toEqual(["[mangosteen] 飞书长连接心跳超时，正在主动断开重连"]);
+  ws.close({ force: true });
 });
 
 test("/model command and card actions switch model and reasoning effort and persist across restarts", async () => {

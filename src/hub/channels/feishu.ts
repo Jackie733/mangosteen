@@ -343,6 +343,44 @@ export interface FeishuConnectionCallbacks {
   onError?(): void;
 }
 
+export const FEISHU_WS_HANDSHAKE_TIMEOUT_MS = 10_000;
+/** Seconds without a pong or any inbound frame after sending a ping before terminating and reconnecting. */
+export const FEISHU_WS_PING_TIMEOUT_SEC = 15;
+
+/**
+ * Translates a strict allowlist of Feishu SDK WebSocket diagnostics into fixed
+ * messages without ever forwarding raw SDK strings (which can contain signed
+ * WebSocket URLs, tickets, credentials, or message payloads).
+ */
+export function createFeishuSdkLogger(warn: (message: string) => void = console.warn) {
+  const ignore = (..._args: unknown[]) => {};
+  const handleDiagnostic = (...args: unknown[]) => {
+    const text = args
+      .flat(1)
+      .filter((item): item is string => typeof item === "string")
+      .join(" ");
+    if (!text) return;
+    if (text.includes("no pong/inbound")) {
+      warn("[mangosteen] 飞书长连接心跳超时，正在主动断开重连");
+    } else if (text.includes("handshake timeout")) {
+      warn("[mangosteen] 飞书长连接握手超时，正在重试");
+    } else if (text.includes("failed to handle inbound frame") || text.includes("failed to merge event fragments")) {
+      warn("[mangosteen] 飞书长连接消息帧解析失败");
+    } else if (text.includes("invalid pong payload")) {
+      warn("[mangosteen] 飞书长连接心跳响应解析失败");
+    } else if (text.includes("invoke event failed")) {
+      warn("[mangosteen] 飞书事件回调处理异常");
+    }
+  };
+  return {
+    error: handleDiagnostic,
+    warn: handleDiagnostic,
+    info: ignore,
+    debug: ignore,
+    trace: ignore,
+  };
+}
+
 export interface FeishuChannelHandle {
   /** Sends a plain text message to the owner outside of any task. */
   sendText(text: string): Promise<void>;
@@ -357,9 +395,7 @@ export async function startFeishuChannel(
   callbacks: FeishuConnectionCallbacks = {},
 ): Promise<FeishuChannelHandle> {
   const { Client, EventDispatcher, WSClient } = await import("@larksuiteoapi/node-sdk");
-  // SDK logs can include signed WebSocket URLs and HTTP request credentials.
-  const ignoreSdkLog = () => {};
-  const logger = { error: ignoreSdkLog, warn: ignoreSdkLog, info: ignoreSdkLog, debug: ignoreSdkLog, trace: ignoreSdkLog };
+  const logger = createFeishuSdkLogger();
   const options = { appId: config.appId, appSecret: config.appSecret, logger };
   const client = new Client(options);
 
@@ -488,13 +524,20 @@ export async function startFeishuChannel(
 
   const ws = new WSClient({
     ...options,
-    handshakeTimeoutMs: 10_000,
+    handshakeTimeoutMs: FEISHU_WS_HANDSHAKE_TIMEOUT_MS,
+    wsConfig: { pingTimeout: FEISHU_WS_PING_TIMEOUT_SEC },
     onReady: () => {
       console.info("[mangosteen] 飞书机器人已连接");
       callbacks.onReady?.();
     },
-    onReconnected: () => callbacks.onReady?.(),
-    onReconnecting: () => callbacks.onReconnecting?.(),
+    onReconnected: () => {
+      console.info("[mangosteen] 飞书机器人已重新连接");
+      callbacks.onReady?.();
+    },
+    onReconnecting: () => {
+      console.warn("[mangosteen] 飞书长连接已断开，正在重连…");
+      callbacks.onReconnecting?.();
+    },
     onError: () => {
       console.warn("[mangosteen] 飞书长连接失败，请检查应用凭证和网络");
       callbacks.onError?.();
