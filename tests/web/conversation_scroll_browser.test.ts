@@ -1382,30 +1382,38 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           { timeout: 10_000 },
           label,
         );
-      const effortButtonShows = (label: string) =>
+      const effortStateShows = (effort: string, label: string) =>
         page.waitForFunction(
-          (text: string) => document.querySelector('[data-testid="composer-effort-btn"]')?.textContent?.includes(text) === true,
+          (expectedEffort: string, expectedLabel: string) => {
+            const btn = document.querySelector<HTMLElement>('[data-testid="composer-model-btn"]');
+            if (!btn) return false;
+            return (
+              btn.dataset.effort === expectedEffort &&
+              (btn.textContent?.includes(expectedLabel) ?? false)
+            );
+          },
           { timeout: 10_000 },
+          effort,
           label,
         );
 
       // Project Alpha starts from the installed CLI default before anything was remembered.
       await modelButtonShows("codex/gpt-6.2-sol");
+      await effortStateShows("default", "默认");
 
-      // Auto/Plan toggle is removed; model + effort controls sit in the right action group next to Send.
+      // Auto/Plan toggle and standalone effort button are removed; unified model+effort picker sits in the right action group next to Send.
       expect(await page.$('[data-testid="composer-mode-toggle"]')).toBeNull();
+      expect(await page.$('[data-testid="composer-effort-btn"]')).toBeNull();
       const rightGroupLayout = await page.evaluate(() => {
         const endGroup = document.querySelector('[data-slot="composer-action-group"][data-align="end"]');
         const modelBtn = document.querySelector('[data-testid="composer-model-btn"]');
-        const effortBtn = document.querySelector('[data-testid="composer-effort-btn"]');
         const sendBtn = document.querySelector('[data-testid="composer-send-btn"]');
-        if (!endGroup || !modelBtn || !effortBtn || !sendBtn) return null;
+        if (!endGroup || !modelBtn || !sendBtn) return null;
         const m = modelBtn.getBoundingClientRect();
-        const e = effortBtn.getBoundingClientRect();
         const s = sendBtn.getBoundingClientRect();
         return {
-          inEndGroup: endGroup.contains(modelBtn) && endGroup.contains(effortBtn) && endGroup.contains(sendBtn),
-          ordered: m.right <= e.left + 1 && e.right <= s.left + 1,
+          inEndGroup: endGroup.contains(modelBtn) && endGroup.contains(sendBtn),
+          ordered: m.right <= s.left + 1,
         };
       });
       expect(rightGroupLayout).toEqual({ inEndGroup: true, ordered: true });
@@ -1421,26 +1429,20 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.keyboard.up("Shift");
       expect(await page.$eval('[data-testid="composer-input"]', (el: Element) => (el as HTMLTextAreaElement).value)).toBe("");
 
-      // Explicitly pick AGY + neon and an xhigh thinking depth on the blank canvas.
+      // Explicitly pick AGY + neon and an xhigh thinking depth inside the unified model+effort popover.
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-search"]');
       await page.type('[data-testid="composer-model-search"]', "gemini-4");
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-neon"]');
       await page.click('[data-testid="composer-model-option-agy::gemini-4-neon"]');
+      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
       await modelButtonShows("agy/gemini-4-neon");
 
-      await page.click('[data-testid="composer-effort-btn"]');
-      await page.waitForFunction(() =>
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((item) =>
-          item.textContent?.includes("极高"),
-        ),
-      );
-      await page.evaluate(() => {
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-          .find((item) => item.textContent?.includes("极高"))
-          ?.click();
-      });
-      await effortButtonShows("xhigh");
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-xhigh"]');
+      await page.click('[data-testid="composer-effort-option-xhigh"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-xhigh"]', { hidden: true, timeout: 5_000 });
+      await effortStateShows("xhigh", "极高");
 
       // The first task must run the model the Composer showed.
       await page.type('[data-testid="composer-input"]', "记住模型的第一个任务");
@@ -1459,13 +1461,13 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       expect(newCanvasMotion.end).toBeLessThan(newCanvasMotion.start);
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await modelButtonShows("agy/gemini-4-neon");
-      await effortButtonShows("xhigh");
+      await effortStateShows("xhigh", "极高");
 
       // A reload drops in-memory drafts; localStorage must keep the memory alive.
       await page.reload({ waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await modelButtonShows("agy/gemini-4-neon");
-      await effortButtonShows("xhigh");
+      await effortStateShows("xhigh", "极高");
 
       // Without any draft override the submitted task still dispatches the displayed model.
       await page.type('[data-testid="composer-input"]', "沿用项目记忆的模型发送");
@@ -1485,13 +1487,13 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click(`[data-testid="new-task-btn-${projectBId}"]`);
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await modelButtonShows("codex/gpt-6.2-sol");
-      await effortButtonShows("默认");
+      await effortStateShows("default", "默认");
 
       // Switching back to Alpha restores its own memory.
       await page.click(`[data-testid="new-task-btn-${projectAId}"]`);
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await modelButtonShows("agy/gemini-4-neon");
-      await effortButtonShows("xhigh");
+      await effortStateShows("xhigh", "极高");
 
       await waitForComposerSettled(page);
 
@@ -1517,25 +1519,51 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.type('[data-testid="composer-model-search"]', "gpt-6.2");
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
       await page.click('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
+      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
       await modelButtonShows("codex/gpt-6.2-sol");
-      await page.click('[data-testid="composer-effort-btn"]');
-      await page.waitForFunction(() =>
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].some((item) =>
-          item.textContent?.trim() === "中",
-        ),
-      );
-      await page.evaluate(() => {
-        [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
-          .find((item) => item.textContent?.trim() === "中")
-          ?.click();
-      });
-      await effortButtonShows("medium");
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-medium"]');
+      await page.click('[data-testid="composer-effort-option-medium"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-medium"]', { hidden: true, timeout: 5_000 });
+      await effortStateShows("medium", "中");
+
+      // Per-model effort memory: switching back to AGY neon restores its remembered xhigh, and back to Codex sol restores medium.
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="composer-model-search"]');
+      await page.type('[data-testid="composer-model-search"]', "gemini-4");
+      await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-neon"]');
+      await page.click('[data-testid="composer-model-option-agy::gemini-4-neon"]');
+      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
+      await modelButtonShows("agy/gemini-4-neon");
+      await effortStateShows("xhigh", "极高");
+
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="composer-model-search"]');
+      await page.type('[data-testid="composer-model-search"]', "gpt-6.2");
+      await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
+      await page.click('[data-testid="composer-model-option-codex::gpt-6.2-sol"]');
+      await page.waitForSelector('[data-testid="composer-model-search"]', { hidden: true, timeout: 5_000 });
+      await modelButtonShows("codex/gpt-6.2-sol");
+      await effortStateShows("medium", "中");
+
+      // Keyboard shortcut Ctrl+. cycles thinking depth without opening the popover.
+      await page.focus('[data-testid="composer-input"]');
+      await page.keyboard.down("Control");
+      await page.keyboard.press("Period");
+      await page.keyboard.up("Control");
+      await effortStateShows("high", "高");
+      // Switch back to medium inside the unified popover for the remaining assertions.
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-medium"]');
+      await page.click('[data-testid="composer-effort-option-medium"]');
+      await page.waitForSelector('[data-testid="composer-effort-option-medium"]', { hidden: true, timeout: 5_000 });
+      await effortStateShows("medium", "中");
 
       // A fresh blank canvas must follow the project's latest pick (B), not the submitted draft A.
       await sampleComposerMotion(page, () => page.click(`[data-testid="new-task-btn-${projectAId}"]`));
       await page.waitForSelector('[data-testid="new-task-canvas"]');
       await modelButtonShows("codex/gpt-6.2-sol");
-      await effortButtonShows("medium");
+      await effortStateShows("medium", "中");
 
       const knownTaskIds = new Set(
         fs.readdirSync(path.join(repoRoot, ".mangosteen", "tasks")).filter((name) => name.startsWith("task-")),

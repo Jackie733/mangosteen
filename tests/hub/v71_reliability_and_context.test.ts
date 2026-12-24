@@ -50,7 +50,7 @@ function makeTempGitRepo(prefix = "mgs-v71-"): string {
 }
 
 function makeHarness(
-  id: "codex" | "agy" | "omp",
+  id: "codex" | "agy" | "acp",
   models: Array<{ id: string; tier?: "sota" | "balanced" | "fast" }>,
 ): HarnessInfo {
   return {
@@ -203,28 +203,28 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     const now = Date.now();
     const codex = makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }, { id: "gpt-5.4-mini", tier: "balanced" }]);
     const agy = makeHarness("agy", [{ id: "gemini-3.1-pro-high", tier: "sota" }]);
-    const omp = makeHarness("omp", [{ id: "deepseek/deepseek-v4-pro", tier: "balanced" }]);
+    const acp = makeHarness("acp", [{ id: "deepseek-acp/deepseek-v4-pro", tier: "balanced" }]);
 
     // Codex quota pool cooling; agy healthy -> should pick agy (different pool & sota).
     const picked = pickRecommendedFailoverTarget({
       current: { harness: "codex", model: "gpt-5.4" },
-      harnesses: [codex, agy, omp],
+      harnesses: [codex, agy, acp],
       activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
       poolCooldowns: { openai_chatgpt: now + 60_000 },
       now,
     });
     expect(picked).toEqual({ harness: "agy", model: "gemini-3.1-pro-high" });
 
-    // If agy is disabled via modelVisibility, should pick omp instead.
+    // If agy is disabled via modelVisibility, should pick acp instead.
     const pickedRespectingVisibility = pickRecommendedFailoverTarget({
       current: { harness: "codex", model: "gpt-5.4" },
-      harnesses: [codex, agy, omp],
+      harnesses: [codex, agy, acp],
       modelVisibility: { harnesses: { agy: { disabled: true } } },
       activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
       poolCooldowns: { openai_chatgpt: now + 60_000 },
       now,
     });
-    expect(pickedRespectingVisibility).toEqual({ harness: "omp", model: "deepseek/deepseek-v4-pro" });
+    expect(pickedRespectingVisibility).toEqual({ harness: "acp", model: "deepseek-acp/deepseek-v4-pro" });
   });
 
   test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {

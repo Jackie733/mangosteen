@@ -184,12 +184,26 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.click('[data-testid="manual-review-select-option-codex::gpt-6.1-terra"]');
       await page.waitForSelector('[data-testid="manual-review-select-search"]', { hidden: true, timeout: 5_000 });
 
+      // Adjust thinking depth inside the same unified manual-review picker.
+      await page.click('[data-testid="manual-review-select-trigger"]');
+      await page.waitForSelector('[data-testid="manual-review-effort-option-high"]');
+      await page.click('[data-testid="manual-review-effort-option-high"]');
+      await page.waitForSelector('[data-testid="manual-review-effort-option-high"]', { hidden: true, timeout: 5_000 });
+      await page.waitForFunction(
+        () => {
+          const trigger = document.querySelector<HTMLElement>('[data-testid="manual-review-select-trigger"]');
+          return trigger?.dataset.effort === "high" && (trigger.textContent?.includes("高") ?? false);
+        },
+        { timeout: 5_000 },
+      );
+
       await page.click('[data-testid="manual-review-btn"]');
       await waitForRunCount(repoRoot, created.id, 1);
       expect(getTask(repoRoot, created.id).state.runs.at(-1)).toMatchObject({
         action: "review",
         harness: "codex",
         model: "gpt-6.1-terra",
+        reasoningEffort: "high",
       });
       // Choosing a review model saves only to browser localStorage, never to project.json.
       expect(JSON.parse(fs.readFileSync(projectFile, "utf8")).routing).toBeUndefined();

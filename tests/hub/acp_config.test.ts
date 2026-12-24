@@ -150,4 +150,57 @@ describe("M6 Custom ACP Config (acp.json)", () => {
     expect(res.ok).toBe(true);
     expect(res.serverInfo).toEqual({ name: "mock-acp", version: "1.0" });
   });
+
+  test("validates optional supportedEfforts, defaultEffort, and modelEfforts fail-closed", () => {
+    const hubDir = makeTempDir();
+    const saved = upsertCustomAcpAgent(
+      {
+        id: "claude-acp",
+        name: "Claude ACP",
+        command: "/bin/echo",
+        models: ["claude-opus-4-6", "claude-3-5-sonnet", "fixed-variant"],
+        supportedEfforts: ["low", "medium", "high"],
+        defaultEffort: "medium",
+        modelEfforts: {
+          "claude-opus-4-6": { supportedEfforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" },
+          "claude-3-5-sonnet": { supportedEfforts: [] },
+          "fixed-variant": { defaultEffort: "high", effortLocked: true },
+        },
+      },
+      hubDir,
+    );
+    const agent = saved.agents[0]!;
+    expect(agent.supportedEfforts).toEqual(["low", "medium", "high"]);
+    expect(agent.modelEfforts?.["claude-opus-4-6"]?.supportedEfforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(agent.modelEfforts?.["claude-3-5-sonnet"]?.supportedEfforts).toEqual([]);
+    expect(sanitizeCustomAcpAgent(agent).modelEfforts?.["fixed-variant"]).toEqual({
+      defaultEffort: "high",
+      effortLocked: true,
+    });
+
+    // Invalid effort values fail closed
+    expect(() =>
+      upsertCustomAcpAgent(
+        {
+          id: "bad-effort",
+          name: "Bad",
+          command: "/bin/echo",
+          supportedEfforts: ["insane" as never],
+        },
+        hubDir,
+      ),
+    ).toThrow(MangosteenError);
+
+    expect(() =>
+      upsertCustomAcpAgent(
+        {
+          id: "bad-model-effort",
+          name: "Bad Model Effort",
+          command: "/bin/echo",
+          modelEfforts: { "claude-opus-4-6": { defaultEffort: "bogus" as never } },
+        },
+        hubDir,
+      ),
+    ).toThrow(MangosteenError);
+  });
 });

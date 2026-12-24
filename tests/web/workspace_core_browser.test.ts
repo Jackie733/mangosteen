@@ -987,11 +987,11 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         ],
       },
       {
-        id: "omp",
-        label: "oh-my-pi (omp)",
-        subscription: "OMP Multi-Provider",
+        id: "acp",
+        label: "Custom ACP",
+        subscription: "Custom ACP",
         installed: true,
-        executable: "/usr/local/bin/omp",
+        executable: "/usr/local/bin/custom-acp",
         defaultModel: "anthropic/claude-opus-5-5",
         detectedAt: Date.now(),
         models: [
@@ -1034,7 +1034,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-argon"]', { timeout: 5_000 });
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.1-terra"]', { timeout: 5_000 });
-      await page.waitForSelector('[data-testid="composer-model-option-omp::deepseek/deepseek-v4-pro"]', { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="composer-model-option-acp::deepseek/deepseek-v4-pro"]', { timeout: 5_000 });
       await page.click('[data-testid="composer-model-manage-models"]');
 
       await page.waitForSelector('[data-testid="global-pane-cli"]', { timeout: 5_000 });
@@ -1055,12 +1055,12 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         { timeout: 5_000 },
       );
 
-      // 4. Expand multi-provider omp and disable its deepseek sub-provider.
-      await page.click('[data-testid="cli-expand-omp"]');
-      await page.waitForSelector('[data-testid="cli-provider-toggle-omp-deepseek"]', { timeout: 5_000 });
-      await page.click('[data-testid="cli-provider-toggle-omp-deepseek"]');
+      // 4. Expand multi-provider acp and disable its deepseek sub-provider.
+      await page.click('[data-testid="cli-expand-acp"]');
+      await page.waitForSelector('[data-testid="cli-provider-toggle-acp-deepseek"]', { timeout: 5_000 });
+      await page.click('[data-testid="cli-provider-toggle-acp-deepseek"]');
       await page.waitForFunction(
-        () => document.querySelector('[data-testid="cli-summary-omp"]')?.textContent?.includes("1/2 Provider"),
+        () => document.querySelector('[data-testid="cli-summary-acp"]')?.textContent?.includes("1/2 Provider"),
         { timeout: 5_000 },
       );
 
@@ -1077,12 +1077,12 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.2-sol"]', { timeout: 5_000 });
-      await page.waitForSelector('[data-testid="composer-model-option-omp::anthropic/claude-opus-5-5"]', {
+      await page.waitForSelector('[data-testid="composer-model-option-acp::anthropic/claude-opus-5-5"]', {
         timeout: 5_000,
       });
       expect(await page.$('[data-testid="composer-model-option-agy::gemini-4-argon"]')).toBeNull();
       expect(await page.$('[data-testid="composer-model-option-codex::gpt-6.1-terra"]')).toBeNull();
-      expect(await page.$('[data-testid="composer-model-option-omp::deepseek/deepseek-v4-pro"]')).toBeNull();
+      expect(await page.$('[data-testid="composer-model-option-acp::deepseek/deepseek-v4-pro"]')).toBeNull();
 
       // 6. Re-open Global Settings via footer link, reset all, save, and verify models are restored.
       await page.click('[data-testid="composer-model-manage-models"]');
@@ -1100,7 +1100,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-argon"]', { timeout: 5_000 });
       await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-6.1-terra"]', { timeout: 5_000 });
-      await page.waitForSelector('[data-testid="composer-model-option-omp::deepseek/deepseek-v4-pro"]', { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="composer-model-option-acp::deepseek/deepseek-v4-pro"]', { timeout: 5_000 });
 
       expect(pageErrors).toEqual([]);
     } finally {

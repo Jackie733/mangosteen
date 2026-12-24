@@ -63,11 +63,11 @@ const SAMPLE_HARNESSES: HarnessInfo[] = [
     ],
   },
   {
-    id: "omp",
-    label: "oh-my-pi (omp)",
-    subscription: "OMP Multi-Provider",
+    id: "acp",
+    label: "Custom ACP",
+    subscription: "Custom ACP",
     installed: true,
-    executable: "/usr/local/bin/omp",
+    executable: "/usr/local/bin/custom-acp",
     defaultModel: "openai-codex/gpt-6.2-sol",
     detectedAt: 1,
     models: [
@@ -94,7 +94,7 @@ describe("model visibility helpers", () => {
     const normalized = normalizeModelVisibilityConfig({
       harnesses: {
         codex: { mode: "allowlist", allowedModels: [] },
-        omp: { disabledProviders: ["deepseek", " deepseek ", ""], mode: "allowlist", allowedModels: ["anthropic/claude-opus-5-5"] },
+        acp: { disabledProviders: ["deepseek", " deepseek ", ""], mode: "allowlist", allowedModels: ["anthropic/claude-opus-5-5"] },
         agy: { disabled: true },
       },
     });
@@ -102,7 +102,7 @@ describe("model visibility helpers", () => {
       harnesses: {
         codex: { mode: "allowlist", allowedModels: [] },
         agy: { disabled: true },
-        omp: {
+        acp: {
           disabledProviders: ["deepseek"],
           mode: "allowlist",
           allowedModels: ["anthropic/claude-opus-5-5"],
@@ -112,8 +112,8 @@ describe("model visibility helpers", () => {
 
     expect(
       areModelVisibilityConfigsEqual(
-        { harnesses: { omp: { mode: "allowlist", allowedModels: ["b", "a"] } } },
-        { harnesses: { omp: { mode: "allowlist", allowedModels: ["a", "b"] } } },
+        { harnesses: { acp: { mode: "allowlist", allowedModels: ["b", "a"] } } },
+        { harnesses: { acp: { mode: "allowlist", allowedModels: ["a", "b"] } } },
       ),
     ).toBe(true);
   });
@@ -130,12 +130,12 @@ describe("model visibility helpers", () => {
       harnesses: {
         codex: { mode: "allowlist", allowedModels: ["gpt-6.2-sol"] },
         agy: { disabled: true },
-        omp: { disabledProviders: ["deepseek", "openrouter"] },
+        acp: { disabledProviders: ["deepseek", "openrouter"] },
       },
     };
 
     expect(getModelVisibilityStatus(visibility, "agy", { id: "gemini-4-argon" })).toBe("harness_disabled");
-    expect(getModelVisibilityStatus(visibility, "omp", { id: "deepseek/deepseek-v4-pro", provider: "deepseek" })).toBe(
+    expect(getModelVisibilityStatus(visibility, "acp", { id: "deepseek/deepseek-v4-pro", provider: "deepseek" })).toBe(
       "provider_disabled",
     );
     expect(getModelVisibilityStatus(visibility, "codex", { id: "gpt-6.1-terra" })).toBe("model_hidden");
@@ -203,16 +203,16 @@ describe("model visibility helpers", () => {
       harnesses: {
         codex: { mode: "allowlist", allowedModels: ["gpt-6.2-sol"] },
         agy: { disabled: true },
-        omp: { disabledProviders: ["deepseek"] },
+        acp: { disabledProviders: ["deepseek"] },
       },
     };
 
     const composerOpts = collectModelOptions(SAMPLE_HARNESSES, visibility, "agy::gemini-4-argon");
     expect(composerOpts.map((o) => o.key)).toEqual([
       "codex::gpt-6.2-sol",
-      "omp::openai-codex/gpt-6.2-sol",
-      "omp::anthropic/claude-opus-5-5",
-      "omp::openrouter/auto",
+      "acp::openai-codex/gpt-6.2-sol",
+      "acp::anthropic/claude-opus-5-5",
+      "acp::openrouter/auto",
       "agy::gemini-4-argon",
     ]);
     const preservedAgy = composerOpts.find((o) => o.key === "agy::gemini-4-argon");

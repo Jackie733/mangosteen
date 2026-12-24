@@ -1,14 +1,12 @@
-import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ReasoningEffort } from "../types.ts";
 import {
-  isReasoningEffort, REVIEW_TOKEN_RE, sortEfforts, upsertCapability,
-  type CapabilityIndex, type ModelCapabilityMeta, type RawModelSpec,
+  isReasoningEffort,
+  REVIEW_TOKEN_RE,
+  type RawModelSpec,
 } from "./capabilities.ts";
-
-export const OMP_EFFORTS: ReasoningEffort[] = ["minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 
 export const AGY_DEFAULT_MODELS: RawModelSpec[] = [
   { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)" },
@@ -54,6 +52,8 @@ export function parseCodexModels(homeDir: string): { models: RawModelSpec[]; def
       for (const item of list) {
         const slug = (item.slug ?? item.id)?.trim();
         if (!slug) continue;
+        // Preserve explicit empty arrays (`[]`) so non-reasoning models are marked unsupported
+        // instead of falling back to generic configurable efforts.
         const efforts = Array.isArray(item.supported_reasoning_levels)
           ? item.supported_reasoning_levels.map((e) => e.effort).filter(isReasoningEffort)
           : undefined;
@@ -69,7 +69,7 @@ export function parseCodexModels(homeDir: string): { models: RawModelSpec[]; def
           ...(typeof item.context_window === "number" && item.context_window > 0
             ? { contextWindow: item.context_window }
             : {}),
-          ...(efforts && efforts.length > 0 ? { supportedEfforts: efforts } : {}),
+          ...(efforts !== undefined ? { supportedEfforts: efforts } : {}),
           ...(defEffort ? { defaultEffort: defEffort } : {}),
           ...(typeof item.priority === "number" ? { priority: item.priority } : {}),
           ...(isLegacy ? { isLegacy: true } : {}),
@@ -106,177 +106,6 @@ export function parseCodexModels(homeDir: string): { models: RawModelSpec[]; def
   return { models, defaultModel, fromCache: true };
 }
 
-export function parseOmpDefaultModel(homeDir: string): string | null {
-  try {
-    const cfgPath = path.join(homeDir, ".omp/agent/config.yml");
-    if (!fs.existsSync(cfgPath)) return null;
-    const yml = fs.readFileSync(cfgPath, "utf8");
-    const m = /default:\s*([^\s#]+)/m.exec(yml);
-    return m?.[1] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-interface OmpSqliteCatalog {
-  ompModels: RawModelSpec[];
-  capabilityIndex: CapabilityIndex;
-}
-
-interface RawModelsDbItem {
-  id?: string;
-  name?: string;
-  reasoning?: boolean;
-  int?: number;
-  priority?: number;
-  contextWindow?: number;
-  context_window?: number;
-  cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cache_read?: number; cache_write?: number };
-  thinking?: { efforts?: unknown[] };
-}
-
-
-export function readOmpSqliteCatalog(homeDir: string): OmpSqliteCatalog {
-  const ompModels: RawModelSpec[] = [];
-  const capabilityIndex: CapabilityIndex = {
-    byProviderAndId: new Map(),
-    byCanonicalId: new Map(),
-  };
-
-  const agentDbPath = path.join(homeDir, ".omp/agent/agent.db");
-  const modelsDbPath = path.join(homeDir, ".omp/agent/models.db");
-
-  const activeProviders = new Set<string>();
-  const usedModelKeys: string[] = [];
-
-  if (fs.existsSync(agentDbPath)) {
-    let agentDb: Database | null = null;
-    try {
-      agentDb = new Database(agentDbPath, { readonly: true });
-      const creds = agentDb
-        .query("SELECT provider, disabled_cause FROM auth_credentials WHERE disabled_cause IS NULL")
-        .all() as Array<{ provider?: string }>;
-      for (const row of creds) {
-        if (row.provider) activeProviders.add(row.provider);
-      }
-      const usages = agentDb
-        .query("SELECT model_key FROM model_usage ORDER BY last_used_at DESC LIMIT 40")
-        .all() as Array<{ model_key?: string }>;
-      for (const row of usages) {
-        if (row.model_key && row.model_key.includes("/")) usedModelKeys.push(row.model_key);
-      }
-      const perfs = agentDb
-        .query("SELECT model_key FROM model_perf ORDER BY updated_at DESC LIMIT 30")
-        .all() as Array<{ model_key?: string }>;
-      for (const row of perfs) {
-        if (row.model_key && row.model_key.includes("/")) usedModelKeys.push(row.model_key);
-      }
-    } catch {
-      // Ignore unreadable agent.db
-    } finally {
-      try {
-        agentDb?.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  for (const key of usedModelKeys) {
-    const slashIdx = key.indexOf("/");
-    const provider = slashIdx > 0 ? key.slice(0, slashIdx) : "omp";
-    ompModels.push({ id: key, provider, supportedEfforts: OMP_EFFORTS });
-  }
-
-  if (fs.existsSync(modelsDbPath)) {
-    let modelsDb: Database | null = null;
-    try {
-      modelsDb = new Database(modelsDbPath, { readonly: true });
-      const rows = modelsDb
-        .query("SELECT provider_id, models FROM model_cache ORDER BY updated_at DESC")
-        .all() as Array<{ provider_id: string; models: string }>;
-      const seenProviderBase = new Set<string>();
-
-      const hasDeepseekUsage = usedModelKeys.some((k) => k.startsWith("deepseek/"));
-      for (const row of rows) {
-        const baseProvider = row.provider_id.split(":")[0]!;
-        if (seenProviderBase.has(baseProvider)) continue;
-        seenProviderBase.add(baseProvider);
-
-        let parsed: RawModelsDbItem[] = [];
-        try {
-          parsed = JSON.parse(row.models) as RawModelsDbItem[];
-        } catch {
-          continue;
-        }
-        if (!Array.isArray(parsed)) continue;
-
-        for (const m of parsed) {
-          if (!m.id || m.id.includes("image") || m.id.startsWith("tab_")) continue;
-          const efforts = Array.isArray(m.thinking?.efforts)
-            ? sortEfforts(m.thinking!.efforts.filter(isReasoningEffort))
-            : undefined;
-          const hasCost =
-            m.cost && typeof m.cost.input === "number" && typeof m.cost.output === "number";
-          const cacheReadRaw = m.cost?.cacheRead ?? m.cost?.cache_read;
-          const cacheWriteRaw = m.cost?.cacheWrite ?? m.cost?.cache_write;
-          const cost = hasCost
-            ? {
-                input: m.cost!.input!,
-                output: m.cost!.output!,
-                ...(typeof cacheReadRaw === "number" ? { cacheRead: cacheReadRaw } : {}),
-                ...(typeof cacheWriteRaw === "number" ? { cacheWrite: cacheWriteRaw } : {}),
-              }
-            : undefined;
-          const rawCtx = m.contextWindow ?? m.context_window;
-          const contextWindow = typeof rawCtx === "number" && rawCtx > 0 ? Math.floor(rawCtx) : undefined;
-          // google-antigravity entries use 0/0 cost as placeholder for subscription-bundled models.
-          const isFree =
-            /-free$/i.test(m.id) ||
-            Boolean(hasCost && cost!.input === 0 && cost!.output === 0 && baseProvider !== "google-antigravity");
-
-          const meta: ModelCapabilityMeta = {
-            ...(typeof m.int === "number" && Number.isFinite(m.int) ? { intelligence: m.int } : {}),
-            ...(cost ? { cost } : {}),
-            ...(contextWindow ? { contextWindow } : {}),
-            ...(isFree ? { isFree: true } : {}),
-            ...(typeof m.priority === "number" ? { priority: m.priority } : {}),
-            ...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
-            ...(m.reasoning === false
-              ? { supportedEfforts: [] }
-              : efforts && efforts.length > 0
-                ? { supportedEfforts: efforts }
-                : {}),
-          };
-          upsertCapability(capabilityIndex, baseProvider, m.id, meta);
-
-          const isActive =
-            activeProviders.has(baseProvider) ||
-            (baseProvider === "deepseek" && hasDeepseekUsage);
-          if (isActive) {
-            ompModels.push({
-              id: `${baseProvider}/${m.id}`,
-              label: m.name ? `${baseProvider} · ${m.name}` : undefined,
-              provider: baseProvider,
-              supportedEfforts: m.reasoning === false ? [] : (efforts && efforts.length > 0 ? efforts : OMP_EFFORTS),
-            });
-          }
-        }
-      }
-    } catch {
-      // Ignore unreadable models.db
-    } finally {
-      try {
-        modelsDb?.close();
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  return { ompModels, capabilityIndex };
-}
-
 export function parseAgyCliOutput(stdout: string): RawModelSpec[] {
   // Strip ANSI escape codes and carriage returns produced by spinner
   const clean = stdout.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r/g, "\n");
@@ -299,13 +128,9 @@ export function parseAgyCliOutput(stdout: string): RawModelSpec[] {
 
 /** Returns a lightweight fingerprint of local CLI model caches to detect external updates. */
 export function getLocalCatalogFingerprint(homeDir = os.homedir()): string {
-  // Exclude ~/.omp/agent/agent.db: OMP writes telemetry/usage rows on every run, which
-  // would otherwise invalidate the fingerprint and respawn external CLIs after every run.
   const watchFiles = [
     path.join(homeDir, ".codex/models_cache.json"),
     path.join(homeDir, ".codex/config.toml"),
-    path.join(homeDir, ".omp/agent/models.db"),
-    path.join(homeDir, ".omp/agent/config.yml"),
   ];
   return watchFiles
     .map((p) => {

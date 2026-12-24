@@ -548,8 +548,8 @@ describe("Hub Context, Prompt, Pricing, Routing, Channels & Multi-Node Property 
     );
   });
 
-  test("[a6ba913f9, ee00eb02e, 9cd17e8db, 8aacbd062, 41b159192, 0637d7884] pricing honesty, omp quota delegation, log inference, and telemetry cacheHitRatio/cooldowns", () => {
-    // 1. Pricing honesty & omp quota delegation
+  test("[a6ba913f9, ee00eb02e, 9cd17e8db, 8aacbd062, 41b159192, 0637d7884] pricing honesty, acp quota delegation, log inference, and telemetry cacheHitRatio/cooldowns", () => {
+    // 1. Pricing honesty & acp quota delegation
     fc.assert(
       fc.property(
         fc.stringMatching(/^[a-z]{3,10}$/),
@@ -558,8 +558,8 @@ describe("Hub Context, Prompt, Pricing, Routing, Channels & Multi-Node Property 
         fc.integer({ min: 1, max: 20_000 }),
         fc.option(fc.double({ min: 0, max: 10, noNaN: true }), { nil: undefined }),
         (provider, unknownModel, inTok, outTok, reportedCost) => {
-          const qp = resolveQuotaPool("omp", `${provider}/${unknownModel}`);
-          expect(qp.quotaPool).not.toBe("omp");
+          const qp = resolveQuotaPool("acp", `${provider}/${unknownModel}`);
+          expect(qp.quotaPool).not.toBe("acp");
           expect(qp.quotaPool.length).toBeGreaterThan(0);
 
           const spec = resolveModelSpec("codex", unknownModel);

@@ -1,10 +1,19 @@
 import { describe, expect, test } from "bun:test";
 import type { HarnessInfo, ModelTarget } from "../../src/hub/types.ts";
-import { resolveRememberedModelTarget } from "../../src/web/lib/models.ts";
+import {
+  cycleReasoningEffort,
+  formatEffortTriggerSuffix,
+  getModelEffortCapability,
+  resolveNextEffortForModelSwitch,
+  resolveRememberedModelTarget,
+} from "../../src/web/lib/models.ts";
 import {
   createLastModelStore,
   LAST_MODEL_KEY_PREFIX,
+  MODEL_EFFORT_KEY_PREFIX,
   normalizeLastModelTarget,
+  normalizeModelEffortKey,
+  normalizeRememberedModelEffort,
   REVIEWER_MODEL_KEY_PREFIX,
   SUMMARIZER_MODEL_KEY_PREFIX,
 } from "../../src/web/stores/lastModelStore.ts";
@@ -132,6 +141,186 @@ describe("lastModelStore", () => {
       reasoningEffort: "low",
     });
   });
+
+  test("remembers explicit effort and default preference per model key", () => {
+    const storage = new FakeStorage();
+    const store = createLastModelStore(storage);
+    store.getState().rememberModelEffort("agy::gemini-4-neon", "xhigh");
+    store.getState().rememberModelEffort("codex::gpt-6.2-sol", undefined);
+    store.getState().rememberModelEffort("invalid-key", "high");
+    store.getState().rememberModelEffort("agy::gemini-4-neon", "insane" as never);
+
+    expect(storage.getItem(`${MODEL_EFFORT_KEY_PREFIX}agy::gemini-4-neon`)).toBe("xhigh");
+    expect(storage.getItem(`${MODEL_EFFORT_KEY_PREFIX}codex::gpt-6.2-sol`)).toBe("default");
+    expect(store.getState().effortByModelKey).toEqual({
+      "agy::gemini-4-neon": "xhigh",
+      "codex::gpt-6.2-sol": "default",
+    });
+
+    storage.setItem(`${MODEL_EFFORT_KEY_PREFIX}bad::model`, "high");
+    storage.setItem(`${MODEL_EFFORT_KEY_PREFIX}codex::bad-effort`, "bogus");
+    const restored = createLastModelStore(storage);
+    expect(restored.getState().effortByModelKey).toEqual({
+      "agy::gemini-4-neon": "xhigh",
+      "codex::gpt-6.2-sol": "default",
+    });
+
+    expect(normalizeModelEffortKey(" agy::gemini-4-neon ")).toBe("agy::gemini-4-neon");
+    expect(normalizeModelEffortKey("unknown::m")).toBeNull();
+    expect(normalizeRememberedModelEffort("default")).toBe("default");
+    expect(normalizeRememberedModelEffort("xhigh")).toBe("xhigh");
+    expect(normalizeRememberedModelEffort("insane")).toBeNull();
+  });
+});
+
+describe("unified model + effort helpers", () => {
+  const harnesses: HarnessInfo[] = [
+    {
+      id: "agy",
+      label: "AGY",
+      subscription: "none",
+      installed: true,
+      executable: "agy",
+      defaultModel: "gemini-4-neon",
+      detectedAt: 0,
+      models: [
+        {
+          id: "gemini-4-hydrogen",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: ["low", "high"],
+          defaultEffort: "high",
+        },
+        {
+          id: "gpt-oss-120b-medium",
+          tier: "balanced",
+          source: "detected",
+          supportedEfforts: ["medium"],
+          defaultEffort: "medium",
+          effortLocked: true,
+        },
+        {
+          id: "locked-plain",
+          tier: "balanced",
+          source: "detected",
+          supportedEfforts: ["high"],
+          defaultEffort: "high",
+          effortLocked: true,
+        },
+        {
+          id: "fixed-orchestrator",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: [],
+        },
+      ],
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      subscription: "none",
+      installed: true,
+      executable: "codex",
+      defaultModel: "gpt-6.2-sol",
+      detectedAt: 0,
+      models: [
+        {
+          id: "gpt-6.2-sol",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "medium",
+        },
+      ],
+    },
+  ];
+
+  test("resolveNextEffortForModelSwitch prioritizes per-model memory, then clamps current effort", () => {
+    // Explicit remembered effort wins over current effort.
+    expect(
+      resolveNextEffortForModelSwitch({
+        harnesses,
+        harnessId: "codex",
+        modelId: "gpt-6.2-sol",
+        currentEffort: "low",
+        rememberedModelEffort: "xhigh",
+      }),
+    ).toBe("xhigh");
+
+    // Explicit remembered "default" clears inherited effort.
+    expect(
+      resolveNextEffortForModelSwitch({
+        harnesses,
+        harnessId: "codex",
+        modelId: "gpt-6.2-sol",
+        currentEffort: "xhigh",
+        rememberedModelEffort: "default",
+      }),
+    ).toBeUndefined();
+
+    // Without memory, clamps unsupported effort to nearest valid effort.
+    expect(
+      resolveNextEffortForModelSwitch({
+        harnesses,
+        harnessId: "agy",
+        modelId: "gemini-4-hydrogen",
+        currentEffort: "xhigh",
+      }),
+    ).toBe("high");
+
+    // Locked or unsupported models drop effort override.
+    expect(
+      resolveNextEffortForModelSwitch({
+        harnesses,
+        harnessId: "agy",
+        modelId: "gpt-oss-120b-medium",
+        currentEffort: "high",
+        rememberedModelEffort: "high",
+      }),
+    ).toBeUndefined();
+    expect(
+      resolveNextEffortForModelSwitch({
+        harnesses,
+        harnessId: "agy",
+        modelId: "fixed-orchestrator",
+        currentEffort: "high",
+      }),
+    ).toBeUndefined();
+  });
+
+  test("formatEffortTriggerSuffix handles configurable, locked, and unsupported modes", () => {
+    const configCap = getModelEffortCapability(harnesses, "codex", "gpt-6.2-sol");
+    expect(formatEffortTriggerSuffix(configCap, undefined, "gpt-6.2-sol")).toEqual({
+      text: "默认",
+      explicit: false,
+    });
+    expect(formatEffortTriggerSuffix(configCap, "xhigh", "gpt-6.2-sol")).toEqual({
+      text: "极高",
+      explicit: true,
+    });
+
+    const lockedSuffixed = getModelEffortCapability(harnesses, "agy", "gpt-oss-120b-medium");
+    expect(formatEffortTriggerSuffix(lockedSuffixed, undefined, "gpt-oss-120b-medium")).toBeNull();
+
+    const lockedPlain = getModelEffortCapability(harnesses, "agy", "locked-plain");
+    expect(formatEffortTriggerSuffix(lockedPlain, undefined, "locked-plain")).toEqual({
+      text: "高",
+      explicit: false,
+    });
+
+    const unsupported = getModelEffortCapability(harnesses, "agy", "fixed-orchestrator");
+    expect(formatEffortTriggerSuffix(unsupported, undefined, "fixed-orchestrator")).toBeNull();
+  });
+
+  test("cycleReasoningEffort walks default -> supported efforts -> default", () => {
+    const cap = getModelEffortCapability(harnesses, "agy", "gemini-4-hydrogen");
+    expect(cycleReasoningEffort(undefined, cap)).toBe("low");
+    expect(cycleReasoningEffort("low", cap)).toBe("high");
+    expect(cycleReasoningEffort("high", cap)).toBeUndefined();
+
+    const locked = getModelEffortCapability(harnesses, "agy", "gpt-oss-120b-medium");
+    expect(cycleReasoningEffort(undefined, locked)).toBeUndefined();
+  });
 });
 
 describe("resolveRememberedModelTarget", () => {
@@ -197,7 +386,7 @@ describe("resolveRememberedModelTarget", () => {
     for (const target of [
       { harness: "codex", model: "gpt-6.2-sol" },
       { harness: "agy", model: "new-model" },
-      { harness: "omp", model: "custom-provider/model" },
+      { harness: "acp", model: "custom-agent/model" },
     ] as const) {
       expect(resolveRememberedModelTarget(harnesses, target)).toEqual(target);
     }

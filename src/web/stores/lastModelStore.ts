@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { HARNESS_IDS, REASONING_EFFORTS, type ModelTarget } from "../../core/types.ts";
+import { HARNESS_IDS, REASONING_EFFORTS, type ModelTarget, type ReasoningEffort } from "../../core/types.ts";
 
 /** 按项目记住 Composer 上次显式选择的模型，仅保存在本地浏览器。 */
 export const LAST_MODEL_KEY_PREFIX = "mgs-composer-last-model::";
@@ -7,6 +7,10 @@ export const LAST_MODEL_KEY_PREFIX = "mgs-composer-last-model::";
 export const REVIEWER_MODEL_KEY_PREFIX = "mgs-reviewer-last-model::";
 /** 按项目记住交付弹窗上次选择的交付总结模型，仅保存在本地浏览器。 */
 export const SUMMARIZER_MODEL_KEY_PREFIX = "mgs-summarizer-last-model::";
+/** 按模型（harness::model）记住上次显式选择的思考深度，仅保存在本地浏览器。 */
+export const MODEL_EFFORT_KEY_PREFIX = "mgs-model-effort::";
+
+export type RememberedModelEffort = ReasoningEffort | "default";
 
 interface StorageLike {
   readonly length: number;
@@ -20,9 +24,28 @@ export interface LastModelState {
   targetsByProject: Record<string, ModelTarget>;
   reviewerTargetsByProject: Record<string, ModelTarget>;
   summarizerTargetsByProject: Record<string, ModelTarget>;
+  effortByModelKey: Record<string, RememberedModelEffort>;
   rememberModel: (projectKey: string, target: ModelTarget) => void;
   rememberReviewerModel: (projectKey: string, target: ModelTarget) => void;
   rememberSummarizerModel: (projectKey: string, target: ModelTarget) => void;
+  rememberModelEffort: (modelKey: string, effort: ReasoningEffort | undefined) => void;
+}
+
+export function normalizeModelEffortKey(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const sep = trimmed.indexOf("::");
+  if (sep <= 0) return null;
+  const harness = HARNESS_IDS.find((id) => id === trimmed.slice(0, sep));
+  const model = trimmed.slice(sep + 2).trim();
+  if (!harness || !model) return null;
+  return `${harness}::${model}`;
+}
+
+export function normalizeRememberedModelEffort(raw: unknown): RememberedModelEffort | null {
+  if (raw === "default") return "default";
+  if (typeof raw !== "string") return null;
+  return REASONING_EFFORTS.find((effort) => effort === raw) ?? null;
 }
 
 export function normalizeLastModelTarget(raw: unknown): ModelTarget | null {
@@ -78,6 +101,29 @@ function readScopedModels(storage: StorageLike | null, prefix: string): Record<s
   }
 }
 
+function readModelEfforts(storage: StorageLike | null): Record<string, RememberedModelEffort> | null {
+  if (!storage) return {};
+  try {
+    const names: string[] = [];
+    const total = storage.length;
+    for (let i = 0; i < total; i += 1) {
+      const name = storage.key(i);
+      if (typeof name === "string" && name.startsWith(MODEL_EFFORT_KEY_PREFIX)) names.push(name);
+    }
+    const efforts: Record<string, RememberedModelEffort> = {};
+    for (const name of names) {
+      const modelKey = normalizeModelEffortKey(name.slice(MODEL_EFFORT_KEY_PREFIX.length));
+      if (!modelKey) continue;
+      const raw = storage.getItem(name);
+      const effort = normalizeRememberedModelEffort(raw);
+      if (effort) efforts[modelKey] = effort;
+    }
+    return efforts;
+  } catch {
+    return null;
+  }
+}
+
 function persistScopedModel(
   prefix: string,
   projectKey: string,
@@ -89,6 +135,22 @@ function persistScopedModel(
   if (!normalized) return false;
   try {
     storage.setItem(`${prefix}${projectKey}`, JSON.stringify(normalized));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function persistModelEffort(
+  modelKey: string,
+  effort: RememberedModelEffort,
+  storage: StorageLike | null = browserStorage(),
+): boolean {
+  const normalizedKey = normalizeModelEffortKey(modelKey);
+  const normalizedEffort = normalizeRememberedModelEffort(effort);
+  if (!normalizedKey || !normalizedEffort || !storage) return false;
+  try {
+    storage.setItem(`${MODEL_EFFORT_KEY_PREFIX}${normalizedKey}`, normalizedEffort);
     return true;
   } catch {
     return false;
@@ -117,9 +179,23 @@ export function createLastModelStore(storage: StorageLike | null = browserStorag
     targetsByProject: readScopedModels(storage, LAST_MODEL_KEY_PREFIX) ?? {},
     reviewerTargetsByProject: readScopedModels(storage, REVIEWER_MODEL_KEY_PREFIX) ?? {},
     summarizerTargetsByProject: readScopedModels(storage, SUMMARIZER_MODEL_KEY_PREFIX) ?? {},
+    effortByModelKey: readModelEfforts(storage) ?? {},
     rememberModel: rememberScoped(LAST_MODEL_KEY_PREFIX, "targetsByProject", set, get),
     rememberReviewerModel: rememberScoped(REVIEWER_MODEL_KEY_PREFIX, "reviewerTargetsByProject", set, get),
     rememberSummarizerModel: rememberScoped(SUMMARIZER_MODEL_KEY_PREFIX, "summarizerTargetsByProject", set, get),
+    rememberModelEffort: (modelKey, effort) => {
+      const normalizedKey = normalizeModelEffortKey(modelKey);
+      const storedEffort: RememberedModelEffort | null =
+        effort === undefined ? "default" : normalizeRememberedModelEffort(effort);
+      if (!normalizedKey || !storedEffort) return;
+      const persisted = persistModelEffort(normalizedKey, storedEffort, storage);
+      const latest = persisted ? readModelEfforts(storage) : null;
+      if (latest) {
+        set({ effortByModelKey: latest });
+        return;
+      }
+      set({ effortByModelKey: { ...get().effortByModelKey, [normalizedKey]: storedEffort } });
+    },
   }));
 }
 
@@ -139,6 +215,10 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
     if (event.key === null || (typeof event.key === "string" && event.key.startsWith(SUMMARIZER_MODEL_KEY_PREFIX))) {
       const latest = readScopedModels(storage, SUMMARIZER_MODEL_KEY_PREFIX);
       if (latest !== null) useLastModelStore.setState({ summarizerTargetsByProject: latest });
+    }
+    if (event.key === null || (typeof event.key === "string" && event.key.startsWith(MODEL_EFFORT_KEY_PREFIX))) {
+      const latest = readModelEfforts(storage);
+      if (latest !== null) useLastModelStore.setState({ effortByModelKey: latest });
     }
   });
 }

@@ -42,8 +42,113 @@ const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   auto: "自动",
 };
 
+const EFFORT_DESCRIPTIONS: Record<ReasoningEffort, string> = {
+  minimal: "最快响应",
+  low: "轻量快速",
+  medium: "均衡日常",
+  high: "深度推理",
+  xhigh: "复杂重构",
+  max: "极限深度",
+  ultra: "超长思考",
+  auto: "模型自适应",
+};
+
 export function effortLabel(effort: ReasoningEffort): string {
   return EFFORT_LABELS[effort] ?? effort;
+}
+
+export function effortDescription(effort: ReasoningEffort): string {
+  return EFFORT_DESCRIPTIONS[effort] ?? effort;
+}
+
+export interface EffortTriggerSuffix {
+  text: string;
+  explicit: boolean;
+}
+
+export function formatEffortTriggerSuffix(
+  capability: ModelEffortCapability,
+  currentEffort: ReasoningEffort | undefined,
+  modelId?: string,
+): EffortTriggerSuffix | null {
+  if (capability.mode === "configurable") {
+    if (currentEffort && capability.efforts.includes(currentEffort)) {
+      return { text: effortLabel(currentEffort), explicit: true };
+    }
+    return { text: "默认", explicit: false };
+  }
+  if (capability.mode === "locked") {
+    const locked = capability.defaultEffort ?? capability.efforts[0];
+    if (locked && modelId && modelId.trim().toLowerCase().endsWith(`-${locked}`)) {
+      return null;
+    }
+    return { text: locked ? effortLabel(locked) : "固定", explicit: false };
+  }
+  return null;
+}
+
+function clampEffortToList(
+  effort: ReasoningEffort,
+  supported: readonly ReasoningEffort[],
+): ReasoningEffort | undefined {
+  if (supported.length === 0) return undefined;
+  if (supported.includes(effort)) return effort;
+  const desiredIdx = REASONING_EFFORTS.indexOf(effort);
+  if (desiredIdx < 0) return supported[0];
+  let best = supported[0]!;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const candidate of supported) {
+    const dist = Math.abs(REASONING_EFFORTS.indexOf(candidate) - desiredIdx);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+export function resolveNextEffortForModelSwitch(input: {
+  harnesses: HarnessInfo[];
+  harnessId: string;
+  modelId: string;
+  currentEffort?: ReasoningEffort;
+  rememberedModelEffort?: ReasoningEffort | "default" | null;
+}): ReasoningEffort | undefined {
+  const nextCap = getModelEffortCapability(input.harnesses, input.harnessId, input.modelId);
+  if (nextCap.mode !== "configurable" || nextCap.efforts.length === 0) {
+    return undefined;
+  }
+  if (input.rememberedModelEffort === "default") {
+    return undefined;
+  }
+  if (input.rememberedModelEffort) {
+    if (nextCap.efforts.includes(input.rememberedModelEffort)) {
+      return input.rememberedModelEffort;
+    }
+    return clampEffortToList(input.rememberedModelEffort, nextCap.efforts);
+  }
+  if (input.currentEffort) {
+    return clampEffortToList(input.currentEffort, nextCap.efforts);
+  }
+  return undefined;
+}
+
+export function cycleReasoningEffort(
+  current: ReasoningEffort | undefined,
+  capability: ModelEffortCapability,
+): ReasoningEffort | undefined {
+  if (capability.mode !== "configurable" || capability.efforts.length === 0) {
+    return current;
+  }
+  const sequence: Array<ReasoningEffort | undefined> = [undefined, ...capability.efforts];
+  const currentIndex =
+    current === undefined
+      ? 0
+      : (() => {
+          const idx = capability.efforts.indexOf(current);
+          return idx >= 0 ? idx + 1 : 0;
+        })();
+  return sequence[(currentIndex + 1) % sequence.length];
 }
 
 export interface ModelEffortCapability {
@@ -106,8 +211,8 @@ export function getModelEffortCapability(
   if (harnessId === "codex" || harnessId === "agy") {
     return { mode: "configurable", efforts: ["low", "medium", "high", "xhigh", "max"] };
   }
-  if (harnessId === "omp") {
-    return { mode: "configurable", efforts: ["minimal", "low", "medium", "high", "xhigh", "max", "auto"] };
+  if (harnessId === "acp") {
+    return { mode: "configurable", efforts: ["low", "medium", "high"] };
   }
   return { mode: "configurable", efforts: [...REASONING_EFFORTS] };
 }

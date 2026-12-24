@@ -187,17 +187,6 @@ const HARNESS_ENV_RULES: Readonly<Record<HarnessId, HarnessEnvRule>> = {
     ],
     prefixes: ["AGY_", "ANTIGRAVITY_", "GEMINI_"],
   },
-  omp: {
-    exact: [
-      "OPENAI_API_KEY",
-      "OPENAI_BASE_URL",
-      "ANTHROPIC_API_KEY",
-      "ANTHROPIC_BASE_URL",
-      "GEMINI_API_KEY",
-      "OPENROUTER_API_KEY",
-    ],
-    prefixes: ["OMP_", "PI_"],
-  },
   acp: {
     // Custom ACP agents declare their own per-agent `env` overrides in ~/.mangosteen-hub/acp.json.
   },

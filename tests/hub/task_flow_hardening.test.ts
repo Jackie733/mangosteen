@@ -1611,11 +1611,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     expect(codexCmd.stdinPrompt).toBe("hello codex prompt");
 
     const hugePrompt = "A".repeat(MAX_ARGV_PROMPT_BYTES + 20_000);
-    const ompCmd = buildHarnessCommand(
-      { harness: "omp", model: "anthropic/claude-sonnet-4" },
-      { root: "/repo", action: "turn", prompt: hugePrompt, harnesses },
-    );
-    expect(Buffer.byteLength(ompCmd.args[ompCmd.args.length - 1]!, "utf8")).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
+    expect(Buffer.byteLength(clipArgvPromptSafe(hugePrompt), "utf8")).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
     expect(clipArgvPromptSafe("short")).toBe("short");
   });
 

@@ -65,9 +65,11 @@ import {
 import { classifyMarkdownHref, extractRepoRelativeCandidate } from "../../src/web/lib/markdownLinks.ts";
 import {
   collectRoutingModelOptions,
+  cycleReasoningEffort,
   getModelEffortCapability,
   matchesModelQuery,
   parseRunnerKey,
+  resolveNextEffortForModelSwitch,
   splitFavoriteRunnerModelOptions,
 } from "../../src/web/lib/models.ts";
 import {
@@ -844,6 +846,16 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
       pbtParams(),
     );
     expect(getModelEffortCapability(harnesses, "codex", "gpt-locked").mode).toBe("locked");
+    const gpt5Cap = getModelEffortCapability(harnesses, "codex", "gpt-5");
+    expect(cycleReasoningEffort(cycleReasoningEffort(cycleReasoningEffort(undefined, gpt5Cap), gpt5Cap), gpt5Cap)).toBeUndefined();
+    expect(
+      resolveNextEffortForModelSwitch({
+        harnesses,
+        harnessId: "codex",
+        modelId: "gpt-5",
+        currentEffort: "max",
+      }),
+    ).toBe("high");
 
     // 5. Throwing/restricted Storage NEVER crashes stores or theme/unread readers
     const throwingStorage = {
@@ -870,7 +882,9 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
     expect(favStore.getState().favorites).toContain("codex::gpt-5");
     favStore.getState().toggleFavorite("codex::gpt-5");
     expect(favStore.getState().favorites).not.toContain("codex::gpt-5");
-    expect(() => createLastModelStore(throwingStorage)).not.toThrow();
+    const lastModelStore = createLastModelStore(throwingStorage);
+    expect(() => lastModelStore.getState().rememberModelEffort("codex::gpt-5", "high")).not.toThrow();
+    expect(lastModelStore.getState().effortByModelKey["codex::gpt-5"]).toBe("high");
     expect(() => createLastBranchStore(throwingStorage)).not.toThrow();
 
     // Theme 3-cycle identity

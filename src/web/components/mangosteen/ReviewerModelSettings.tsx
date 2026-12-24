@@ -1,87 +1,31 @@
+import { useMemo, useRef, useState } from "react";
+import { ChevronsUpDown } from "lucide-react";
+import { hasActiveModelVisibilityFilter } from "../../../hub/model_visibility.ts";
 import type {
   HarnessId,
   HarnessInfo,
   HubModelVisibilityConfig,
   ModelTarget,
-  ReasoningEffort,
 } from "../../../hub/types.ts";
-import { effortLabel, getModelEffortCapability, parseRunnerKey } from "../../lib/models.ts";
+import {
+  collectRoutingModelOptions,
+  effortLabel,
+  formatEffortTriggerSuffix,
+  getModelEffortCapability,
+  parseRunnerKey,
+  resolveNextEffortForModelSwitch,
+} from "../../lib/models.ts";
+import { resolveModelVendor } from "../../lib/modelVendor.ts";
 import { cn } from "../../lib/utils.ts";
-import { RoutingModelPicker } from "../ui/RoutingModelPicker.tsx";
-import { SimpleSelect } from "../ui/select.tsx";
+import { useLastModelStore } from "../../stores/lastModelStore.ts";
+import { useUiStore } from "../../stores/uiStore.ts";
+import { Button } from "../ui/button.tsx";
+import { ModelEffortSection } from "../ui/ModelEffortSection.tsx";
+import { ModelPickerMenu } from "../ui/ModelPickerMenu.tsx";
+import { ModelVendorIcon } from "../ui/ModelVendorIcon.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 
-export function EffortControl({
-  harnesses,
-  harness,
-  model,
-  value,
-  onChange,
-  testId,
-  title = "思考深度（reasoningEffort）",
-  disabled = false,
-}: {
-  harnesses: HarnessInfo[];
-  harness: HarnessId;
-  model: string;
-  value?: ReasoningEffort;
-  onChange: (next?: ReasoningEffort) => void;
-  testId: string;
-  title?: string;
-  disabled?: boolean;
-}) {
-  const effortCap = getModelEffortCapability(harnesses, harness, model);
-  const efforts = effortCap.efforts;
-  const lockedEffort = effortCap.defaultEffort ?? efforts[0];
-  const lockedLabel = `固定 · ${lockedEffort ? effortLabel(lockedEffort) : "内置"}`;
-
-  if (effortCap.mode === "configurable") {
-    return (
-      <SimpleSelect
-        size="sm"
-        disabled={disabled}
-        className="w-full min-w-0 font-mono text-xs sm:w-[152px]"
-        data-testid={testId}
-        title={title}
-        value={value && efforts.includes(value) ? value : ""}
-        onValueChange={(next) => onChange((next || undefined) as ReasoningEffort | undefined)}
-        options={[
-          {
-            value: "",
-            label: effortCap.defaultEffort ? `默认 (${effortCap.defaultEffort})` : "默认",
-          },
-          ...efforts.map((eff) => ({
-            value: eff,
-            label: effortLabel(eff),
-          })),
-        ]}
-      />
-    );
-  }
-
-  if (effortCap.mode === "locked") {
-    return (
-      <span
-        className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted px-3 font-mono text-xs text-muted-foreground sm:w-[152px]"
-        data-testid={`${testId}-locked`}
-        title={`${lockedLabel}（该模型思考深度由模型变体固定）`}
-      >
-        <span className="min-w-0 truncate">{lockedLabel}</span>
-      </span>
-    );
-  }
-
-  return (
-    <span
-      className="inline-flex h-8 w-full items-center justify-center overflow-hidden rounded-lg bg-muted px-3 text-xs text-muted-foreground sm:w-[152px]"
-      data-testid={`${testId}-unsupported`}
-      title="当前模型不支持配置思考深度"
-    >
-      <span className="min-w-0 truncate">不支持</span>
-    </span>
-  );
-}
-
-/** Generic model + reasoning-effort picker shared by manual review and delivery settings. */
+/** Unified model + reasoning-effort picker shared by manual review and delivery settings. */
 export function ModelTargetSettings({
   value,
   harnesses,
@@ -90,7 +34,7 @@ export function ModelTargetSettings({
   selectTestId,
   effortTestId,
   ariaLabel,
-  effortTitle,
+  effortTitle = "思考深度",
   disabled = false,
 }: {
   value: ModelTarget;
@@ -103,50 +47,188 @@ export function ModelTargetSettings({
   effortTitle: string;
   disabled?: boolean;
 }) {
+  const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
+  const effortByModelKey = useLastModelStore((s) => s.effortByModelKey);
+  const rememberModelEffort = useLastModelStore((s) => s.rememberModelEffort);
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+
+  const currentKey = `${value.harness}::${value.model}`;
+  const options = useMemo(
+    () => collectRoutingModelOptions(harnesses, currentKey, modelVisibility),
+    [harnesses, currentKey, modelVisibility],
+  );
+  const selected = options.find((option) => option.key === currentKey);
+  const filtered = hasActiveModelVisibilityFilter(modelVisibility);
   const effortCap = getModelEffortCapability(harnesses, value.harness, value.model);
-  const showEffort = effortCap.mode !== "unsupported";
+  const currentEffort =
+    effortCap.mode === "configurable" &&
+    value.reasoningEffort &&
+    effortCap.efforts.includes(value.reasoningEffort)
+      ? value.reasoningEffort
+      : undefined;
+  const effortSuffix = formatEffortTriggerSuffix(effortCap, currentEffort, value.model);
+  const baseLabel = selected?.label ?? `${value.harness} · ${value.model}`;
+
+  const triggerTitle = (() => {
+    if (effortCap.mode === "configurable") {
+      return currentEffort
+        ? `${baseLabel} · ${effortTitle}：${effortLabel(currentEffort)} (${currentEffort})`
+        : effortCap.defaultEffort
+          ? `${baseLabel} · ${effortTitle}：默认（CLI 默认：${effortLabel(effortCap.defaultEffort)}）`
+          : `${baseLabel} · ${effortTitle}：默认`;
+    }
+    if (effortCap.mode === "locked") {
+      const locked = effortCap.defaultEffort ?? effortCap.efforts[0];
+      return `${baseLabel} · ${effortTitle}：固定 · ${locked ? effortLabel(locked) : "内置"}`;
+    }
+    return `${baseLabel} · 不支持配置思考深度`;
+  })();
+
+  const handleSelectModelKey = (key: string) => {
+    const parsed = parseRunnerKey(key);
+    if (!parsed) return;
+    const nextEffort = resolveNextEffortForModelSwitch({
+      harnesses,
+      harnessId: parsed.harness,
+      modelId: parsed.model,
+      currentEffort,
+      rememberedModelEffort: effortByModelKey[key],
+    });
+    onChange({
+      harness: parsed.harness as HarnessId,
+      model: parsed.model,
+      ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
+    });
+  };
 
   return (
     <div
-      className={cn(
-        "grid items-center gap-2",
-        showEffort && "sm:grid-cols-[minmax(0,1fr)_152px]",
-        disabled && "opacity-64",
-      )}
+      className={cn("w-full min-w-0", disabled && "opacity-64")}
       aria-disabled={disabled || undefined}
     >
-      <RoutingModelPicker
-        testId={selectTestId}
-        harnesses={harnesses}
-        modelVisibility={modelVisibility}
-        value={`${value.harness}::${value.model}`}
-        ariaLabel={ariaLabel}
+      <select
+        className="sr-only"
+        aria-hidden="true"
+        tabIndex={-1}
         disabled={disabled}
-        size="sm"
-        onChange={(key) => {
-          const parsed = parseRunnerKey(key);
-          if (!parsed) return;
-          const cap = getModelEffortCapability(harnesses, parsed.harness, parsed.model);
-          const effort = value.reasoningEffort;
-          onChange({
-            harness: parsed.harness as HarnessId,
-            model: parsed.model,
-            ...(effort && cap.mode === "configurable" && cap.efforts.includes(effort) ? { reasoningEffort: effort } : {}),
-          });
-        }}
-      />
-      {showEffort && (
-        <EffortControl
-          harnesses={harnesses}
-          harness={value.harness}
-          model={value.model}
-          value={value.reasoningEffort}
-          onChange={(reasoningEffort) => onChange({ ...value, reasoningEffort })}
-          testId={effortTestId}
-          title={disabled ? undefined : effortTitle}
-          disabled={disabled}
-        />
-      )}
+        data-field="route-model-select"
+        data-testid={selectTestId}
+        value={currentKey}
+        onChange={(event) => handleSelectModelKey(event.target.value)}
+      >
+        {options.map((option) => (
+          <option key={option.key} value={option.key}>
+            {option.harnessId} · {option.modelId}
+            {option.unverified ? " · 未验证" : ""}
+            {option.preserved ? " · 已保留" : ""}
+          </option>
+        ))}
+      </select>
+      <Popover open={disabled ? false : open} onOpenChange={(next) => !disabled && setOpen(next)}>
+        <span
+          ref={anchorRef}
+          className="inline-flex w-full min-w-0 max-w-full"
+          data-testid={`${selectTestId}-anchor`}
+        >
+          <PopoverTrigger
+            render={
+              <Button
+                ref={triggerRef}
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={disabled}
+                className="w-full min-w-0 shrink justify-between gap-2"
+                data-testid={`${selectTestId}-trigger`}
+                data-effort={currentEffort ?? "default"}
+                data-effort-mode={effortCap.mode}
+                data-effort-explicit={currentEffort ? "true" : "false"}
+                aria-label={
+                  effortSuffix
+                    ? `${ariaLabel}：${baseLabel} · ${effortSuffix.text}`
+                    : `${ariaLabel}：${baseLabel}`
+                }
+                title={disabled ? undefined : triggerTitle}
+              >
+                <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                  {selected && (
+                    <ModelVendorIcon
+                      vendor={resolveModelVendor(selected)}
+                      className="size-3.5 shrink-0"
+                    />
+                  )}
+                  <span className="min-w-0 truncate font-mono text-xs">{baseLabel}</span>
+                  {effortSuffix && (
+                    <>
+                      <span aria-hidden="true" className="shrink-0 opacity-45">
+                        ·
+                      </span>
+                      <span
+                        data-testid={`${effortTestId}-label`}
+                        className={cn(
+                          "shrink-0 text-xs",
+                          effortSuffix.explicit
+                            ? "font-medium text-brand"
+                            : "text-muted-foreground/80",
+                        )}
+                      >
+                        {effortSuffix.text}
+                      </span>
+                    </>
+                  )}
+                </span>
+                <ChevronsUpDown aria-hidden="true" className="size-3.5 shrink-0 opacity-64" />
+              </Button>
+            }
+          />
+        </span>
+        <PopoverPopup
+          align="start"
+          anchor={anchorRef}
+          className="w-[min(380px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
+          finalFocus={triggerRef}
+          positionerClassName="z-[80]"
+          sideOffset={6}
+          viewportClassName="p-0"
+        >
+          <ModelPickerMenu
+            options={options}
+            selectedKey={currentKey}
+            testIdPrefix={selectTestId}
+            filtered={filtered}
+            onManageModels={() => {
+              setOpen(false);
+              setGlobalSettingsOpen(true, "cli");
+            }}
+            onSelect={(option) => {
+              handleSelectModelKey(option.key);
+              setOpen(false);
+            }}
+            footerAddon={
+              <ModelEffortSection
+                capability={effortCap}
+                value={currentEffort}
+                testIdPrefix={effortTestId}
+                title={effortTitle}
+                disabled={disabled}
+                onChange={(nextEffort, meta) => {
+                  rememberModelEffort(currentKey, nextEffort);
+                  onChange({
+                    harness: value.harness,
+                    model: value.model,
+                    ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
+                  });
+                  if (!meta?.fromArrowKey) {
+                    setOpen(false);
+                  }
+                }}
+              />
+            }
+          />
+        </PopoverPopup>
+      </Popover>
     </div>
   );
 }

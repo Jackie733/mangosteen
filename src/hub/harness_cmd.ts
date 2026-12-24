@@ -38,13 +38,6 @@ export interface HarnessIsolationCapability {
  * during headless Mangosteen runs while preserving repository instructions and normal read/write tools (FLOW §1.6).
  */
 export const HARNESS_ISOLATION_MATRIX: Readonly<Record<HarnessId, HarnessIsolationCapability>> = {
-  omp: {
-    harness: "omp",
-    supported: true,
-    cliFlags: ["--no-skills", "--no-extensions"],
-    envOverrides: {},
-    note: "Disables global skills and extension discovery while keeping built-in tools and repo context files.",
-  },
   agy: {
     harness: "agy",
     supported: false,
@@ -173,8 +166,6 @@ export function buildHarnessCommand(
   const model = target.model;
   const effort = target.reasoningEffort;
   const structuredJson = ctx.structuredJson !== false;
-  const isolateGlobal = ctx.isolateGlobalConfig !== false;
-  const isolationFlags = buildHarnessIsolationArgs(target.harness, isolateGlobal);
   // The Hub contains Plan at process launch (including fallback); don't add native tool or sandbox restrictions.
   const isReadOnly = ctx.action === "review" || ctx.action === "summarize";
   const effectiveSessionId =
@@ -233,26 +224,6 @@ export function buildHarnessCommand(
 
     case "agy": {
       throw new MangosteenError("invalid_input", "AGY 仅支持 ACP 协议驱动（agy acp），不支持命令行 headless 模式");
-    }
-
-    case "omp": {
-      const bin = exe || "omp";
-      const args = [
-        "-p",
-        ...(structuredJson ? ["--mode=json"] : []),
-        ...(isReadOnly ? [] : ["--yolo"]),
-        `--cwd=${ctx.root}`,
-        ...isolationFlags,
-        ...(model && model !== "default" ? [`--model=${model}`] : []),
-        ...(effort ? [`--thinking=${effort}`] : []),
-        ...(effectiveSessionId ? [`--resume=${effectiveSessionId}`] : []),
-        clipArgvPromptSafe(ctx.prompt),
-      ];
-      return {
-        command: bin,
-        args,
-        displayCommand: `${bin} -p${structuredJson ? " --mode=json" : ""} --model=${model}`,
-      };
     }
 
     case "acp": {

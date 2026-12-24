@@ -8,7 +8,7 @@
 
 **定位**：本地优先、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。
 
-开发者通过统一会话入口指挥多个本地 Git 项目与多份 AI CLI 订阅算力（Codex、AGY、OMP 以及通过 `~/.mangosteen-hub/acp.json` 动态接入的自定义 ACP Agent），每个任务默认在独立 Git Worktree 沙箱中并行执行，后台自动完成 WIP 检查点与透明 Checks 自愈，人类按需手动触发代码审查、随时查看 Diff 一键交付。
+开发者通过统一会话入口指挥多个本地 Git 项目与多份 AI CLI 订阅算力（Codex、AGY 以及通过 `~/.mangosteen-hub/acp.json` 动态接入的自定义 ACP Agent），每个任务默认在独立 Git Worktree 沙箱中并行执行，后台自动完成 WIP 检查点与透明 Checks 自愈，人类按需手动触发代码审查、随时查看 Diff 一键交付。
 
 ### 核心设计原则
 1. **L1 对话即执行（方案 A）**：消除重型工单状态机与顶部固定阶段按钮栏。默认 `Auto` 模式下由自然对话决定讨论还是写码；切换 `Plan` 或输入 `/plan` 可在源码只读的环境下调研和产出可选的 `plan.md`。

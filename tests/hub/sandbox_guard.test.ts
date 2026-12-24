@@ -708,8 +708,8 @@ describe("Slice 3.2 & 3.3: write-scoped OS sandbox, narrow mounts, credential ma
     const executor = new HubExecutor({
       initialHarnesses: [
         {
-          id: "omp",
-          label: "OMP",
+          id: "codex",
+          label: "Codex",
           subscription: "test",
           installed: true,
           executable: process.execPath,
@@ -727,7 +727,7 @@ describe("Slice 3.2 & 3.3: write-scoped OS sandbox, narrow mounts, credential ma
       // Auto mode MUST succeed (graceful degradation) and log the sandbox degradation warning.
       const run = await executor.dispatchTaskTurn(repo, task.id, {
         text: "implement feature",
-        runnerOverride: { harness: "omp", model: "m1" },
+        runnerOverride: { harness: "codex", model: "m1" },
       });
       for (let i = 0; i < 120; i++) {
         if (!executor.isTaskBusy(repo, task.id)) break;
@@ -747,7 +747,7 @@ describe("Slice 3.2 & 3.3: write-scoped OS sandbox, narrow mounts, credential ma
         executor.dispatchTaskTurn(repo, task.id, {
           text: "write plan",
           mode: "plan",
-          runnerOverride: { harness: "omp", model: "m1" },
+          runnerOverride: { harness: "codex", model: "m1" },
         }),
       ).rejects.toThrow("所需系统沙箱不可用");
     } finally {

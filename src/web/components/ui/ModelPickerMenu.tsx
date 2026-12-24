@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, SlidersHorizontal, Star } from "lucide-react";
 import {
   filterRunnerModelOptions,
@@ -135,6 +135,7 @@ export function ModelPickerMenu({
   filtered = false,
   activeCountByOptionKey,
   cooldownUntilByOptionKey,
+  footerAddon,
   onManageModels,
 }: {
   options: RunnerModelOption[];
@@ -145,6 +146,7 @@ export function ModelPickerMenu({
   filtered?: boolean;
   activeCountByOptionKey?: Record<string, number>;
   cooldownUntilByOptionKey?: Record<string, number>;
+  footerAddon?: ReactNode;
   onManageModels?: () => void;
 }) {
   const favorites = useModelFavoritesStore((state) => state.favorites);
@@ -170,6 +172,11 @@ export function ModelPickerMenu({
     setPendingFocusKey(key);
   };
 
+  const handleSelectOption = (option: RunnerModelOption) => {
+    setQuery("");
+    onSelect(option);
+  };
+
   const visibleOptions = useMemo(() => filterRunnerModelOptions(options, query), [options, query]);
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
   const sections = useMemo(
@@ -177,8 +184,24 @@ export function ModelPickerMenu({
     [visibleOptions, favoriteSet],
   );
 
+  const listViewportMaxHeight = footerAddon
+    ? onManageModels
+      ? "max-h-[244px]"
+      : "max-h-[280px]"
+    : onManageModels
+      ? "max-h-[268px]"
+      : "max-h-[312px]";
+
   return (
-    <div ref={rootRef} className="flex max-h-[min(360px,var(--available-height,360px))] flex-col overflow-hidden">
+    <div
+      ref={rootRef}
+      className={cn(
+        "flex flex-col overflow-hidden",
+        footerAddon
+          ? "max-h-[min(450px,var(--available-height,450px))]"
+          : "max-h-[min(360px,var(--available-height,360px))]",
+      )}
+    >
       <Command
         filter={null}
         value={query}
@@ -193,7 +216,7 @@ export function ModelPickerMenu({
           placeholder="搜索模型、CLI 或 Provider..."
           className="text-sm"
         />
-        <CommandList className="p-1" viewportProps={{ className: onManageModels ? "max-h-[268px]" : "max-h-[312px]" }}>
+        <CommandList className="p-1" viewportProps={{ className: listViewportMaxHeight }}>
           {visibleOptions.length === 0 && (
             <div data-testid={`${testIdPrefix}-empty`} className="flex flex-col items-center gap-2 py-6 text-center text-xs text-muted-foreground">
               <div>{options.length === 0 && filtered ? "当前没有可见模型" : emptyText}</div>
@@ -226,7 +249,7 @@ export function ModelPickerMenu({
                   activeCount={activeCountByOptionKey?.[option.key] ?? 0}
                   cooldownUntil={cooldownUntilByOptionKey?.[option.key]}
                   testIdPrefix={testIdPrefix}
-                  onSelect={() => onSelect(option)}
+                  onSelect={() => handleSelectOption(option)}
                   onToggleFavorite={() => toggleAndKeepFocus(option.key)}
                 />
               ))}
@@ -247,7 +270,7 @@ export function ModelPickerMenu({
                   activeCount={activeCountByOptionKey?.[option.key] ?? 0}
                   cooldownUntil={cooldownUntilByOptionKey?.[option.key]}
                   testIdPrefix={testIdPrefix}
-                  onSelect={() => onSelect(option)}
+                  onSelect={() => handleSelectOption(option)}
                   onToggleFavorite={() => toggleAndKeepFocus(option.key)}
                 />
               ))}
@@ -255,6 +278,7 @@ export function ModelPickerMenu({
           ))}
         </CommandList>
       </Command>
+      {footerAddon}
       {onManageModels && (
         <div className="relative z-10 flex shrink-0 items-center justify-between gap-2 border-t border-border bg-surface px-2 py-2">
           {filtered ? <Badge size="sm" variant="secondary">已过滤</Badge> : <span />}

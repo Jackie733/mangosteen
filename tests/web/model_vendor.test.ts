@@ -16,7 +16,7 @@ const CASES: VendorCase[] = [
   { name: "claude on agy", harnessId: "agy", modelId: "claude-opus-5-5", provider: "google-antigravity", expected: "anthropic" },
   { name: "gemini on agy", harnessId: "agy", modelId: "gemini-4-hydrogen", provider: "google-antigravity", expected: "google" },
   { name: "gemma", modelId: "gemma-4-27b", expected: "google" },
-  { name: "gemma3 tag", harnessId: "omp", modelId: "gemma3:12b", provider: "ollama-cloud", expected: "google" },
+  { name: "gemma3 tag", harnessId: "acp", modelId: "gemma3:12b", provider: "ollama-cloud", expected: "google" },
   { name: "orchestrator", harnessId: "agy", modelId: "gemini-pro-orchestrator-g1-pro", provider: "google-antigravity", expected: "google" },
   { name: "o3", harnessId: "codex", modelId: "o3-mini", expected: "openai" },
   { name: "codex review alias", harnessId: "codex", modelId: "codex-auto-review", provider: "openai-codex", expected: "openai" },
@@ -49,19 +49,19 @@ const CASES: VendorCase[] = [
     expected: "anthropic",
   },
 
-  // OMP exposes provider/model ids, where the provider may be an aggregator.
-  { name: "omp anthropic", harnessId: "omp", modelId: "anthropic/claude-sonnet-4", expected: "anthropic" },
-  { name: "omp openai", harnessId: "omp", modelId: "openai-codex/gpt-6.2-sol", expected: "openai" },
-  { name: "omp google", harnessId: "omp", modelId: "google/gemini-4-hydrogen", expected: "google" },
-  { name: "omp zai", harnessId: "omp", modelId: "zai/glm-5.3", expected: "zhipu" },
-  { name: "omp qwen", harnessId: "omp", modelId: "alibaba/Qwen4-Max", expected: "qwen" },
-  { name: "omp openrouter claude", harnessId: "omp", modelId: "openrouter/anthropic/claude-opus-5-5", provider: "openrouter", expected: "anthropic" },
-  { name: "omp openrouter auto", harnessId: "omp", modelId: "openrouter/auto", provider: "openrouter", expected: "openrouter" },
-  { name: "omp unknown", harnessId: "omp", modelId: "some-provider/unknown-xyz", expected: "generic" },
+  // Custom ACP agents expose provider/model ids, where the provider may be an aggregator.
+  { name: "acp anthropic", harnessId: "acp", modelId: "anthropic/claude-sonnet-4", expected: "anthropic" },
+  { name: "acp openai", harnessId: "acp", modelId: "openai-codex/gpt-6.2-sol", expected: "openai" },
+  { name: "acp google", harnessId: "acp", modelId: "google/gemini-4-hydrogen", expected: "google" },
+  { name: "acp zai", harnessId: "acp", modelId: "zai/glm-5.3", expected: "zhipu" },
+  { name: "acp qwen", harnessId: "acp", modelId: "alibaba/Qwen4-Max", expected: "qwen" },
+  { name: "acp openrouter claude", harnessId: "acp", modelId: "openrouter/anthropic/claude-opus-5-5", provider: "openrouter", expected: "anthropic" },
+  { name: "acp openrouter auto", harnessId: "acp", modelId: "openrouter/auto", provider: "openrouter", expected: "openrouter" },
+  { name: "acp unknown", harnessId: "acp", modelId: "some-provider/unknown-xyz", expected: "generic" },
 
   // Provider-only fallbacks.
   { name: "antigravity unknown", harnessId: "agy", modelId: "future-model", provider: "google-antigravity", expected: "antigravity" },
-  { name: "openrouter unknown", harnessId: "omp", modelId: "some-org/future-model", provider: "openrouter", expected: "openrouter" },
+  { name: "openrouter unknown", harnessId: "acp", modelId: "some-org/future-model", provider: "openrouter", expected: "openrouter" },
   { name: "xiaomi provider", modelId: "future-mimo", provider: "xiaomi", expected: "xiaomi" },
   { name: "hunyuan bare", modelId: "hunyuan-t1", expected: "tencent" },
   { name: "llama bare", modelId: "llama-4-scout", expected: "meta" },
@@ -74,53 +74,53 @@ const CASES: VendorCase[] = [
   // Dot-prefixed provider names appear in Bedrock-style catalogs.
   {
     name: "bedrock anthropic",
-    harnessId: "omp",
+    harnessId: "acp",
     modelId: "anthropic.claude-3-5-sonnet-20241022-v1:0",
     provider: "amazon-bedrock",
     expected: "anthropic",
   },
   {
     name: "bedrock regional anthropic",
-    harnessId: "omp",
+    harnessId: "acp",
     modelId: "apac.anthropic.claude-sonnet-4-20250514-v1:0",
     provider: "amazon-bedrock",
     expected: "anthropic",
   },
   {
     name: "bedrock meta",
-    harnessId: "omp",
+    harnessId: "acp",
     modelId: "meta.llama-4-scout-17b-16e-instruct",
     provider: "amazon-bedrock",
     expected: "meta",
   },
   {
     name: "bedrock cohere",
-    harnessId: "omp",
+    harnessId: "acp",
     modelId: "cohere.command-r-plus-v1:0",
     provider: "amazon-bedrock",
     expected: "cohere",
   },
   {
     name: "bedrock nova stays generic",
-    harnessId: "omp",
+    harnessId: "acp",
     modelId: "apac.amazon.nova-pro-v1:0",
     provider: "amazon-bedrock",
     expected: "generic",
   },
-  { name: "cerebras zai-glm", harnessId: "omp", modelId: "zai-glm-4.6", provider: "cerebras", expected: "zhipu" },
-  { name: "codelama", harnessId: "omp", modelId: "codellama-7b-instruct", provider: "kilo", expected: "meta" },
+  { name: "cerebras zai-glm", harnessId: "acp", modelId: "zai-glm-4.6", provider: "cerebras", expected: "zhipu" },
+  { name: "codelama", harnessId: "acp", modelId: "codellama-7b-instruct", provider: "kilo", expected: "meta" },
 
   // Provider-name variants seen in local model catalogs.
-  { name: "qwen portal", harnessId: "omp", modelId: "coder-model", provider: "qwen-portal", expected: "qwen" },
-  { name: "xiaomi token plan", harnessId: "omp", modelId: "future-model", provider: "xiaomi-token-plan-cn", expected: "xiaomi" },
-  { name: "minimax code cn", harnessId: "omp", modelId: "future-model", provider: "minimax-code-cn", expected: "minimax" },
-  { name: "moonshotai provider", harnessId: "omp", modelId: "future-model", provider: "moonshotai", expected: "moonshot" },
-  { name: "zai-org provider", harnessId: "omp", modelId: "future-model", provider: "zai-org", expected: "zhipu" },
+  { name: "qwen portal", harnessId: "acp", modelId: "coder-model", provider: "qwen-portal", expected: "qwen" },
+  { name: "xiaomi token plan", harnessId: "acp", modelId: "future-model", provider: "xiaomi-token-plan-cn", expected: "xiaomi" },
+  { name: "minimax code cn", harnessId: "acp", modelId: "future-model", provider: "minimax-code-cn", expected: "minimax" },
+  { name: "moonshotai provider", harnessId: "acp", modelId: "future-model", provider: "moonshotai", expected: "moonshot" },
+  { name: "zai-org provider", harnessId: "acp", modelId: "future-model", provider: "zai-org", expected: "zhipu" },
 
   // Harness fallbacks and total fallback.
   { name: "codex fallback", harnessId: "codex", modelId: "mystery", expected: "openai" },
   { name: "agy fallback", harnessId: "agy", modelId: "mystery", expected: "google" },
-  { name: "omp fallback", harnessId: "omp", modelId: "mystery", expected: "generic" },
+  { name: "acp fallback", harnessId: "acp", modelId: "mystery", expected: "generic" },
   { name: "empty model id", modelId: "   ", expected: "generic" },
 ];
 
@@ -138,7 +138,7 @@ describe("resolveModelVendor", () => {
   }
 
   test("does not guess a vendor from an unrelated bare substring", () => {
-    expect(resolveModelVendor({ harnessId: "omp", modelId: "acme/not-glm-model", provider: "acme" })).toBe("generic");
-    expect(resolveModelVendor({ harnessId: "omp", modelId: "acme/unknown-mistral", provider: "acme" })).toBe("generic");
+    expect(resolveModelVendor({ harnessId: "acp", modelId: "acme/not-glm-model", provider: "acme" })).toBe("generic");
+    expect(resolveModelVendor({ harnessId: "acp", modelId: "acme/unknown-mistral", provider: "acme" })).toBe("generic");
   });
 });

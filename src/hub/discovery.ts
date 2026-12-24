@@ -12,13 +12,19 @@ import {
 } from "./acp_config.ts";
 import { HARNESS_IDS, type DiscoveredModel, type HarnessId, type HarnessInfo } from "./types.ts";
 import {
-  enrichCodexIndex, mergeModels, normalizeAgyModels,
-  type CapabilityIndex, type RawModelSpec,
+  classifyTier,
+  createCapabilityIndex,
+  enrichCodexIndex,
+  mergeModels,
+  normalizeAgyModels,
+  resolveCustomAcpModelEffort,
+  type CapabilityIndex,
 } from "./discovery/capabilities.ts";
 import {
-  AGY_DEFAULT_MODELS, OMP_EFFORTS,
+  AGY_DEFAULT_MODELS,
   getLocalCatalogFingerprint,
-  parseAgyCliOutput, parseCodexModels, parseOmpDefaultModel, readOmpSqliteCatalog,
+  parseAgyCliOutput,
+  parseCodexModels,
 } from "./discovery/catalog.ts";
 
 export { classifyTier, type ModelCapabilityMeta } from "./discovery/capabilities.ts";
@@ -38,7 +44,6 @@ function defaultWhich(cmd: string): string | null {
   const home = os.homedir();
   const candidates = [
     path.join(home, ".local/share/mise/installs/node/24.18.0/bin", cmd),
-    path.join(home, ".local/share/mise/installs/github-can1357-oh-my-pi/latest", cmd),
     path.join(home, ".local/bin", cmd),
   ];
   for (const candidate of candidates) {
@@ -211,7 +216,6 @@ function resolveExecutables(which: NonNullable<ProbeDependencies["which"]>): Exe
   return {
     codex: which("codex"),
     agy: which("agy"),
-    omp: which("omp"),
     acp: null,
   };
 }
@@ -220,6 +224,7 @@ function buildCustomAcpHarness(
   hubDir: string | null,
   which: NonNullable<ProbeDependencies["which"]>,
   now: number,
+  capIndex?: CapabilityIndex,
 ): HarnessInfo | null {
   const effectiveHubDir = hubDir ?? undefined;
   const status = tryReadAcpConfigStatus(effectiveHubDir);
@@ -256,12 +261,25 @@ function buildCustomAcpHarness(
           ? [agent.defaultModel]
           : ["default"];
     for (const m of rawModels) {
+      const effortSpec = resolveCustomAcpModelEffort({
+        bareModel: m,
+        agentId: agent.id,
+        modelOverride: agent.modelEfforts?.[m],
+        agentDefaults: {
+          ...(agent.supportedEfforts !== undefined ? { supportedEfforts: agent.supportedEfforts } : {}),
+          ...(agent.defaultEffort ? { defaultEffort: agent.defaultEffort } : {}),
+        },
+        capIndex,
+      });
       models.push({
         id: formatCustomAcpModelId(agent.id, m),
         label: m === "default" ? agent.name : `${agent.name} · ${m}`,
         provider: agent.id,
-        tier: "balanced",
+        tier: m === "default" ? "balanced" : classifyTier(m),
         source: "detected",
+        supportedEfforts: effortSpec.supportedEfforts,
+        ...(effortSpec.defaultEffort ? { defaultEffort: effortSpec.defaultEffort } : {}),
+        ...(effortSpec.effortLocked ? { effortLocked: true } : {}),
       });
     }
   }
@@ -315,15 +333,9 @@ function readLocalHarnesses(
   which: NonNullable<ProbeDependencies["which"]>,
 ): LocalCatalog {
   const codexParsed = parseCodexModels(homeDir);
-  const sqliteCatalog = readOmpSqliteCatalog(homeDir);
-  const capIndex = sqliteCatalog.capabilityIndex;
+  const capIndex = createCapabilityIndex();
   enrichCodexIndex(capIndex, codexParsed.models);
   const now = Date.now();
-  const ompDefault = parseOmpDefaultModel(homeDir) ?? "openai-codex/gpt-6.2-sol";
-  const ompList: RawModelSpec[] = [
-    { id: ompDefault, provider: ompDefault.split("/")[0] || "omp", supportedEfforts: OMP_EFFORTS },
-    ...sqliteCatalog.ompModels,
-  ];
 
   const agyModels = mergeModels(normalizeAgyModels(AGY_DEFAULT_MODELS), "builtin", capIndex, "google-antigravity");
   const harnesses: HarnessInfo[] = [
@@ -348,18 +360,8 @@ function readLocalHarnesses(
       detectedAt: now,
       note: PENDING_NOTE,
     },
-    {
-      id: "omp",
-      label: "oh-my-pi (omp)",
-      subscription: "OMP Multi-Provider",
-      installed: Boolean(executables.omp),
-      executable: executables.omp,
-      models: mergeModels(ompList, "detected", capIndex),
-      defaultModel: ompDefault,
-      detectedAt: now,
-    },
   ];
-  const customAcp = buildCustomAcpHarness(hubDir, which, now);
+  const customAcp = buildCustomAcpHarness(hubDir, which, now, capIndex);
   if (customAcp) {
     harnesses.push(customAcp);
   }

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../core/fs.ts";
+import { REASONING_EFFORTS, type ReasoningEffort } from "../core/types.ts";
 import { isRecord, isSafeText } from "../core/validate.ts";
 import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
 import { resolveHubDir } from "./registry.ts";
@@ -14,6 +15,12 @@ export const MAX_CUSTOM_ACP_ARGS = 64;
 export const MAX_CUSTOM_ACP_MODELS = 64;
 export const MAX_CUSTOM_ACP_ENV_ENTRIES = 64;
 
+export interface CustomAcpModelEffortSpec {
+  supportedEfforts?: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  effortLocked?: boolean;
+}
+
 export interface CustomAcpAgentConfig {
   id: string;
   name: string;
@@ -22,6 +29,12 @@ export interface CustomAcpAgentConfig {
   env?: Record<string, string>;
   models?: string[];
   defaultModel?: string;
+  /** Optional agent-level supported reasoning efforts (`[]` disables thinking-depth control). */
+  supportedEfforts?: ReasoningEffort[];
+  /** Optional agent-level default reasoning effort. */
+  defaultEffort?: ReasoningEffort;
+  /** Optional per-model reasoning effort overrides keyed by model ID in `models`. */
+  modelEfforts?: Record<string, CustomAcpModelEffortSpec>;
   enabled?: boolean;
 }
 
@@ -38,7 +51,43 @@ export interface SanitizedCustomAcpAgent {
   envKeys: string[];
   models: string[];
   defaultModel?: string;
+  supportedEfforts?: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  modelEfforts?: Record<string, CustomAcpModelEffortSpec>;
   enabled: boolean;
+}
+
+const VALID_EFFORT_SET = new Set<string>(REASONING_EFFORTS);
+
+function validateEffortList(raw: unknown, fieldPath: string): ReasoningEffort[] {
+  if (!Array.isArray(raw) || raw.length > REASONING_EFFORTS.length) {
+    throw new MangosteenError("corrupt_record", `acp.json 中 ${fieldPath} 必须是合法的思考深度数组`, {
+      messageKey: "acp.errConfigCorrupt",
+      messageParams: { field: fieldPath },
+    });
+  }
+  const out: ReasoningEffort[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string" || !VALID_EFFORT_SET.has(item)) {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${fieldPath} 包含不支持的思考深度值`, {
+        messageKey: "acp.errConfigCorrupt",
+        messageParams: { field: fieldPath },
+      });
+    }
+    const eff = item as ReasoningEffort;
+    if (!out.includes(eff)) out.push(eff);
+  }
+  return out;
+}
+
+function validateOptionalEffort(raw: unknown, fieldPath: string): ReasoningEffort {
+  if (typeof raw !== "string" || !VALID_EFFORT_SET.has(raw)) {
+    throw new MangosteenError("corrupt_record", `acp.json 中 ${fieldPath} 不是合法的思考深度值`, {
+      messageKey: "acp.errConfigCorrupt",
+      messageParams: { field: fieldPath },
+    });
+  }
+  return raw as ReasoningEffort;
 }
 
 export function acpConfigPath(hubDir?: string): string {
@@ -154,6 +203,66 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     defaultModel = raw.defaultModel.trim();
   }
 
+  let supportedEfforts: ReasoningEffort[] | undefined;
+  if (raw.supportedEfforts !== undefined) {
+    supportedEfforts = validateEffortList(raw.supportedEfforts, `${indexLabel}.supportedEfforts`);
+  }
+
+  let defaultEffort: ReasoningEffort | undefined;
+  if (raw.defaultEffort !== undefined) {
+    defaultEffort = validateOptionalEffort(raw.defaultEffort, `${indexLabel}.defaultEffort`);
+  }
+
+  let modelEfforts: Record<string, CustomAcpModelEffortSpec> | undefined;
+  if (raw.modelEfforts !== undefined) {
+    if (!isRecord(raw.modelEfforts)) {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.modelEfforts 必须是对象`, {
+        messageKey: "acp.errConfigCorrupt",
+        messageParams: { field: `${indexLabel}.modelEfforts` },
+      });
+    }
+    const entries = Object.entries(raw.modelEfforts);
+    if (entries.length > MAX_CUSTOM_ACP_MODELS) {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.modelEfforts 条目过多`, {
+        messageKey: "acp.errConfigCorrupt",
+        messageParams: { field: `${indexLabel}.modelEfforts` },
+      });
+    }
+    modelEfforts = {};
+    for (const [modelKey, rawSpec] of entries) {
+      const cleanKey = modelKey.trim();
+      if (!cleanKey || !isSafeText(cleanKey, 160) || !isRecord(rawSpec)) {
+        throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.modelEfforts.${modelKey} 不合法`, {
+          messageKey: "acp.errConfigCorrupt",
+          messageParams: { field: `${indexLabel}.modelEfforts` },
+        });
+      }
+      const spec: CustomAcpModelEffortSpec = {};
+      if (rawSpec.supportedEfforts !== undefined) {
+        spec.supportedEfforts = validateEffortList(
+          rawSpec.supportedEfforts,
+          `${indexLabel}.modelEfforts.${cleanKey}.supportedEfforts`,
+        );
+      }
+      if (rawSpec.defaultEffort !== undefined) {
+        spec.defaultEffort = validateOptionalEffort(
+          rawSpec.defaultEffort,
+          `${indexLabel}.modelEfforts.${cleanKey}.defaultEffort`,
+        );
+      }
+      if (rawSpec.effortLocked !== undefined) {
+        if (typeof rawSpec.effortLocked !== "boolean") {
+          throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.modelEfforts.${cleanKey}.effortLocked 必须是布尔值`, {
+            messageKey: "acp.errConfigCorrupt",
+            messageParams: { field: `${indexLabel}.modelEfforts` },
+          });
+        }
+        spec.effortLocked = rawSpec.effortLocked;
+      }
+      modelEfforts[cleanKey] = spec;
+    }
+  }
+
   let enabled = true;
   if (raw.enabled !== undefined) {
     if (typeof raw.enabled !== "boolean") {
@@ -173,6 +282,9 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     ...(env && Object.keys(env).length > 0 ? { env } : {}),
     ...(models && models.length > 0 ? { models } : {}),
     ...(defaultModel ? { defaultModel } : {}),
+    ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
+    ...(modelEfforts && Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {}),
     enabled,
   };
 }
@@ -289,6 +401,9 @@ export function sanitizeCustomAcpAgent(agent: CustomAcpAgentConfig): SanitizedCu
     envKeys: agent.env ? Object.keys(agent.env).sort() : [],
     models: agent.models ? [...agent.models] : [],
     ...(agent.defaultModel ? { defaultModel: agent.defaultModel } : {}),
+    ...(agent.supportedEfforts !== undefined ? { supportedEfforts: [...agent.supportedEfforts] } : {}),
+    ...(agent.defaultEffort ? { defaultEffort: agent.defaultEffort } : {}),
+    ...(agent.modelEfforts ? { modelEfforts: { ...agent.modelEfforts } } : {}),
     enabled: agent.enabled !== false,
   };
 }

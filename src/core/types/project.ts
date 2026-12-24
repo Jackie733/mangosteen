@@ -18,7 +18,7 @@ export const GIT_REMOTE_PROVIDERS = ["github", "gitee"] as const;
 
 export type GitRemoteProvider = (typeof GIT_REMOTE_PROVIDERS)[number];
 
-export const HARNESS_IDS = ["codex", "agy", "omp", "acp"] as const;
+export const HARNESS_IDS = ["codex", "agy", "acp"] as const;
 
 export type HarnessId = (typeof HARNESS_IDS)[number];
 

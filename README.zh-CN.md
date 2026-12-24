@@ -2,7 +2,7 @@
 
 # Mangosteen — 本地优先的智能体开发环境 ADE（v7.0）
 
-单机、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。帮助开发者在一个极简三栏 Web 工作台内，并行统筹**多个本地 Git 项目**与**多份 Coding Agent CLI 算力（Codex、AGY、OMP 及自定义 ACP Agent）**。
+单机、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。帮助开发者在一个极简三栏 Web 工作台内，并行统筹**多个本地 Git 项目**与**多份 Coding Agent CLI 算力（Codex、AGY 及自定义 ACP Agent）**。
 
 告别满屏终端窗口和重型工单状态机：每个 **Task** 默认独占 1 个隔离 **Git Worktree** + 1 条统一**主对话流** + 可选 `plan.md` + 透明 Checks 信号与异构代码审查，随时查看 Diff、批注修复并一键合入主干或提交 GitHub / Gitee PR。
 
@@ -18,7 +18,7 @@
    - 统一跨引擎核心指令（`/plan` `/review` `/check` `/compact`）、自动扫描仓库/用户级 `SKILL.md`、`@` Worktree 文件搜索、>32 KB 大粘贴自动转附件，以及运行中 **Queue 排队**与 **Steer 实时插话**（`Cmd/Ctrl+Enter`）。
 
 2. **多 CLI 算力统筹与跨引擎无缝接力**
-   - 自动探测本机 `codex`、`agy`、`omp` 与自定义 ACP 模型目录，支持全局模型可见性管理、模型收藏以及按项目记忆最近使用模型。
+   - 自动探测本机 `codex`、`agy` 与自定义 ACP 模型目录，支持全局模型可见性管理、模型收藏以及按项目记忆最近使用模型。
    - **同订阅池并发提醒**：Composer 模型选择器实时标注各订阅池当前并发运行数，多任务并行时方便错峰分流、降低限流与排队耗时。
    - **双层会话交接**：同引擎优先复用 CLI 原生会话；跨引擎切换或失败重试时自动合成有界 `handoff.md`，上下文不中断。
 

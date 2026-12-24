@@ -82,7 +82,7 @@ function defaultBillingForPool(pool: string, model: string, isFreeHint?: boolean
 
 /**
  * Resolves the underlying provider quota pool and billing mode for a run.
- * - `omp` never acts as a provider pool; it always delegates to the underlying `<provider>` prefix.
+ * Custom ACP agents delegate to their `<agentId>` prefix (or `<provider>` prefix when present).
  */
 export function resolveQuotaPool(
   harness = "",
@@ -103,16 +103,6 @@ export function resolveQuotaPool(
     quotaPool = "openai-codex";
   } else if (h === "agy") {
     quotaPool = "google-antigravity";
-  } else if (h === "omp") {
-    if (prefix) {
-      quotaPool = normalizeProviderPool(prefix);
-    } else if (/^gpt-|^codex/i.test(m)) {
-      quotaPool = "openai-codex";
-    } else if (/^gemini-|^claude-.*-5-5/i.test(m)) {
-      quotaPool = "google-antigravity";
-    } else {
-      quotaPool = "omp-external";
-    }
   } else {
     quotaPool = prefix ? normalizeProviderPool(prefix) : h || "unknown";
   }

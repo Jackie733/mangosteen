@@ -33,7 +33,6 @@ const HARNESS_STATE_REL_DIRS: Readonly<Record<HarnessId, readonly string[]>> = {
     path.join(".local", "share", "antigravity"),
     path.join(".local", "state", "antigravity"),
   ],
-  omp: [".omp", ".pi", path.join(".config", "omp"), path.join(".local", "share", "omp")],
   acp: [path.join(".config", "acp"), path.join(".cache", "acp")],
 };
 

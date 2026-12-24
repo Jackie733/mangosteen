@@ -184,10 +184,10 @@ describe("Hub Security, Sandbox, Executor & Driver Property Tests (Historical Bu
           expect(out.CARGO_HOME).toBe("/tmp/cargo");
           // SSH_AUTH_SOCK survives ONLY for terminal
           expect(out.SSH_AUTH_SOCK).toBe(purpose === "terminal" ? "/tmp/ssh.sock" : undefined);
-          // Cross-harness auth isolation (omp is multi-provider; codex/agy/acp/non-agent must not cross-leak)
-          if (purpose !== "agent" || (harness !== "codex" && harness !== "omp")) expect(out.OPENAI_API_KEY).toBeUndefined();
-          if (purpose !== "agent" || (harness !== "agy" && harness !== "omp")) expect(out.GEMINI_API_KEY).toBeUndefined();
-          if (purpose !== "agent" || harness !== "omp") expect(out.ANTHROPIC_API_KEY).toBeUndefined();
+          // Cross-harness auth isolation (codex/agy/acp/non-agent must not cross-leak)
+          if (purpose !== "agent" || harness !== "codex") expect(out.OPENAI_API_KEY).toBeUndefined();
+          if (purpose !== "agent" || harness !== "agy") expect(out.GEMINI_API_KEY).toBeUndefined();
+          expect(out.ANTHROPIC_API_KEY).toBeUndefined();
         },
       ),
       pbtParams({ numRuns: 100 }),

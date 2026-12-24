@@ -87,33 +87,6 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
       cacheWriteTokens: 0, outputTokens: 162, reasoningTokens: 1024, totalTokens: 1261 });
   });
 
-  test("parses OMP structured streams cleanly", () => {
-    const omp = createHarnessStreamAdapter("omp", "anthropic/claude-sonnet-4", true);
-    omp.feedLine(JSON.stringify({ type: "turn_start" }));
-    const ompStart = omp.feedLine(
-      JSON.stringify({
-        type: "tool_execution_start",
-        toolCallId: "omp-1",
-        toolName: "write",
-        args: { path: "src/new.ts" },
-      }),
-    );
-    expect(ompStart.events[0]?.type).toBe("tool.start");
-    const ompEnd = omp.feedLine(
-      JSON.stringify({
-        type: "tool_execution_end",
-        toolCallId: "omp-1",
-        toolName: "write",
-        result: "updated src/new.ts",
-      }),
-    );
-    expect(ompEnd.events[0]?.type).toBe("tool.end");
-    const ompCmp = omp.feedLine(
-      JSON.stringify({ type: "auto_compaction_end", tokensBefore: 50000, tokensAfter: 12000 }),
-    );
-    expect(ompCmp.events[0]?.type).toBe("context.compaction");
-  });
-
   test("enforces 16KB/32KB/64KB bounds and handles non-protocol JSON, plain text, and unsupported flags", () => {
     const codex = createHarnessStreamAdapter("codex", "gpt-5.4", true);
     const mockVerdict = '{"verdict":"pass","summary":"LGTM","blockingIssues":[]}';
@@ -125,22 +98,16 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
     const bigOutput = `HEAD_${"A".repeat(MAX_TOOL_OUTPUT_BYTES + 8192)}_TAIL`;
     const bigReply = "R".repeat(MAX_TRACE_TEXT_BYTES + 4096);
 
-    const omp = createHarnessStreamAdapter("omp", "anthropic/claude-sonnet-4", true);
-    omp.feedLine(JSON.stringify({ type: "turn_start" }));
-    const bigStart = omp.feedLine(
+    const bigStart = codex.feedLine(
       JSON.stringify({
-        type: "tool_execution_start",
-        toolCallId: "big-1",
-        toolName: "bash",
-        args: { command: bigInput },
+        type: "item.started",
+        item: { id: "big-1", type: "command_execution", command: bigInput },
       }),
     );
-    const bigEnd = omp.feedLine(
+    const bigEnd = codex.feedLine(
       JSON.stringify({
-        type: "tool_execution_end",
-        toolCallId: "big-1",
-        toolName: "bash",
-        result: bigOutput,
+        type: "item.completed",
+        item: { id: "big-1", type: "command_execution", command: "echo hi", aggregated_output: bigOutput, exit_code: 0 },
       }),
     );
     const tStart = bigStart.events.find((e) => e.type === "tool.start");
@@ -156,10 +123,10 @@ describe("stream_adapters structured JSONL parsing & bounds", () => {
       expect(Buffer.byteLength(tEnd.output ?? "", "utf8")).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_BYTES + 256);
     }
 
-    const bigMsg = omp.feedLine(
+    const bigMsg = codex.feedLine(
       JSON.stringify({
-        type: "message_end",
-        message: { role: "assistant", content: [{ type: "text", text: bigReply }] },
+        type: "item.completed",
+        item: { id: "msg-big", type: "agent_message", text: bigReply },
       }),
     );
     const aMsg = bigMsg.events[0];

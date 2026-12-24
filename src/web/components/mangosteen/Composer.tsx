@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
-  Brain,
   Check,
   ChevronDown,
   CornerDownRight,
@@ -9,7 +8,6 @@ import {
   Folder,
   FolderGit2,
   FolderPlus,
-  GitBranch,
   ListPlus,
   MessageSquare,
   Paperclip,
@@ -37,11 +35,11 @@ import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type LiveRunInfo } from "../../api.ts";
 import {
   collectModelOptions,
-  effortLabel,
+  cycleReasoningEffort,
   getModelEffortCapability,
+  resolveNextEffortForModelSwitch,
   resolveRememberedModelTarget,
 } from "../../lib/models.ts";
-import { resolveModelVendor } from "../../lib/modelVendor.ts";
 import {
   isProjectNodeOffline,
   parseScopedProjectId,
@@ -100,13 +98,11 @@ import {
   ComposerInput,
 } from "../ui/composer.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
-import { ModelPickerMenu } from "../ui/ModelPickerMenu.tsx";
-import { ModelVendorIcon } from "../ui/ModelVendorIcon.tsx";
-import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { BranchWorkspacePicker } from "./BranchWorkspacePicker.tsx";
 import { ComposerDock } from "./ComposerDock.tsx";
+import { ComposerModelEffortPicker } from "./ComposerModelEffortPicker.tsx";
 
 function revealActiveMenuItem(viewport: HTMLElement | null, item: HTMLElement | null) {
   if (!viewport || !item) return;
@@ -207,6 +203,8 @@ export function Composer({
 
   const rememberedTarget = useLastModelStore((s) => s.targetsByProject[projectKey] ?? null);
   const rememberModel = useLastModelStore((s) => s.rememberModel);
+  const effortByModelKey = useLastModelStore((s) => s.effortByModelKey);
+  const rememberModelEffort = useLastModelStore((s) => s.rememberModelEffort);
   const rememberedBranch = useLastBranchStore((s) => s.selectionsByProject[projectKey] ?? null);
   const rememberBranch = useLastBranchStore((s) => s.rememberBranch);
 
@@ -401,7 +399,23 @@ export function Composer({
       ? `${Math.max(1, Math.ceil((activeTargetCooldownUntil - Date.now()) / 60_000))}m`
       : null;
   const effortCap = getModelEffortCapability(harnesses, activeTarget.harness, activeTarget.model);
-  const currentEffort = activeTarget.reasoningEffort;
+  const currentEffort =
+    effortCap.mode === "configurable" &&
+    activeTarget.reasoningEffort &&
+    effortCap.efforts.includes(activeTarget.reasoningEffort)
+      ? activeTarget.reasoningEffort
+      : undefined;
+
+  const applyComposerEffort = (nextEffort: ReasoningEffort | undefined) => {
+    const next: ModelTarget = {
+      harness: activeTarget.harness,
+      model: activeTarget.model,
+      ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
+    };
+    patchDraft(draftKey, { runnerOverride: next });
+    rememberModel(projectKey, next);
+    rememberModelEffort(`${activeTarget.harness}::${activeTarget.model}`, nextEffort);
+  };
 
   const focusInput = () => {
     document.getElementById("mgs-composer-input")?.focus();
@@ -845,15 +859,6 @@ export function Composer({
     focusInput();
   };
 
-  const modelLabel = `${activeTarget.harness}/${activeTarget.model}`;
-  const activeModelVendor = resolveModelVendor({
-    harnessId: activeTarget.harness,
-    modelId: activeTarget.model,
-    provider: modelOptions.find(
-      (option) => option.harnessId === activeTarget.harness && option.modelId === activeTarget.model,
-    )?.provider,
-  });
-
   const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
   const projectRoot = isGeneral ? null : (projectData?.root ?? activeHubProject?.root ?? null);
   const dirBasename = projectRoot
@@ -1053,6 +1058,24 @@ export function Composer({
               if (e.key === "Tab" && e.shiftKey) {
                 e.preventDefault();
                 handleTogglePlanPrefix();
+                return;
+              }
+              if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "/" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                setModelPopoverOpen((prev) => !prev);
+                return;
+              }
+              if (
+                (e.metaKey || e.ctrlKey) &&
+                !e.shiftKey &&
+                !e.altKey &&
+                e.key === "." &&
+                !e.nativeEvent.isComposing &&
+                effortCap.mode === "configurable"
+              ) {
+                e.preventDefault();
+                const nextEffort = cycleReasoningEffort(currentEffort, effortCap);
+                applyComposerEffort(nextEffort);
                 return;
               }
               if (slashQuery !== null && slashItems.length > 0) {
@@ -1297,131 +1320,40 @@ export function Composer({
                   </Badge>
                 )
               )}
-              {/* Searchable Model Picker */}
-              <Popover open={modelPopoverOpen} onOpenChange={setModelPopoverOpen}>
-                <PopoverTrigger
-                  render={
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-testid="composer-model-btn"
-                      className="max-w-[180px] text-muted-foreground"
-                    >
-                      <ModelVendorIcon vendor={activeModelVendor} className="size-3.5" />
-                      <span className="truncate">{modelLabel}</span>
-                      {activeTargetCooldownLabel && (
-                        <Badge
-                          size="sm"
-                          variant="error"
-                          data-testid="composer-pool-cooldown-badge"
-                          title={`${activeTargetPool.label} 近期触发限流冷却（约剩余 ${activeTargetCooldownLabel}），建议切换其他订阅池模型`}
-                          className="shrink-0"
-                        >
-                          冷却 {activeTargetCooldownLabel}
-                        </Badge>
-                      )}
-                      {activeTargetPoolCount >= 2 && (
-                        <Badge
-                          size="sm"
-                          variant="warning"
-                          data-testid="composer-pool-concurrency-badge"
-                          title={`${activeTargetPool.label} 订阅池已有 ${activeTargetPoolCount} 个任务并发运行，建议错开到其他引擎/订阅池以降低限速`}
-                          className="shrink-0"
-                        >
-                          {activeTargetPoolCount} 并发
-                        </Badge>
-                      )}
-                      <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-70" />
-                    </Button>
-                  }
-                />
-                <PopoverPopup
-                  align="end"
-                  side="top"
-                  sideOffset={6}
-                  className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
-                  viewportClassName="p-0"
-                >
-                  <ModelPickerMenu
-                    options={modelOptions}
-                    selectedKey={`${activeTarget.harness}::${activeTarget.model}`}
-                    testIdPrefix="composer-model"
-                    filtered={hasVisibilityFilter}
-                    activeCountByOptionKey={activeCountByOptionKey}
-                    cooldownUntilByOptionKey={cooldownUntilByOptionKey}
-                    onManageModels={() => {
-                      setModelPopoverOpen(false);
-                      setGlobalSettingsOpen(true, "cli");
-                    }}
-                    onSelect={(option) => {
-                      const nextCap = getModelEffortCapability(harnesses, option.harnessId, option.modelId);
-                      const keptEffort =
-                        currentEffort && nextCap.mode === "configurable" && nextCap.efforts.includes(currentEffort)
-                          ? currentEffort
-                          : undefined;
-                      const next: ModelTarget = {
-                        harness: option.harnessId as HarnessId,
-                        model: option.modelId,
-                        ...(keptEffort ? { reasoningEffort: keptEffort } : {}),
-                      };
-                      patchDraft(draftKey, { runnerOverride: next });
-                      rememberModel(projectKey, next);
-                      setModelPopoverOpen(false);
-                    }}
-                  />
-                </PopoverPopup>
-              </Popover>
-
-              {/* Thinking Depth (Reasoning Effort) Picker when model supports it */}
-              {effortCap.mode === "configurable" && (
-                <Menu>
-                  <MenuTrigger
-                    render={
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        data-testid="composer-effort-btn"
-                        title="调整本次思考深度（reasoningEffort）"
-                        className="text-muted-foreground"
-                      >
-                        <Brain aria-hidden="true" className="size-3.5 shrink-0" />
-                        <span>{currentEffort ? currentEffort : "默认"}</span>
-                      </Button>
-                    }
-                  />
-                  <MenuPopup align="end" side="top" sideOffset={6} className="min-w-40">
-                    <MenuItem
-                      onClick={() => {
-                        const next: ModelTarget = { harness: activeTarget.harness, model: activeTarget.model };
-                        patchDraft(draftKey, { runnerOverride: next });
-                        rememberModel(projectKey, next);
-                      }}
-                    >
-                      <span className="flex-1">{effortCap.defaultEffort ? `默认 (${effortCap.defaultEffort})` : "默认"}</span>
-                      {!currentEffort && <Check aria-hidden="true" className="size-3.5 text-brand" />}
-                    </MenuItem>
-                    {effortCap.efforts.map((eff: ReasoningEffort) => (
-                      <MenuItem
-                        key={eff}
-                        onClick={() => {
-                          const next: ModelTarget = {
-                            harness: activeTarget.harness,
-                            model: activeTarget.model,
-                            reasoningEffort: eff,
-                          };
-                          patchDraft(draftKey, { runnerOverride: next });
-                          rememberModel(projectKey, next);
-                        }}
-                      >
-                        <span className="flex-1">{effortLabel(eff)}</span>
-                        {currentEffort === eff && <Check aria-hidden="true" className="size-3.5 text-brand" />}
-                      </MenuItem>
-                    ))}
-                  </MenuPopup>
-                </Menu>
-              )}
+              {/* Unified Searchable Model + Thinking Depth Picker */}
+              <ComposerModelEffortPicker
+                harnesses={harnesses}
+                options={modelOptions}
+                activeTarget={activeTarget}
+                open={modelPopoverOpen}
+                onOpenChange={setModelPopoverOpen}
+                filtered={hasVisibilityFilter}
+                activeCountByOptionKey={activeCountByOptionKey}
+                cooldownUntilByOptionKey={cooldownUntilByOptionKey}
+                activeTargetCooldownLabel={activeTargetCooldownLabel}
+                activeTargetPoolLabel={activeTargetPool.label}
+                activeTargetPoolCount={activeTargetPoolCount}
+                onManageModels={() => setGlobalSettingsOpen(true, "cli")}
+                onSelectModel={(option) => {
+                  const nextEffort = resolveNextEffortForModelSwitch({
+                    harnesses,
+                    harnessId: option.harnessId,
+                    modelId: option.modelId,
+                    currentEffort,
+                    rememberedModelEffort: effortByModelKey[option.key],
+                  });
+                  const next: ModelTarget = {
+                    harness: option.harnessId as HarnessId,
+                    model: option.modelId,
+                    ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
+                  };
+                  patchDraft(draftKey, { runnerOverride: next });
+                  rememberModel(projectKey, next);
+                }}
+                onSelectEffort={(nextEffort) => {
+                  applyComposerEffort(nextEffort);
+                }}
+              />
               {isRestagingAttachments && (
                 <span
                   data-testid="composer-restaging-attachments"

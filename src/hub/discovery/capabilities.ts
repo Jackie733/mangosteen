@@ -79,6 +79,237 @@ export interface CapabilityIndex {
   byCanonicalId: Map<string, ModelCapabilityMeta>;
 }
 
+export function createCapabilityIndex(): CapabilityIndex {
+  return {
+    byProviderAndId: new Map(),
+    byCanonicalId: new Map(),
+  };
+}
+
+export interface InferredEffortSpec {
+  supportedEfforts: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  effortLocked?: boolean;
+}
+
+const CUSTOM_ACP_DEFAULT_EFFORTS: ReasoningEffort[] = ["low", "medium", "high"];
+
+/**
+ * Infers vendor/model-family reasoning effort tiers for models without explicit CLI capability metadata
+ * (especially Custom ACP agents that declare model IDs without per-model effort overrides).
+ * Returns `null` when the model name is generic/unknown so callers can apply a sensible fallback.
+ */
+export function inferVendorModelEffortSpec(
+  modelId: string,
+  _provider?: string,
+): InferredEffortSpec | null {
+  const trimmed = modelId.trim();
+  if (!trimmed || trimmed.toLowerCase() === "default") return null;
+
+  const slashIdx = trimmed.lastIndexOf("/");
+  const bare = (slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed).trim();
+  if (!bare || bare.toLowerCase() === "default") return null;
+
+  const stripped = stripEffortSuffix(bare);
+  if (stripped.effort) {
+    return {
+      supportedEfforts: [stripped.effort],
+      defaultEffort: stripped.effort,
+      effortLocked: true,
+    };
+  }
+
+  const lower = bare.toLowerCase();
+
+  // Anthropic Claude family
+  if (/^claude(?:[-_.]|$)/.test(lower)) {
+    // Claude 3 / 3.5 legacy non-adaptive models (before 3.7 extended thinking)
+    if (/^claude-3(?:[.-]0|[.-]5)?-(?:opus|sonnet|haiku)\b/.test(lower)) {
+      return { supportedEfforts: [] };
+    }
+    // Claude Opus 4.6+ / 5+ support full 5-tier effort including xhigh & max
+    if (/^claude-opus-(?:4[.-][6-9]|[5-9])/.test(lower)) {
+      return { supportedEfforts: ["low", "medium", "high", "xhigh", "max"], defaultEffort: "high" };
+    }
+    // Claude Haiku 4.5+ supports lightweight 3-tier effort
+    if (/^claude-haiku-/.test(lower)) {
+      return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium" };
+    }
+    // Claude Opus 4 / Sonnet 3.7 / 4.x / 5.x
+    return { supportedEfforts: ["low", "medium", "high", "max"], defaultEffort: "medium" };
+  }
+
+  // OpenAI GPT / o-series / Codex family
+  if (/^(?:gpt|chatgpt|codex|o[134])(?:[-_.]|$)/.test(lower)) {
+    // Non-reasoning legacy GPT models
+    if (/^(?:gpt-3\.5|gpt-4(?:o|[-.]1|-turbo)?(?:[-_.]|$)|chatgpt-4o)/.test(lower)) {
+      return { supportedEfforts: [] };
+    }
+    // o1 / o3 / o4 reasoning series
+    if (/^o[134](?:[-_.]|$)/.test(lower)) {
+      return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium" };
+    }
+    // GPT-6 / GPT-5.2+ / Codex frontier models
+    if (/^(?:gpt-6|gpt-5\.[2-9]|gpt-5-codex|codex)/.test(lower)) {
+      return { supportedEfforts: ["low", "medium", "high", "xhigh"], defaultEffort: "medium" };
+    }
+    // GPT-5 / mini / nano
+    return { supportedEfforts: ["minimal", "low", "medium", "high"], defaultEffort: "medium" };
+  }
+
+  // Google Gemini family
+  if (/^gemini(?:[-_.]|$|\d)/.test(lower)) {
+    // Legacy non-thinking Gemini 1.x / 2.0 (except explicit thinking-exp)
+    if (/^gemini-(?:1\.|2\.0)(?!.*thinking)/.test(lower)) {
+      return { supportedEfforts: [] };
+    }
+    if (/orchestrator/.test(lower)) {
+      return { supportedEfforts: [] };
+    }
+    if (/hydrogen|ultra/.test(lower)) {
+      return { supportedEfforts: ["low", "medium", "high", "xhigh"], defaultEffort: "high" };
+    }
+    if (/flash/.test(lower)) {
+      return { supportedEfforts: ["minimal", "low", "medium", "high"], defaultEffort: "medium" };
+    }
+    return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium" };
+  }
+
+  // DeepSeek family
+  if (/^deepseek(?:[-_.]|$)/.test(lower)) {
+    if (/deepseek-(?:r\d|reasoner|v4-pro)/.test(lower)) {
+      return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "high" };
+    }
+    if (/deepseek-(?:chat|v2|v3)(?:$|[-_.](?!reasoner))/.test(lower)) {
+      return { supportedEfforts: [] };
+    }
+    return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium" };
+  }
+
+  // Qwen / QwQ family
+  if (/^(?:qwen|qwq)/.test(lower)) {
+    if (/^qwen-?2(?:\.5)?(?:[-_.]|$)/.test(lower)) {
+      return { supportedEfforts: [] };
+    }
+    return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium" };
+  }
+
+  // Zhipu GLM / Moonshot Kimi / MiniMax / xAI Grok / StepFun reasoning models
+  if (/^(?:glm-?(?:4\.[5-9]|[5-9])|zai-glm|kimi-?k[2-9]|moonshot|minimax-?m[1-9]|grok-(?:3-mini|[4-9])|step-?[3-9])/.test(lower)) {
+    return { supportedEfforts: ["low", "medium", "high"], defaultEffort: "medium" };
+  }
+
+  // Known non-reasoning older open models
+  if (/^(?:llama-?[23]|codellama|mistral-7b|mixtral|glm-?4(?:\.0)?(?:$|[-_.]))/.test(lower)) {
+    return { supportedEfforts: [] };
+  }
+
+  return null;
+}
+
+export function resolveCustomAcpModelEffort(input: {
+  bareModel: string;
+  agentId: string;
+  modelOverride?: {
+    supportedEfforts?: ReasoningEffort[];
+    defaultEffort?: ReasoningEffort;
+    effortLocked?: boolean;
+  };
+  agentDefaults?: {
+    supportedEfforts?: ReasoningEffort[];
+    defaultEffort?: ReasoningEffort;
+  };
+  capIndex?: CapabilityIndex;
+}): InferredEffortSpec {
+  // 1. Explicit per-model override in acp.json
+  if (input.modelOverride) {
+    const efforts = input.modelOverride.supportedEfforts
+      ? sortEfforts(input.modelOverride.supportedEfforts)
+      : undefined;
+    if (input.modelOverride.effortLocked) {
+      const locked = input.modelOverride.defaultEffort ?? efforts?.[0];
+      return {
+        supportedEfforts: locked ? [locked] : [],
+        ...(locked ? { defaultEffort: locked } : {}),
+        effortLocked: true,
+      };
+    }
+    if (efforts !== undefined) {
+      const def =
+        input.modelOverride.defaultEffort && efforts.includes(input.modelOverride.defaultEffort)
+          ? input.modelOverride.defaultEffort
+          : undefined;
+      return {
+        supportedEfforts: efforts,
+        ...(def ? { defaultEffort: def } : {}),
+      };
+    }
+  }
+
+  // 2. Explicit agent-level supportedEfforts in acp.json
+  if (input.agentDefaults?.supportedEfforts !== undefined) {
+    const efforts = sortEfforts(input.agentDefaults.supportedEfforts);
+    const def =
+      (input.modelOverride?.defaultEffort && efforts.includes(input.modelOverride.defaultEffort)
+        ? input.modelOverride.defaultEffort
+        : undefined) ??
+      (input.agentDefaults.defaultEffort && efforts.includes(input.agentDefaults.defaultEffort)
+        ? input.agentDefaults.defaultEffort
+        : undefined);
+    return {
+      supportedEfforts: efforts,
+      ...(def ? { defaultEffort: def } : {}),
+    };
+  }
+
+  // 3. Local capability cache match (e.g. ~/.codex/models_cache.json)
+  if (input.capIndex) {
+    const lookedUp = lookupCapability(input.capIndex, input.bareModel, input.agentId);
+    if (lookedUp.meta?.supportedEfforts !== undefined) {
+      const efforts = sortEfforts(lookedUp.meta.supportedEfforts);
+      const def =
+        (input.modelOverride?.defaultEffort && efforts.includes(input.modelOverride.defaultEffort)
+          ? input.modelOverride.defaultEffort
+          : undefined) ??
+        (lookedUp.meta.defaultEffort && efforts.includes(lookedUp.meta.defaultEffort)
+          ? lookedUp.meta.defaultEffort
+          : undefined);
+      return {
+        supportedEfforts: efforts,
+        ...(def ? { defaultEffort: def } : {}),
+      };
+    }
+  }
+
+  // 4. Automatic vendor / model-family effort inference
+  const inferred = inferVendorModelEffortSpec(input.bareModel, input.agentId);
+  if (inferred) {
+    const def =
+      input.modelOverride?.defaultEffort && inferred.supportedEfforts.includes(input.modelOverride.defaultEffort)
+        ? input.modelOverride.defaultEffort
+        : input.agentDefaults?.defaultEffort && inferred.supportedEfforts.includes(input.agentDefaults.defaultEffort)
+          ? input.agentDefaults.defaultEffort
+          : inferred.defaultEffort;
+    return {
+      ...inferred,
+      ...(def ? { defaultEffort: def } : {}),
+    };
+  }
+
+  // 5. Sensible 3-tier default for unrecognized / generic "default" custom ACP models
+  const def =
+    (input.modelOverride?.defaultEffort && CUSTOM_ACP_DEFAULT_EFFORTS.includes(input.modelOverride.defaultEffort)
+      ? input.modelOverride.defaultEffort
+      : undefined) ??
+    (input.agentDefaults?.defaultEffort && CUSTOM_ACP_DEFAULT_EFFORTS.includes(input.agentDefaults.defaultEffort)
+      ? input.agentDefaults.defaultEffort
+      : undefined);
+  return {
+    supportedEfforts: [...CUSTOM_ACP_DEFAULT_EFFORTS],
+    ...(def ? { defaultEffort: def } : {}),
+  };
+}
+
 function lookupCapability(
   index: CapabilityIndex,
   modelId: string,
@@ -245,31 +476,44 @@ export function upsertCapability(
   index.byProviderAndId.set(provKey, mergeMeta(index.byProviderAndId.get(provKey), meta));
   index.byProviderAndId.set(provCanonKey, mergeMeta(index.byProviderAndId.get(provCanonKey), meta));
 
-  // Cross-provider canonical index only stores intrinsic intelligence & isLegacy from trusted providers first.
+  // Cross-provider canonical index stores intrinsic intelligence, contextWindow, isLegacy,
+  // and trusted-provider reasoning effort capabilities so Custom ACP models sharing a canonical ID can inherit them.
   const isTrusted = TRUSTED_CAPABILITY_PROVIDERS.has(provider);
   const prevCanon = index.byCanonicalId.get(canonical);
   const canonMeta: ModelCapabilityMeta = {
     ...(meta.intelligence !== undefined ? { intelligence: meta.intelligence } : {}),
     ...(meta.contextWindow !== undefined ? { contextWindow: meta.contextWindow } : {}),
     ...(meta.isLegacy ? { isLegacy: true } : {}),
+    ...(isTrusted && meta.supportedEfforts !== undefined ? { supportedEfforts: meta.supportedEfforts } : {}),
+    ...(isTrusted && meta.defaultEffort ? { defaultEffort: meta.defaultEffort } : {}),
   };
-  if (canonMeta.intelligence === undefined && canonMeta.contextWindow === undefined && !canonMeta.isLegacy) return;
+  if (
+    canonMeta.intelligence === undefined &&
+    canonMeta.contextWindow === undefined &&
+    !canonMeta.isLegacy &&
+    canonMeta.supportedEfforts === undefined
+  ) {
+    return;
+  }
 
   if (!prevCanon) {
     index.byCanonicalId.set(canonical, canonMeta);
-  } else if (isTrusted && canonMeta.intelligence !== undefined) {
-    // Trusted provider intelligence overrides untrusted aggregator scores.
+  } else if (isTrusted) {
     index.byCanonicalId.set(canonical, {
       ...prevCanon,
-      intelligence: canonMeta.intelligence,
+      ...(canonMeta.intelligence !== undefined ? { intelligence: canonMeta.intelligence } : {}),
       ...(canonMeta.contextWindow !== undefined ? { contextWindow: canonMeta.contextWindow } : {}),
       ...(canonMeta.isLegacy ? { isLegacy: true } : {}),
+      ...(canonMeta.supportedEfforts !== undefined ? { supportedEfforts: canonMeta.supportedEfforts } : {}),
+      ...(canonMeta.defaultEffort ? { defaultEffort: canonMeta.defaultEffort } : {}),
     });
   } else {
     index.byCanonicalId.set(canonical, {
       intelligence: prevCanon.intelligence ?? canonMeta.intelligence,
       contextWindow: prevCanon.contextWindow ?? canonMeta.contextWindow,
       isLegacy: prevCanon.isLegacy ?? canonMeta.isLegacy,
+      ...(prevCanon.supportedEfforts !== undefined ? { supportedEfforts: prevCanon.supportedEfforts } : {}),
+      ...(prevCanon.defaultEffort ? { defaultEffort: prevCanon.defaultEffort } : {}),
     });
   }
 }

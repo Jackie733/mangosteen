@@ -230,4 +230,38 @@ describe("harness discovery catalog", () => {
     expect(agy?.models[0]).toMatchObject({ id: "gemini-fixture-cli", label: "Fixture CLI Model", source: "detected" });
     expect(discoverHarnessesQuick(deps).find((harness) => harness.id === "agy")).toEqual(agy);
   });
+
+  test("preserves empty supported_reasoning_levels from Codex cache and omits retired omp harness", () => {
+    const codexDir = path.join(home, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, "models_cache.json"),
+      JSON.stringify({
+        models: [
+          {
+            slug: "gpt-5.4",
+            supported_reasoning_levels: [{ effort: "low" }, { effort: "medium" }, { effort: "high" }, { effort: "xhigh" }],
+            default_reasoning_level: "medium",
+          },
+          {
+            slug: "gpt-4o-plain",
+            supported_reasoning_levels: [],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const fakeCodex = path.join(bin, "codex");
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+    const harnesses = discoverHarnessesQuick({
+      homeDir: home,
+      hubDir,
+      which: (id) => (id === "codex" ? fakeCodex : null),
+    });
+    expect(harnesses.some((h) => (h.id as string) === "omp")).toBe(false);
+    const codex = harnesses.find((h) => h.id === "codex");
+    expect(codex?.models.find((m) => m.id === "gpt-5.4")?.supportedEfforts).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(codex?.models.find((m) => m.id === "gpt-4o-plain")?.supportedEfforts).toEqual([]);
+  });
 });

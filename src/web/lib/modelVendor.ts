@@ -2,7 +2,7 @@
  * Resolve which vendor a catalog model belongs to.
  *
  * Harness discovery data is inconsistent: `agy` reports every model under
- * `google-antigravity`, while multi-provider catalogs (such as `omp` or custom
+ * `google-antigravity`, while multi-provider catalogs (such as custom
  * ACP agents) may expose `provider/model` ids without a separate provider field.
  * Bare model names are therefore the primary signal, followed by provider aliases
  * (the explicit field, then the id prefix), and finally the harness as fallback.

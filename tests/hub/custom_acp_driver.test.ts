@@ -194,4 +194,145 @@ describe("M6 Custom ACP Agent Integration", () => {
     const testJson = (await testRes.json()) as { ok: boolean };
     expect(testJson.ok).toBe(true);
   }, 25_000);
+
+  test("auto-infers vendor/model effort tiers, honors acp.json overrides, and applies grouped ACP configOptions", async () => {
+    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-custom-acp-effort-"));
+    tempDirs.push(hubDir);
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "CustomAcpEffortRepo",
+      automation: { autoCheck: false, autoHeal: false },
+      checks: { commands: [] },
+    });
+
+    const mockServerPath = path.join(hubDir, "mock_acp_grouped_config.ts");
+    fs.writeFileSync(
+      mockServerPath,
+      `
+let buf = "";
+let selectedEffort = "medium";
+function send(obj: unknown) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  let idx = buf.indexOf("\\n");
+  while (idx >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    idx = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "grouped-acp", version: "1.0" } } });
+    } else if (msg.method === "session/new") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          sessionId: "sess-grouped-1",
+          configOptions: [
+            {
+              id: "model",
+              category: "model",
+              currentValue: "claude-opus-4-6",
+              options: [
+                { group: "Anthropic", options: [{ value: "claude-opus-4-6" }, { value: "claude-3-5-sonnet" }] },
+                { group: "OpenAI", options: [{ value: "gpt-4o" }] },
+              ],
+            },
+            {
+              id: "effort",
+              category: "thought_level",
+              currentValue: selectedEffort,
+              options: [
+                { group: "Standard", options: [{ value: "Low" }, { value: "Medium" }] },
+                { group: "Deep", options: [{ value: "High" }, { value: "Extra_High" }] },
+              ],
+            },
+          ],
+        },
+      });
+    } else if (msg.method === "session/set_config_option") {
+      if (msg.params?.configId === "effort") {
+        selectedEffort = String(msg.params.value);
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    } else if (msg.method === "session/prompt") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "EFFORT=" + selectedEffort },
+          },
+        },
+      });
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    } else if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+      "utf8",
+    );
+
+    upsertCustomAcpAgent(
+      {
+        id: "multi-acp",
+        name: "Multi Vendor ACP",
+        command: process.execPath,
+        args: [mockServerPath],
+        models: [
+          "claude-opus-4-6",
+          "claude-3-5-sonnet",
+          "gpt-4o",
+          "gemini-2.5-flash",
+          "deepseek-r1",
+          "deepseek-chat",
+          "custom-private-model",
+          "override-model",
+        ],
+        modelEfforts: {
+          "override-model": { supportedEfforts: ["low", "max"], defaultEffort: "max" },
+        },
+      },
+      hubDir,
+    );
+
+    const harnesses = discoverHarnessesQuick({ hubDir });
+    const acp = harnesses.find((h) => h.id === "acp");
+    const byId = new Map((acp?.models ?? []).map((m) => [m.id, m]));
+
+    expect(byId.get("multi-acp/claude-opus-4-6")?.supportedEfforts).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(byId.get("multi-acp/claude-opus-4-6")?.defaultEffort).toBe("high");
+    expect(byId.get("multi-acp/claude-3-5-sonnet")?.supportedEfforts).toEqual([]);
+    expect(byId.get("multi-acp/gpt-4o")?.supportedEfforts).toEqual([]);
+    expect(byId.get("multi-acp/gemini-2.5-flash")?.supportedEfforts).toEqual(["minimal", "low", "medium", "high"]);
+    expect(byId.get("multi-acp/deepseek-r1")?.supportedEfforts).toEqual(["low", "medium", "high"]);
+    expect(byId.get("multi-acp/deepseek-chat")?.supportedEfforts).toEqual([]);
+    expect(byId.get("multi-acp/custom-private-model")?.supportedEfforts).toEqual(["low", "medium", "high"]);
+    expect(byId.get("multi-acp/override-model")?.supportedEfforts).toEqual(["low", "max"]);
+    expect(byId.get("multi-acp/override-model")?.defaultEffort).toBe("max");
+
+    // Runtime: grouped configOptions + alias/case matching sends "Extra_High" for xhigh
+    const task = await createTask(repoRoot, { title: "Grouped ACP effort" });
+    await createTaskWorktree(repoRoot, task.id);
+    const executor = new HubExecutor({ initialHarnesses: harnesses });
+    await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "Check grouped effort",
+      runnerOverride: { harness: "acp", model: "multi-acp/claude-opus-4-6", reasoningEffort: "xhigh" },
+    });
+    const deadline = Date.now() + 10_000;
+    while (executor.isTaskBusy(repoRoot, task.id) && Date.now() < deadline) {
+      await Bun.sleep(40);
+    }
+    const state = getTask(repoRoot, task.id).state;
+    expect(state.messages.find((m) => m.role === "assistant")?.text).toContain("EFFORT=Extra_High");
+  }, 25_000);
 });

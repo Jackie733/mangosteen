@@ -1,6 +1,5 @@
 import type { HarnessId } from "./types.ts";
 import { CodexStreamAdapter } from "./stream_adapters/codex.ts";
-import { OmpStreamAdapter } from "./stream_adapters/omp.ts";
 import { PlainTextStreamAdapter } from "./stream_adapters/plain.ts";
 import type { HarnessStreamAdapter } from "./stream_adapters/shared.ts";
 
@@ -32,8 +31,6 @@ export function createHarnessStreamAdapter(
   switch (harness) {
     case "codex":
       return new CodexStreamAdapter();
-    case "omp":
-      return new OmpStreamAdapter();
     case "agy":
     case "acp":
       return new PlainTextStreamAdapter();

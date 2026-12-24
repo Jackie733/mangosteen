@@ -30,6 +30,7 @@ import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
 import { buildHarnessIsolationArgs } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
+import { clampEffortToModel } from "../routing.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
@@ -379,14 +380,55 @@ function buildAcpPromptBlocks(
   return blocks;
 }
 
+function extractConfigOptionValues(options: unknown): string[] {
+  if (!Array.isArray(options)) return [];
+  const out: string[] = [];
+  const pushOption = (entry: unknown) => {
+    if (!entry || typeof entry !== "object") return;
+    const rec = entry as Record<string, unknown>;
+    if (Array.isArray(rec.options)) {
+      for (const nested of rec.options) pushOption(nested);
+      return;
+    }
+    const val =
+      typeof rec.value === "string"
+        ? rec.value
+        : typeof rec.id === "string"
+          ? rec.id
+          : "";
+    if (val && !out.includes(val)) out.push(val);
+  };
+  for (const item of options) pushOption(item);
+  return out;
+}
+
+function normalizeEffortAlias(raw: string): ReasoningEffort | undefined {
+  const lower = raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (lower === "minimal" || lower === "min") return "minimal";
+  if (lower === "low") return "low";
+  if (lower === "medium" || lower === "med" || lower === "normal" || lower === "standard") return "medium";
+  if (lower === "high") return "high";
+  if (lower === "xhigh" || lower === "extrahigh" || lower === "veryhigh") return "xhigh";
+  if (lower === "max" || lower === "maximum") return "max";
+  if (lower === "ultra") return "ultra";
+  if (lower === "auto" || lower === "adaptive") return "auto";
+  return undefined;
+}
+
 function pickNearestEffortOption(desired: string, allowedValues: readonly string[]): string | undefined {
   if (allowedValues.length === 0 || allowedValues.includes(desired)) return desired;
-  const desiredIdx = REASONING_EFFORTS.indexOf(desired as ReasoningEffort);
+  const desiredLower = desired.trim().toLowerCase();
+  const exactCaseInsensitive = allowedValues.find((v) => v.trim().toLowerCase() === desiredLower);
+  if (exactCaseInsensitive) return exactCaseInsensitive;
+  const desiredCanonical = normalizeEffortAlias(desired) ?? (desiredLower as ReasoningEffort);
+  const desiredIdx = REASONING_EFFORTS.indexOf(desiredCanonical);
   if (desiredIdx < 0) return undefined;
   let best: string | undefined;
   let bestDist = Number.POSITIVE_INFINITY;
   for (const candidate of allowedValues) {
-    const idx = REASONING_EFFORTS.indexOf(candidate as ReasoningEffort);
+    const canonical = normalizeEffortAlias(candidate);
+    if (!canonical) continue;
+    const idx = REASONING_EFFORTS.indexOf(canonical);
     if (idx < 0) continue;
     const dist = Math.abs(idx - desiredIdx);
     if (dist < bestDist) {
@@ -1848,11 +1890,7 @@ export function createAcpClientConnection(
               );
             }
           } else {
-            const allowedModels = Array.isArray(modelConfig?.options)
-              ? (modelConfig.options as Array<Record<string, unknown>>)
-                  .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
-                  .filter(Boolean)
-              : [];
+            const allowedModels = extractConfigOptionValues(modelConfig?.options);
             const resolvedTargetModel =
               allowedModels.length === 0 || allowedModels.includes(targetModel)
                 ? targetModel
@@ -1889,11 +1927,7 @@ export function createAcpClientConnection(
 
         const modeConfig = activeSession.currentConfigOptions.find((c) => c?.id === "mode" || c?.category === "mode");
         if (modeConfig && typeof modeConfig.id === "string") {
-          const availableModes = Array.isArray(modeConfig.options)
-            ? (modeConfig.options as Array<Record<string, unknown>>)
-                .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
-                .filter(Boolean)
-            : [];
+          const availableModes = extractConfigOptionValues(modeConfig.options);
           const desiredMode = resolveAcpNativeModeCandidates(
             options.permissionPolicy,
             options.osSandboxActive === true,
@@ -1923,20 +1957,22 @@ export function createAcpClientConnection(
               id === "reasoning_effort" ||
               id === "reasoningeffort" ||
               id === "thought_level" ||
+              id === "thinking_level" ||
+              id === "thinkinglevel" ||
               id === "thinking" ||
+              id === "effort" ||
+              id === "reasoning" ||
               id === "variant" ||
               cat === "thought_level" ||
-              cat === "reasoning"
+              cat === "reasoning" ||
+              cat === "reasoning_effort" ||
+              cat === "thinking"
             );
           });
           if (effortConfig && typeof effortConfig.id === "string") {
             const currentEffort =
               typeof effortConfig.currentValue === "string" ? effortConfig.currentValue : undefined;
-            const allowedValues = Array.isArray(effortConfig.options)
-              ? (effortConfig.options as Array<Record<string, unknown>>)
-                  .map((o) => (typeof o?.value === "string" ? o.value : typeof o?.id === "string" ? o.id : ""))
-                  .filter(Boolean)
-              : [];
+            const allowedValues = extractConfigOptionValues(effortConfig.options);
             const desiredEffort = pickNearestEffortOption(targetEffort, allowedValues);
             if (desiredEffort && currentEffort !== desiredEffort) {
               try {
@@ -2366,10 +2402,19 @@ export function createCustomAcpDriver(options: { hubDir?: string } = {}): Harnes
         spawnArgs: agent.args ?? [],
         supportedActions: ["turn", "plan", "heal", "review", "summarize"],
         protocolOnly: true,
-        resolveConfigSelection: (target) => ({
-          ...(bareModel ? { model: bareModel } : {}),
-          ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
-        }),
+        resolveConfigSelection: (target, modelInfo) => {
+          const adaptedEffort = modelInfo
+            ? modelInfo.effortLocked
+              ? modelInfo.defaultEffort
+              : modelInfo.supportedEfforts?.length === 0
+                ? undefined
+                : clampEffortToModel(target.reasoningEffort, modelInfo)
+            : target.reasoningEffort;
+          return {
+            ...(bareModel ? { model: bareModel } : {}),
+            ...(adaptedEffort ? { reasoningEffort: adaptedEffort } : {}),
+          };
+        },
       };
       const handle = driveAcpProcess(
         child,
