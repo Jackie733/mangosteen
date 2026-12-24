@@ -44,6 +44,8 @@ import {
 
 export interface BuiltPromptWithMetrics {
   prompt: string;
+  /** Prompt sections preceding `user_message`, used when passing native slash commands cleanly to protocol drivers. */
+  contextPrefix: string;
   sections: HandoffSectionMetric[];
   truncatedSections: string[];
 }
@@ -51,6 +53,7 @@ export interface BuiltPromptWithMetrics {
 function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPromptWithMetrics {
   const sections: HandoffSectionMetric[] = [];
   const truncatedSections: string[] = [];
+  const contextParts: string[] = [];
   for (const entry of entries) {
     const finalBytes = Buffer.byteLength(entry.text, "utf8");
     sections.push({
@@ -63,9 +66,13 @@ function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPrompt
       truncated: entry.truncated,
     });
     if (entry.truncated) truncatedSections.push(entry.key);
+    if (entry.key !== "user_message" && entry.text) {
+      contextParts.push(entry.text);
+    }
   }
   return {
     prompt: entries.map((e) => e.text).join("\n\n"),
+    contextPrefix: contextParts.join("\n\n"),
     sections,
     truncatedSections,
   };

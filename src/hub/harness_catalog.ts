@@ -1,5 +1,10 @@
 import { HarnessDiscovery, type HarnessProbe, type ProbeDependencies } from "./discovery.ts";
-import type { HarnessId, HarnessInfo } from "./types.ts";
+import {
+  areHarnessSlashCommandsEqual,
+  builtinSlashCommandsForHarness,
+  filterHarnessSlashCommands,
+} from "./harness_slash_commands.ts";
+import type { HarnessId, HarnessInfo, HarnessSlashCommand } from "./types.ts";
 
 const CHECK_INTERVAL_MS = 15_000;
 const REMOTE_CATALOG_TTL_MS = 30 * 60_000;
@@ -29,6 +34,7 @@ function needsRefresh(probe: HarnessProbe, now: number): boolean {
 export class HarnessCatalog {
   private readonly discovery?: HarnessDiscovery;
   private items: HarnessInfo[];
+  private readonly runtimeSlashCommands = new Map<HarnessId, HarnessSlashCommand[]>();
   private controller = new AbortController();
   private readonly pending = new Map<HarnessId, ProbeFlight>();
   private manualRefresh?: Promise<HarnessInfo[]>;
@@ -37,10 +43,10 @@ export class HarnessCatalog {
 
   constructor(private readonly options: HarnessCatalogOptions) {
     if (options.initialHarnesses !== undefined || options.harnessProbe) {
-      this.items = options.initialHarnesses ?? [];
+      this.items = this.attachSlashCommands(options.initialHarnesses ?? []);
     } else {
       this.discovery = new HarnessDiscovery(options.discoveryDeps);
-      this.items = this.discovery.observe().harnesses;
+      this.items = this.attachSlashCommands(this.discovery.observe().harnesses);
     }
   }
 
@@ -132,9 +138,43 @@ export class HarnessCatalog {
     return done;
   }
 
+  /** Updates live protocol-reported slash commands in memory and broadcasts on change. */
+  updateSlashCommands(harnessId: HarnessId, rawCommands: readonly Partial<HarnessSlashCommand>[]): void {
+    const filtered = filterHarnessSlashCommands(harnessId, rawCommands, "runtime");
+    const prev = this.runtimeSlashCommands.get(harnessId);
+    if (prev && areHarnessSlashCommandsEqual(prev, filtered)) return;
+    this.runtimeSlashCommands.set(harnessId, filtered);
+    let changed = false;
+    const next = this.items.map((item) => {
+      if (item.id !== harnessId) return item;
+      if (areHarnessSlashCommandsEqual(item.slashCommands, filtered)) return item;
+      changed = true;
+      return { ...item, slashCommands: filtered };
+    });
+    if (changed) {
+      this.items = next;
+      this.options.onChange();
+    }
+  }
+
+  private attachSlashCommands(items: HarnessInfo[]): HarnessInfo[] {
+    return items.map((item) => {
+      const runtime = this.runtimeSlashCommands.get(item.id);
+      if (runtime) {
+        return areHarnessSlashCommandsEqual(item.slashCommands, runtime)
+          ? item
+          : { ...item, slashCommands: runtime };
+      }
+      if (item.slashCommands !== undefined) return item;
+      const builtin = builtinSlashCommandsForHarness(item.id);
+      return builtin ? { ...item, slashCommands: builtin } : item;
+    });
+  }
+
   private publish(items: HarnessInfo[]): void {
-    if (items.length === this.items.length && items.every((item, i) => item === this.items[i])) return;
-    this.items = items;
+    const enriched = this.attachSlashCommands(items);
+    if (enriched.length === this.items.length && enriched.every((item, i) => item === this.items[i])) return;
+    this.items = enriched;
     this.options.onChange();
   }
 }

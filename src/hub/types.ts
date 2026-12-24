@@ -37,6 +37,16 @@ export interface DiscoveredModel {
   effortVariants?: Partial<Record<ReasoningEffort, string>>;
 }
 
+export interface HarnessSlashCommand {
+  /** Command name without leading `/`, e.g. `"goal"` or `"usage"`. */
+  name: string;
+  description: string;
+  /** Optional argument placeholder hint from protocol metadata. */
+  inputHint?: string;
+  /** Whether the command came from a live protocol update or built-in cold-start seed. */
+  source?: "runtime" | "builtin";
+}
+
 export interface HarnessInfo {
   id: HarnessId;
   label: string;
@@ -47,6 +57,8 @@ export interface HarnessInfo {
   defaultModel: string | null;
   detectedAt: number;
   note?: string;
+  /** Harness-native slash commands eligible for Composer discovery and protocol passthrough. */
+  slashCommands?: HarnessSlashCommand[];
 }
 
 export interface HubProjectEntry {

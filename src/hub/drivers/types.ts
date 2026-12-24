@@ -13,7 +13,7 @@ import type { ElicitationRequestInput, ElicitationResolveSource } from "../elici
 import type { BuiltCommand } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { PartialTraceEvent } from "../stream_adapters.ts";
-import type { DiscoveredModel, HarnessInfo, ModelTarget } from "../types.ts";
+import type { DiscoveredModel, HarnessInfo, HarnessSlashCommand, ModelTarget } from "../types.ts";
 
 export type { DriverCapabilities, SteerMode };
 
@@ -75,6 +75,17 @@ export interface DriverInputAttachment {
   path: string;
 }
 
+export interface NativeSlashPromptPayload {
+  /** Normalized command name without leading `/`. */
+  command: string;
+  /** Trimmed raw user message starting with `/<command>`. */
+  rawUserText: string;
+  /** Non-user context sections (role prefix, handoff brief, mentions, deltas). */
+  contextPrefix: string;
+  /** True for zero-arg local query commands like `/usage` that must not carry trailing text. */
+  isNoArgCommand?: boolean;
+}
+
 export interface DriverAttachOptions {
   harness: HarnessId;
   cwd: string;
@@ -83,6 +94,10 @@ export interface DriverAttachOptions {
   stdinPrompt?: string;
   /** Complete fresh-handoff prompt (or lazy builder) to send if protocol resume fails and transparently starts a new session. */
   fallbackFreshPrompt?: string | (() => string);
+  /** Structured split for harness-native slash commands so protocol drivers preserve the leading `/cmd`. */
+  nativeSlashPrompt?: NativeSlashPromptPayload;
+  /** Lazy fresh-handoff split matching `fallbackFreshPrompt` when native resume fails. */
+  fallbackNativeSlashPrompt?: () => NativeSlashPromptPayload;
   /** Resolved local paths for attachments included in this turn (enables native multimodal input). */
   inputAttachments?: DriverInputAttachment[];
   /** Inherited attachment paths to send if protocol resume fails and falls back to `fallbackFreshPrompt`. */
@@ -120,6 +135,8 @@ export interface DriverAttachOptions {
   onDisplayText(text: string): void;
   onWarning(line: string): void;
   onEffectiveModel?(update: { model?: string; fallback?: boolean }): void;
+  /** Live protocol-advertised slash commands (e.g. ACP `available_commands_update`). */
+  onAvailableCommands?(commands: HarnessSlashCommand[]): void;
   onApprovalRequest: RunApprovalHandler;
   onElicitationRequest?: (req: ElicitationRequestInput) => Promise<ElicitationResponsePayload>;
   onCancelElicitation?: (

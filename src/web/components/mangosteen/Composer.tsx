@@ -29,9 +29,14 @@ import {
   type TaskMessage,
   type AgentRunRecord,
 } from "../../../core/types.ts";
+import {
+  filterHarnessSlashCommands,
+  NO_ARG_HARNESS_SLASH_COMMANDS,
+} from "../../../hub/harness_slash_commands.ts";
 import { hasActiveModelVisibilityFilter } from "../../../hub/model_visibility.ts";
 import { resolveQuotaPool } from "../../../hub/pricing.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
+import type { HarnessInfo } from "../../../hub/types.ts";
 import { api, type LiveRunInfo } from "../../api.ts";
 import {
   collectModelOptions,
@@ -131,12 +136,13 @@ export function shouldFocusCreatedTask(input: {
   );
 }
 
-interface SlashEntry {
-  kind: "command" | "skill";
+export interface SlashEntry {
+  kind: "command" | "harness" | "skill";
   id: string;
   label: string;
   description: string;
   insertText?: string;
+  badge?: string;
 }
 
 const CORE_SLASH_COMMANDS: SlashEntry[] = [
@@ -150,6 +156,61 @@ const GENERAL_SLASH_COMMANDS: SlashEntry[] = [
   { kind: "command", id: "plan", label: "/plan", description: "生成或更新 plan.md", insertText: "/plan " },
   { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
 ];
+
+function harnessSlashBadge(harnessId: HarnessId): string {
+  if (harnessId === "agy") return "AGY";
+  if (harnessId === "acp") return "ACP";
+  return harnessId.toUpperCase();
+}
+
+export function buildComposerSlashEntries(input: {
+  isGeneral: boolean;
+  skills: readonly DiscoveredSkill[];
+  harnessId: HarnessId;
+  harnesses: readonly HarnessInfo[];
+  query: string;
+}): SlashEntry[] {
+  const coreEntries = input.isGeneral ? GENERAL_SLASH_COMMANDS : CORE_SLASH_COMMANDS;
+  const skillEntries: SlashEntry[] = input.skills.map((s) => ({
+    kind: "skill",
+    id: s.name,
+    label: `/${s.name}`,
+    description: s.description || `${s.source === "project" ? "项目" : "全局"} Skill`,
+  }));
+
+  const reservedNames = new Set<string>([
+    ...coreEntries.map((item) => item.id.toLowerCase()),
+    ...skillEntries.map((item) => item.id.toLowerCase()),
+  ]);
+
+  const activeHarness = input.harnesses.find((h) => h.id === input.harnessId);
+  const badge = harnessSlashBadge(input.harnessId);
+  const filteredNative = filterHarnessSlashCommands(
+    input.harnessId,
+    activeHarness?.slashCommands ?? [],
+    "runtime",
+  );
+  const harnessEntries: SlashEntry[] = [];
+  for (const cmd of filteredNative) {
+    const lower = cmd.name.toLowerCase();
+    if (reservedNames.has(lower)) continue;
+    reservedNames.add(lower);
+    harnessEntries.push({
+      kind: "harness",
+      id: cmd.name,
+      label: `/${cmd.name}`,
+      description: cmd.description || `${badge} 原生指令`,
+      insertText: NO_ARG_HARNESS_SLASH_COMMANDS.has(lower) ? `/${cmd.name}` : `/${cmd.name} `,
+      badge,
+    });
+  }
+
+  const all = [...coreEntries, ...harnessEntries, ...skillEntries];
+  const q = input.query.trim().toLowerCase();
+  return q
+    ? all.filter((item) => item.id.toLowerCase().includes(q) || item.description.toLowerCase().includes(q))
+    : all;
+}
 
 export function Composer({
   projectId,
@@ -321,19 +382,6 @@ export function Composer({
   const { data: filesData } = useTaskFilesQuery(projectId, taskId, mentionQuery ?? "", mentionQuery !== null && Boolean(taskId));
   const mentionFiles = filesData?.files ?? [];
 
-  const slashItems = useMemo<SlashEntry[]>(() => {
-    if (slashQuery === null) return [];
-    const q = slashQuery.trim().toLowerCase();
-    const skillEntries: SlashEntry[] = skills.map((s) => ({
-      kind: "skill",
-      id: s.name,
-      label: `/${s.name}`,
-      description: s.description || `${s.source === "project" ? "项目" : "全局"} Skill`,
-    }));
-    const all = [...(isGeneral ? GENERAL_SLASH_COMMANDS : CORE_SLASH_COMMANDS), ...skillEntries];
-    return q ? all.filter((item) => item.id.toLowerCase().includes(q) || item.description.toLowerCase().includes(q)) : all;
-  }, [skills, slashQuery, isGeneral]);
-
   const isRemoteProject = parseScopedProjectId(projectId).isRemote;
   const harnesses = useMemo(() => resolveNodeHarnesses(hub, projectId), [hub, projectId]);
   const nodeCooldowns = useMemo(() => resolveNodeCooldowns(hub, projectId), [hub, projectId]);
@@ -348,6 +396,16 @@ export function Composer({
     (taskId
       ? resolveConversationTarget(harnesses, taskRuns, modelVisibility)
       : rememberedRunner ?? resolveConversationTarget(harnesses, [], modelVisibility));
+  const slashItems = useMemo<SlashEntry[]>(() => {
+    if (slashQuery === null) return [];
+    return buildComposerSlashEntries({
+      isGeneral,
+      skills,
+      harnessId: activeTarget.harness,
+      harnesses,
+      query: slashQuery,
+    });
+  }, [skills, slashQuery, isGeneral, activeTarget.harness, harnesses]);
   const preserveKey = taskId || draft.runnerOverride ? `${activeTarget.harness}::${activeTarget.model}` : undefined;
   const modelOptions = useMemo(
     () => collectModelOptions(harnesses, modelVisibility, preserveKey),
@@ -895,28 +953,37 @@ export function Composer({
               viewportProps={{ ref: slashMenuViewportRef, className: "max-h-60 p-1" }}
               overscrollContain
             >
-              {slashItems.map((item, idx) => (
+              {slashItems.map((item, idx) => {
+                const activeIdx = Math.min(menuIdx, Math.max(0, slashItems.length - 1));
+                return (
                 <button
                   key={`${item.kind}:${item.id}`}
                   type="button"
                   role="option"
-                  aria-selected={idx === menuIdx}
+                  aria-selected={idx === activeIdx}
                   data-menu-idx={idx}
+                  data-slash-kind={item.kind}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     applySlashEntry(item);
                   }}
                   className={`flex w-full items-center justify-between gap-3 rounded-lg px-2 py-2 text-left text-xs transition-colors ${
-                    idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent"
+                    idx === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent"
                   }`}
                 >
-                  <div className="flex items-center gap-2 font-mono font-medium">
+                  <div className="flex shrink-0 items-center gap-2 font-mono font-medium">
                     {item.kind === "skill" && <Sparkles aria-hidden="true" className="size-3 text-brand" />}
                     <span>{item.label}</span>
+                    {item.kind === "harness" && item.badge && (
+                      <span className="rounded bg-muted px-1 py-0.5 font-sans text-[10px] font-medium text-muted-foreground">
+                        {item.badge}
+                      </span>
+                    )}
                   </div>
                   <span className="truncate text-muted-foreground">{item.description}</span>
                 </button>
-              ))}
+                );
+              })}
             </ScrollArea>
           </div>
         )}

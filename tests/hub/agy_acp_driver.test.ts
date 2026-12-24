@@ -219,7 +219,12 @@ async function handleMessage(msg: Record<string, unknown>) {
           loadSession: true,
           promptCapabilities: { image: true, audio: true, embeddedContext: true },
           sessionCapabilities: { resume: {}, close: {}, load: {}, additionalDirectories: {} },
-          _meta: { antigravity: { turnUsage: true } },
+          _meta: {
+            antigravity: {
+              turnUsage: true,
+              ...(mode === "slash_commands" ? { systemPrompt: { append: true } } : {}),
+            },
+          },
         },
       },
     });
@@ -227,7 +232,11 @@ async function handleMessage(msg: Record<string, unknown>) {
   }
 
   if (method === "session/new") {
-    record({ event: "session/new", additionalDirectories: params.additionalDirectories });
+    record({
+      event: "session/new",
+      additionalDirectories: params.additionalDirectories,
+      meta: params._meta,
+    });
     if (mode === "models_only") {
       currentModel = "gemini-4-neon-high";
       send({
@@ -280,6 +289,26 @@ async function handleMessage(msg: Record<string, unknown>) {
         configOptions: buildConfigOptions(),
       },
     });
+    if (mode === "slash_commands") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "agy-acp-sess-1",
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              { name: "goal", description: "Run until the goal is finished." },
+              { name: "usage", description: "Show session token usage and quota." },
+              { name: "custom-probe", description: "Dynamic command advertised at runtime." },
+              { name: "compact", description: "Compact conversation" },
+              { name: "swarm", description: "Run a swarm" },
+              { name: "schedule", description: "Schedule a timer" },
+            ],
+          },
+        },
+      });
+    }
     return;
   }
 
@@ -306,6 +335,26 @@ async function handleMessage(msg: Record<string, unknown>) {
         configOptions: buildConfigOptions(),
       },
     });
+    if (mode === "slash_commands") {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "agy-acp-sess-1",
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [
+              { name: "goal", description: "Run until the goal is finished." },
+              { name: "usage", description: "Show session token usage and quota." },
+              { name: "custom-probe", description: "Dynamic command advertised at runtime." },
+              { name: "compact", description: "Compact conversation" },
+              { name: "swarm", description: "Run a swarm" },
+              { name: "schedule", description: "Schedule a timer" },
+            ],
+          },
+        },
+      });
+    }
     return;
   }
 
@@ -342,6 +391,7 @@ async function handleMessage(msg: Record<string, unknown>) {
       event: "session/prompt",
       sessionId: sid,
       promptBytes: Buffer.byteLength(promptText, "utf8"),
+      promptText: mode === "slash_commands" ? promptText : undefined,
       imageBlockCount: imageBlocks.length,
       hasTailSentinel: promptText.includes("END_OF_HUGE_PROMPT_SENTINEL"),
       mode: currentMode,
@@ -1407,4 +1457,89 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       await executor.shutdownAll();
     }
   }, 25_000);
+
+  test("collects ACP available_commands_update into HarnessCatalog and preserves leading native slash commands", async () => {
+    const repo = makeTempGitRepo();
+    initProject(repo, { name: "agy-slash-commands-test" });
+
+    const binDir = makeTempDir("mgs-agy-slash-bin-");
+    const mockBin = path.join(binDir, "agy");
+    const traceFile = path.join(binDir, "trace.jsonl");
+    writeMockAgyBinary(mockBin, traceFile);
+    process.env.MOCK_AGY_MODE = "slash_commands";
+
+    const hubUpdates: string[] = [];
+    const executor = new HubExecutor({
+      initialHarnesses: [makeAgyHarness(mockBin)],
+      onBroadcast: (ev) => {
+        if (ev.type === "hub.updated") hubUpdates.push(String(ev.reason ?? ""));
+      },
+    });
+
+    try {
+      const task = await createTask(repo, { title: "AGY native slash passthrough" });
+      await createTaskWorktree(repo, task.id);
+      const wtPath = getTask(repo, task.id).state.worktree.path!;
+
+      // Turn 1 (session/new): native /goal sends MGS context via _meta.antigravity.systemPrompt.append
+      // and sends clean "/goal 完成重构" in session/prompt.
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/goal 完成重构",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      await waitForIdle(executor, repo, task.id);
+
+      // HarnessCatalog should have adopted live ACP commands with Tier-B filtering (no swarm/schedule/compact).
+      const agyAfterTurn1 = executor.getHarnessesSnapshot().find((h) => h.id === "agy");
+      expect(agyAfterTurn1?.slashCommands?.map((c) => c.name)).toEqual(["goal", "usage", "custom-probe"]);
+      expect(hubUpdates).toContain("harnesses");
+
+      // Introduce an external worktree modification so the resumed turn carries a delta contextPrefix.
+      fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 2;\n", "utf8");
+
+      // Turn 2 (resumed): zero-arg /usage must remain pure "/usage" even with external code delta.
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/usage",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      await waitForIdle(executor, repo, task.id);
+
+      // Modify file again for Turn 3.
+      fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 3;\n", "utf8");
+
+      // Turn 3 (resumed): parameterized runtime command /custom-probe keeps leading slash and appends delta after it.
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/custom-probe check status",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      await waitForIdle(executor, repo, task.id);
+
+      // Turn 4: Tier-B blocked /swarm is NOT treated as native passthrough when context prefix exists.
+      fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 4;\n", "utf8");
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/swarm split task",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon" },
+      });
+      await waitForIdle(executor, repo, task.id);
+
+      const trace = readTraceRecords(traceFile);
+      const sessionNew = trace.find((e) => e.event === "session/new");
+      const appendPrompt = (
+        (sessionNew?.meta as Record<string, unknown> | undefined)?.antigravity as Record<string, unknown> | undefined
+      )?.systemPrompt as Record<string, unknown> | undefined;
+      expect(typeof appendPrompt?.append).toBe("string");
+      expect(String(appendPrompt?.append)).toContain("You are working inside Mangosteen");
+
+      const prompts = trace.filter((e) => e.event === "session/prompt").map((e) => String(e.promptText ?? ""));
+      expect(prompts).toHaveLength(4);
+      expect(prompts[0]).toBe("/goal 完成重构");
+      expect(prompts[1]).toBe("/usage");
+      expect(prompts[2]?.startsWith("/custom-probe check status\n\n")).toBe(true);
+      expect(prompts[2]).toContain("[Workspace Modified Externally]");
+      expect(prompts[3]?.startsWith("[Workspace Modified Externally]")).toBe(true);
+      expect(prompts[3]).toContain("### User Message\n/swarm split task");
+    } finally {
+      await executor.shutdownAll();
+    }
+  }, 20_000);
 });

@@ -42,7 +42,14 @@ import { mapAcpAttachOptions } from "../drivers/acp_driver.ts";
 import { isProtocolOnlyHarness } from "../drivers/acp_profiles.ts";
 import { mapCodexAttachOptions } from "../drivers/codex_driver.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
-import type { DriverAttachOptions, DriverInputAttachment, HarnessRunDriver, RunDriverSession, RunPermissionPolicy } from "../drivers/types.ts";
+import type {
+  DriverAttachOptions,
+  DriverInputAttachment,
+  HarnessRunDriver,
+  NativeSlashPromptPayload,
+  RunDriverSession,
+  RunPermissionPolicy,
+} from "../drivers/types.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { buildSanitizedChildEnv } from "../env_sanitizer.ts";
 import { buildHarnessCommand, buildHarnessIsolationEnv } from "../harness_cmd.ts";
@@ -56,7 +63,7 @@ import {
   wrapSpawnWithResourceLimits,
 } from "../sandbox_guard.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
-import type { HarnessInfo } from "../types.ts";
+import type { HarnessInfo, HarnessSlashCommand } from "../types.ts";
 import { AgentVerifiedCheckTracker } from "./check_reuse.ts";
 import {
   computeSandboxSignature,
@@ -94,6 +101,8 @@ export interface LaunchRunInput {
   harnesses: HarnessInfo[];
   prompt: string;
   fallbackFreshPrompt?: string | (() => string);
+  nativeSlashPrompt?: NativeSlashPromptPayload;
+  fallbackNativeSlashPrompt?: () => NativeSlashPromptPayload;
   inputAttachments?: DriverInputAttachment[];
   fallbackInputAttachments?: DriverInputAttachment[];
   extraDirs?: string[];
@@ -167,6 +176,7 @@ export class RunSupervisor {
       driverRegistry: RunDriverRegistry;
       elicitationBroker: ElicitationBroker;
       emit: ExecutorEventEmitter;
+      onAvailableCommands?: (harness: HarnessId, commands: HarnessSlashCommand[]) => void;
       workerPoolOptions?: ProtocolWorkerPoolOptions;
     },
   ) {
@@ -1146,6 +1156,8 @@ export class RunSupervisor {
         prompt: input.prompt,
         ...(spawnSpec.stdinPrompt !== undefined ? { stdinPrompt: spawnSpec.stdinPrompt } : {}),
         ...(input.fallbackFreshPrompt ? { fallbackFreshPrompt: input.fallbackFreshPrompt } : {}),
+        ...(input.nativeSlashPrompt ? { nativeSlashPrompt: input.nativeSlashPrompt } : {}),
+        ...(input.fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt: input.fallbackNativeSlashPrompt } : {}),
         ...(input.inputAttachments && input.inputAttachments.length > 0
           ? { inputAttachments: input.inputAttachments }
           : {}),
@@ -1217,6 +1229,13 @@ export class RunSupervisor {
           if (upd.model) handle.effectiveModel = upd.model;
           if (upd.fallback) handle.modelFallback = true;
         },
+        ...(this.deps.onAvailableCommands
+          ? {
+              onAvailableCommands: (commands: HarnessSlashCommand[]) => {
+                this.deps.onAvailableCommands?.(input.target.harness, commands);
+              },
+            }
+          : {}),
         onDelta: (kind, text) => {
           lastActivityAt = Date.now();
           if (kind === "thinking" && text) {

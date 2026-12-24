@@ -1253,4 +1253,112 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await browser.close();
     }
   }, 60_000);
+
+  runTest("updates Composer slash command menu dynamically when switching between Codex and AGY", async () => {
+    const repoRoot = makeTempGitRepo();
+    initProject(repoRoot, { name: "SlashMenuHarnessDemo" });
+
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        {
+          id: "codex",
+          label: "Codex CLI",
+          subscription: "ChatGPT Plus",
+          installed: true,
+          executable: "/usr/bin/codex",
+          models: [{ id: "gpt-5.4", tier: "sota", source: "detected" }],
+          defaultModel: "gpt-5.4",
+          detectedAt: Date.now(),
+        },
+        {
+          id: "agy",
+          label: "Antigravity (agy)",
+          subscription: "Google AI Pro / AGY",
+          installed: true,
+          executable: "/usr/bin/agy",
+          models: [{ id: "gemini-4-neon", tier: "sota", source: "detected" }],
+          defaultModel: "gemini-4-neon",
+          detectedAt: Date.now(),
+          slashCommands: [
+            { name: "goal", description: "持续执行直到目标完成", source: "runtime" },
+            { name: "usage", description: "查看当前会话用量与账号配额", source: "runtime" },
+            { name: "swarm", description: "Should stay filtered by Tier-B", source: "runtime" },
+            { name: "schedule", description: "Should stay filtered by Tier-B", source: "runtime" },
+          ],
+        },
+      ],
+    });
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.waitForSelector('[data-testid="composer-model-btn"]');
+
+      // Default harness is Codex: slash menu shows core commands without AGY-native commands.
+      await page.click('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "/");
+      await page.waitForSelector('[data-testid="composer-slash-menu"]');
+      const codexSlashText = await page.$eval('[data-testid="composer-slash-menu"]', (el) => el.textContent ?? "");
+      expect(codexSlashText).toContain("/plan");
+      expect(codexSlashText).toContain("/compact");
+      expect(codexSlashText).not.toContain("/goal");
+      expect(codexSlashText).not.toContain("/usage");
+
+      // Switch active model to AGY: menu immediately reflects AGY native commands while filtering Tier-B blocked ones.
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-neon"]');
+      await page.click('[data-testid="composer-model-option-agy::gemini-4-neon"]');
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="composer-model-btn"]')?.textContent?.includes("agy/gemini-4-neon"),
+        { timeout: 5_000 },
+      );
+
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="composer-slash-menu"]')?.textContent ?? "").includes("/goal"),
+        { timeout: 5_000 },
+      );
+      const agySlashText = await page.$eval('[data-testid="composer-slash-menu"]', (el) => el.textContent ?? "");
+      expect(agySlashText).toContain("/goal");
+      expect(agySlashText).toContain("/usage");
+      expect(agySlashText).toContain("AGY");
+      expect(agySlashText).not.toContain("/swarm");
+      expect(agySlashText).not.toContain("/schedule");
+
+      // Clicking /goal inserts "/goal " ready for argument entry.
+      await page.evaluate(() => {
+        const opts = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="composer-slash-menu"] button'));
+        const goalBtn = opts.find((b) => b.textContent?.includes("/goal"));
+        goalBtn?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      });
+      const inputVal = await page.$eval('[data-testid="composer-input"]', (el) => (el as HTMLTextAreaElement).value);
+      expect(inputVal).toBe("/goal ");
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
 });

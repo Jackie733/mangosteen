@@ -54,8 +54,9 @@ import {
   type UpstreamBaseDriftReport,
   type WorkspaceSignalSummary,
 } from "./context_brief.ts";
+import { isProtocolOnlyHarness } from "./drivers/acp_profiles.ts";
 import { DEFAULT_RUN_DRIVERS, RunDriverRegistry } from "./drivers/registry.ts";
-import type { DriverInputAttachment } from "./drivers/types.ts";
+import type { DriverInputAttachment, NativeSlashPromptPayload } from "./drivers/types.ts";
 import { ElicitationBroker } from "./elicitation_broker.ts";
 import { snapshotTrustedRunImages } from "./media_ingest.ts";
 import { DeliverySummarizer } from "./executor/delivery_summarizer.ts";
@@ -75,6 +76,7 @@ import {
   type StartRunOptions,
 } from "./executor/types.ts";
 import { HarnessCatalog } from "./harness_catalog.ts";
+import { matchNativeHarnessSlashCommand } from "./harness_slash_commands.ts";
 import { isHarnessDisabled } from "./model_visibility.ts";
 import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
@@ -82,7 +84,6 @@ import {
   buildHealPrompt,
   buildHealPromptWithMetrics,
   buildReviewPromptWithMetrics,
-  buildTurnPrompt,
   buildTurnPromptWithMetrics,
 } from "./prompt.ts";
 import { readHubConfig } from "./registry.ts";
@@ -191,6 +192,9 @@ export class HubExecutor {
       driverRegistry: this.driverRegistry,
       elicitationBroker: this.elicitationBroker,
       emit: (ev) => this.emit(ev),
+      onAvailableCommands: (harness, commands) => {
+        this.harnessCatalog.updateSlashCommands(harness, commands);
+      },
       workerPoolOptions: options.workerPoolOptions,
     });
 
@@ -628,6 +632,8 @@ export class HubExecutor {
     let promptSections: HandoffSectionMetric[] = [];
     let truncatedSections: string[] = [];
     let fallbackFreshPrompt: string | (() => string) | undefined;
+    let nativeSlashPrompt: NativeSlashPromptPayload | undefined;
+    let fallbackNativeSlashPrompt: (() => NativeSlashPromptPayload) | undefined;
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
     let baseBranchHeadBefore: string | null = null;
@@ -820,9 +826,21 @@ export class HubExecutor {
       prompt = builtTurn.prompt;
       promptSections = builtTurn.sections;
       truncatedSections = builtTurn.truncatedSections;
+      const matchedNativeSlash =
+        opts.action === "turn" && isProtocolOnlyHarness(target.harness)
+          ? matchNativeHarnessSlashCommand(opts.userText, targetHarnessInfo?.slashCommands)
+          : null;
+      if (matchedNativeSlash) {
+        nativeSlashPrompt = {
+          command: matchedNativeSlash.command,
+          rawUserText: matchedNativeSlash.rawUserText,
+          contextPrefix: builtTurn.contextPrefix,
+          isNoArgCommand: matchedNativeSlash.isNoArgCommand,
+        };
+      }
       if (canResume) {
-        fallbackFreshPrompt = () =>
-          buildTurnPrompt({
+        const buildFreshTurn = () =>
+          buildTurnPromptWithMetrics({
             projectRoot: base,
             codeRoot,
             task,
@@ -838,6 +856,15 @@ export class HubExecutor {
             checks: projectMeta.checks,
             excludeMessageId: opts.userMessageId,
           });
+        fallbackFreshPrompt = () => buildFreshTurn().prompt;
+        if (matchedNativeSlash) {
+          fallbackNativeSlashPrompt = () => ({
+            command: matchedNativeSlash.command,
+            rawUserText: matchedNativeSlash.rawUserText,
+            contextPrefix: buildFreshTurn().contextPrefix,
+            isNoArgCommand: matchedNativeSlash.isNoArgCommand,
+          });
+        }
       }
     }
 
@@ -944,6 +971,8 @@ export class HubExecutor {
       harnesses,
       prompt,
       fallbackFreshPrompt,
+      ...(nativeSlashPrompt ? { nativeSlashPrompt } : {}),
+      ...(fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt } : {}),
       inputAttachments,
       fallbackInputAttachments,
       extraDirs,

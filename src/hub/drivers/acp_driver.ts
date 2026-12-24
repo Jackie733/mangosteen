@@ -42,7 +42,7 @@ import {
   toSafeCount,
   type PartialTraceEvent,
 } from "../stream_adapters.ts";
-import type { DiscoveredModel } from "../types.ts";
+import type { DiscoveredModel, HarnessSlashCommand } from "../types.ts";
 import { rpcEligible } from "./eligibility.ts";
 import type { AcpHarnessProfile } from "./acp_profiles.ts";
 import type {
@@ -50,6 +50,7 @@ import type {
   DriverCapabilities,
   DriverInputAttachment,
   HarnessRunDriver,
+  NativeSlashPromptPayload,
   RunDriverSession,
   RunExecutionPhase,
   RunPermissionPolicy,
@@ -60,6 +61,8 @@ export interface AcpSessionOptions {
   cwd: string;
   prompt: string;
   fallbackFreshPrompt?: string | (() => string);
+  nativeSlashPrompt?: NativeSlashPromptPayload;
+  fallbackNativeSlashPrompt?: () => NativeSlashPromptPayload;
   inputAttachments?: DriverInputAttachment[];
   fallbackInputAttachments?: DriverInputAttachment[];
   extraDirs?: string[];
@@ -76,6 +79,7 @@ export interface AcpSessionOptions {
   collectSessionTitle?: boolean;
   onSessionTitle?: (title: string) => void;
   onEffectiveModel?: (update: { model?: string; fallback?: boolean }) => void;
+  onAvailableCommands?: (commands: HarnessSlashCommand[]) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
   onTraceEvent?: (event: PartialTraceEvent) => void;
   onContextUsage?: (update: { contextTokens?: number; usage?: RunTokenUsage }) => void;
@@ -818,6 +822,7 @@ export function createAcpClientConnection(
   let supportsAdditionalDirs = false;
   let supportsPromptImage = false;
   let supportsSessionList = false;
+  let supportsSystemPromptAppend = false;
   let lineBuf = "";
   let activeSession: AcpActiveSessionState | null = null;
   let currentTurn: AcpTurnBinding | null = null;
@@ -1288,6 +1293,35 @@ export function createAcpClientConnection(
       return;
     }
 
+    if (kind === "available_commands_update") {
+      if (Array.isArray(update.availableCommands)) {
+        const parsed: HarnessSlashCommand[] = [];
+        for (const raw of update.availableCommands) {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+          const rec = raw as Record<string, unknown>;
+          const name = typeof rec.name === "string" ? rec.name.trim() : "";
+          if (!name) continue;
+          const description = typeof rec.description === "string" ? rec.description.trim() : "";
+          const inputObj =
+            rec.input && typeof rec.input === "object" && !Array.isArray(rec.input)
+              ? (rec.input as Record<string, unknown>)
+              : undefined;
+          const inputHint =
+            typeof inputObj?.hint === "string" && inputObj.hint.trim()
+              ? inputObj.hint.trim()
+              : undefined;
+          parsed.push({
+            name,
+            description,
+            ...(inputHint ? { inputHint } : {}),
+            source: "runtime",
+          });
+        }
+        currentTurn?.options.onAvailableCommands?.(parsed);
+      }
+      return;
+    }
+
     const turn = currentTurn;
     if (!turn) return;
 
@@ -1696,13 +1730,37 @@ export function createAcpClientConnection(
             agentCaps?.promptCapabilities && typeof agentCaps.promptCapabilities === "object"
               ? (agentCaps.promptCapabilities as Record<string, unknown>)
               : undefined;
+          const agentMeta =
+            agentCaps?._meta && typeof agentCaps._meta === "object"
+              ? (agentCaps._meta as Record<string, unknown>)
+              : undefined;
+          const agyMeta =
+            agentMeta?.antigravity && typeof agentMeta.antigravity === "object"
+              ? (agentMeta.antigravity as Record<string, unknown>)
+              : undefined;
+          const sysPromptMeta =
+            agyMeta?.systemPrompt && typeof agyMeta.systemPrompt === "object"
+              ? (agyMeta.systemPrompt as Record<string, unknown>)
+              : undefined;
           supportsAdditionalDirs = Boolean(sessionCaps && "additionalDirectories" in sessionCaps);
           supportsPromptImage = promptCaps?.image === true;
           supportsSessionList = Boolean(sessionCaps && "list" in sessionCaps);
+          supportsSystemPromptAppend = sysPromptMeta?.append === true;
           initialized = true;
         }
 
         const additionalDirectories = supportsAdditionalDirs ? extractExistingDirs(options.extraDirs) : [];
+        let resolvedFallbackNativeSlash: NativeSlashPromptPayload | undefined;
+        const getEffectiveNativeSlash = (): NativeSlashPromptPayload | undefined => {
+          if (actuallyResumed === false && options.fallbackNativeSlashPrompt) {
+            if (!resolvedFallbackNativeSlash) {
+              resolvedFallbackNativeSlash = options.fallbackNativeSlashPrompt();
+            }
+            return resolvedFallbackNativeSlash;
+          }
+          return options.nativeSlashPrompt;
+        };
+        let contextInjectedViaSystemPrompt = false;
 
         // Acquire-Time Session Fencing:
         // - Hot hit ONLY when `resumedSessionId` matches the connection's live `activeSession.sessionId` and `cwd`.
@@ -1751,11 +1809,22 @@ export function createAcpClientConnection(
               actuallyResumed = false;
               options.onWarning?.(`[mangosteen] ⚠️ ${profile.logName} 原生会话已失效，已自动切换为完整交接上下文重建会话\n`);
             }
+            const nativeSlashForNew = getEffectiveNativeSlash();
+            const appendSystemPrompt =
+              supportsSystemPromptAppend && nativeSlashForNew?.contextPrefix.trim()
+                ? nativeSlashForNew.contextPrefix.trim()
+                : undefined;
             sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
               cwd: options.cwd,
               mcpServers: [],
               ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+              ...(appendSystemPrompt
+                ? { _meta: { antigravity: { systemPrompt: { append: appendSystemPrompt } } } }
+                : {}),
             });
+            if (appendSystemPrompt) {
+              contextInjectedViaSystemPrompt = true;
+            }
           }
 
           const resolvedSessionId =
@@ -2007,13 +2076,20 @@ export function createAcpClientConnection(
 
         turn.promptDispatched = true;
         options.onPhase?.("awaiting_first_token");
+        const effectiveNativeSlash = getEffectiveNativeSlash();
         const resolvedFallbackPrompt =
-          actuallyResumed === false && options.fallbackFreshPrompt
+          !effectiveNativeSlash && actuallyResumed === false && options.fallbackFreshPrompt
             ? typeof options.fallbackFreshPrompt === "function"
               ? options.fallbackFreshPrompt()
               : options.fallbackFreshPrompt
             : undefined;
-        let currentPromptText = resolvedFallbackPrompt ?? options.prompt;
+        let currentPromptText = effectiveNativeSlash
+          ? contextInjectedViaSystemPrompt ||
+            !effectiveNativeSlash.contextPrefix.trim() ||
+            effectiveNativeSlash.isNoArgCommand
+            ? effectiveNativeSlash.rawUserText
+            : `${effectiveNativeSlash.rawUserText}\n\n${effectiveNativeSlash.contextPrefix.trim()}`
+          : (resolvedFallbackPrompt ?? options.prompt);
         let currentAttachments: readonly DriverInputAttachment[] | undefined =
           actuallyResumed === false && options.fallbackInputAttachments
             ? options.fallbackInputAttachments
@@ -2442,6 +2518,8 @@ export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOpt
     cwd: options.cwd,
     prompt: options.prompt,
     ...(options.fallbackFreshPrompt ? { fallbackFreshPrompt: options.fallbackFreshPrompt } : {}),
+    ...(options.nativeSlashPrompt ? { nativeSlashPrompt: options.nativeSlashPrompt } : {}),
+    ...(options.fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt: options.fallbackNativeSlashPrompt } : {}),
     ...(options.inputAttachments && options.inputAttachments.length > 0
       ? { inputAttachments: options.inputAttachments }
       : {}),
@@ -2462,6 +2540,7 @@ export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOpt
     ...(options.collectSessionTitle ? { collectSessionTitle: true } : {}),
     ...(options.onSessionTitle ? { onSessionTitle: options.onSessionTitle } : {}),
     ...(options.onEffectiveModel ? { onEffectiveModel: options.onEffectiveModel } : {}),
+    ...(options.onAvailableCommands ? { onAvailableCommands: options.onAvailableCommands } : {}),
     onDelta: options.onDelta,
     onTraceEvent: options.onTraceEvent,
     ...(options.onContextUsage ? { onContextUsage: options.onContextUsage } : {}),

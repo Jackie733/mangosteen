@@ -11,6 +11,7 @@ import {
   tryReadAcpConfigStatus,
 } from "./acp_config.ts";
 import { HARNESS_IDS, type DiscoveredModel, type HarnessId, type HarnessInfo } from "./types.ts";
+import { builtinSlashCommandsForHarness } from "./harness_slash_commands.ts";
 import {
   classifyTier,
   createCapabilityIndex,
@@ -359,6 +360,7 @@ function readLocalHarnesses(
       defaultModel: agyDefaultModel(agyModels),
       detectedAt: now,
       note: PENDING_NOTE,
+      slashCommands: builtinSlashCommandsForHarness("agy"),
     },
   ];
   const customAcp = buildCustomAcpHarness(hubDir, which, now, capIndex);
@@ -435,7 +437,12 @@ export class HarnessDiscovery {
         id, identity, cached,
         run: (signal) => this.probe(id, executable, identity, fallback, capIndex, signal),
       });
-      return cached?.harness ?? fallback;
+      if (cached?.harness) {
+        return cached.harness.slashCommands || !fallback.slashCommands
+          ? cached.harness
+          : { ...cached.harness, slashCommands: fallback.slashCommands };
+      }
+      return fallback;
     });
     return { harnesses: current, probes };
   }
