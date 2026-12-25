@@ -1,5 +1,5 @@
 use axum::{
-    body::Body,
+    body::{Body, BodyDataStream},
     extract::{
         ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
         OriginalUri, State,
@@ -10,20 +10,18 @@ use axum::{
     Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::net::SocketAddr;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
-
-const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+use tokio::sync::{oneshot, RwLock};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message as TungWsMsg},
 };
 use url::Url;
+
+const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_REJECTED_BODY_DRAIN_BYTES: usize = 1024 * 1024;
+const REJECTED_BODY_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct BridgeTarget {
@@ -319,6 +317,33 @@ async fn proxy_websocket(client_ws: WebSocket, target: BridgeTarget, path_and_qu
     }
 }
 
+async fn reject_oversized_body(mut body: BodyDataStream) -> Response {
+    // Finish reading small remainders before replying so the client's final
+    // writes (including chunked framing) don't race the connection closing.
+    let drained = tokio::time::timeout(REJECTED_BODY_DRAIN_TIMEOUT, async {
+        let mut remaining = MAX_REJECTED_BODY_DRAIN_BYTES;
+        while let Some(chunk) = body.next().await {
+            match chunk
+                .ok()
+                .and_then(|bytes| remaining.checked_sub(bytes.len()))
+            {
+                Some(left) => remaining = left,
+                None => return false,
+            }
+        }
+        true
+    })
+    .await;
+
+    let mut response = StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    if !matches!(drained, Ok(true)) {
+        response
+            .headers_mut()
+            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
 async fn http_proxy_handler(
     State(state): State<BridgeState>,
     method: Method,
@@ -385,37 +410,42 @@ async fn http_proxy_handler(
         req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
     }
 
-    let body_limit_exceeded = Arc::new(AtomicBool::new(false));
-    if has_request_body {
-        let exceeded = body_limit_exceeded.clone();
+    let rejected_body = if has_request_body {
+        let (reject, rejected) = oneshot::channel();
         let max_bytes = validated_content_length.unwrap_or(MAX_PROXY_REQUEST_BODY_BYTES);
-        let mut total_bytes: usize = 0;
-        let limited_stream = body.into_data_stream().map(move |chunk_res| match chunk_res {
-            Ok(bytes) => {
-                total_bytes = total_bytes.saturating_add(bytes.len());
-                if total_bytes > max_bytes {
-                    exceeded.store(true, Ordering::SeqCst);
-                    Err(std::io::Error::new(
+        // On overflow, hand the inbound stream back to the handler before
+        // failing the outbound upload. The rejected bytes never reach the Hub.
+        let limited_stream = futures_util::stream::try_unfold(
+            (body.into_data_stream(), max_bytes, reject),
+            |(mut body, remaining, reject)| async move {
+                let Some(chunk) = body.next().await else {
+                    return Ok(None);
+                };
+                let bytes = chunk.map_err(|err| std::io::Error::new(std::io::ErrorKind::Other, err))?;
+                let Some(remaining) = remaining.checked_sub(bytes.len()) else {
+                    let _ = reject.send(body);
+                    return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "request body exceeds limit",
-                    ))
-                } else {
-                    Ok(bytes)
-                }
-            }
-            Err(err) => Err(std::io::Error::new(std::io::ErrorKind::Other, err)),
-        });
-        // Stream request body directly to the upstream Hub with a strict 64 MiB cap
-        // without buffering multi-megabyte uploads in RAM.
+                    ));
+                };
+                Ok(Some((bytes, (body, remaining, reject))))
+            },
+        );
         req_builder = req_builder.body(reqwest::Body::wrap_stream(limited_stream));
+        Some(rejected)
+    } else {
+        None
+    };
+
+    let upstream_res = req_builder.send().await;
+    if let Some(body) = rejected_body.and_then(|mut rejected| rejected.try_recv().ok()) {
+        return reject_oversized_body(body).await;
     }
 
-    let upstream_res = match req_builder.send().await {
+    let upstream_res = match upstream_res {
         Ok(res) => res,
         Err(err) => {
-            if body_limit_exceeded.load(Ordering::SeqCst) {
-                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-            }
             let wants_html = method == Method::GET && !uri.path().starts_with("/api/");
             if wants_html {
                 return (
@@ -617,15 +647,27 @@ mod tests {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream_listener.local_addr().unwrap().port();
 
+        let (report_upload, mut uploads) = tokio::sync::mpsc::unbounded_channel();
         let upstream = Router::new().route(
             "/api/upload",
-            axum::routing::post(|headers: HeaderMap, body: axum::body::Bytes| async move {
-                let cl = headers
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("missing")
-                    .to_string();
-                format!("cl={cl}|len={}", body.len())
+            axum::routing::post(move |headers: HeaderMap, body: Body| {
+                let report_upload = report_upload.clone();
+                async move {
+                    let content_length = headers.get("content-length").and_then(|v| v.to_str().ok());
+                    let mut body = body.into_data_stream();
+                    let mut len = 0;
+                    while let Some(chunk) = body.next().await {
+                        match chunk {
+                            Ok(bytes) => len += bytes.len(),
+                            Err(_) => {
+                                let _ = report_upload.send((len, false));
+                                return StatusCode::BAD_REQUEST.into_response();
+                            }
+                        }
+                    }
+                    let _ = report_upload.send((len, true));
+                    format!("cl={}|len={len}", content_length.unwrap_or("missing")).into_response()
+                }
             }),
         );
 
@@ -652,6 +694,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.text().await.unwrap(), "cl=12|len=12");
+        assert_eq!(uploads.recv().await, Some((12, true)));
 
         // Oversized Content-Length (> 64 MiB) is rejected early with 413 without streaming to upstream.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -673,10 +716,15 @@ mod tests {
             "expected 413 Payload Too Large, got: {resp_text}"
         );
 
-        // Chunked streaming body exceeding 64 MiB (without Content-Length) is aborted with 413.
+        assert!(matches!(
+            uploads.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        // A complete chunked upload can receive 413 even when it is still
+        // writing its final chunk when the bridge stops forwarding.
         let one_mib = axum::body::Bytes::from(vec![b'a'; 1024 * 1024]);
-        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> =
-            (0..65).map(|_| Ok(one_mib.clone())).collect();
+        let chunks = (0..65).map(move |_| Ok::<_, std::io::Error>(one_mib.clone()));
         let chunked_res = client
             .post(format!("{}/api/upload", started.url))
             .header("Origin", &started.url)
@@ -685,5 +733,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chunked_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let (forwarded, completed) = tokio::time::timeout(Duration::from_secs(5), uploads.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(forwarded <= MAX_PROXY_REQUEST_BODY_BYTES);
+        assert!(
+            !completed,
+            "the Hub must not see a completed oversized upload"
+        );
+
+        // A stalled client never sends the terminating chunk. The bridge must
+        // stop waiting for it, send 413 and close even without Connection: close
+        // in the request.
+        let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", started.port))
+            .await
+            .unwrap();
+        let oversized = MAX_PROXY_REQUEST_BODY_BYTES + 1;
+        let req_head = format!(
+            "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nTransfer-Encoding: chunked\r\n\r\n{oversized:x}\r\n",
+            started.port, started.url,
+        );
+        stalled.write_all(req_head.as_bytes()).await.unwrap();
+        let mut bytes = tokio::io::repeat(b'a').take(oversized as u64);
+        tokio::io::copy(&mut bytes, &mut stalled).await.unwrap();
+        stalled.write_all(b"\r\n").await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stalled.read_to_end(&mut response))
+            .await
+            .expect("bridge kept waiting for the stalled upload")
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.starts_with("HTTP/1.1 413 "), "{response}");
     }
 }

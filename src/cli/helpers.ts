@@ -10,7 +10,7 @@ export function printJson(data: unknown): void {
 
 export function helpText(): string {
   return [
-    "Mangosteen v7 — 对话驱动的异步多 Worktree 指挥台",
+    "Mangosteen — 对话驱动的异步多 Worktree 指挥台",
     "",
     "用法：mgs <command> [options]",
     "",
@@ -22,7 +22,7 @@ export function helpText(): string {
     "  mgs status                                               查看 Hub 与系统服务运行状态",
     "  mgs check [--url <origin>] [--root <path>]               验证运行中 Hub 的 HTTP/WS/CLI 健康状态",
     "  mgs serve [--port 4318] [--host 127.0.0.1] [--single]    前台运行 Hub 服务（默认多项目 Hub）",
-    "  mgs init [--name <name>] [--privacy local|tracked]       初始化当前目录为 Mangosteen v7 项目",
+    "  mgs init [--name <name>] [--privacy local|tracked]       初始化当前目录为 Mangosteen 项目",
     "  mgs tasks [--general] [--scope open|closed|all] [--json] 列出当前项目任务或通用会话",
     "  mgs diagnose [--bundle [path]] [--days N] [--task <id>]  输出或导出脱敏离线诊断包（支持 --keep-home）",
     "  mgs service install [--port 4318] [--host 127.0.0.1] [--no-linger]  安装并启动本机常驻用户级服务",

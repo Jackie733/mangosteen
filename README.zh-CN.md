@@ -1,6 +1,6 @@
 [English](README.md) | **简体中文**
 
-# Mangosteen — 本地优先的智能体开发环境 ADE（v7.0）
+# Mangosteen — 本地优先的智能体开发环境 ADE
 
 单机、常驻运行、Agent 无关的**对话驱动异步多 Worktree 指挥台（Conversational Async Worktree Control Plane）**。帮助开发者在一个极简三栏 Web 工作台内，并行统筹**多个本地 Git 项目**与**多份 Coding Agent CLI 算力（Codex、AGY 及自定义 ACP Agent）**。
 
@@ -10,7 +10,7 @@
 
 ---
 
-## 核心特性（v7.0）
+## 核心特性
 
 1. **L1 对话驱动指挥台（零表单异步并行）**
    - 左侧栏一键 `+` 即开新任务并自动分配独立 Git Worktree（`task/<id>`），支持 `.worktreeinclude`、`copyFiles` 与 `setupScript`。
@@ -130,11 +130,10 @@ bun run test               # 完整隔离回归
 | 文档 | 说明 |
 | :--- | :--- |
 | [English README](README.md) | 英文说明与快速上手 |
-| [docs/DESIGN.md](docs/DESIGN.md) | v7 权威产品定位、三栏架构与核心设计规范 |
+| [docs/DESIGN.md](docs/DESIGN.md) | 权威产品定位、三栏架构、核心设计规范与权限边界说明 |
 | [docs/FLOW.md](docs/FLOW.md) | L1 执行闭环、Checks 分层/全局队列与 Worktree 4 级回收 |
-| [docs/DOMAIN_CONTRACT.md](docs/DOMAIN_CONTRACT.md) | Schema v7 磁盘目录结构与核心领域不变量 |
+| [docs/DOMAIN_CONTRACT.md](docs/DOMAIN_CONTRACT.md) | 磁盘目录结构与核心领域不变量 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | macOS/Linux/WSL2 服务托管、局域网访问、升级与恢复指南 |
-| [docs/APPROVAL_BROKER.md](docs/APPROVAL_BROKER.md) | Plan/Review 只读模式的工具层权限边界说明 |
 
 ---
 

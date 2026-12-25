@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../core/fs.ts";
+import { getRuntimeBuildMetadata } from "../core/runtime_binary.ts";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../core/types.ts";
 import { isRecord, isSafeText } from "../core/validate.ts";
 import { probeJsonRpcInitialize } from "./drivers/jsonrpc_process.ts";
@@ -473,7 +474,7 @@ export async function testCustomAcpAgent(
     params: {
       protocolVersion: 1,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-      clientInfo: { name: "mangosteen", version: "0.7" },
+      clientInfo: { name: "mangosteen", version: getRuntimeBuildMetadata().version },
     },
   });
   if (!res.ok) {

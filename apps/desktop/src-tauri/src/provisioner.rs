@@ -334,13 +334,8 @@ pub async fn probe_hub_health(base_url: &str) -> Option<String> {
     let version = body
         .get("version")
         .and_then(|v| v.as_str())
-        .map(str::to_string)
-        .or_else(|| {
-            body.get("schemaVersion")
-                .and_then(|v| v.as_u64())
-                .map(|s| format!("v{s}"))
-        });
-    Some(version.unwrap_or_else(|| "7".to_string()))
+        .map(str::to_string);
+    Some(version.unwrap_or_else(|| "unknown".to_string()))
 }
 
 /// Checks if a Hub is reachable (either `/api/health` 200 OK or `/api/auth/status` 200 OK for LAN-password Hubs).

@@ -23,6 +23,7 @@ import {
   type RunTokenUsage,
 } from "../../core/types.ts";
 import { createReplySegmentTracker } from "../../core/reply_segments.ts";
+import { getRuntimeBuildMetadata } from "../../core/runtime_binary.ts";
 import { sanitizeHarnessSessionTitle, sanitizeOutput } from "../../core/validate.ts";
 import {
   parseCustomAcpModelId,
@@ -1841,7 +1842,7 @@ export function createAcpClientConnection(
           const initResult = await sendRequest<Record<string, unknown>>("initialize", {
             protocolVersion: 1,
             clientCapabilities: options.onElicitationRequest ? { elicitation: { form: {}, url: {} } } : {},
-            clientInfo: { name: "mangosteen", version: "5.0.0" },
+            clientInfo: { name: "mangosteen", version: getRuntimeBuildMetadata().version },
           });
 
           const agentCaps =

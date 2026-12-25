@@ -1,6 +1,6 @@
-# Mangosteen 架构与产品设计规范（v7.0：对话驱动异步多 Worktree 指挥台）
+# Mangosteen 架构与产品设计规范（对话驱动异步多 Worktree 指挥台）
 
-> 状态：当前权威设计基线（v7.0 彻底瘦身版）。数据契约见 [DOMAIN_CONTRACT.md](DOMAIN_CONTRACT.md)，L1 执行与回收流程见 [FLOW.md](FLOW.md)。
+> 状态：当前权威设计基线。数据契约见 [DOMAIN_CONTRACT.md](DOMAIN_CONTRACT.md)，L1 执行与回收流程见 [FLOW.md](FLOW.md)。
 
 ---
 
@@ -19,7 +19,7 @@
 
 ---
 
-## 2. 三栏信息架构（v7 UI）
+## 2. 三栏信息架构
 
 1. **左栏（极简异步任务指挥台）**：`项目分组 → Task 列表`，零表单一键 `+` 开新任务；每行展示状态指示灯、单行标题、多 Worktree 共享修改文件冲突预警图标与 `+add -del` 变更行数；支持「活跃 / 待处理 / 已关闭」轻筛选。
 2. **中栏（居中沉浸文档流 + 3 层极简 Composer）**：
@@ -33,8 +33,27 @@
 
 ## 3. 分层技术架构
 
-- **`src/core/`**：Schema v7 领域模型与原子存储（`task_store.ts`、`task_engine.ts`、`task_worktree.ts`、`task_delivery.ts`、`skills.ts`、`git/`、`github.ts`、`gitee.ts`、`attachments.ts`）。
+- **`src/core/`**：领域模型与原子存储（`task_store.ts`、`task_engine.ts`、`task_worktree.ts`、`task_delivery.ts`、`skills.ts`、`git/`、`github.ts`、`gitee.ts`、`attachments.ts`）。
 - **`src/hub/`**：统一 L1 执行器（`executor.ts`）、上下文简报与常活交接档案（`context_brief.ts`）、精简 Prompt 与 Review 解析（`prompt.ts`）、多 CLI 双向驱动（`drivers/`：`codex app-server`、纯协议 `agy acp` 及自定义 ACP Agent）、自定义 ACP 配置（`acp_config.ts`）、持久化终端管理（`terminal.ts`）、后台 PR Watcher（`pr_watcher.ts`）、离线脱敏诊断打包（`diagnostics.ts`）、`ElicitationBroker`、精准人类介入通知与 Webhook 分发（`notifications.ts`）、`routing.ts`、`discovery/`、`pricing.ts`、`telemetry.ts`、`preview.ts`。
 - **`src/server/`**：HTTP/WS Hub 服务与项目级 Task API（`project_routes.ts`、`task_routes.ts`、`task_delivery_routes.ts`、`run_elicitation_routes.ts`），移除旧 MCP 服务。
 - **`src/cli/`**：精简 `mgs` CLI（`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service`）。
 - **`src/web/`**：React 19 + TanStack Query + Zustand + coss UI (`src/web/components/mangosteen/`)。
+
+---
+
+## 4. 执行权限与沙箱（本地高信任控制面）
+
+Mangosteen 定位为**个人 / 可信内网本地开发机控制面**，不通过脆弱的宿主 OS 沙箱黑魔法（`bwrap` / `sandbox-exec` / `systemd-run`）阉割开发者本机环境，而是充分释放 Agent CLI 与大模型的原生协议能力：
+
+- **默认（本地高信任模式）**：普通对话（`Auto`）、Checks、沙箱预览与内置终端保留完整宿主工具链、认证代理与 MCP 生态；`env_sanitizer.ts` 仅通过最小黑名单剥离 Mangosteen Hub 自身内部控制密钥并补充回环 `NO_PROXY`。Worktree 提供 Git 分支与工作目录隔离。
+- **Plan 模式**：业务源码与 Git 元数据保持只读。Codex 在同线程内通过原生 `collaborationMode: "plan"` + per-turn `readOnly` 沙箱执行（支持与 `Auto` 热切不重启进程），并经由原生 `developerInstructions` 传递角色指令；ACP / AGY 切换至原生 `plan` 模式并通过 `_meta.antigravity.systemPrompt.append` 注入角色指令，同时以引号感知的 `approval_policy` 只读命令策略阻止源码与文件系统写入。Plan 轮产出的结构化 Markdown 方案由 Hub 自动落盘至任务目录 `plan.md`。
+- **代码审查（`/review`）与交付总结**：Codex 使用原生 `readOnly` 沙箱；ACP / AGY 使用只读模式与引号感知只读命令策略，允许安全执行 `rg` / `git diff` / 测试与类型检查命令，同时拒绝重定向写盘、配置注入与破坏性命令。
+
+| 操作 | 本地高信任控制面行为 |
+|---|---|
+| 普通对话（`Auto`） | Full Access；保留宿主工具链与生态；最小黑名单环境变量 |
+| `Plan` | Codex 原生 `collaborationMode: "plan"` + per-turn `readOnly` / ACP 原生 `plan` 模式 + 引号感知只读审批策略；Hub 自动持久化 `plan.md` |
+| `/review` / 交付总结 | Codex 原生 `readOnly` / ACP 只读模式与引号感知只读命令策略 |
+| Checks / Preview | 宿主 `bash -lc` 直接执行；Preview 严格校验目标端口归属当前任务进程组（`-pgid`）且仅在 `running` 态放通，防止本地 SSRF |
+
+> 安全边界提示：Mangosteen 面向单用户或可信团队开发机，本机进程共享同一操作系统用户权限（`~/.mangosteen-hub/` 下凭证文件采用 `0600` 权限且不经环境变量注入子进程）。如需在多租户共享宿主机上运行或自动审查外部不可信仓库，请在容器或独立 VM 内运行 Mangosteen。

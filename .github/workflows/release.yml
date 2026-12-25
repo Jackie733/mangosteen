@@ -3,12 +3,11 @@ name: Hub & CLI Release (Standalone Binaries)
 on:
   push:
     tags:
-      - "v*"
       - "hub-v*"
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Publish draft GitHub Release (automatic on tags)"
+        description: "Publish draft GitHub Release (automatic on hub-v* tags)"
         type: boolean
         default: false
 
@@ -66,7 +65,7 @@ jobs:
     needs: [build-binaries]
     if: |
       always() &&
-      (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/hub-v') || inputs.publish_release == true) &&
+      (startsWith(github.ref, 'refs/tags/hub-v') || inputs.publish_release == true) &&
       needs.build-binaries.result == 'success'
     runs-on: ubuntu-latest
     permissions:

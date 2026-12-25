@@ -267,7 +267,7 @@ bun run build:binary
 curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/install.sh | sh -s -- --hub
 ```
 
-- **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `v*` / `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`，并同步产出 `manifest.json` 与 `install.sh`。
+- **CI 发布产物**：[.github/workflows/release.yml](../.github/workflows/release.yml) 在推送 `hub-v*` tag 或手动 `workflow_dispatch` 时构建 `mgs-linux-x64`、`mgs-linux-arm64`、`mgs-darwin-arm64`，并同步产出 `manifest.json` 与 `install.sh`。
 - **桌面端一键托管**：
   - **macOS / Windows WSL2 单机**：启动页自动探测本机 Hub 与 WSL2 发行版，点击即可自动下载/拉起 `mgs` 并进入工作台。
   - **SSH 远程部署 + 本地加密隧道**：启动页自动读取 `~/.ssh/config` 主机，默认通过 SSH 在远端仅监听 `127.0.0.1:4318` 并由桌面端维护 `ssh -L` 加密隧道，免开放防火墙端口。
@@ -275,4 +275,14 @@ curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/i
 - **UI 内闭环更新与重启**：
   - 「全局设置 → 通用 → 服务版本与更新」展示 Hub 版本（含独立二进制/源码模式）、Desktop 版本，支持检查更新、一键更新并重启 Hub（自动重连刷新）及检查桌面端安装包更新。
   - 「全局设置 → 设备节点」对在线远端节点提供一键「更新」与「重启」按钮（经现有节点出站隧道下发）。
+
+## 10. 产品版本与双轨发布规范
+
+- **产品版本与存储 Schema 解耦**：Hub 与 Desktop 均采用标准语义化版本（`MAJOR.MINOR.PATCH`，自 `1.0.0` 起），仅反映对外产品发布节奏，不跟随内部架构演进或磁盘存储格式编号（`schemaVersion`）跳变。
+- **双轨 Git Tag 约定**：
+  - **Hub / CLI**：推送 `hub-v<version>`（如 `hub-v1.0.0`）触发 [.github/workflows/release.yml](../.github/workflows/release.yml)，构建各平台单文件二进制、`manifest.json` 与 `install.sh` 并创建草稿 Release。
+  - **Desktop 客户端**：推送 `desktop-v<version>`（如 `desktop-v1.0.0`）触发 [.github/workflows/desktop-release.yml](../.github/workflows/desktop-release.yml)，构建 Windows（NSIS/MSI）与 macOS（DMG）安装包并创建草稿 Release。
+- **版本单一事实来源**：
+  - Hub / CLI 运行时与协议握手统一读取根目录 `package.json` 的 `version`（编译二进制时内嵌至 `embedded_web_assets`）。
+  - Desktop 版本需同步更新 `apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json` 与 `apps/desktop/src-tauri/Cargo.lock`。
 

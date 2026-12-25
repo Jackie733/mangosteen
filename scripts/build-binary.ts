@@ -43,7 +43,7 @@ function parseArgs(argv: string[]): BuildCliOptions {
 
 function readPackageVersion(): string {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version?: string };
-  return pkg.version?.trim() || "7.1.0";
+  return pkg.version?.trim() || "1.0.0";
 }
 
 async function buildEmbeddedWebAssets(version: string, commit: string, buildTime: string): Promise<EmbeddedWebAssets> {

@@ -15,6 +15,7 @@ import type {
   RunTokenUsage,
 } from "../core/types.ts";
 import { createReplySegmentTracker } from "../core/reply_segments.ts";
+import { getRuntimeBuildMetadata } from "../core/runtime_binary.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import type { RunApprovalHandler } from "./approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "./elicitation_broker.ts";
@@ -1882,7 +1883,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         if (!initialized) {
           options.onPhase?.("initializing");
           await sendRequest("initialize", {
-            clientInfo: { name: "mangosteen", title: "Mangosteen", version: "5.0.0" },
+            clientInfo: { name: "mangosteen", title: "Mangosteen", version: getRuntimeBuildMetadata().version },
             capabilities: { experimentalApi: true },
           });
           writeJsonLine({ jsonrpc: "2.0", method: "initialized" });
@@ -2377,7 +2378,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           await sendRequest(
             "initialize",
             {
-              clientInfo: { name: "mangosteen", title: "Mangosteen", version: "7.1.0" },
+              clientInfo: { name: "mangosteen", title: "Mangosteen", version: getRuntimeBuildMetadata().version },
               capabilities: { experimentalApi: true },
             },
             remainingMs("initialize"),

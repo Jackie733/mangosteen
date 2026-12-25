@@ -1,6 +1,6 @@
-# 领域模型与存储契约规范（Schema v7）
+# 领域模型与存储契约规范
 
-> 本文定义 Mangosteen v7 的磁盘存储格式、核心领域不变量与统一 API 契约。
+> 本文定义 Mangosteen 的磁盘存储格式、核心领域不变量与统一 API 契约。磁盘文件内部的 `schemaVersion` 字段为底层存储格式校验号，与产品发布版本号解耦。
 
 ---
 
@@ -8,7 +8,7 @@
 
 ### 1.1 仓库内项目存储（`<projectRoot>/.mangosteen/`）
 
-Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/tasks/` 下：
+项目任务统一持久化在 `.mangosteen/tasks/` 下：
 
 ```text
 .mangosteen/
@@ -46,4 +46,4 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/ta
 3. **路径与权限安全**：严禁路径穿越或追踪越界符号链接；`Plan` 模式与 `Review` 模式通过原生只读沙箱 / 原生 `plan` 模式与同步权限策略阻止修改业务源码，`plan.md` 由 Hub 在 Plan 轮完成后自动落盘。
 4. **Worktree 安全保护**：非 `force` 清理绝不静默丢弃含未提交改动或独有提交的 Worktree；合入主干前强制校验主仓无脏改动，遇冲突自动中止。
 5. **跨 Harness 统一指令**：核心指令 `/plan`、`/review`、`/check`、`/compact` 与仓库 `SKILL.md` 均由 Mangosteen 统一解析调度，不依赖单家 CLI 私有斜杠语法。
-6. **无 MCP Server**：Mangosteen v7 已移除旧 `src/mcp/` 与 MCP 边界，统一由 Hub 执行器主动驱动各 Coding Agent CLI。
+6. **无 MCP Server**：Mangosteen 不暴露 MCP Server 边界，统一由 Hub 执行器主动驱动各 Coding Agent CLI。

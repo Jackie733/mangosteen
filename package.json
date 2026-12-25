@@ -1,6 +1,6 @@
 {
   "name": "mangosteen",
-  "version": "7.1.0",
+  "version": "1.0.0",
   "description": "Conversational Async Multi-Worktree Control Plane for AI Coding Agents",
   "type": "module",
   "bin": {

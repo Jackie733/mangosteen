@@ -83,7 +83,7 @@ export async function executeCliCommand(
         outputLanguage,
       });
       if (asJson) printJson({ project });
-      else process.stdout.write(`已初始化 Mangosteen v7 项目：${project.name} (${root})\n`);
+      else process.stdout.write(`已初始化 Mangosteen 项目：${project.name} (${root})\n`);
       return 0;
     }
 

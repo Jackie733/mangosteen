@@ -2,17 +2,17 @@
 
 ## Project Overview
 
-Mangosteen v7 is a single-machine, multi-project **Conversational Async Worktree Control Plane** coordinating coding-agent CLIs (`codex`, `agy`, and custom ACP agents) across isolated Git worktrees. Each task owns a single unified conversation stream and a dedicated worktree; project checks and heterogeneous reviews surface as transparent signals rather than hard blocking gates.
+Mangosteen is a single-machine, multi-project **Conversational Async Worktree Control Plane** coordinating coding-agent CLIs (`codex`, `agy`, and custom ACP agents) across isolated Git worktrees. Each task owns a single unified conversation stream and a dedicated worktree; project checks and heterogeneous reviews surface as transparent signals rather than hard blocking gates.
 
 ## Architecture & Data Flow
 
-- **Project state lives on disk (Schema v7).** Each repo owns `.mangosteen/project.json` (checks, worktree, and remote repo config) and `.mangosteen/tasks/task-*/` (`task.json`, optional `plan.md`, `handoff.md`, `attachments/`, `checks/`, and `runs/`). `~/.mangosteen-hub/` holds the cross-project registry, worktrees, and telemetry.
+- **Project state lives on disk.** Each repo owns `.mangosteen/project.json` (checks, worktree, and remote repo config) and `.mangosteen/tasks/task-*/` (`task.json`, optional `plan.md`, `handoff.md`, `attachments/`, `checks/`, and `runs/`). `~/.mangosteen-hub/` holds the cross-project registry, worktrees, and telemetry. (Internal storage files carry an integer `schemaVersion` for on-disk compatibility, decoupled from product release versions.)
 - **All transports share the domain engine.** CLI and HTTP handlers call `src/core/engine.ts` (`task_store.ts`, `task_engine.ts`, `task_worktree.ts`, `task_delivery.ts`, `skills.ts`). Keep state transitions, worktree lifecycle rules, and delivery safety checks in `src/core/`, not in routes or React components.
 - **Browser sync.** Mutations call the project API handler, core validates and persists under a project lock, and the server broadcasts WebSocket updates. The browser invalidates TanStack Query caches and refetches; live streaming deltas/traces update `streamStore` directly with timestamp guards.
 
 ## Key Directories
 
-- `src/core/`: v7 task contracts, atomic storage, Git/Worktree 4-level lifecycle, transparent checks/delivery, and portable `SKILL.md` discovery.
+- `src/core/`: task contracts, atomic storage, Git/Worktree 4-level lifecycle, transparent checks/delivery, and portable `SKILL.md` discovery.
 - `src/hub/`: unified L1 `HubExecutor`, prompt builder (`prompt.ts`), multi-CLI drivers (`drivers/`, `codex_app_server.ts`), `ApprovalBroker` / `ElicitationBroker`, routing, discovery, pricing, telemetry, and sandbox preview manager.
 - `src/cli/`, `src/server/`: lean `mgs` CLI (`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service`) and HTTP/WebSocket Hub server.
 - `src/web/`: React 19 client (`components/mangosteen/`, `queries.ts`, `stores/`). `queries.ts` owns server state; `stores/` holds UI, per-task draft, and live stream state.
@@ -43,8 +43,8 @@ There is no standalone build or lint script. The server bundles the browser entr
 ## Important Files
 
 - `src/cli/index.ts`: `mgs` entry. `src/server/index.ts`: server composition and web bundling. `src/web/app.tsx`: React entry.
-- `src/core/types.ts`, `src/core/validate.ts`, `src/core/task_store.ts`, `src/core/task_engine.ts`: check these together when changing persisted v7 shapes.
-- `docs/DESIGN.md`, `docs/FLOW.md`, `docs/DOMAIN_CONTRACT.md`: authoritative v7 architecture and workflow specifications.
+- `src/core/types.ts`, `src/core/validate.ts`, `src/core/task_store.ts`, `src/core/task_engine.ts`: check these together when changing persisted task/project shapes.
+- `docs/DESIGN.md`, `docs/FLOW.md`, `docs/DOMAIN_CONTRACT.md`: authoritative architecture and workflow specifications.
 
 ## Testing & QA
 

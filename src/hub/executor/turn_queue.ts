@@ -230,7 +230,7 @@ export class TurnDispatcher {
   }
 
   /**
-   * Single unified turn dispatch entry point for the v7 Composer:
+   * Single unified turn dispatch entry point for the Composer:
    * handles /check, /compact, /review, /plan, Steer, Queue, and normal conversational execution.
    */
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {

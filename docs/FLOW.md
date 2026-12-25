@@ -1,6 +1,6 @@
-# Mangosteen v7 核心执行与 Worktree 生命周期规范
+# Mangosteen 核心执行与 Worktree 生命周期规范
 
-> 状态：v7.0 实施基线。核心范式：**L1 对话驱动 + 异步后台闭环 + 透明 Checks 信号 + Worktree 4 级安全回收**。
+> 状态：当前实施基线。核心范式：**L1 对话驱动 + 异步后台闭环 + 透明 Checks 信号 + Worktree 4 级安全回收**。
 
 ---
 

@@ -1,6 +1,6 @@
 [package]
 name = "mangosteen-desktop"
-version = "0.3.0"
+version = "1.0.0"
 description = "Mangosteen Frameless Native Desktop ADE"
 authors = ["Mangosteen"]
 edition = "2021"

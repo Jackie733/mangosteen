@@ -15,7 +15,7 @@ export {
 } from "./project_api/shared.ts";
 
 /**
- * Unified v7 project-scoped API handler shared by single-project and multi-project Hub modes.
+ * Unified project-scoped API handler shared by single-project and multi-project Hub modes.
  */
 export function createProjectApiHandler(deps: ProjectApiDeps) {
   const ctx = createProjectApiContext(deps);

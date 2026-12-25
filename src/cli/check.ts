@@ -119,8 +119,8 @@ export async function runDeploymentCheck(options: {
     }
   }
 
-  if (!options.silent) console.log(`Checking Mangosteen v7 Hub at ${base}...`);
-  await check("HTTP /api/health (v7)", async () => {
+  if (!options.silent) console.log(`Checking Mangosteen Hub at ${base}...`);
+  await check("HTTP /api/health", async () => {
     const body: unknown = JSON.parse(await fetchText(base, "/api/health", ["application/json"]));
     if (!isRecord(body) || body.ok !== true || body.hubMode !== true || body.schemaVersion !== 7 || typeof body.serverPid !== "number" || body.serverPid <= 0) {
       throw new Error("Expected ok=true, hubMode=true, schemaVersion=7, and a positive integer serverPid.");

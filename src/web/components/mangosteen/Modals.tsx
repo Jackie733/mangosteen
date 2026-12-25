@@ -372,7 +372,7 @@ export function ProjectSettingsModal() {
       await queryClient.invalidateQueries({ queryKey: qk.project(targetProjectId) });
       await queryClient.invalidateQueries({ queryKey: qk.hub });
       await refetchProject();
-      showToast(`已初始化 v7 项目：${displayName}`, "success");
+      showToast(`已初始化项目：${displayName}`, "success");
     } catch (err) {
       showToast(err instanceof Error ? err.message : "初始化失败", "error");
     } finally {

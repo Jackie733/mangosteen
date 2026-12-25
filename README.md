@@ -1,6 +1,6 @@
 **English** | [简体中文](README.zh-CN.md)
 
-# Mangosteen — Local-First Agentic Development Environment (v7.0)
+# Mangosteen — Local-First Agentic Development Environment
 
 A single-machine, resident, agent-agnostic **Conversational Async Worktree Control Plane (ADE)** for coordinating multiple local Git repositories and multiple Coding Agent CLIs (`codex`, `agy`, and custom ACP agents) from one clean three-column web workspace.
 
@@ -10,7 +10,7 @@ Repository: [Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
 
 ---
 
-## Core Capabilities (v7.0)
+## Core Capabilities
 
 1. **Conversational L1 Control Plane (Zero-Form Task Orchestration)**
    - One-click `+` spawns a Task with a dedicated Git Worktree (`task/<id>`), supporting `.worktreeinclude`, `copyFiles`, and `setupScript`.
@@ -105,11 +105,10 @@ bun run test               # full isolated regression
 | Document | Purpose |
 | :--- | :--- |
 | [简体中文 README](README.zh-CN.md) | Chinese overview and quick start |
-| [docs/DESIGN.md](docs/DESIGN.md) | Authoritative v7 architecture, UI layout, and design principles |
+| [docs/DESIGN.md](docs/DESIGN.md) | Authoritative architecture, UI layout, design principles, and permission boundaries |
 | [docs/FLOW.md](docs/FLOW.md) | L1 execution loop, Check layering/queue, and 4-level Worktree lifecycle |
-| [docs/DOMAIN_CONTRACT.md](docs/DOMAIN_CONTRACT.md) | Schema v7 disk layout, invariants, and storage contracts |
+| [docs/DOMAIN_CONTRACT.md](docs/DOMAIN_CONTRACT.md) | On-disk layout, invariants, and storage contracts |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | macOS/Linux/WSL2 user services, LAN auth, upgrades, and recovery |
-| [docs/APPROVAL_BROKER.md](docs/APPROVAL_BROKER.md) | Tool-layer permission boundary for Plan/Review read-only safety |
 
 ---
 
