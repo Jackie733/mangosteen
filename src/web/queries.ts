@@ -1,4 +1,4 @@
-import { QueryClient, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, QueryClient, useQuery } from "@tanstack/react-query";
 import { api, type HubAttentionResponse, type HubStateResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
 import { ApiError } from "./api_error.ts";
 import {
@@ -18,6 +18,7 @@ import {
   type RunTraceEvent,
   type TaskDetail,
   type TaskDiffStats,
+  type TaskInteractionMode,
   type TaskSummary,
 } from "../core/types.ts";
 
@@ -47,6 +48,15 @@ export const qk = {
     ["scratchFilePreview", projectId ?? "__local__", taskId ?? "__none__", relPath ?? ""] as const,
   repoFile: (projectId: string | null, taskId: string | null, relPath: string | null) =>
     ["repoFile", projectId ?? "__local__", taskId ?? "__none__", relPath ?? ""] as const,
+  taskContextPreview: (
+    projectId: string | null,
+    taskId: string | null,
+    revision: number,
+    targetKey: string,
+    mode: TaskInteractionMode,
+  ) => ["taskContextPreview", projectId ?? "__local__", taskId ?? "__none__", revision, targetKey, mode] as const,
+  runContext: (projectId: string | null, taskId: string | null, runId: string | null) =>
+    ["runContext", projectId ?? "__local__", taskId ?? "__none__", runId ?? ""] as const,
   worktreeOverlaps: (projectId: string | null) => ["worktreeOverlaps", projectId ?? "__local__"] as const,
 };
 
@@ -451,6 +461,47 @@ export function useTaskFilesQuery(projectId: string | null, taskId: string | nul
     enabled: enabled && Boolean(taskId),
     staleTime: 5_000,
     queryFn: () => api.searchTaskFiles(taskId!, q, projectId),
+  });
+}
+
+export function useTaskContextPreviewQuery(
+  projectId: string | null,
+  taskId: string | null,
+  revision: number,
+  targetKey: string,
+  mode: TaskInteractionMode,
+  enabled: boolean,
+) {
+  const [harness, ...modelParts] = targetKey.split("::");
+  const model = modelParts.join("::");
+  return useQuery({
+    queryKey: qk.taskContextPreview(projectId, taskId, revision, targetKey, mode),
+    enabled: enabled && Boolean(taskId),
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
+    queryFn: () =>
+      api.getTaskContextPreview(
+        taskId!,
+        {
+          ...(harness && model ? { harness, model } : {}),
+          mode,
+        },
+        projectId,
+      ),
+  });
+}
+
+export function useRunContextQuery(
+  projectId: string | null,
+  taskId: string | null,
+  runId: string | null,
+  enabled: boolean,
+) {
+  return useQuery({
+    queryKey: qk.runContext(projectId, taskId, runId),
+    enabled: enabled && Boolean(taskId) && Boolean(runId),
+    staleTime: 5 * 60_000,
+    queryFn: () => api.getRunContext(taskId!, runId!, projectId),
   });
 }
 

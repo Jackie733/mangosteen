@@ -6,7 +6,6 @@ import {
   FolderGit2,
   FolderPlus,
   Globe,
-  Layers,
   MessageCircle,
   Monitor,
   Moon,
@@ -60,8 +59,6 @@ export function GlobalSettingsModal() {
   const setTheme = useUiStore((s) => s.setTheme);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setDesktopNotifications = useUiStore((s) => s.setDesktopNotifications);
-  const showContextInspector = useUiStore((s) => s.showContextInspector);
-  const setShowContextInspector = useUiStore((s) => s.setShowContextInspector);
   const { isDesktop, info: desktopInfo } = useDesktopRuntimeInfo();
   const showToast = useUiStore((s) => s.showToast);
 
@@ -541,23 +538,6 @@ export function GlobalSettingsModal() {
               id="global-desktop-notif"
               checked={desktopNotifications}
               onCheckedChange={(v) => void handleToggleDesktopNotifications(Boolean(v))}
-              className="shrink-0"
-            />
-          </section>
-
-          {/* Context Debug Inspector */}
-          <section className="flex items-center justify-between gap-4 py-3">
-            <div className="flex min-w-0 items-center gap-2">
-              <Layers aria-hidden="true" className="size-3.5 text-muted-foreground" />
-              <Label htmlFor="global-debug-context" className="cursor-pointer font-medium text-foreground text-sm">
-                显示上下文调试面板（Context Tab）
-              </Label>
-            </div>
-            <Switch
-              id="global-debug-context"
-              data-testid="global-debug-context-toggle"
-              checked={showContextInspector}
-              onCheckedChange={(v) => setShowContextInspector(Boolean(v))}
               className="shrink-0"
             />
           </section>

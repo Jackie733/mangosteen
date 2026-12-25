@@ -186,7 +186,6 @@ export function RightPanel({
 }) {
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const rightTab = useUiStore((s) => s.rightTab);
-  const showContextInspector = useUiStore((s) => s.showContextInspector);
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
@@ -267,15 +266,14 @@ export function RightPanel({
         ? "files"
         : rightTab === "runs"
           ? "runs"
-          : rightTab === "context" && showContextInspector
+          : rightTab === "context"
             ? "context"
             : hasPlan || editingPlan
               ? "plan"
               : "files"
     : rightTab === "files" ||
         (rightTab === "file" && !repoFileTarget) ||
-        (rightTab === "plan" && !hasPlan && !editingPlan) ||
-        (rightTab === "context" && !showContextInspector)
+        (rightTab === "plan" && !hasPlan && !editingPlan)
       ? "diff"
       : rightTab;
   const diffStats = diffData?.diffStats ?? detail.diffStats;
@@ -301,19 +299,19 @@ export function RightPanel({
           ? "partial"
           : "passed";
   const checksTabTitle = !latestChecks
-    ? "Checks"
+    ? "检查"
     : !latestChecks.allPassed
       ? detail.checksStale
-        ? "Checks · 存在失败项（已过期）"
-        : "Checks · 存在失败项"
+        ? "检查 · 存在失败项（已过期）"
+        : "检查 · 存在失败项"
       : detail.checksStale
-        ? "Checks · 已过期"
+        ? "检查 · 已过期"
         : checksPartial
-          ? `Checks · 已验证 ${checksVerifiedCount}/${checksApplicableCount}`
-          : "Checks · 已通过";
+          ? `检查 · 已验证 ${checksVerifiedCount}/${checksApplicableCount}`
+          : "检查 · 已通过";
   const diffTabTitle = hasDiff
-    ? `Diff（${diffStats.filesChanged} 个文件，+${diffStats.additions}${diffStats.deletions > 0 ? ` -${diffStats.deletions}` : ""}）`
-    : "Diff";
+    ? `变更（${diffStats.filesChanged} 个文件，+${diffStats.additions}${diffStats.deletions > 0 ? ` -${diffStats.deletions}` : ""}）`
+    : "变更";
   const isClosed = state.status === "closed";
   const canDeliver = !isClosed && Boolean(state.worktree.path);
   const pr = state.delivery?.pr;
@@ -454,7 +452,7 @@ export function RightPanel({
                     className="h-9 px-2 text-xs data-active:text-foreground"
                   >
                     <FileDiff aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                    <span>Diff</span>
+                    <span>变更</span>
                     {hasChanges && (
                       <span
                         data-testid="right-tab-diff-count"
@@ -491,7 +489,7 @@ export function RightPanel({
                     ) : (
                       <CheckCircle2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
                     )}
-                    <span>Checks</span>
+                    <span>检查</span>
                   </TabsTab>
                 </>
               )}
@@ -502,7 +500,7 @@ export function RightPanel({
                   className="h-9 px-2 text-xs data-active:text-foreground"
                 >
                   <FileText aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                  <span>Plan</span>
+                  <span>方案</span>
                 </TabsTab>
               )}
               {isGeneral && (
@@ -523,16 +521,14 @@ export function RightPanel({
                   )}
                 </TabsTab>
               )}
-              {showContextInspector && (
-                <TabsTab
-                  value="context"
-                  data-testid="right-tab-context"
-                  className="h-9 px-2 text-xs data-active:text-foreground"
-                >
-                  <Layers aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                  <span>Context</span>
-                </TabsTab>
-              )}
+              <TabsTab
+                value="context"
+                data-testid="right-tab-context"
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                <Layers aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                <span>上下文</span>
+              </TabsTab>
               {!isGeneral && (
                 <TabsTab
                   value="terminal"
@@ -549,7 +545,7 @@ export function RightPanel({
                 className="h-9 px-2 text-xs data-active:text-foreground"
               >
                 <Activity aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                <span>Runs</span>
+                <span>运行</span>
               </TabsTab>
             </TabsList>
           </Tabs>
@@ -1009,12 +1005,13 @@ export function RightPanel({
             />
           )}
 
-          {effectiveTab === "context" && (
+          {rightPanelOpen && effectiveTab === "context" && (
             <ContextTab
               key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
               projectId={activeProjectId}
               taskId={selectedTaskId}
               state={state}
+              isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
               harnesses={harnesses}
               modelVisibility={modelVisibility}
               draftTarget={currentDraft.runnerOverride}

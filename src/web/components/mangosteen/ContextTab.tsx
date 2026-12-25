@@ -4,16 +4,15 @@ import type {
   AgentRunRecord,
   HandoffSectionMetric,
   ModelTarget,
-  RunContextSnapshot,
   RunHandoffMode,
   TaskInteractionMode,
   TaskState,
 } from "../../../core/types.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
-import { api, type TaskContextPreview } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { computeLatestContextUsage, formatCompactTokens } from "../../lib/runUsage.ts";
+import { useRunContextQuery, useTaskContextPreviewQuery } from "../../queries.ts";
 import { cn } from "../../lib/utils.ts";
 import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
@@ -43,6 +42,7 @@ export function ContextTab({
   projectId,
   taskId,
   state,
+  isRunning = false,
   harnesses,
   modelVisibility,
   draftTarget,
@@ -50,6 +50,7 @@ export function ContextTab({
   projectId: string | null;
   taskId: string;
   state: TaskState;
+  isRunning?: boolean;
   harnesses: HarnessInfo[];
   modelVisibility?: HubModelVisibilityConfig;
   draftTarget?: ModelTarget | null;
@@ -63,18 +64,15 @@ export function ContextTab({
   const [selectedTargetKey, setSelectedTargetKey] = useState<string>(
     `${defaultTarget.harness}::${defaultTarget.model}`,
   );
-  const [preview, setPreview] = useState<TaskContextPreview | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const [refreshNonce, setRefreshNonce] = useState(0);
+  // Freeze the preview revision while a run is actively streaming so intermediate
+  // state.revision bumps do not trigger repeated server-side prompt recomputations.
+  const [effectiveRevision, setEffectiveRevision] = useState(state.revision);
 
   const historyRuns = useMemo(
     () => [...state.runs].filter((r) => r.action !== "summarize").reverse(),
     [state.runs],
   );
   const [selectedRunId, setSelectedRunId] = useState<string>(historyRuns[0]?.id ?? "");
-  const [runContext, setRunContext] = useState<RunContextSnapshot | null>(null);
-  const [runContextLoading, setRunContextLoading] = useState(false);
   const [copiedBlock, setCopiedBlock] = useState<"prompt" | "handoff" | null>(null);
   const [promptOpen, setPromptOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
@@ -83,6 +81,16 @@ export function ContextTab({
     setSelectedTargetKey(`${defaultTarget.harness}::${defaultTarget.model}`);
     setPreviewMode(state.mode);
   }, [taskId, defaultTarget.harness, defaultTarget.model, state.mode]);
+
+  useEffect(() => {
+    setEffectiveRevision(state.revision);
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!isRunning) {
+      setEffectiveRevision(state.revision);
+    }
+  }, [isRunning, state.revision]);
 
   useEffect(() => {
     if (!selectedRunId || !historyRuns.some((r) => r.id === selectedRunId)) {
@@ -95,58 +103,39 @@ export function ContextTab({
     [state.runs, state.messages],
   );
 
-  useEffect(() => {
-    if (viewMode !== "preview") return;
-    let cancelled = false;
-    const [harness, ...modelParts] = selectedTargetKey.split("::");
-    const model = modelParts.join("::");
-    setPreviewLoading(true);
-    setPreviewError(null);
-    void api
-      .getTaskContextPreview(
-        taskId,
-        {
-          ...(harness && model ? { harness, model } : {}),
-          mode: previewMode,
-        },
-        projectId,
-      )
-      .then((res) => {
-        if (!cancelled) setPreview(res.preview);
-      })
-      .catch((err) => {
-        if (!cancelled) setPreviewError(err instanceof Error ? err.message : "加载上下文预览失败");
-      })
-      .finally(() => {
-        if (!cancelled) setPreviewLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [viewMode, taskId, projectId, selectedTargetKey, previewMode, state.revision, refreshNonce]);
+  const previewQuery = useTaskContextPreviewQuery(
+    projectId,
+    taskId,
+    effectiveRevision,
+    selectedTargetKey,
+    previewMode,
+    viewMode === "preview",
+  );
+  const preview = previewQuery.data?.preview ?? null;
+  const previewPending = previewQuery.isPending;
+  const previewFetching = previewQuery.isFetching;
+  const previewError = previewQuery.isError
+    ? previewQuery.error instanceof Error
+      ? previewQuery.error.message
+      : "加载上下文预览失败"
+    : null;
 
-  useEffect(() => {
-    if (viewMode !== "history" || !selectedRunId) {
-      setRunContext(null);
-      return;
+  const runContextQuery = useRunContextQuery(
+    projectId,
+    taskId,
+    selectedRunId || null,
+    viewMode === "history" && Boolean(selectedRunId),
+  );
+  const runContext = runContextQuery.data?.context ?? null;
+  const runContextLoading = runContextQuery.isPending && Boolean(selectedRunId);
+
+  const handleRefreshPreview = () => {
+    if (effectiveRevision !== state.revision) {
+      setEffectiveRevision(state.revision);
+    } else {
+      void previewQuery.refetch();
     }
-    let cancelled = false;
-    setRunContextLoading(true);
-    void api
-      .getRunContext(taskId, selectedRunId, projectId)
-      .then((res) => {
-        if (!cancelled) setRunContext(res.context);
-      })
-      .catch(() => {
-        if (!cancelled) setRunContext(null);
-      })
-      .finally(() => {
-        if (!cancelled) setRunContextLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [viewMode, taskId, projectId, selectedRunId]);
+  };
 
   const copyText = (kind: "prompt" | "handoff", text: string) => {
     void copyTextToClipboard(text).then(() => {
@@ -239,10 +228,10 @@ export function ContextTab({
             variant="ghost"
             aria-label="刷新上下文预览"
             title="刷新上下文预览"
-            disabled={previewLoading}
-            onClick={() => setRefreshNonce((n) => n + 1)}
+            disabled={previewFetching}
+            onClick={handleRefreshPreview}
           >
-            {previewLoading ? (
+            {previewFetching ? (
               <Spinner className="size-3.5" />
             ) : (
               <RefreshCw aria-hidden="true" className="size-3.5" />
@@ -322,7 +311,7 @@ export function ContextTab({
       )}
 
       {/* Loading / Error / Empty / Main Breakdown */}
-      {(viewMode === "preview" && previewLoading) || (viewMode === "history" && runContextLoading) ? (
+      {(viewMode === "preview" && previewPending) || (viewMode === "history" && runContextLoading) ? (
         <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
           <Spinner className="size-4" />
           <span>加载中…</span>

@@ -931,8 +931,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                           }
                         >
                           {isPartial
-                            ? `Checks ${verifiedCount}/${totalApplicable}`
-                            : `Checks${detail.checksStale ? " · 已过期" : ""}`}
+                            ? `检查 ${verifiedCount}/${totalApplicable}`
+                            : `检查${detail.checksStale ? " · 已过期" : ""}`}
                         </span>
                       </Button>
                     );
@@ -965,7 +965,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       onClick={() => openRightPanelTab("plan")}
                     >
                       <FileText aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                      <span>Plan</span>
+                      <span>方案</span>
                     </Button>
                   )}
                 </>

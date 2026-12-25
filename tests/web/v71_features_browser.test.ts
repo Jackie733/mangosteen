@@ -155,17 +155,35 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
       const modelBtnText = await page.$eval('[data-testid="composer-model-btn"]', (el) => el.textContent ?? "");
       expect(modelBtnText).toContain("冷却");
 
-      // 3. Open RightPanel: Context Inspector tab is hidden by default until debug mode is enabled.
-      await page.click('[data-testid="toggle-right-panel-btn"]');
-      expect(await page.$('[data-testid="right-tab-context"]')).toBeNull();
-      await page.evaluate(() => window.localStorage.setItem("mgs:debug:context", "1"));
-      await page.reload({ waitUntil: "domcontentloaded" });
-      await page.waitForSelector('[data-testid="toggle-right-panel-btn"]');
+      // 3. Open RightPanel: 上下文 tab is always visible, defaults to 变更 (zero preview requests until opened), and caches across tab switches.
+      let contextPreviewRequests = 0;
+      const onRequest = (req: { url: () => string }) => {
+        if (req.url().includes("/context/preview")) contextPreviewRequests += 1;
+      };
+      page.on("request", onRequest);
+
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForSelector('[data-testid="right-tab-context"]');
+      expect(await page.$eval('[data-testid="right-tab-diff"]', (el) => el.textContent?.trim())).toContain("变更");
+      expect(await page.$eval('[data-testid="right-tab-checks"]', (el) => el.textContent?.trim())).toBe("检查");
+      expect(await page.$eval('[data-testid="right-tab-context"]', (el) => el.textContent?.trim())).toBe("上下文");
+      expect(await page.$eval('[data-testid="right-tab-terminal"]', (el) => el.textContent?.trim())).toBe("终端");
+      expect(await page.$eval('[data-testid="right-tab-runs"]', (el) => el.textContent?.trim())).toBe("运行");
+      // Opening right panel defaults to Diff tab -> zero /context/preview requests.
+      expect(contextPreviewRequests).toBe(0);
+
       await page.click('[data-testid="right-tab-context"]');
       await page.waitForSelector('[data-testid="context-inspector-tab"]');
       await page.waitForSelector('[data-testid="context-handoff-mode-badge"]');
+      const requestsAfterFirstOpen = contextPreviewRequests;
+      expect(requestsAfterFirstOpen).toBe(1);
+
+      // Switching away and back on the same revision serves from TanStack Query cache without refetching.
+      await page.click('[data-testid="right-tab-diff"]');
+      await page.click('[data-testid="right-tab-context"]');
+      await page.waitForSelector('[data-testid="context-handoff-mode-badge"]');
+      expect(contextPreviewRequests).toBe(requestsAfterFirstOpen);
+      page.off("request", onRequest);
 
       // Default preview targets codex/gpt-5.4 which has a healthy native session -> 原生续聊.
       const sameModelBadge = await page.$eval(
