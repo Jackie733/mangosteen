@@ -12,7 +12,7 @@
 
 ```text
 .mangosteen/
-├── project.json                  # schemaVersion: 7（checks、worktree、github/gitee）
+├── project.json                  # schemaVersion: 7（checks、worktree、github）
 └── tasks/
     ├── index.json                # 轻量任务索引缓存（缺失/损坏时可由各 task.json 自动重建）
     └── task-<id>/

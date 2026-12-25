@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot } from "../../core/fs.ts";
-import type { GiteeApiDeps } from "../../core/gitee.ts";
 import type { GitHubCommandDeps } from "../../core/github.ts";
 import { getRuntimeBuildMetadata } from "../../core/runtime_binary.ts";
 import { HubExecutor } from "../executor.ts";
@@ -24,7 +23,6 @@ export interface StartMangosteenNodeOptions {
   root?: string;
   executor?: HubExecutor;
   githubDeps?: GitHubCommandDeps;
-  giteeDeps?: GiteeApiDeps;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   onStatusChange?: (status: NodeClientStatus, detail?: string) => void;
@@ -174,7 +172,6 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     broadcastUi,
     ensureWatcherFor,
     githubDeps: options.githubDeps,
-    giteeDeps: options.giteeDeps,
   });
 
   let stopRuntime: (() => void) | null = null;
@@ -477,7 +474,6 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
   const prWatcher = new PrWatcher({
     getRoots: getManagedRoots,
     githubDeps: options.githubDeps,
-    giteeDeps: options.giteeDeps,
     isTaskBusy: (root, taskId) => executor.isTaskBusy(root, taskId),
     onTaskUpdated: (root, taskId) => {
       broadcastUi({ type: "task.updated", root, taskId });

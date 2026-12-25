@@ -33,7 +33,7 @@
 
 ## 3. 分层技术架构
 
-- **`src/core/`**：领域模型与原子存储（`task_store.ts`、`task_engine.ts`、`task_worktree.ts`、`task_delivery.ts`、`skills.ts`、`git/`、`github.ts`、`gitee.ts`、`attachments.ts`）。
+- **`src/core/`**：领域模型与原子存储（`task_store.ts`、`task_engine.ts`、`task_worktree.ts`、`task_delivery.ts`、`skills.ts`、`git/`、`github.ts`、`attachments.ts`）。
 - **`src/hub/`**：统一 L1 执行器（`executor.ts`）、上下文简报与常活交接档案（`context_brief.ts`）、精简 Prompt 与 Review 解析（`prompt.ts`）、多 CLI 双向驱动（`drivers/`：`codex app-server`、纯协议 `agy acp` 及自定义 ACP Agent）、自定义 ACP 配置（`acp_config.ts`）、持久化终端管理（`terminal.ts`）、后台 PR Watcher（`pr_watcher.ts`）、离线脱敏诊断打包（`diagnostics.ts`）、`ElicitationBroker`、精准人类介入通知与 Webhook 分发（`notifications.ts`）、`routing.ts`、`discovery/`、`pricing.ts`、`telemetry.ts`、`preview.ts`。
 - **`src/server/`**：HTTP/WS Hub 服务与项目级 Task API（`project_routes.ts`、`task_routes.ts`、`task_delivery_routes.ts`、`run_elicitation_routes.ts`），移除旧 MCP 服务。
 - **`src/cli/`**：精简 `mgs` CLI（`open/start/stop/restart/status/check/serve/init/tasks/diagnose/service`）。

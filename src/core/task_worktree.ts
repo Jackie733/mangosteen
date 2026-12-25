@@ -369,7 +369,6 @@ async function resolveStrictBaseRefForSpawn(
 
   const fallbackBranch =
     projectMeta?.github?.defaultBaseBranch?.trim() ||
-    projectMeta?.gitee?.defaultBaseBranch?.trim() ||
     (await resolveDefaultBaseBranch(base, safeRemote)) ||
     "main";
   const localFallbackRef = `refs/heads/${fallbackBranch}`;
@@ -517,7 +516,6 @@ export async function createTaskWorktree(
       const mountedHead = (await revParseCommit(wtPath, "HEAD")) ?? "";
       const defaultBranch =
         projectMeta?.github?.defaultBaseBranch?.trim() ||
-        projectMeta?.gitee?.defaultBaseBranch?.trim() ||
         (await resolveDefaultBaseBranch(base, safeRemote)) ||
         null;
       const upstreamBaseBranch =
@@ -1179,7 +1177,6 @@ export async function detectWorktreeFileOverlaps(
 
   const defaultBase =
     readProjectMetaOrNull(base)?.github?.defaultBaseBranch?.trim() ||
-    readProjectMetaOrNull(base)?.gitee?.defaultBaseBranch?.trim() ||
     (await resolveDefaultBaseBranch(base)) ||
     "__default__";
 

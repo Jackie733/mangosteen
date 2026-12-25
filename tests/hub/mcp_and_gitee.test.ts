@@ -2,22 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { ProviderSessionCursor, TaskState } from "../../src/core/types.ts";
 import { buildCodexMcpServersConfig } from "../../src/hub/codex_app_server.ts";
 import { formatAcpMcpServers } from "../../src/hub/drivers/acp_driver.ts";
-import { buildSanitizedChildEnv, type EnvSanitizePurpose } from "../../src/hub/env_sanitizer.ts";
 import {
-  clearProjectGiteeToken,
-  projectGiteeTokenPath,
-  readProjectGiteeToken,
-  resolveProjectGiteeDeps,
-  resolveProjectGiteeTokenInfo,
-  writeProjectGiteeToken,
-} from "../../src/hub/gitee_secrets.ts";
-import {
-  buildGiteeEntMcpPreset,
   createGlobalMcpServer,
   createProjectMcpServer,
-  DEFAULT_GITEE_ENT_READONLY_TOOLSETS,
   deleteGlobalMcpServer,
   deleteProjectMcpServer,
   globalMcpConfigPath,
@@ -30,6 +20,7 @@ import {
   upsertGlobalMcpServer,
   upsertProjectMcpServer,
 } from "../../src/hub/mcp_config.ts";
+import { buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 
 const tempDirs: string[] = [];
 
@@ -43,95 +34,6 @@ afterEach(() => {
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
-});
-
-describe("env_sanitizer strips GITEE_ENT_MCP_ACCESS_TOKEN", () => {
-  test("strips GITEE_ENT_MCP_ACCESS_TOKEN for all child subprocess purposes", () => {
-    const purposes: EnvSanitizePurpose[] = ["agent", "check", "preview", "setup", "acp_test", "terminal"];
-    const baseEnv = {
-      PATH: "/usr/bin",
-      GITEE_ENT_MCP_ACCESS_TOKEN: "gitee-top-secret-token",
-      UNRELATED_USER_VAR: "keep-me",
-    };
-    for (const purpose of purposes) {
-      const sanitized = buildSanitizedChildEnv({ purpose, baseEnv });
-      expect(sanitized.GITEE_ENT_MCP_ACCESS_TOKEN).toBeUndefined();
-      expect(sanitized.UNRELATED_USER_VAR).toBe("keep-me");
-    }
-  });
-});
-
-describe("per-project Gitee secrets storage", () => {
-  test("writes 0600 token file inside hubDir and resolves override > project > env > none", () => {
-    const hubDir = makeTempDir("mgs-hub-");
-    const projectRoot = makeTempDir("mgs-proj-");
-
-    // 1. Neither set
-    expect(resolveProjectGiteeTokenInfo(projectRoot, { hubDir, env: {} })).toEqual({
-      token: null,
-      source: "none",
-      projectTokenSet: false,
-      envTokenSet: false,
-    });
-
-    // 2. Env only
-    expect(
-      resolveProjectGiteeTokenInfo(projectRoot, {
-        hubDir,
-        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
-      }),
-    ).toEqual({
-      token: "env-token-123",
-      source: "env",
-      projectTokenSet: false,
-      envTokenSet: true,
-    });
-
-    // 3. Project token overrides env
-    writeProjectGiteeToken(projectRoot, "proj-token-abc", hubDir);
-    const filePath = projectGiteeTokenPath(projectRoot, hubDir);
-    expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
-    expect(readProjectGiteeToken(projectRoot, hubDir)).toBe("proj-token-abc");
-    expect(
-      resolveProjectGiteeTokenInfo(projectRoot, {
-        hubDir,
-        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
-      }),
-    ).toEqual({
-      token: "proj-token-abc",
-      source: "project",
-      projectTokenSet: true,
-      envTokenSet: true,
-    });
-
-    // 4. Explicit override wins
-    expect(
-      resolveProjectGiteeTokenInfo(projectRoot, {
-        hubDir,
-        overrideToken: "explicit-override",
-        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
-      }),
-    ).toEqual({
-      token: "explicit-override",
-      source: "override",
-      projectTokenSet: true,
-      envTokenSet: true,
-    });
-
-    // 5. resolveProjectGiteeDeps respects explicit override and otherwise resolves project token
-    expect(resolveProjectGiteeDeps(projectRoot, { enterpriseToken: null }, { hubDir, env: {} }).enterpriseToken).toBeNull();
-    expect(resolveProjectGiteeDeps(projectRoot, undefined, { hubDir, env: {} }).enterpriseToken).toBe("proj-token-abc");
-
-    // 6. Clear token falls back to env
-    expect(clearProjectGiteeToken(projectRoot, hubDir)).toBe(true);
-    expect(readProjectGiteeToken(projectRoot, hubDir)).toBeNull();
-    expect(
-      resolveProjectGiteeTokenInfo(projectRoot, {
-        hubDir,
-        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
-      }).source,
-    ).toBe("env");
-  });
 });
 
 describe("MCP config store, resolution, and protocol wire formatting", () => {
@@ -281,56 +183,132 @@ describe("MCP config store, resolution, and protocol wire formatting", () => {
     expect(changedCmd.servers[0]?.env).toBeUndefined();
   });
 
-  test("Gitee preset dynamically binds project_gitee_token, uses official list_enterprise_issue_comments, and normalizes legacy preset (F-4)", () => {
-    expect(DEFAULT_GITEE_ENT_READONLY_TOOLSETS).toContain("list_enterprise_issue_comments");
-    expect(DEFAULT_GITEE_ENT_READONLY_TOOLSETS as readonly string[]).not.toContain("list_issue_comments");
-
+  test("tolerates legacy secretRefs in saved MCP config files on disk", () => {
     const hubDir = makeTempDir("mgs-hub-");
     const projectRoot = makeTempDir("mgs-proj-");
+    const cfgPath = projectMcpConfigPath(projectRoot, hubDir);
+    fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        servers: [
+          {
+            id: "legacy-mcp",
+            name: "Legacy MCP",
+            transport: "stdio",
+            enabled: true,
+            command: "npx",
+            args: ["-y", "@example/mcp@latest"],
+            env: { TOKEN: "tok-1" },
+            secretRefs: { GITEE_ENT_MCP_ACCESS_TOKEN: "project_gitee_token" },
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const loaded = readProjectMcpConfig(projectRoot, hubDir);
+    expect(loaded.servers).toHaveLength(1);
+    expect(loaded.servers[0]?.id).toBe("legacy-mcp");
+    expect(loaded.servers[0]?.env).toEqual({ TOKEN: "tok-1" });
+    const resolved = resolveEffectiveMcpServers(projectRoot, { hubDir });
+    expect(resolved.servers).toHaveLength(1);
+    expect(resolved.servers[0]?.env).toEqual({ TOKEN: "tok-1" });
+  });
 
-    const preset = buildGiteeEntMcpPreset();
-    const toolsetsArg = preset.args?.find((a) => a.startsWith("--enabled-toolsets=")) ?? "";
-    expect(toolsetsArg).toContain("list_enterprise_issue_comments");
-    expect(toolsetsArg).not.toContain("list_issue_comments");
+  test("emits generic mounted MCP prompt notice on fresh turns and only when signature changes on native_resume", () => {
+    const projectRoot = makeTempDir("mgs-prompt-mcp-");
+    const baseTask: TaskState = {
+      schemaVersion: 7,
+      id: "task-mcp123",
+      title: "MCP prompt test",
+      status: "open",
+      mode: "auto",
+      tier: "standard",
+      createdAt: 1,
+      updatedAt: 1,
+      worktree: { enabled: false, baseBranch: "main", baseHead: null, branch: "main", path: projectRoot },
+      messages: [],
+      queuedTurns: [],
+      runs: [],
+      attachments: [],
+      providerSessions: {},
+      latestChecks: null,
+      latestReview: null,
+      delivery: null,
+      revision: 1,
+    };
 
-    upsertProjectMcpServer(projectRoot, preset, hubDir);
-
-    // Without token -> cleanly skipped with warning
-    const missing = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
-    expect(missing.servers).toHaveLength(0);
-    expect(missing.skipped).toHaveLength(1);
-    expect(missing.skipped[0]?.id).toBe("gitee-ent");
-
-    // With project token -> resolved & injected
-    writeProjectGiteeToken(projectRoot, "token-v1", hubDir);
-    const v1 = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
-    expect(v1.servers).toHaveLength(1);
-    expect(v1.servers[0]?.env?.GITEE_ENT_MCP_ACCESS_TOKEN).toBe("token-v1");
-    expect(v1.signature).toBeTruthy();
-
-    // Rotating token changes signature (so warm sessions reload)
-    writeProjectGiteeToken(projectRoot, "token-v2", hubDir);
-    const v2 = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
-    expect(v2.servers[0]?.env?.GITEE_ENT_MCP_ACCESS_TOKEN).toBe("token-v2");
-    expect(v2.signature).not.toBe(v1.signature);
-
-    // Legacy saved preset on disk is transparently normalized on resolution
-    upsertProjectMcpServer(
+    const mcpServers = [{ id: "gitee-ent", name: "Gitee 企业版" }];
+    const fresh = buildTurnPromptWithMetrics({
       projectRoot,
-      {
-        id: "gitee-ent",
-        name: "Gitee 企业版",
-        transport: "stdio",
-        command: "npx",
-        args: ["-y", "@gitee/mcp-gitee-ent@latest", "--enabled-toolsets=get_enterprise_issue_detail,list_issue_comments"],
-        secretRefs: { GITEE_ENT_MCP_ACCESS_TOKEN: "project_gitee_token" },
-      },
-      hubDir,
-    );
-    const normalized = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
-    expect(normalized.servers[0]?.args?.[2]).toBe(
-      "--enabled-toolsets=get_enterprise_issue_detail,list_enterprise_issue_comments",
-    );
+      codeRoot: projectRoot,
+      task: baseTask,
+      userText: "查一下需求",
+      mode: "auto",
+      handoffMode: "first_run",
+      outputLanguage: "auto",
+      mcpServers,
+      mcpSignature: "sig-v1",
+    });
+    expect(fresh.prompt).toContain("[MCP] Available MCP servers in this session: `gitee-ent` (Gitee 企业版).");
+
+    const syncedCursor: ProviderSessionCursor = {
+      harness: "codex",
+      model: "gpt-6.2-sol",
+      sessionId: "sess-1",
+      lastSyncedAt: 1,
+      lastDispatchId: "run-1",
+      healthy: true,
+      lastSyncedMode: "auto",
+      lastSyncedOutputLanguage: "auto",
+      lastSyncedMcpSignature: "sig-v1",
+    };
+
+    // Unchanged native_resume -> 0-byte wrapper, no duplicate MCP reminder
+    const unchanged = buildTurnPromptWithMetrics({
+      projectRoot,
+      codeRoot: projectRoot,
+      task: baseTask,
+      userText: "继续",
+      mode: "auto",
+      handoffMode: "native_resume",
+      cursor: syncedCursor,
+      outputLanguage: "auto",
+      mcpServers,
+      mcpSignature: "sig-v1",
+    });
+    expect(unchanged.prompt).toBe("继续");
+
+    // Resume from pre-MCP session (no lastSyncedMcpSignature) -> emits [MCP Updated]
+    const newlyMounted = buildTurnPromptWithMetrics({
+      projectRoot,
+      codeRoot: projectRoot,
+      task: baseTask,
+      userText: "现在可以看到项目需求了吗",
+      mode: "auto",
+      handoffMode: "native_resume",
+      cursor: { ...syncedCursor, lastSyncedMcpSignature: undefined },
+      outputLanguage: "auto",
+      mcpServers,
+      mcpSignature: "sig-v1",
+    });
+    expect(newlyMounted.prompt).toContain("[MCP Updated] Available MCP servers in this session: `gitee-ent` (Gitee 企业版).");
+
+    // Removing all MCP servers on native_resume -> emits removal notice
+    const cleared = buildTurnPromptWithMetrics({
+      projectRoot,
+      codeRoot: projectRoot,
+      task: baseTask,
+      userText: "继续",
+      mode: "auto",
+      handoffMode: "native_resume",
+      cursor: syncedCursor,
+      outputLanguage: "auto",
+      mcpServers: [],
+      mcpSignature: "",
+    });
+    expect(cleared.prompt).toContain("[MCP Updated] No custom MCP servers are mounted in this session.");
   });
 
   test("formats ACP and Codex MCP wire payloads accurately", () => {

@@ -18,31 +18,18 @@ import {
   checkoutMainWorkspaceBranch,
   createLocalBranchFromRef,
   fetchProjectBranches,
-  getGitRemoteUrl,
   listProjectBranches,
   readCurrentGitBranch,
   resolveDefaultBaseBranch,
 } from "../../core/git.ts";
-import {
-  extractGiteeOwner,
-  inspectGiteeEnvironment,
-  parseGiteeRepoFromRemoteUrl,
-} from "../../core/gitee.ts";
 import { normalizeOutputLanguage } from "../../core/language.ts";
 import {
   type BranchRefSource,
   type PrivacyMode,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
-  type ProjectGiteeConfig,
   type ProjectWorktreeConfig,
 } from "../../core/types.ts";
-import {
-  clearProjectGiteeToken,
-  resolveProjectGiteeDeps,
-  resolveProjectGiteeTokenInfo,
-  writeProjectGiteeToken,
-} from "../../hub/gitee_secrets.ts";
 import {
   createProjectMcpServer,
   deleteProjectMcpServer,
@@ -79,9 +66,7 @@ export async function handleProjectRoutes(
     const currentBranch = isGeneral ? null : await readCurrentGitBranch(base);
     const configuredDefaultBranch = isGeneral
       ? null
-      : status.project?.github?.defaultBaseBranch?.trim() ||
-        status.project?.gitee?.defaultBaseBranch?.trim() ||
-        null;
+      : status.project?.github?.defaultBaseBranch?.trim() || null;
     const defaultBranch = isGeneral
       ? null
       : configuredDefaultBranch ||
@@ -129,7 +114,6 @@ export async function handleProjectRoutes(
       automation?: Record<string, unknown>;
       checks?: ProjectChecksConfig;
       github?: ProjectGitHubConfig | null;
-      gitee?: ProjectGiteeConfig | null;
       worktree?: Partial<ProjectWorktreeConfig>;
     }>(req);
     const project = await updateProjectConfig(base, {
@@ -142,7 +126,6 @@ export async function handleProjectRoutes(
           : {}),
       ...(body.checks !== undefined ? { checks: body.checks } : {}),
       ...(body.github !== undefined ? { github: body.github } : {}),
-      ...(body.gitee !== undefined ? { gitee: body.gitee } : {}),
       ...(body.worktree !== undefined ? { worktree: body.worktree } : {}),
     });
     ctx.broadcastUi({ type: "project.updated", root: base });
@@ -237,119 +220,6 @@ export async function handleProjectRoutes(
     return jsonResponse({ recycled });
   }
 
-  if (method === "GET" && pathname === "/api/project/gitee/status") {
-    if (isGeneralWorkspace(base)) {
-      throw new MangosteenError("invalid_input", "内置通用会话空间不支持 Gitee 项目集成");
-    }
-    const status = getProjectStatus(base);
-    const remoteUrl = ctx.giteeDeps?.getRemoteUrl
-      ? await ctx.giteeDeps.getRemoteUrl(base)
-      : await getGitRemoteUrl(base);
-    const detectedRepo = parseGiteeRepoFromRemoteUrl(remoteUrl);
-    const detectedEnterprise = extractGiteeOwner(detectedRepo);
-    const detectedBaseBranch = ctx.giteeDeps?.resolveDefaultBaseBranch
-      ? await ctx.giteeDeps.resolveDefaultBaseBranch(base)
-      : await resolveDefaultBaseBranch(base);
-    const tokenInfo = resolveProjectGiteeTokenInfo(base, {
-      ...(ctx.giteeDeps?.enterpriseToken !== undefined ? { overrideToken: ctx.giteeDeps.enterpriseToken } : {}),
-    });
-    return jsonResponse({
-      config: status.project?.gitee ?? null,
-      detectedRepo,
-      detectedEnterprise,
-      detectedBaseBranch: detectedBaseBranch ?? "master",
-      tokenSource: tokenInfo.source,
-      projectTokenSet: tokenInfo.projectTokenSet,
-      envTokenSet: tokenInfo.envTokenSet,
-    });
-  }
-
-  if (method === "POST" && pathname === "/api/project/gitee/test") {
-    if (isGeneralWorkspace(base)) {
-      throw new MangosteenError("invalid_input", "内置通用会话空间不支持 Gitee 项目集成");
-    }
-    const body = await readBody<{
-      repo?: string;
-      enterprise?: string;
-      defaultBaseBranch?: string;
-      token?: string;
-    }>(req);
-    const current = getProjectStatus(base).project?.gitee ?? null;
-    const draftConfig: ProjectGiteeConfig = {
-      ...(body.repo !== undefined
-        ? body.repo.trim()
-          ? { repo: body.repo.trim() }
-          : {}
-        : current?.repo
-          ? { repo: current.repo }
-          : {}),
-      ...(body.enterprise !== undefined
-        ? body.enterprise.trim()
-          ? { enterprise: body.enterprise.trim() }
-          : {}
-        : current?.enterprise
-          ? { enterprise: current.enterprise }
-          : {}),
-      ...(body.defaultBaseBranch !== undefined
-        ? body.defaultBaseBranch.trim()
-          ? { defaultBaseBranch: body.defaultBaseBranch.trim() }
-          : {}
-        : current?.defaultBaseBranch
-          ? { defaultBaseBranch: current.defaultBaseBranch }
-          : {}),
-    };
-    const draftToken = typeof body.token === "string" && body.token.trim() ? body.token.trim() : undefined;
-    const effectiveDeps = draftToken
-      ? { ...(ctx.giteeDeps ?? {}), enterpriseToken: draftToken }
-      : resolveProjectGiteeDeps(base, ctx.giteeDeps);
-    const testStatus = await inspectGiteeEnvironment(base, draftConfig, effectiveDeps);
-    const tokenInfo = resolveProjectGiteeTokenInfo(base, {
-      ...(ctx.giteeDeps?.enterpriseToken !== undefined ? { overrideToken: ctx.giteeDeps.enterpriseToken } : {}),
-    });
-    return jsonResponse({
-      status: testStatus,
-      tokenSource: draftToken ? "override" : tokenInfo.source,
-      projectTokenSet: tokenInfo.projectTokenSet,
-      envTokenSet: tokenInfo.envTokenSet,
-    });
-  }
-
-  if (method === "PUT" && pathname === "/api/project/gitee/token") {
-    if (isGeneralWorkspace(base)) {
-      throw new MangosteenError("invalid_input", "内置通用会话空间不支持配置项目级 Gitee 令牌");
-    }
-    const body = await readBody<{ token?: string }>(req);
-    if (typeof body.token !== "string" || !body.token.trim()) {
-      throw new MangosteenError("invalid_input", "请提供有效的 Gitee 企业访问令牌");
-    }
-    writeProjectGiteeToken(base, body.token);
-    ctx.executor.evictProjectWorkers(base, "gitee_token_updated");
-    ctx.broadcastUi({ type: "project.updated", root: base });
-    const tokenInfo = resolveProjectGiteeTokenInfo(base);
-    return jsonResponse({
-      ok: true,
-      tokenSource: tokenInfo.source,
-      projectTokenSet: tokenInfo.projectTokenSet,
-      envTokenSet: tokenInfo.envTokenSet,
-    });
-  }
-
-  if (method === "DELETE" && pathname === "/api/project/gitee/token") {
-    if (isGeneralWorkspace(base)) {
-      throw new MangosteenError("invalid_input", "内置通用会话空间不支持清除项目级 Gitee 令牌");
-    }
-    clearProjectGiteeToken(base);
-    ctx.executor.evictProjectWorkers(base, "gitee_token_cleared");
-    ctx.broadcastUi({ type: "project.updated", root: base });
-    const tokenInfo = resolveProjectGiteeTokenInfo(base);
-    return jsonResponse({
-      ok: true,
-      tokenSource: tokenInfo.source,
-      projectTokenSet: tokenInfo.projectTokenSet,
-      envTokenSet: tokenInfo.envTokenSet,
-    });
-  }
-
   if (pathname === "/api/project/mcp") {
     if (isGeneralWorkspace(base)) {
       throw new MangosteenError("invalid_input", "内置通用会话空间不支持项目级 MCP 配置，请在全局设置中配置");
@@ -357,14 +227,10 @@ export async function handleProjectRoutes(
     if (method === "GET") {
       const projectCfg = readProjectMcpConfig(base);
       const globalCfg = readGlobalMcpConfig();
-      const tokenInfo = resolveProjectGiteeTokenInfo(base, {
-        ...(ctx.giteeDeps?.enterpriseToken !== undefined ? { overrideToken: ctx.giteeDeps.enterpriseToken } : {}),
-      });
       return jsonResponse({
         ok: true,
         servers: projectCfg.servers.map((s) => sanitizeMcpServer(s, "project")),
         globalServers: globalCfg.servers.map((s) => sanitizeMcpServer(s, "global")),
-        giteeTokenAvailable: Boolean(tokenInfo.token),
       });
     }
     if (method === "POST") {

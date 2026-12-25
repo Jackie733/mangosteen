@@ -51,12 +51,6 @@ export interface ProjectGitHubConfig {
   defaultBaseBranch?: string;
 }
 
-export interface ProjectGiteeConfig {
-  repo?: string;
-  enterprise?: string;
-  defaultBaseBranch?: string;
-}
-
 export interface ProjectWorktreeConfig {
   /** Default true for Git repos; tasks automatically allocate isolated worktrees on creation. */
   enabled?: boolean;
@@ -79,7 +73,6 @@ export interface ProjectMetadata {
   outputLanguage?: OutputLanguage;
   checks?: ProjectChecksConfig;
   github?: ProjectGitHubConfig;
-  gitee?: ProjectGiteeConfig;
   worktree?: ProjectWorktreeConfig;
   createdAt: number;
   updatedAt: number;

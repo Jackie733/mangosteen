@@ -10,14 +10,13 @@ import {
   type ProjectCheckCommand,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
-  type ProjectGiteeConfig,
   type ProjectMetadata,
   type ProjectWorktreeConfig,
   type ReasoningEffort,
   type WorkspaceKind,
 } from "../types/project.ts";
 import { SCHEMA_VERSION } from "../types/shared.ts";
-import { GITEE_ENTERPRISE_RE, GITHUB_REPO_RE, isValidGitBranchName } from "./git.ts";
+import { GITHUB_REPO_RE, isValidGitBranchName } from "./git.ts";
 import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, TOKEN_ID_RE } from "./primitives.ts";
 
 function validateProjectGitHubConfig(raw: unknown): ProjectGitHubConfig | undefined {
@@ -34,25 +33,6 @@ function validateProjectGitHubConfig(raw: unknown): ProjectGitHubConfig | undefi
     throw new MangosteenError("corrupt_record", "project.github.defaultBaseBranch 格式不合法");
   }
   return raw as unknown as ProjectGitHubConfig;
-}
-
-function validateProjectGiteeConfig(raw: unknown): ProjectGiteeConfig | undefined {
-  if (raw === undefined) return undefined;
-  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "project.json gitee 配置必须是对象");
-  assertSafeExtensionKeys(raw, "project.gitee");
-  if (raw.repo !== undefined && (typeof raw.repo !== "string" || !GITHUB_REPO_RE.test(raw.repo.trim()))) {
-    throw new MangosteenError("corrupt_record", "project.gitee.repo 格式不合法");
-  }
-  if (raw.enterprise !== undefined && (typeof raw.enterprise !== "string" || !GITEE_ENTERPRISE_RE.test(raw.enterprise.trim()))) {
-    throw new MangosteenError("corrupt_record", "project.gitee.enterprise 格式不合法");
-  }
-  if (
-    raw.defaultBaseBranch !== undefined &&
-    (typeof raw.defaultBaseBranch !== "string" || !isValidGitBranchName(raw.defaultBaseBranch.trim()))
-  ) {
-    throw new MangosteenError("corrupt_record", "project.gitee.defaultBaseBranch 格式不合法");
-  }
-  return raw as unknown as ProjectGiteeConfig;
 }
 
 function validateLegacyProjectAutomationConfig(raw: unknown): void {
@@ -188,14 +168,13 @@ export function validateProjectMetadata(raw: unknown): ProjectMetadata {
   ) {
     throw new MangosteenError("corrupt_record", "project.json outputLanguage 格式不合法");
   }
-  // Tolerate legacy `routing`, `automation`, and `checks.commands[*].runOnAutoCheck` on disk
+  // Tolerate legacy `routing`, `automation`, `gitee`, and `checks.commands[*].runOnAutoCheck` on disk
   // while stripping them from the normalized metadata view.
   validateLegacyProjectAutomationConfig(raw.automation);
   const checks = validateProjectChecksConfig(raw.checks);
   validateProjectGitHubConfig(raw.github);
-  validateProjectGiteeConfig(raw.gitee);
   validateProjectWorktreeConfig(raw.worktree);
-  const { routing: _legacyRouting, automation: _legacyAutomation, ...rest } = raw;
+  const { routing: _legacyRouting, automation: _legacyAutomation, gitee: _legacyGitee, ...rest } = raw;
   return {
     ...(rest as unknown as ProjectMetadata),
     ...(raw.kind !== undefined ? { kind: raw.kind as WorkspaceKind } : {}),

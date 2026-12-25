@@ -332,10 +332,7 @@ export async function listProjectBranches(
   ]);
 
   const projectMeta = readProjectMetaOrNull(base);
-  const configuredDefault =
-    projectMeta?.github?.defaultBaseBranch?.trim() ||
-    projectMeta?.gitee?.defaultBaseBranch?.trim() ||
-    null;
+  const configuredDefault = projectMeta?.github?.defaultBaseBranch?.trim() || null;
   const defaultBranch = configuredDefault || resolvedDefaultBranch || currentBranch;
 
   // Map worktree paths to active tasks so UI can explain which task holds a branch checkout.

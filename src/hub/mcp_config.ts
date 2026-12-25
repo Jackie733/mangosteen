@@ -7,12 +7,8 @@ import { atomicWriteJson, canonicalRoot, readJsonStrict } from "../core/fs.ts";
 import { getRuntimeBuildMetadata } from "../core/runtime_binary.ts";
 import { isRecord, isSafeText, sanitizeOutput } from "../core/validate.ts";
 import {
-  buildGiteeEntMcpPreset,
-  DEFAULT_GITEE_ENT_READONLY_TOOLSETS,
-  MCP_SECRET_REFS,
   MCP_TRANSPORT_TYPES,
   type McpConfigFile,
-  type McpSecretRef,
   type McpServerConfig,
   type McpServerTestResult,
   type McpServerUpsertInput,
@@ -22,16 +18,11 @@ import {
   type SanitizedMcpServer,
 } from "../core/mcp_types.ts";
 import { buildLocalNoProxyEnv, buildSanitizedChildEnv } from "./env_sanitizer.ts";
-import { resolveProjectGiteeTokenInfo } from "./gitee_secrets.ts";
 import { resolveHubDir } from "./registry.ts";
 
 export {
-  buildGiteeEntMcpPreset,
-  DEFAULT_GITEE_ENT_READONLY_TOOLSETS,
-  MCP_SECRET_REFS,
   MCP_TRANSPORT_TYPES,
   type McpConfigFile,
-  type McpSecretRef,
   type McpServerConfig,
   type McpServerTestResult,
   type McpServerUpsertInput,
@@ -83,25 +74,6 @@ function validateKvMap(
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function validateSecretRefs(raw: unknown, label: string): Record<string, McpSecretRef> | undefined {
-  if (raw === undefined) return undefined;
-  if (!isRecord(raw)) {
-    throw new MangosteenError("corrupt_record", `${label} 必须是键值对象`);
-  }
-  const entries = Object.entries(raw);
-  if (entries.length > MAX_MCP_KV_ENTRIES) {
-    throw new MangosteenError("corrupt_record", `${label} 条目过多`);
-  }
-  const out: Record<string, McpSecretRef> = {};
-  for (const [k, v] of entries) {
-    if (!MCP_ENV_KEY_RE.test(k) || typeof v !== "string" || !(MCP_SECRET_REFS as readonly string[]).includes(v)) {
-      throw new MangosteenError("corrupt_record", `${label}.${k} 引用了不支持的密钥标识`);
-    }
-    out[k] = v as McpSecretRef;
-  }
-  return Object.keys(out).length > 0 ? out : undefined;
-}
-
 export function validateMcpServerConfig(raw: unknown, label = "mcpServer"): McpServerConfig {
   if (!isRecord(raw)) {
     throw new MangosteenError("corrupt_record", `${label} 必须是对象`);
@@ -146,7 +118,6 @@ export function validateMcpServerConfig(raw: unknown, label = "mcpServer"): McpS
       cwd = raw.cwd.trim();
     }
     const env = validateKvMap(raw.env, MCP_ENV_KEY_RE, `${label}.env`);
-    const secretRefs = validateSecretRefs(raw.secretRefs, `${label}.secretRefs`);
     return {
       id,
       name,
@@ -156,7 +127,6 @@ export function validateMcpServerConfig(raw: unknown, label = "mcpServer"): McpS
       ...(args && args.length > 0 ? { args } : {}),
       ...(cwd ? { cwd } : {}),
       ...(env ? { env } : {}),
-      ...(secretRefs ? { secretRefs } : {}),
     };
   }
 
@@ -236,7 +206,6 @@ export function sanitizeMcpServer(server: McpServerConfig, scope: "global" | "pr
     envKeys: Object.keys(server.env ?? {}).sort(),
     ...(server.url ? { url: server.url } : {}),
     headerKeys: Object.keys(server.headers ?? {}).sort(),
-    secretRefs: { ...(server.secretRefs ?? {}) },
   };
 }
 
@@ -304,12 +273,6 @@ function mergeUpsertServer(existing: McpServerConfig | undefined, input: McpServ
           args: input.args,
           cwd: input.cwd,
           env: Object.keys(nextEnv).length > 0 ? nextEnv : undefined,
-          secretRefs:
-            input.secretRefs !== undefined
-              ? input.secretRefs
-              : transportChanged || commandChanged
-                ? undefined
-                : existing?.secretRefs,
         }
       : {
           url: input.url,
@@ -407,23 +370,6 @@ function resolveCommandAbsolute(command: string): string {
   return trimmed;
 }
 
-/** Normalizes the legacy `list_issue_comments` typo in saved `@gitee/mcp-gitee-ent` presets. */
-function normalizeResolvedArgs(server: McpServerConfig): string[] | undefined {
-  if (!server.args || server.args.length === 0) return undefined;
-  const isGiteeEnt =
-    server.id === "gitee-ent" || server.args.some((arg) => arg.includes("mcp-gitee-ent"));
-  if (!isGiteeEnt) return [...server.args];
-  return server.args.map((arg) => {
-    if (!arg.startsWith("--enabled-toolsets=")) return arg;
-    const raw = arg.slice("--enabled-toolsets=".length);
-    const normalized = raw
-      .split(",")
-      .map((item) => (item.trim() === "list_issue_comments" ? "list_enterprise_issue_comments" : item.trim()))
-      .filter(Boolean);
-    return `--enabled-toolsets=${Array.from(new Set(normalized)).join(",")}`;
-  });
-}
-
 function resolveSingleMcpServer(
   server: McpServerConfig,
   scope: "global" | "project",
@@ -443,27 +389,7 @@ function resolveSingleMcpServer(
   }
 
   const env: Record<string, string> = { ...(server.env ?? {}) };
-  if (server.secretRefs) {
-    for (const [envKey, ref] of Object.entries(server.secretRefs)) {
-      if (ref === "project_gitee_token") {
-        let token: string | null = null;
-        if (opts?.projectRoot) {
-          token = resolveProjectGiteeTokenInfo(opts.projectRoot, {
-            hubDir: opts.hubDir,
-            env: opts.env,
-          }).token;
-        } else {
-          token = (opts?.env ?? process.env).GITEE_ENT_MCP_ACCESS_TOKEN?.trim() || null;
-        }
-        if (!token) {
-          return { skipReason: `缺少 Gitee 企业访问令牌（未配置项目独立令牌或环境变量 GITEE_ENT_MCP_ACCESS_TOKEN）` };
-        }
-        env[envKey] = token;
-      }
-    }
-  }
 
-  const normalizedArgs = normalizeResolvedArgs(server);
   return {
     resolved: {
       id: server.id,
@@ -471,7 +397,7 @@ function resolveSingleMcpServer(
       transport: "stdio",
       scope,
       command: resolveCommandAbsolute(server.command!),
-      ...(normalizedArgs && normalizedArgs.length > 0 ? { args: normalizedArgs } : {}),
+      ...(server.args && server.args.length > 0 ? { args: [...server.args] } : {}),
       ...(server.cwd ? { cwd: server.cwd } : {}),
       ...(Object.keys(env).length > 0 ? { env } : {}),
     },

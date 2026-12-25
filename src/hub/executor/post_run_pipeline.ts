@@ -82,6 +82,7 @@ export interface AttachCompletionInput {
   billingMode: RunBillingMode;
   modelSpec: ResolvedModelPriceSpec;
   outputLanguage?: OutputLanguage;
+  mcpSignature?: string;
   launched: LaunchedRunContext;
 }
 
@@ -211,6 +212,7 @@ export class PostRunPipeline {
       billingMode,
       modelSpec,
       outputLanguage,
+      mcpSignature,
       launched,
     } = input;
     const { handle, driver, initialRunRecord, traceCollector, watchdog, isTimedOut, readRuntimeOutputs } = launched;
@@ -829,6 +831,7 @@ export class PostRunPipeline {
                 afterBaseBranchHead: afterWorkspace?.currentBaseBranchHead ?? baseBranchHeadBefore ?? null,
                 action: opts.action,
                 outputLanguage,
+                mcpSignature,
               });
             }
           } else if (!succeeded && !handle.cancelled && !hibernation.hibernated) {

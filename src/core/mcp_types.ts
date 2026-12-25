@@ -1,16 +1,6 @@
 export const MCP_TRANSPORT_TYPES = ["stdio", "http"] as const;
 export type McpTransportType = (typeof MCP_TRANSPORT_TYPES)[number];
 
-export const MCP_SECRET_REFS = ["project_gitee_token"] as const;
-export type McpSecretRef = (typeof MCP_SECRET_REFS)[number];
-
-export const DEFAULT_GITEE_ENT_READONLY_TOOLSETS = [
-  "get_enterprise_issue_detail",
-  "list_enterprise_issues",
-  "list_enterprise_issue_comments",
-  "list_enterprise_repositories",
-] as const;
-
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -28,8 +18,6 @@ export interface McpServerConfig {
   url?: string;
   /** Secret HTTP headers for `http` transport (stored at 0600, never returned to browser). */
   headers?: Record<string, string>;
-  /** Optional dynamic env bindings resolved at session launch from Hub-managed secrets. */
-  secretRefs?: Record<string, McpSecretRef>;
 }
 
 export interface McpConfigFile {
@@ -49,7 +37,6 @@ export interface SanitizedMcpServer {
   envKeys: string[];
   url?: string;
   headerKeys: string[];
-  secretRefs: Record<string, McpSecretRef>;
 }
 
 export interface ResolvedMcpServer {
@@ -86,7 +73,6 @@ export interface McpServerUpsertInput {
   url?: string;
   headers?: Record<string, string>;
   removeHeaderKeys?: string[];
-  secretRefs?: Record<string, McpSecretRef>;
 }
 
 export interface McpServerTestResult {
@@ -96,19 +82,4 @@ export interface McpServerTestResult {
   serverVersion?: string;
   tools?: string[];
   error?: string;
-}
-
-export function buildGiteeEntMcpPreset(opts?: { readOnlyToolsets?: readonly string[] }): McpServerUpsertInput {
-  const toolsets = (opts?.readOnlyToolsets ?? DEFAULT_GITEE_ENT_READONLY_TOOLSETS).join(",");
-  return {
-    id: "gitee-ent",
-    name: "Gitee 企业版",
-    transport: "stdio",
-    enabled: true,
-    command: "npx",
-    args: ["-y", "@gitee/mcp-gitee-ent@latest", `--enabled-toolsets=${toolsets}`],
-    secretRefs: {
-      GITEE_ENT_MCP_ACCESS_TOKEN: "project_gitee_token",
-    },
-  };
 }

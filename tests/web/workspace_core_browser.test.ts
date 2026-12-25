@@ -615,24 +615,17 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       expect(await page.$('[data-testid="route-select-summarizer-trigger"]')).toBeNull();
       expect(await page.$$('[data-field="route-model-select"]')).toHaveLength(0);
 
-      // Project Settings -> Gitee pane: configure repo & per-project token (stored outside repo).
-      await page.click('[data-testid="project-settings-modal"] [data-testid="settings-nav-gitee"]');
-      await page.waitForSelector('[data-testid="project-pane-gitee"]');
-      await page.type('[data-testid="project-gitee-repo"]', "acme/web-demo");
-      await page.type('[data-testid="project-gitee-token-input"]', "secret-browser-gitee-tok");
-      await page.click('[data-testid="project-gitee-save-token-btn"]');
-      await page.waitForFunction(
-        () =>
-          document.querySelector<HTMLInputElement>('[data-testid="project-gitee-token-input"]')?.value === "" &&
-          document.querySelector('[data-testid="project-gitee-token-source"]')?.textContent?.includes("项目独立令牌"),
-        { timeout: 5_000 },
-      );
-
-      // Project Settings -> MCP pane: one-click Gitee official MCP preset binds project Gitee token.
+      // Project Settings -> MCP pane: configure a vendor-neutral project MCP server (stored outside repo).
       await page.click('[data-testid="project-settings-modal"] [data-testid="settings-nav-mcp"]');
       await page.waitForSelector('[data-testid="project-pane-mcp"]');
-      await page.click('[data-testid="mcp-add-gitee-preset-btn"]');
-      await page.waitForSelector('[data-testid="mcp-item-gitee-ent"]');
+      await page.click('[data-testid="mcp-add-btn"]');
+      await page.waitForSelector('[data-testid="mcp-editor-form"]');
+      await page.type('[data-testid="mcp-input-id"]', "demo-mcp");
+      await page.type('[data-testid="mcp-input-name"]', "Demo MCP");
+      await page.type('[data-testid="mcp-input-command"]', "npx");
+      await page.type('[data-testid="mcp-input-args"]', "-y\n@example/mcp@latest");
+      await page.click('[data-testid="mcp-editor-save-btn"]');
+      await page.waitForSelector('[data-testid="mcp-item-demo-mcp"]');
 
       const [saved] = await Promise.all([
         page.waitForResponse(
@@ -644,9 +637,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       expect(saved.status(), await saved.text()).toBe(200);
       await page.waitForSelector('[data-testid="project-settings-modal"]', { hidden: true });
       const savedDiskRaw = fs.readFileSync(path.join(repoRoot, ".mangosteen/project.json"), "utf8");
-      expect(savedDiskRaw).not.toContain("secret-browser-gitee-tok");
       const savedDisk = JSON.parse(savedDiskRaw);
-      expect(savedDisk.gitee?.repo).toBe("acme/web-demo");
       expect(savedDisk.routing).toBeUndefined();
       expect(savedDisk.automation).toBeUndefined();
 

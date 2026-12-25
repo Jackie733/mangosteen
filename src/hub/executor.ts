@@ -488,6 +488,7 @@ export class HubExecutor {
       projectLanguage: projectMeta.outputLanguage,
       hubLanguage: hubPrefs.outputLanguage,
     });
+    const effectiveMcp = resolveEffectiveMcpServers(isGeneral ? undefined : base);
 
     const built = buildTurnPromptWithMetrics({
       projectRoot: base,
@@ -504,6 +505,8 @@ export class HubExecutor {
       upstreamDrift,
       outputLanguage,
       checks: projectMeta.checks,
+      mcpServers: effectiveMcp.servers,
+      mcpSignature: effectiveMcp.signature,
     });
 
     const handoffFile = taskHandoffPath(base, taskId);
@@ -758,6 +761,10 @@ export class HubExecutor {
       projectLanguage: projectMeta.outputLanguage,
       hubLanguage: hubPrefs.outputLanguage,
     });
+    const isConversationalAction = opts.action === "turn" || opts.action === "plan" || opts.action === "heal";
+    const effectiveMcp = isConversationalAction
+      ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
+      : { servers: [], skipped: [], signature: "" };
 
     let prompt = "";
     let developerInstructions: string | undefined;
@@ -927,6 +934,8 @@ export class HubExecutor {
         skillName: opts.skillName,
         outputLanguage,
         checks: projectMeta.checks,
+        mcpServers: effectiveMcp.servers,
+        mcpSignature: effectiveMcp.signature,
         excludeMessageId: opts.userMessageId,
       });
       prompt = builtTurn.prompt;
@@ -976,6 +985,8 @@ export class HubExecutor {
               skillName: opts.skillName,
               outputLanguage,
               checks: projectMeta.checks,
+              mcpServers: effectiveMcp.servers,
+              mcpSignature: effectiveMcp.signature,
               excludeMessageId: opts.userMessageId,
             }).contextPrefix,
             isNoArgCommand: matchedNativeSlash.isNoArgCommand,
@@ -998,6 +1009,8 @@ export class HubExecutor {
             skillName: opts.skillName,
             outputLanguage,
             checks: projectMeta.checks,
+            mcpServers: effectiveMcp.servers,
+            mcpSignature: effectiveMcp.signature,
             excludeMessageId: opts.userMessageId,
           });
         fallbackFreshPrompt = () => buildFreshTurn().prompt;
@@ -1068,7 +1081,6 @@ export class HubExecutor {
       }
       return resolved;
     };
-    const isConversationalAction = opts.action === "turn" || opts.action === "plan" || opts.action === "heal";
     const freshInputMetas = isConversationalAction
       ? [
           ...(opts.attachments ?? []),
@@ -1093,9 +1105,6 @@ export class HubExecutor {
       : undefined;
 
     const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
-    const effectiveMcp = isConversationalAction
-      ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
-      : { servers: [], skipped: [], signature: "" };
     const mcpSkippedWarnings = effectiveMcp.skipped.map(
       (item) => `MCP「${item.name}」(${item.id}) 未启用：${item.reason}`,
     );
@@ -1172,6 +1181,7 @@ export class HubExecutor {
       billingMode: quotaInfo.billingMode,
       modelSpec,
       outputLanguage,
+      ...(effectiveMcp.signature ? { mcpSignature: effectiveMcp.signature } : {}),
       launched,
     });
 

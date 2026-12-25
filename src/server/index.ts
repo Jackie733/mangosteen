@@ -9,7 +9,6 @@ import {
 } from "../core/engine.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { canonicalRoot } from "../core/fs.ts";
-import type { GiteeApiDeps } from "../core/gitee.ts";
 import type { GitHubCommandDeps } from "../core/github.ts";
 import { hubBindUrl } from "../core/net.ts";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME, MANGOSTEEN_DIR } from "../core/types.ts";
@@ -108,7 +107,6 @@ export async function startMangosteenServer(options: {
   webDir?: string;
   executor?: HubExecutor;
   githubDeps?: GitHubCommandDeps;
-  giteeDeps?: GiteeApiDeps;
   /** Extra browser origins allowed to call the API (defaults to `MANGOSTEEN_ALLOW_ORIGINS`). */
   allowedOrigins?: string[];
 }): Promise<MangosteenServerHandle> {
@@ -338,7 +336,6 @@ export async function startMangosteenServer(options: {
     broadcastUi,
     ensureWatcherFor,
     githubDeps: options.githubDeps,
-    giteeDeps: options.giteeDeps,
   });
 
   const closeRemoteClientTerminals = (nodeId?: string) => {
@@ -812,7 +809,6 @@ export async function startMangosteenServer(options: {
   const prWatcher = new PrWatcher({
     getRoots: getManagedRoots,
     githubDeps: options.githubDeps,
-    giteeDeps: options.giteeDeps,
     isTaskBusy: (root, taskId) => executor.isTaskBusy(root, taskId),
     onTaskUpdated: (root, taskId) => {
       broadcastUi({ type: "task.updated", root, taskId });

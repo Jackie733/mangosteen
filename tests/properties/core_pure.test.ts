@@ -7,7 +7,6 @@ import {
   isGeneratedCheckFixPrompt,
 } from "../../src/core/check_fix_prompt.ts";
 import { MangosteenError } from "../../src/core/errors.ts";
-import { viewGiteePr } from "../../src/core/gitee.ts";
 import { viewGitHubPr } from "../../src/core/github.ts";
 import {
   createReplySegmentTracker,
@@ -51,9 +50,6 @@ import {
   validateAgentRunRecord,
   validateAttachmentMeta,
   validateGitBranchName,
-  validateGiteeEnterpriseSlug,
-  validateGiteeIssueIdent,
-  validateGiteeRepoSlug,
   validateGitHubRepoSlug,
   validateGitRemoteName,
   validateProjectMetadata,
@@ -507,14 +503,14 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
       pbtParams(),
     );
 
-    // Project metadata accepts Unicode/Chinese defaultBaseBranch for both GitHub and Gitee
-    expect(
-      validateProjectMetadata({
-        ...makeBaseProjectMeta(),
-        github: { repo: "owner/repo", defaultBaseBranch: "主分支/发布" },
-        gitee: { repo: "owner/repo", defaultBaseBranch: "发布/中文默认分支" },
-      }).github?.defaultBaseBranch,
-    ).toBe("主分支/发布");
+    // Project metadata accepts Unicode/Chinese defaultBaseBranch for GitHub and strips legacy gitee field
+    const validatedMeta = validateProjectMetadata({
+      ...makeBaseProjectMeta(),
+      github: { repo: "owner/repo", defaultBaseBranch: "主分支/发布" },
+      gitee: { repo: "owner/repo", defaultBaseBranch: "发布/中文默认分支" },
+    });
+    expect(validatedMeta.github?.defaultBaseBranch).toBe("主分支/发布");
+    expect((validatedMeta as unknown as Record<string, unknown>).gitee).toBeUndefined();
 
     // Invariant: any valid branch name (including >512-byte full refs) stays valid once prefixed with refs/heads/ or refs/remotes/<remote>/
     const longCnBranch = `${"分".repeat(56)}/${"支".repeat(56)}/${"测".repeat(56)}`;
@@ -556,21 +552,7 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
       pbtParams({ numRuns: 100 }),
     );
 
-    // Gitee issue ident normalization & idempotence
-    fc.assert(
-      fc.property(
-        fc.boolean(),
-        fc.stringMatching(/^[a-zA-Z0-9]{4,16}$/),
-        (withHash, core) => {
-          const normalized = validateGiteeIssueIdent(`${withHash ? "#" : ""}${core}`);
-          expect(normalized).toBe(core.toUpperCase());
-          expect(validateGiteeIssueIdent(normalized)).toBe(normalized);
-        },
-      ),
-      pbtParams(),
-    );
-
-    // GitHub / Gitee slugs & reason message details are total
+    // GitHub slugs & reason message details are total
     fc.assert(
       fc.property(
         fc.stringMatching(/^[a-zA-Z0-9._-]{1,16}$/),
@@ -578,8 +560,6 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
         (owner, repo) => {
           const slug = `${owner}/${repo}`;
           expect(validateGitHubRepoSlug(slug)).toBe(slug);
-          expect(validateGiteeRepoSlug(slug)).toBe(slug);
-          expect(validateGiteeEnterpriseSlug(owner)).toBe(owner);
         },
       ),
       pbtParams({ numRuns: 40 }),
@@ -1014,7 +994,7 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
     );
   });
 
-  test("[50d1deca6] viewGitHubPr & viewGiteePr expose mergeCommit iff it is a valid 40-64 char hex SHA", async () => {
+  test("[50d1deca6] viewGitHubPr exposes mergeCommit iff it is a valid 40-64 char hex SHA", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.oneof(
@@ -1043,43 +1023,6 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
             },
           );
           expect(gh.mergeCommit).toBe(valid ? rawSha : null);
-
-          const gitee = await viewGiteePr(
-            { repo: "org/repo", prNumber: 7, providerId: 77 },
-            {
-              enterpriseToken: "tok",
-              fetch: async (url) => {
-                const parsed = new URL(url);
-                if (parsed.pathname === "/enterprises/list") {
-                  return new Response(
-                    JSON.stringify({ total_count: 1, data: [{ id: 100, name: "Org", path: "org" }] }),
-                    { status: 200 },
-                  );
-                }
-                if (parsed.pathname === "/enterprises/100/projects") {
-                  return new Response(
-                    JSON.stringify({ total_count: 1, data: [{ id: 200, path_with_namespace: "org/repo" }] }),
-                    { status: 200 },
-                  );
-                }
-                return new Response(
-                  JSON.stringify({
-                    id: 77,
-                    iid: 7,
-                    url: "https://gitee.com/org/repo/pulls/7",
-                    state: "merged",
-                    source_branch: { name: "task/a" },
-                    target_branch: { name: "main" },
-                    merge_commit_sha: rawSha,
-                  }),
-                  { status: 200 },
-                );
-              },
-            },
-          );
-          // Gitee Enterprise API does not expose mergeCommit, so mapPr always normalizes mergeCommit to null
-          expect(gitee.mergeCommit).toBeNull();
-          expect(gitee.state).toBe("merged");
         },
       ),
       pbtParams({ numRuns: 60 }),

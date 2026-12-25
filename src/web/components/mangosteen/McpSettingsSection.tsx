@@ -4,13 +4,10 @@ import {
   Pencil,
   Play,
   Plus,
-  Sparkles,
   Trash2,
   X,
 } from "lucide-react";
 import {
-  buildGiteeEntMcpPreset,
-  type McpSecretRef,
   type McpServerTestResult,
   type McpServerUpsertInput,
   type McpTransportType,
@@ -19,7 +16,6 @@ import {
 import { api } from "../../api.ts";
 import { queryClient, qk, useHubMcpQuery, useProjectMcpQuery } from "../../queries.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Alert, AlertDescription } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
@@ -51,7 +47,6 @@ interface EditorState {
   existingHeaderKeys: string[];
   removedHeaderKeys: string[];
   newHeaderPairs: KvPair[];
-  bindProjectGiteeToken: boolean;
 }
 
 function emptyEditor(): EditorState {
@@ -71,7 +66,6 @@ function emptyEditor(): EditorState {
     existingHeaderKeys: [],
     removedHeaderKeys: [],
     newHeaderPairs: [],
-    bindProjectGiteeToken: false,
   };
 }
 
@@ -94,7 +88,6 @@ function editorFromServer(server: SanitizedMcpServer): EditorState {
     existingHeaderKeys: [...server.headerKeys],
     removedHeaderKeys: [],
     newHeaderPairs: [],
-    bindProjectGiteeToken: server.secretRefs?.GITEE_ENT_MCP_ACCESS_TOKEN === "project_gitee_token",
   };
 }
 
@@ -131,7 +124,6 @@ export function McpSettingsSection({
 
   const servers = scope === "project" ? (projectQuery.data?.servers ?? []) : (globalQuery.data?.servers ?? []);
   const inheritedGlobalServers = scope === "project" ? (projectQuery.data?.globalServers ?? []) : [];
-  const giteeTokenAvailable = scope === "project" ? Boolean(projectQuery.data?.giteeTokenAvailable) : false;
   const isLoading = scope === "project" ? projectQuery.isLoading : globalQuery.isLoading;
 
   const [editor, setEditor] = useState<EditorState | null>(null);
@@ -209,7 +201,6 @@ export function McpSettingsSection({
               command: server.command,
               args: server.args,
               ...(server.cwd ? { cwd: server.cwd } : {}),
-              secretRefs: server.secretRefs,
             }
           : { url: server.url }),
       });
@@ -234,19 +225,6 @@ export function McpSettingsSection({
     }
   };
 
-  const handleAddGiteePreset = async () => {
-    setSaving(true);
-    try {
-      const preset = buildGiteeEntMcpPreset();
-      await create(preset);
-      showToast("已添加 Gitee 企业版官方 MCP（默认只读工作项工具集，自动复用项目 Gitee 令牌）", "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "添加 Gitee MCP 预设失败", "error");
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleSaveEditor = async () => {
     if (!editor) return;
     const cleanId = editor.id.trim().toLowerCase();
@@ -267,11 +245,6 @@ export function McpSettingsSection({
       if (k) headerMap[k] = pair.value;
     }
 
-    const secretRefs: Record<string, McpSecretRef> = {};
-    if (editor.transport === "stdio" && editor.bindProjectGiteeToken) {
-      secretRefs.GITEE_ENT_MCP_ACCESS_TOKEN = "project_gitee_token";
-    }
-
     const payload: McpServerUpsertInput = {
       id: cleanId,
       name: cleanName,
@@ -284,7 +257,6 @@ export function McpSettingsSection({
             ...(editor.cwd.trim() ? { cwd: editor.cwd.trim() } : {}),
             ...(Object.keys(envMap).length > 0 ? { env: envMap } : {}),
             ...(editor.removedEnvKeys.length > 0 ? { removeEnvKeys: editor.removedEnvKeys } : {}),
-            secretRefs,
           }
         : {
             url: editor.url.trim(),
@@ -309,7 +281,6 @@ export function McpSettingsSection({
     }
   };
 
-  const hasGiteePreset = servers.some((s) => s.id === "gitee-ent");
   const projectServerIds = new Set(servers.map((s) => s.id));
   const visibleInheritedGlobals = inheritedGlobalServers.filter((g) => !projectServerIds.has(g.id));
 
@@ -319,22 +290,9 @@ export function McpSettingsSection({
         <p className="text-[11px] text-muted-foreground">
           {scope === "project"
             ? "项目级 MCP Server 将在会话启动时原生注入给 Codex 与 ACP Agent；配置与密钥仅存于本机 Hub 私有目录（0600），不会写入仓库。"
-            : "全局 MCP Server 默认对所有项目生效，可在单个项目的 MCP 设置中按 ID 覆盖或停用。"}
+            : "全局 MCP Server 默认对当前设备下所有项目生效，可在单个项目的 MCP 设置中按 ID 覆盖或停用。"}
         </p>
         <div className="flex flex-wrap items-center gap-2">
-          {scope === "project" && !hasGiteePreset && (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              data-testid="mcp-add-gitee-preset-btn"
-              loading={saving}
-              onClick={() => void handleAddGiteePreset()}
-            >
-              <Sparkles aria-hidden="true" className="size-3" />
-              <span>一键添加 Gitee 官方 MCP</span>
-            </Button>
-          )}
           <Button
             type="button"
             size="xs"
@@ -347,15 +305,6 @@ export function McpSettingsSection({
           </Button>
         </div>
       </div>
-
-      {scope === "project" && hasGiteePreset && !giteeTokenAvailable && (
-        <Alert variant="warning">
-          <AlertDescription className="text-foreground">
-            已配置 Gitee MCP，但尚未检测到可用的 Gitee 企业访问令牌。请在「Gitee」分区录入项目独立令牌或配置环境变量{" "}
-            <code className="font-mono">GITEE_ENT_MCP_ACCESS_TOKEN</code>。
-          </AlertDescription>
-        </Alert>
-      )}
 
       {/* Inline editor */}
       {editor && (
@@ -470,21 +419,6 @@ export function McpSettingsSection({
                   className="w-full rounded-lg border border-input bg-background px-2.5 py-2 font-mono text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 />
               </div>
-
-              {scope === "project" && (
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-background px-3 py-2">
-                  <div className="flex flex-col gap-0.5">
-                    <span className="font-medium text-foreground">自动注入当前项目 Gitee 令牌</span>
-                    <span className="text-[11px] text-muted-foreground">
-                      启动时动态把项目 Gitee 令牌（或环境变量）注入为 <code className="font-mono">GITEE_ENT_MCP_ACCESS_TOKEN</code>
-                    </span>
-                  </div>
-                  <Switch
-                    checked={editor.bindProjectGiteeToken}
-                    onCheckedChange={(checked) => setEditor({ ...editor, bindProjectGiteeToken: checked })}
-                  />
-                </div>
-              )}
 
               {/* Secret env pairs */}
               <div className="flex flex-col gap-2">
@@ -707,15 +641,9 @@ export function McpSettingsSection({
             </EmptyDescription>
           </EmptyHeader>
           <EmptyContent className="flex flex-wrap justify-center gap-2">
-            {scope === "project" && (
-              <Button type="button" size="xs" variant="outline" loading={saving} onClick={() => void handleAddGiteePreset()}>
-                <Sparkles aria-hidden="true" className="size-3" />
-                <span>一键添加 Gitee 官方 MCP</span>
-              </Button>
-            )}
             <Button type="button" size="xs" variant="outline" onClick={() => setEditor(emptyEditor())}>
               <Plus aria-hidden="true" className="size-3" />
-              <span>手动添加</span>
+              <span>添加 MCP</span>
             </Button>
           </EmptyContent>
         </Empty>
@@ -738,11 +666,6 @@ export function McpSettingsSection({
                     <Badge size="sm" variant="secondary">
                       {server.transport}
                     </Badge>
-                    {server.secretRefs?.GITEE_ENT_MCP_ACCESS_TOKEN === "project_gitee_token" && (
-                      <Badge size="sm" variant="info">
-                        复用项目 Gitee 令牌
-                      </Badge>
-                    )}
                     {server.envKeys.length > 0 && (
                       <Badge size="sm" variant="secondary">
                         {server.envKeys.length} 个环境变量

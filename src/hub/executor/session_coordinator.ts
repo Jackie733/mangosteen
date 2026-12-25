@@ -128,6 +128,7 @@ export class SessionCoordinator {
     afterBaseBranchHead?: string | null;
     action: AgentAction;
     outputLanguage?: OutputLanguage;
+    mcpSignature?: string;
   }): Promise<void> {
     const finalPlanHash = computePlanHash(readTaskPlanMarkdown(input.root, input.taskId));
     await updateTaskProviderSession(input.root, input.taskId, input.bucketKey, {
@@ -148,6 +149,7 @@ export class SessionCoordinator {
         : {}),
       lastSyncedMode: input.action === "plan" ? "plan" : "auto",
       ...(input.outputLanguage ? { lastSyncedOutputLanguage: input.outputLanguage } : {}),
+      lastSyncedMcpSignature: input.mcpSignature || null,
     });
   }
 

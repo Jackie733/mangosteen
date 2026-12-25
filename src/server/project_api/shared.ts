@@ -5,7 +5,6 @@ import {
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type { TaskSummary } from "../../core/types.ts";
-import type { GiteeApiDeps } from "../../core/gitee.ts";
 import type { GitHubCommandDeps } from "../../core/github.ts";
 import type { HubExecutor } from "../../hub/executor.ts";
 import type { PreviewManager } from "../../hub/preview.ts";
@@ -18,7 +17,6 @@ export interface ProjectApiDeps {
   broadcastUi: (event: Record<string, unknown>) => void;
   ensureWatcherFor?: (root: string) => void;
   githubDeps?: GitHubCommandDeps;
-  giteeDeps?: GiteeApiDeps;
 }
 
 export interface ProjectApiContext extends ProjectApiDeps {}

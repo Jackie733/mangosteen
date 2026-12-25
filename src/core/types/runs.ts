@@ -474,4 +474,6 @@ export interface ProviderSessionCursor {
   lastSyncedMode?: "auto" | "plan";
   /** Effective output language of the last synced run; emits a language reminder on native_resume when changed. */
   lastSyncedOutputLanguage?: OutputLanguage;
+  /** Stable fingerprint of mounted MCP servers at last sync (null/"" when none); announces MCP changes on native_resume. */
+  lastSyncedMcpSignature?: string | null;
 }

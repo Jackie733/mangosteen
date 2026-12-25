@@ -548,6 +548,7 @@ interface CodexTurnBinding {
   reasoningDeltas: Map<string, string>;
   completedAgentItems: Set<string>;
   completedReasoningItems: Set<string>;
+  reportedMcpStatuses: Set<string>;
   replyTracker: ReturnType<typeof createReplySegmentTracker>;
   turnCompletionPromise: Promise<Record<string, unknown>>;
   resolveTurnCompletion: (turn: Record<string, unknown>) => void;
@@ -586,6 +587,7 @@ function createCodexTurnBinding(options: CodexAppServerOptions): CodexTurnBindin
     reasoningDeltas: new Map<string, string>(),
     completedAgentItems: new Set<string>(),
     completedReasoningItems: new Set<string>(),
+    reportedMcpStatuses: new Set<string>(),
     replyTracker: createReplySegmentTracker(),
     turnCompletionPromise,
     resolveTurnCompletion,
@@ -1619,6 +1621,31 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             callId: itemId,
             outputDelta: delta.slice(0, 512),
           });
+        }
+      }
+      return;
+    }
+
+    if (method === "mcpServer/startupStatus/updated") {
+      const name = typeof params.name === "string" ? params.name.trim() : "";
+      const status = typeof params.status === "string" ? params.status.trim() : "";
+      const configured = name && options.mcpServers?.some((s) => s.id === name);
+      if (configured && (status === "ready" || status === "failed")) {
+        const errText = typeof params.error === "string" ? params.error.trim() : "";
+        const dedupKey = `${name}:${status}:${errText}`;
+        if (!turn.reportedMcpStatuses.has(dedupKey)) {
+          turn.reportedMcpStatuses.add(dedupKey);
+          options.onActivity?.();
+          if (status === "failed") {
+            const detail = errText ? `：${errText}` : "";
+            options.onWarning?.(`[mangosteen] ⚠️ MCP「${name}」启动失败${detail}\n`);
+          } else {
+            const dur =
+              typeof params.durationMs === "number" && Number.isFinite(params.durationMs)
+                ? ` (${Math.round(params.durationMs)}ms)`
+                : "";
+            options.onDisplayText?.(`🔌 MCP 已就绪: ${name}${dur}\n`);
+          }
         }
       }
       return;

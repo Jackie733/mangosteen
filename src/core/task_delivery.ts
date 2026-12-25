@@ -22,7 +22,6 @@ import {
   squashBranchCommitsToSingleCommit,
 } from "./git.ts";
 import { execGit, revParseCommit } from "./git/commands.ts";
-import { createOrUpdateGiteePr, viewGiteePr, type GiteeApiDeps } from "./gitee.ts";
 import { createOrUpdateGitHubPr, viewGitHubPr, type GitHubCommandDeps } from "./github.ts";
 import { appendTaskMessage, recordTaskDelivery } from "./task_engine.ts";
 import { readProjectMeta, readTaskIndex, readTaskState, updateTaskIndexDiffStats } from "./task_store.ts";
@@ -836,7 +835,7 @@ export async function pushTaskDeliveryToRemote(
 }
 
 /**
- * Squashes worktree commits, pushes branch, and opens a GitHub or Gitee PR.
+ * Squashes worktree commits, pushes branch, and opens a GitHub PR.
  * Optionally releases the local worktree immediately if the user prefers.
  */
 export async function createTaskPr(
@@ -849,7 +848,6 @@ export async function createTaskPr(
     baseBranch?: string;
     releaseLocalWorktree?: boolean;
     githubDeps?: GitHubCommandDeps;
-    giteeDeps?: GiteeApiDeps;
   } = {},
 ): Promise<{ delivery: TaskDeliveryState; pr: TaskPrLink }> {
   const base = canonicalRoot(projectRoot);
@@ -862,8 +860,8 @@ export async function createTaskPr(
     throw new MangosteenError("invalid_input", "当前任务没有活跃的 Worktree 沙箱");
   }
   const remote = await detectRemoteProvider(base, projectMeta);
-  if (!remote.provider || !remote.repo) {
-    throw new MangosteenError("invalid_input", "未检测到有效的 GitHub 或 Gitee 远程仓库配置");
+  if (remote.provider !== "github" || !remote.repo) {
+    throw new MangosteenError("invalid_input", "未检测到有效的 GitHub 远程仓库配置（其他托管平台请通过通用 MCP 操作 PR）");
   }
 
   const wt = canonicalRoot(state.worktree.path);
@@ -876,7 +874,6 @@ export async function createTaskPr(
     opts.baseBranch?.trim() ||
     state.worktree.baseBranch ||
     projectMeta.github?.defaultBaseBranch ||
-    projectMeta.gitee?.defaultBaseBranch ||
     (await resolveDefaultBaseBranch(base)) ||
     "main";
 
@@ -912,57 +909,29 @@ export async function createTaskPr(
 
   await pushBranchToRemote(wt, branch, "origin", { forceWithLease: isOwned });
 
-  let pr: TaskPrLink;
-  if (remote.provider === "github") {
-    const created = await createOrUpdateGitHubPr(
-      {
-        root: wt,
-        repo: remote.repo,
-        headBranch: branch,
-        baseBranch,
-        title: prTitle,
-        ...(explicitPrBody !== undefined ? { body: explicitPrBody } : {}),
-        defaultCreateBody,
-      },
-      opts.githubDeps,
-    );
-    pr = {
-      provider: "github",
+  const created = await createOrUpdateGitHubPr(
+    {
+      root: wt,
       repo: remote.repo,
-      number: created.number,
-      url: created.url,
-      title: created.title || prTitle,
       headBranch: branch,
       baseBranch,
-      state: "open",
-      lastSyncedAt: Date.now(),
-    };
-  } else {
-    const created = await createOrUpdateGiteePr(
-      {
-        repo: remote.repo,
-        enterprise: projectMeta.gitee?.enterprise ?? null,
-        headBranch: branch,
-        baseBranch,
-        title: prTitle,
-        ...(explicitPrBody !== undefined ? { body: explicitPrBody } : {}),
-        defaultCreateBody,
-      },
-      opts.giteeDeps,
-    );
-    pr = {
-      provider: "gitee",
-      repo: remote.repo,
-      number: created.number,
-      providerId: created.providerId ?? null,
-      url: created.url,
-      title: created.title || prTitle,
-      headBranch: branch,
-      baseBranch,
-      state: "open",
-      lastSyncedAt: Date.now(),
-    };
-  }
+      title: prTitle,
+      ...(explicitPrBody !== undefined ? { body: explicitPrBody } : {}),
+      defaultCreateBody,
+    },
+    opts.githubDeps,
+  );
+  const pr: TaskPrLink = {
+    provider: "github",
+    repo: remote.repo,
+    number: created.number,
+    url: created.url,
+    title: created.title || prTitle,
+    headBranch: branch,
+    baseBranch,
+    state: "open",
+    lastSyncedAt: Date.now(),
+  };
 
   const delivery: TaskDeliveryState = {
     deliveredAt: Date.now(),
@@ -997,7 +966,7 @@ export async function createTaskPr(
 export type PrWorktreeRetainReason = "task_busy" | "worktree_locked" | "git_unreadable" | "dirty_or_diverged";
 
 /**
- * Syncs PR state from GitHub/Gitee; if merged, safely cleans up the local
+ * Syncs PR state from GitHub; if merged, safely cleans up the local
  * worktree & branch and closes the task only when local edits cannot be lost.
  * Both manual and background sync share the same fail-closed protection by default.
  */
@@ -1029,7 +998,6 @@ export async function syncTaskPrStatus(
   taskId: string,
   opts: {
     githubDeps?: GitHubCommandDeps;
-    giteeDeps?: GiteeApiDeps;
     /**
      * Kept for backward compatibility. Fail-closed safe cleanup is now always the default
      * unless `forceDiscardWorktree: true` is explicitly passed.
@@ -1059,37 +1027,20 @@ export async function syncTaskPrStatus(
     throw new MangosteenError("not_found", "当前任务尚未关联 PR");
   }
 
-  let updatedPr: TaskPrLink;
-  if (existingPr.provider === "github") {
-    const view = await viewGitHubPr({ root: base, repo: existingPr.repo, prNumber: existingPr.number }, opts.githubDeps);
-    updatedPr = {
-      ...existingPr,
-      state: view.state,
-      mergedAt: view.mergedAt ?? null,
-      mergeCommit: view.mergeCommit ?? null,
-      ...(view.headRefOid ? { headRefOid: view.headRefOid } : {}),
-      ...(view.ciStatus !== undefined ? { ciStatus: view.ciStatus } : {}),
-      ...(view.ciFailedNames ? { ciFailedNames: view.ciFailedNames } : { ciFailedNames: undefined }),
-      lastSyncedAt: Date.now(),
-    };
-  } else {
-    const view = await viewGiteePr(
-      {
-        repo: existingPr.repo,
-        enterprise: readProjectMeta(base).gitee?.enterprise ?? null,
-        prNumber: existingPr.number,
-        providerId: existingPr.providerId ?? null,
-      },
-      opts.giteeDeps,
-    );
-    updatedPr = {
-      ...existingPr,
-      state: view.state,
-      mergedAt: view.mergedAt ?? null,
-      mergeCommit: view.mergeCommit ?? null,
-      lastSyncedAt: Date.now(),
-    };
+  if (existingPr.provider !== "github") {
+    throw new MangosteenError("capability_unsupported", "仅内置支持 GitHub PR 状态同步；其他托管平台请通过通用 MCP 查询");
   }
+  const view = await viewGitHubPr({ root: base, repo: existingPr.repo, prNumber: existingPr.number }, opts.githubDeps);
+  const updatedPr: TaskPrLink = {
+    ...existingPr,
+    state: view.state,
+    mergedAt: view.mergedAt ?? null,
+    mergeCommit: view.mergeCommit ?? null,
+    ...(view.headRefOid ? { headRefOid: view.headRefOid } : {}),
+    ...(view.ciStatus !== undefined ? { ciStatus: view.ciStatus } : {}),
+    ...(view.ciFailedNames ? { ciFailedNames: view.ciFailedNames } : { ciFailedNames: undefined }),
+    lastSyncedAt: Date.now(),
+  };
 
   const merged = updatedPr.state === "merged";
   let cleanedWorktree = false;

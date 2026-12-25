@@ -22,7 +22,6 @@ import {
   resolveDefaultBaseBranch,
 } from "./git.ts";
 import { execGit, resolveGitToplevel, revParseCommit } from "./git/commands.ts";
-import { parseGiteeRepoFromRemoteUrl } from "./gitee.ts";
 import { parseGitHubRepoFromRemoteUrl } from "./github.ts";
 import { listCodeRootFiles } from "./task_engine.ts";
 import { readProjectMeta, readTaskState, updateTaskIndexDiffStats } from "./task_store.ts";
@@ -76,13 +75,10 @@ export async function detectRemoteProvider(
   projectMeta: ReturnType<typeof readProjectMeta>,
 ): Promise<{ provider: GitRemoteProvider | null; repo: string | null }> {
   if (projectMeta.github?.repo) return { provider: "github", repo: projectMeta.github.repo };
-  if (projectMeta.gitee?.repo) return { provider: "gitee", repo: projectMeta.gitee.repo };
   const remoteUrl = await getGitRemoteUrl(projectRoot);
   if (!remoteUrl) return { provider: null, repo: null };
   const gh = parseGitHubRepoFromRemoteUrl(remoteUrl);
   if (gh) return { provider: "github", repo: gh };
-  const gitee = parseGiteeRepoFromRemoteUrl(remoteUrl);
-  if (gitee) return { provider: "gitee", repo: gitee };
   return { provider: null, repo: null };
 }
 

@@ -32,7 +32,6 @@ import {
   type ProjectCheckCommand,
   type ProjectChecksConfig,
   type ProjectGitHubConfig,
-  type ProjectGiteeConfig,
   type ProjectMetadata,
   type ProjectWorktreeConfig,
   type ProviderSessionCursor,
@@ -186,7 +185,6 @@ export async function updateProjectConfig(
     automation?: Record<string, unknown>;
     checks?: ProjectChecksConfig;
     github?: ProjectGitHubConfig | null;
-    gitee?: ProjectGiteeConfig | null;
     worktree?: Partial<ProjectWorktreeConfig>;
   },
 ): Promise<ProjectMetadata> {
@@ -207,11 +205,6 @@ export async function updateProjectConfig(
         ? { github: undefined }
         : patch.github !== undefined
           ? { github: patch.github }
-          : {}),
-      ...(patch.gitee === null
-        ? { gitee: undefined }
-        : patch.gitee !== undefined
-          ? { gitee: patch.gitee }
           : {}),
       ...(patch.worktree !== undefined
         ? {

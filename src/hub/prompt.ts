@@ -327,6 +327,10 @@ export function buildTurnPromptWithMetrics(input: {
   skillName?: string;
   outputLanguage?: OutputLanguage;
   checks?: ProjectChecksConfig;
+  /** Effective MCP servers mounted for this turn (ids + names only, never secrets). */
+  mcpServers?: ReadonlyArray<{ id: string; name: string }>;
+  /** Stable fingerprint of mounted MCP servers for delta notices on native_resume. */
+  mcpSignature?: string;
   /** Exclude the just-appended user message from history delta when building prompt. */
   excludeMessageId?: string;
 }): BuiltPromptWithMetrics {
@@ -578,6 +582,46 @@ export function buildTurnPromptWithMetrics(input: {
         `${label} ${languageDirective(effectiveOutputLanguage)}`,
       ),
     );
+  }
+
+  // Generic mounted MCP notice: emitted on fresh turns when MCP servers are active,
+  // or on native_resume whenever the mounted MCP signature changed since the last synced turn.
+  const mountedMcp = input.mcpServers ?? [];
+  const currentMcpSig = input.mcpSignature ?? "";
+  const prevMcpSig = input.cursor?.lastSyncedMcpSignature ?? "";
+  const formatMcpList = () =>
+    mountedMcp.map((s) => (s.name && s.name !== s.id ? `\`${s.id}\` (${s.name})` : `\`${s.id}\``)).join(", ");
+  if (input.handoffMode !== "native_resume") {
+    if (mountedMcp.length > 0) {
+      entries.push(
+        makeSectionEntry(
+          "mcp_servers",
+          "已挂载 MCP",
+          7,
+          `[MCP] Available MCP servers in this session: ${formatMcpList()}. Use their MCP tools directly when relevant.`,
+        ),
+      );
+    }
+  } else if (currentMcpSig !== prevMcpSig) {
+    if (mountedMcp.length > 0) {
+      entries.push(
+        makeSectionEntry(
+          "mcp_servers",
+          "MCP 配置更新",
+          7,
+          `[MCP Updated] Available MCP servers in this session: ${formatMcpList()}. Use their MCP tools directly when relevant.`,
+        ),
+      );
+    } else if (prevMcpSig) {
+      entries.push(
+        makeSectionEntry(
+          "mcp_servers",
+          "MCP 配置更新",
+          7,
+          "[MCP Updated] No custom MCP servers are mounted in this session.",
+        ),
+      );
+    }
   }
 
   // Dynamic user message at the tail (0-byte wrapper on unchanged native_resume).

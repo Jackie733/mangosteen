@@ -39,7 +39,6 @@ export const qk = {
   hubMcp: (nodeId?: string) => ["hub", "mcp", nodeId ?? "local"] as const,
   hubAttention: ["hubAttention"] as const,
   project: (projectId: string | null) => ["project", projectId ?? "__local__"] as const,
-  projectGitee: (projectId: string | null) => ["projectGitee", projectId ?? "__local__"] as const,
   projectMcp: (projectId: string | null) => ["projectMcp", projectId ?? "__local__"] as const,
   projectBranches: (projectId: string | null) => ["projectBranches", projectId ?? "__local__"] as const,
   tasks: (projectId: string | null, scope: string, q: string) => ["tasks", projectId ?? "__local__", scope, q] as const,
@@ -161,15 +160,6 @@ export function useProjectBranchesQuery(projectId: string | null, enabled = true
     enabled,
     staleTime: 5_000,
     queryFn: () => api.listProjectBranches(projectId),
-  });
-}
-
-export function useProjectGiteeQuery(projectId: string | null, enabled = true) {
-  return useQuery({
-    queryKey: qk.projectGitee(projectId),
-    enabled,
-    staleTime: 5_000,
-    queryFn: () => api.getProjectGiteeStatus(projectId),
   });
 }
 

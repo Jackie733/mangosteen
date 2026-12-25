@@ -101,7 +101,6 @@ export type {
   ProjectCheckCommand,
   ProjectChecksConfig,
   ProjectGitHubConfig,
-  ProjectGiteeConfig,
   ProjectWorktreeConfig,
   ProjectMetadata,
 } from "./types/project.ts";

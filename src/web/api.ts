@@ -18,7 +18,6 @@ import type {
   ProjectBranchesResponse,
   ProjectChecksConfig,
   ProjectGitHubConfig,
-  ProjectGiteeConfig,
   ProjectMetadata,
   ProjectWorktreeConfig,
   ReviewFindingDisposition,
@@ -41,10 +40,8 @@ import type {
   TaskTier,
   WorkspaceKind,
 } from "../core/types.ts";
-import type { GiteeEnvironmentStatus } from "../core/gitee.ts";
 import type { FeishuSettingsUpdate, FeishuSettingsView } from "../hub/channels/feishu_manager.ts";
 import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
-import type { GiteeTokenSource } from "../hub/gitee_secrets.ts";
 import type { McpServerTestResult, McpServerUpsertInput, SanitizedMcpServer } from "../core/mcp_types.ts";
 import type { NodeSummary } from "../hub/nodes/types.ts";
 import type {
@@ -58,35 +55,10 @@ import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
 
 export type { NodeSummary, ProjectBranchItem, ProjectBranchesResponse };
 
-export interface ProjectGiteeStatusResponse {
-  config: ProjectGiteeConfig | null;
-  detectedRepo: string | null;
-  detectedEnterprise: string | null;
-  detectedBaseBranch: string;
-  tokenSource: GiteeTokenSource;
-  projectTokenSet: boolean;
-  envTokenSet: boolean;
-}
-
-export interface ProjectGiteeTestResponse {
-  status: GiteeEnvironmentStatus;
-  tokenSource: GiteeTokenSource;
-  projectTokenSet: boolean;
-  envTokenSet: boolean;
-}
-
-export interface ProjectGiteeTokenResponse {
-  ok: boolean;
-  tokenSource: GiteeTokenSource;
-  projectTokenSet: boolean;
-  envTokenSet: boolean;
-}
-
 export interface ProjectMcpResponse {
   ok: boolean;
   servers: SanitizedMcpServer[];
   globalServers: SanitizedMcpServer[];
-  giteeTokenAvailable: boolean;
 }
 
 export interface HubMcpResponse {
@@ -612,7 +584,6 @@ export const api = {
       outputLanguage?: OutputLanguage | null;
       checks?: ProjectChecksConfig;
       github?: ProjectGitHubConfig | null;
-      gitee?: ProjectGiteeConfig | null;
       worktree?: Partial<ProjectWorktreeConfig>;
     },
     projectId?: string | null,
@@ -645,25 +616,6 @@ export const api = {
       projectUrl("/api/project/branches/create", projectId),
       { method: "POST", body: JSON.stringify(input) },
     ),
-  getProjectGiteeStatus: (projectId?: string | null) =>
-    reqJson<ProjectGiteeStatusResponse>(projectUrl("/api/project/gitee/status", projectId)),
-  testProjectGitee: (
-    input: { repo?: string; enterprise?: string; defaultBaseBranch?: string; token?: string },
-    projectId?: string | null,
-  ) =>
-    reqJson<ProjectGiteeTestResponse>(projectUrl("/api/project/gitee/test", projectId), {
-      method: "POST",
-      body: JSON.stringify(input),
-    }),
-  setProjectGiteeToken: (token: string, projectId?: string | null) =>
-    reqJson<ProjectGiteeTokenResponse>(projectUrl("/api/project/gitee/token", projectId), {
-      method: "PUT",
-      body: JSON.stringify({ token }),
-    }),
-  clearProjectGiteeToken: (projectId?: string | null) =>
-    reqJson<ProjectGiteeTokenResponse>(projectUrl("/api/project/gitee/token", projectId), {
-      method: "DELETE",
-    }),
   getProjectMcp: (projectId?: string | null) =>
     reqJson<ProjectMcpResponse>(projectUrl("/api/project/mcp", projectId)),
   createProjectMcp: (input: McpServerUpsertInput, projectId?: string | null) =>
