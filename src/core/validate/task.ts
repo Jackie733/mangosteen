@@ -1,5 +1,5 @@
 import { MangosteenError } from "../errors.ts";
-import { HARNESS_IDS } from "../types/project.ts";
+import { GIT_REMOTE_PROVIDERS, HARNESS_IDS } from "../types/project.ts";
 import {
   REVIEW_CHECK_STATUSES,
   REVIEW_FINDING_DISPOSITIONS,
@@ -503,6 +503,23 @@ export function validateTaskState(raw: unknown): TaskState {
   };
 }
 
+const PR_SUMMARY_STATES = ["open", "merged", "closed"] as const;
+const PR_CI_STATUSES = ["pending", "success", "failure", "neutral"] as const;
+
+function isValidTaskPrSummary(raw: unknown): boolean {
+  if (raw === undefined || raw === null) return true;
+  if (!isRecord(raw)) return false;
+  return (
+    (GIT_REMOTE_PROVIDERS as readonly string[]).includes(String(raw.provider)) &&
+    isSafeInt(raw.number, 1) &&
+    isSafeText(raw.url, 2048) &&
+    (PR_SUMMARY_STATES as readonly string[]).includes(String(raw.state)) &&
+    (raw.ciStatus === undefined ||
+      raw.ciStatus === null ||
+      (PR_CI_STATUSES as readonly string[]).includes(String(raw.ciStatus)))
+  );
+}
+
 export function validateTaskIndex(raw: unknown): TaskIndexFile {
   if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "tasks/index.json 必须是对象");
   assertSafeExtensionKeys(raw, "tasks/index.json");
@@ -520,7 +537,15 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
       (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan") ||
       (item.baseBranch !== undefined && item.baseBranch !== null && !isSafeText(item.baseBranch, MAX_GIT_BRANCH_BYTES)) ||
       (item.branchMode !== undefined && !(TASK_BRANCH_MODES as readonly string[]).includes(String(item.branchMode))) ||
-      (item.hasPendingQuestions !== undefined && typeof item.hasPendingQuestions !== "boolean")
+      (item.hasPendingQuestions !== undefined && typeof item.hasPendingQuestions !== "boolean") ||
+      (item.hasUndeliveredChanges !== undefined && typeof item.hasUndeliveredChanges !== "boolean") ||
+      (item.observedCodeTreeHash !== undefined &&
+        item.observedCodeTreeHash !== null &&
+        !isSafeText(item.observedCodeTreeHash, 128)) ||
+      (item.observedBaseBranchHead !== undefined &&
+        item.observedBaseBranchHead !== null &&
+        !isSafeText(item.observedBaseBranchHead, 128)) ||
+      !isValidTaskPrSummary(item.pr)
     ) {
       throw new MangosteenError("corrupt_record", "tasks/index.json 条目损坏");
     }

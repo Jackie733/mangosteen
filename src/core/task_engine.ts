@@ -10,7 +10,7 @@ import {
   taskAttachmentsDir,
   type ServedAttachment,
 } from "./attachments.ts";
-import { findPendingAsyncQuestionMessage, normalizePersistedQuestions } from "./elicitation.ts";
+import { normalizePersistedQuestions } from "./elicitation.ts";
 import { MangosteenError } from "./errors.ts";
 import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
 import { truncateUtf8 } from "./validate/primitives.ts";
@@ -62,7 +62,7 @@ import {
   type TaskWorktreeState,
 } from "./types.ts";
 import {
-  compareTaskIndexEntries,
+  computeEffectiveTaskSignals,
   createTaskRecord,
   deleteTaskRecord,
   ensureGitLocalExclude,
@@ -238,6 +238,8 @@ export function deriveTaskStatus(
     checksAllPassed: boolean | null;
     reviewVerdict: "pass" | "concern" | "block" | null;
     hasCodeChanges: boolean;
+    hasOpenPr?: boolean;
+    hasUndeliveredChanges?: boolean;
   },
   runtime: RuntimeTaskSignals = {},
 ): TaskDerivedStatus {
@@ -252,8 +254,24 @@ export function deriveTaskStatus(
   if (runtime.isRunning) return "running";
   if (input.checksAllPassed === false) return "checks_failed";
   if (input.reviewVerdict === "block" || input.reviewVerdict === "concern") return "review_concern";
+  if (input.hasOpenPr) {
+    return input.hasUndeliveredChanges ? "ready_to_deliver" : "idle";
+  }
   if (input.hasCodeChanges) return "ready_to_deliver";
   return "idle";
+}
+
+export function compareTaskSummaries(
+  a: Pick<TaskSummary, "pinned" | "isRunning" | "derivedStatus" | "updatedAt">,
+  b: Pick<TaskSummary, "pinned" | "isRunning" | "derivedStatus" | "updatedAt">,
+): number {
+  const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+  if (pinDiff !== 0) return pinDiff;
+  const runDiff =
+    Number(Boolean(b.isRunning || b.derivedStatus === "running")) -
+    Number(Boolean(a.isRunning || a.derivedStatus === "running"));
+  if (runDiff !== 0) return runDiff;
+  return b.updatedAt - a.updatedAt;
 }
 
 export function computeTaskSummary(entry: TaskIndexEntry, runtime: RuntimeTaskSignals = {}): TaskSummary {
@@ -268,6 +286,8 @@ export function computeTaskSummary(entry: TaskIndexEntry, runtime: RuntimeTaskSi
         checksAllPassed: entry.checksAllPassed,
         reviewVerdict: entry.reviewVerdict,
         hasCodeChanges,
+        hasOpenPr: entry.pr?.state === "open",
+        hasUndeliveredChanges: entry.hasUndeliveredChanges,
       },
       runtime,
     ),
@@ -293,53 +313,22 @@ export function computeTaskDetail(
   const currentCodeTreeHash = isClosed ? null : (opts.currentCodeTreeHash ?? null);
   const currentBaseBranchHead = isClosed ? null : (opts.currentBaseBranchHead ?? null);
   const behindCommits = isClosed ? 0 : Math.max(0, opts.behindCommits ?? 0);
-  const checksTreeStale = Boolean(
-    !isClosed &&
-      state.latestChecks &&
-      currentCodeTreeHash &&
-      state.latestChecks.codeTreeHash !== currentCodeTreeHash,
-  );
-  const checksBaseDrifted = Boolean(
-    !isClosed &&
-      state.latestChecks &&
-      currentBaseBranchHead &&
-      state.latestChecks.baseBranchHead &&
-      state.latestChecks.baseBranchHead !== currentBaseBranchHead,
-  );
-  const checksStale = checksTreeStale || checksBaseDrifted;
-  const reviewTreeStale = Boolean(
-    !isClosed &&
-      state.latestReview &&
-      currentCodeTreeHash &&
-      state.latestReview.reviewedCodeTreeHash &&
-      state.latestReview.reviewedCodeTreeHash !== currentCodeTreeHash,
-  );
-  const reviewBaseDrifted = Boolean(
-    !isClosed &&
-      state.latestReview &&
-      currentBaseBranchHead &&
-      state.latestReview.reviewedBaseBranchHead &&
-      state.latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
-  );
-  const reviewStale = reviewTreeStale || reviewBaseDrifted;
+  const signals = computeEffectiveTaskSignals(state, {
+    currentCodeTreeHash,
+    currentBaseBranchHead,
+  });
   const hasCodeChanges = diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0;
-  const hasPendingQuestions =
-    state.status === "open" && findPendingAsyncQuestionMessage(state.messages) !== null;
+  const hasOpenPr = !isClosed && state.delivery?.mode === "pr" && state.delivery.pr?.state === "open";
   const derivedStatus = deriveTaskStatus(
     {
       status: state.status,
       attentionReason: state.attentionReason,
-      hasPendingQuestions,
-      checksAllPassed:
-        state.latestChecks && !checksStale
-          ? state.latestChecks.allPassed
-            ? state.latestChecks.partial
-              ? null
-              : true
-            : false
-          : null,
-      reviewVerdict: state.latestReview && !reviewStale ? state.latestReview.verdict : null,
+      hasPendingQuestions: signals.hasPendingQuestions,
+      checksAllPassed: signals.checksAllPassed,
+      reviewVerdict: signals.reviewVerdict,
       hasCodeChanges,
+      hasOpenPr,
+      hasUndeliveredChanges: signals.hasUndeliveredChanges,
     },
     opts.runtime,
   );
@@ -348,10 +337,10 @@ export function computeTaskDetail(
     derivedStatus,
     planMarkdown,
     diffStats,
-    checksStale,
-    reviewStale,
-    checksBaseDrifted,
-    reviewBaseDrifted,
+    checksStale: signals.checksStale,
+    reviewStale: signals.reviewStale,
+    checksBaseDrifted: signals.checksBaseDrifted,
+    reviewBaseDrifted: signals.reviewBaseDrifted,
     behindCommits,
     currentBaseBranchHead,
     currentCodeTreeHash,
@@ -389,7 +378,7 @@ export function listTasks(
     }
     summaries.push(computeTaskSummary(entry, opts.runtimeByTaskId?.get(entry.id)));
   }
-  summaries.sort(compareTaskIndexEntries);
+  summaries.sort(compareTaskSummaries);
   return summaries;
 }
 
@@ -517,17 +506,24 @@ export async function updateTaskMeta(
     compactedSummary?: string | null;
     compactedFiles?: TaskCompactedFileSet | null;
   },
-  expectedRevision?: number,
+  expectedRevisionOrOpts?: number | { expectedRevision?: number; preserveUpdatedAt?: boolean },
 ): Promise<TaskState> {
+  const expectedRevision =
+    typeof expectedRevisionOrOpts === "number" ? expectedRevisionOrOpts : expectedRevisionOrOpts?.expectedRevision;
+  const explicitPreserveUpdatedAt =
+    typeof expectedRevisionOrOpts === "object" && expectedRevisionOrOpts !== null
+      ? expectedRevisionOrOpts.preserveUpdatedAt
+      : undefined;
   const preserveUpdatedAt =
-    patch.pinned !== undefined &&
-    patch.title === undefined &&
-    patch.mode === undefined &&
-    patch.tier === undefined &&
-    patch.worktree === undefined &&
-    patch.attentionReason === undefined &&
-    patch.compactedSummary === undefined &&
-    patch.compactedFiles === undefined;
+    explicitPreserveUpdatedAt ??
+    (patch.pinned !== undefined &&
+      patch.title === undefined &&
+      patch.mode === undefined &&
+      patch.tier === undefined &&
+      patch.worktree === undefined &&
+      patch.attentionReason === undefined &&
+      patch.compactedSummary === undefined &&
+      patch.compactedFiles === undefined);
   return mutateTask(root, taskId, expectedRevision, (current) => {
     const nextState: TaskState = {
       ...current,
@@ -701,6 +697,7 @@ export async function appendTaskMessage(
     at?: number;
     autoTitle?: boolean;
     pasteBlockHints?: TaskPasteBlockHint[];
+    preserveUpdatedAt?: boolean;
   },
 ): Promise<{ state: TaskState; message: TaskMessage }> {
   let createdMessage!: TaskMessage;
@@ -777,6 +774,7 @@ export async function appendTaskMessage(
         messages: nextMessages,
         attentionReason: input.role === "user" ? null : current.attentionReason,
       },
+      ...(input.preserveUpdatedAt ? { preserveUpdatedAt: true } : {}),
     };
   });
   return { state, message: createdMessage };
@@ -1099,6 +1097,8 @@ export async function recordTaskChecks(
       latestChecks: snapshot,
     },
     ...(diffStats ? { diffStats } : {}),
+    ...(snapshot.codeTreeHash ? { observedCodeTreeHash: snapshot.codeTreeHash } : {}),
+    ...(snapshot.baseBranchHead ? { observedBaseBranchHead: snapshot.baseBranchHead } : {}),
   }));
 }
 
@@ -1112,6 +1112,8 @@ export async function recordTaskReview(
       ...current,
       latestReview: report,
     },
+    ...(report.reviewedCodeTreeHash ? { observedCodeTreeHash: report.reviewedCodeTreeHash } : {}),
+    ...(report.reviewedBaseBranchHead ? { observedBaseBranchHead: report.reviewedBaseBranchHead } : {}),
   }));
 }
 
@@ -1261,7 +1263,9 @@ export async function recordTaskDelivery(
   opts: {
     closeTask?: boolean;
     clearWorktree?: boolean;
+    clearAttention?: boolean | ((currentAttentionReason: string | null | undefined) => boolean);
     preserveBranch?: boolean;
+    preserveUpdatedAt?: boolean;
     advanceBaseHead?: string | null;
     diffStats?: TaskDiffStats;
   } = {},
@@ -1284,13 +1288,31 @@ export async function recordTaskDelivery(
             baseHead: opts.advanceBaseHead,
           }
         : undefined;
+    const shouldClearAttention =
+      !opts.closeTask &&
+      (typeof opts.clearAttention === "function"
+        ? opts.clearAttention(current.attentionReason)
+        : Boolean(opts.clearAttention));
+    const deliveredNewTree =
+      !opts.closeTask &&
+      !opts.clearWorktree &&
+      Boolean(delivery.codeTreeHash) &&
+      (current.delivery?.deliveredAt !== delivery.deliveredAt ||
+        (current.delivery?.codeTreeHash ?? null) !== delivery.codeTreeHash);
     return {
       state: {
         ...current,
         delivery,
         ...(opts.closeTask ? { status: "closed" as const, closedAt: now, attentionReason: null } : {}),
+        ...(shouldClearAttention ? { attentionReason: null } : {}),
         ...(nextWorktree ? { worktree: nextWorktree } : {}),
       },
+      ...(opts.preserveUpdatedAt ? { preserveUpdatedAt: true } : {}),
+      ...(opts.closeTask || opts.clearWorktree
+        ? { observedCodeTreeHash: null, observedBaseBranchHead: null }
+        : deliveredNewTree
+          ? { observedCodeTreeHash: delivery.codeTreeHash ?? null }
+          : {}),
       ...(opts.diffStats
         ? { diffStats: opts.diffStats }
         : opts.clearWorktree

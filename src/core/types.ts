@@ -167,6 +167,7 @@ export type {
   QueuedTurn,
   TaskWorktreeState,
   TaskState,
+  TaskPrSummary,
   TaskIndexEntry,
   TaskIndexFile,
   TaskSummary,

@@ -27,10 +27,14 @@ export {
   readTaskStateOrNull,
   readTaskIndex,
   rebuildTaskIndex,
+  resolveEffectiveReviewVerdict,
+  toTaskPrSummary,
+  computeEffectiveTaskSignals,
   createTaskRecord,
   mutateTask,
   updateTaskIndexDiffStats,
   deleteTaskRecord,
+  type EffectiveTaskSignals,
 } from "./task_store.ts";
 
 export {
@@ -39,6 +43,7 @@ export {
   initProject,
   updateProjectConfig,
   deriveTaskStatus,
+  compareTaskSummaries,
   computeTaskSummary,
   computeTaskDetail,
   listTasks,

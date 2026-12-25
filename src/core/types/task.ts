@@ -1,5 +1,5 @@
 import type { TaskDeliveryState, TaskDiffStats } from "./git.ts";
-import type { ModelTarget } from "./project.ts";
+import type { GitRemoteProvider, ModelTarget } from "./project.ts";
 import type { ReviewReport } from "./review.ts";
 import type { AgentRunRecord, ElicitationField, ProviderSessionCursor } from "./runs.ts";
 import type { AttachmentMeta, SCHEMA_VERSION } from "./shared.ts";
@@ -290,6 +290,14 @@ export interface TaskState {
   closedAt?: number;
 }
 
+export interface TaskPrSummary {
+  provider: GitRemoteProvider;
+  number: number;
+  url: string;
+  state: "open" | "merged" | "closed";
+  ciStatus?: "pending" | "success" | "failure" | "neutral" | null;
+}
+
 export interface TaskIndexEntry {
   id: string;
   title: string;
@@ -307,6 +315,14 @@ export interface TaskIndexEntry {
   checksAllPassed: boolean | null;
   reviewVerdict: "pass" | "concern" | "block" | null;
   hasDelivery: boolean;
+  /** Lightweight PR summary for sidebar display without reading task.json. */
+  pr?: TaskPrSummary | null;
+  /** True when an open-PR task has local code changes after the latest PR delivery. */
+  hasUndeliveredChanges?: boolean;
+  /** Last observed worktree codeTreeHash cached on index so metadata writes keep stale checks/review accurate. */
+  observedCodeTreeHash?: string | null;
+  /** Last observed base branch head commit hash cached on index for base-drift staleness consistency. */
+  observedBaseBranchHead?: string | null;
   attentionReason: string | null;
   /** True when the open task's latest assistant message carries unanswered structured questions. */
   hasPendingQuestions?: boolean;

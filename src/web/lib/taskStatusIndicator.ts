@@ -10,7 +10,23 @@ export interface TaskIndicatorState {
 export type TaskIndicatorInput = Pick<
   TaskSummary,
   "status" | "derivedStatus" | "isRunning" | "waitingElicitationCount" | "attentionReason" | "hasPendingQuestions"
->;
+> & {
+  pr?: TaskSummary["pr"];
+};
+
+export function sortTasksForSidebar<
+  T extends Pick<TaskSummary, "pinned" | "isRunning" | "derivedStatus" | "updatedAt">,
+>(items: readonly T[]): T[] {
+  return [...items].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    const runDiff =
+      Number(Boolean(b.isRunning || b.derivedStatus === "running")) -
+      Number(Boolean(a.isRunning || a.derivedStatus === "running"));
+    if (runDiff !== 0) return runDiff;
+    return b.updatedAt - a.updatedAt;
+  });
+}
 
 export function makeTaskUnreadKey(projectId: string | null | undefined, taskId: string): string {
   return `${projectId || "__local__"}/${taskId}`;
@@ -49,6 +65,9 @@ export function resolveTaskIndicator(
   }
   if (task.derivedStatus === "ready_to_deliver") {
     return { tone: "ready", label: "有改动待交付" };
+  }
+  if (task.pr?.state === "open") {
+    return { tone: "idle", label: `PR #${task.pr.number} 开放中` };
   }
   return { tone: "idle", label: "空闲" };
 }

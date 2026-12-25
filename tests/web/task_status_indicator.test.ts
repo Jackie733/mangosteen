@@ -9,6 +9,7 @@ import {
   reconcileTaskListUnread,
   resolveTaskIndicator,
   shouldMarkRunEndedUnread,
+  sortTasksForSidebar,
   taskIndicatorDotClass,
   type TaskIndicatorInput,
 } from "../../src/web/lib/taskStatusIndicator.ts";
@@ -72,6 +73,36 @@ describe("resolveTaskIndicator", () => {
 
     expect(resolveTaskIndicator(makeInput(), { isUnread: true }).tone).toBe("unread");
     expect(resolveTaskIndicator(makeInput(), { isUnread: false }).tone).toBe("idle");
+    expect(
+      resolveTaskIndicator(
+        makeInput({
+          pr: {
+            provider: "github",
+            number: 42,
+            url: "https://github.com/acme/demo/pull/42",
+            state: "open",
+          },
+        }),
+        { isUnread: false },
+      ),
+    ).toEqual({ tone: "idle", label: "PR #42 开放中" });
+  });
+
+  test("sortTasksForSidebar prioritizes pinned, then running, then updatedAt descending", () => {
+    const items = [
+      { id: "idle-new", pinned: false, isRunning: false, derivedStatus: "idle" as const, updatedAt: 500 },
+      { id: "run-old", pinned: false, isRunning: true, derivedStatus: "running" as const, updatedAt: 100 },
+      { id: "pin-idle", pinned: true, isRunning: false, derivedStatus: "idle" as const, updatedAt: 200 },
+      { id: "pin-run", pinned: true, isRunning: true, derivedStatus: "needs_attention" as const, updatedAt: 50 },
+      { id: "run-new", pinned: false, isRunning: true, derivedStatus: "running" as const, updatedAt: 300 },
+    ];
+    expect(sortTasksForSidebar(items).map((t) => t.id)).toEqual([
+      "pin-run",
+      "pin-idle",
+      "run-new",
+      "run-old",
+      "idle-new",
+    ]);
   });
 
   test("maps non-running tones to distinct semantic dot classes", () => {

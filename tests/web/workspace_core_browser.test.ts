@@ -3,7 +3,16 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { HTTPResponse, Page } from "puppeteer-core";
-import { appendTaskMessage, createTask, createTaskWorktree, getTaskDiff, initProject } from "../../src/core/engine.ts";
+import {
+  appendTaskMessage,
+  createTask,
+  createTaskWorktree,
+  getTaskDiff,
+  initProject,
+  recordTaskChecks,
+  recordTaskDelivery,
+  updateTaskMeta,
+} from "../../src/core/engine.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
@@ -647,7 +656,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     }
   }, 30_000);
 
-  runTest("keeps sidebar task row heights stable on hover with and without diff stats", async () => {
+  runTest("hides sidebar diff numbers, shows PR icon with stable hover height, and dismisses non-run attention banner", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     const clean = await createTask(repoRoot, { title: "Clean task" });
@@ -655,6 +664,69 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     const worktree = await createTaskWorktree(repoRoot, changed.id);
     fs.appendFileSync(path.join(worktree.path!, "hello.ts"), "export const anotherGreeting = 'hello';\n");
     await getTaskDiff(repoRoot, changed.id);
+
+    const prTask = await createTask(repoRoot, { title: "PR linked task" });
+    const prWt = await createTaskWorktree(repoRoot, prTask.id);
+    fs.appendFileSync(path.join(prWt.path!, "hello.ts"), "export const prGreeting = 'pr';\n");
+    const prDiff = await getTaskDiff(repoRoot, prTask.id);
+    await recordTaskChecks(
+      repoRoot,
+      prTask.id,
+      {
+        id: "chk-pre-pr",
+        ranAt: Date.now() - 2_000,
+        codeTreeHash: prDiff.observation.fingerprint,
+        allPassed: false,
+        results: [],
+      },
+      prDiff.diffStats,
+    );
+    await recordTaskDelivery(
+      repoRoot,
+      prTask.id,
+      {
+        deliveredAt: Date.now(),
+        mode: "pr",
+        codeTreeHash: prDiff.observation.fingerprint,
+        pr: {
+          provider: "github",
+          repo: "acme/demo",
+          number: 88,
+          url: "https://github.com/acme/demo/pull/88",
+          title: "PR linked task",
+          headBranch: prWt.branch!,
+          baseBranch: "main",
+          state: "open",
+          lastSyncedAt: Date.now(),
+        },
+      },
+      { closeTask: false, clearAttention: true },
+    );
+
+    const attentionPrTask = await createTask(repoRoot, { title: "Retained worktree PR" });
+    await recordTaskDelivery(
+      repoRoot,
+      attentionPrTask.id,
+      {
+        deliveredAt: Date.now(),
+        mode: "pr",
+        pr: {
+          provider: "github",
+          repo: "acme/demo",
+          number: 99,
+          url: "https://github.com/acme/demo/pull/99",
+          title: "Retained worktree PR",
+          headBranch: "task/demo",
+          baseBranch: "main",
+          state: "merged",
+          lastSyncedAt: Date.now(),
+        },
+      },
+      { closeTask: false },
+    );
+    await updateTaskMeta(repoRoot, attentionPrTask.id, {
+      attentionReason: "远端 PR #99 已合并，但本地 Worktree 仍有未提交改动，已保留工作区",
+    });
 
     const server = await startMangosteenServer({
       root: repoRoot,
@@ -680,23 +752,46 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       const page = await browser.newPage();
       await page.goto(server.url, { waitUntil: "networkidle0" });
 
-      for (const task of [clean, changed]) {
+      for (const task of [clean, changed, prTask]) {
         const selector = `[data-testid="sidebar-task-${task.id}"]`;
         const row = (await page.waitForSelector(selector))!;
-        const readRow = () => row.evaluate((el: HTMLElement) => ({
-          height: el.getBoundingClientRect().height,
-          showsDiff: el.innerText.includes("+1"),
-        }));
+        const readRow = () =>
+          row.evaluate((el: HTMLElement, tid: string) => {
+            const prEl = el.querySelector<HTMLElement>(`[data-testid="sidebar-task-pr-${tid}"]`);
+            const prVisible = Boolean(prEl && window.getComputedStyle(prEl).visibility !== "hidden");
+            return {
+              height: el.getBoundingClientRect().height,
+              showsDiff: /\+\d+/.test(el.innerText),
+              prVisible,
+            };
+          }, task.id);
         const idle = await readRow();
-        expect(idle.showsDiff).toBe(task === changed);
+        expect(idle.showsDiff).toBe(false);
+        expect(idle.prVisible).toBe(task === prTask);
 
         await row.hover();
         await page.waitForFunction((sel: string) => document.querySelector(sel)?.matches(":hover"), {}, selector);
-        expect(await readRow()).toEqual({ height: idle.height, showsDiff: false });
+        expect(await readRow()).toEqual({ height: idle.height, showsDiff: false, prVisible: false });
         await page.mouse.move(0, 0);
         await page.waitForFunction((sel: string) => !document.querySelector(sel)?.matches(":hover"), {}, selector);
         expect(await readRow()).toEqual(idle);
       }
+
+      // Pre-delivery failed checks on prTask must not light a red dot in the sidebar
+      const prTone = await page.$eval(
+        `[data-testid="task-status-indicator-${prTask.id}"]`,
+        (el: Element) => el.getAttribute("data-status-tone"),
+      );
+      expect(prTone).toBe("idle");
+
+      // Non-failedRun attentionReason shows dismissible banner and clears sidebar red dot on dismiss
+      await page.waitForSelector(`[data-testid="task-status-indicator-${attentionPrTask.id}"][data-status-tone="error"]`);
+      await page.click(`[data-testid="sidebar-task-${attentionPrTask.id}"]`);
+      await page.waitForSelector('[data-testid="task-recovery-banner"][data-failure-category="attention"]');
+      await page.waitForSelector('[data-testid="recovery-pr-link-btn"]');
+      await page.click('[data-testid="recovery-dismiss-btn"]');
+      await page.waitForSelector('[data-testid="task-recovery-banner"]', { hidden: true });
+      await page.waitForSelector(`[data-testid="task-status-indicator-${attentionPrTask.id}"][data-status-tone="idle"]`);
 
       const changedRow = `[data-testid="sidebar-task-${changed.id}"]`;
       await page.hover(changedRow);

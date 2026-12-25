@@ -12,6 +12,8 @@ import {
   FolderGit2,
   FolderPlus,
   GitCompareArrows,
+  GitMerge,
+  GitPullRequest,
   Laptop,
   Loader2,
   MessageSquare,
@@ -47,6 +49,7 @@ import { getThemeModeLabel } from "../../lib/theme.ts";
 import {
   makeTaskUnreadKey,
   resolveTaskIndicator,
+  sortTasksForSidebar,
   taskIndicatorDotClass,
 } from "../../lib/taskStatusIndicator.ts";
 import { cn } from "../../lib/utils.ts";
@@ -119,14 +122,6 @@ function useDelayedLoading(active: boolean, delayMs = 150): boolean {
     return () => clearTimeout(timer);
   }, [active, delayMs]);
   return visible;
-}
-
-function sortTasksForSidebar(items: TaskSummary[]): TaskSummary[] {
-  return [...items].sort((a, b) => {
-    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-    if (pinDiff !== 0) return pinDiff;
-    return b.updatedAt - a.updatedAt;
-  });
 }
 
 function sortProjectsForSidebar<T extends { pinned?: boolean }>(items: T[]): T[] {
@@ -301,8 +296,17 @@ function TaskRowsList({
     >
       {items.map((task) => {
         const isSelected = selectedTaskId === task.id && (activeProjectId ?? null) === (projectId ?? null);
-        const hasDiff =
-          !isGeneral && (task.diffStats.additions > 0 || task.diffStats.deletions > 0 || task.diffStats.filesChanged > 0);
+        const pr = !isGeneral ? (task.pr ?? null) : null;
+        const prStateText = pr
+          ? pr.state === "merged"
+            ? "已合并"
+            : pr.state === "closed"
+              ? "已关闭"
+              : pr.ciStatus === "failure"
+                ? "CI 失败"
+                : "开放中"
+          : "";
+        const prTitlePart = pr ? ` · PR #${pr.number}（${prStateText}）` : "";
         const overlaps = isGeneral ? undefined : overlapsByTask[task.id];
         const overlapCount = overlaps?.length ?? 0;
         const overlapTooltip = overlapCount
@@ -381,7 +385,7 @@ function TaskRowsList({
           <div
             key={task.id}
             data-testid={`sidebar-task-${task.id}`}
-            title={`${task.title}${task.pinned ? " · 已置顶" : ""}${branchTitlePart} · ${formatRelative(task.updatedAt)}`}
+            title={`${task.title}${task.pinned ? " · 已置顶" : ""}${prTitlePart}${branchTitlePart} · ${formatRelative(task.updatedAt)}`}
             onClick={() => {
               if (projectId && projectId !== activeProjectId) {
                 void api.activateHubProject(projectId).catch(() => {});
@@ -445,11 +449,27 @@ function TaskRowsList({
               </span>
             )}
             <div className="grid shrink-0 items-center">
-              {hasDiff && (
-                <span className="pointer-events-none col-start-1 row-start-1 justify-self-end font-mono text-[11px] tabular-nums group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
-                  <span className="text-success-foreground">+{task.diffStats.additions}</span>
-                  {task.diffStats.deletions > 0 && (
-                    <span className="ms-1 text-destructive">-{task.diffStats.deletions}</span>
+              {pr && (
+                <span
+                  data-testid={`sidebar-task-pr-${task.id}`}
+                  data-pr-state={pr.state}
+                  data-pr-ci={pr.ciStatus ?? ""}
+                  title={`PR #${pr.number} · ${prStateText}`}
+                  className={cn(
+                    "pointer-events-none col-start-1 row-start-1 flex size-5 items-center justify-center group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible",
+                    pr.state === "merged"
+                      ? "text-brand/80"
+                      : pr.state === "closed"
+                        ? "text-muted-foreground/60"
+                        : pr.ciStatus === "failure"
+                          ? "text-destructive"
+                          : "text-success-foreground/80",
+                  )}
+                >
+                  {pr.state === "merged" ? (
+                    <GitMerge aria-hidden="true" className="size-3.5" />
+                  ) : (
+                    <GitPullRequest aria-hidden="true" className="size-3.5" />
                   )}
                 </span>
               )}

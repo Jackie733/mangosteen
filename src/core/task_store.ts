@@ -19,9 +19,13 @@ import {
   SCHEMA_VERSION,
   MANGOSTEEN_DIR,
   type ProjectMetadata,
+  type ReviewReport,
+  type ReviewVerdict,
   type TaskDiffStats,
   type TaskIndexEntry,
   type TaskIndexFile,
+  type TaskPrLink,
+  type TaskPrSummary,
   type TaskState,
 } from "./types.ts";
 import {
@@ -218,14 +222,174 @@ export function deleteTaskPlanMarkdown(root: string, taskId: string): void {
   }
 }
 
+export function resolveEffectiveReviewVerdict(
+  review: ReviewReport | null | undefined,
+): ReviewVerdict | null {
+  if (!review) return null;
+  if (Array.isArray(review.findings) && review.findings.length > 0) {
+    const allWaived = review.findings.every((f) => f.disposition === "waived");
+    if (allWaived) return "pass";
+  }
+  return review.verdict;
+}
+
+export function toTaskPrSummary(pr: TaskPrLink | null | undefined): TaskPrSummary | null {
+  if (!pr) return null;
+  return {
+    provider: pr.provider,
+    number: pr.number,
+    url: pr.url,
+    state: pr.state,
+    ...(pr.ciStatus !== undefined ? { ciStatus: pr.ciStatus } : {}),
+  };
+}
+
+function taskPrSummaryEquals(
+  a: TaskPrSummary | null | undefined,
+  b: TaskPrSummary | null | undefined,
+): boolean {
+  if (a === undefined && b === undefined) return true;
+  if (!a && !b) return a === b;
+  if (!a || !b) return false;
+  return (
+    a.provider === b.provider &&
+    a.number === b.number &&
+    a.url === b.url &&
+    a.state === b.state &&
+    (a.ciStatus ?? null) === (b.ciStatus ?? null)
+  );
+}
+
+export interface EffectiveTaskSignals {
+  checksAllPassed: boolean | null;
+  reviewVerdict: ReviewVerdict | null;
+  hasPendingQuestions: boolean;
+  hasUndeliveredChanges: boolean;
+  checksStale: boolean;
+  reviewStale: boolean;
+  checksBaseDrifted: boolean;
+  reviewBaseDrifted: boolean;
+}
+
+export function computeEffectiveTaskSignals(
+  state: TaskState,
+  opts: {
+    currentCodeTreeHash?: string | null;
+    currentBaseBranchHead?: string | null;
+  } = {},
+): EffectiveTaskSignals {
+  const isClosed = state.status === "closed";
+  const currentCodeTreeHash = isClosed ? null : (opts.currentCodeTreeHash ?? null);
+  const currentBaseBranchHead = isClosed ? null : (opts.currentBaseBranchHead ?? null);
+
+  const checksTreeStale = Boolean(
+    !isClosed &&
+      state.latestChecks &&
+      currentCodeTreeHash &&
+      state.latestChecks.codeTreeHash !== currentCodeTreeHash,
+  );
+  const checksBaseDrifted = Boolean(
+    !isClosed &&
+      state.latestChecks &&
+      currentBaseBranchHead &&
+      state.latestChecks.baseBranchHead &&
+      state.latestChecks.baseBranchHead !== currentBaseBranchHead,
+  );
+  const checksStale = checksTreeStale || checksBaseDrifted;
+
+  const reviewTreeStale = Boolean(
+    !isClosed &&
+      state.latestReview &&
+      currentCodeTreeHash &&
+      state.latestReview.reviewedCodeTreeHash &&
+      state.latestReview.reviewedCodeTreeHash !== currentCodeTreeHash,
+  );
+  const reviewBaseDrifted = Boolean(
+    !isClosed &&
+      state.latestReview &&
+      currentBaseBranchHead &&
+      state.latestReview.reviewedBaseBranchHead &&
+      state.latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
+  );
+  const reviewStale = reviewTreeStale || reviewBaseDrifted;
+
+  // Delivery boundary: once an open PR is created/updated, pre-delivery failures,
+  // review concerns, and unanswered async questions are acknowledged by the PR delivery
+  // and no longer trigger sidebar red/yellow indicators.
+  const openPrDeliveredAt =
+    !isClosed && state.delivery?.mode === "pr" && state.delivery.pr?.state === "open"
+      ? state.delivery.deliveredAt
+      : null;
+
+  const checksFailedCoveredByPr = Boolean(
+    openPrDeliveredAt !== null &&
+      state.latestChecks &&
+      !state.latestChecks.allPassed &&
+      state.latestChecks.ranAt <= openPrDeliveredAt,
+  );
+  const checksAllPassed =
+    state.latestChecks && !checksStale && !checksFailedCoveredByPr
+      ? state.latestChecks.allPassed
+        ? state.latestChecks.partial
+          ? null
+          : true
+        : false
+      : null;
+
+  const effectiveRawVerdict =
+    state.latestReview && !reviewStale ? resolveEffectiveReviewVerdict(state.latestReview) : null;
+  const reviewVerdict =
+    effectiveRawVerdict &&
+    (effectiveRawVerdict === "concern" || effectiveRawVerdict === "block") &&
+    openPrDeliveredAt !== null &&
+    state.latestReview &&
+    state.latestReview.reviewedAt <= openPrDeliveredAt
+      ? null
+      : effectiveRawVerdict;
+
+  const pendingQuestionMsg = !isClosed ? findPendingAsyncQuestionMessage(state.messages) : null;
+  const hasPendingQuestions = Boolean(
+    pendingQuestionMsg && (openPrDeliveredAt === null || pendingQuestionMsg.at > openPrDeliveredAt),
+  );
+
+  let hasUndeliveredChanges = false;
+  if (openPrDeliveredAt !== null && state.delivery) {
+    if (currentCodeTreeHash && state.delivery.codeTreeHash) {
+      hasUndeliveredChanges = currentCodeTreeHash !== state.delivery.codeTreeHash;
+    } else {
+      hasUndeliveredChanges = state.runs.some(
+        (r) => !r.rewound && r.codeChanged === true && (r.endedAt ?? r.startedAt) > openPrDeliveredAt,
+      );
+    }
+  }
+
+  return {
+    checksAllPassed,
+    reviewVerdict,
+    hasPendingQuestions,
+    hasUndeliveredChanges,
+    checksStale,
+    reviewStale,
+    checksBaseDrifted,
+    reviewBaseDrifted,
+  };
+}
+
 export function toTaskIndexEntry(
   root: string,
   state: TaskState,
   diffStats: TaskDiffStats = { additions: 0, deletions: 0, filesChanged: 0 },
+  opts: {
+    currentCodeTreeHash?: string | null;
+    currentBaseBranchHead?: string | null;
+  } = {},
 ): TaskIndexEntry {
   const hasPlan = fs.existsSync(taskPlanPath(root, state.id));
-  const hasPendingQuestions =
-    state.status === "open" && findPendingAsyncQuestionMessage(state.messages) !== null;
+  const signals = computeEffectiveTaskSignals(state, opts);
+  const pr = toTaskPrSummary(state.delivery?.pr);
+  const isClosed = state.status === "closed";
+  const observedCodeTreeHash = !isClosed ? (opts.currentCodeTreeHash ?? undefined) : undefined;
+  const observedBaseBranchHead = !isClosed ? (opts.currentBaseBranchHead ?? undefined) : undefined;
   return {
     id: state.id,
     title: state.title,
@@ -240,17 +404,15 @@ export function toTaskIndexEntry(
     hasPlan,
     messageCount: state.messages.length,
     queuedCount: state.queuedTurns.length,
-    checksAllPassed: state.latestChecks
-      ? state.latestChecks.allPassed
-        ? state.latestChecks.partial
-          ? null
-          : true
-        : false
-      : null,
-    reviewVerdict: state.latestReview ? state.latestReview.verdict : null,
+    checksAllPassed: signals.checksAllPassed,
+    reviewVerdict: signals.reviewVerdict,
     hasDelivery: Boolean(state.delivery),
+    pr,
+    ...(signals.hasUndeliveredChanges ? { hasUndeliveredChanges: true } : {}),
+    ...(observedCodeTreeHash ? { observedCodeTreeHash } : {}),
+    ...(observedBaseBranchHead ? { observedBaseBranchHead } : {}),
     attentionReason: state.attentionReason ?? null,
-    ...(hasPendingQuestions ? { hasPendingQuestions: true } : {}),
+    ...(signals.hasPendingQuestions ? { hasPendingQuestions: true } : {}),
     diffStats,
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
@@ -309,7 +471,16 @@ export function readTaskIndex(root: string): TaskIndexFile {
   }
   try {
     const raw = readJsonStrict<unknown>(idxPath, 1024 * 1024);
-    return validateTaskIndex(raw);
+    const validated = validateTaskIndex(raw);
+    const needsPrBackfill = validated.tasks.some((item) => item.hasDelivery && item.pr === undefined);
+    if (!needsPrBackfill) return validated;
+    const base = canonicalRoot(root);
+    const tasks = validated.tasks.map((item) => {
+      if (!item.hasDelivery || item.pr !== undefined) return item;
+      const state = readTaskStateOrNull(base, item.id);
+      return state ? toTaskIndexEntry(base, state, item.diffStats) : { ...item, pr: null };
+    });
+    return { schemaVersion: validated.schemaVersion, tasks };
   } catch {
     return rebuildTaskIndex(root);
   }
@@ -333,6 +504,10 @@ function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
     a.checksAllPassed === b.checksAllPassed &&
     a.reviewVerdict === b.reviewVerdict &&
     a.hasDelivery === b.hasDelivery &&
+    taskPrSummaryEquals(a.pr, b.pr) &&
+    Boolean(a.hasUndeliveredChanges) === Boolean(b.hasUndeliveredChanges) &&
+    (a.observedCodeTreeHash ?? null) === (b.observedCodeTreeHash ?? null) &&
+    (a.observedBaseBranchHead ?? null) === (b.observedBaseBranchHead ?? null) &&
     a.attentionReason === b.attentionReason &&
     Boolean(a.hasPendingQuestions) === Boolean(b.hasPendingQuestions) &&
     a.diffStats.additions === b.diffStats.additions &&
@@ -349,10 +524,32 @@ function upsertIndexEntryUnlocked(
   state: TaskState,
   diffStats?: TaskDiffStats,
   durable = false,
+  observed?: {
+    codeTreeHash?: string | null;
+    baseBranchHead?: string | null;
+  },
 ): void {
   const current = readTaskIndex(root);
   const prev = current.tasks.find((item) => item.id === state.id);
-  const nextEntry = toTaskIndexEntry(root, state, diffStats ?? prev?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 });
+  const canReuseObserved = state.status !== "closed" && Boolean(state.worktree.path);
+  const currentCodeTreeHash =
+    observed && observed.codeTreeHash !== undefined
+      ? observed.codeTreeHash
+      : canReuseObserved
+        ? (prev?.observedCodeTreeHash ?? null)
+        : null;
+  const currentBaseBranchHead =
+    observed && observed.baseBranchHead !== undefined
+      ? observed.baseBranchHead
+      : canReuseObserved
+        ? (prev?.observedBaseBranchHead ?? null)
+        : null;
+  const nextEntry = toTaskIndexEntry(
+    root,
+    state,
+    diffStats ?? prev?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 },
+    { currentCodeTreeHash, currentBaseBranchHead },
+  );
   if (prev && taskIndexEntryEquals(prev, nextEntry)) {
     return;
   }
@@ -421,8 +618,22 @@ export async function mutateTask(
     current: TaskState,
     now: number,
   ) =>
-    | { state: TaskState; planMarkdown?: string | null; diffStats?: TaskDiffStats; preserveUpdatedAt?: boolean }
-    | Promise<{ state: TaskState; planMarkdown?: string | null; diffStats?: TaskDiffStats; preserveUpdatedAt?: boolean }>,
+    | {
+        state: TaskState;
+        planMarkdown?: string | null;
+        diffStats?: TaskDiffStats;
+        preserveUpdatedAt?: boolean;
+        observedCodeTreeHash?: string | null;
+        observedBaseBranchHead?: string | null;
+      }
+    | Promise<{
+        state: TaskState;
+        planMarkdown?: string | null;
+        diffStats?: TaskDiffStats;
+        preserveUpdatedAt?: boolean;
+        observedCodeTreeHash?: string | null;
+        observedBaseBranchHead?: string | null;
+      }>,
 ): Promise<TaskState> {
   const base = canonicalRoot(root);
   assertTaskId(taskId);
@@ -455,7 +666,10 @@ export async function mutateTask(
       } else if (typeof res.planMarkdown === "string") {
         writeTaskPlanMarkdown(base, taskId, res.planMarkdown);
       }
-      upsertIndexEntryUnlocked(base, next, res.diffStats);
+      upsertIndexEntryUnlocked(base, next, res.diffStats, false, {
+        ...(res.observedCodeTreeHash !== undefined ? { codeTreeHash: res.observedCodeTreeHash } : {}),
+        ...(res.observedBaseBranchHead !== undefined ? { baseBranchHead: res.observedBaseBranchHead } : {}),
+      });
     } catch (err) {
       if (err instanceof MangosteenError) {
         throw new MangosteenError(err.code, err.message, { ...(err.details ?? {}), committed: true });
@@ -470,20 +684,97 @@ export async function mutateTask(
   });
 }
 
+function applyIndexDiffAndSignals(
+  base: string,
+  taskId: string,
+  prev: TaskIndexEntry,
+  diffStats: TaskDiffStats,
+  opts: {
+    currentCodeTreeHash?: string | null;
+    currentBaseBranchHead?: string | null;
+  },
+  hasWorkspaceContext: boolean,
+): TaskIndexEntry {
+  let nextEntry: TaskIndexEntry = { ...prev, diffStats };
+  if (hasWorkspaceContext) {
+    const state = readTaskStateOrNull(base, taskId);
+    if (state) {
+      const signals = computeEffectiveTaskSignals(state, opts);
+      const shouldCacheObserved =
+        state.status !== "closed" &&
+        Boolean(state.latestChecks || state.latestReview || state.delivery?.pr?.state === "open");
+      nextEntry = {
+        ...prev,
+        diffStats,
+        checksAllPassed: signals.checksAllPassed,
+        reviewVerdict: signals.reviewVerdict,
+        pr: toTaskPrSummary(state.delivery?.pr),
+      };
+      if (signals.hasUndeliveredChanges) {
+        nextEntry.hasUndeliveredChanges = true;
+      } else {
+        delete nextEntry.hasUndeliveredChanges;
+      }
+      if (signals.hasPendingQuestions) {
+        nextEntry.hasPendingQuestions = true;
+      } else {
+        delete nextEntry.hasPendingQuestions;
+      }
+      if (shouldCacheObserved && opts.currentCodeTreeHash) {
+        nextEntry.observedCodeTreeHash = opts.currentCodeTreeHash;
+      } else {
+        delete nextEntry.observedCodeTreeHash;
+      }
+      if (shouldCacheObserved && opts.currentBaseBranchHead) {
+        nextEntry.observedBaseBranchHead = opts.currentBaseBranchHead;
+      } else {
+        delete nextEntry.observedBaseBranchHead;
+      }
+    }
+  }
+  return nextEntry;
+}
+
 export async function updateTaskIndexDiffStats(
   root: string,
   taskId: string,
   diffStats: TaskDiffStats,
+  opts: {
+    currentCodeTreeHash?: string | null;
+    currentBaseBranchHead?: string | null;
+  } = {},
 ): Promise<void> {
   const base = canonicalRoot(root);
   assertTaskId(taskId);
   const fastEntry = readTaskIndex(base).tasks.find((item) => item.id === taskId);
-  if (
-    !fastEntry ||
-    (fastEntry.diffStats.additions === diffStats.additions &&
-      fastEntry.diffStats.deletions === diffStats.deletions &&
-      fastEntry.diffStats.filesChanged === diffStats.filesChanged)
-  ) {
+  if (!fastEntry) return;
+  const diffUnchanged =
+    fastEntry.diffStats.additions === diffStats.additions &&
+    fastEntry.diffStats.deletions === diffStats.deletions &&
+    fastEntry.diffStats.filesChanged === diffStats.filesChanged;
+  const hasWorkspaceContext = Boolean(opts.currentCodeTreeHash || opts.currentBaseBranchHead);
+  const observedHashChanged = Boolean(
+    hasWorkspaceContext &&
+      Boolean(fastEntry.observedCodeTreeHash || fastEntry.observedBaseBranchHead) &&
+      ((opts.currentCodeTreeHash !== undefined &&
+        (fastEntry.observedCodeTreeHash ?? null) !== (opts.currentCodeTreeHash ?? null)) ||
+        (opts.currentBaseBranchHead !== undefined &&
+          (fastEntry.observedBaseBranchHead ?? null) !== (opts.currentBaseBranchHead ?? null))),
+  );
+  const mayChangeSignals =
+    hasWorkspaceContext &&
+    (observedHashChanged ||
+      fastEntry.checksAllPassed !== null ||
+      fastEntry.reviewVerdict !== null ||
+      fastEntry.pr?.state === "open" ||
+      Boolean(fastEntry.hasUndeliveredChanges));
+  if (diffUnchanged && !mayChangeSignals) {
+    return;
+  }
+  // Pre-check outside the project write lock so no-op reads never create a lockfile
+  // that would trigger fs.watch -> project.updated -> refetch loops.
+  const fastNext = applyIndexDiffAndSignals(base, taskId, fastEntry, diffStats, opts, hasWorkspaceContext);
+  if (taskIndexEntryEquals(fastEntry, fastNext)) {
     return;
   }
   await withProjectWriteLock(base, () => {
@@ -491,15 +782,12 @@ export async function updateTaskIndexDiffStats(
     const idx = current.tasks.findIndex((item) => item.id === taskId);
     if (idx === -1) return;
     const prev = current.tasks[idx]!;
-    if (
-      prev.diffStats.additions === diffStats.additions &&
-      prev.diffStats.deletions === diffStats.deletions &&
-      prev.diffStats.filesChanged === diffStats.filesChanged
-    ) {
+    const nextEntry = applyIndexDiffAndSignals(base, taskId, prev, diffStats, opts, hasWorkspaceContext);
+    if (taskIndexEntryEquals(prev, nextEntry)) {
       return;
     }
     const updated = [...current.tasks];
-    updated[idx] = { ...prev, diffStats };
+    updated[idx] = nextEntry;
     atomicWriteJson(tasksIndexPath(base), { schemaVersion: SCHEMA_VERSION, tasks: updated } satisfies TaskIndexFile, { durable: false });
   });
 }

@@ -188,6 +188,79 @@ export function useTaskDetailQuery(projectId: string | null, taskId: string | nu
 
 function buildTaskSummaryFromDetail(detail: TaskDetail): TaskSummary {
   const s = detail.state;
+  const isClosed = s.status === "closed";
+  const pr = s.delivery?.pr
+    ? {
+        provider: s.delivery.pr.provider,
+        number: s.delivery.pr.number,
+        url: s.delivery.pr.url,
+        state: s.delivery.pr.state,
+        ...(s.delivery.pr.ciStatus !== undefined ? { ciStatus: s.delivery.pr.ciStatus } : {}),
+      }
+    : null;
+  const openPrDeliveredAt =
+    !isClosed && s.delivery?.mode === "pr" && s.delivery.pr?.state === "open"
+      ? s.delivery.deliveredAt
+      : null;
+
+  const checksFailedCoveredByPr = Boolean(
+    openPrDeliveredAt !== null &&
+      s.latestChecks &&
+      !s.latestChecks.allPassed &&
+      s.latestChecks.ranAt <= openPrDeliveredAt,
+  );
+  const checksAllPassed =
+    s.latestChecks && !detail.checksStale && !checksFailedCoveredByPr
+      ? s.latestChecks.allPassed
+        ? s.latestChecks.partial
+          ? null
+          : true
+        : false
+      : null;
+
+  const rawReviewVerdict =
+    s.latestReview && !detail.reviewStale
+      ? Array.isArray(s.latestReview.findings) &&
+        s.latestReview.findings.length > 0 &&
+        s.latestReview.findings.every((f) => f.disposition === "waived")
+        ? ("pass" as const)
+        : s.latestReview.verdict
+      : null;
+  const reviewVerdict =
+    rawReviewVerdict &&
+    (rawReviewVerdict === "concern" || rawReviewVerdict === "block") &&
+    openPrDeliveredAt !== null &&
+    s.latestReview &&
+    s.latestReview.reviewedAt <= openPrDeliveredAt
+      ? null
+      : rawReviewVerdict;
+
+  let pendingQuestionAt: number | null = null;
+  if (!isClosed) {
+    for (let i = s.messages.length - 1; i >= 0; i -= 1) {
+      const msg = s.messages[i]!;
+      if (msg.role === "system") continue;
+      if (msg.role === "assistant" && Array.isArray(msg.questions) && msg.questions.length > 0) {
+        pendingQuestionAt = msg.at;
+      }
+      break;
+    }
+  }
+  const hasPendingQuestions = Boolean(
+    pendingQuestionAt !== null && (openPrDeliveredAt === null || pendingQuestionAt > openPrDeliveredAt),
+  );
+
+  let hasUndeliveredChanges = false;
+  if (openPrDeliveredAt !== null && s.delivery) {
+    if (detail.currentCodeTreeHash && s.delivery.codeTreeHash) {
+      hasUndeliveredChanges = detail.currentCodeTreeHash !== s.delivery.codeTreeHash;
+    } else {
+      hasUndeliveredChanges = s.runs.some(
+        (r) => !r.rewound && r.codeChanged === true && (r.endedAt ?? r.startedAt) > openPrDeliveredAt,
+      );
+    }
+  }
+
   return {
     id: s.id,
     title: s.title,
@@ -202,16 +275,13 @@ function buildTaskSummaryFromDetail(detail: TaskDetail): TaskSummary {
     hasPlan: Boolean(detail.planMarkdown),
     messageCount: s.messages.length,
     queuedCount: s.queuedTurns.length,
-    checksAllPassed: s.latestChecks
-      ? s.latestChecks.allPassed
-        ? s.latestChecks.partial
-          ? null
-          : true
-        : false
-      : null,
-    reviewVerdict: s.latestReview ? s.latestReview.verdict : null,
+    checksAllPassed,
+    reviewVerdict,
     hasDelivery: Boolean(s.delivery),
+    pr,
+    ...(hasUndeliveredChanges ? { hasUndeliveredChanges: true } : {}),
     attentionReason: s.attentionReason ?? null,
+    ...(hasPendingQuestions ? { hasPendingQuestions: true } : {}),
     diffStats: detail.diffStats,
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,

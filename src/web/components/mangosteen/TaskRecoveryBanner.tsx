@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { AlertTriangle, ArrowRightLeft, FileDiff, Info, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowRightLeft, ExternalLink, FileDiff, Info, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type AgentRunRecord, type ModelTarget, type RunFailureCategory, type TaskDetail } from "../../../core/types.ts";
 import { pickRecommendedFailoverTarget, resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
@@ -52,6 +52,8 @@ export function TaskRecoveryBanner({
   const isClosed = state.status === "closed";
   const failedRun = useMemo(() => latestFailedRun(state.runs), [state.runs]);
   const hasAttentionFailure = Boolean(!isClosed && !isBusy && state.attentionReason && failedRun);
+  const hasGeneralAttention = Boolean(!isClosed && !isBusy && state.attentionReason && !failedRun);
+  const hasAnyAttention = hasAttentionFailure || hasGeneralAttention;
   const idleQueuedCount = !isClosed && !isBusy ? state.queuedTurns.length : 0;
 
   const harnesses = useMemo(() => resolveNodeHarnesses(hub, projectId), [hub, projectId]);
@@ -79,7 +81,7 @@ export function TaskRecoveryBanner({
     [currentTarget, harnesses, modelVisibility, nodeCooldowns],
   );
 
-  if (!hasAttentionFailure && idleQueuedCount === 0) {
+  if (!hasAnyAttention && idleQueuedCount === 0) {
     return null;
   }
 
@@ -92,12 +94,15 @@ export function TaskRecoveryBanner({
   const hasDiff =
     !isGeneral && (detail.diffStats.filesChanged > 0 || detail.diffStats.additions > 0 || detail.diffStats.deletions > 0);
   const draftKey = state.id;
+  const pr = state.delivery?.pr ?? null;
 
-  const alertVariant: "info" | "warning" | "error" = !hasAttentionFailure
+  const alertVariant: "info" | "warning" | "error" = !hasAnyAttention
     ? "info"
-    : isRateOrQuota || isInterrupted
+    : hasGeneralAttention
       ? "warning"
-      : "error";
+      : isRateOrQuota || isInterrupted
+        ? "warning"
+        : "error";
 
   const dispatchContinuation = async (target: ModelTarget, text: string, actionKey: string, updateComposerModel: boolean) => {
     setWorking(actionKey);
@@ -180,7 +185,7 @@ export function TaskRecoveryBanner({
       <Alert
         variant={alertVariant}
         data-testid="task-recovery-banner"
-        data-failure-category={hasAttentionFailure ? category : "queued_idle"}
+        data-failure-category={hasAttentionFailure ? category : hasGeneralAttention ? "attention" : "queued_idle"}
         className="text-xs"
       >
         {alertVariant === "info" ? (
@@ -204,6 +209,15 @@ export function TaskRecoveryBanner({
                   +{detail.diffStats.additions} -{detail.diffStats.deletions} · {detail.diffStats.filesChanged} 文件
                 </Badge>
               )}
+            </>
+          ) : hasGeneralAttention ? (
+            <>
+              <Badge size="sm" variant="warning">
+                {pr ? `PR #${pr.number}` : "需要处理"}
+              </Badge>
+              <span className="font-medium text-foreground">
+                {state.attentionReason}
+              </span>
             </>
           ) : (
             <span className="font-medium text-foreground">
@@ -317,7 +331,19 @@ export function TaskRecoveryBanner({
             </>
           )}
 
-          {hasAttentionFailure && (
+          {hasGeneralAttention && pr?.url && (
+            <Button
+              size="xs"
+              variant="outline"
+              data-testid="recovery-pr-link-btn"
+              render={<a href={pr.url} target="_blank" rel="noreferrer" />}
+            >
+              <ExternalLink aria-hidden="true" className="size-3.5" />
+              <span>查看 PR #{pr.number}</span>
+            </Button>
+          )}
+
+          {hasAnyAttention && (
             <Button
               type="button"
               size="icon-xs"

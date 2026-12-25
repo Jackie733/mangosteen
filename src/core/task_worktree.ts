@@ -1024,7 +1024,10 @@ export async function inspectTaskWorktree(
   const hasUnsavedWork = dirty || aheadCommits > 0;
 
   if (opts.syncIndex !== false) {
-    await updateTaskIndexDiffStats(base, taskId, diffStats).catch(() => {});
+    await updateTaskIndexDiffStats(base, taskId, diffStats, {
+      currentCodeTreeHash: snap?.fingerprint ?? null,
+      currentBaseBranchHead,
+    }).catch(() => {});
   }
 
   return {

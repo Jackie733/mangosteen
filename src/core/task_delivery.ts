@@ -982,8 +982,14 @@ export async function createTaskPr(
   await recordTaskDelivery(base, taskId, delivery, {
     closeTask: false,
     clearWorktree: Boolean(opts.releaseLocalWorktree),
+    clearAttention: true,
   });
-  await updateTaskIndexDiffStats(base, taskId, opts.releaseLocalWorktree ? { additions: 0, deletions: 0, filesChanged: 0 } : inspection.diffStats).catch(() => {});
+  await updateTaskIndexDiffStats(
+    base,
+    taskId,
+    opts.releaseLocalWorktree ? { additions: 0, deletions: 0, filesChanged: 0 } : inspection.diffStats,
+    { currentCodeTreeHash: inspection.codeTreeHash },
+  ).catch(() => {});
 
   return { delivery, pr };
 }
@@ -995,6 +1001,29 @@ export type PrWorktreeRetainReason = "task_busy" | "worktree_locked" | "git_unre
  * worktree & branch and closes the task only when local edits cannot be lost.
  * Both manual and background sync share the same fail-closed protection by default.
  */
+function isLegacyPrCiAttentionReason(reason: string | null | undefined, prNumber?: number): boolean {
+  if (!reason) return false;
+  if (typeof prNumber === "number") {
+    return reason.startsWith(`PR #${prNumber} 远端 CI 失败`);
+  }
+  return /^PR #\d+ 远端 CI 失败/.test(reason);
+}
+
+function prMeaningfullyChanged(prev: TaskPrLink, next: TaskPrLink): boolean {
+  const prevFailed = prev.ciFailedNames ?? [];
+  const nextFailed = next.ciFailedNames ?? [];
+  const failedSame =
+    prevFailed.length === nextFailed.length && prevFailed.every((name, idx) => name === nextFailed[idx]);
+  return (
+    prev.state !== next.state ||
+    (prev.mergedAt ?? null) !== (next.mergedAt ?? null) ||
+    (prev.mergeCommit ?? null) !== (next.mergeCommit ?? null) ||
+    (prev.headRefOid ?? null) !== (next.headRefOid ?? null) ||
+    (prev.ciStatus ?? null) !== (next.ciStatus ?? null) ||
+    !failedSame
+  );
+}
+
 export async function syncTaskPrStatus(
   projectRoot: string,
   taskId: string,
@@ -1015,6 +1044,8 @@ export async function syncTaskPrStatus(
   pr: TaskPrLink;
   merged: boolean;
   cleanedWorktree: boolean;
+  prChanged: boolean;
+  attentionCleared?: boolean;
   retainedWorktree?: boolean;
   retainReason?: PrWorktreeRetainReason;
 }> {
@@ -1196,10 +1227,14 @@ export async function syncTaskPrStatus(
         await appendTaskMessage(base, taskId, {
           role: "system",
           text: retainMessage,
+          preserveUpdatedAt: true,
         });
       }
     }
   }
+
+  const prChanged = prMeaningfullyChanged(existingPr, updatedPr);
+  let attentionCleared = false;
 
   await recordTaskDelivery(
     base,
@@ -1208,13 +1243,26 @@ export async function syncTaskPrStatus(
       ...state.delivery!,
       pr: updatedPr,
     },
-    { closeTask: merged && !retainedWorktree, clearWorktree: merged && cleanedWorktree },
+    {
+      closeTask: merged && !retainedWorktree,
+      clearWorktree: merged && cleanedWorktree,
+      clearAttention: (currentReason) => {
+        if (isLegacyPrCiAttentionReason(currentReason, updatedPr.number)) {
+          attentionCleared = true;
+          return true;
+        }
+        return false;
+      },
+      preserveUpdatedAt: true,
+    },
   );
 
   return {
     pr: updatedPr,
     merged,
     cleanedWorktree,
+    prChanged,
+    ...(attentionCleared ? { attentionCleared: true } : {}),
     ...(retainedWorktree ? { retainedWorktree: true, retainReason } : {}),
   };
 }

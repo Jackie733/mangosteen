@@ -1,5 +1,4 @@
 import {
-  appendTaskMessage,
   listTasks,
   readTaskState,
   syncTaskPrStatus,
@@ -11,7 +10,6 @@ import type { GitHubCommandDeps } from "../core/github.ts";
 
 export const DEFAULT_PR_WATCH_INTERVAL_MS = 3 * 60_000;
 const MAX_PR_SYNC_CONCURRENCY = 2;
-const MAX_NOTIFIED_CI_FAILURES = 512;
 
 export interface PrWatcherOptions {
   getRoots: () => string[];
@@ -40,7 +38,6 @@ export interface PrWatchPollSummary {
 export class PrWatcher {
   private timer: ReturnType<typeof setInterval> | null = null;
   private polling = false;
-  private readonly notifiedCiFailures = new Set<string>();
 
   constructor(private readonly opts: PrWatcherOptions) {}
 
@@ -130,9 +127,12 @@ export class PrWatcher {
                     : res.retainReason === "git_unreadable"
                       ? `远端 PR #${res.pr.number} 已合并，但未能读取本地 Git 状态，已保留工作区`
                       : `远端 PR #${res.pr.number} 已合并，但本地 Worktree 仍有未提交改动或新提交，已保留工作区`;
-                await updateTaskMeta(target.root, target.taskId, {
-                  attentionReason: reasonText,
-                }).catch(() => {});
+                await updateTaskMeta(
+                  target.root,
+                  target.taskId,
+                  { attentionReason: reasonText },
+                  { preserveUpdatedAt: true },
+                ).catch(() => {});
                 this.opts.onAttention?.({
                   root: target.root,
                   taskId: target.taskId,
@@ -145,37 +145,8 @@ export class PrWatcher {
               continue;
             }
 
-            if (res.pr.provider === "github" && res.pr.ciStatus === "failure") {
-              const dedupeKey = `${target.root}::${target.taskId}::${res.pr.number}::${res.pr.headRefOid ?? "unknown"}`;
-              if (!this.notifiedCiFailures.has(dedupeKey)) {
-                this.notifiedCiFailures.add(dedupeKey);
-                while (this.notifiedCiFailures.size > MAX_NOTIFIED_CI_FAILURES) {
-                  const oldest = this.notifiedCiFailures.values().next().value;
-                  if (!oldest) break;
-                  this.notifiedCiFailures.delete(oldest);
-                }
-                summary.ciFailuresNotified += 1;
-                const failedList =
-                  res.pr.ciFailedNames && res.pr.ciFailedNames.length > 0
-                    ? res.pr.ciFailedNames.join(", ")
-                    : "GitHub CI";
-                const msg = `PR #${res.pr.number} 远端 CI 失败：${failedList}`;
-                await appendTaskMessage(target.root, target.taskId, {
-                  role: "system",
-                  text: msg,
-                }).catch(() => {});
-                await updateTaskMeta(target.root, target.taskId, {
-                  attentionReason: msg,
-                }).catch(() => {});
-                this.opts.onAttention?.({
-                  root: target.root,
-                  taskId: target.taskId,
-                  kind: "failed",
-                  title: `Mangosteen · PR #${res.pr.number} CI 失败`,
-                  body: msg,
-                });
-                this.opts.onTaskUpdated?.(target.root, target.taskId);
-              }
+            if (res.prChanged || res.attentionCleared) {
+              this.opts.onTaskUpdated?.(target.root, target.taskId);
             }
           } catch {
             summary.errors += 1;

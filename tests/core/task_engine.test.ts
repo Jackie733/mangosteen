@@ -26,14 +26,20 @@ import {
   mergeTaskToMain,
   peekQueuedTurn,
   pushTaskDeliveryToRemote,
+  readTaskIndex,
   recycleIdleCleanWorktrees,
+  recordTaskChecks,
+  recordTaskDelivery,
   recordTaskReview,
   removeQueuedTurn,
   rollbackTaskToWipCheckpoint,
   runTaskChecks,
   saveTaskPlan,
+  syncTaskPrStatus,
   syncTaskWorktreeWithMain,
   updateProjectConfig,
+  updateReviewFindingDisposition,
+  updateTaskIndexDiffStats,
   updateTaskMeta,
 } from "../../src/core/engine.ts";
 import { mutateTask, rebuildTaskIndex } from "../../src/core/task_store.ts";
@@ -966,5 +972,221 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     expect(loaded.queuedTurns).toHaveLength(1);
     expect(loaded.queuedTurns[0]?.text).toBe("continue work");
     expect(loaded.queuedTurns[0]?.runnerOverride).toBeUndefined();
+  });
+
+  test("listTasks sorts pinned first, then running tasks ahead of newer idle tasks", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const oldRunning = await createTask(repoRoot, { title: "Old running" });
+    await Bun.sleep(10);
+    const newerIdle = await createTask(repoRoot, { title: "Newer idle" });
+    await Bun.sleep(10);
+    const pinnedIdle = await createTask(repoRoot, { title: "Pinned idle" });
+    await Bun.sleep(10);
+    const pinnedRunning = await createTask(repoRoot, { title: "Pinned running" });
+    await updateTaskMeta(repoRoot, pinnedIdle.id, { pinned: true });
+    await updateTaskMeta(repoRoot, pinnedRunning.id, { pinned: true });
+
+    const runtimeByTaskId = new Map([
+      [oldRunning.id, { isRunning: true }],
+      [pinnedRunning.id, { isRunning: true }],
+    ]);
+    const ordered = listTasks(repoRoot, { scope: "open", runtimeByTaskId }).map((t) => t.id);
+    expect(ordered).toEqual([pinnedRunning.id, pinnedIdle.id, oldRunning.id, newerIdle.id]);
+  });
+
+  test("waiving all review findings clears review_concern in detail and sidebar index", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const task = await createTask(repoRoot, { title: "Waive all findings" });
+    await recordTaskReview(repoRoot, task.id, {
+      id: "rev-waive-1",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-5",
+      verdict: "concern",
+      summary: "One minor suggestion",
+      markdown: "Details",
+      findings: [
+        { id: "f-1", severity: "low", title: "Rename variable" },
+      ],
+      reviewedCodeTreeHash: "tree-a",
+      reviewedAt: Date.now(),
+    });
+
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("review_concern");
+    expect(getTask(repoRoot, task.id, { currentCodeTreeHash: "tree-a" }).derivedStatus).toBe("review_concern");
+
+    await updateReviewFindingDisposition(repoRoot, task.id, {
+      reviewId: "rev-waive-1",
+      findingId: "f-1",
+      disposition: "waived",
+      reason: "Intentional",
+    });
+
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("idle");
+    expect(getTask(repoRoot, task.id, { currentCodeTreeHash: "tree-a" }).derivedStatus).toBe("idle");
+  });
+
+  test("PR delivery boundary clears pre-delivery red/yellow signals while preserving post-delivery signals and stale index sync", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const task = await createTask(repoRoot, { title: "PR delivery signals" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+    fs.writeFileSync(path.join(wt.path!, "feat.ts"), "export const v = 1;\n", "utf8");
+    const insp1 = await inspectTaskWorktree(repoRoot, task.id, { syncIndex: true, fresh: true });
+
+    const preTime = Date.now() - 5_000;
+    await recordTaskChecks(
+      repoRoot,
+      task.id,
+      {
+        id: "chk-pre",
+        ranAt: preTime,
+        codeTreeHash: insp1.codeTreeHash,
+        allPassed: false,
+        results: [],
+      },
+      insp1.diffStats,
+    );
+    await recordTaskReview(repoRoot, task.id, {
+      id: "rev-pre",
+      reviewerHarness: "codex",
+      reviewerModel: "gpt-5",
+      verdict: "concern",
+      summary: "Pre-PR concern",
+      markdown: "Details",
+      findings: [{ id: "f-pre", severity: "medium", title: "Check edge case" }],
+      reviewedCodeTreeHash: insp1.codeTreeHash,
+      reviewedAt: preTime,
+    });
+    await appendTaskMessage(repoRoot, task.id, {
+      role: "assistant",
+      text: "Any preference?",
+      at: preTime,
+      questions: [{ key: "q1", kind: "text", title: "Choose option", required: true }],
+    });
+    await updateTaskMeta(repoRoot, task.id, { attentionReason: "Previous run failed" });
+
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("needs_attention");
+
+    const deliveredAt = Date.now();
+    await recordTaskDelivery(
+      repoRoot,
+      task.id,
+      {
+        deliveredAt,
+        mode: "pr",
+        codeTreeHash: insp1.codeTreeHash,
+        pr: {
+          provider: "github",
+          repo: "acme/demo",
+          number: 77,
+          url: "https://github.com/acme/demo/pull/77",
+          title: "PR delivery signals",
+          headBranch: wt.branch!,
+          baseBranch: "main",
+          state: "open",
+          lastSyncedAt: deliveredAt,
+        },
+      },
+      { closeTask: false, clearAttention: true },
+    );
+
+    const afterPrSummary = listTasks(repoRoot)[0]!;
+    expect(afterPrSummary.attentionReason).toBeNull();
+    expect(afterPrSummary.checksAllPassed).toBeNull();
+    expect(afterPrSummary.reviewVerdict).toBeNull();
+    expect(afterPrSummary.hasPendingQuestions).toBeUndefined();
+    expect(afterPrSummary.derivedStatus).toBe("idle");
+    expect(afterPrSummary.pr).toEqual({
+      provider: "github",
+      number: 77,
+      url: "https://github.com/acme/demo/pull/77",
+      state: "open",
+    });
+
+    // Legacy index backfill: removing `pr` from index.json should lazily restore `pr` on readTaskIndex
+    const idxPath = path.join(repoRoot, ".mangosteen", "tasks", "index.json");
+    const rawIdx = JSON.parse(fs.readFileSync(idxPath, "utf8")) as { schemaVersion: number; tasks: Array<Record<string, unknown>> };
+    delete rawIdx.tasks[0]!.pr;
+    fs.writeFileSync(idxPath, `${JSON.stringify(rawIdx, null, 2)}\n`, "utf8");
+    expect(readTaskIndex(repoRoot).tasks[0]?.pr?.number).toBe(77);
+
+    // Post-PR code edit marks undelivered changes -> ready_to_deliver without bumping updatedAt
+    const updatedAtBeforeEdit = listTasks(repoRoot)[0]!.updatedAt;
+    fs.writeFileSync(path.join(wt.path!, "feat.ts"), "export const v = 2;\n", "utf8");
+    const insp2 = await inspectTaskWorktree(repoRoot, task.id, { syncIndex: true, fresh: true });
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("ready_to_deliver");
+    expect(listTasks(repoRoot)[0]?.updatedAt).toBe(updatedAtBeforeEdit);
+
+    // Post-PR failed check triggers checks_failed; subsequent code edit makes it stale and clears index red dot
+    await recordTaskChecks(
+      repoRoot,
+      task.id,
+      {
+        id: "chk-post",
+        ranAt: deliveredAt + 500,
+        codeTreeHash: insp2.codeTreeHash,
+        allPassed: false,
+        results: [],
+      },
+      insp2.diffStats,
+    );
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("checks_failed");
+
+    fs.writeFileSync(path.join(wt.path!, "feat.ts"), "export const v = 3;\n", "utf8");
+    const insp3 = await inspectTaskWorktree(repoRoot, task.id, { syncIndex: true, fresh: true });
+    await updateTaskIndexDiffStats(repoRoot, task.id, insp3.diffStats, {
+      currentCodeTreeHash: insp3.codeTreeHash,
+      currentBaseBranchHead: insp3.currentBaseBranchHead,
+    });
+    expect(listTasks(repoRoot)[0]?.checksAllPassed).toBeNull();
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("ready_to_deliver");
+
+    // F-1 regression: subsequent PR poll (recordTaskDelivery) and metadata writes must NOT
+    // re-ignite the stale failed check red dot in the sidebar index.
+    await syncTaskPrStatus(repoRoot, task.id, {
+      githubDeps: {
+        whichGh: () => "/usr/bin/gh",
+        runGh: async () => ({
+          code: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            number: 77,
+            url: "https://github.com/acme/demo/pull/77",
+            title: "PR delivery signals",
+            state: "OPEN",
+            mergedAt: null,
+            mergeCommit: null,
+            baseRefName: "main",
+            headRefName: wt.branch!,
+            headRefOid: "e".repeat(40),
+            statusCheckRollup: [],
+          }),
+        }),
+      },
+    });
+    expect(listTasks(repoRoot)[0]?.checksAllPassed).toBeNull();
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("ready_to_deliver");
+
+    await updateTaskMeta(repoRoot, task.id, { pinned: true });
+    expect(listTasks(repoRoot)[0]?.checksAllPassed).toBeNull();
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("ready_to_deliver");
+
+    // Recording a brand-new failing check on insp3 must still light up checks_failed accurately.
+    await recordTaskChecks(
+      repoRoot,
+      task.id,
+      {
+        id: "chk-post-2",
+        ranAt: deliveredAt + 1_000,
+        codeTreeHash: insp3.codeTreeHash,
+        allPassed: false,
+        results: [],
+      },
+      insp3.diffStats,
+    );
+    expect(listTasks(repoRoot)[0]?.checksAllPassed).toBe(false);
+    expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("checks_failed");
   });
 });

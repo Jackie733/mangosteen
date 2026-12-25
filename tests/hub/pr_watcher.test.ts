@@ -8,6 +8,7 @@ import {
   initProject,
   readTaskState,
   recordTaskDelivery,
+  updateTaskMeta,
 } from "../../src/core/engine.ts";
 import type { GitHubCommandDeps } from "../../src/core/github.ts";
 import type { PendingElicitationItem, TaskSummary } from "../../src/core/types.ts";
@@ -35,14 +36,14 @@ afterEach(() => {
 });
 
 describe("M7 PrWatcher & Attention Queue", () => {
-  test("PrWatcher deduplicates GitHub CI failure notifications per headRefOid and fires again on new failing SHA", async () => {
+  test("PrWatcher syncs GitHub CI status without mutating updatedAt or setting attentionReason, and clears legacy CI attention", async () => {
     const repo = makeTempGitRepo();
     await initProject(repo);
     const task = await createTask(repo, { title: "CI watch task" });
     await createTaskWorktree(repo, task.id);
 
     await recordTaskDelivery(repo, task.id, {
-      deliveredAt: Date.now(),
+      deliveredAt: Date.now() - 10_000,
       mode: "pr",
       pr: {
         provider: "github",
@@ -53,9 +54,12 @@ describe("M7 PrWatcher & Attention Queue", () => {
         headBranch: `task/${task.id}`,
         baseBranch: "main",
         state: "open",
-        lastSyncedAt: Date.now(),
+        lastSyncedAt: Date.now() - 10_000,
       },
     });
+    // Simulate a legacy attentionReason written by an older PrWatcher version.
+    await updateTaskMeta(repo, task.id, { attentionReason: "PR #101 远端 CI 失败：unit-tests" });
+    const updatedAtBefore = readTaskState(repo, task.id).updatedAt;
 
     let currentSha = "a".repeat(40);
     const githubDeps: GitHubCommandDeps = {
@@ -82,29 +86,41 @@ describe("M7 PrWatcher & Attention Queue", () => {
     };
 
     const attentions: Array<{ title: string; body: string }> = [];
+    const updatedTaskIds: string[] = [];
     const watcher = new PrWatcher({
       getRoots: () => [repo],
       githubDeps,
       onAttention: (ev) => attentions.push({ title: ev.title, body: ev.body }),
+      onTaskUpdated: (_root, tid) => updatedTaskIds.push(tid),
     });
 
+    await Bun.sleep(15);
     const first = await watcher.pollOnce();
     expect(first.checked).toBe(1);
-    expect(first.ciFailuresNotified).toBe(1);
-    expect(attentions).toHaveLength(1);
-    expect(attentions[0]!.body).toContain("unit-tests");
+    expect(first.ciFailuresNotified).toBe(0);
+    expect(attentions).toHaveLength(0);
+    expect(updatedTaskIds).toEqual([task.id]);
 
-    // Second poll on same failing SHA must NOT duplicate notification
+    const afterFirst = readTaskState(repo, task.id);
+    expect(afterFirst.delivery?.pr?.ciStatus).toBe("failure");
+    expect(afterFirst.attentionReason).toBeNull();
+    expect(afterFirst.updatedAt).toBe(updatedAtBefore);
+
+    // Second poll with identical PR state must NOT bump updatedAt or fire redundant onTaskUpdated
+    await Bun.sleep(15);
     const second = await watcher.pollOnce();
     expect(second.checked).toBe(1);
-    expect(second.ciFailuresNotified).toBe(0);
-    expect(attentions).toHaveLength(1);
+    expect(updatedTaskIds).toEqual([task.id]);
+    expect(readTaskState(repo, task.id).updatedAt).toBe(updatedAtBefore);
 
-    // New failing SHA triggers a fresh notification
+    // New SHA updates PR metadata and notifies UI once, still preserving updatedAt
     currentSha = "b".repeat(40);
+    await Bun.sleep(15);
     const third = await watcher.pollOnce();
-    expect(third.ciFailuresNotified).toBe(1);
-    expect(attentions).toHaveLength(2);
+    expect(third.checked).toBe(1);
+    expect(updatedTaskIds).toEqual([task.id, task.id]);
+    expect(readTaskState(repo, task.id).delivery?.pr?.headRefOid).toBe(currentSha);
+    expect(readTaskState(repo, task.id).updatedAt).toBe(updatedAtBefore);
   });
 
   test("PrWatcher retains dirty local worktree on PR merge instead of force-deleting user edits", async () => {
@@ -134,6 +150,8 @@ describe("M7 PrWatcher & Attention Queue", () => {
 
     // Leave uncommitted dirty file in worktree
     fs.writeFileSync(path.join(wt, "local-wip.txt"), "do not lose me\n", "utf8");
+    const updatedAtBefore = readTaskState(repo, task.id).updatedAt;
+    await Bun.sleep(15);
 
     const githubDeps: GitHubCommandDeps = {
       whichGh: () => "/usr/bin/gh",
@@ -166,6 +184,7 @@ describe("M7 PrWatcher & Attention Queue", () => {
     const after = readTaskState(repo, task.id);
     expect(after.status).toBe("open");
     expect(after.worktree.path).toBe(wt);
+    expect(after.updatedAt).toBe(updatedAtBefore);
     expect(attentions.some((t) => t.includes("保留本地 Worktree"))).toBe(true);
   });
 
@@ -224,6 +243,66 @@ describe("M7 PrWatcher & Attention Queue", () => {
     expect(cleanedIds).toEqual([task.id]);
     expect(fs.existsSync(wt)).toBe(false);
     expect(readTaskState(repo, task.id).status).toBe("closed");
+  });
+
+  test("PrWatcher does not clear a newer run failure attentionReason written while PR sync is in flight", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo);
+    const task = await createTask(repo, { title: "Concurrent failure during PR sync" });
+    await createTaskWorktree(repo, task.id);
+
+    await recordTaskDelivery(repo, task.id, {
+      deliveredAt: Date.now() - 10_000,
+      mode: "pr",
+      pr: {
+        provider: "github",
+        repo: "acme/demo",
+        number: 304,
+        url: "https://github.com/acme/demo/pull/304",
+        title: "Concurrent failure during PR sync",
+        headBranch: `task/${task.id}`,
+        baseBranch: "main",
+        state: "open",
+        lastSyncedAt: Date.now() - 10_000,
+      },
+    });
+    await updateTaskMeta(repo, task.id, { attentionReason: "PR #304 远端 CI 失败：lint" });
+
+    const newRunFailure = "执行超时：模型 10 分钟无响应";
+    const githubDeps: GitHubCommandDeps = {
+      whichGh: () => "/usr/bin/gh",
+      runGh: async () => {
+        // Simulate a concurrent run failure writing a new attentionReason while gh pr view is in flight.
+        await updateTaskMeta(repo, task.id, { attentionReason: newRunFailure });
+        return {
+          code: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            number: 304,
+            url: "https://github.com/acme/demo/pull/304",
+            title: "Concurrent failure during PR sync",
+            state: "OPEN",
+            mergedAt: null,
+            mergeCommit: null,
+            baseRefName: "main",
+            headRefName: `task/${task.id}`,
+            headRefOid: "f".repeat(40),
+            statusCheckRollup: [{ name: "lint", status: "COMPLETED", conclusion: "SUCCESS" }],
+          }),
+        };
+      },
+    };
+
+    const watcher = new PrWatcher({
+      getRoots: () => [repo],
+      githubDeps,
+    });
+    const summary = await watcher.pollOnce();
+    expect(summary.checked).toBe(1);
+
+    const after = readTaskState(repo, task.id);
+    expect(after.attentionReason).toBe(newRunFailure);
+    expect(after.delivery?.pr?.ciStatus).toBe("success");
   });
 
   test("buildAttentionQueueItems orders elicitations, attention, checks_failed, review_concern, ready_to_deliver", () => {
