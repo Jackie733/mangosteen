@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createReplySegmentTracker,
+  isFallbackCommentaryReply,
   matchRenderedProsePrefix,
   partitionTraceAssistantMessages,
 } from "../../src/core/reply_segments.ts";
@@ -17,6 +18,7 @@ import {
   extractExecutionSteps,
   extractRenderedProseTexts,
   extractSubstantialProseTexts,
+  flattenTimelineSteps,
   formatShortFileLabels,
   getStepCategoryLabel,
   selectVisibleTimelineEntries,
@@ -269,9 +271,9 @@ describe("ExecutionSteps helpers", () => {
       expect(liveNode.status).toBe("running");
       expect(liveNode.text).toBe("正在综合设计方案");
     }
-    expect(deriveLiveTimelineActivity(timeline, false)).toBe("思考中…");
+    expect(deriveLiveTimelineActivity(timeline, false)).toBe("正在综合设计方案");
     expect(deriveLiveStepLabel(timeline, extractExecutionSteps(events, "分析模块 A\n继续分析模块 B\n正在综合设计方案"), false)).toBe(
-      "思考中 · 正在综合设计方案",
+      "正在综合设计方案",
     );
   });
 
@@ -332,7 +334,7 @@ describe("ExecutionSteps helpers", () => {
         extractExecutionSteps([], thinkingText),
         false,
       ),
-    ).toBe("思考中 · 检查路由隔离");
+    ).toBe("检查路由隔离");
 
     const doneEvents: RunTraceEvent[] = [
       ...editEvents,
@@ -353,10 +355,11 @@ describe("ExecutionSteps helpers", () => {
     ).toBe("生成回复…");
     expect(
       deriveLiveStepLabel(buildProcessTimeline(doneEvents), extractExecutionSteps(doneEvents), false),
-    ).toBe("思考下一步…");
+    ).toBe("编辑 src/router.ts");
     expect(deriveLiveStepLabel([], [], false)).toBeNull();
 
     // F-2: Pre-tool prose before a completed tool must NOT trick live phase into "生成回复…"
+    // and keeps the last completed tool step in the header during post-tool gaps.
     const preToolProseEvents: RunTraceEvent[] = [
       { seq: 1, ts: 900, type: "assistant.message", turnIndex: 1, text: "先分析一下核心路由。" },
       ...doneEvents.map((ev, idx) => ({ ...ev, seq: idx + 2 })),
@@ -367,7 +370,54 @@ describe("ExecutionSteps helpers", () => {
         extractExecutionSteps(preToolProseEvents),
         Boolean(resolveTrailingLiveText(preToolProseEvents)),
       ),
-    ).toBe("思考下一步…");
+    ).toBe("编辑 src/router.ts");
+
+    // F-2: Parallel tools finishing out of start order (A starts -> B starts -> B ends -> A ends)
+    // must keep showing A while A runs, and retain A (latest tool.end seq) once A finishes instead of jumping back to B.
+    const parallelOutOfOrderBase: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "tool.start", turnIndex: 1, callId: "a1", toolName: "read_file", category: "read", summary: "读取 src/alpha.ts" },
+      { seq: 2, ts: 1050, type: "tool.start", turnIndex: 1, callId: "b1", toolName: "read_file", category: "read", summary: "读取 src/beta.ts" },
+      { seq: 3, ts: 1100, type: "tool.end", turnIndex: 1, callId: "b1", toolName: "read_file", category: "read", summary: "读取 src/beta.ts", durationMs: 50 },
+    ];
+    expect(
+      deriveLiveStepLabel(
+        buildProcessTimeline(parallelOutOfOrderBase),
+        flattenTimelineSteps(buildProcessTimeline(parallelOutOfOrderBase)),
+        false,
+      ),
+    ).toBe("读取 src/alpha.ts");
+
+    const parallelOutOfOrderDone: RunTraceEvent[] = [
+      ...parallelOutOfOrderBase,
+      { seq: 4, ts: 1200, type: "tool.end", turnIndex: 1, callId: "a1", toolName: "read_file", category: "read", summary: "读取 src/alpha.ts", durationMs: 200 },
+    ];
+    const doneParallelTimeline = buildProcessTimeline(parallelOutOfOrderDone);
+    expect(
+      deriveLiveStepLabel(doneParallelTimeline, flattenTimelineSteps(doneParallelTimeline), false),
+    ).toBe("读取 src/alpha.ts");
+    expect(deriveLiveTimelineActivity(doneParallelTimeline, false)).toBe("读取 src/alpha.ts");
+
+    // F-2: Parallel tools split across commentary (A starts -> commentary -> B starts -> B ends while A runs -> A ends)
+    const splitParallelRunning: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "tool.start", turnIndex: 1, callId: "a1", toolName: "bash", category: "bash", summary: "git remote -v" },
+      { seq: 2, ts: 1050, type: "assistant.message", turnIndex: 1, text: "同时检查第二个命令。", phase: "commentary" },
+      { seq: 3, ts: 1100, type: "tool.start", turnIndex: 1, callId: "b1", toolName: "bash", category: "bash", summary: "git status" },
+      { seq: 4, ts: 1150, type: "tool.end", turnIndex: 1, callId: "b1", toolName: "bash", category: "bash", summary: "git status", durationMs: 50 },
+    ];
+    const splitRunningTimeline = buildProcessTimeline(splitParallelRunning);
+    expect(buildExecutionBlocks(splitRunningTimeline).map((b) => b.kind)).toEqual(["steps", "prose", "steps"]);
+    expect(
+      deriveLiveStepLabel(splitRunningTimeline, flattenTimelineSteps(splitRunningTimeline), false),
+    ).toBe("命令 git remote -v");
+
+    const splitParallelDone: RunTraceEvent[] = [
+      ...splitParallelRunning,
+      { seq: 5, ts: 1250, type: "tool.end", turnIndex: 1, callId: "a1", toolName: "bash", category: "bash", summary: "git remote -v", durationMs: 250 },
+    ];
+    const splitDoneTimeline = buildProcessTimeline(splitParallelDone);
+    expect(
+      deriveLiveStepLabel(splitDoneTimeline, flattenTimelineSteps(splitDoneTimeline), false),
+    ).toBe("命令 git remote -v");
 
     // F-1: Orphan tool.end (e.g. MCP / Codex fileChange without tool.start) still produces stepsSummary
     const orphanMcpOnly: RunTraceEvent[] = [
@@ -849,7 +899,7 @@ describe("ExecutionSteps helpers", () => {
     expect(afterEnded.settledRunsByTask[taskKey]?.[0]?.run.status).toBe("succeeded");
   });
 
-  test("buildExecutionBlocks and buildMessageTimelineBlocks segment substantial mid-turn prose and completed questions while keeping brief commentary inside step groups", () => {
+  test("buildExecutionBlocks and buildMessageTimelineBlocks keep pre-tool commentary, substantial prose, and completed questions outside step groups", () => {
     const midExplanation =
       "你说得对，多项目同时加载时每项下方撑开占位块会造成明显跳动。\n\n后端 /api/hub/state 已经查过 openCount，我们可以直接预填充缓存。你更倾向哪种方案？";
     const briefNote = "先搜一下缓存定义。";
@@ -871,29 +921,34 @@ describe("ExecutionSteps helpers", () => {
 
     const timeline = buildProcessTimeline(events);
     const blocks = buildExecutionBlocks(timeline);
-    expect(blocks.map((b) => b.kind)).toEqual(["steps", "prose", "question", "steps"]);
+    expect(blocks.map((b) => b.kind)).toEqual(["steps", "prose", "steps", "prose", "question", "steps"]);
 
-    // Brief commentary stays inside Step Group 1 (never splits main timeline)
-    const stepGroup1 = blocks[0]!;
-    expect(stepGroup1.kind).toBe("steps");
-    if (stepGroup1.kind === "steps") {
-      expect(stepGroup1.nodes.some((n) => n.kind === "commentary" && n.text === briefNote && !n.substantial)).toBe(true);
-      const summary1 = summarizeTimelineNodes(stepGroup1.nodes);
+    // Brief commentary surfaces as a top-level commentary prose block instead of collapsing inside steps
+    const briefBlock = blocks[1]!;
+    expect(briefBlock.kind).toBe("prose");
+    if (briefBlock.kind === "prose") {
+      expect(briefBlock.text).toBe(briefNote);
+      expect(briefBlock.commentary).toBe(true);
+    }
+    const readStepGroup = blocks[2]!;
+    expect(readStepGroup.kind).toBe("steps");
+    if (readStepGroup.kind === "steps") {
+      const summary1 = summarizeTimelineNodes(readStepGroup.nodes);
       expect(summary1?.readFiles).toBe(1);
       expect(summary1?.editedFiles).toEqual([]);
     }
 
-    // Substantial mid-turn prose is promoted as an independent prose block
+    // extractSubstantialProseTexts only includes substantial prose (commentary is excluded from msg.text)
     expect(extractSubstantialProseTexts(blocks)).toEqual([midExplanation]);
-    if (blocks[2]?.kind === "question") {
-      expect(blocks[2].step.id).toBe("q1");
-      expect(blocks[2].step.output).toBe("方案 A：预填充缓存");
+    if (blocks[4]?.kind === "question") {
+      expect(blocks[4].step.id).toBe("q1");
+      expect(blocks[4].step.output).toBe("方案 A：预填充缓存");
     }
 
-    // Step Group 2 only summarizes post-question edits
-    const stepGroup2 = blocks[3]!;
-    if (stepGroup2.kind === "steps") {
-      const summary2 = summarizeTimelineNodes(stepGroup2.nodes);
+    // Post-question step group only summarizes post-question edits
+    const editStepGroup = blocks[5]!;
+    if (editStepGroup.kind === "steps") {
+      const summary2 = summarizeTimelineNodes(editStepGroup.nodes);
       expect(summary2?.editedFiles).toEqual(["src/web/queries.ts"]);
       expect(summary2?.readFiles).toBe(0);
     }
@@ -901,32 +956,93 @@ describe("ExecutionSteps helpers", () => {
     // Running ask_question stays inside its live step group (only completed questions split out)
     const runningEvents = events.slice(0, 6);
     const runningBlocks = buildExecutionBlocks(buildProcessTimeline(runningEvents));
-    expect(runningBlocks.map((b) => b.kind)).toEqual(["steps", "prose", "steps"]);
+    expect(runningBlocks.map((b) => b.kind)).toEqual(["steps", "prose", "steps", "prose", "steps"]);
 
-    // Backend persistence produces matching lightweight blocks and strips prefix cleanly
+    // Backend persistence produces matching lightweight blocks and strips substantial prefix cleanly
     const persistedReply = `${midExplanation}\n\n${finalReply}`;
     const persistedBlocks = buildMessageTimelineBlocks(events, persistedReply);
     expect(persistedBlocks).toBeDefined();
-    expect(persistedBlocks?.map((b) => b.kind)).toEqual(["steps", "prose", "question", "steps", "prose"]);
+    expect(persistedBlocks?.map((b) => b.kind)).toEqual([
+      "steps",
+      "prose",
+      "steps",
+      "prose",
+      "question",
+      "steps",
+      "prose",
+    ]);
     if (persistedBlocks?.[1]?.kind === "prose") {
-      expect(persistedBlocks[1].text).toBe(midExplanation);
+      expect(persistedBlocks[1].text).toBe(briefNote);
+      expect(persistedBlocks[1].commentary).toBe(true);
     }
-    if (persistedBlocks?.[2]?.kind === "question") {
-      expect(persistedBlocks[2].title).toBe("你希望如何优化加载展示？");
-      expect(persistedBlocks[2].answerSummary).toBe("方案 A：预填充缓存");
+    if (persistedBlocks?.[3]?.kind === "prose") {
+      expect(persistedBlocks[3].text).toBe(midExplanation);
+      expect(persistedBlocks[3].commentary).toBeUndefined();
     }
-    if (persistedBlocks?.[4]?.kind === "prose") {
-      expect(persistedBlocks[4].text).toBe(finalReply);
+    if (persistedBlocks?.[4]?.kind === "question") {
+      expect(persistedBlocks[4].title).toBe("你希望如何优化加载展示？");
+      expect(persistedBlocks[4].answerSummary).toBe("方案 A：预填充缓存");
+    }
+    if (persistedBlocks?.[6]?.kind === "prose") {
+      expect(persistedBlocks[6].text).toBe(finalReply);
+      expect(persistedBlocks[6].commentary).toBeUndefined();
     }
 
-    // Ordinary single-stage turn with only brief commentary returns undefined (no extra persistence overhead)
-    const simpleEvents: RunTraceEvent[] = [
-      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: "我先看一下文件。" },
+    // Codex-style pre-tool commentary persists as a leading commentary block above steps, keeping final reply clean
+    const codexCommentaryEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: "我先看一下文件。", phase: "commentary" },
       { seq: 2, ts: 1100, type: "tool.start", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts" },
       { seq: 3, ts: 1200, type: "tool.end", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts", durationMs: 50 },
-      { seq: 4, ts: 1300, type: "assistant.message", turnIndex: 1, text: "已看完。" },
+      { seq: 4, ts: 1300, type: "assistant.message", turnIndex: 1, text: "已看完。", phase: "final_answer" },
     ];
-    expect(buildMessageTimelineBlocks(simpleEvents, "已看完。")).toBeUndefined();
+    const codexBlocks = buildMessageTimelineBlocks(codexCommentaryEvents, "已看完。");
+    expect(codexBlocks).toBeDefined();
+    expect(codexBlocks?.map((b) => b.kind)).toEqual(["prose", "steps", "prose"]);
+    expect(codexBlocks?.[0]).toEqual({ kind: "prose", text: "我先看一下文件。", commentary: true });
+    expect(codexBlocks?.[2]).toEqual({ kind: "prose", text: "已看完。" });
+
+    // Pure tool turn with no mid-turn prose/commentary/questions returns undefined (zero extra persistence overhead)
+    const pureToolEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 1100, type: "tool.start", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts" },
+      { seq: 2, ts: 1200, type: "tool.end", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts", durationMs: 50 },
+      { seq: 3, ts: 1300, type: "assistant.message", turnIndex: 1, text: "已看完。" },
+    ];
+    expect(buildMessageTimelineBlocks(pureToolEvents, "已看完。")).toBeUndefined();
+
+    // F-1: Interrupted Codex turn (commentary + tool.start, cancelled/failed before final_answer)
+    // Reply tracker falls back to the opening commentary; buildMessageTimelineBlocks must NOT duplicate it at the end.
+    const interruptedTracker = createReplySegmentTracker();
+    const openingCommentary = "我先确认当前仓库关联的 Gitee 项目，以及能否读取它的需求列表。";
+    interruptedTracker.pushAssistantMessage(openingCommentary, "commentary");
+    interruptedTracker.onToolCall("exec");
+    const fallbackReply = interruptedTracker.buildReply();
+    expect(fallbackReply).toBe(openingCommentary);
+
+    const interruptedEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: openingCommentary, phase: "commentary" },
+      { seq: 2, ts: 1100, type: "tool.start", turnIndex: 1, callId: "c1", toolName: "exec", category: "bash", summary: "git remote -v" },
+    ];
+    const interruptedBlocks = buildMessageTimelineBlocks(interruptedEvents, fallbackReply);
+    expect(interruptedBlocks).toBeDefined();
+    expect(interruptedBlocks?.map((b) => b.kind)).toEqual(["prose", "steps"]);
+    expect(interruptedBlocks?.[0]).toEqual({ kind: "prose", text: openingCommentary, commentary: true });
+    expect(
+      isFallbackCommentaryReply({
+        replyText: fallbackReply,
+        hasSubstantialInlineProse: false,
+        hasPostStepAssistantMessage: false,
+        emittedCommentaryTexts: [openingCommentary],
+      }),
+    ).toBe(true);
+
+    // If a real post-step assistant.message legitimately repeats the same text, keep both blocks.
+    const repeatedRealAnswerEvents: RunTraceEvent[] = [
+      ...interruptedEvents,
+      { seq: 3, ts: 1200, type: "tool.end", turnIndex: 1, callId: "c1", toolName: "exec", category: "bash", summary: "git remote -v", durationMs: 80 },
+      { seq: 4, ts: 1300, type: "assistant.message", turnIndex: 1, text: openingCommentary, phase: "final_answer" },
+    ];
+    const repeatedRealBlocks = buildMessageTimelineBlocks(repeatedRealAnswerEvents, openingCommentary);
+    expect(repeatedRealBlocks?.map((b) => b.kind)).toEqual(["prose", "steps", "prose"]);
   });
 
   test("F-1: buildMessageTimelineBlocks safely truncates emoji surrogate boundaries and omits blocks when exceeding 128 blocks", () => {

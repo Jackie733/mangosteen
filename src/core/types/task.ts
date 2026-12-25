@@ -80,6 +80,8 @@ export type TaskMessageBlock =
   | {
       kind: "prose";
       text: string;
+      /** True for brief pre-tool transitional commentary surfaced chronologically outside collapsible steps (excluded from `msg.text`). */
+      commentary?: boolean;
     }
   | {
       kind: "question";

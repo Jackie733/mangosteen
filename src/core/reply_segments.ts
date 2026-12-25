@@ -214,6 +214,27 @@ export function matchRenderedProsePrefix(
 }
 
 /**
+ * 判断持久化回复文本 `replyText` 是否只是运行中断前（无实质正文、无最终答复）由
+ * `createReplySegmentTracker().buildReply()` 回退兜底的最后一条过程旁白。
+ * 为 true 时，该文本已由前面的旁白块展示，持久化和渲染层都不应再在末尾重复输出。
+ */
+export function isFallbackCommentaryReply(input: {
+  replyText: string;
+  hasSubstantialInlineProse: boolean;
+  hasPostStepAssistantMessage: boolean;
+  emittedCommentaryTexts: readonly string[];
+}): boolean {
+  if (input.hasSubstantialInlineProse || input.hasPostStepAssistantMessage) {
+    return false;
+  }
+  const trimmed = input.replyText.trim();
+  if (!trimmed || input.emittedCommentaryTexts.length === 0) {
+    return false;
+  }
+  return input.emittedCommentaryTexts[input.emittedCommentaryTexts.length - 1]!.trim() === trimmed;
+}
+
+/**
  * Strip leading paragraphs from a persisted `msg.text` that were already rendered inline
  * as chronological prose blocks, avoiding duplicate display while preserving trailing text.
  */

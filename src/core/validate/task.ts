@@ -260,7 +260,10 @@ export function validateMessageBlocks(raw: unknown, label: string): void {
     if (block.kind === "steps") {
       validateMessageStepSummary(block.summary, `${label}.summary`);
     } else if (block.kind === "prose") {
-      if (!isSafeText(block.text, 512 * 1024, true)) {
+      if (
+        !isSafeText(block.text, 512 * 1024, true) ||
+        (block.commentary !== undefined && typeof block.commentary !== "boolean")
+      ) {
         throw new MangosteenError("corrupt_record", `${label}.text 损坏`);
       }
     } else if (block.kind === "question") {

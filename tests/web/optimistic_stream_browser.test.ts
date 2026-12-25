@@ -166,7 +166,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await page.waitForFunction(
         () => {
           const phase = document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "";
-          return phase.includes("等待模型思考") || phase.includes("模型思考中");
+          return phase.includes("等待响应");
         },
         { timeout: 5_000 },
       );
@@ -379,14 +379,23 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       );
       gates.releaseFirstTrace?.();
 
-      // 1. Live steps bar appears collapsed by default with a single deduplicated live-run-phase indicator
+      // 1. Live steps bar appears collapsed by default with a single deduplicated live-run-phase indicator,
+      // without step-count prefixes or live model/duration metadata.
       await page.waitForSelector('[data-testid="live-execution-steps"]', { timeout: 10_000 });
-      const collapsedLiveBar = await page.evaluate(() => ({
-        expanded: document.querySelector('[data-testid="live-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
-        phaseCount: document.querySelectorAll('[data-testid="live-run-phase"]').length,
-      }));
+      const collapsedLiveBar = await page.evaluate(() => {
+        const triggerText = document.querySelector('[data-testid="live-execution-steps-trigger"]')?.textContent ?? "";
+        const liveStreamText = document.querySelector('[data-testid="live-run-stream"]')?.textContent ?? "";
+        return {
+          expanded: document.querySelector('[data-testid="live-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
+          phaseCount: document.querySelectorAll('[data-testid="live-run-phase"]').length,
+          triggerText,
+          liveStreamText,
+        };
+      });
       expect(collapsedLiveBar.expanded).toBe("false");
       expect(collapsedLiveBar.phaseCount).toBe(1);
+      expect(collapsedLiveBar.triggerText).not.toMatch(/\d+\s*步/);
+      expect(collapsedLiveBar.liveStreamText).not.toContain("codex/");
 
       // Expand the live steps bar to inspect merged exploration group + mid-turn prose chronology
       await page.click('[data-testid="live-execution-steps-trigger"]');
@@ -424,9 +433,9 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       }, midProse);
       expect(topBeforeTool).toBeGreaterThan(0);
 
-      // 2. Trigger edit_file tool call AFTER midProse
+      // 2. Trigger edit_file tool call AFTER midProse -> midProse stays outside in the main stream,
+      // and edit_file starts a new live step segment directly below it.
       gates.releaseToolAfterMidProse?.();
-      await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
 
       // Verify unified header row shows the concrete active step ("编辑 src/router.ts") with zero duplicate phase bars
       await page.waitForFunction(
@@ -436,7 +445,11 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         { timeout: 5_000 },
       );
 
-      // Verify midProse stayed at the SAME position (no teleportation!) and edit_file sits strictly BELOW it
+      // Expand the new live step segment to inspect execution-step-w1
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
+
+      // Verify midProse stayed at the SAME position (outside any collapsible, no teleportation!) and edit_file sits strictly BELOW it
       const layoutAfterTool = await page.evaluate((text) => {
         const live = document.querySelector('[data-testid="live-run-stream"]');
         if (!live) return null;
@@ -446,10 +459,12 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         return {
           proseTop: Math.round(proseEl.getBoundingClientRect().top),
           proseBottom: Math.round(proseEl.getBoundingClientRect().bottom),
+          proseInsideCollapsible: Boolean(proseEl.closest('[data-slot="collapsible-panel"]')),
           editTop: Math.round(editEl.getBoundingClientRect().top),
         };
       }, midProse);
       expect(layoutAfterTool).not.toBeNull();
+      expect(layoutAfterTool!.proseInsideCollapsible).toBe(false);
       expect(Math.abs(layoutAfterTool!.proseTop - topBeforeTool)).toBeLessThanOrEqual(8);
       expect(layoutAfterTool!.editTop).toBeGreaterThanOrEqual(layoutAfterTool!.proseBottom - 2);
 
@@ -462,27 +477,37 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       expect(narrowPhaseWidth).toBeGreaterThanOrEqual(80);
       await page.setViewport({ width: 1280, height: 840 });
 
-      // F-2: Collapse before w1 finishes -> post-tool idle phase must stay "思考下一步…" both collapsed and expanded
+      // F-2: Wait until w1 visibly finishes (90ms duration rendered in DOM), then verify post-tool idle header
+      // retains "编辑 src/router.ts" both expanded and collapsed (never falls back to "思考下一步").
+      gates.releaseAfterEdit?.();
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="execution-step-w1"]')?.textContent ?? "").includes("90ms"),
+        { timeout: 5_000 },
+      );
+      const expandedIdlePhase = await page.$eval(
+        '[data-testid="live-run-phase"]',
+        (el) => el.textContent ?? "",
+      );
+      expect(expandedIdlePhase).toContain("编辑 src/router.ts");
+      expect(expandedIdlePhase).not.toContain("思考下一步");
+
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForFunction(() => {
         const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
         return trigger?.getAttribute("aria-expanded") === "false";
       });
-      gates.releaseAfterEdit?.();
-      await page.waitForFunction(
-        () => (document.querySelector('[data-testid="live-run-phase"]')?.textContent ?? "").includes("思考下一步"),
-        { timeout: 5_000 },
+      const collapsedIdlePhase = await page.$eval(
+        '[data-testid="live-run-phase"]',
+        (el) => el.textContent ?? "",
       );
+      expect(collapsedIdlePhase).toContain("编辑 src/router.ts");
+      expect(collapsedIdlePhase).not.toContain("思考下一步");
+
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForFunction(() => {
         const trigger = document.querySelector('[data-testid="live-execution-steps-trigger"]');
         return trigger?.getAttribute("aria-expanded") === "true";
       });
-      const expandedIdlePhase = await page.$eval(
-        '[data-testid="live-run-phase"]',
-        (el) => el.textContent ?? "",
-      );
-      expect(expandedIdlePhase).toContain("思考下一步");
 
       // 3. Emit live thinking and verify ThinkingBlock defaults to collapsed (same as tools)
       gates.releaseLiveThinking?.();
@@ -497,9 +522,11 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         detailMounted: Boolean(document.querySelector('[data-testid="execution-step-detail-live-thinking"]')),
       }));
       expect(liveThinkingState.phaseCount).toBe(1);
-      expect(liveThinkingState.phaseText).toContain("思考中 · 正在核对最终改动");
+      expect(liveThinkingState.phaseText).toContain("正在核对最终改动");
+      expect(liveThinkingState.phaseText).not.toContain("思考中");
       expect(liveThinkingState.toggleExpanded).toBe("false");
       expect(liveThinkingState.toggleText).toContain("正在核对最终改动");
+      expect(liveThinkingState.toggleText).not.toContain("思考中");
       expect(liveThinkingState.detailMounted).toBe(false);
 
       // Clicking the live thinking toggle expands it on demand
@@ -544,6 +571,29 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         expect(completedOrder.midTop!).toBeLessThan(completedOrder.editTop!);
         expect(completedOrder.editTop!).toBeLessThan(completedOrder.finTop!);
       }
+
+      // Verify post-reply model/duration metadata renders below final text and left-aligned next to action buttons
+      await page.waitForSelector('[data-testid^="msg-meta-"]', { timeout: 10_000 });
+      const completedFooterLayout = await page.evaluate(() => {
+        const metaBtn = document.querySelector('[data-testid^="msg-meta-"]');
+        const msg = metaBtn?.closest('[data-testid^="msg-assistant-"]');
+        if (!msg || !metaBtn) return null;
+        const copyBtn = msg.querySelector('[data-testid^="msg-copy-"]');
+        const paragraphs = Array.from(msg.querySelectorAll("p"));
+        const lastP = paragraphs[paragraphs.length - 1];
+        if (!copyBtn || !lastP) return null;
+        return {
+          metaText: metaBtn.textContent ?? "",
+          metaTop: Math.round(metaBtn.getBoundingClientRect().top),
+          lastPBottom: Math.round(lastP.getBoundingClientRect().bottom),
+          gapFromCopy: Math.round(metaBtn.getBoundingClientRect().left - copyBtn.getBoundingClientRect().right),
+        };
+      });
+      expect(completedFooterLayout).not.toBeNull();
+      expect(completedFooterLayout!.metaText).toContain("/");
+      expect(completedFooterLayout!.metaTop).toBeGreaterThanOrEqual(completedFooterLayout!.lastPBottom - 2);
+      expect(completedFooterLayout!.gapFromCopy).toBeGreaterThanOrEqual(0);
+      expect(completedFooterLayout!.gapFromCopy).toBeLessThan(120);
 
       // 4. Collapse Turn 1 steps, then send Turn 2 and confirm Turn 1 stays collapsed
       await page.click('[data-testid="message-execution-steps-trigger"]');
@@ -879,8 +929,9 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await page.type('[data-testid="composer-input"]', "优化侧边栏多项目加载跳动");
       await page.click('[data-testid="composer-send-btn"]');
 
-      // 1. Live collapsed state: Stage 1 steps -> midProse (outside any step container!) -> Question card -> Stage 2 live steps
+      // 1. Live collapsed state: thinking -> brief commentary (outside!) -> read steps -> midProse (outside!) -> Question card -> Stage 2 live steps
       await page.waitForSelector('[data-testid="live-execution-steps-segment-0"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="live-execution-steps-segment-1"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="execution-question-q1"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="live-execution-steps"]', { timeout: 10_000 });
 
@@ -888,12 +939,18 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
         const live = document.querySelector('[data-testid="live-run-stream"]');
         if (!live) return null;
         const seg0 = live.querySelector('[data-testid="live-execution-steps-segment-0"]');
-        const proseBlock = live.querySelector('[data-testid^="msg-prose-block-"]');
+        const seg1 = live.querySelector('[data-testid="live-execution-steps-segment-1"]');
+        const proseBlocks = Array.from(live.querySelectorAll('[data-testid^="msg-prose-block-"]'));
+        const briefBlock = proseBlocks.find((el) => (el.textContent ?? "").includes("我先查一下缓存实现。"));
+        const proseBlock = proseBlocks.find((el) => (el.textContent ?? "").includes(p1));
         const qCard = live.querySelector('[data-testid="execution-question-q1"]');
-        const seg1 = live.querySelector('[data-testid="live-execution-steps"]');
-        if (!seg0 || !proseBlock || !qCard || !seg1) return null;
+        const liveSeg = live.querySelector('[data-testid="live-execution-steps"]');
+        if (!seg0 || !briefBlock || !seg1 || !proseBlock || !qCard || !liveSeg) return null;
         return {
           seg0Bottom: Math.round(seg0.getBoundingClientRect().bottom),
+          briefTop: Math.round(briefBlock.getBoundingClientRect().top),
+          briefInsideCollapsible: Boolean(briefBlock.closest('[data-slot="collapsible-panel"]')),
+          seg1Bottom: Math.round(seg1.getBoundingClientRect().bottom),
           proseTop: Math.round(proseBlock.getBoundingClientRect().top),
           proseBottom: Math.round(proseBlock.getBoundingClientRect().bottom),
           proseInsideCollapsible: Boolean(proseBlock.closest('[data-slot="collapsible-panel"]')),
@@ -901,39 +958,43 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
           qTop: Math.round(qCard.getBoundingClientRect().top),
           qBottom: Math.round(qCard.getBoundingClientRect().bottom),
           qText: qCard.textContent ?? "",
-          seg1Top: Math.round(seg1.getBoundingClientRect().top),
+          liveSegTop: Math.round(liveSeg.getBoundingClientRect().top),
           hasFalseCursorOnMidProse: Boolean(proseBlock.querySelector(".console-stream-cursor")),
           duplicateCount: Array.from(live.querySelectorAll("p")).filter((el) => (el.textContent ?? "").includes(p1)).length,
         };
       }, midPara1);
 
       expect(liveCollapsedLayout).not.toBeNull();
+      expect(liveCollapsedLayout!.briefInsideCollapsible).toBe(false);
       expect(liveCollapsedLayout!.proseInsideCollapsible).toBe(false);
       expect(liveCollapsedLayout!.hasFalseCursorOnMidProse).toBe(false);
       expect(liveCollapsedLayout!.duplicateCount).toBe(1);
       expect(liveCollapsedLayout!.proseText).toContain(midPara1);
       expect(liveCollapsedLayout!.qText).toContain("方案 A：后端预填充缓存");
-      expect(liveCollapsedLayout!.seg0Bottom).toBeLessThanOrEqual(liveCollapsedLayout!.proseTop + 2);
+      expect(liveCollapsedLayout!.seg0Bottom).toBeLessThanOrEqual(liveCollapsedLayout!.briefTop + 2);
+      expect(liveCollapsedLayout!.seg1Bottom).toBeLessThanOrEqual(liveCollapsedLayout!.proseTop + 2);
       expect(liveCollapsedLayout!.proseBottom).toBeLessThanOrEqual(liveCollapsedLayout!.qTop + 2);
-      expect(liveCollapsedLayout!.qBottom).toBeLessThanOrEqual(liveCollapsedLayout!.seg1Top + 2);
+      expect(liveCollapsedLayout!.qBottom).toBeLessThanOrEqual(liveCollapsedLayout!.liveSegTop + 2);
 
       // 2. Expanding & collapsing Stage 2 live steps MUST NOT move midProse or pull it inside the steps panel
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
-      const proseTopExpanded = await page.$eval(
-        '[data-testid="live-run-stream"] [data-testid^="msg-prose-block-"]',
-        (el) => Math.round(el.getBoundingClientRect().top),
-      );
+      const proseTopExpanded = await page.evaluate((p1) => {
+        const blocks = Array.from(document.querySelectorAll('[data-testid="live-run-stream"] [data-testid^="msg-prose-block-"]'));
+        const el = blocks.find((b) => (b.textContent ?? "").includes(p1));
+        return el ? Math.round(el.getBoundingClientRect().top) : -1;
+      }, midPara1);
       expect(Math.abs(proseTopExpanded - liveCollapsedLayout!.proseTop)).toBeLessThanOrEqual(4);
 
       await page.click('[data-testid="live-execution-steps-trigger"]');
       await page.waitForFunction(
         () => document.querySelector('[data-testid="live-execution-steps-trigger"]')?.getAttribute("aria-expanded") === "false",
       );
-      const proseTopReCollapsed = await page.$eval(
-        '[data-testid="live-run-stream"] [data-testid^="msg-prose-block-"]',
-        (el) => Math.round(el.getBoundingClientRect().top),
-      );
+      const proseTopReCollapsed = await page.evaluate((p1) => {
+        const blocks = Array.from(document.querySelectorAll('[data-testid="live-run-stream"] [data-testid^="msg-prose-block-"]'));
+        const el = blocks.find((b) => (b.textContent ?? "").includes(p1));
+        return el ? Math.round(el.getBoundingClientRect().top) : -1;
+      }, midPara1);
       expect(Math.abs(proseTopReCollapsed - liveCollapsedLayout!.proseTop)).toBeLessThanOrEqual(4);
 
       // 3. Complete turn, reload page (cold load with persisted msg.blocks before fetching trace JSONL!)
@@ -949,6 +1010,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await page.reload({ waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="message-execution-steps"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="message-execution-steps-segment-1"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="message-execution-steps-segment-2"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="execution-question-q1"]', { timeout: 10_000 });
 
       const coldReloadOrder = await page.evaluate(
@@ -956,20 +1018,24 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
           const msg = document.querySelector('[data-testid^="msg-assistant-"]');
           if (!msg) return null;
           const seg0 = msg.querySelector('[data-testid="message-execution-steps"]');
-          const qCard = msg.querySelector('[data-testid="execution-question-q1"]');
           const seg1 = msg.querySelector('[data-testid="message-execution-steps-segment-1"]');
+          const qCard = msg.querySelector('[data-testid="execution-question-q1"]');
+          const seg2 = msg.querySelector('[data-testid="message-execution-steps-segment-2"]');
           const paragraphs = Array.from(msg.querySelectorAll("p"));
+          const briefEl = paragraphs.find((p) => (p.textContent ?? "").includes("我先查一下缓存实现。"));
           const midEl = paragraphs.find((p) => (p.textContent ?? "").includes(p1));
           const finEl = paragraphs.find((p) => (p.textContent ?? "").includes(fin));
-          if (!seg0 || !midEl || !qCard || !seg1 || !finEl) return null;
+          if (!seg0 || !briefEl || !seg1 || !midEl || !qCard || !seg2 || !finEl) return null;
           return {
             seg0Top: seg0.getBoundingClientRect().top,
+            briefTop: briefEl.getBoundingClientRect().top,
+            seg1Top: seg1.getBoundingClientRect().top,
             midTop: midEl.getBoundingClientRect().top,
             qTop: qCard.getBoundingClientRect().top,
-            seg1Top: seg1.getBoundingClientRect().top,
+            seg2Top: seg2.getBoundingClientRect().top,
             finTop: finEl.getBoundingClientRect().top,
             seg0Expanded: seg0.querySelector('[data-testid="message-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
-            seg1Expanded: seg1.querySelector('[data-testid="message-execution-steps-segment-trigger-1"]')?.getAttribute("aria-expanded"),
+            seg2Expanded: seg2.querySelector('[data-testid="message-execution-steps-segment-trigger-2"]')?.getAttribute("aria-expanded"),
           };
         },
         { p1: midPara1, fin: finalReply },
@@ -977,11 +1043,13 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
 
       expect(coldReloadOrder).not.toBeNull();
       expect(coldReloadOrder!.seg0Expanded).toBe("false");
-      expect(coldReloadOrder!.seg1Expanded).toBe("false");
-      expect(coldReloadOrder!.seg0Top).toBeLessThan(coldReloadOrder!.midTop);
+      expect(coldReloadOrder!.seg2Expanded).toBe("false");
+      expect(coldReloadOrder!.seg0Top).toBeLessThan(coldReloadOrder!.briefTop);
+      expect(coldReloadOrder!.briefTop).toBeLessThan(coldReloadOrder!.seg1Top);
+      expect(coldReloadOrder!.seg1Top).toBeLessThan(coldReloadOrder!.midTop);
       expect(coldReloadOrder!.midTop).toBeLessThan(coldReloadOrder!.qTop);
-      expect(coldReloadOrder!.qTop).toBeLessThan(coldReloadOrder!.seg1Top);
-      expect(coldReloadOrder!.seg1Top).toBeLessThan(coldReloadOrder!.finTop);
+      expect(coldReloadOrder!.qTop).toBeLessThan(coldReloadOrder!.seg2Top);
+      expect(coldReloadOrder!.seg2Top).toBeLessThan(coldReloadOrder!.finTop);
 
       // F-3: Clicking a cold-loaded answered question card ONCE must lazy-load trace and STAY open
       // showing full question options without auto-collapsing after hydration!
@@ -1000,22 +1068,129 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       );
 
       // Expanding ONLY Stage 2 leaves Stage 1 collapsed while midProse stays stationary and question stays open
-      await page.click('[data-testid="message-execution-steps-segment-trigger-1"]');
+      await page.click('[data-testid="message-execution-steps-segment-trigger-2"]');
       await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
       const afterColdExpand = await page.evaluate((p1) => {
         const msg = document.querySelector('[data-testid^="msg-assistant-"]');
         const midEl = Array.from(msg?.querySelectorAll("p") ?? []).find((p) => (p.textContent ?? "").includes(p1));
         return {
           seg0Expanded: msg?.querySelector('[data-testid="message-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
-          seg1Expanded: msg?.querySelector('[data-testid="message-execution-steps-segment-trigger-1"]')?.getAttribute("aria-expanded"),
+          seg2Expanded: msg?.querySelector('[data-testid="message-execution-steps-segment-trigger-2"]')?.getAttribute("aria-expanded"),
           qExpanded: msg?.querySelector('[data-testid="execution-question-toggle-q1"]')?.getAttribute("aria-expanded"),
           midTop: midEl ? Math.round(midEl.getBoundingClientRect().top) : -1,
         };
       }, midPara1);
       expect(afterColdExpand.seg0Expanded).toBe("false");
-      expect(afterColdExpand.seg1Expanded).toBe("true");
+      expect(afterColdExpand.seg2Expanded).toBe("true");
       expect(afterColdExpand.qExpanded).toBe("true");
       expect(Math.abs(afterColdExpand.midTop - Math.round(coldReloadOrder!.midTop))).toBeLessThanOrEqual(4);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
+
+  runTest("F-1: interrupted turn with opening commentary renders commentary once across settlement, cold reload, and trace expansion", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "InterruptedCommentaryDemo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+
+    const openingCommentary = "我先确认当前仓库关联的 Gitee 项目，以及能否读取它的需求列表。";
+    const mockDriver: HarnessRunDriver = {
+      id: "codex_app_server",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-codex", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          options.onDelta("text", openingCommentary);
+          options.onTraceEvent({
+            type: "assistant.message",
+            turnIndex: 1,
+            text: openingCommentary,
+            phase: "commentary",
+          });
+          options.onTraceEvent({
+            type: "tool.start",
+            turnIndex: 1,
+            callId: "cmd-1",
+            toolName: "exec",
+            category: "bash",
+            summary: "git remote -v",
+          });
+          // Simulate interruption before final_answer: reply tracker falls back to openingCommentary
+          options.onReplyText(openingCommentary);
+          return { exitCode: 1, sessionId: "sess-int-1", reusable: false, errorMessage: "interrupted" };
+        })();
+        return {
+          driverId: "codex_app_server",
+          capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: false, mode: "cancel_and_continue" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 840 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "查看 Gitee 需求列表");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      // 1. After failed/interrupted settlement (hydrated trace still in store), opening commentary appears ONCE
+      await page.waitForSelector('[data-testid="msg-status-failed"]', { timeout: 10_000 });
+      const countCommentary = () =>
+        page.evaluate((expected) => {
+          const msg = document.querySelector('[data-testid^="msg-assistant-"]');
+          if (!msg) return -1;
+          return Array.from(msg.querySelectorAll("p")).filter((p) => (p.textContent ?? "").includes(expected)).length;
+        }, openingCommentary);
+      expect(await countCommentary()).toBe(1);
+
+      // 2. Cold reload (renders from persisted msg.blocks): opening commentary STILL appears ONCE
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="msg-status-failed"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="message-execution-steps"]', { timeout: 10_000 });
+      expect(await countCommentary()).toBe(1);
+
+      // 3. Expanding steps hydrates trace JSONL: opening commentary STILL appears ONCE
+      await page.click('[data-testid="message-execution-steps-trigger"]');
+      await page.waitForSelector('[data-testid="execution-step-cmd-1"]', { timeout: 10_000 });
+      expect(await countCommentary()).toBe(1);
 
       expect(pageErrors).toEqual([]);
     } finally {

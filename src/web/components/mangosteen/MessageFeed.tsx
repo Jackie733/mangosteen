@@ -27,6 +27,7 @@ import {
 import { api, stagedAttachmentUrl, taskAttachmentUrl, type LiveRunInfo, type ScratchFileEntry } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
 import { isFailedCheckResult } from "../../../core/check_fix_prompt.ts";
+import { isFallbackCommentaryReply } from "../../../core/reply_segments.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import {
@@ -35,6 +36,7 @@ import {
 } from "../../lib/htmlSandbox.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
 import {
+  findLastTimelineStepSeq,
   matchRenderedProsePrefix,
   resolveTrailingLiveText,
 } from "../../lib/toolShape.ts";
@@ -75,9 +77,11 @@ import { ConversationTurnRail } from "./ConversationTurnRail.tsx";
 import {
   buildExecutionBlocks,
   buildProcessTimeline,
+  deriveLiveStepLabel,
   deriveLiveTimelineActivity,
   ExecutionSteps,
   extractSubstantialProseTexts,
+  flattenTimelineSteps,
   QuestionStepCard,
   resolveTrailingLiveThinking,
   useRunTraceEvents,
@@ -291,20 +295,6 @@ function UserMessageContent({ text, pasteBlocks }: { text: string; pasteBlocks?:
 
 const EMPTY_SETTLED_RUNS: SettledRunSnapshot[] = [];
 
-function ElapsedSeconds({ startedAt }: { startedAt: number }) {
-  const [elapsedSec, setElapsedSec] = useState(() => Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
-
-  useEffect(() => {
-    setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
-    const timer = setInterval(() => {
-      setElapsedSec(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [startedAt]);
-
-  return <span className="font-mono tabular-nums">· {elapsedSec}s</span>;
-}
-
 function runActionLabel(action: string): string {
   return action === "review"
     ? "审查中"
@@ -325,7 +315,7 @@ function formatRunPhaseLabel(phaseInfo: RunPhaseInfo | undefined): string {
     case "resuming_session":
       return "正在恢复会话上下文…";
     case "awaiting_first_token":
-      return phaseInfo.workerMode === "warm_reuse" ? "引擎已热就绪 · 模型思考中…" : "等待模型思考…";
+      return phaseInfo.workerMode === "warm_reuse" ? "引擎已热就绪 · 等待响应…" : "等待响应…";
   }
 }
 
@@ -450,17 +440,39 @@ function AssistantMessageItem({
   const useHydratedBlocks = timelineNodes.length > 0;
   const usePersistedBlocks = !streaming && !useHydratedBlocks && Boolean(msg?.blocks && msg.blocks.length > 0);
 
-  // For cold-loaded persisted `msg.blocks`, separate an optional trailing prose block so it renders
+  // For cold-loaded persisted `msg.blocks`, separate an optional trailing non-commentary prose block so it renders
   // inside the bottom status frame alongside scratch HTML previews.
   const persistedLeadBlocks = useMemo(() => {
     if (!msg?.blocks || msg.blocks.length === 0) return [];
     const last = msg.blocks[msg.blocks.length - 1];
-    return last?.kind === "prose" ? msg.blocks.slice(0, -1) : msg.blocks;
+    return last?.kind === "prose" && !last.commentary ? msg.blocks.slice(0, -1) : msg.blocks;
   }, [msg?.blocks]);
   const persistedLeadProseTexts = useMemo(
-    () => persistedLeadBlocks.filter((b) => b.kind === "prose").map((b) => b.text),
+    () => persistedLeadBlocks.flatMap((b) => (b.kind === "prose" && !b.commentary ? [b.text] : [])),
     [persistedLeadBlocks],
   );
+  const persistedLeadCommentaryTexts = useMemo(
+    () => persistedLeadBlocks.flatMap((b) => (b.kind === "prose" && b.commentary ? [b.text] : [])),
+    [persistedLeadBlocks],
+  );
+  const hydratedCommentaryTexts = useMemo(
+    () => executionBlocks.flatMap((b) => (b.kind === "prose" && b.commentary && b.text.trim() ? [b.text.trim()] : [])),
+    [executionBlocks],
+  );
+  const effectiveHydratedCommentaryTexts = useMemo(() => {
+    if (!msg || !useHydratedBlocks || hydratedCommentaryTexts.length === 0) {
+      return hydratedCommentaryTexts;
+    }
+    if (persistedLeadCommentaryTexts.length === hydratedCommentaryTexts.length) {
+      return persistedLeadCommentaryTexts;
+    }
+    return hydratedCommentaryTexts;
+  }, [msg, useHydratedBlocks, hydratedCommentaryTexts, persistedLeadCommentaryTexts]);
+  const hasPostStepAssistantMessage = useMemo(() => {
+    if (!msg || !useHydratedBlocks) return false;
+    const lastStepSeq = findLastTimelineStepSeq(traceEvents, effectiveDelta);
+    return traceEvents.some((ev) => ev.type === "assistant.message" && ev.text.trim().length > 0 && ev.seq > lastStepSeq);
+  }, [msg, useHydratedBlocks, traceEvents, effectiveDelta]);
 
   // When trace hydrates a persisted message whose inline prose contained rewritten attachment links
   // (`mgs-attachment://`), prefer the persisted rewritten prose text when block counts align, and
@@ -487,11 +499,24 @@ function AssistantMessageItem({
   const contentText = useMemo(() => {
     if (!msg) return trailingLiveText;
     if (useHydratedBlocks) {
-      return effectiveHydratedProseTexts.length > 0 ? hydratedProseMatch.remaining : msg.text;
+      if (effectiveHydratedProseTexts.length > 0) {
+        return hydratedProseMatch.remaining;
+      }
+      if (
+        isFallbackCommentaryReply({
+          replyText: msg.text,
+          hasSubstantialInlineProse: false,
+          hasPostStepAssistantMessage,
+          emittedCommentaryTexts: effectiveHydratedCommentaryTexts,
+        })
+      ) {
+        return "";
+      }
+      return msg.text;
     }
     if (usePersistedBlocks && msg.blocks) {
       const last = msg.blocks[msg.blocks.length - 1];
-      return last?.kind === "prose" ? last.text : "";
+      return last?.kind === "prose" && !last.commentary ? last.text : "";
     }
     return msg.text;
   }, [
@@ -500,8 +525,15 @@ function AssistantMessageItem({
     useHydratedBlocks,
     effectiveHydratedProseTexts,
     hydratedProseMatch,
+    hasPostStepAssistantMessage,
+    effectiveHydratedCommentaryTexts,
     usePersistedBlocks,
   ]);
+
+  const turnLiveStepLabel = useMemo(() => {
+    if (!streaming || timelineNodes.length === 0) return null;
+    return deriveLiveStepLabel(timelineNodes, flattenTimelineSteps(timelineNodes), hasTrailingLiveText);
+  }, [streaming, timelineNodes, hasTrailingLiveText]);
 
   const liveActivityLabel = useMemo(() => {
     if (!streaming) return "";
@@ -570,18 +602,6 @@ function AssistantMessageItem({
       !msg.stepsSummary &&
       !(observedRunEndedInSession && timelineNodes.length === 0 && trackedStepCount === 0),
   );
-  const liveRunModelLabel = liveRun ? `${liveRun.harness}/${liveRun.effectiveModel || liveRun.model}` : "";
-  const liveRunTrailingMeta =
-    streaming && liveRun ? (
-      <div className="inline-flex max-w-full min-w-0 items-center gap-1.5 px-1.5 py-0.5 text-xs text-muted-foreground">
-        <span title={liveRunModelLabel} className="max-w-[14rem] truncate font-mono">
-          {liveRunModelLabel}
-        </span>
-        <span className="shrink-0">
-          <ElapsedSeconds startedAt={liveRun.startedAt} />
-        </span>
-      </div>
-    ) : undefined;
 
   let hydratedStepOrdinal = 0;
   let hydratedProseOrdinal = 0;
@@ -593,6 +613,21 @@ function AssistantMessageItem({
         {useHydratedBlocks ? (
           executionBlocks.map((block, blockIdx) => {
             if (block.kind === "prose") {
+              if (block.commentary) {
+                return (
+                  <div
+                    key={block.id}
+                    data-testid={`msg-prose-block-${block.id}`}
+                    className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
+                  >
+                    <MarkdownContent
+                      content={block.text}
+                      streaming={false}
+                      scopeKey={markdownScopeKey}
+                    />
+                  </div>
+                );
+              }
               const proseIdx = hydratedProseOrdinal++;
               if (!renderHydratedInlineProse) return null;
               const proseText = effectiveHydratedProseTexts[proseIdx] ?? block.text;
@@ -600,7 +635,7 @@ function AssistantMessageItem({
                 <div
                   key={block.id}
                   data-testid={`msg-prose-block-${block.id}`}
-                  className="my-2 min-w-0"
+                  className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                 >
                   <MarkdownContent
                     content={proseText}
@@ -658,7 +693,7 @@ function AssistantMessageItem({
                 liveDelta={effectiveDelta}
                 hasLiveContent={isActiveLiveGroup ? hasTrailingLiveText : false}
                 livePhaseFallback={isActiveLiveGroup ? formatRunPhaseLabel(runPhase) : undefined}
-                headerTrailing={isActiveLiveGroup && hasLiveStepsBar ? liveRunTrailingMeta : undefined}
+                liveStepLabelOverride={isActiveLiveGroup ? turnLiveStepLabel : undefined}
                 allowLazyFallback={false}
                 runToolCallsCount={hydratedStepsBlockCount === 1 ? runRecord?.toolCallsCount : undefined}
                 defaultExpanded={defaultExpandedSteps && groupIdx === 0}
@@ -666,7 +701,6 @@ function AssistantMessageItem({
                 onExpandedChange={(next) => handleStepGroupExpandedChange(groupIdx, next)}
                 externalEvents={traceEvents}
                 externalLoading={traceLoading}
-                externalTrackedStepCount={hydratedStepsBlockCount === 1 ? trackedStepCount : 0}
                 overrideNodes={block.nodes}
                 testId={groupTestId}
                 triggerTestId={groupTriggerTestId}
@@ -680,7 +714,7 @@ function AssistantMessageItem({
                 <div
                   key={`persisted-prose-${blockIdx}`}
                   data-testid={`msg-prose-block-persisted-${blockIdx}`}
-                  className="my-2 min-w-0"
+                  className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                 >
                   <MarkdownContent
                     content={block.text}
@@ -721,7 +755,6 @@ function AssistantMessageItem({
                 onExpandedChange={(next) => handleStepGroupExpandedChange(groupIdx, next)}
                 externalEvents={traceEvents}
                 externalLoading={traceLoading}
-                externalTrackedStepCount={0}
                 testId={groupIdx === 0 ? "message-execution-steps" : `message-execution-steps-segment-${groupIdx}`}
                 triggerTestId={
                   groupIdx === 0
@@ -744,7 +777,6 @@ function AssistantMessageItem({
               liveDelta={effectiveDelta}
               hasLiveContent={hasTrailingLiveText}
               livePhaseFallback={streaming ? formatRunPhaseLabel(runPhase) : undefined}
-              headerTrailing={hasLiveStepsBar ? liveRunTrailingMeta : undefined}
               allowLazyFallback={allowLazyStepsFallback}
               runToolCallsCount={runRecord?.toolCallsCount}
               defaultExpanded={defaultExpandedSteps}
@@ -752,7 +784,6 @@ function AssistantMessageItem({
               onExpandedChange={(next) => handleStepGroupExpandedChange(0, next)}
               externalEvents={traceEvents}
               externalLoading={traceLoading}
-              externalTrackedStepCount={trackedStepCount}
             />
           )
         )}
@@ -838,7 +869,7 @@ function AssistantMessageItem({
       <div
         data-testid={msg ? `msg-actions-${msg.id}` : undefined}
         className={cn(
-          "mt-2 flex min-h-6 flex-wrap items-center justify-between gap-2 transition-opacity duration-150",
+          "mt-2 flex min-h-6 flex-wrap items-center gap-1.5 transition-opacity duration-150",
           streaming || !msg
             ? "opacity-90"
             : showPersistentActions
@@ -847,18 +878,15 @@ function AssistantMessageItem({
         )}
       >
         {streaming && liveRun ? (
-          <>
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Spinner className="size-3.5 text-brand" />
-              <span className="font-medium text-foreground">{runActionLabel(liveRun.action)}</span>
-              {liveActivityLabel && (
-                <span data-testid="live-run-phase" className="text-muted-foreground">
-                  {liveActivityLabel}
-                </span>
-              )}
-            </div>
-            {liveRunTrailingMeta}
-          </>
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Spinner className="size-3.5 text-brand" />
+            <span className="font-medium text-foreground">{runActionLabel(liveRun.action)}</span>
+            {liveActivityLabel && (
+              <span data-testid="live-run-phase" className="text-muted-foreground">
+                {liveActivityLabel}
+              </span>
+            )}
+          </div>
         ) : msg ? (
           <>
             <div className="flex items-center gap-0.5">
@@ -891,45 +919,38 @@ function AssistantMessageItem({
             </div>
 
             {displayHarness && (
-              <button
-                type="button"
-                onClick={() => showRightPanelTab("runs")}
-                title="在右侧 Runs 面板查看执行详情"
-                className="inline-flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-              >
-                <span className="font-mono">
-                  {displayHarness}/{displayModel}
-                </span>
-                {msg.modelFallback && (
-                  <Badge size="sm" variant="warning">
-                    降级
-                  </Badge>
-                )}
-                {runRecord && runRecord.durationMs > 0 && (
-                  <span className="font-mono tabular-nums">
-                    · {(runRecord.durationMs / 1000).toFixed(1)}s
+              <>
+                <span aria-hidden="true" className="mx-0.5 h-3 w-px bg-border/80" />
+                <button
+                  type="button"
+                  data-testid={`msg-meta-${msg.id}`}
+                  onClick={() => showRightPanelTab("runs")}
+                  title="在右侧 Runs 面板查看执行详情"
+                  className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground/85 transition-colors hover:bg-surface hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                >
+                  <span className="truncate font-mono">
+                    {displayHarness}/{displayModel}
                   </span>
-                )}
-                {runRecord?.usage?.totalTokens ? (
-                  <span className="font-mono tabular-nums">
-                    · {formatCompactTokens(runRecord.usage.totalTokens)} tok
-                  </span>
-                ) : null}
-              </button>
+                  {msg.modelFallback && (
+                    <Badge size="sm" variant="warning">
+                      降级
+                    </Badge>
+                  )}
+                  {runRecord && runRecord.durationMs > 0 && (
+                    <span className="shrink-0 font-mono tabular-nums">
+                      · {(runRecord.durationMs / 1000).toFixed(1)}s
+                    </span>
+                  )}
+                  {runRecord?.usage?.totalTokens ? (
+                    <span className="shrink-0 font-mono tabular-nums">
+                      · {formatCompactTokens(runRecord.usage.totalTokens)} tok
+                    </span>
+                  ) : null}
+                </button>
+              </>
             )}
           </>
-        ) : (
-          <>
-            <div className="flex items-center gap-0.5" />
-            {displayHarness && (
-              <span className="inline-flex items-center gap-2 px-2 py-1 text-xs text-muted-foreground">
-                <span className="font-mono">
-                  {displayHarness}/{displayModel}
-                </span>
-              </span>
-            )}
-          </>
-        )}
+        ) : null}
       </div>
       )}
     </div>

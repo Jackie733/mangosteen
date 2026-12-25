@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bot,
   Check,
@@ -59,6 +59,8 @@ export interface ExecutionStepItem {
   exitCode?: number | null;
   filesTouched?: string[];
   startedAt?: number;
+  /** Trace sequence number of the matching `tool.end` event so parallel tools retain completion order. */
+  completedSeq?: number;
 }
 
 export type ExploreGroupItem =
@@ -343,6 +345,7 @@ export function extractExecutionSteps(
           output: ev.output,
           exitCode: ev.exitCode,
           filesTouched: files,
+          completedSeq: ev.seq,
         };
       } else {
         byCallId.set(ev.callId, list.length);
@@ -358,6 +361,7 @@ export function extractExecutionSteps(
           output: ev.output,
           exitCode: ev.exitCode,
           filesTouched: ev.filesTouched,
+          completedSeq: ev.seq,
         });
       }
     }
@@ -368,7 +372,7 @@ export function extractExecutionSteps(
     list.push({
       id: "live-thinking",
       kind: "thinking",
-      title: collapseOneLine(trailing, 120) || "思考中...",
+      title: collapseOneLine(trailing, 120) || "思考",
       status: "running",
       detail: trailing,
     });
@@ -751,6 +755,7 @@ export function buildProcessTimeline(
           ...(ev.outputTruncated ? { outputTruncated: true } : {}),
           exitCode: ev.exitCode,
           filesTouched: files,
+          completedSeq: ev.seq,
         };
         continue;
       }
@@ -779,6 +784,7 @@ export function buildProcessTimeline(
           ...(ev.outputTruncated ? { outputTruncated: true } : {}),
           exitCode: ev.exitCode,
           filesTouched: files,
+          completedSeq: ev.seq,
         };
         continue;
       }
@@ -800,6 +806,7 @@ export function buildProcessTimeline(
         ...(ev.outputTruncated ? { outputTruncated: true } : {}),
         exitCode: ev.exitCode,
         filesTouched: ev.filesTouched,
+        completedSeq: ev.seq,
       };
       const parentNode = ev.parentCallId ? toolNodeByCallId.get(ev.parentCallId) : undefined;
       if (parentNode) {
@@ -988,6 +995,8 @@ export type ExecutionTimelineBlock =
       kind: "prose";
       id: string;
       text: string;
+      /** True for brief pre-tool transitional commentary surfaced outside collapsible steps (not part of `msg.text`). */
+      commentary?: boolean;
     }
   | {
       kind: "question";
@@ -997,13 +1006,13 @@ export type ExecutionTimelineBlock =
 
 /**
  * Partition chronological `ProcessTimelineNode[]` into top-level semantic blocks:
- * - Substantial mid-turn prose (`commentary` with `substantial: true`) stays directly in
- *   the main conversation stream and never gets trapped inside a collapsible step container.
+ * - All assistant prose/commentary (`commentary`) stays directly in the main conversation
+ *   stream in exact chronological order and never gets pulled inside a collapsible step container.
  * - Completed user-interaction questions (`ask_question` / `elicitation`) surface as compact
  *   standalone chronological question cards, while active/running questions remain inside
  *   their live step group alongside the interactive ElicitationCard.
- * - Consecutive non-breaking steps (thinking, tools, explore groups, and brief transitional
- *   commentary) group into independently collapsible `steps` blocks.
+ * - Consecutive non-breaking steps (thinking, tools, explore groups, notices) group into
+ *   independently collapsible `steps` blocks.
  */
 export function buildExecutionBlocks(nodes: readonly ProcessTimelineNode[]): ExecutionTimelineBlock[] {
   const blocks: ExecutionTimelineBlock[] = [];
@@ -1023,12 +1032,13 @@ export function buildExecutionBlocks(nodes: readonly ProcessTimelineNode[]): Exe
   };
 
   for (const node of nodes) {
-    if (node.kind === "commentary" && node.substantial && node.text.trim()) {
+    if (node.kind === "commentary" && node.text.trim()) {
       flushSteps();
       blocks.push({
         kind: "prose",
         id: node.id,
         text: node.text.trim(),
+        ...(!node.substantial ? { commentary: true } : {}),
       });
       continue;
     }
@@ -1057,7 +1067,7 @@ export function buildExecutionBlocks(nodes: readonly ProcessTimelineNode[]): Exe
 export function extractSubstantialProseTexts(blocks: readonly ExecutionTimelineBlock[]): string[] {
   const texts: string[] = [];
   for (const block of blocks) {
-    if (block.kind === "prose" && block.text.trim()) {
+    if (block.kind === "prose" && !block.commentary && block.text.trim()) {
       texts.push(block.text.trim());
     }
   }
@@ -1071,7 +1081,7 @@ export function flattenTimelineSteps(nodes: readonly ProcessTimelineNode[]): Exe
       flat.push({
         id: node.id,
         kind: "thinking",
-        title: collapseOneLine(node.text, 120) || (node.status === "running" ? "思考中..." : "思考"),
+        title: collapseOneLine(node.text, 120) || "思考",
         status: node.status,
         detail: node.text,
         durationMs: node.durationMs,
@@ -1166,6 +1176,35 @@ export function summarizeTimelineNodes(nodes: readonly ProcessTimelineNode[]): T
   };
 }
 
+function formatLiveToolStepLabel(step: ExecutionStepItem, isRunning: boolean): string {
+  if (isUserInteractionTool(step.toolName)) {
+    const detail = collapseOneLine(step.title, 72);
+    if (isRunning) {
+      return detail ? `等待回答 · ${detail}` : "等待你的回答…";
+    }
+    return detail ? `提问 ${detail}` : "提问";
+  }
+  const label = getStepCategoryLabel(step);
+  const detail = collapseOneLine(step.title, 72);
+  return detail ? `${label} ${detail}` : isRunning ? `${label}…` : label;
+}
+
+function pickLatestCompletedTool(steps: readonly ExecutionStepItem[]): ExecutionStepItem | null {
+  let bestWithSeq: ExecutionStepItem | null = null;
+  let lastFallback: ExecutionStepItem | null = null;
+  for (const step of steps) {
+    if (step.kind !== "tool") continue;
+    lastFallback = step;
+    if (
+      typeof step.completedSeq === "number" &&
+      (bestWithSeq === null || step.completedSeq >= (bestWithSeq.completedSeq ?? -1))
+    ) {
+      bestWithSeq = step;
+    }
+  }
+  return bestWithSeq ?? lastFallback;
+}
+
 export function deriveLiveTimelineActivity(
   nodes: readonly ProcessTimelineNode[],
   hasTrailingText: boolean,
@@ -1175,38 +1214,29 @@ export function deriveLiveTimelineActivity(
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i]!;
     if (node.kind === "thinking" && node.status === "running") {
-      return "思考中…";
+      return collapseLastLine(node.text, 72) || "等待响应…";
     }
     if (node.kind === "tool" && node.step.status === "running") {
-      if (isUserInteractionTool(node.step.toolName)) return "等待你的回答…";
-      switch (node.step.category) {
-        case "read":
-          return "查阅文件…";
-        case "search":
-          return "搜索代码…";
-        case "web":
-          return "联网检索…";
-        case "write":
-          return "编辑文件…";
-        case "bash":
-        case "mgs_cli":
-          return "运行命令…";
-        case "subagent":
-          return "子代理执行中…";
-        default:
-          return "执行工具…";
-      }
+      return formatLiveToolStepLabel(node.step, true);
     }
     if (node.kind === "explore_group" && node.status === "running") {
       const running = node.steps.find((s) => s.status === "running");
-      if (running?.category === "search") return "搜索代码…";
-      if (running?.category === "web") return "联网检索…";
-      return "查阅文件…";
+      if (running) return formatLiveToolStepLabel(running, true);
+      return buildExploreGroupLabel(node);
     }
   }
 
-  if (nodes.length > 0) {
-    return "思考下一步…";
+  const latestCompletedTool = pickLatestCompletedTool(flattenTimelineSteps(nodes));
+  if (latestCompletedTool) {
+    return formatLiveToolStepLabel(latestCompletedTool, false);
+  }
+
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]!;
+    if (node.kind === "thinking") {
+      const preview = collapseLastLine(node.text, 72);
+      if (preview) return preview;
+    }
   }
 
   return null;
@@ -1221,21 +1251,14 @@ export function deriveLiveStepLabel(
   if (runningTools.length > 0) {
     const activeTool = runningTools[runningTools.length - 1]!;
     const suffix = runningTools.length > 1 ? ` (+${runningTools.length - 1})` : "";
-    if (isUserInteractionTool(activeTool.toolName)) {
-      const detail = collapseOneLine(activeTool.title, 72);
-      return detail ? `等待回答 · ${detail}${suffix}` : `等待你的回答…${suffix}`;
-    }
-    const label = getStepCategoryLabel(activeTool);
-    const detail = collapseOneLine(activeTool.title, 72);
-    const base = detail ? `${label} ${detail}` : `${label}中…`;
-    return `${base}${suffix}`;
+    return `${formatLiveToolStepLabel(activeTool, true)}${suffix}`;
   }
 
   for (let i = nodes.length - 1; i >= 0; i--) {
     const node = nodes[i]!;
     if (node.kind === "thinking" && node.status === "running") {
       const preview = collapseLastLine(node.text, 72);
-      return preview ? `思考中 · ${preview}` : "思考中…";
+      if (preview) return preview;
     }
   }
 
@@ -1243,8 +1266,21 @@ export function deriveLiveStepLabel(
     return "生成回复…";
   }
 
-  if (nodes.length > 0) {
-    return "思考下一步…";
+  const latestCompletedTool = pickLatestCompletedTool(flatSteps);
+  if (latestCompletedTool) {
+    return formatLiveToolStepLabel(latestCompletedTool, false);
+  }
+
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const node = nodes[i]!;
+    if (node.kind === "thinking") {
+      const preview = collapseLastLine(node.text, 72);
+      if (preview) return preview;
+    } else if (node.kind === "notice" && node.label.trim()) {
+      return collapseOneLine(node.label, 72);
+    } else if (node.kind === "commentary" && node.text.trim()) {
+      return collapseOneLine(node.text, 72);
+    }
   }
 
   return null;
@@ -1583,7 +1619,7 @@ function ThinkingBlock({
           <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground/75" />
         )}
         <span className={cn("shrink-0 font-medium", isLive ? "text-foreground" : "text-muted-foreground")}>
-          {isLive ? "思考中" : "思考"}
+          思考
         </span>
         {durationText && (
           <span className="shrink-0 font-mono text-xs text-muted-foreground/85 tabular-nums">
@@ -2365,7 +2401,7 @@ export function ExecutionSteps({
   liveDelta,
   hasLiveContent = false,
   livePhaseFallback,
-  headerTrailing,
+  liveStepLabelOverride,
   allowLazyFallback = false,
   runToolCallsCount,
   defaultExpanded,
@@ -2373,7 +2409,6 @@ export function ExecutionSteps({
   onExpandedChange,
   externalEvents,
   externalLoading,
-  externalTrackedStepCount,
   overrideNodes,
   overrideFlatSteps,
   testId,
@@ -2390,7 +2425,7 @@ export function ExecutionSteps({
   liveDelta?: LiveReplyDeltaInput;
   hasLiveContent?: boolean;
   livePhaseFallback?: string;
-  headerTrailing?: ReactNode;
+  liveStepLabelOverride?: string | null;
   allowLazyFallback?: boolean;
   runToolCallsCount?: number;
   defaultExpanded?: boolean;
@@ -2398,7 +2433,6 @@ export function ExecutionSteps({
   onExpandedChange?: (next: boolean) => void;
   externalEvents?: RunTraceEvent[];
   externalLoading?: boolean;
-  externalTrackedStepCount?: number;
   overrideNodes?: ProcessTimelineNode[];
   overrideFlatSteps?: ExecutionStepItem[];
   testId?: string;
@@ -2434,7 +2468,6 @@ export function ExecutionSteps({
 
   const effectiveEvents = externalEvents ?? hookResult.events;
   const loading = useExternal ? Boolean(externalLoading) : hookResult.loading;
-  const trackedStepCount = externalTrackedStepCount ?? (useExternal ? 0 : hookResult.trackedStepCount);
 
   const timelineNodes = useMemo(
     () =>
@@ -2472,9 +2505,12 @@ export function ExecutionSteps({
   }
 
   const errorCount = flatSteps.filter((s) => s.status === "error").length;
-  const displayStepCount = Math.max(flatSteps.length, live ? trackedStepCount : 0);
   const liveStepLabel = live
-    ? deriveLiveStepLabel(timelineNodes, flatSteps, hasLiveContent) ?? livePhaseFallback ?? null
+    ? (liveStepLabelOverride !== undefined
+        ? liveStepLabelOverride
+        : deriveLiveStepLabel(timelineNodes, flatSteps, hasLiveContent)) ??
+      livePhaseFallback ??
+      null
     : null;
   const completedHeaderText =
     summaryLabel ||
@@ -2553,31 +2589,17 @@ export function ExecutionSteps({
       {live ? (
         <>
           <Spinner className="size-3 shrink-0 text-brand" />
-          {displayStepCount > 0 && (
-            <span className="shrink-0 font-medium text-muted-foreground tabular-nums group-hover/steps:text-foreground">
-              {displayStepCount} 步
-            </span>
-          )}
           {liveStepLabel ? (
-            <>
-              {displayStepCount > 0 && (
-                <span aria-hidden="true" className="shrink-0 text-muted-foreground/55">
-                  ·
-                </span>
-              )}
-              <span
-                data-testid="live-run-phase"
-                className="min-w-0 truncate font-medium text-foreground/90"
-              >
-                {liveStepLabel}
-              </span>
-            </>
+            <span
+              data-testid="live-run-phase"
+              className="min-w-0 truncate font-medium text-foreground/90"
+            >
+              {liveStepLabel}
+            </span>
           ) : (
-            displayStepCount === 0 && (
-              <span className="min-w-0 truncate font-medium text-muted-foreground group-hover/steps:text-foreground">
-                执行过程
-              </span>
-            )
+            <span className="min-w-0 truncate font-medium text-muted-foreground group-hover/steps:text-foreground">
+              执行过程
+            </span>
           )}
         </>
       ) : (
@@ -2605,14 +2627,7 @@ export function ExecutionSteps({
       data-testid={resolvedTestId}
       className={cn("mb-2 min-w-0", className)}
     >
-      {headerTrailing ? (
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-          <div className="min-w-[min(12rem,100%)] max-w-full flex-1">{triggerNode}</div>
-          <div className="ms-auto max-w-full min-w-0 shrink-0">{headerTrailing}</div>
-        </div>
-      ) : (
-        triggerNode
-      )}
+      {triggerNode}
 
       <CollapsiblePanel>
         <div className="mt-1 min-w-0">

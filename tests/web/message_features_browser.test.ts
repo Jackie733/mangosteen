@@ -182,7 +182,8 @@ describe("Mangosteen v7 Message Actions, Rewind, Code Blocks & Mind Maps", () =>
         { timeout: 10_000 },
       );
       await page.waitForSelector('[data-testid="execution-step-thinking-1"]', { timeout: 10_000 });
-      await page.waitForSelector('[data-testid="execution-commentary-commentary-2"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="msg-prose-block-commentary-2"]', { timeout: 10_000 });
+      await clickInView('[data-testid="message-execution-steps-segment-trigger-1"]');
       await page.waitForSelector('[data-testid="execution-explore-group-explore-r1"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
 

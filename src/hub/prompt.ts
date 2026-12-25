@@ -6,6 +6,7 @@ import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
 import {
   findNextToolNameAfter,
   isBriefPreToolCommentary,
+  isFallbackCommentaryReply,
   isUserInteractionTool,
   matchRenderedProsePrefix,
 } from "../core/reply_segments.ts";
@@ -1381,8 +1382,10 @@ export function buildMessageTimelineBlocks(
   const blocks: TaskMessageBlock[] = [];
   let stepBuffer: RunTraceEvent[] = [];
   const emittedProseTexts: string[] = [];
+  const emittedCommentaryTexts: string[] = [];
   const handledQuestionCallIds = new Set<string>();
   let hasNonTrivialSplit = false;
+  let hasPostStepAssistantMessage = false;
 
   const flushStepBuffer = () => {
     if (stepBuffer.length === 0) return;
@@ -1412,14 +1415,23 @@ export function buildMessageTimelineBlocks(
       if (!clean) continue;
       if (i < lastStepIndex) {
         const nextToolName = findNextToolNameAfter(events, i);
-        if (!isBriefPreToolCommentary(clean, nextToolName, ev.phase)) {
-          flushStepBuffer();
-          const rewrittenClean = (rewriteProse ? rewriteProse(clean) : clean).trim();
-          if (!rewrittenClean) continue;
-          blocks.push({ kind: "prose", text: rewrittenClean });
+        const isCommentary = isBriefPreToolCommentary(clean, nextToolName, ev.phase);
+        flushStepBuffer();
+        const rewrittenClean = (rewriteProse ? rewriteProse(clean) : clean).trim();
+        if (!rewrittenClean) continue;
+        blocks.push(
+          isCommentary
+            ? { kind: "prose", text: rewrittenClean, commentary: true }
+            : { kind: "prose", text: rewrittenClean },
+        );
+        if (isCommentary) {
+          emittedCommentaryTexts.push(rewrittenClean);
+        } else {
           emittedProseTexts.push(rewrittenClean);
-          hasNonTrivialSplit = true;
         }
+        hasNonTrivialSplit = true;
+      } else {
+        hasPostStepAssistantMessage = true;
       }
       continue;
     }
@@ -1479,7 +1491,14 @@ export function buildMessageTimelineBlocks(
       if (match.remaining) {
         blocks.push({ kind: "prose", text: match.remaining });
       }
-    } else {
+    } else if (
+      !isFallbackCommentaryReply({
+        replyText: trimmedReply,
+        hasSubstantialInlineProse: false,
+        hasPostStepAssistantMessage,
+        emittedCommentaryTexts,
+      })
+    ) {
       blocks.push({ kind: "prose", text: trimmedReply });
     }
   }
