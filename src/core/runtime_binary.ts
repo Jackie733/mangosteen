@@ -24,9 +24,9 @@ function readSourcePackageVersion(): string {
   try {
     const pkgPath = path.resolve(import.meta.dir, "../../package.json");
     const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    cachedSourceVersion = typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "1.0.0";
+    cachedSourceVersion = typeof parsed.version === "string" && parsed.version.trim() ? parsed.version.trim() : "1.1.0";
   } catch {
-    cachedSourceVersion = "1.0.0";
+    cachedSourceVersion = "1.1.0";
   }
   return cachedSourceVersion;
 }
