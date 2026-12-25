@@ -77,6 +77,7 @@ import {
 } from "../../lib/composerPaste.ts";
 import { getIncompatibleSlashCommand, serializePlanQuotes } from "../../lib/planQuotes.ts";
 import { computeLatestContextUsage, formatCompactTokens } from "../../lib/runUsage.ts";
+import { makeChatScrollKey, setChatScrollSnapshot } from "../../stores/chatScrollStore.ts";
 import {
   EMPTY_DRAFT,
   useDraftStore,
@@ -703,6 +704,14 @@ export function Composer({
         } else if (shouldAutoSelect) {
           selectTask(res.detail.state.id, projectId);
         } else {
+          const firstUserMsg = res.detail.state.messages.find((m) => m.role === "user");
+          if (firstUserMsg) {
+            setChatScrollSnapshot(makeChatScrollKey(projectId, res.detail.state.id), {
+              mode: "turn-top",
+              anchor: { kind: "persisted", messageId: firstUserMsg.id },
+              updatedAt: Date.now(),
+            });
+          }
           showToast(`已创建并启动新会话：${res.detail.state.title}`, "success", {
             action: {
               label: "查看",

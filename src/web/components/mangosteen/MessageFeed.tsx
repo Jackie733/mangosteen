@@ -41,6 +41,14 @@ import {
 import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
 import { useScratchFilePreviewQuery, useScratchFilesQuery } from "../../queries.ts";
+import {
+  getChatScrollSnapshot,
+  makeChatScrollKey,
+  resolveRestoredTurnTopAnchor,
+  setChatScrollSnapshot,
+  type ScrollIntentState,
+  type TurnTopAnchorRef,
+} from "../../stores/chatScrollStore.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import {
   EMPTY_OPTIMISTIC_MESSAGES,
@@ -337,6 +345,7 @@ function AssistantMessageItem({
   hasLaterMessages,
   prevUserMsg,
   scratchFiles,
+  scrollItemKey,
   onReuseAttachment,
   onRetryAssistant,
 }: {
@@ -355,6 +364,7 @@ function AssistantMessageItem({
   hasLaterMessages: boolean;
   prevUserMsg?: TaskMessage;
   scratchFiles?: readonly ScratchFileEntry[];
+  scrollItemKey?: string;
   onReuseAttachment: (meta: AttachmentMeta) => void;
   onRetryAssistant?: (
     assistantMsg: TaskMessage,
@@ -578,7 +588,7 @@ function AssistantMessageItem({
   let persistedStepOrdinal = 0;
 
   return (
-    <div className="group/msg min-w-0" data-testid={rootTestId}>
+    <div className="group/msg min-w-0" data-testid={rootTestId} data-scroll-item-key={scrollItemKey}>
       <MarkdownMediaProvider value={mediaContextValue}>
         {useHydratedBlocks ? (
           executionBlocks.map((block, blockIdx) => {
@@ -1238,6 +1248,59 @@ export function MessageFeed({
     (Boolean(taskId) &&
       (messages.length > 0 || hasVisibleLiveOrSettled || Boolean(activeRun) || Boolean(pipelinePhase) || backgroundBusy));
 
+  const scrollKey = makeChatScrollKey(projectId, taskId);
+  const scrollKeyRef = useRef<string | null>(scrollKey);
+  scrollKeyRef.current = scrollKey;
+
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const turnElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const optimisticElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const turnTrackerRef = useRef<{
+    scrollKey: string | null;
+    taskId: string | null;
+    initialized: boolean;
+    restored: boolean;
+    seenPersistedUserIds: Set<string>;
+    seenOptimisticIds: Set<string>;
+    activeAnchor: TurnTopAnchorRef | null;
+  }>({
+    scrollKey: null,
+    taskId: null,
+    initialized: false,
+    restored: false,
+    seenPersistedUserIds: new Set(),
+    seenOptimisticIds: new Set(),
+    activeAnchor: null,
+  });
+
+  const handleScrollStateChange = useCallback((state: ScrollIntentState) => {
+    const key = scrollKeyRef.current;
+    if (!key) return;
+    const now = Date.now();
+    if (state.mode === "bottom") {
+      setChatScrollSnapshot(key, { mode: "bottom", updatedAt: now });
+      return;
+    }
+    if (state.mode === "turn-top") {
+      const anchor = turnTrackerRef.current.activeAnchor;
+      if (anchor) {
+        setChatScrollSnapshot(key, { mode: "turn-top", anchor, updatedAt: now });
+      }
+      return;
+    }
+    setChatScrollSnapshot(key, {
+      mode: "reading",
+      anchorItemKey: state.anchorItemKey,
+      offsetFromViewportTop: state.offsetFromViewportTop,
+      anchorItemHeight: state.anchorItemHeight,
+      scrollTop: state.scrollTop,
+      ...(state.needsSpacer && turnTrackerRef.current.activeAnchor
+        ? { spacerTurnAnchor: turnTrackerRef.current.activeAnchor }
+        : {}),
+      updatedAt: now,
+    });
+  }, []);
+
   const {
     viewportRef,
     contentRef,
@@ -1249,27 +1312,10 @@ export function MessageFeed({
     scrollToTurnTop,
     adoptTurnAnchor,
     clearTurnAnchor,
-  } = useChatScroll({ resetKey: taskId, active: hasFeed });
-
-  const shellRef = useRef<HTMLDivElement | null>(null);
-  const turnElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const optimisticElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const turnTrackerRef = useRef<{
-    taskId: string | null;
-    initialized: boolean;
-    seenPersistedUserIds: Set<string>;
-    seenOptimisticIds: Set<string>;
-    activeAnchor:
-      | { kind: "optimistic"; id: string; text: string; sentAt: number; creatingTask: boolean }
-      | { kind: "persisted"; id: string }
-      | null;
-  }>({
-    taskId: null,
-    initialized: false,
-    seenPersistedUserIds: new Set(),
-    seenOptimisticIds: new Set(),
-    activeAnchor: null,
-  });
+    restoreBottom,
+    restoreTurnTop,
+    restoreReadingPosition,
+  } = useChatScroll({ active: hasFeed, onStateChange: handleScrollStateChange });
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [highlightedTurn, setHighlightedTurn] = useState<{ id: string; seq: number } | null>(null);
   const [scrollToBottomSignal, setScrollToBottomSignal] = useState(0);
@@ -1325,11 +1371,98 @@ export function MessageFeed({
     [messages, unconfirmedOptimistic, visibleSettledRuns, visibleActiveRun],
   );
 
-  // Strategy A (turn-to-top): when the user initiates a new turn in the active conversation,
-  // smoothly anchor the new user message to the top of the viewport with a dynamic bottom spacer.
+  // Strategy A (turn-to-top) + per-task scroll restoration:
+  // - Returning to a visited conversation restores its last semantic state (`turn-top`, `reading`, or `bottom`).
+  // - Opening a conversation for the first time lands cleanly on the newest content (`bottom`).
+  // - Initiating a new turn in the active conversation smoothly anchors the user prompt to the viewport top.
   useLayoutEffect(() => {
     const tracker = turnTrackerRef.current;
     const persistedUsers = messages.filter((m) => m.role === "user");
+
+    const restoreCurrentTaskViewport = () => {
+      if (taskId === null && unconfirmedOptimistic.length > 0) {
+        const latestOpt = unconfirmedOptimistic[unconfirmedOptimistic.length - 1]!;
+        tracker.activeAnchor = {
+          kind: "optimistic",
+          tempId: latestOpt.tempId,
+          text: latestOpt.text,
+          sentAt: latestOpt.sentAt,
+          baselineLastMessageId: latestOpt.baselineLastMessageId,
+          creatingTask: Boolean(latestOpt.creatingTask),
+        };
+        const targetEl = optimisticElementsRef.current.get(latestOpt.tempId);
+        if (targetEl) {
+          restoreTurnTop(targetEl);
+          return;
+        }
+      }
+
+      const saved = getChatScrollSnapshot(scrollKey);
+      if (!saved || saved.mode === "bottom") {
+        restoreBottom();
+        return;
+      }
+
+      if (saved.mode === "turn-top") {
+        const resolved = resolveRestoredTurnTopAnchor(saved.anchor, messages, unconfirmedOptimistic);
+        if (resolved) {
+          const targetEl =
+            resolved.kind === "persisted"
+              ? turnElementsRef.current.get(resolved.messageId)
+              : optimisticElementsRef.current.get(resolved.tempId);
+          if (targetEl) {
+            tracker.activeAnchor = resolved;
+            restoreTurnTop(targetEl);
+            if (saved.anchor.kind === "optimistic" && resolved.kind === "persisted") {
+              setChatScrollSnapshot(scrollKey, {
+                mode: "turn-top",
+                anchor: resolved,
+                updatedAt: Date.now(),
+              });
+            }
+            return;
+          }
+        }
+        restoreBottom();
+        setChatScrollSnapshot(scrollKey, { mode: "bottom", updatedAt: Date.now() });
+        return;
+      }
+
+      let spacerAnchorEl: HTMLElement | null = null;
+      if (saved.spacerTurnAnchor) {
+        const resolvedSpacer = resolveRestoredTurnTopAnchor(
+          saved.spacerTurnAnchor,
+          messages,
+          unconfirmedOptimistic,
+        );
+        if (resolvedSpacer) {
+          spacerAnchorEl =
+            resolvedSpacer.kind === "persisted"
+              ? (turnElementsRef.current.get(resolvedSpacer.messageId) ?? null)
+              : (optimisticElementsRef.current.get(resolvedSpacer.tempId) ?? null);
+          if (spacerAnchorEl) {
+            tracker.activeAnchor = resolvedSpacer;
+            if (saved.spacerTurnAnchor.kind === "optimistic" && resolvedSpacer.kind === "persisted") {
+              setChatScrollSnapshot(scrollKey, {
+                ...saved,
+                spacerTurnAnchor: resolvedSpacer,
+                updatedAt: Date.now(),
+              });
+            }
+          }
+        }
+      }
+
+      restoreReadingPosition(
+        {
+          anchorItemKey: saved.anchorItemKey,
+          offsetFromViewportTop: saved.offsetFromViewportTop,
+          anchorItemHeight: saved.anchorItemHeight,
+          scrollTop: saved.scrollTop,
+        },
+        spacerAnchorEl,
+      );
+    };
 
     const isCreatedTaskHandoff =
       tracker.initialized &&
@@ -1338,39 +1471,51 @@ export function MessageFeed({
       tracker.activeAnchor?.kind === "optimistic" &&
       tracker.activeAnchor.creatingTask;
 
-    if (!tracker.initialized || tracker.taskId !== taskId) {
+    if (!tracker.initialized || tracker.scrollKey !== scrollKey) {
       const handoffAnchor = isCreatedTaskHandoff ? tracker.activeAnchor : null;
+      tracker.scrollKey = scrollKey;
       tracker.taskId = taskId;
       tracker.initialized = true;
       tracker.seenPersistedUserIds = new Set(persistedUsers.map((m) => m.id));
       tracker.seenOptimisticIds = new Set(unconfirmedOptimistic.map((o) => o.tempId));
       tracker.activeAnchor = null;
 
+      if (!hasFeed || !viewportRef.current) {
+        tracker.restored = false;
+        return;
+      }
+      tracker.restored = true;
+
       if (handoffAnchor && handoffAnchor.kind === "optimistic") {
         const matched = persistedUsers.find(
           (m) => m.text.trim() === handoffAnchor.text.trim() && m.at >= handoffAnchor.sentAt - 10_000,
         );
         if (matched) {
-          tracker.activeAnchor = { kind: "persisted", id: matched.id };
+          const persistedAnchor: TurnTopAnchorRef = { kind: "persisted", messageId: matched.id };
+          tracker.activeAnchor = persistedAnchor;
           const targetEl = turnElementsRef.current.get(matched.id);
           if (targetEl) {
-            scrollToTurnTop(targetEl, { behavior: "instant" });
+            restoreTurnTop(targetEl);
+            setChatScrollSnapshot(scrollKey, {
+              mode: "turn-top",
+              anchor: persistedAnchor,
+              updatedAt: Date.now(),
+            });
+            return;
           }
         }
-      } else if (taskId === null && unconfirmedOptimistic.length > 0) {
-        const latestOpt = unconfirmedOptimistic[unconfirmedOptimistic.length - 1]!;
-        tracker.activeAnchor = {
-          kind: "optimistic",
-          id: latestOpt.tempId,
-          text: latestOpt.text,
-          sentAt: latestOpt.sentAt,
-          creatingTask: Boolean(latestOpt.creatingTask),
-        };
-        const targetEl = optimisticElementsRef.current.get(latestOpt.tempId);
-        if (targetEl) {
-          scrollToTurnTop(targetEl, { behavior: "instant" });
-        }
       }
+
+      restoreCurrentTaskViewport();
+      return;
+    }
+
+    if (!tracker.restored) {
+      if (!hasFeed || !viewportRef.current) return;
+      tracker.seenPersistedUserIds = new Set(persistedUsers.map((m) => m.id));
+      tracker.seenOptimisticIds = new Set(unconfirmedOptimistic.map((o) => o.tempId));
+      tracker.restored = true;
+      restoreCurrentTaskViewport();
       return;
     }
 
@@ -1384,9 +1529,10 @@ export function MessageFeed({
       const latestOpt = newOptimistic[newOptimistic.length - 1]!;
       tracker.activeAnchor = {
         kind: "optimistic",
-        id: latestOpt.tempId,
+        tempId: latestOpt.tempId,
         text: latestOpt.text,
         sentAt: latestOpt.sentAt,
+        baselineLastMessageId: latestOpt.baselineLastMessageId,
         creatingTask: Boolean(latestOpt.creatingTask),
       };
       const targetEl = optimisticElementsRef.current.get(latestOpt.tempId);
@@ -1398,20 +1544,28 @@ export function MessageFeed({
 
     if (tracker.activeAnchor?.kind === "optimistic") {
       const anchor = tracker.activeAnchor;
-      const stillOptimistic = unconfirmedOptimistic.some((o) => o.tempId === anchor.id);
+      const stillOptimistic = unconfirmedOptimistic.some((o) => o.tempId === anchor.tempId);
       if (!stillOptimistic) {
         const matched = newPersistedUsers.find(
           (m) => m.text.trim() === anchor.text.trim() && m.at >= anchor.sentAt - 10_000,
         );
         if (matched) {
-          tracker.activeAnchor = { kind: "persisted", id: matched.id };
+          const persistedAnchor: TurnTopAnchorRef = { kind: "persisted", messageId: matched.id };
+          tracker.activeAnchor = persistedAnchor;
           const targetEl = turnElementsRef.current.get(matched.id);
           if (targetEl) {
-            adoptTurnAnchor(targetEl);
+            const stillPinned = adoptTurnAnchor(targetEl);
+            if (stillPinned) {
+              setChatScrollSnapshot(scrollKey, {
+                mode: "turn-top",
+                anchor: persistedAnchor,
+                updatedAt: Date.now(),
+              });
+            }
           }
           const trailingNew = newPersistedUsers[newPersistedUsers.length - 1];
           if (trailingNew && trailingNew.id !== matched.id) {
-            tracker.activeAnchor = { kind: "persisted", id: trailingNew.id };
+            tracker.activeAnchor = { kind: "persisted", messageId: trailingNew.id };
             const trailingEl = turnElementsRef.current.get(trailingNew.id);
             if (trailingEl) scrollToTurnTop(trailingEl);
           }
@@ -1424,7 +1578,7 @@ export function MessageFeed({
 
     if (newPersistedUsers.length > 0) {
       const latestUser = newPersistedUsers[newPersistedUsers.length - 1]!;
-      tracker.activeAnchor = { kind: "persisted", id: latestUser.id };
+      tracker.activeAnchor = { kind: "persisted", messageId: latestUser.id };
       const targetEl = turnElementsRef.current.get(latestUser.id);
       if (targetEl) {
         scrollToTurnTop(targetEl);
@@ -1433,13 +1587,27 @@ export function MessageFeed({
     }
 
     if (tracker.activeAnchor?.kind === "persisted") {
-      const stillExists = persistedUsers.some((m) => m.id === tracker.activeAnchor!.id);
+      const activeId = tracker.activeAnchor.messageId;
+      const stillExists = persistedUsers.some((m) => m.id === activeId);
       if (!stillExists) {
         tracker.activeAnchor = null;
         clearTurnAnchor();
       }
     }
-  }, [taskId, hasFeed, messages, unconfirmedOptimistic, scrollToTurnTop, adoptTurnAnchor, clearTurnAnchor]);
+  }, [
+    scrollKey,
+    taskId,
+    hasFeed,
+    messages,
+    unconfirmedOptimistic,
+    viewportRef,
+    restoreBottom,
+    restoreTurnTop,
+    restoreReadingPosition,
+    scrollToTurnTop,
+    adoptTurnAnchor,
+    clearTurnAnchor,
+  ]);
 
   if (
     !hasOptimistic &&
@@ -1475,6 +1643,7 @@ export function MessageFeed({
                 defaultExpandedSteps={false}
                 isLastAssistant={false}
                 hasLaterMessages={false}
+                scrollItemKey={`run:${item.run.id}`}
                 onReuseAttachment={onReuseAttachmentSync}
                 onRetryAssistant={onRetryAssistant}
               />
@@ -1496,6 +1665,7 @@ export function MessageFeed({
                 defaultExpandedSteps={false}
                 isLastAssistant={false}
                 hasLaterMessages={Boolean(visibleActiveRun) || item.idx < visibleSettledRuns.length - 1}
+                scrollItemKey={`run:${item.snap.run.id}`}
                 onReuseAttachment={onReuseAttachmentSync}
                 onRetryAssistant={onRetryAssistant}
               />
@@ -1505,7 +1675,7 @@ export function MessageFeed({
           if (item.kind === "optimistic") {
             const opt = item.msg;
             return (
-              <div key={opt.tempId} className="flex flex-col gap-4">
+              <div key={opt.tempId} data-scroll-item-key={`opt:${opt.tempId}`} className="flex flex-col gap-4">
                 <div
                   ref={(node) => {
                     if (node) optimisticElementsRef.current.set(opt.tempId, node);
@@ -1552,6 +1722,7 @@ export function MessageFeed({
                 }}
                 className="group/msg flex justify-end"
                 data-testid={`msg-user-${msg.id}`}
+                data-scroll-item-key={`msg:${msg.id}`}
                 data-turn-highlighted={isHighlighted ? "true" : undefined}
               >
                 <UserMessageBubbleBody
@@ -1634,6 +1805,7 @@ export function MessageFeed({
             return (
               <Alert
                 key={msg.id}
+                data-scroll-item-key={`msg:${msg.id}`}
                 variant={
                   snap ? (snap.allPassed ? "success" : failedCount > 0 ? "error" : "default") : "default"
                 }
@@ -1719,6 +1891,7 @@ export function MessageFeed({
               hasLaterMessages={msgIndex < messages.length - 1}
               prevUserMsg={prevUserMsg}
               scratchFiles={scratchFilesData?.files}
+              scrollItemKey={msg.runId ? `run:${msg.runId}` : `msg:${msg.id}`}
               onReuseAttachment={onReuseAttachmentSync}
               onRetryAssistant={onRetryAssistant}
             />
