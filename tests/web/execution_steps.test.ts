@@ -1,8 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { createReplySegmentTracker, partitionTraceAssistantMessages } from "../../src/core/reply_segments.ts";
-import type { RunTraceEvent } from "../../src/core/types.ts";
-import { summarizeTraceSteps } from "../../src/hub/prompt.ts";
 import {
+  createReplySegmentTracker,
+  matchRenderedProsePrefix,
+  partitionTraceAssistantMessages,
+} from "../../src/core/reply_segments.ts";
+import { validateMessageBlocks } from "../../src/core/validate.ts";
+import type { RunTraceEvent } from "../../src/core/types.ts";
+import { buildMessageTimelineBlocks, summarizeTraceSteps } from "../../src/hub/prompt.ts";
+import {
+  buildExecutionBlocks,
   buildProcessTimeline,
   buildStepSummaryLine,
   computeTraceSeqGapSignature,
@@ -10,9 +16,11 @@ import {
   deriveLiveTimelineActivity,
   extractExecutionSteps,
   extractRenderedProseTexts,
+  extractSubstantialProseTexts,
   formatShortFileLabels,
   getStepCategoryLabel,
   selectVisibleTimelineEntries,
+  summarizeTimelineNodes,
 } from "../../src/web/components/mangosteen/ExecutionSteps.tsx";
 import { resolveTrailingLiveText, stripRenderedProsePrefix } from "../../src/web/lib/toolShape.ts";
 import {
@@ -839,5 +847,151 @@ describe("ExecutionSteps helpers", () => {
     const afterEnded = useStreamStore.getState();
     expect(afterEnded.settledRunsByTask[taskKey]?.[0]?.delta?.text).toBe("即将结算的回复文本");
     expect(afterEnded.settledRunsByTask[taskKey]?.[0]?.run.status).toBe("succeeded");
+  });
+
+  test("buildExecutionBlocks and buildMessageTimelineBlocks segment substantial mid-turn prose and completed questions while keeping brief commentary inside step groups", () => {
+    const midExplanation =
+      "你说得对，多项目同时加载时每项下方撑开占位块会造成明显跳动。\n\n后端 /api/hub/state 已经查过 openCount，我们可以直接预填充缓存。你更倾向哪种方案？";
+    const briefNote = "先搜一下缓存定义。";
+    const finalReply = "已完成优化，侧边栏不再出现高度跳动。";
+
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "thinking", turnIndex: 1, text: "先检查 Sidebar 和 hub state", durationMs: 2200 },
+      { seq: 2, ts: 1100, type: "assistant.message", turnIndex: 1, text: briefNote },
+      { seq: 3, ts: 1200, type: "tool.start", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 shared.ts" },
+      { seq: 4, ts: 1300, type: "tool.end", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 shared.ts", durationMs: 80 },
+      { seq: 5, ts: 1400, type: "assistant.message", turnIndex: 1, text: midExplanation },
+      { seq: 6, ts: 1500, type: "tool.start", turnIndex: 1, callId: "q1", toolName: "ask_question", category: "other", summary: "你希望如何优化加载展示？" },
+      { seq: 7, ts: 5000, type: "tool.end", turnIndex: 1, callId: "q1", toolName: "ask_question", category: "other", summary: "你希望如何优化加载展示？", output: "方案 A：预填充缓存", durationMs: 3500 },
+      { seq: 8, ts: 5100, type: "thinking", turnIndex: 1, text: "按方案 A 修改前后端代码", durationMs: 1800 },
+      { seq: 9, ts: 5200, type: "tool.start", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 src/web/queries.ts", filesTouched: ["src/web/queries.ts"] },
+      { seq: 10, ts: 5300, type: "tool.end", turnIndex: 1, callId: "w1", toolName: "edit_file", category: "write", summary: "编辑 src/web/queries.ts", filesTouched: ["src/web/queries.ts"], durationMs: 60 },
+      { seq: 11, ts: 5400, type: "assistant.message", turnIndex: 1, text: finalReply },
+    ];
+
+    const timeline = buildProcessTimeline(events);
+    const blocks = buildExecutionBlocks(timeline);
+    expect(blocks.map((b) => b.kind)).toEqual(["steps", "prose", "question", "steps"]);
+
+    // Brief commentary stays inside Step Group 1 (never splits main timeline)
+    const stepGroup1 = blocks[0]!;
+    expect(stepGroup1.kind).toBe("steps");
+    if (stepGroup1.kind === "steps") {
+      expect(stepGroup1.nodes.some((n) => n.kind === "commentary" && n.text === briefNote && !n.substantial)).toBe(true);
+      const summary1 = summarizeTimelineNodes(stepGroup1.nodes);
+      expect(summary1?.readFiles).toBe(1);
+      expect(summary1?.editedFiles).toEqual([]);
+    }
+
+    // Substantial mid-turn prose is promoted as an independent prose block
+    expect(extractSubstantialProseTexts(blocks)).toEqual([midExplanation]);
+    if (blocks[2]?.kind === "question") {
+      expect(blocks[2].step.id).toBe("q1");
+      expect(blocks[2].step.output).toBe("方案 A：预填充缓存");
+    }
+
+    // Step Group 2 only summarizes post-question edits
+    const stepGroup2 = blocks[3]!;
+    if (stepGroup2.kind === "steps") {
+      const summary2 = summarizeTimelineNodes(stepGroup2.nodes);
+      expect(summary2?.editedFiles).toEqual(["src/web/queries.ts"]);
+      expect(summary2?.readFiles).toBe(0);
+    }
+
+    // Running ask_question stays inside its live step group (only completed questions split out)
+    const runningEvents = events.slice(0, 6);
+    const runningBlocks = buildExecutionBlocks(buildProcessTimeline(runningEvents));
+    expect(runningBlocks.map((b) => b.kind)).toEqual(["steps", "prose", "steps"]);
+
+    // Backend persistence produces matching lightweight blocks and strips prefix cleanly
+    const persistedReply = `${midExplanation}\n\n${finalReply}`;
+    const persistedBlocks = buildMessageTimelineBlocks(events, persistedReply);
+    expect(persistedBlocks).toBeDefined();
+    expect(persistedBlocks?.map((b) => b.kind)).toEqual(["steps", "prose", "question", "steps", "prose"]);
+    if (persistedBlocks?.[1]?.kind === "prose") {
+      expect(persistedBlocks[1].text).toBe(midExplanation);
+    }
+    if (persistedBlocks?.[2]?.kind === "question") {
+      expect(persistedBlocks[2].title).toBe("你希望如何优化加载展示？");
+      expect(persistedBlocks[2].answerSummary).toBe("方案 A：预填充缓存");
+    }
+    if (persistedBlocks?.[4]?.kind === "prose") {
+      expect(persistedBlocks[4].text).toBe(finalReply);
+    }
+
+    // Ordinary single-stage turn with only brief commentary returns undefined (no extra persistence overhead)
+    const simpleEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: "我先看一下文件。" },
+      { seq: 2, ts: 1100, type: "tool.start", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts" },
+      { seq: 3, ts: 1200, type: "tool.end", turnIndex: 1, callId: "r1", toolName: "read_file", category: "read", summary: "读取 a.ts", durationMs: 50 },
+      { seq: 4, ts: 1300, type: "assistant.message", turnIndex: 1, text: "已看完。" },
+    ];
+    expect(buildMessageTimelineBlocks(simpleEvents, "已看完。")).toBeUndefined();
+  });
+
+  test("F-1: buildMessageTimelineBlocks safely truncates emoji surrogate boundaries and omits blocks when exceeding 128 blocks", () => {
+    // 1. Long emoji-filled question title + answerSummary that previously split UTF-16 surrogate pairs at .slice(0, 400)
+    const emojiTitle = `${"A".repeat(399)}🚀🎉✅ 后续说明`;
+    const emojiAnswer = `${"B".repeat(1999)}🧪🎯 已确认选择方案 A`;
+    const emojiEvents: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "thinking", turnIndex: 1, text: "先分析问题", durationMs: 1200 },
+      { seq: 2, ts: 1100, type: "tool.start", turnIndex: 1, callId: "q-emoji", toolName: "ask_question", category: "other", summary: emojiTitle },
+      { seq: 3, ts: 2100, type: "tool.end", turnIndex: 1, callId: "q-emoji", toolName: "ask_question", category: "other", summary: emojiTitle, output: emojiAnswer, durationMs: 1000 },
+      { seq: 4, ts: 2200, type: "assistant.message", turnIndex: 1, text: "已按选择完成处理。" },
+    ];
+    const emojiBlocks = buildMessageTimelineBlocks(emojiEvents, "已按选择完成处理。");
+    expect(emojiBlocks).toBeDefined();
+    expect(() => validateMessageBlocks(emojiBlocks, "taskMessage.blocks")).not.toThrow();
+
+    // 2. 65 alternating substantial prose + thinking cycles -> > 128 blocks; must omit optional blocks cleanly
+    const manyEvents: RunTraceEvent[] = [];
+    const proseParts: string[] = [];
+    let seq = 1;
+    for (let i = 1; i <= 65; i++) {
+      const prose = `## 第 ${i} 阶段\n\n完成了第 ${i} 步分析。`;
+      proseParts.push(prose);
+      manyEvents.push({ seq: seq++, ts: 1000 + seq, type: "assistant.message", turnIndex: 1, text: prose });
+      manyEvents.push({ seq: seq++, ts: 1000 + seq, type: "thinking", turnIndex: 1, text: `思考第 ${i} 步`, durationMs: 500 });
+    }
+    const finalText = "全部阶段汇总完成。";
+    manyEvents.push({ seq: seq++, ts: 1000 + seq, type: "assistant.message", turnIndex: 1, text: finalText });
+    const fullReply = [...proseParts, finalText].join("\n\n");
+    expect(buildMessageTimelineBlocks(manyEvents, fullReply)).toBeUndefined();
+  });
+
+  test("F-2: rewrites inline prose attachments consistently and fails closed without duplicating prose on partial mismatch", () => {
+    const prose1 = "## 第一阶段\n\n确认了基础配置。";
+    const prose2Raw = "## 第二阶段\n\n预览图：![chart](/tmp/chart.png)";
+    const prose2Rewritten = "## 第二阶段\n\n预览图：![chart](mgs-attachment://ATT-chart1)";
+    const finalReply = "全部修改已完成。";
+
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 100, type: "thinking", turnIndex: 1, text: "检查 1", durationMs: 800 },
+      { seq: 2, ts: 110, type: "assistant.message", turnIndex: 1, text: prose1 },
+      { seq: 3, ts: 120, type: "thinking", turnIndex: 1, text: "检查 2", durationMs: 800 },
+      { seq: 4, ts: 130, type: "assistant.message", turnIndex: 1, text: prose2Raw },
+      { seq: 5, ts: 140, type: "thinking", turnIndex: 1, text: "检查 3", durationMs: 800 },
+      { seq: 6, ts: 150, type: "assistant.message", turnIndex: 1, text: finalReply },
+    ];
+    const persistedReply = [prose1, prose2Rewritten, finalReply].join("\n\n");
+
+    // 1. matchRenderedProsePrefix fails closed when 2nd segment mismatches instead of silently stripping only 1st
+    const partialMismatch = matchRenderedProsePrefix(persistedReply, [prose1, prose2Raw]);
+    expect(partialMismatch.matchedAll).toBe(false);
+    expect(partialMismatch.remaining).toBe(persistedReply);
+
+    // 2. Without rewriteProse, buildMessageTimelineBlocks detects the 2nd segment mismatch and omits blocks (no duplication!)
+    expect(buildMessageTimelineBlocks(events, persistedReply)).toBeUndefined();
+
+    // 3. With the same rewriteProse function used by media ingestion, 2nd prose block carries mgs-attachment:// and matches cleanly
+    const blocks = buildMessageTimelineBlocks(events, persistedReply, undefined, (md) =>
+      md.replace("/tmp/chart.png", "mgs-attachment://ATT-chart1"),
+    );
+    expect(blocks).toBeDefined();
+    expect(blocks?.filter((b) => b.kind === "prose").map((b) => b.text)).toEqual([
+      prose1,
+      prose2Rewritten,
+      finalReply,
+    ]);
   });
 });

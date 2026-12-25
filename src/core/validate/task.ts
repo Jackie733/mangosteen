@@ -220,7 +220,62 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
   if (raw.reviewReport !== undefined) validateReviewReport(raw.reviewReport);
   if (raw.checksSnapshot !== undefined) validateTaskChecksSnapshot(raw.checksSnapshot);
   if (raw.questions !== undefined) validateMessageQuestions(raw.questions, "taskMessage.questions");
+  if (raw.blocks !== undefined) validateMessageBlocks(raw.blocks, "taskMessage.blocks");
   return raw as unknown as TaskMessage;
+}
+
+function validateMessageStepSummary(raw: unknown, label: string): void {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", `${label} 必须是对象`);
+  assertSafeExtensionKeys(raw, label);
+  if (
+    !isSafeInt(raw.readFiles, 0) ||
+    !isSafeInt(raw.commandsRun, 0) ||
+    !isSafeInt(raw.commandsFailed, 0) ||
+    !isSafeInt(raw.totalTools, 0) ||
+    !Array.isArray(raw.editedFiles) ||
+    raw.editedFiles.length > 500 ||
+    (raw.thinkingMs !== undefined && !isSafeInt(raw.thinkingMs, 0)) ||
+    (raw.editedFilesCount !== undefined && !isSafeInt(raw.editedFilesCount, 0))
+  ) {
+    throw new MangosteenError("corrupt_record", `${label} 字段损坏`);
+  }
+  for (const file of raw.editedFiles) {
+    if (!isSafeText(file, 1024)) {
+      throw new MangosteenError("corrupt_record", `${label}.editedFiles 项损坏`);
+    }
+  }
+}
+
+export const MAX_MESSAGE_BLOCKS = 128;
+
+export function validateMessageBlocks(raw: unknown, label: string): void {
+  if (!Array.isArray(raw) || raw.length > MAX_MESSAGE_BLOCKS) {
+    throw new MangosteenError("corrupt_record", `${label} 必须是长度不超过 ${MAX_MESSAGE_BLOCKS} 的数组`);
+  }
+  for (const block of raw) {
+    if (!isRecord(block)) {
+      throw new MangosteenError("corrupt_record", `${label} 项必须是对象`);
+    }
+    assertSafeExtensionKeys(block, label);
+    if (block.kind === "steps") {
+      validateMessageStepSummary(block.summary, `${label}.summary`);
+    } else if (block.kind === "prose") {
+      if (!isSafeText(block.text, 512 * 1024, true)) {
+        throw new MangosteenError("corrupt_record", `${label}.text 损坏`);
+      }
+    } else if (block.kind === "question") {
+      if (
+        !isSafeText(block.callId, 256) ||
+        !isSafeText(block.title, 4096) ||
+        (block.answerSummary !== undefined && !isSafeText(block.answerSummary, 64 * 1024, true)) ||
+        (block.durationMs !== undefined && !isSafeInt(block.durationMs, 0))
+      ) {
+        throw new MangosteenError("corrupt_record", `${label}.question 字段损坏`);
+      }
+    } else {
+      throw new MangosteenError("corrupt_record", `${label}.kind 非法`);
+    }
+  }
 }
 
 const ELICITATION_FIELD_KINDS = new Set(["single_select", "multi_select", "text", "number", "boolean"]);

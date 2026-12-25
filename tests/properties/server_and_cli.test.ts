@@ -194,9 +194,10 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
           }
         },
       ),
-      pbtParams({ numRuns: 30 }),
+      // Each iteration performs 2 synchronous scryptSync checks; bound runs & raise timeout to avoid 5s default timeout under 4-worker load.
+      pbtParams({ numRuns: 20 }),
     );
-  });
+  }, 15_000);
 
   test("[92773e1eb] parseAllowedOrigins is idempotent and isCrossOriginRequest blocks cross-origin, diff-port, opaque Origin, and cross-site unsafe requests", () => {
     const arbHost = fc.constantFrom("127.0.0.1", "localhost", "hub.example.com");

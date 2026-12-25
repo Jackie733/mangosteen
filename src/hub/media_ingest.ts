@@ -554,6 +554,8 @@ export interface IngestRunMediaInput {
 export interface IngestRunMediaResult {
   attachments: AttachmentMeta[];
   rewrittenReplyText: string;
+  /** Rewrites any trusted local image / file:// links that were ingested for this run into `mgs-attachment://` URLs. */
+  rewriteText?: (markdown: string) => string;
 }
 
 /**
@@ -734,10 +736,12 @@ export async function collectAndIngestRunMedia(
 
   // 5. Rewrite matched local Markdown image & file:// link targets to portable `mgs-attachment://<id>`.
   let rewritten = input.replyText;
+  const metaByRawTarget = new Map<string, AttachmentMeta>();
   if (resolvedRefTargets.size > 0) {
     const replacements = Array.from(resolvedRefTargets.entries())
       .map(([ref, cand]) => {
         const meta = metaBySha.get(cand.sha256);
+        if (meta) metaByRawTarget.set(ref.rawTarget, meta);
         return meta ? { ref, meta } : null;
       })
       .filter((entry): entry is { ref: MarkdownRefMatch; meta: AttachmentMeta } => entry !== null)
@@ -754,8 +758,36 @@ export async function collectAndIngestRunMedia(
     }
   }
 
+  const rewriteText =
+    metaByRawTarget.size > 0
+      ? (markdown: string): string => {
+          if (!markdown) return markdown;
+          const refs = findMarkdownMediaRefsOutsideCode(markdown);
+          if (refs.length === 0) return markdown;
+          const reps: Array<{ ref: MarkdownRefMatch; meta: AttachmentMeta }> = [];
+          for (const ref of refs) {
+            const meta = metaByRawTarget.get(ref.rawTarget);
+            if (meta) reps.push({ ref, meta });
+          }
+          if (reps.length === 0) return markdown;
+          reps.sort((a, b) => b.ref.destStart - a.ref.destStart);
+          let out = markdown;
+          let lastStart = out.length + 1;
+          for (const { ref, meta } of reps) {
+            if (ref.destEnd > lastStart) continue;
+            const replacement = ref.isAutolink
+              ? `[${meta.name}](${MGS_ATTACHMENT_SCHEME}${meta.id})`
+              : `${MGS_ATTACHMENT_SCHEME}${meta.id}`;
+            out = `${out.slice(0, ref.destStart)}${replacement}${out.slice(ref.destEnd)}`;
+            lastStart = ref.destStart;
+          }
+          return out;
+        }
+      : undefined;
+
   return {
     attachments: ingested,
     rewrittenReplyText: rewritten,
+    ...(rewriteText ? { rewriteText } : {}),
   };
 }

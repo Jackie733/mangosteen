@@ -35,9 +35,8 @@ import {
 } from "../../lib/htmlSandbox.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
 import {
-  resolveLiveReplyText,
+  matchRenderedProsePrefix,
   resolveTrailingLiveText,
-  stripRenderedProsePrefix,
 } from "../../lib/toolShape.ts";
 import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
@@ -66,10 +65,12 @@ import { AttachmentPreview } from "./AttachmentPreview.tsx";
 import { ChatTypingIndicator } from "./ChatTypingIndicator.tsx";
 import { ConversationTurnRail } from "./ConversationTurnRail.tsx";
 import {
+  buildExecutionBlocks,
   buildProcessTimeline,
   deriveLiveTimelineActivity,
   ExecutionSteps,
-  extractRenderedProseTexts,
+  extractSubstantialProseTexts,
+  QuestionStepCard,
   resolveTrailingLiveThinking,
   useRunTraceEvents,
 } from "./ExecutionSteps.tsx";
@@ -369,14 +370,33 @@ function AssistantMessageItem({
     runId ? s.runEndedAtById[runId] !== undefined : false,
   );
 
-  const [stepsExpanded, setStepsExpanded] = useState(() => defaultExpandedSteps);
+  const [expandedStepIndices, setExpandedStepIndices] = useState<Record<number, boolean>>((): Record<number, boolean> =>
+    defaultExpandedSteps ? { 0: true } : {},
+  );
+  const [expandedQuestionIds, setExpandedQuestionIds] = useState<Record<string, boolean>>({});
   const [userToggledSteps, setUserToggledSteps] = useState(false);
+  const [traceRequested, setTraceRequested] = useState(false);
 
   // Execution steps default to collapsed; preserve any manual user toggle across live -> completed transitions.
   useEffect(() => {
     if (streaming || userToggledSteps) return;
-    setStepsExpanded(defaultExpandedSteps);
+    setExpandedStepIndices(defaultExpandedSteps ? { 0: true } : {});
   }, [defaultExpandedSteps, streaming, userToggledSteps]);
+
+  const anyStepExpanded = useMemo(
+    () => Object.values(expandedStepIndices).some(Boolean),
+    [expandedStepIndices],
+  );
+  const handleStepGroupExpandedChange = (groupIdx: number, next: boolean) => {
+    setUserToggledSteps(true);
+    setExpandedStepIndices((prev) => ({ ...prev, [groupIdx]: next }));
+  };
+  const handleQuestionExpandedChange = (callId: string, next: boolean) => {
+    setExpandedQuestionIds((prev) => ({ ...prev, [callId]: next }));
+    if (next && runId) {
+      setTraceRequested(true);
+    }
+  };
 
   const effectiveDelta = streaming ? liveDelta : settledDelta;
   const {
@@ -388,41 +408,90 @@ function AssistantMessageItem({
     taskId,
     runId,
     live: streaming,
-    enabled: Boolean(runId) && (streaming || stepsExpanded),
+    enabled: Boolean(runId) && (streaming || anyStepExpanded || traceRequested),
   });
 
   const timelineNodes = useMemo(
     () => buildProcessTimeline(traceEvents, streaming ? liveDelta?.thinking : undefined, effectiveDelta),
     [traceEvents, streaming, liveDelta?.thinking, effectiveDelta],
   );
-  const renderedProseTexts = useMemo(() => extractRenderedProseTexts(timelineNodes), [timelineNodes]);
+  const executionBlocks = useMemo(() => buildExecutionBlocks(timelineNodes), [timelineNodes]);
+  const substantialProseTexts = useMemo(
+    () => extractSubstantialProseTexts(executionBlocks),
+    [executionBlocks],
+  );
+  const persistedStepSummaries = useMemo(
+    () => (msg?.blocks ? msg.blocks.filter((b) => b.kind === "steps").map((b) => b.summary) : []),
+    [msg?.blocks],
+  );
   const hasLiveThinking = useMemo(
     () => Boolean(streaming && resolveTrailingLiveThinking(traceEvents, liveDelta?.thinking)),
     [streaming, traceEvents, liveDelta?.thinking],
   );
 
   // Compute trailing prose strictly after the last timeline step independent of expand/collapse state
-  // so toggling the steps disclosure never flips the live phase indicator ("思考下一步…" vs "生成回复…").
+  // so toggling any step group never moves mid-turn prose or flips the live phase indicator.
   const trailingLiveText = useMemo(
     () => (msg ? "" : resolveTrailingLiveText(traceEvents, effectiveDelta, hasLiveThinking)),
     [msg, traceEvents, effectiveDelta, hasLiveThinking],
   );
   const hasTrailingLiveText = Boolean(trailingLiveText);
 
-  const liveReplyText = useMemo(() => {
-    if (msg) return "";
-    if (!stepsExpanded) {
-      return resolveLiveReplyText(traceEvents, effectiveDelta);
+  const useHydratedBlocks = timelineNodes.length > 0;
+  const usePersistedBlocks = !streaming && !useHydratedBlocks && Boolean(msg?.blocks && msg.blocks.length > 0);
+
+  // For cold-loaded persisted `msg.blocks`, separate an optional trailing prose block so it renders
+  // inside the bottom status frame alongside scratch HTML previews.
+  const persistedLeadBlocks = useMemo(() => {
+    if (!msg?.blocks || msg.blocks.length === 0) return [];
+    const last = msg.blocks[msg.blocks.length - 1];
+    return last?.kind === "prose" ? msg.blocks.slice(0, -1) : msg.blocks;
+  }, [msg?.blocks]);
+  const persistedLeadProseTexts = useMemo(
+    () => persistedLeadBlocks.filter((b) => b.kind === "prose").map((b) => b.text),
+    [persistedLeadBlocks],
+  );
+
+  // When trace hydrates a persisted message whose inline prose contained rewritten attachment links
+  // (`mgs-attachment://`), prefer the persisted rewritten prose text when block counts align, and
+  // verify EVERY inline prose segment against `msg.text` so an unmatched segment never renders twice.
+  const effectiveHydratedProseTexts = useMemo(() => {
+    if (!msg || !useHydratedBlocks || substantialProseTexts.length === 0) {
+      return substantialProseTexts;
     }
-    return trailingLiveText;
-  }, [msg, stepsExpanded, traceEvents, effectiveDelta, trailingLiveText]);
+    if (persistedLeadProseTexts.length === substantialProseTexts.length) {
+      return persistedLeadProseTexts;
+    }
+    return substantialProseTexts;
+  }, [msg, useHydratedBlocks, substantialProseTexts, persistedLeadProseTexts]);
+
+  const hydratedProseMatch = useMemo(() => {
+    if (!msg || !useHydratedBlocks || effectiveHydratedProseTexts.length === 0) {
+      return { matchedAll: true, remaining: msg?.text ?? "" };
+    }
+    return matchRenderedProsePrefix(msg.text, effectiveHydratedProseTexts);
+  }, [msg, useHydratedBlocks, effectiveHydratedProseTexts]);
+
+  const renderHydratedInlineProse = !msg || hydratedProseMatch.matchedAll;
+
   const contentText = useMemo(() => {
-    if (!msg) return liveReplyText;
-    if (stepsExpanded && renderedProseTexts.length > 0) {
-      return stripRenderedProsePrefix(msg.text, renderedProseTexts);
+    if (!msg) return trailingLiveText;
+    if (useHydratedBlocks) {
+      return effectiveHydratedProseTexts.length > 0 ? hydratedProseMatch.remaining : msg.text;
+    }
+    if (usePersistedBlocks && msg.blocks) {
+      const last = msg.blocks[msg.blocks.length - 1];
+      return last?.kind === "prose" ? last.text : "";
     }
     return msg.text;
-  }, [msg, liveReplyText, stepsExpanded, renderedProseTexts]);
+  }, [
+    msg,
+    trailingLiveText,
+    useHydratedBlocks,
+    effectiveHydratedProseTexts,
+    hydratedProseMatch,
+    usePersistedBlocks,
+  ]);
 
   const liveActivityLabel = useMemo(() => {
     if (!streaming) return "";
@@ -474,7 +543,17 @@ function AssistantMessageItem({
 
   const displayHarness = msg?.harness ?? liveRun?.harness;
   const displayModel = msg ? msg.effectiveModel || msg.model : liveRun ? liveRun.effectiveModel || liveRun.model : undefined;
-  const hasLiveStepsBar = Boolean(streaming && liveRun && timelineNodes.length > 0);
+  const hydratedStepsBlockCount = useMemo(
+    () => executionBlocks.filter((b) => b.kind === "steps").length,
+    [executionBlocks],
+  );
+  const lastHydratedStepsBlockIdx = useMemo(() => {
+    for (let i = executionBlocks.length - 1; i >= 0; i--) {
+      if (executionBlocks[i]!.kind === "steps") return i;
+    }
+    return -1;
+  }, [executionBlocks]);
+  const hasLiveStepsBar = Boolean(streaming && liveRun && hydratedStepsBlockCount > 0);
   const allowLazyStepsFallback = Boolean(
     msg &&
       runId &&
@@ -494,35 +573,178 @@ function AssistantMessageItem({
       </div>
     ) : undefined;
 
+  let hydratedStepOrdinal = 0;
+  let hydratedProseOrdinal = 0;
+  let persistedStepOrdinal = 0;
+
   return (
     <div className="group/msg min-w-0" data-testid={rootTestId}>
       <MarkdownMediaProvider value={mediaContextValue}>
-        {(runId || msg?.stepsSummary) && (
-          <ExecutionSteps
-            projectId={projectId}
-            taskId={taskId}
-            runId={runId}
-            runAction={liveRun?.action ?? runRecord?.action}
-            summary={msg?.stepsSummary}
-            live={streaming}
-            liveThinking={streaming ? liveDelta?.thinking : undefined}
-            liveDelta={effectiveDelta}
-            hasLiveContent={hasTrailingLiveText}
-            livePhaseFallback={streaming ? formatRunPhaseLabel(runPhase) : undefined}
-            headerTrailing={hasLiveStepsBar ? liveRunTrailingMeta : undefined}
-            allowLazyFallback={allowLazyStepsFallback}
-            runToolCallsCount={runRecord?.toolCallsCount}
-            defaultExpanded={defaultExpandedSteps}
-            expanded={stepsExpanded}
-            onExpandedChange={(next) => {
-              setUserToggledSteps(true);
-              setStepsExpanded(next);
-            }}
-            externalEvents={traceEvents}
-            externalTimelineNodes={timelineNodes}
-            externalLoading={traceLoading}
-            externalTrackedStepCount={trackedStepCount}
-          />
+        {useHydratedBlocks ? (
+          executionBlocks.map((block, blockIdx) => {
+            if (block.kind === "prose") {
+              const proseIdx = hydratedProseOrdinal++;
+              if (!renderHydratedInlineProse) return null;
+              const proseText = effectiveHydratedProseTexts[proseIdx] ?? block.text;
+              return (
+                <div
+                  key={block.id}
+                  data-testid={`msg-prose-block-${block.id}`}
+                  className="my-2 min-w-0"
+                >
+                  <MarkdownContent
+                    content={proseText}
+                    streaming={false}
+                    scopeKey={markdownScopeKey}
+                  />
+                </div>
+              );
+            }
+            if (block.kind === "question") {
+              return (
+                <QuestionStepCard
+                  key={`question-${block.step.id}`}
+                  callId={block.step.id}
+                  title={block.step.title}
+                  step={block.step}
+                  open={Boolean(expandedQuestionIds[block.step.id])}
+                  onOpenChange={(next) => handleQuestionExpandedChange(block.step.id, next)}
+                />
+              );
+            }
+            const groupIdx = hydratedStepOrdinal++;
+            const isActiveLiveGroup = Boolean(streaming && blockIdx === lastHydratedStepsBlockIdx);
+            const groupSummary = isActiveLiveGroup
+              ? undefined
+              : hydratedStepsBlockCount === 1
+                ? msg?.stepsSummary
+                : hydratedStepsBlockCount === persistedStepSummaries.length
+                  ? persistedStepSummaries[groupIdx]
+                  : undefined;
+            const groupTestId = isActiveLiveGroup
+              ? "live-execution-steps"
+              : streaming
+                ? `live-execution-steps-segment-${groupIdx}`
+                : groupIdx === 0
+                  ? "message-execution-steps"
+                  : `message-execution-steps-segment-${groupIdx}`;
+            const groupTriggerTestId = isActiveLiveGroup
+              ? "live-execution-steps-trigger"
+              : streaming
+                ? `live-execution-steps-segment-trigger-${groupIdx}`
+                : groupIdx === 0
+                  ? "message-execution-steps-trigger"
+                  : `message-execution-steps-segment-trigger-${groupIdx}`;
+            return (
+              <ExecutionSteps
+                key={block.id}
+                projectId={projectId}
+                taskId={taskId}
+                runId={runId}
+                runAction={liveRun?.action ?? runRecord?.action}
+                summary={groupSummary}
+                live={isActiveLiveGroup}
+                liveThinking={isActiveLiveGroup ? liveDelta?.thinking : undefined}
+                liveDelta={effectiveDelta}
+                hasLiveContent={isActiveLiveGroup ? hasTrailingLiveText : false}
+                livePhaseFallback={isActiveLiveGroup ? formatRunPhaseLabel(runPhase) : undefined}
+                headerTrailing={isActiveLiveGroup && hasLiveStepsBar ? liveRunTrailingMeta : undefined}
+                allowLazyFallback={false}
+                runToolCallsCount={hydratedStepsBlockCount === 1 ? runRecord?.toolCallsCount : undefined}
+                defaultExpanded={defaultExpandedSteps && groupIdx === 0}
+                expanded={Boolean(expandedStepIndices[groupIdx])}
+                onExpandedChange={(next) => handleStepGroupExpandedChange(groupIdx, next)}
+                externalEvents={traceEvents}
+                externalLoading={traceLoading}
+                externalTrackedStepCount={hydratedStepsBlockCount === 1 ? trackedStepCount : 0}
+                overrideNodes={block.nodes}
+                testId={groupTestId}
+                triggerTestId={groupTriggerTestId}
+              />
+            );
+          })
+        ) : usePersistedBlocks ? (
+          persistedLeadBlocks.map((block, blockIdx) => {
+            if (block.kind === "prose") {
+              return (
+                <div
+                  key={`persisted-prose-${blockIdx}`}
+                  data-testid={`msg-prose-block-persisted-${blockIdx}`}
+                  className="my-2 min-w-0"
+                >
+                  <MarkdownContent
+                    content={block.text}
+                    streaming={false}
+                    scopeKey={markdownScopeKey}
+                  />
+                </div>
+              );
+            }
+            if (block.kind === "question") {
+              return (
+                <QuestionStepCard
+                  key={`question-${block.callId}`}
+                  callId={block.callId}
+                  title={block.title}
+                  answerSummary={block.answerSummary}
+                  durationMs={block.durationMs}
+                  open={Boolean(expandedQuestionIds[block.callId])}
+                  onOpenChange={(next) => handleQuestionExpandedChange(block.callId, next)}
+                  loading={traceLoading}
+                  onExpandRequest={runId ? () => setTraceRequested(true) : undefined}
+                />
+              );
+            }
+            const groupIdx = persistedStepOrdinal++;
+            return (
+              <ExecutionSteps
+                key={`persisted-steps-${groupIdx}`}
+                projectId={projectId}
+                taskId={taskId}
+                runId={runId}
+                runAction={runRecord?.action}
+                summary={block.summary}
+                live={false}
+                allowLazyFallback={false}
+                defaultExpanded={defaultExpandedSteps && groupIdx === 0}
+                expanded={Boolean(expandedStepIndices[groupIdx])}
+                onExpandedChange={(next) => handleStepGroupExpandedChange(groupIdx, next)}
+                externalEvents={traceEvents}
+                externalLoading={traceLoading}
+                externalTrackedStepCount={0}
+                testId={groupIdx === 0 ? "message-execution-steps" : `message-execution-steps-segment-${groupIdx}`}
+                triggerTestId={
+                  groupIdx === 0
+                    ? "message-execution-steps-trigger"
+                    : `message-execution-steps-segment-trigger-${groupIdx}`
+                }
+              />
+            );
+          })
+        ) : (
+          (runId || msg?.stepsSummary) && (
+            <ExecutionSteps
+              projectId={projectId}
+              taskId={taskId}
+              runId={runId}
+              runAction={liveRun?.action ?? runRecord?.action}
+              summary={msg?.stepsSummary}
+              live={streaming}
+              liveThinking={streaming ? liveDelta?.thinking : undefined}
+              liveDelta={effectiveDelta}
+              hasLiveContent={hasTrailingLiveText}
+              livePhaseFallback={streaming ? formatRunPhaseLabel(runPhase) : undefined}
+              headerTrailing={hasLiveStepsBar ? liveRunTrailingMeta : undefined}
+              allowLazyFallback={allowLazyStepsFallback}
+              runToolCallsCount={runRecord?.toolCallsCount}
+              defaultExpanded={defaultExpandedSteps}
+              expanded={Boolean(expandedStepIndices[0])}
+              onExpandedChange={(next) => handleStepGroupExpandedChange(0, next)}
+              externalEvents={traceEvents}
+              externalLoading={traceLoading}
+              externalTrackedStepCount={trackedStepCount}
+            />
+          )
         )}
 
         <div

@@ -153,6 +153,7 @@ export type {
   TaskPasteBlock,
   TaskPasteBlockHint,
   TaskMessageStepSummary,
+  TaskMessageBlock,
   TaskRewindMode,
   TaskMessageCheckpoint,
   TaskRewindAffectedFile,

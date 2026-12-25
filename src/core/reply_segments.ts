@@ -156,3 +156,70 @@ export function partitionTraceAssistantMessages(events: readonly RunTraceEvent[]
     allAssistantMessages,
   };
 }
+
+/**
+ * Look ahead in a chronological trace event array starting after `fromIndex`
+ * to find the first `tool.start` tool name before any subsequent `assistant.message`.
+ * Shared between backend block persistence and frontend timeline segmentation so both
+ * agree on whether an `assistant.message` precedes a user-interaction tool.
+ */
+export function findNextToolNameAfter(
+  events: readonly RunTraceEvent[],
+  fromIndex: number,
+): string | undefined {
+  for (let i = fromIndex + 1; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.type === "assistant.message") return undefined;
+    if (ev.type === "tool.start") return ev.toolName;
+  }
+  return undefined;
+}
+
+/**
+ * Strictly match and strip every leading inline prose block from a persisted `msg.text`.
+ * Returns `matchedAll: false` (and the untouched `fullText`) if ANY rendered segment fails
+ * to match at its expected prefix position (e.g. after attachment URL rewriting), so callers
+ * never silently skip an unmatched segment and render duplicate prose.
+ */
+export function matchRenderedProsePrefix(
+  fullText: string,
+  renderedProseTexts: readonly string[],
+): { matchedAll: boolean; remaining: string } {
+  const trimmedFull = fullText.trim();
+  if (renderedProseTexts.length === 0) {
+    return { matchedAll: true, remaining: trimmedFull };
+  }
+
+  let remaining = trimmedFull;
+  for (const seg of renderedProseTexts) {
+    const cleanSeg = seg.trim();
+    if (!cleanSeg) continue;
+    if (!remaining) {
+      return { matchedAll: false, remaining: trimmedFull };
+    }
+    if (remaining === cleanSeg) {
+      remaining = "";
+      continue;
+    }
+    if (remaining.startsWith(cleanSeg)) {
+      const after = remaining.slice(cleanSeg.length);
+      if (after.startsWith("\n") || after.trim() === "") {
+        remaining = after.trimStart();
+        continue;
+      }
+    }
+    return { matchedAll: false, remaining: trimmedFull };
+  }
+  return { matchedAll: true, remaining };
+}
+
+/**
+ * Strip leading paragraphs from a persisted `msg.text` that were already rendered inline
+ * as chronological prose blocks, avoiding duplicate display while preserving trailing text.
+ */
+export function stripRenderedProsePrefix(
+  fullText: string,
+  renderedProseTexts: readonly string[],
+): string {
+  return matchRenderedProsePrefix(fullText, renderedProseTexts).remaining;
+}

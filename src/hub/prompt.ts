@@ -3,6 +3,12 @@ import * as path from "node:path";
 import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
 import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
 import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
+import {
+  findNextToolNameAfter,
+  isBriefPreToolCommentary,
+  isUserInteractionTool,
+  matchRenderedProsePrefix,
+} from "../core/reply_segments.ts";
 import { stripReviewVerdictPrefix } from "../core/review_report.ts";
 import { discoverProjectSkills, loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskPlanPath } from "../core/task_store.ts";
@@ -21,12 +27,19 @@ import {
   type RunTraceEvent,
   type TaskFileMention,
   type TaskMessage,
+  type TaskMessageBlock,
   type TaskMessageStepSummary,
   type TaskState,
   type TaskDiffStats,
   type WorkspaceKind,
 } from "../core/types.ts";
-import { clipHeadTailUtf8, sanitizeOutput } from "../core/validate.ts";
+import {
+  clipHeadTailUtf8,
+  isSafeText,
+  MAX_MESSAGE_BLOCKS,
+  sanitizeOutput,
+  validateMessageBlocks,
+} from "../core/validate.ts";
 import { estimateTokens } from "./pricing.ts";
 import {
   buildHotBriefEntries,
@@ -1314,4 +1327,172 @@ export function summarizeTraceSteps(
     commandsFailed,
     totalTools,
   };
+}
+
+/**
+ * Partition a completed run's trace events + final persisted reply into chronological
+ * semantic blocks (`steps` | `prose` | `question`) for cold-load rendering without fetching trace JSONL.
+ *
+ * Returns `undefined` for ordinary single-stage turns (no substantial mid-turn prose and no
+ * completed interactive question) so `task.json` incurs zero extra overhead in the common case.
+ */
+export function buildMessageTimelineBlocks(
+  events: readonly RunTraceEvent[],
+  replyText: string,
+  codeRoot?: string,
+  rewriteProse?: (markdown: string) => string,
+): TaskMessageBlock[] | undefined {
+  if (events.length === 0) return undefined;
+
+  // Map completed user-interaction tools (`ask_question` / `elicitation`) by callId
+  const completedQuestionEndByCallId = new Map<
+    string,
+    Extract<RunTraceEvent, { type: "tool.end" }>
+  >();
+  const startedCallIds = new Set<string>();
+  let lastStepIndex = -1;
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.type === "thinking") {
+      if (ev.text.trim()) lastStepIndex = i;
+    } else if (ev.type === "tool.start") {
+      startedCallIds.add(ev.callId);
+      lastStepIndex = i;
+    } else if (ev.type === "tool.end") {
+      if (!startedCallIds.has(ev.callId)) {
+        startedCallIds.add(ev.callId);
+        lastStepIndex = i;
+      }
+      if (isUserInteractionTool(ev.toolName) && !ev.isError) {
+        completedQuestionEndByCallId.set(ev.callId, ev);
+      }
+    } else if (
+      ev.type === "context.compaction" ||
+      ev.type === "user.steer" ||
+      ev.type === "approval.requested" ||
+      (ev.type === "approval.resolved" &&
+        (ev.resolution === "denied" || ev.resolution === "auto_denied" || ev.resolution === "cancelled"))
+    ) {
+      lastStepIndex = i;
+    }
+  }
+
+  const blocks: TaskMessageBlock[] = [];
+  let stepBuffer: RunTraceEvent[] = [];
+  const emittedProseTexts: string[] = [];
+  const handledQuestionCallIds = new Set<string>();
+  let hasNonTrivialSplit = false;
+
+  const flushStepBuffer = () => {
+    if (stepBuffer.length === 0) return;
+    const rawSummary = summarizeTraceSteps(stepBuffer, codeRoot);
+    if (rawSummary) {
+      const safeEditedFiles = rawSummary.editedFiles
+        .map((f) => sanitizeOutput(f, 1024).text.trim())
+        .filter((f) => isSafeText(f, 1024));
+      blocks.push({
+        kind: "steps",
+        summary: {
+          ...rawSummary,
+          editedFiles: safeEditedFiles.slice(0, 500),
+          ...(rawSummary.editedFilesCount !== undefined
+            ? { editedFilesCount: Math.max(rawSummary.editedFilesCount, safeEditedFiles.length) }
+            : {}),
+        },
+      });
+    }
+    stepBuffer = [];
+  };
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.type === "assistant.message") {
+      const clean = ev.text.trim();
+      if (!clean) continue;
+      if (i < lastStepIndex) {
+        const nextToolName = findNextToolNameAfter(events, i);
+        if (!isBriefPreToolCommentary(clean, nextToolName, ev.phase)) {
+          flushStepBuffer();
+          const rewrittenClean = (rewriteProse ? rewriteProse(clean) : clean).trim();
+          if (!rewrittenClean) continue;
+          blocks.push({ kind: "prose", text: rewrittenClean });
+          emittedProseTexts.push(rewrittenClean);
+          hasNonTrivialSplit = true;
+        }
+      }
+      continue;
+    }
+
+    if (
+      ev.type === "tool.start" &&
+      isUserInteractionTool(ev.toolName) &&
+      completedQuestionEndByCallId.has(ev.callId)
+    ) {
+      flushStepBuffer();
+      const endEv = completedQuestionEndByCallId.get(ev.callId)!;
+      handledQuestionCallIds.add(ev.callId);
+      const safeCallId = sanitizeOutput(ev.callId.trim(), 256).text.trim();
+      const rawTitle = (endEv.summary?.trim() || ev.summary?.trim() || ev.toolName).replace(/\s+/g, " ").trim();
+      const safeTitle =
+        sanitizeOutput(rawTitle, 400).text.trim() ||
+        sanitizeOutput(ev.toolName, 200).text.trim() ||
+        "提问";
+      const safeAnswerSummary = endEv.output?.trim()
+        ? sanitizeOutput(endEv.output.trim(), 2000).text.trim() || undefined
+        : undefined;
+      const durationMs =
+        typeof endEv.durationMs === "number" && Number.isFinite(endEv.durationMs) && endEv.durationMs >= 0
+          ? Math.round(endEv.durationMs)
+          : Math.max(0, Math.round(endEv.ts - ev.ts));
+      if (!safeCallId) continue;
+      blocks.push({
+        kind: "question",
+        callId: safeCallId,
+        title: safeTitle,
+        ...(safeAnswerSummary ? { answerSummary: safeAnswerSummary } : {}),
+        ...(durationMs > 0 ? { durationMs } : {}),
+      });
+      hasNonTrivialSplit = true;
+      continue;
+    }
+
+    if (ev.type === "tool.end" && handledQuestionCallIds.has(ev.callId)) {
+      continue;
+    }
+
+    stepBuffer.push(ev);
+  }
+  flushStepBuffer();
+
+  if (!hasNonTrivialSplit || blocks.length === 0) return undefined;
+
+  const trimmedReply = replyText.trim();
+  if (trimmedReply) {
+    if (emittedProseTexts.length > 0) {
+      const match = matchRenderedProsePrefix(trimmedReply, emittedProseTexts);
+      // Fail-closed guard: EVERY emitted inline prose segment must match the persisted reply
+      // prefix cleanly, otherwise omit optional blocks so no segment can ever render twice.
+      if (!match.matchedAll) {
+        return undefined;
+      }
+      if (match.remaining) {
+        blocks.push({ kind: "prose", text: match.remaining });
+      }
+    } else {
+      blocks.push({ kind: "prose", text: trimmedReply });
+    }
+  }
+
+  if (blocks.length === 0 || blocks.length > MAX_MESSAGE_BLOCKS) {
+    return undefined;
+  }
+
+  try {
+    validateMessageBlocks(blocks, "taskMessage.blocks");
+  } catch {
+    return undefined;
+  }
+
+  return blocks;
 }

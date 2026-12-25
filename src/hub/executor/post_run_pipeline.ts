@@ -45,7 +45,7 @@ import {
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { collectAndIngestRunMedia, type PreRunImageSnapshot } from "../media_ingest.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
-import { parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
+import { buildMessageTimelineBlocks, parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
 import { classifyRateLimitOrQuotaError } from "../routing.ts";
 import { recordModelRunOutcome } from "../telemetry.ts";
 import type { LaunchedRunContext, RunSupervisor } from "./run_supervisor.ts";
@@ -653,7 +653,8 @@ export class PostRunPipeline {
               : succeeded
                 ? "已完成本轮处理。"
                 : errorSummary || "执行失败。");
-          const stepsSummary = summarizeTraceSteps(traceCollector.getRecentMemoryEvents(), codeRoot);
+          const recentTraceEvents = traceCollector.getRecentMemoryEvents();
+          const stepsSummary = summarizeTraceSteps(recentTraceEvents, codeRoot);
 
           // Persist conversation reply message. Summarize runs are one-shot read-only
           // extractions: they never append a task message (see cursor guard below).
@@ -707,6 +708,7 @@ export class PostRunPipeline {
           } else {
             let persistedReplyText = finalReply;
             let persistedAttachments: AttachmentMeta[] | undefined;
+            let rewriteMediaText: ((markdown: string) => string) | undefined;
             try {
               const ingested = await collectAndIngestRunMedia({
                 projectRoot: base,
@@ -721,6 +723,7 @@ export class PostRunPipeline {
                 preRunSnapshot: preRunImageSnapshot,
               });
               persistedReplyText = ingested.rewrittenReplyText;
+              rewriteMediaText = ingested.rewriteText;
               if (ingested.attachments.length > 0) {
                 persistedAttachments = ingested.attachments;
               }
@@ -748,6 +751,12 @@ export class PostRunPipeline {
                 }
               }
             }
+            const persistedBlocks = buildMessageTimelineBlocks(
+              recentTraceEvents,
+              persistedReplyText,
+              codeRoot,
+              rewriteMediaText,
+            );
             const { message } = await appendTaskMessage(base, opts.taskId, {
               role: "assistant",
               text: persistedReplyText,
@@ -760,6 +769,7 @@ export class PostRunPipeline {
               ...(persistedAttachments ? { attachments: persistedAttachments } : {}),
               ...(persistedQuestions ? { questions: persistedQuestions } : {}),
               stepsSummary,
+              ...(persistedBlocks ? { blocks: persistedBlocks } : {}),
             });
             latestMessageId = message.id;
             if (persistedQuestions) {

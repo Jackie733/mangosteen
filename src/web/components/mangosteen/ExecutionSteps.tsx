@@ -17,7 +17,11 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import { isUserInteractionTool } from "../../../core/reply_segments.ts";
+import {
+  findNextToolNameAfter,
+  isBriefPreToolCommentary,
+  isUserInteractionTool,
+} from "../../../core/reply_segments.ts";
 import {
   GENERAL_WORKSPACE_ID,
   type AssistantMessagePhase,
@@ -84,6 +88,8 @@ export type ProcessTimelineNode =
       id: string;
       text: string;
       phase?: AssistantMessagePhase;
+      /** True when this intermediate text is substantial prose (or precedes a user interaction tool / final_answer) and should split the timeline into top-level blocks. */
+      substantial?: boolean;
     }
   | {
       kind: "tool";
@@ -426,11 +432,13 @@ export function buildProcessTimeline(
   const rawEntries: Array<{ seq: number; node: ProcessTimelineNode }> = [];
   const toolNodeByCallId = new Map<string, Extract<ProcessTimelineNode, { kind: "tool" }>>();
   const childStepByCallId = new Map<string, { parent: Extract<ProcessTimelineNode, { kind: "tool" }>; idx: number }>();
-  let pendingMsgs: Array<{ seq: number; text: string; phase?: AssistantMessagePhase }> = [];
+  let pendingMsgs: Array<{ seq: number; text: string; phase?: AssistantMessagePhase; eventIndex: number }> = [];
 
-  const flushPendingMsgs = () => {
+  const flushPendingMsgs = (explicitNextToolName?: string) => {
     if (pendingMsgs.length === 0) return;
     for (const msg of pendingMsgs) {
+      const nextToolName = explicitNextToolName ?? findNextToolNameAfter(events, msg.eventIndex);
+      const substantial = !isBriefPreToolCommentary(msg.text, nextToolName, msg.phase);
       rawEntries.push({
         seq: msg.seq,
         node: {
@@ -438,6 +446,7 @@ export function buildProcessTimeline(
           id: `commentary-${msg.seq}`,
           text: msg.text,
           ...(msg.phase ? { phase: msg.phase } : {}),
+          ...(substantial ? { substantial: true } : {}),
         },
       });
     }
@@ -456,11 +465,27 @@ export function buildProcessTimeline(
     const hasLaterLiveThinking = Boolean(trailing);
     let lastEvictedProse = "";
 
-    for (const b of delta.trackedBoundaries) {
+    const findNextBoundaryToolName = (fromBoundaryIdx: number): string | undefined => {
+      for (let j = fromBoundaryIdx + 1; j < delta.trackedBoundaries!.length; j++) {
+        const nextB = delta.trackedBoundaries![j]!;
+        if (nextB.kind === "assistant.message") return undefined;
+        if (nextB.kind === "tool.start") return nextB.toolName;
+      }
+      for (const ev of events) {
+        if (ev.type === "assistant.message") return undefined;
+        if (ev.type === "tool.start") return ev.toolName;
+      }
+      return undefined;
+    };
+
+    for (let bi = 0; bi < delta.trackedBoundaries.length; bi++) {
+      const b = delta.trackedBoundaries[bi]!;
       if (b.seq >= earliestEventSeq) continue;
       if (b.kind === "assistant.message") {
         const clean = b.text?.trim() ?? "";
         if (clean && (b.seq < lastStepSeq || hasLaterLiveThinking)) {
+          const nextToolName = findNextBoundaryToolName(bi);
+          const substantial = !isBriefPreToolCommentary(clean, nextToolName, b.phase);
           rawEntries.push({
             seq: b.seq,
             node: {
@@ -468,6 +493,7 @@ export function buildProcessTimeline(
               id: `commentary-${b.seq}`,
               text: clean,
               ...(b.phase ? { phase: b.phase } : {}),
+              ...(substantial ? { substantial: true } : {}),
             },
           });
           lastEvictedProse = clean;
@@ -480,12 +506,14 @@ export function buildProcessTimeline(
           !lastEvictedProse.endsWith(preTool) &&
           (b.seq <= lastStepSeq || hasLaterLiveThinking)
         ) {
+          const substantial = !isBriefPreToolCommentary(preTool, b.toolName, undefined);
           rawEntries.push({
             seq: b.seq - 0.5,
             node: {
               kind: "commentary",
               id: `commentary-pre-${b.seq}`,
               text: preTool,
+              ...(substantial ? { substantial: true } : {}),
             },
           });
           lastEvictedProse = preTool;
@@ -494,7 +522,8 @@ export function buildProcessTimeline(
     }
   }
 
-  for (const ev of events) {
+  for (let evIndex = 0; evIndex < events.length; evIndex++) {
+    const ev = events[evIndex]!;
     if (ev.type === "assistant.message") {
       const untruncated = untruncatedMsgBySeq.get(ev.seq);
       const clean = (untruncated && untruncated.text.length >= ev.text.trim().length
@@ -506,6 +535,7 @@ export function buildProcessTimeline(
         pendingMsgs.push({
           seq: ev.seq,
           text: clean,
+          eventIndex: evIndex,
           ...(phase ? { phase } : {}),
         });
       }
@@ -533,15 +563,17 @@ export function buildProcessTimeline(
 
     if (ev.type === "tool.start") {
       const lastPendingText = pendingMsgs.length > 0 ? pendingMsgs[pendingMsgs.length - 1]!.text : "";
-      flushPendingMsgs();
+      flushPendingMsgs(ev.toolName);
       const preTool = preToolTextBySeq.get(ev.seq);
       if (preTool && preTool !== lastPendingText && !lastPendingText.endsWith(preTool)) {
+        const substantial = !isBriefPreToolCommentary(preTool, ev.toolName, undefined);
         rawEntries.push({
           seq: ev.seq - 0.5,
           node: {
             kind: "commentary",
             id: `commentary-pre-${ev.seq}`,
             text: preTool,
+            ...(substantial ? { substantial: true } : {}),
           },
         });
       }
@@ -944,6 +976,194 @@ export function extractRenderedProseTexts(nodes: readonly ProcessTimelineNode[])
     }
   }
   return texts;
+}
+
+export type ExecutionTimelineBlock =
+  | {
+      kind: "steps";
+      id: string;
+      nodes: ProcessTimelineNode[];
+    }
+  | {
+      kind: "prose";
+      id: string;
+      text: string;
+    }
+  | {
+      kind: "question";
+      id: string;
+      step: ExecutionStepItem;
+    };
+
+/**
+ * Partition chronological `ProcessTimelineNode[]` into top-level semantic blocks:
+ * - Substantial mid-turn prose (`commentary` with `substantial: true`) stays directly in
+ *   the main conversation stream and never gets trapped inside a collapsible step container.
+ * - Completed user-interaction questions (`ask_question` / `elicitation`) surface as compact
+ *   standalone chronological question cards, while active/running questions remain inside
+ *   their live step group alongside the interactive ElicitationCard.
+ * - Consecutive non-breaking steps (thinking, tools, explore groups, and brief transitional
+ *   commentary) group into independently collapsible `steps` blocks.
+ */
+export function buildExecutionBlocks(nodes: readonly ProcessTimelineNode[]): ExecutionTimelineBlock[] {
+  const blocks: ExecutionTimelineBlock[] = [];
+  let stepNodes: ProcessTimelineNode[] = [];
+  let groupSeq = 0;
+
+  const flushSteps = () => {
+    if (stepNodes.length === 0) return;
+    groupSeq += 1;
+    const firstId = stepNodes[0]!.id;
+    blocks.push({
+      kind: "steps",
+      id: `steps-${groupSeq}-${firstId}`,
+      nodes: stepNodes,
+    });
+    stepNodes = [];
+  };
+
+  for (const node of nodes) {
+    if (node.kind === "commentary" && node.substantial && node.text.trim()) {
+      flushSteps();
+      blocks.push({
+        kind: "prose",
+        id: node.id,
+        text: node.text.trim(),
+      });
+      continue;
+    }
+
+    if (
+      node.kind === "tool" &&
+      isUserInteractionTool(node.step.toolName) &&
+      node.step.status === "done"
+    ) {
+      flushSteps();
+      blocks.push({
+        kind: "question",
+        id: `question-${node.step.id}`,
+        step: node.step,
+      });
+      continue;
+    }
+
+    stepNodes.push(node);
+  }
+  flushSteps();
+
+  return blocks;
+}
+
+export function extractSubstantialProseTexts(blocks: readonly ExecutionTimelineBlock[]): string[] {
+  const texts: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "prose" && block.text.trim()) {
+      texts.push(block.text.trim());
+    }
+  }
+  return texts;
+}
+
+export function flattenTimelineSteps(nodes: readonly ProcessTimelineNode[]): ExecutionStepItem[] {
+  const flat: ExecutionStepItem[] = [];
+  for (const node of nodes) {
+    if (node.kind === "thinking") {
+      flat.push({
+        id: node.id,
+        kind: "thinking",
+        title: collapseOneLine(node.text, 120) || (node.status === "running" ? "思考中..." : "思考"),
+        status: node.status,
+        detail: node.text,
+        durationMs: node.durationMs,
+        startedAt: node.startedAt,
+      });
+    } else if (node.kind === "tool") {
+      flat.push(node.step);
+      for (const child of node.children) {
+        flat.push(child);
+      }
+    } else if (node.kind === "explore_group") {
+      for (const item of node.items) {
+        if (item.kind === "thinking") {
+          flat.push({
+            id: item.id,
+            kind: "thinking",
+            title: collapseOneLine(item.text, 120) || "思考",
+            status: "done",
+            detail: item.text,
+            durationMs: item.durationMs,
+            startedAt: item.startedAt,
+          });
+        } else {
+          flat.push(item.step);
+        }
+      }
+    }
+  }
+  return flat;
+}
+
+export function summarizeTimelineNodes(nodes: readonly ProcessTimelineNode[]): TaskMessageStepSummary | undefined {
+  let readFiles = 0;
+  const editedSet = new Set<string>();
+  let commandsRun = 0;
+  let commandsFailed = 0;
+  let totalTools = 0;
+  let thinkingCount = 0;
+  let thinkingMsTotal = 0;
+
+  const accountTool = (step: ExecutionStepItem) => {
+    totalTools += 1;
+    if (step.category === "read" || step.category === "search") {
+      readFiles += 1;
+    } else if (step.category === "write") {
+      for (const f of step.filesTouched ?? []) {
+        const clean = f.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+        if (clean) editedSet.add(clean);
+      }
+    } else if (step.category === "bash") {
+      commandsRun += 1;
+      if (step.status === "error") commandsFailed += 1;
+    }
+  };
+
+  for (const node of nodes) {
+    if (node.kind === "thinking") {
+      thinkingCount += 1;
+      thinkingMsTotal +=
+        typeof node.durationMs === "number" && Number.isFinite(node.durationMs) && node.durationMs > 0
+          ? node.durationMs
+          : 1500;
+    } else if (node.kind === "tool") {
+      accountTool(node.step);
+      for (const child of node.children) {
+        accountTool(child);
+      }
+    } else if (node.kind === "explore_group") {
+      for (const item of node.items) {
+        if (item.kind === "thinking") {
+          thinkingCount += 1;
+          thinkingMsTotal +=
+            typeof item.durationMs === "number" && Number.isFinite(item.durationMs) && item.durationMs > 0
+              ? item.durationMs
+              : 1500;
+        } else {
+          accountTool(item.step);
+        }
+      }
+    }
+  }
+
+  if (totalTools === 0 && thinkingCount === 0 && editedSet.size === 0) return undefined;
+  return {
+    ...(thinkingCount > 0 ? { thinkingMs: Math.round(thinkingMsTotal) } : {}),
+    readFiles,
+    editedFiles: Array.from(editedSet).slice(0, 500),
+    editedFilesCount: editedSet.size,
+    commandsRun,
+    commandsFailed,
+    totalTools,
+  };
 }
 
 export function deriveLiveTimelineActivity(
@@ -1977,6 +2197,163 @@ function ExploreGroupRow({
   );
 }
 
+export function QuestionStepCard({
+  callId,
+  title,
+  step,
+  answerSummary,
+  durationMs,
+  open: controlledOpen,
+  onOpenChange,
+  loading = false,
+  onExpandRequest,
+}: {
+  callId: string;
+  title: string;
+  step?: ExecutionStepItem;
+  answerSummary?: string;
+  durationMs?: number;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
+  loading?: boolean;
+  onExpandRequest?: () => void;
+}) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen !== undefined ? controlledOpen : internalOpen;
+  const shape = useMemo(() => (step ? inferToolShape(step) : null), [step]);
+  const effectiveAnswer = (
+    (shape?.kind === "question" ? shape.answerSummary : undefined) ??
+    answerSummary ??
+    step?.output
+  )?.trim();
+  const effectiveDuration = formatDurationMs(step?.durationMs ?? durationMs);
+  const hasExpandableDetail = Boolean(
+    (shape?.kind === "question" && (shape.questions.length > 0 || shape.answerSummary)) ||
+      effectiveAnswer ||
+      onExpandRequest ||
+      loading,
+  );
+  const compactAnswer = effectiveAnswer ? collapseOneLine(effectiveAnswer, 140) : "";
+
+  const handleToggle = () => {
+    if (!hasExpandableDetail) return;
+    const next = !open;
+    if (controlledOpen !== undefined) {
+      onOpenChange?.(next);
+    } else {
+      setInternalOpen(next);
+    }
+    if (next && !step) {
+      onExpandRequest?.();
+    }
+  };
+
+  return (
+    <div
+      data-testid={`execution-question-${callId}`}
+      className="my-2 min-w-0 rounded-lg border border-border/80 bg-surface/50 text-xs"
+    >
+      <button
+        type="button"
+        data-testid={`execution-question-toggle-${callId}`}
+        aria-expanded={hasExpandableDetail ? open : undefined}
+        onClick={handleToggle}
+        className={cn(
+          "flex w-full min-w-0 items-center gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+          hasExpandableDetail ? "cursor-pointer hover:bg-surface/90" : "cursor-default",
+        )}
+      >
+        <HelpCircle aria-hidden="true" className="size-3.5 shrink-0 text-brand" />
+        <span className="shrink-0 font-medium text-muted-foreground">提问</span>
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">{title}</span>
+        <span className="ms-auto flex shrink-0 items-center gap-2 text-muted-foreground/85">
+          {effectiveDuration && <span className="font-mono tabular-nums">{effectiveDuration}</span>}
+          {hasExpandableDetail && (
+            <ChevronRight
+              aria-hidden="true"
+              className={cn(
+                "size-3 text-muted-foreground/70 transition-transform duration-150",
+                open && "rotate-90",
+              )}
+            />
+          )}
+        </span>
+      </button>
+
+      {!open && compactAnswer && (
+        <div
+          data-testid={`execution-question-answer-preview-${callId}`}
+          className="border-t border-border/60 px-2.5 py-1.5 text-xs text-muted-foreground"
+        >
+          <span className="text-muted-foreground/80">已回答：</span>
+          <span className="text-foreground/90">{compactAnswer}</span>
+        </div>
+      )}
+
+      {open && (
+        <div
+          data-testid={`execution-question-detail-${callId}`}
+          className="divide-y divide-border/70 border-t border-border/70"
+        >
+          {loading && !step && (
+            <div className="flex items-center gap-2 px-3 py-2 text-xs text-muted-foreground">
+              <Spinner className="size-3" />
+              <span>加载提问详情…</span>
+            </div>
+          )}
+          {shape?.kind === "question" && shape.questions.length > 0 && (
+            <div className="flex flex-col gap-2 px-3 py-2.5">
+              {shape.questions.map((q, idx) => (
+                <div key={idx} className="flex flex-col gap-1">
+                  <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                    {q.header && (
+                      <Badge size="sm" variant="secondary">
+                        {q.header}
+                      </Badge>
+                    )}
+                    <span>
+                      {shape.questions.length > 1 ? `${idx + 1}. ` : ""}
+                      {q.question}
+                    </span>
+                    {q.multiSelect && (
+                      <span className="text-[11px] font-normal text-muted-foreground">（多选）</span>
+                    )}
+                  </div>
+                  {q.options && q.options.length > 0 && (
+                    <ul className="ms-4 flex flex-col gap-0.5 text-muted-foreground">
+                      {q.options.map((opt, oi) => (
+                        <li key={oi} className="list-disc">
+                          <span>{opt.label}</span>
+                          {opt.recommended && (
+                            <Badge size="sm" variant="brand" className="ms-1.5">
+                              推荐
+                            </Badge>
+                          )}
+                          {opt.description && (
+                            <span className="text-muted-foreground/80"> — {opt.description}</span>
+                          )}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {effectiveAnswer && (
+            <div className="bg-muted/30 px-3 py-2.5">
+              <div className="mb-1 text-[11px] font-medium text-muted-foreground">回答摘要</div>
+              <div className="whitespace-pre-wrap break-words leading-relaxed text-foreground">
+                {effectiveAnswer}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ExecutionSteps({
   projectId,
   taskId,
@@ -1995,9 +2372,13 @@ export function ExecutionSteps({
   expanded: controlledExpanded,
   onExpandedChange,
   externalEvents,
-  externalTimelineNodes,
   externalLoading,
   externalTrackedStepCount,
+  overrideNodes,
+  overrideFlatSteps,
+  testId,
+  triggerTestId,
+  className,
 }: {
   projectId: string | null;
   taskId: string;
@@ -2016,9 +2397,13 @@ export function ExecutionSteps({
   expanded?: boolean;
   onExpandedChange?: (next: boolean) => void;
   externalEvents?: RunTraceEvent[];
-  externalTimelineNodes?: ProcessTimelineNode[];
   externalLoading?: boolean;
   externalTrackedStepCount?: number;
+  overrideNodes?: ProcessTimelineNode[];
+  overrideFlatSteps?: ExecutionStepItem[];
+  testId?: string;
+  triggerTestId?: string;
+  className?: string;
 }) {
   const fileLinkHandler = useFileLinkHandler();
 
@@ -2038,7 +2423,7 @@ export function ExecutionSteps({
     setInternalExpanded(defaultExpanded);
   }, [defaultExpanded, isControlled, live, userToggled]);
 
-  const useExternal = externalEvents !== undefined;
+  const useExternal = externalEvents !== undefined || overrideNodes !== undefined;
   const hookResult = useRunTraceEvents({
     projectId,
     taskId,
@@ -2047,30 +2432,40 @@ export function ExecutionSteps({
     enabled: !useExternal && (live || expanded),
   });
 
-  const effectiveEvents = useExternal ? externalEvents! : hookResult.events;
+  const effectiveEvents = externalEvents ?? hookResult.events;
   const loading = useExternal ? Boolean(externalLoading) : hookResult.loading;
-  const trackedStepCount = useExternal ? (externalTrackedStepCount ?? 0) : hookResult.trackedStepCount;
+  const trackedStepCount = externalTrackedStepCount ?? (useExternal ? 0 : hookResult.trackedStepCount);
 
-  const flatSteps = useMemo(
-    () => extractExecutionSteps(effectiveEvents, live ? liveThinking : undefined),
-    [effectiveEvents, live, liveThinking],
-  );
   const timelineNodes = useMemo(
     () =>
-      externalTimelineNodes ??
-      buildProcessTimeline(effectiveEvents, live ? liveThinking : undefined, liveDelta),
-    [externalTimelineNodes, effectiveEvents, live, liveThinking, liveDelta],
+      overrideNodes !== undefined
+        ? overrideNodes
+        : buildProcessTimeline(effectiveEvents, live ? liveThinking : undefined, liveDelta),
+    [overrideNodes, effectiveEvents, live, liveThinking, liveDelta],
+  );
+  const flatSteps = useMemo(
+    () =>
+      overrideFlatSteps !== undefined
+        ? overrideFlatSteps
+        : overrideNodes !== undefined
+          ? flattenTimelineSteps(overrideNodes)
+          : extractExecutionSteps(effectiveEvents, live ? liveThinking : undefined),
+    [overrideFlatSteps, overrideNodes, effectiveEvents, live, liveThinking],
   );
 
-  const editedFilesList = summary?.editedFiles ?? EMPTY_EDITED_FILES;
-  const editedFilesTotal = Math.max(summary?.editedFilesCount ?? 0, editedFilesList.length);
+  const computedSummary = useMemo(
+    () => (summary ? summary : !live && overrideNodes !== undefined ? summarizeTimelineNodes(overrideNodes) : undefined),
+    [summary, live, overrideNodes],
+  );
+  const editedFilesList = computedSummary?.editedFiles ?? EMPTY_EDITED_FILES;
+  const editedFilesTotal = Math.max(computedSummary?.editedFilesCount ?? 0, editedFilesList.length);
   const editedFileLabels = useMemo(() => formatShortFileLabels(editedFilesList), [editedFilesList]);
   const { entries: visibleEntries, totalHidden: hiddenCount } = useMemo(
     () => selectVisibleTimelineEntries(timelineNodes, showAll),
     [timelineNodes, showAll],
   );
 
-  const summaryLabel = summary ? buildStepSummaryLine(summary) : "";
+  const summaryLabel = computedSummary ? buildStepSummaryLine(computedSummary) : "";
   const hasLazyEntry = !live && Boolean(runId) && allowLazyFallback;
   if (timelineNodes.length === 0 && !summaryLabel && !hasLazyEntry && !loading) {
     return null;
@@ -2136,12 +2531,16 @@ export function ExecutionSteps({
     }
   };
 
+  const resolvedTestId = testId ?? (live ? "live-execution-steps" : "message-execution-steps");
+  const resolvedTriggerTestId =
+    triggerTestId ?? (live ? "live-execution-steps-trigger" : "message-execution-steps-trigger");
+
   const triggerNode = (
     <CollapsibleTrigger
       render={
         <button
           type="button"
-          data-testid={live ? "live-execution-steps-trigger" : "message-execution-steps-trigger"}
+          data-testid={resolvedTriggerTestId}
           className="group/steps inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         />
       }
@@ -2203,8 +2602,8 @@ export function ExecutionSteps({
     <Collapsible
       open={expanded}
       onOpenChange={handleOpenChange}
-      data-testid={live ? "live-execution-steps" : "message-execution-steps"}
-      className="mb-2 min-w-0"
+      data-testid={resolvedTestId}
+      className={cn("mb-2 min-w-0", className)}
     >
       {headerTrailing ? (
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
@@ -2335,9 +2734,15 @@ export function ExecutionSteps({
                     <div
                       key={node.id}
                       data-testid={`execution-commentary-${node.id}`}
-                      className="my-1.5 min-w-0"
+                      className={cn(
+                        "my-1 min-w-0",
+                        !node.substantial && "ms-1.5 border-s-2 border-border/80 ps-2.5 text-muted-foreground",
+                      )}
                     >
-                      <MarkdownContent content={node.text} />
+                      <MarkdownContent
+                        content={node.text}
+                        className={!node.substantial ? "text-xs! leading-5! gap-1.5! text-muted-foreground!" : undefined}
+                      />
                     </div>
                   );
                 }
