@@ -9,6 +9,7 @@ import {
   MessageCircle,
   Monitor,
   Moon,
+  Plug,
   RefreshCw,
   RotateCcw,
   Send,
@@ -45,6 +46,7 @@ import { SimpleSelect } from "../ui/select.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { CliModelSettingsSection } from "./CliModelSettingsSection.tsx";
 import { FeishuChannelSettings } from "./FeishuChannelSettings.tsx";
+import { McpSettingsSection } from "./McpSettingsSection.tsx";
 import {
   NodesSettingsSection,
   type NodeOperationNotice,
@@ -451,6 +453,11 @@ export function GlobalSettingsModal() {
           label: "CLI 与模型",
           icon: Cpu,
           dirty: cliDirty,
+        },
+        {
+          id: "mcp",
+          label: "MCP",
+          icon: Plug,
         },
         {
           id: "workspace",
@@ -879,6 +886,14 @@ export function GlobalSettingsModal() {
             onNodeNoticeChange={handleNodeNoticeChange}
           />
         </div>
+      )}
+
+      {section === "mcp" && (
+        <McpSettingsSection
+          scope="global"
+          nodeId={multiNode ? cliNodeId : undefined}
+          open={open && section === "mcp"}
+        />
       )}
 
       {section === "workspace" && (

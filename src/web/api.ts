@@ -41,8 +41,11 @@ import type {
   TaskTier,
   WorkspaceKind,
 } from "../core/types.ts";
+import type { GiteeEnvironmentStatus } from "../core/gitee.ts";
 import type { FeishuSettingsUpdate, FeishuSettingsView } from "../hub/channels/feishu_manager.ts";
 import type { ExternalCodeChangeReport } from "../hub/context_brief.ts";
+import type { GiteeTokenSource } from "../hub/gitee_secrets.ts";
+import type { McpServerTestResult, McpServerUpsertInput, SanitizedMcpServer } from "../core/mcp_types.ts";
 import type { NodeSummary } from "../hub/nodes/types.ts";
 import type {
   HarnessInfo,
@@ -54,6 +57,42 @@ import { ApiError } from "./api_error.ts";
 import { LOCAL_NODE_ID, resolveNodeIdForProject } from "./lib/nodeScope.ts";
 
 export type { NodeSummary, ProjectBranchItem, ProjectBranchesResponse };
+
+export interface ProjectGiteeStatusResponse {
+  config: ProjectGiteeConfig | null;
+  detectedRepo: string | null;
+  detectedEnterprise: string | null;
+  detectedBaseBranch: string;
+  tokenSource: GiteeTokenSource;
+  projectTokenSet: boolean;
+  envTokenSet: boolean;
+}
+
+export interface ProjectGiteeTestResponse {
+  status: GiteeEnvironmentStatus;
+  tokenSource: GiteeTokenSource;
+  projectTokenSet: boolean;
+  envTokenSet: boolean;
+}
+
+export interface ProjectGiteeTokenResponse {
+  ok: boolean;
+  tokenSource: GiteeTokenSource;
+  projectTokenSet: boolean;
+  envTokenSet: boolean;
+}
+
+export interface ProjectMcpResponse {
+  ok: boolean;
+  servers: SanitizedMcpServer[];
+  globalServers: SanitizedMcpServer[];
+  giteeTokenAvailable: boolean;
+}
+
+export interface HubMcpResponse {
+  ok: boolean;
+  servers: SanitizedMcpServer[];
+}
 
 export interface HubProjectSummary {
   id: string;
@@ -502,6 +541,22 @@ export const api = {
     reqJson<AcpAgentsResponse>(`/api/hub/acp-agents${nodeSuffix(nodeId)}`),
   testAcpAgent: (agentId: string, nodeId?: string) =>
     sendJson<CustomAcpTestResult>("POST", `/api/hub/acp-agents/${encodeURIComponent(agentId)}/test${nodeSuffix(nodeId)}`),
+  getHubMcp: (nodeId?: string) =>
+    reqJson<HubMcpResponse>(`/api/hub/mcp${nodeSuffix(nodeId)}`),
+  createHubMcp: (input: McpServerUpsertInput, nodeId?: string) =>
+    sendJson<HubMcpResponse>("POST", `/api/hub/mcp${nodeSuffix(nodeId)}`, input),
+  upsertHubMcp: (input: McpServerUpsertInput, nodeId?: string) =>
+    sendJson<HubMcpResponse>("PUT", `/api/hub/mcp${nodeSuffix(nodeId)}`, input),
+  deleteHubMcp: (serverId: string, nodeId?: string) =>
+    sendJson<HubMcpResponse & { removed?: boolean }>(
+      "DELETE",
+      `/api/hub/mcp/${encodeURIComponent(serverId)}${nodeSuffix(nodeId)}`,
+    ),
+  testHubMcp: (serverId: string, nodeId?: string) =>
+    sendJson<McpServerTestResult>(
+      "POST",
+      `/api/hub/mcp/${encodeURIComponent(serverId)}/test${nodeSuffix(nodeId)}`,
+    ),
   clearCooldown: (nodeId?: string) =>
     sendJson<{ ok?: boolean }>("POST", `/api/hub/telemetry/clear-cooldown${nodeSuffix(nodeId)}`, {}),
 
@@ -589,6 +644,47 @@ export const api = {
     reqJson<{ branch: ProjectBranchItem; branches: ProjectBranchesResponse }>(
       projectUrl("/api/project/branches/create", projectId),
       { method: "POST", body: JSON.stringify(input) },
+    ),
+  getProjectGiteeStatus: (projectId?: string | null) =>
+    reqJson<ProjectGiteeStatusResponse>(projectUrl("/api/project/gitee/status", projectId)),
+  testProjectGitee: (
+    input: { repo?: string; enterprise?: string; defaultBaseBranch?: string; token?: string },
+    projectId?: string | null,
+  ) =>
+    reqJson<ProjectGiteeTestResponse>(projectUrl("/api/project/gitee/test", projectId), {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  setProjectGiteeToken: (token: string, projectId?: string | null) =>
+    reqJson<ProjectGiteeTokenResponse>(projectUrl("/api/project/gitee/token", projectId), {
+      method: "PUT",
+      body: JSON.stringify({ token }),
+    }),
+  clearProjectGiteeToken: (projectId?: string | null) =>
+    reqJson<ProjectGiteeTokenResponse>(projectUrl("/api/project/gitee/token", projectId), {
+      method: "DELETE",
+    }),
+  getProjectMcp: (projectId?: string | null) =>
+    reqJson<ProjectMcpResponse>(projectUrl("/api/project/mcp", projectId)),
+  createProjectMcp: (input: McpServerUpsertInput, projectId?: string | null) =>
+    reqJson<{ ok: boolean; servers: SanitizedMcpServer[] }>(projectUrl("/api/project/mcp", projectId), {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  upsertProjectMcp: (input: McpServerUpsertInput, projectId?: string | null) =>
+    reqJson<{ ok: boolean; servers: SanitizedMcpServer[] }>(projectUrl("/api/project/mcp", projectId), {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteProjectMcp: (serverId: string, projectId?: string | null) =>
+    reqJson<{ ok: boolean; removed?: boolean; servers: SanitizedMcpServer[] }>(
+      projectUrl(`/api/project/mcp/${encodeURIComponent(serverId)}`, projectId),
+      { method: "DELETE" },
+    ),
+  testProjectMcp: (serverId: string, projectId?: string | null) =>
+    reqJson<McpServerTestResult>(
+      projectUrl(`/api/project/mcp/${encodeURIComponent(serverId)}/test`, projectId),
+      { method: "POST" },
     ),
 
   // Tasks

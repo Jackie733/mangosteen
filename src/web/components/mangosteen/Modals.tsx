@@ -4,6 +4,8 @@ import {
   ArrowUp,
   Folder,
   GitBranch,
+  GitPullRequest,
+  Plug,
   Plus,
   Settings,
   ShieldCheck,
@@ -38,7 +40,9 @@ import { Label } from "../ui/label.tsx";
 import { SimpleSelect } from "../ui/select.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { Switch } from "../ui/switch.tsx";
+import { McpSettingsSection } from "./McpSettingsSection.tsx";
 import { ProjectDirectoryBrowser } from "./ProjectDirectoryBrowser.tsx";
+import { ProjectGiteeSettings, type ProjectGiteeDraft } from "./ProjectGiteeSettings.tsx";
 import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLayout.tsx";
 
 export function AddProjectModal() {
@@ -330,6 +334,11 @@ export function ProjectSettingsModal() {
   const [idleHours, setIdleHours] = useState(24);
   const [privacyMode, setPrivacyMode] = useState<PrivacyMode>("local");
   const [outputLanguage, setOutputLanguage] = useState<string>("inherit");
+  const [giteeDraft, setGiteeDraft] = useState<ProjectGiteeDraft>({
+    repo: "",
+    enterprise: "",
+    defaultBaseBranch: "",
+  });
   const [saving, setSaving] = useState(false);
   const [initializing, setInitializing] = useState(false);
 
@@ -345,6 +354,11 @@ export function ProjectSettingsModal() {
     setIdleHours(project.worktree?.autoCleanupIdleHours ?? 24);
     setPrivacyMode(project.privacyMode ?? "local");
     setOutputLanguage(project.outputLanguage ?? "inherit");
+    setGiteeDraft({
+      repo: project.gitee?.repo ?? "",
+      enterprise: project.gitee?.enterprise ?? "",
+      defaultBaseBranch: project.gitee?.defaultBaseBranch ?? "",
+    });
   }, [project, open]);
 
   const hubProjectMeta = hub?.projects.find((p) => p.id === targetProjectId);
@@ -358,6 +372,12 @@ export function ProjectSettingsModal() {
       (setupScript !== (project.worktree?.setupScript ?? "") ||
         previewCommand !== (project.worktree?.previewCommand ?? "") ||
         idleHours !== (project.worktree?.autoCleanupIdleHours ?? 24)),
+  );
+  const giteeDirty = Boolean(
+    project &&
+      (giteeDraft.repo.trim() !== (project.gitee?.repo ?? "") ||
+        giteeDraft.enterprise.trim() !== (project.gitee?.enterprise ?? "") ||
+        giteeDraft.defaultBaseBranch.trim() !== (project.gitee?.defaultBaseBranch ?? "")),
   );
   const generalDirty = Boolean(
     project &&
@@ -384,6 +404,11 @@ export function ProjectSettingsModal() {
     if (!project) return;
     setSaving(true);
     try {
+      const nextGitee = {
+        ...(giteeDraft.repo.trim() ? { repo: giteeDraft.repo.trim() } : {}),
+        ...(giteeDraft.enterprise.trim() ? { enterprise: giteeDraft.enterprise.trim() } : {}),
+        ...(giteeDraft.defaultBaseBranch.trim() ? { defaultBaseBranch: giteeDraft.defaultBaseBranch.trim() } : {}),
+      };
       await api.updateProject(
         {
           privacyMode,
@@ -401,6 +426,7 @@ export function ProjectSettingsModal() {
                 };
               }),
           },
+          gitee: Object.keys(nextGitee).length > 0 ? nextGitee : null,
           worktree: {
             setupScript: setupScript.trim() || undefined,
             previewCommand: previewCommand.trim() || undefined,
@@ -409,8 +435,11 @@ export function ProjectSettingsModal() {
         },
         targetProjectId,
       );
-      await queryClient.invalidateQueries({ queryKey: qk.project(targetProjectId) });
-      await queryClient.invalidateQueries({ queryKey: qk.hub });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: qk.project(targetProjectId) }),
+        queryClient.invalidateQueries({ queryKey: qk.projectGitee(targetProjectId) }),
+        queryClient.invalidateQueries({ queryKey: qk.hub }),
+      ]);
       showToast("项目配置已保存", "success");
       setSettingsOpen(false);
     } catch (err) {
@@ -434,6 +463,17 @@ export function ProjectSettingsModal() {
           label: "Worktree",
           icon: GitBranch,
           dirty: worktreeDirty,
+        },
+        {
+          id: "gitee",
+          label: "Gitee",
+          icon: GitPullRequest,
+          dirty: giteeDirty,
+        },
+        {
+          id: "mcp",
+          label: "MCP",
+          icon: Plug,
         },
         {
           id: "general",
@@ -673,6 +713,24 @@ export function ProjectSettingsModal() {
             </div>
           </div>
         </div>
+      )}
+
+      {section === "gitee" && (
+        <ProjectGiteeSettings
+          projectId={targetProjectId}
+          open={open && section === "gitee"}
+          draft={giteeDraft}
+          onChangeDraft={setGiteeDraft}
+          onJumpToMcp={() => setSection("mcp")}
+        />
+      )}
+
+      {section === "mcp" && (
+        <McpSettingsSection
+          scope="project"
+          projectId={targetProjectId}
+          open={open && section === "mcp"}
+        />
       )}
 
       {section === "general" && (

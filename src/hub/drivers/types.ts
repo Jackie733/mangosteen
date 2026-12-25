@@ -11,6 +11,7 @@ import type {
 import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
+import type { ResolvedMcpServer } from "../mcp_config.ts";
 import type { PartialTraceEvent } from "../stream_adapters.ts";
 import type { DiscoveredModel, HarnessInfo, HarnessSlashCommand, ModelTarget } from "../types.ts";
 
@@ -99,6 +100,10 @@ export interface DriverAttachOptions {
   fallbackInputAttachments?: DriverInputAttachment[];
   /** Additional readable workspace directories passed to ACP `additionalDirectories` when supported. */
   extraDirs?: string[];
+  /** Effective MCP servers resolved for this project/session (injected natively via ACP `mcpServers` / Codex `config.mcp_servers`). */
+  mcpServers?: ResolvedMcpServer[];
+  /** Stable fingerprint of `mcpServers` for warm session fencing (never logged). */
+  mcpSignature?: string;
   model: string;
   reasoningEffort?: ModelTarget["reasoningEffort"];
   resumedSessionId?: string;

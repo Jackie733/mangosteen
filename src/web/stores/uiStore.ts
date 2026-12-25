@@ -32,8 +32,8 @@ import type { TaskSummary } from "../../core/types.ts";
 export type { ResolvedTheme, ThemeMode };
 
 export type RightPanelTab = "diff" | "file" | "checks" | "plan" | "files" | "context" | "terminal" | "runs";
-export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "workspace";
-export type ProjectSettingsSection = "checks" | "worktree" | "general";
+export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "mcp" | "workspace";
+export type ProjectSettingsSection = "checks" | "worktree" | "gitee" | "mcp" | "general";
 export type TaskListFilter = "open" | "closed";
 
 export type ToastTone = "info" | "success" | "error" | "warning";

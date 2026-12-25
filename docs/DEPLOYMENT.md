@@ -195,13 +195,16 @@ bun run dev
 
 保持终端存活；不要在已托管同一 Hub 时另开此前台进程。未安装服务时，`mgs start`/`mgs open` 仍提供原有未托管后台模式。`mgs serve` 默认即为多项目 Hub 模式并监听 `127.0.0.1:4318`（确需单项目模式可传 `--single`，确需随机端口时显式传入 `--port 0`）。
 
-### Gitee 企业工作项筛选
+### Gitee 企业集成与 MCP 管理
 
-Gitee 集成只使用企业访问令牌：在 Hub 进程环境中提供 `GITEE_ENT_MCP_ACCESS_TOKEN`，即可读取完整工作项状态、完整项目列表，使用“我是协作者”筛选，导入工作项正文，并创建、更新和同步 PR。状态和项目筛选在服务端查询，列表按需加载后续页；没有匹配工作项的选项仍然可选。账号的企业访问权限仍由 Gitee 校验。
+Gitee 集成使用企业访问令牌，支持两种配置方式（按优先级解析）：
 
-Gitee 不再使用私人令牌，也没有可写入界面保存的令牌。令牌只由后端读取，不下发浏览器、不写入 hub.json 或服务定义；缺失或授权失败会显示明确错误，不会退回不完整的旧接口。
+1. **项目独立令牌**：在「项目设置 → Gitee」中为单个项目单独配置，仅保存于本机 `<hubDir>/secrets/gitee/<projectHash>.token`（权限 `0600`），**绝不写入仓库内 `.mangosteen/project.json`、`hub.json` 或服务定义**，也不会回显给浏览器。
+2. **Hub 环境变量回退**：未配置项目独立令牌时，自动使用 Hub 进程环境中的 `GITEE_ENT_MCP_ACCESS_TOKEN`。
 
-注意：在终端 `export` 变量不会让已经运行的 Hub 或用户服务自动继承它。前台运行时从同一环境启动；托管服务需要在其实际运行环境中单独提供该变量。Mangosteen 的服务安装不会捕获或写入此令牌，勿将其提交到仓库或写入启动参数、日志。
+为防止令牌泄露给任意子进程，Mangosteen 会从 Agent / Check / Preview / Terminal 子进程的继承环境中自动剥离 `GITEE_ENT_MCP_ACCESS_TOKEN`。如需让 Agent 在对话中按需查询 Gitee 需求、评论或接入其他外部工具，可在「项目设置 → MCP」或「全局设置 → MCP」中管理标准 `stdio` / `http` MCP Server（支持一键添加 Gitee 官方 `@gitee/mcp-gitee-ent` 预设并自动复用该项目的 Gitee 令牌），会话启动时将通过 ACP `mcpServers` 与 Codex `config.mcp_servers` 原生注入。
+
+注意：在终端 `export` 变量不会让已经运行的 Hub 或用户服务自动继承它。前台运行时从同一环境启动；托管服务需要在其实际运行环境中单独提供该变量（或改用项目设置中的项目独立令牌）。
 
 ## 6. 多设备执行节点（`mgs node`）
 

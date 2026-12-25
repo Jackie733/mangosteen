@@ -24,6 +24,7 @@ import { MangosteenError } from "../../core/errors.ts";
 import { readBoundedText } from "../../core/fs.ts";
 import { MAX_CHECK_LOG_BYTES } from "../../core/types.ts";
 import { validateModelTarget } from "../../core/validate.ts";
+import { resolveProjectGiteeDeps } from "../../hub/gitee_secrets.ts";
 import { detectDefaultPreviewCommand } from "../../hub/preview.ts";
 import { jsonResponse, readBody, type ProjectApiContext } from "./shared.ts";
 
@@ -209,7 +210,7 @@ export async function handleTaskDeliveryRoutes(
           baseBranch: body.baseBranch,
           releaseLocalWorktree: body.releaseLocalWorktree,
           githubDeps: ctx.githubDeps,
-          giteeDeps: ctx.giteeDeps,
+          giteeDeps: resolveProjectGiteeDeps(base, ctx.giteeDeps),
         });
       },
     );
@@ -222,7 +223,7 @@ export async function handleTaskDeliveryRoutes(
     const body = await readBody<{ forceDiscardWorktree?: boolean }>(req);
     const res = await syncTaskPrStatus(base, taskId, {
       githubDeps: ctx.githubDeps,
-      giteeDeps: ctx.giteeDeps,
+      giteeDeps: resolveProjectGiteeDeps(base, ctx.giteeDeps),
       forceDiscardWorktree: body.forceDiscardWorktree === true,
       isTaskBusy: ctx.executor.isTaskBusy(base, taskId),
     });

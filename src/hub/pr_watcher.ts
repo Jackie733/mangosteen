@@ -7,6 +7,7 @@ import {
 import { canonicalRoot } from "../core/fs.ts";
 import type { GiteeApiDeps } from "../core/gitee.ts";
 import type { GitHubCommandDeps } from "../core/github.ts";
+import { resolveProjectGiteeDeps } from "./gitee_secrets.ts";
 
 export const DEFAULT_PR_WATCH_INTERVAL_MS = 3 * 60_000;
 const MAX_PR_SYNC_CONCURRENCY = 2;
@@ -113,7 +114,7 @@ export class PrWatcher {
               safeAutoCleanup: true,
               isTaskBusy: this.opts.isTaskBusy?.(target.root, target.taskId) ?? false,
               githubDeps: this.opts.githubDeps,
-              giteeDeps: this.opts.giteeDeps,
+              giteeDeps: resolveProjectGiteeDeps(target.root, this.opts.giteeDeps),
             });
             if (res.merged) {
               summary.merged += 1;

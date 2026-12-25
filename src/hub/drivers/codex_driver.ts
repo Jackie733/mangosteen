@@ -58,6 +58,8 @@ export function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppSer
     ...(options.fallbackFreshPrompt ? { fallbackFreshPrompt: options.fallbackFreshPrompt } : {}),
     ...(inputImages.length > 0 ? { inputImages } : {}),
     ...(fallbackInputImages.length > 0 ? { fallbackInputImages } : {}),
+    ...(options.mcpServers && options.mcpServers.length > 0 ? { mcpServers: options.mcpServers } : {}),
+    ...(options.mcpSignature ? { mcpSignature: options.mcpSignature } : {}),
     model: options.model,
     reasoningEffort: options.reasoningEffort,
     resumedSessionId: options.resumedSessionId,

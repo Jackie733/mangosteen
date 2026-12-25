@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   createOrUpdateGiteePr,
+  inspectGiteeEnvironment,
   parseGiteeRepoFromRemoteUrl,
   viewGiteePr,
   type GiteeApiDeps,
@@ -237,5 +238,61 @@ describe("Gitee enterprise pull requests", () => {
         { enterpriseToken: null, fetch },
       ),
     ).rejects.toMatchObject({ details: { upstreamErrorCode: "gitee_enterprise_token_missing" } });
+  });
+
+  test("inspectGiteeEnvironment reports token missing, ready state, and redacts token on errors", async () => {
+    const missing = await inspectGiteeEnvironment(process.cwd(), null, {
+      enterpriseToken: null,
+      getRemoteUrl: async () => "git@gitee.com:openstring/deepmdt-frontend-pc.git",
+      resolveDefaultBaseBranch: async () => "master",
+    });
+    expect(missing.ready).toBe(false);
+    expect(missing.reasonCode).toBe("token_missing");
+    expect(missing.detectedRepo).toBe("openstring/deepmdt-frontend-pc");
+    expect(missing.detectedEnterprise).toBe("openstring");
+
+    const ok = await inspectGiteeEnvironment(process.cwd(), null, {
+      enterpriseToken: ENTERPRISE_TOKEN,
+      getRemoteUrl: async () => "git@gitee.com:openstring/deepmdt-frontend-pc.git",
+      resolveDefaultBaseBranch: async () => "master",
+      fetch: async (url) => {
+        const p = new URL(url).pathname;
+        if (p === "/enterprises/users") return json({ id: 1, login: "tsien", name: "Tsien" });
+        if (p === "/enterprises/list") return json({ total_count: 1, data: [{ id: 456, path: "openstring" }] });
+        if (p === "/enterprises/456/projects") {
+          return json({
+            total_count: 1,
+            data: [{ id: 1, path_with_namespace: "openstring/deepmdt-frontend-pc" }],
+          });
+        }
+        return json({ message: "Not found" }, 404);
+      },
+    });
+    expect(ok.ready).toBe(true);
+    expect(ok.authenticated).toBe(true);
+    expect(ok.account).toBe("tsien");
+    expect(ok.repoAccessible).toBe(true);
+
+    const authErr = await inspectGiteeEnvironment(process.cwd(), null, {
+      enterpriseToken: ENTERPRISE_TOKEN,
+      getRemoteUrl: async () => "git@gitee.com:openstring/deepmdt-frontend-pc.git",
+      resolveDefaultBaseBranch: async () => "master",
+      fetch: async () => json({ message: `bad token ${ENTERPRISE_TOKEN}` }, 401),
+    });
+    expect(authErr.ready).toBe(false);
+    expect(authErr.reasonCode).toBe("auth_failed");
+    expect(authErr.reason).not.toContain(ENTERPRISE_TOKEN);
+    expect(authErr.reason).toContain("[REDACTED]");
+
+    // Embedded HTTPS credentials in git remote URL must never leak into inspectGiteeEnvironment output.
+    const withCredRemote = await inspectGiteeEnvironment(process.cwd(), null, {
+      enterpriseToken: null,
+      getRemoteUrl: async () => "https://test:fake-remote-secret@gitee.com/openstring/deepmdt-frontend-pc.git",
+      resolveDefaultBaseBranch: async () => "master",
+    });
+    expect(withCredRemote.detectedRepo).toBe("openstring/deepmdt-frontend-pc");
+    expect(withCredRemote.detectedEnterprise).toBe("openstring");
+    expect(JSON.stringify(withCredRemote)).not.toContain("fake-remote-secret");
+    expect("remoteUrl" in withCredRemote).toBe(false);
   });
 });

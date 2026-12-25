@@ -36,8 +36,11 @@ export const qk = {
   auth: ["auth"] as const,
   hub: ["hub"] as const,
   feishu: ["hub", "feishu"] as const,
+  hubMcp: (nodeId?: string) => ["hub", "mcp", nodeId ?? "local"] as const,
   hubAttention: ["hubAttention"] as const,
   project: (projectId: string | null) => ["project", projectId ?? "__local__"] as const,
+  projectGitee: (projectId: string | null) => ["projectGitee", projectId ?? "__local__"] as const,
+  projectMcp: (projectId: string | null) => ["projectMcp", projectId ?? "__local__"] as const,
   projectBranches: (projectId: string | null) => ["projectBranches", projectId ?? "__local__"] as const,
   tasks: (projectId: string | null, scope: string, q: string) => ["tasks", projectId ?? "__local__", scope, q] as const,
   task: (projectId: string | null, taskId: string | null) => ["task", projectId ?? "__local__", taskId ?? "__none__"] as const,
@@ -158,6 +161,33 @@ export function useProjectBranchesQuery(projectId: string | null, enabled = true
     enabled,
     staleTime: 5_000,
     queryFn: () => api.listProjectBranches(projectId),
+  });
+}
+
+export function useProjectGiteeQuery(projectId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: qk.projectGitee(projectId),
+    enabled,
+    staleTime: 5_000,
+    queryFn: () => api.getProjectGiteeStatus(projectId),
+  });
+}
+
+export function useProjectMcpQuery(projectId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: qk.projectMcp(projectId),
+    enabled,
+    staleTime: 5_000,
+    queryFn: () => api.getProjectMcp(projectId),
+  });
+}
+
+export function useHubMcpQuery(nodeId?: string, enabled = true) {
+  return useQuery({
+    queryKey: qk.hubMcp(nodeId),
+    enabled,
+    staleTime: 5_000,
+    queryFn: () => api.getHubMcp(nodeId),
   });
 }
 

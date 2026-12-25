@@ -22,6 +22,7 @@ import type { ElicitationRequestInput, ElicitationResolveSource } from "./elicit
 import { isSessionExpiredRpcError } from "./harness_cmd.ts";
 import type { RunExecutionPhase, RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
 import type { CapturedGeneratedMedia } from "./media_ingest.ts";
+import { computeMcpServersSignature, type ResolvedMcpServer } from "./mcp_config.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
@@ -45,6 +46,10 @@ export interface CodexAppServerOptions {
   inputImages?: string[];
   /** Inherited image paths to send when `thread/resume` fails and falls back to `fallbackFreshPrompt`. */
   fallbackInputImages?: string[];
+  /** Effective MCP servers injected via Codex `thread/start` / `thread/resume` `config.mcp_servers`. */
+  mcpServers?: ResolvedMcpServer[];
+  /** Stable fingerprint of `mcpServers` for hot-thread fencing (never logged). */
+  mcpSignature?: string;
   model?: string;
   reasoningEffort?: string;
   resumedSessionId?: string;
@@ -485,10 +490,36 @@ function joinTextSegments(v: unknown): string {
   return "";
 }
 
+export function buildCodexMcpServersConfig(
+  servers?: readonly ResolvedMcpServer[],
+): Record<string, Record<string, unknown>> | undefined {
+  if (!servers || servers.length === 0) return undefined;
+  const map: Record<string, Record<string, unknown>> = {};
+  for (const s of servers) {
+    if (s.transport === "stdio" && s.command) {
+      map[s.id] = {
+        command: s.command,
+        ...(s.args && s.args.length > 0 ? { args: s.args } : {}),
+        ...(s.cwd ? { cwd: s.cwd } : {}),
+        ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+        enabled: true,
+      };
+    } else if (s.transport === "http" && s.url) {
+      map[s.id] = {
+        url: s.url,
+        ...(s.headers && Object.keys(s.headers).length > 0 ? { http_headers: s.headers } : {}),
+        enabled: true,
+      };
+    }
+  }
+  return Object.keys(map).length > 0 ? map : undefined;
+}
+
 interface CodexActiveThreadState {
   threadId: string;
   cwd: string;
   sandboxMode: CodexNativeSandboxMode;
+  mcpSignature: string;
   model?: string;
   inPlanCollaborationMode?: boolean;
 }
@@ -1919,8 +1950,11 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           }
         };
 
+        const mcpServersConfig = buildCodexMcpServersConfig(options.mcpServers);
+        const currentMcpSignature = options.mcpSignature ?? computeMcpServersSignature(options.mcpServers ?? []);
+
         // Acquire-Time Thread Fencing:
-        // - Hot hit ONLY when `resumedSessionId` matches the live `activeThread` (same threadId, cwd, sandboxMode).
+        // - Hot hit ONLY when `resumedSessionId` matches the live `activeThread` (same threadId, cwd, sandboxMode, mcpSignature).
         // - When `resumedSessionId` is absent (`first_run`, `fresh_handoff`, `review`, `summarize`), ALWAYS call `thread/start`
         //   so read-only reviews and fresh sessions have zero cross-turn context bleed.
         const hotThreadHit = Boolean(
@@ -1928,7 +1962,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             activeThread &&
             activeThread.threadId === options.resumedSessionId &&
             activeThread.cwd === options.cwd &&
-            activeThread.sandboxMode === sandboxMode,
+            activeThread.sandboxMode === sandboxMode &&
+            activeThread.mcpSignature === currentMcpSignature,
         );
 
         let developerInstructionsInjected = false;
@@ -1950,6 +1985,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
                 approvalPolicy: policy,
                 sandbox: sandboxMode,
                 ...(resolvedModel ? { model: resolvedModel } : {}),
+                ...(mcpServersConfig ? { config: { mcp_servers: mcpServersConfig } } : {}),
               }));
               if (resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string") {
                 threadResult = resumed;
@@ -1976,6 +2012,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
               sandbox: sandboxMode,
               ...(resolvedModel ? { model: resolvedModel } : {}),
               ...(devInstr ? { developerInstructions: devInstr } : {}),
+              ...(mcpServersConfig ? { config: { mcp_servers: mcpServersConfig } } : {}),
             }));
             if (devInstr) developerInstructionsInjected = true;
           }
@@ -1999,6 +2036,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             threadId: resolvedThreadId,
             cwd: options.cwd,
             sandboxMode,
+            mcpSignature: currentMcpSignature,
             ...(threadModel ? { model: threadModel } : {}),
             ...(resumedCollab?.mode === "plan" ? { inPlanCollaborationMode: true } : {}),
           };
@@ -2402,7 +2440,12 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string"
               ? ((resumed.thread as Record<string, unknown>).id as string)
               : threadId;
-          activeThread = { threadId: resolvedThreadId, cwd: opts?.cwd ?? "", sandboxMode: "danger-full-access" };
+          activeThread = {
+            threadId: resolvedThreadId,
+            cwd: opts?.cwd ?? "",
+            sandboxMode: "danger-full-access",
+            mcpSignature: activeThread?.mcpSignature ?? "",
+          };
         }
         const compactTurn = createCodexTurnBinding({
           cwd: opts?.cwd ?? activeThread.cwd,

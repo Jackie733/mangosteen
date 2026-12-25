@@ -14,18 +14,29 @@ export {
   type ProjectApiDeps,
 } from "./project_api/shared.ts";
 
+export interface ProjectApiRequestContext {
+  isLocal?: boolean;
+}
+
 /**
  * Unified project-scoped API handler shared by single-project and multi-project Hub modes.
  */
 export function createProjectApiHandler(deps: ProjectApiDeps) {
   const ctx = createProjectApiContext(deps);
 
-  return async function handleProjectApi(req: Request, url: URL, base: string): Promise<Response | null> {
+  return async function handleProjectApi(
+    req: Request,
+    url: URL,
+    base: string,
+    reqCtx?: ProjectApiRequestContext,
+  ): Promise<Response | null> {
     const pathname = url.pathname;
     const method = req.method.toUpperCase();
 
+    const projectRes = await handleProjectRoutes(req, url, method, pathname, base, ctx, reqCtx);
+    if (projectRes) return projectRes;
+
     for (const handler of [
-      handleProjectRoutes,
       handleRunElicitationRoutes,
       handleTaskRoutes,
       handleTaskDeliveryRoutes,

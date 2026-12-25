@@ -56,6 +56,7 @@ import { isElicitationHibernatable, type ElicitationBroker } from "../elicitatio
 import { buildLocalNoProxyEnv, buildSanitizedChildEnv } from "../env_sanitizer.ts";
 import { resolveElicitationTtlMs, resolveRunTimeouts } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
+import type { ResolvedMcpServer } from "../mcp_config.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
 import { resolveRuntimeIdentity } from "../routing.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
@@ -102,6 +103,9 @@ export interface LaunchRunInput {
   inputAttachments?: DriverInputAttachment[];
   fallbackInputAttachments?: DriverInputAttachment[];
   extraDirs?: string[];
+  mcpServers?: ResolvedMcpServer[];
+  mcpSignature?: string;
+  mcpSkippedWarnings?: string[];
   canResume: boolean;
   existingCursor?: ProviderSessionCursor;
   handoffMode: RunHandoffMode;
@@ -1082,6 +1086,12 @@ export class RunSupervisor {
         this.deps.emit({ type: "run.log", root: input.base, taskId: input.taskId, runId: input.runId, chunk });
       };
 
+      if (input.mcpSkippedWarnings && input.mcpSkippedWarnings.length > 0) {
+        for (const warn of input.mcpSkippedWarnings) {
+          appendLog(`[mangosteen] ⚠️ ${warn}\n`);
+        }
+      }
+
       const onStderrData = (buf: Buffer) => {
         lastActivityAt = Date.now();
         appendLog(buf.toString("utf8"));
@@ -1119,6 +1129,8 @@ export class RunSupervisor {
           ? { fallbackInputAttachments: input.fallbackInputAttachments }
           : {}),
         ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
+        ...(input.mcpServers && input.mcpServers.length > 0 ? { mcpServers: input.mcpServers } : {}),
+        ...(input.mcpSignature ? { mcpSignature: input.mcpSignature } : {}),
         harness: input.target.harness,
         model: input.target.model,
         reasoningEffort: input.target.reasoningEffort,

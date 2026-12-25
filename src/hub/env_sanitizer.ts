@@ -11,7 +11,7 @@ export interface SanitizeEnvOptions {
   overrides?: Record<string, string | undefined>;
 }
 
-/** Hub-owned internal control-plane secrets stripped from all child subprocesses. */
+/** Hub-owned internal control-plane & managed integration secrets stripped from all child subprocesses. */
 const INTERNAL_HUB_SECRET_EXACT_KEYS = new Set<string>([
   "MANGOSTEEN_AUTH_TOKEN",
   "MANGOSTEEN_AUTH_PASSWORD",
@@ -21,6 +21,7 @@ const INTERNAL_HUB_SECRET_EXACT_KEYS = new Set<string>([
   "MANGOSTEEN_FEISHU_ENCRYPT_KEY",
   "MANGOSTEEN_FEISHU_VERIFICATION_TOKEN",
   "MANGOSTEEN_WEBHOOK_SECRET",
+  "GITEE_ENT_MCP_ACCESS_TOKEN",
 ]);
 
 const INTERNAL_HUB_SECRET_PREFIXES = ["MANGOSTEEN_HUB_SECRET"] as const;

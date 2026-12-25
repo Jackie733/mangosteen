@@ -34,6 +34,7 @@ import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
 import { isSessionExpiredRpcError } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
+import { computeMcpServersSignature, type ResolvedMcpServer } from "../mcp_config.ts";
 import { clampEffortToModel } from "../routing.ts";
 import {
   classifyToolName,
@@ -70,6 +71,8 @@ export interface AcpSessionOptions {
   inputAttachments?: DriverInputAttachment[];
   fallbackInputAttachments?: DriverInputAttachment[];
   extraDirs?: string[];
+  mcpServers?: ResolvedMcpServer[];
+  mcpSignature?: string;
   model?: string;
   reasoningEffort?: ReasoningEffort;
   resumedSessionId?: string;
@@ -594,9 +597,62 @@ function isSteerCancelError(err: unknown): boolean {
   return /cancel|abort|interrupt|-32800/i.test(msg);
 }
 
+export function formatAcpMcpServers(
+  servers: readonly ResolvedMcpServer[] | undefined,
+  opts: { supportsHttp: boolean; platform?: NodeJS.Platform },
+): { wireServers: Array<Record<string, unknown>>; skippedHttpIds: string[]; skippedCwdIds: string[] } {
+  if (!servers || servers.length === 0) {
+    return { wireServers: [], skippedHttpIds: [], skippedCwdIds: [] };
+  }
+  const platform = opts.platform ?? process.platform;
+  const wireServers: Array<Record<string, unknown>> = [];
+  const skippedHttpIds: string[] = [];
+  const skippedCwdIds: string[] = [];
+  for (const s of servers) {
+    if (s.transport === "stdio" && s.command) {
+      const env = Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value }));
+      if (s.cwd) {
+        if (platform === "win32") {
+          skippedCwdIds.push(s.id);
+          continue;
+        }
+        // ACP McpServerStdio has no native `cwd` field; switch directory safely via positional
+        // args (`cd -- "$1" && shift && exec "$@"`) so there is zero shell injection and no
+        // lingering wrapper process.
+        wireServers.push({
+          name: s.id,
+          command: "/bin/sh",
+          args: ["-c", 'cd -- "$1" && shift && exec "$@"', "_", s.cwd, s.command, ...(s.args ?? [])],
+          env,
+        });
+      } else {
+        wireServers.push({
+          name: s.id,
+          command: s.command,
+          args: s.args ?? [],
+          env,
+        });
+      }
+    } else if (s.transport === "http" && s.url) {
+      if (!opts.supportsHttp) {
+        skippedHttpIds.push(s.id);
+        continue;
+      }
+      wireServers.push({
+        type: "http",
+        name: s.id,
+        url: s.url,
+        headers: Object.entries(s.headers ?? {}).map(([name, value]) => ({ name, value })),
+      });
+    }
+  }
+  return { wireServers, skippedHttpIds, skippedCwdIds };
+}
+
 interface AcpActiveSessionState {
   sessionId: string;
   cwd: string;
+  mcpSignature: string;
   currentConfigOptions: Array<Record<string, unknown>>;
   availableModelIds: string[];
   modelsCurrentId?: string;
@@ -869,6 +925,7 @@ export function createAcpClientConnection(
   let supportsSessionLoad = false;
   let supportsSessionResume = false;
   let supportsSystemPromptAppend = false;
+  let supportsHttpMcp = false;
   let activeSession: AcpActiveSessionState | null = null;
   let currentTurn: AcpTurnBinding | null = null;
   let titleWatch: {
@@ -1872,12 +1929,17 @@ export function createAcpClientConnection(
             agyMeta?.systemPrompt && typeof agyMeta.systemPrompt === "object"
               ? (agyMeta.systemPrompt as Record<string, unknown>)
               : undefined;
+          const mcpCaps =
+            agentCaps?.mcpCapabilities && typeof agentCaps.mcpCapabilities === "object"
+              ? (agentCaps.mcpCapabilities as Record<string, unknown>)
+              : undefined;
           supportsAdditionalDirs = Boolean(sessionCaps && "additionalDirectories" in sessionCaps);
           supportsPromptImage = promptCaps?.image === true;
           supportsSessionList = Boolean(sessionCaps && "list" in sessionCaps);
           supportsSessionLoad = agentCaps?.loadSession === true || Boolean(sessionCaps && "load" in sessionCaps);
           supportsSessionResume = Boolean(sessionCaps && "resume" in sessionCaps);
           supportsSystemPromptAppend = sysPromptMeta?.append === true;
+          supportsHttpMcp = mcpCaps?.http === true;
           initialized = true;
         }
 
@@ -1897,11 +1959,27 @@ export function createAcpClientConnection(
         // Acquire-Time Session Fencing:
         // - Hot hit ONLY when `resumedSessionId` matches the connection's live `activeSession.sessionId` and `cwd`.
         // - When `resumedSessionId` is absent (`first_run` or `fresh_handoff` after /compact or Rewind), ALWAYS create a fresh `session/new`.
+        const { wireServers: acpMcpServers, skippedHttpIds, skippedCwdIds } = formatAcpMcpServers(options.mcpServers, {
+          supportsHttp: supportsHttpMcp,
+        });
+        if (skippedHttpIds.length > 0) {
+          options.onWarning?.(
+            `[mangosteen] ⚠️ ${profile.logName} 不支持 HTTP MCP，已跳过：${skippedHttpIds.join(", ")}\n`,
+          );
+        }
+        if (skippedCwdIds.length > 0) {
+          options.onWarning?.(
+            `[mangosteen] ⚠️ 当前平台上的 ${profile.logName} 不支持自定义 MCP 工作目录，已跳过：${skippedCwdIds.join(", ")}\n`,
+          );
+        }
+        const currentMcpSignature = options.mcpSignature ?? computeMcpServersSignature(options.mcpServers ?? []);
+
         const hotSessionHit = Boolean(
           options.resumedSessionId &&
             activeSession &&
             activeSession.sessionId === options.resumedSessionId &&
-            activeSession.cwd === options.cwd,
+            activeSession.cwd === options.cwd &&
+            activeSession.mcpSignature === currentMcpSignature,
         );
 
         let sessionId: string;
@@ -1920,7 +1998,7 @@ export function createAcpClientConnection(
                 const loaded = await sendRequest<Record<string, unknown> | null>("session/load", {
                   sessionId: options.resumedSessionId,
                   cwd: options.cwd,
-                  mcpServers: [],
+                  mcpServers: acpMcpServers,
                   ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
                 });
                 const loadedObj = loaded && typeof loaded === "object" ? loaded : {};
@@ -1937,7 +2015,7 @@ export function createAcpClientConnection(
               const resumed = await sendRequest<Record<string, unknown> | null>("session/resume", {
                 sessionId: options.resumedSessionId,
                 cwd: options.cwd,
-                mcpServers: [],
+                mcpServers: acpMcpServers,
                 ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
               });
               const resumedObj = resumed && typeof resumed === "object" ? resumed : {};
@@ -1987,7 +2065,7 @@ export function createAcpClientConnection(
               : undefined;
             sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
               cwd: options.cwd,
-              mcpServers: [],
+              mcpServers: acpMcpServers,
               ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
               ...(appendSystemPrompt
                 ? { _meta: { antigravity: { systemPrompt: { append: appendSystemPrompt } } } }
@@ -2048,6 +2126,7 @@ export function createAcpClientConnection(
           activeSession = {
             sessionId,
             cwd: options.cwd,
+            mcpSignature: currentMcpSignature,
             currentConfigOptions: [],
             availableModelIds,
             ...(modelsCurrentId ? { modelsCurrentId } : {}),
@@ -2223,7 +2302,7 @@ export function createAcpClientConnection(
             : undefined;
           const freshResult = await sendRequest<Record<string, unknown>>("session/new", {
             cwd: options.cwd,
-            mcpServers: [],
+            mcpServers: acpMcpServers,
             ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
             ...(appendSystemPrompt
               ? { _meta: { antigravity: { systemPrompt: { append: appendSystemPrompt } } } }
@@ -2247,6 +2326,7 @@ export function createAcpClientConnection(
           activeSession = {
             sessionId,
             cwd: options.cwd,
+            mcpSignature: currentMcpSignature,
             currentConfigOptions: [],
             availableModelIds: Array.isArray(freshModelsField?.availableModels)
               ? (freshModelsField.availableModels as Array<Record<string, unknown>>)
@@ -2916,6 +2996,8 @@ export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOpt
       ? { fallbackInputAttachments: options.fallbackInputAttachments }
       : {}),
     ...(options.extraDirs && options.extraDirs.length > 0 ? { extraDirs: options.extraDirs } : {}),
+    ...(options.mcpServers && options.mcpServers.length > 0 ? { mcpServers: options.mcpServers } : {}),
+    ...(options.mcpSignature ? { mcpSignature: options.mcpSignature } : {}),
     model: options.model,
     reasoningEffort: options.reasoningEffort,
     resumedSessionId: options.resumedSessionId,

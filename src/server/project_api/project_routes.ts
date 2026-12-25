@@ -18,10 +18,16 @@ import {
   checkoutMainWorkspaceBranch,
   createLocalBranchFromRef,
   fetchProjectBranches,
+  getGitRemoteUrl,
   listProjectBranches,
   readCurrentGitBranch,
   resolveDefaultBaseBranch,
 } from "../../core/git.ts";
+import {
+  extractGiteeOwner,
+  inspectGiteeEnvironment,
+  parseGiteeRepoFromRemoteUrl,
+} from "../../core/gitee.ts";
 import { normalizeOutputLanguage } from "../../core/language.ts";
 import {
   type BranchRefSource,
@@ -31,6 +37,22 @@ import {
   type ProjectGiteeConfig,
   type ProjectWorktreeConfig,
 } from "../../core/types.ts";
+import {
+  clearProjectGiteeToken,
+  resolveProjectGiteeDeps,
+  resolveProjectGiteeTokenInfo,
+  writeProjectGiteeToken,
+} from "../../hub/gitee_secrets.ts";
+import {
+  createProjectMcpServer,
+  deleteProjectMcpServer,
+  readGlobalMcpConfig,
+  readProjectMcpConfig,
+  sanitizeMcpServer,
+  testMcpServerConfig,
+  upsertProjectMcpServer,
+  type McpServerUpsertInput,
+} from "../../hub/mcp_config.ts";
 import { jsonResponse, readBody, type ProjectApiContext } from "./shared.ts";
 
 const OVERLAP_CACHE_TTL_MS = 2_500;
@@ -43,7 +65,9 @@ export async function handleProjectRoutes(
   pathname: string,
   base: string,
   ctx: ProjectApiContext,
+  reqCtx?: { isLocal?: boolean },
 ): Promise<Response | null> {
+  const isLocal = reqCtx?.isLocal === true;
   if (method === "GET" && pathname === "/api/project") {
     const status = getProjectStatus(base);
     const workspaceKind = resolveWorkspaceKind(status.project);
@@ -212,6 +236,203 @@ export async function handleProjectRoutes(
     });
     ctx.broadcastUi({ type: "project.updated", root: base });
     return jsonResponse({ recycled });
+  }
+
+  if (method === "GET" && pathname === "/api/project/gitee/status") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持 Gitee 项目集成");
+    }
+    const status = getProjectStatus(base);
+    const remoteUrl = ctx.giteeDeps?.getRemoteUrl
+      ? await ctx.giteeDeps.getRemoteUrl(base)
+      : await getGitRemoteUrl(base);
+    const detectedRepo = parseGiteeRepoFromRemoteUrl(remoteUrl);
+    const detectedEnterprise = extractGiteeOwner(detectedRepo);
+    const detectedBaseBranch = ctx.giteeDeps?.resolveDefaultBaseBranch
+      ? await ctx.giteeDeps.resolveDefaultBaseBranch(base)
+      : await resolveDefaultBaseBranch(base);
+    const tokenInfo = resolveProjectGiteeTokenInfo(base, {
+      ...(ctx.giteeDeps?.enterpriseToken !== undefined ? { overrideToken: ctx.giteeDeps.enterpriseToken } : {}),
+    });
+    return jsonResponse({
+      config: status.project?.gitee ?? null,
+      detectedRepo,
+      detectedEnterprise,
+      detectedBaseBranch: detectedBaseBranch ?? "master",
+      tokenSource: tokenInfo.source,
+      projectTokenSet: tokenInfo.projectTokenSet,
+      envTokenSet: tokenInfo.envTokenSet,
+    });
+  }
+
+  if (method === "POST" && pathname === "/api/project/gitee/test") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持 Gitee 项目集成");
+    }
+    const body = await readBody<{
+      repo?: string;
+      enterprise?: string;
+      defaultBaseBranch?: string;
+      token?: string;
+    }>(req);
+    const current = getProjectStatus(base).project?.gitee ?? null;
+    const draftConfig: ProjectGiteeConfig = {
+      ...(body.repo !== undefined
+        ? body.repo.trim()
+          ? { repo: body.repo.trim() }
+          : {}
+        : current?.repo
+          ? { repo: current.repo }
+          : {}),
+      ...(body.enterprise !== undefined
+        ? body.enterprise.trim()
+          ? { enterprise: body.enterprise.trim() }
+          : {}
+        : current?.enterprise
+          ? { enterprise: current.enterprise }
+          : {}),
+      ...(body.defaultBaseBranch !== undefined
+        ? body.defaultBaseBranch.trim()
+          ? { defaultBaseBranch: body.defaultBaseBranch.trim() }
+          : {}
+        : current?.defaultBaseBranch
+          ? { defaultBaseBranch: current.defaultBaseBranch }
+          : {}),
+    };
+    const draftToken = typeof body.token === "string" && body.token.trim() ? body.token.trim() : undefined;
+    const effectiveDeps = draftToken
+      ? { ...(ctx.giteeDeps ?? {}), enterpriseToken: draftToken }
+      : resolveProjectGiteeDeps(base, ctx.giteeDeps);
+    const testStatus = await inspectGiteeEnvironment(base, draftConfig, effectiveDeps);
+    const tokenInfo = resolveProjectGiteeTokenInfo(base, {
+      ...(ctx.giteeDeps?.enterpriseToken !== undefined ? { overrideToken: ctx.giteeDeps.enterpriseToken } : {}),
+    });
+    return jsonResponse({
+      status: testStatus,
+      tokenSource: draftToken ? "override" : tokenInfo.source,
+      projectTokenSet: tokenInfo.projectTokenSet,
+      envTokenSet: tokenInfo.envTokenSet,
+    });
+  }
+
+  if (method === "PUT" && pathname === "/api/project/gitee/token") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持配置项目级 Gitee 令牌");
+    }
+    const body = await readBody<{ token?: string }>(req);
+    if (typeof body.token !== "string" || !body.token.trim()) {
+      throw new MangosteenError("invalid_input", "请提供有效的 Gitee 企业访问令牌");
+    }
+    writeProjectGiteeToken(base, body.token);
+    ctx.executor.evictProjectWorkers(base, "gitee_token_updated");
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    const tokenInfo = resolveProjectGiteeTokenInfo(base);
+    return jsonResponse({
+      ok: true,
+      tokenSource: tokenInfo.source,
+      projectTokenSet: tokenInfo.projectTokenSet,
+      envTokenSet: tokenInfo.envTokenSet,
+    });
+  }
+
+  if (method === "DELETE" && pathname === "/api/project/gitee/token") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持清除项目级 Gitee 令牌");
+    }
+    clearProjectGiteeToken(base);
+    ctx.executor.evictProjectWorkers(base, "gitee_token_cleared");
+    ctx.broadcastUi({ type: "project.updated", root: base });
+    const tokenInfo = resolveProjectGiteeTokenInfo(base);
+    return jsonResponse({
+      ok: true,
+      tokenSource: tokenInfo.source,
+      projectTokenSet: tokenInfo.projectTokenSet,
+      envTokenSet: tokenInfo.envTokenSet,
+    });
+  }
+
+  if (pathname === "/api/project/mcp") {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持项目级 MCP 配置，请在全局设置中配置");
+    }
+    if (method !== "GET" && !isLocal) {
+      throw new MangosteenError("forbidden", "仅允许在本机管理项目级 MCP Server");
+    }
+    if (method === "GET") {
+      const projectCfg = readProjectMcpConfig(base);
+      const globalCfg = readGlobalMcpConfig();
+      const tokenInfo = resolveProjectGiteeTokenInfo(base, {
+        ...(ctx.giteeDeps?.enterpriseToken !== undefined ? { overrideToken: ctx.giteeDeps.enterpriseToken } : {}),
+      });
+      return jsonResponse({
+        ok: true,
+        servers: projectCfg.servers.map((s) => sanitizeMcpServer(s, "project")),
+        globalServers: globalCfg.servers.map((s) => sanitizeMcpServer(s, "global")),
+        giteeTokenAvailable: Boolean(tokenInfo.token),
+      });
+    }
+    if (method === "POST") {
+      const body = await readBody<McpServerUpsertInput>(req);
+      const created = createProjectMcpServer(base, body);
+      ctx.executor.evictProjectWorkers(base, "project_mcp_created");
+      ctx.broadcastUi({ type: "project.updated", root: base });
+      return jsonResponse(
+        {
+          ok: true,
+          servers: created.servers.map((s) => sanitizeMcpServer(s, "project")),
+        },
+        201,
+      );
+    }
+    if (method === "PUT") {
+      const body = await readBody<McpServerUpsertInput>(req);
+      const updated = upsertProjectMcpServer(base, body);
+      ctx.executor.evictProjectWorkers(base, "project_mcp_updated");
+      ctx.broadcastUi({ type: "project.updated", root: base });
+      return jsonResponse({
+        ok: true,
+        servers: updated.servers.map((s) => sanitizeMcpServer(s, "project")),
+      });
+    }
+  }
+
+  const projectMcpMatch = /^\/api\/project\/mcp\/([a-z0-9][a-z0-9_-]{0,47})(?:\/(test))?$/.exec(pathname);
+  if (projectMcpMatch) {
+    if (isGeneralWorkspace(base)) {
+      throw new MangosteenError("invalid_input", "内置通用会话空间不支持项目级 MCP 配置");
+    }
+    if (!isLocal) {
+      throw new MangosteenError("forbidden", "仅允许在本机管理或测试项目级 MCP Server");
+    }
+    const serverId = projectMcpMatch[1]!;
+    const subAction = projectMcpMatch[2];
+    if (method === "DELETE" && !subAction) {
+      const res = deleteProjectMcpServer(base, serverId);
+      if (!res.removed) {
+        throw new MangosteenError("not_found", `未找到项目级 MCP Server: ${serverId}`);
+      }
+      ctx.executor.evictProjectWorkers(base, "project_mcp_deleted");
+      ctx.broadcastUi({ type: "project.updated", root: base });
+      return jsonResponse({
+        ok: true,
+        removed: true,
+        servers: res.config.servers.map((s) => sanitizeMcpServer(s, "project")),
+      });
+    }
+    if (method === "POST" && subAction === "test") {
+      const projectCfg = readProjectMcpConfig(base);
+      const projectServer = projectCfg.servers.find((s) => s.id === serverId);
+      const globalServer = projectServer ? undefined : readGlobalMcpConfig().servers.find((s) => s.id === serverId);
+      const target = projectServer ?? globalServer;
+      if (!target) {
+        throw new MangosteenError("not_found", `未找到 MCP Server: ${serverId}`);
+      }
+      const result = await testMcpServerConfig(target, {
+        scope: projectServer ? "project" : "global",
+        projectRoot: base,
+      });
+      return jsonResponse(result);
+    }
   }
 
   return null;

@@ -56,6 +56,15 @@ import {
   upsertCustomAcpAgent,
 } from "../hub/acp_config.ts";
 import {
+  createGlobalMcpServer,
+  deleteGlobalMcpServer,
+  readGlobalMcpConfig,
+  sanitizeMcpServer,
+  testMcpServerConfig,
+  upsertGlobalMcpServer,
+  type McpServerUpsertInput,
+} from "../hub/mcp_config.ts";
+import {
   browseDirectory,
   clearActiveProjectForNode,
   readHubConfig,
@@ -104,7 +113,7 @@ interface HubApiContext {
   closeWatcherFor?: (projectRoot: string) => void;
   stopProjectPreviews?: (projectRoot: string) => void;
   onDisableRemoteTerminal?: (nodeId?: string) => void;
-  handleProjectApi: (req: Request, url: URL, root: string) => Promise<Response | null>;
+  handleProjectApi: (req: Request, url: URL, root: string, reqCtx?: { isLocal?: boolean }) => Promise<Response | null>;
 }
 
 interface CachedProjectSnapshot {
@@ -1012,6 +1021,78 @@ export function createHubApiHandler(context: HubApiContext) {
       }
     }
 
+    if (pathname === "/api/hub/mcp") {
+      if (method !== "GET" && !isLocal) {
+        throw new MangosteenError("forbidden", "仅允许在本机管理全局 MCP Server");
+      }
+      const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
+      if (remoteNodeId && nodeTunnel) {
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+      }
+      if (method === "GET") {
+        const cfg = readGlobalMcpConfig();
+        return jsonResponse({
+          ok: true,
+          servers: cfg.servers.map((s) => sanitizeMcpServer(s, "global")),
+        });
+      }
+      if (method === "POST") {
+        const body = await readBody<McpServerUpsertInput>(req);
+        const created = createGlobalMcpServer(body);
+        broadcastUi({ type: "hub.updated", reason: "mcp.updated", at: Date.now() });
+        return jsonResponse(
+          {
+            ok: true,
+            servers: created.servers.map((s) => sanitizeMcpServer(s, "global")),
+          },
+          201,
+        );
+      }
+      if (method === "PUT") {
+        const body = await readBody<McpServerUpsertInput>(req);
+        const updated = upsertGlobalMcpServer(body);
+        broadcastUi({ type: "hub.updated", reason: "mcp.updated", at: Date.now() });
+        return jsonResponse({
+          ok: true,
+          servers: updated.servers.map((s) => sanitizeMcpServer(s, "global")),
+        });
+      }
+    }
+
+    const hubMcpMatch = /^\/api\/hub\/mcp\/([a-z0-9][a-z0-9_-]{0,47})(?:\/(test))?$/.exec(pathname);
+    if (hubMcpMatch) {
+      if (!isLocal) {
+        throw new MangosteenError("forbidden", "仅允许在本机管理或测试全局 MCP Server");
+      }
+      const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
+      if (remoteNodeId && nodeTunnel) {
+        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
+      }
+      const serverId = hubMcpMatch[1]!;
+      const subAction = hubMcpMatch[2];
+      if (method === "DELETE" && !subAction) {
+        const res = deleteGlobalMcpServer(serverId);
+        if (!res.removed) {
+          throw new MangosteenError("not_found", `未找到全局 MCP Server: ${serverId}`);
+        }
+        broadcastUi({ type: "hub.updated", reason: "mcp.updated", at: Date.now() });
+        return jsonResponse({
+          ok: true,
+          removed: true,
+          servers: res.config.servers.map((s) => sanitizeMcpServer(s, "global")),
+        });
+      }
+      if (method === "POST" && subAction === "test") {
+        const cfg = readGlobalMcpConfig();
+        const target = cfg.servers.find((s) => s.id === serverId);
+        if (!target) {
+          throw new MangosteenError("not_found", `未找到全局 MCP Server: ${serverId}`);
+        }
+        const result = await testMcpServerConfig(target, { scope: "global" });
+        return jsonResponse(result);
+      }
+    }
+
     if (method === "POST" && pathname === "/api/hub/harnesses/refresh") {
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
@@ -1345,7 +1426,7 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     const target = resolveRequestTarget(req, url)!;
-    const handled = await handleProjectApi(req, url, target.root);
+    const handled = await handleProjectApi(req, url, target.root, { isLocal });
     if (handled) return handled;
 
     return jsonResponse({ error: { code: "not_found", message: `未知接口: ${method} ${pathname}` } }, 404);

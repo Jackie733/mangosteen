@@ -376,15 +376,33 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
               },
             });
             try {
-              // 1. Privileged ACP agent mutation fails closed unless isLocal === true
+              // 1. Privileged ACP agent & MCP mutations/tests fail closed unless isLocal === true
               const acpReq = new Request(`http://127.0.0.1:4318/api/hub/acp-agents/${agentId}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ name: "Test", command: "/bin/true", args: [] }),
               });
+              const hubMcpPostReq = new Request(`http://127.0.0.1:4318/api/hub/mcp?node=${nodeId}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: "m1", name: "M1", transport: "stdio", command: "/bin/true" }),
+              });
+              const hubMcpTestReq = new Request(`http://127.0.0.1:4318/api/hub/mcp/m1/test?node=${nodeId}`, {
+                method: "POST",
+              });
               if (reqCtx?.isLocal !== true) {
                 await expect(handler(acpReq, new URL(acpReq.url), reqCtx)).rejects.toMatchObject({ code: "forbidden" });
+                await expect(handler(hubMcpPostReq, new URL(hubMcpPostReq.url), reqCtx)).rejects.toMatchObject({
+                  code: "forbidden",
+                });
+                await expect(handler(hubMcpTestReq, new URL(hubMcpTestReq.url), reqCtx)).rejects.toMatchObject({
+                  code: "forbidden",
+                });
                 expect(proxyCalls.length).toBe(0);
+              } else {
+                const proxied = await handler(hubMcpPostReq, new URL(hubMcpPostReq.url), reqCtx);
+                expect(proxied.status).toBe(200);
+                expect(proxyCalls.at(-1)).toEqual({ nodeId, isLocal: true });
               }
 
               // 2. Disabling remote terminal with isLocal=true triggers revocation callback and propagates isLocal=true

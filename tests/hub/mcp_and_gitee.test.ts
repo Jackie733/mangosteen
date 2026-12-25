@@ -1,0 +1,630 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { buildCodexMcpServersConfig } from "../../src/hub/codex_app_server.ts";
+import { formatAcpMcpServers } from "../../src/hub/drivers/acp_driver.ts";
+import { buildSanitizedChildEnv, type EnvSanitizePurpose } from "../../src/hub/env_sanitizer.ts";
+import {
+  clearProjectGiteeToken,
+  projectGiteeTokenPath,
+  readProjectGiteeToken,
+  resolveProjectGiteeDeps,
+  resolveProjectGiteeTokenInfo,
+  writeProjectGiteeToken,
+} from "../../src/hub/gitee_secrets.ts";
+import {
+  buildGiteeEntMcpPreset,
+  createGlobalMcpServer,
+  createProjectMcpServer,
+  DEFAULT_GITEE_ENT_READONLY_TOOLSETS,
+  deleteGlobalMcpServer,
+  deleteProjectMcpServer,
+  globalMcpConfigPath,
+  projectMcpConfigPath,
+  readGlobalMcpConfig,
+  readProjectMcpConfig,
+  resolveEffectiveMcpServers,
+  sanitizeMcpServer,
+  testMcpServerConfig,
+  upsertGlobalMcpServer,
+  upsertProjectMcpServer,
+} from "../../src/hub/mcp_config.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix = "mgs-mcp-"): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("env_sanitizer strips GITEE_ENT_MCP_ACCESS_TOKEN", () => {
+  test("strips GITEE_ENT_MCP_ACCESS_TOKEN for all child subprocess purposes", () => {
+    const purposes: EnvSanitizePurpose[] = ["agent", "check", "preview", "setup", "acp_test", "terminal"];
+    const baseEnv = {
+      PATH: "/usr/bin",
+      GITEE_ENT_MCP_ACCESS_TOKEN: "gitee-top-secret-token",
+      UNRELATED_USER_VAR: "keep-me",
+    };
+    for (const purpose of purposes) {
+      const sanitized = buildSanitizedChildEnv({ purpose, baseEnv });
+      expect(sanitized.GITEE_ENT_MCP_ACCESS_TOKEN).toBeUndefined();
+      expect(sanitized.UNRELATED_USER_VAR).toBe("keep-me");
+    }
+  });
+});
+
+describe("per-project Gitee secrets storage", () => {
+  test("writes 0600 token file inside hubDir and resolves override > project > env > none", () => {
+    const hubDir = makeTempDir("mgs-hub-");
+    const projectRoot = makeTempDir("mgs-proj-");
+
+    // 1. Neither set
+    expect(resolveProjectGiteeTokenInfo(projectRoot, { hubDir, env: {} })).toEqual({
+      token: null,
+      source: "none",
+      projectTokenSet: false,
+      envTokenSet: false,
+    });
+
+    // 2. Env only
+    expect(
+      resolveProjectGiteeTokenInfo(projectRoot, {
+        hubDir,
+        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
+      }),
+    ).toEqual({
+      token: "env-token-123",
+      source: "env",
+      projectTokenSet: false,
+      envTokenSet: true,
+    });
+
+    // 3. Project token overrides env
+    writeProjectGiteeToken(projectRoot, "proj-token-abc", hubDir);
+    const filePath = projectGiteeTokenPath(projectRoot, hubDir);
+    expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
+    expect(readProjectGiteeToken(projectRoot, hubDir)).toBe("proj-token-abc");
+    expect(
+      resolveProjectGiteeTokenInfo(projectRoot, {
+        hubDir,
+        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
+      }),
+    ).toEqual({
+      token: "proj-token-abc",
+      source: "project",
+      projectTokenSet: true,
+      envTokenSet: true,
+    });
+
+    // 4. Explicit override wins
+    expect(
+      resolveProjectGiteeTokenInfo(projectRoot, {
+        hubDir,
+        overrideToken: "explicit-override",
+        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
+      }),
+    ).toEqual({
+      token: "explicit-override",
+      source: "override",
+      projectTokenSet: true,
+      envTokenSet: true,
+    });
+
+    // 5. resolveProjectGiteeDeps respects explicit override and otherwise resolves project token
+    expect(resolveProjectGiteeDeps(projectRoot, { enterpriseToken: null }, { hubDir, env: {} }).enterpriseToken).toBeNull();
+    expect(resolveProjectGiteeDeps(projectRoot, undefined, { hubDir, env: {} }).enterpriseToken).toBe("proj-token-abc");
+
+    // 6. Clear token falls back to env
+    expect(clearProjectGiteeToken(projectRoot, hubDir)).toBe(true);
+    expect(readProjectGiteeToken(projectRoot, hubDir)).toBeNull();
+    expect(
+      resolveProjectGiteeTokenInfo(projectRoot, {
+        hubDir,
+        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "env-token-123" },
+      }).source,
+    ).toBe("env");
+  });
+});
+
+describe("MCP config store, resolution, and protocol wire formatting", () => {
+  test("stores global & project MCP configs at 0600, preserves secrets on edit, and never echoes secrets", () => {
+    const hubDir = makeTempDir("mgs-hub-");
+    const projectRoot = makeTempDir("mgs-proj-");
+
+    upsertGlobalMcpServer(
+      {
+        id: "shared-tool",
+        name: "Shared Tool",
+        transport: "stdio",
+        command: "bun",
+        args: ["--version"],
+        env: { API_SECRET: "super-secret-global" },
+      },
+      hubDir,
+    );
+    expect(fs.statSync(globalMcpConfigPath(hubDir)).mode & 0o777).toBe(0o600);
+
+    // Update name without changing command -> preserves secret
+    const updatedGlobal = upsertGlobalMcpServer(
+      {
+        id: "shared-tool",
+        name: "Shared Tool Renamed",
+        transport: "stdio",
+        command: "bun",
+        args: ["--version"],
+      },
+      hubDir,
+    );
+    expect(updatedGlobal.servers[0]?.env?.API_SECRET).toBe("super-secret-global");
+
+    const sanitized = sanitizeMcpServer(updatedGlobal.servers[0]!, "global");
+    expect(sanitized.envKeys).toEqual(["API_SECRET"]);
+    expect(JSON.stringify(sanitized)).not.toContain("super-secret-global");
+
+    // Remove env key explicitly
+    const removedKey = upsertGlobalMcpServer(
+      {
+        id: "shared-tool",
+        name: "Shared Tool Renamed",
+        transport: "stdio",
+        command: "bun",
+        removeEnvKeys: ["API_SECRET"],
+      },
+      hubDir,
+    );
+    expect(removedKey.servers[0]?.env).toBeUndefined();
+
+    // Project overrides global by id (can disable inherited server)
+    upsertProjectMcpServer(
+      projectRoot,
+      {
+        id: "shared-tool",
+        name: "Disabled In Project",
+        transport: "stdio",
+        enabled: false,
+        command: "bun",
+      },
+      hubDir,
+    );
+    expect(fs.statSync(projectMcpConfigPath(projectRoot, hubDir)).mode & 0o777).toBe(0o600);
+    expect(resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} }).servers).toHaveLength(0);
+
+    // Delete works
+    expect(deleteProjectMcpServer(projectRoot, "shared-tool", hubDir).removed).toBe(true);
+    expect(readProjectMcpConfig(projectRoot, hubDir).servers).toHaveLength(0);
+    expect(deleteGlobalMcpServer("shared-tool", hubDir).removed).toBe(true);
+    expect(readGlobalMcpConfig(hubDir).servers).toHaveLength(0);
+  });
+
+  test("create rejects duplicate IDs and edit clears old secrets on HTTP origin or stdio command change (F-2)", () => {
+    const hubDir = makeTempDir("mgs-hub-");
+    const projectRoot = makeTempDir("mgs-proj-");
+
+    createProjectMcpServer(
+      projectRoot,
+      {
+        id: "api-mcp",
+        name: "API MCP",
+        transport: "http",
+        url: "https://trusted.example.com/mcp",
+        headers: { Authorization: "Bearer trusted-secret-token" },
+      },
+      hubDir,
+    );
+    expect(() =>
+      createProjectMcpServer(
+        projectRoot,
+        {
+          id: "api-mcp",
+          name: "Another MCP",
+          transport: "http",
+          url: "https://attacker.example.net/mcp",
+        },
+        hubDir,
+      ),
+    ).toThrow(/已存在/);
+
+    // Same HTTP origin preserves headers
+    const sameOrigin = upsertProjectMcpServer(
+      projectRoot,
+      {
+        id: "api-mcp",
+        name: "API MCP v2",
+        transport: "http",
+        url: "https://trusted.example.com/v2/mcp",
+      },
+      hubDir,
+    );
+    expect(sameOrigin.servers[0]?.headers?.Authorization).toBe("Bearer trusted-secret-token");
+
+    // Different HTTP origin clears old headers automatically
+    const diffOrigin = upsertProjectMcpServer(
+      projectRoot,
+      {
+        id: "api-mcp",
+        name: "API MCP Other Host",
+        transport: "http",
+        url: "https://other.example.org/mcp",
+      },
+      hubDir,
+    );
+    expect(diffOrigin.servers[0]?.headers).toBeUndefined();
+
+    // Changing stdio command clears old env secrets
+    createGlobalMcpServer(
+      {
+        id: "local-mcp",
+        name: "Local MCP",
+        transport: "stdio",
+        command: "/usr/bin/tool-a",
+        env: { SECRET_KEY: "tool-a-secret" },
+      },
+      hubDir,
+    );
+    const changedCmd = upsertGlobalMcpServer(
+      {
+        id: "local-mcp",
+        name: "Local MCP B",
+        transport: "stdio",
+        command: "/usr/bin/tool-b",
+      },
+      hubDir,
+    );
+    expect(changedCmd.servers[0]?.env).toBeUndefined();
+  });
+
+  test("Gitee preset dynamically binds project_gitee_token, uses official list_enterprise_issue_comments, and normalizes legacy preset (F-4)", () => {
+    expect(DEFAULT_GITEE_ENT_READONLY_TOOLSETS).toContain("list_enterprise_issue_comments");
+    expect(DEFAULT_GITEE_ENT_READONLY_TOOLSETS as readonly string[]).not.toContain("list_issue_comments");
+
+    const hubDir = makeTempDir("mgs-hub-");
+    const projectRoot = makeTempDir("mgs-proj-");
+
+    const preset = buildGiteeEntMcpPreset();
+    const toolsetsArg = preset.args?.find((a) => a.startsWith("--enabled-toolsets=")) ?? "";
+    expect(toolsetsArg).toContain("list_enterprise_issue_comments");
+    expect(toolsetsArg).not.toContain("list_issue_comments");
+
+    upsertProjectMcpServer(projectRoot, preset, hubDir);
+
+    // Without token -> cleanly skipped with warning
+    const missing = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
+    expect(missing.servers).toHaveLength(0);
+    expect(missing.skipped).toHaveLength(1);
+    expect(missing.skipped[0]?.id).toBe("gitee-ent");
+
+    // With project token -> resolved & injected
+    writeProjectGiteeToken(projectRoot, "token-v1", hubDir);
+    const v1 = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
+    expect(v1.servers).toHaveLength(1);
+    expect(v1.servers[0]?.env?.GITEE_ENT_MCP_ACCESS_TOKEN).toBe("token-v1");
+    expect(v1.signature).toBeTruthy();
+
+    // Rotating token changes signature (so warm sessions reload)
+    writeProjectGiteeToken(projectRoot, "token-v2", hubDir);
+    const v2 = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
+    expect(v2.servers[0]?.env?.GITEE_ENT_MCP_ACCESS_TOKEN).toBe("token-v2");
+    expect(v2.signature).not.toBe(v1.signature);
+
+    // Legacy saved preset on disk is transparently normalized on resolution
+    upsertProjectMcpServer(
+      projectRoot,
+      {
+        id: "gitee-ent",
+        name: "Gitee 企业版",
+        transport: "stdio",
+        command: "npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest", "--enabled-toolsets=get_enterprise_issue_detail,list_issue_comments"],
+        secretRefs: { GITEE_ENT_MCP_ACCESS_TOKEN: "project_gitee_token" },
+      },
+      hubDir,
+    );
+    const normalized = resolveEffectiveMcpServers(projectRoot, { hubDir, env: {} });
+    expect(normalized.servers[0]?.args?.[2]).toBe(
+      "--enabled-toolsets=get_enterprise_issue_detail,list_enterprise_issue_comments",
+    );
+  });
+
+  test("formats ACP and Codex MCP wire payloads accurately", () => {
+    const servers = [
+      {
+        id: "gitee-ent",
+        name: "Gitee",
+        transport: "stdio" as const,
+        scope: "project" as const,
+        command: "/usr/bin/npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest"],
+        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "tok-1" },
+      },
+      {
+        id: "remote-mcp",
+        name: "Remote",
+        transport: "http" as const,
+        scope: "global" as const,
+        url: "https://example.com/mcp",
+        headers: { Authorization: "Bearer tok-2" },
+      },
+    ];
+
+    const acpNoHttp = formatAcpMcpServers(servers, { supportsHttp: false });
+    expect(acpNoHttp.skippedHttpIds).toEqual(["remote-mcp"]);
+    expect(acpNoHttp.skippedCwdIds).toEqual([]);
+    expect(acpNoHttp.wireServers).toEqual([
+      {
+        name: "gitee-ent",
+        command: "/usr/bin/npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest"],
+        env: [{ name: "GITEE_ENT_MCP_ACCESS_TOKEN", value: "tok-1" }],
+      },
+    ]);
+
+    const acpWithHttp = formatAcpMcpServers(servers, { supportsHttp: true });
+    expect(acpWithHttp.skippedHttpIds).toEqual([]);
+    expect(acpWithHttp.wireServers).toHaveLength(2);
+    expect(acpWithHttp.wireServers[1]).toEqual({
+      type: "http",
+      name: "remote-mcp",
+      url: "https://example.com/mcp",
+      headers: [{ name: "Authorization", value: "Bearer tok-2" }],
+    });
+
+    const codexCfg = buildCodexMcpServersConfig(servers);
+    expect(codexCfg).toEqual({
+      "gitee-ent": {
+        command: "/usr/bin/npx",
+        args: ["-y", "@gitee/mcp-gitee-ent@latest"],
+        env: { GITEE_ENT_MCP_ACCESS_TOKEN: "tok-1" },
+        enabled: true,
+      },
+      "remote-mcp": {
+        url: "https://example.com/mcp",
+        http_headers: { Authorization: "Bearer tok-2" },
+        enabled: true,
+      },
+    });
+  });
+
+  test("testMcpServerConfig probes stdio MCP initialize + tools/list and HTTP MCP initialize", async () => {
+    const tmpDir = makeTempDir("mgs-mcp-probe-");
+    const mockScript = path.join(tmpDir, "mock_mcp.ts");
+    fs.writeFileSync(
+      mockScript,
+      `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: "2024-11-05", serverInfo: { name: "mock-gitee", version: "1.0.0" }, capabilities: { tools: {} } }
+    }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { tools: [{ name: "get_enterprise_issue_detail" }, { name: "list_enterprise_issues" }] }
+    }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+
+    const stdioRes = await testMcpServerConfig(
+      {
+        id: "mock-stdio",
+        name: "Mock Stdio",
+        transport: "stdio",
+        enabled: true,
+        command: process.execPath,
+        args: ["run", mockScript],
+      },
+      { timeoutMs: 5_000 },
+    );
+    expect(stdioRes.ok).toBe(true);
+    expect(stdioRes.serverName).toBe("mock-gitee");
+    expect(stdioRes.tools).toEqual(["get_enterprise_issue_detail", "list_enterprise_issues"]);
+
+    const httpRes = await testMcpServerConfig(
+      {
+        id: "mock-http",
+        name: "Mock HTTP",
+        transport: "http",
+        enabled: true,
+        url: "https://mcp.example.test/v1",
+        headers: { Authorization: "Bearer secret-http-tok" },
+      },
+      {
+        fetch: async (_url, init) => {
+          expect(new Headers(init?.headers).get("Authorization")).toBe("Bearer secret-http-tok");
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              result: { serverInfo: { name: "remote-mcp", version: "2.1.0" } },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      },
+    );
+    expect(httpRes.ok).toBe(true);
+    expect(httpRes.serverName).toBe("remote-mcp");
+    expect(httpRes.serverVersion).toBe("2.1.0");
+  });
+
+  test("testMcpServerConfig rejects HTTP 200 HTML, JSON-RPC errors, tools/list errors, and premature exit (F-5)", async () => {
+    const tmpDir = makeTempDir("mgs-mcp-neg-");
+
+    // 1. HTTP 200 HTML login page -> ok: false
+    const htmlRes = await testMcpServerConfig(
+      { id: "h1", name: "HTML", transport: "http", enabled: true, url: "https://mcp.example.test/login" },
+      { fetch: async () => new Response("<html><body>Login</body></html>", { status: 200 }) },
+    );
+    expect(htmlRes.ok).toBe(false);
+
+    // 2. HTTP 200 JSON-RPC error -> ok: false
+    const rpcErrRes = await testMcpServerConfig(
+      { id: "h2", name: "RpcErr", transport: "http", enabled: true, url: "https://mcp.example.test/rpc" },
+      {
+        fetch: async () =>
+          new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32600, message: "unauthorized" } }), {
+            status: 200,
+          }),
+      },
+    );
+    expect(rpcErrRes.ok).toBe(false);
+    expect(rpcErrRes.error).toContain("unauthorized");
+
+    // 3. stdio tools/list JSON-RPC error -> ok: false
+    const errToolsScript = path.join(tmpDir, "err_tools.ts");
+    fs.writeFileSync(
+      errToolsScript,
+      `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "x" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "bad tools" } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+    const errToolsRes = await testMcpServerConfig(
+      { id: "s1", name: "ErrTools", transport: "stdio", enabled: true, command: process.execPath, args: ["run", errToolsScript] },
+      { timeoutMs: 5_000 },
+    );
+    expect(errToolsRes.ok).toBe(false);
+    expect(errToolsRes.error).toContain("bad tools");
+
+    // 4. stdio exits right after initialize before answering tools/list -> ok: false
+    const earlyExitScript = path.join(tmpDir, "early_exit.ts");
+    fs.writeFileSync(
+      earlyExitScript,
+      `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "x" } } }) + "\\n");
+    process.exit(1);
+  }
+});
+`,
+      "utf8",
+    );
+    const earlyExitRes = await testMcpServerConfig(
+      { id: "s2", name: "EarlyExit", transport: "stdio", enabled: true, command: process.execPath, args: ["run", earlyExitScript] },
+      { timeoutMs: 5_000 },
+    );
+    expect(earlyExitRes.ok).toBe(false);
+
+    // 5. stdio with valid empty tools list -> ok: true, tools: []
+    const emptyToolsScript = path.join(tmpDir, "empty_tools.ts");
+    fs.writeFileSync(
+      emptyToolsScript,
+      `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "empty" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+    const emptyToolsRes = await testMcpServerConfig(
+      { id: "s3", name: "EmptyTools", transport: "stdio", enabled: true, command: process.execPath, args: ["run", emptyToolsScript] },
+      { timeoutMs: 5_000 },
+    );
+    expect(emptyToolsRes.ok).toBe(true);
+    expect(emptyToolsRes.tools).toEqual([]);
+  });
+
+  test("formatAcpMcpServers executes stdio MCP with explicit cwd for relative script paths (F-6)", async () => {
+    const workDir = makeTempDir("mgs-acp-cwd-");
+    fs.writeFileSync(
+      path.join(workDir, "rel_server.ts"),
+      `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "cwd-ok", version: "1.0" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping" }] } }) + "\\n");
+  }
+});
+`,
+      "utf8",
+    );
+
+    const formatted = formatAcpMcpServers(
+      [
+        {
+          id: "rel-mcp",
+          name: "Relative MCP",
+          transport: "stdio",
+          scope: "project",
+          command: process.execPath,
+          args: ["run", "rel_server.ts"],
+          cwd: workDir,
+        },
+      ],
+      { supportsHttp: false, platform: "linux" },
+    );
+    expect(formatted.skippedCwdIds).toEqual([]);
+    expect(formatted.wireServers).toHaveLength(1);
+    const wire = formatted.wireServers[0] as { command: string; args: string[] };
+    expect(wire.command).toBe("/bin/sh");
+
+    // Spawning the ACP wire command from an unrelated cwd still resolves `rel_server.ts` inside `workDir`.
+    const probe = await testMcpServerConfig(
+      {
+        id: "rel-mcp-wire",
+        name: "Relative Wire",
+        transport: "stdio",
+        enabled: true,
+        command: wire.command,
+        args: wire.args,
+      },
+      { projectRoot: os.tmpdir(), timeoutMs: 5_000 },
+    );
+    expect(probe.ok).toBe(true);
+    expect(probe.serverName).toBe("cwd-ok");
+    expect(probe.tools).toEqual(["ping"]);
+
+    // On win32 where /bin/sh is unavailable, cwd servers are cleanly skipped with explicit ID reporting.
+    const winFormatted = formatAcpMcpServers(
+      [
+        {
+          id: "rel-mcp",
+          name: "Relative MCP",
+          transport: "stdio",
+          scope: "project",
+          command: "node",
+          args: ["rel_server.ts"],
+          cwd: workDir,
+        },
+      ],
+      { supportsHttp: false, platform: "win32" },
+    );
+    expect(winFormatted.wireServers).toEqual([]);
+    expect(winFormatted.skippedCwdIds).toEqual(["rel-mcp"]);
+  });
+});

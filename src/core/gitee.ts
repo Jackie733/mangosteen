@@ -1,5 +1,7 @@
 import { MangosteenError } from "./errors.ts";
-import type { RemotePrLink } from "./types.ts";
+import { canonicalRoot } from "./fs.ts";
+import { getGitRemoteUrl, resolveDefaultBaseBranch } from "./git.ts";
+import type { ProjectGiteeConfig, RemotePrLink } from "./types.ts";
 import {
   sanitizeOutput,
   validateGitBranchName,
@@ -18,8 +20,35 @@ export interface GiteeApiDeps {
   fetch?: GiteeFetchFn;
   getRemoteUrl?: (root: string) => Promise<string | null>;
   resolveDefaultBaseBranch?: (root: string) => Promise<string | null>;
-  /** Explicit override for tests; `null` disables enterprise access even when the env token exists. */
+  /** Explicit override for tests or project-scoped Hub secrets; `null` disables enterprise access even when the env token exists. */
   enterpriseToken?: string | null;
+}
+
+export type GiteeStatusReasonCode =
+  | "token_missing"
+  | "auth_invalid_response"
+  | "auth_failed"
+  | "network_failed"
+  | "enterprise_not_accessible"
+  | "repo_missing"
+  | "repo_not_accessible";
+
+export interface GiteeEnvironmentStatus {
+  tokenConfigured: boolean;
+  authenticated: boolean;
+  account: string | null;
+  accountName: string | null;
+  repo: string | null;
+  detectedRepo: string | null;
+  repoAccessible: boolean | null;
+  enterprise: string | null;
+  detectedEnterprise: string | null;
+  defaultBaseBranch: string | null;
+  ready: boolean;
+  reason: string | null;
+  reasonCode: GiteeStatusReasonCode | null;
+  reasonDetail: string | null;
+  httpStatus: number | null;
 }
 
 /** Extracts canonical "owner/repo" from SSH or HTTPS Gitee remote URLs, or null if non-Gitee. */
@@ -381,4 +410,154 @@ export async function viewGiteePr(
     });
   }
   return mapPr(match, repo);
+}
+
+interface RawUser {
+  id?: number;
+  login?: string;
+  name?: string;
+}
+
+function resolveEnterpriseTokenOrNull(deps?: GiteeApiDeps): string | null {
+  const raw = deps?.enterpriseToken !== undefined ? deps.enterpriseToken : process.env.GITEE_ENT_MCP_ACCESS_TOKEN;
+  return raw?.trim() || null;
+}
+
+/**
+ * Inspects Gitee repository detection and verifies enterprise token + enterprise + repo accessibility.
+ * Never returns the raw token; all upstream error details are redacted.
+ */
+export async function inspectGiteeEnvironment(
+  root: string,
+  config?: ProjectGiteeConfig | null,
+  deps?: GiteeApiDeps,
+): Promise<GiteeEnvironmentStatus> {
+  const base = canonicalRoot(root);
+  const remoteUrl = deps?.getRemoteUrl ? await deps.getRemoteUrl(base) : await getGitRemoteUrl(base);
+  const detectedRepo = parseGiteeRepoFromRemoteUrl(remoteUrl);
+  const detectedEnterprise = extractGiteeOwner(detectedRepo);
+
+  const repo = config?.repo?.trim() ? validateGiteeRepoSlug(config.repo) : detectedRepo;
+  const enterprise = config?.enterprise?.trim()
+    ? validateGiteeEnterpriseSlug(config.enterprise)
+    : extractGiteeOwner(repo);
+
+  const detectedBase = deps?.resolveDefaultBaseBranch
+    ? await deps.resolveDefaultBaseBranch(base)
+    : await resolveDefaultBaseBranch(base);
+  const defaultBaseBranch = config?.defaultBaseBranch?.trim() || detectedBase || "master";
+
+  const token = resolveEnterpriseTokenOrNull(deps);
+  if (!token) {
+    return {
+      tokenConfigured: false,
+      authenticated: false,
+      account: null,
+      accountName: null,
+      repo,
+      detectedRepo,
+      repoAccessible: null,
+      enterprise,
+      detectedEnterprise,
+      defaultBaseBranch,
+      ready: false,
+      reason: "尚未配置 Gitee 企业访问令牌（可在项目设置中录入独立令牌，或在 Hub 环境中设置 GITEE_ENT_MCP_ACCESS_TOKEN）",
+      reasonCode: "token_missing",
+      reasonDetail: null,
+      httpStatus: null,
+    };
+  }
+
+  let authenticated = false;
+  let account: string | null = null;
+  let accountName: string | null = null;
+  let repoAccessible: boolean | null = null;
+  let reason: string | null = null;
+  let reasonCode: GiteeStatusReasonCode | null = null;
+  let reasonDetail: string | null = null;
+  let httpStatus: number | null = null;
+
+  const transport = createTransport(token, deps);
+
+  try {
+    const user = await transport.request<RawUser>("/users");
+    if (user && typeof user.login === "string" && user.login.trim()) {
+      authenticated = true;
+      account = sanitizeOutput(user.login.trim(), 160).text;
+      accountName =
+        typeof user.name === "string" && user.name.trim()
+          ? sanitizeOutput(user.name.trim(), 160).text
+          : account;
+    } else {
+      reason = "Gitee 企业访问令牌验证未返回有效账号信息";
+      reasonCode = "auth_invalid_response";
+    }
+  } catch (err) {
+    if (err instanceof MangosteenError && err.details?.upstreamErrorCode === "gitee_enterprise_http_error") {
+      reasonCode = "auth_failed";
+      const status = err.details.upstreamStatus ?? err.details.httpStatus;
+      httpStatus = typeof status === "number" ? status : null;
+      reasonDetail = typeof err.details.upstreamDetail === "string" ? err.details.upstreamDetail : null;
+      reason = err.message;
+    } else if (err instanceof MangosteenError && err.details?.upstreamErrorCode === "gitee_enterprise_network_error") {
+      reasonCode = "network_failed";
+      reasonDetail = typeof err.details.upstreamDetail === "string" ? err.details.upstreamDetail : null;
+      reason = err.message;
+    } else {
+      reasonCode = "auth_failed";
+      reasonDetail = err instanceof Error ? err.message : null;
+      reason = reasonDetail ?? "Gitee 企业访问令牌无效或已过期";
+    }
+  }
+
+  if (authenticated) {
+    if (!enterprise) {
+      reason = "尚未配置 Gitee 企业空间标识（请填写企业空间或 Gitee 仓库 owner/repo）";
+      reasonCode = "repo_missing";
+    } else {
+      try {
+        const resolvedEnt = await transport.resolveEnterprise(enterprise);
+        if (!repo) {
+          reason = "尚未配置 Gitee 仓库（未检测到 gitee.com origin 远端，请在项目设置中填写 owner/repo）";
+          reasonCode = "repo_missing";
+        } else {
+          try {
+            await transport.projectId(resolvedEnt, repo);
+            repoAccessible = true;
+          } catch (repoErr) {
+            repoAccessible = false;
+            reasonCode = "repo_not_accessible";
+            reason = repoErr instanceof Error ? repoErr.message : `企业访问令牌无法访问仓库 ${repo}`;
+            if (repoErr instanceof MangosteenError && typeof repoErr.details?.upstreamStatus === "number") {
+              httpStatus = repoErr.details.upstreamStatus;
+            }
+          }
+        }
+      } catch (entErr) {
+        reasonCode = "enterprise_not_accessible";
+        reason = entErr instanceof Error ? entErr.message : `企业访问令牌无法访问企业空间 ${enterprise}`;
+        if (entErr instanceof MangosteenError && typeof entErr.details?.upstreamStatus === "number") {
+          httpStatus = entErr.details.upstreamStatus;
+        }
+      }
+    }
+  }
+
+  return {
+    tokenConfigured: true,
+    authenticated,
+    account,
+    accountName,
+    repo,
+    detectedRepo,
+    repoAccessible,
+    enterprise,
+    detectedEnterprise,
+    defaultBaseBranch,
+    ready: authenticated && Boolean(enterprise) && Boolean(repo) && repoAccessible === true,
+    reason,
+    reasonCode,
+    reasonDetail,
+    httpStatus,
+  };
 }

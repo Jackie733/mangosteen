@@ -84,6 +84,7 @@ import {
 import { HarnessCatalog } from "./harness_catalog.ts";
 import { matchNativeHarnessSlashCommand } from "./harness_slash_commands.ts";
 import { isHarnessDisabled } from "./model_visibility.ts";
+import { resolveEffectiveMcpServers } from "./mcp_config.ts";
 import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
@@ -1092,6 +1093,12 @@ export class HubExecutor {
       : undefined;
 
     const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
+    const effectiveMcp = isConversationalAction
+      ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
+      : { servers: [], skipped: [], signature: "" };
+    const mcpSkippedWarnings = effectiveMcp.skipped.map(
+      (item) => `MCP「${item.name}」(${item.id}) 未启用：${item.reason}`,
+    );
 
     const launched = await this.supervisor.launchRun({
       base,
@@ -1113,6 +1120,9 @@ export class HubExecutor {
       inputAttachments,
       fallbackInputAttachments,
       extraDirs,
+      ...(effectiveMcp.servers.length > 0 ? { mcpServers: effectiveMcp.servers } : {}),
+      ...(effectiveMcp.signature ? { mcpSignature: effectiveMcp.signature } : {}),
+      ...(mcpSkippedWarnings.length > 0 ? { mcpSkippedWarnings } : {}),
       canResume,
       existingCursor,
       handoffMode,
