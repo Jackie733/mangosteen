@@ -2,7 +2,9 @@ import { parseRecommendedLabel } from "../../core/elicitation.ts";
 import {
   isBriefPreToolCommentary,
   isUserInteractionTool,
+  matchRenderedProsePrefix,
   partitionTraceAssistantMessages,
+  stripRenderedProsePrefix,
 } from "../../core/reply_segments.ts";
 import type { RunToolCategory, RunTraceEvent } from "../../core/types.ts";
 
@@ -696,33 +698,4 @@ export function resolveTrailingLiveText(
   return baseParts.join("\n\n").trim();
 }
 
-/**
- * Strip leading paragraphs from a persisted `msg.text` that were already rendered inline
- * as chronological prose blocks inside an expanded timeline, avoiding duplicate display
- * while keeping full `msg.text` intact whenever the timeline is collapsed.
- */
-export function stripRenderedProsePrefix(
-  fullText: string,
-  renderedProseTexts: readonly string[],
-): string {
-  let remaining = fullText.trim();
-  if (!remaining || renderedProseTexts.length === 0) return remaining;
-
-  for (const seg of renderedProseTexts) {
-    const cleanSeg = seg.trim();
-    if (!cleanSeg) continue;
-    if (remaining === cleanSeg) {
-      remaining = "";
-      break;
-    }
-    if (remaining.startsWith(cleanSeg)) {
-      const after = remaining.slice(cleanSeg.length);
-      if (after.startsWith("\n") || after.trim() === "") {
-        remaining = after.trimStart();
-      }
-    }
-  }
-  return remaining;
-}
-
-export { isBriefPreToolCommentary };
+export { isBriefPreToolCommentary, matchRenderedProsePrefix, stripRenderedProsePrefix };

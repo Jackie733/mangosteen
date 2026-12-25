@@ -730,6 +730,7 @@ export async function appendTaskMessage(
       ...(input.slashCommand ? { slashCommand: input.slashCommand } : {}),
       ...(input.skillName ? { skillName: input.skillName } : {}),
       ...(input.stepsSummary ? { stepsSummary: input.stepsSummary } : {}),
+      ...(input.blocks && input.blocks.length > 0 ? { blocks: input.blocks } : {}),
       ...(input.checkpoint ? { checkpoint: input.checkpoint } : {}),
       ...(input.reviewReport ? { reviewReport: input.reviewReport } : {}),
       ...(input.checksSnapshot ? { checksSnapshot: input.checksSnapshot } : {}),

@@ -57,7 +57,9 @@ export {
 export {
   validateAttachmentMeta,
   validateReviewReport,
+  MAX_MESSAGE_BLOCKS,
   validateTaskChecksSnapshot,
+  validateMessageBlocks,
   validateTaskMessage,
   validateQueuedTurn,
   validateTaskPromotionRecord,

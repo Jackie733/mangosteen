@@ -721,4 +721,305 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
       await browser.close();
     }
   }, 45_000);
+
+  runTest("keeps substantial mid-turn prose and completed question anchored in chronological blocks across expand/collapse and page reload", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, {
+      name: "SegmentedBlocksDemo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+
+    const gates: {
+      releaseFinalAnswer?: () => void;
+    } = {};
+
+    const midPara1 = "你说得对，多项目同时加载时骨架占位块会造成明显跳动。";
+    const midPara2 = "后端 /api/hub/state 已经查过 openCount，我们可以直接预填充缓存。你更倾向哪种方案？";
+    const midProse = `${midPara1}\n\n${midPara2}`;
+    const finalReply = "已完成优化，刷新侧边栏不再出现高度跳动。";
+
+    const mockDriver: HarnessRunDriver = {
+      id: "acp",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-acp", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          // Stage 1: exploration + brief commentary
+          options.onTraceEvent({ type: "thinking", turnIndex: 1, text: "先检查 Sidebar 渲染", durationMs: 1800 });
+          options.onTraceEvent({ type: "assistant.message", turnIndex: 1, text: "我先查一下缓存实现。" });
+          options.onTraceEvent({
+            type: "tool.start",
+            turnIndex: 1,
+            callId: "r1",
+            toolName: "read_file",
+            category: "read",
+            summary: "读取 shared.ts",
+          });
+          options.onTraceEvent({
+            type: "tool.end",
+            turnIndex: 1,
+            callId: "r1",
+            toolName: "read_file",
+            category: "read",
+            summary: "读取 shared.ts",
+            durationMs: 90,
+          });
+
+          // Substantial mid-turn prose (multi-paragraph + precedes ask_question)
+          options.onDelta("text", midProse);
+          options.onTraceEvent({ type: "assistant.message", turnIndex: 1, text: midProse });
+
+          // Answered question step (include structured inputText so expanding reveals full question options)
+          options.onTraceEvent({
+            type: "tool.start",
+            turnIndex: 1,
+            callId: "q1",
+            toolName: "ask_question",
+            category: "other",
+            summary: "你希望如何优化加载展示？",
+            inputText: JSON.stringify({
+              questions: [
+                {
+                  header: "加载方式",
+                  question: "你希望如何优化加载展示？",
+                  options: [
+                    "(Recommended) 方案 A：后端预填充缓存",
+                    "方案 B：保留延迟骨架屏",
+                  ],
+                },
+              ],
+            }),
+          });
+          options.onTraceEvent({
+            type: "tool.end",
+            turnIndex: 1,
+            callId: "q1",
+            toolName: "ask_question",
+            category: "other",
+            summary: "你希望如何优化加载展示？",
+            output: "方案 A：后端预填充缓存",
+            durationMs: 2400,
+          });
+
+          // Stage 2: post-question coding steps + live thinking
+          options.onTraceEvent({
+            type: "tool.start",
+            turnIndex: 1,
+            callId: "w1",
+            toolName: "edit_file",
+            category: "write",
+            summary: "编辑 src/web/queries.ts",
+            filesTouched: ["src/web/queries.ts"],
+          });
+          options.onTraceEvent({
+            type: "tool.end",
+            turnIndex: 1,
+            callId: "w1",
+            toolName: "edit_file",
+            category: "write",
+            summary: "编辑 src/web/queries.ts",
+            filesTouched: ["src/web/queries.ts"],
+            durationMs: 70,
+          });
+          options.onDelta("thinking", "Pre-seeded cache values bypass initial network requests");
+
+          await new Promise<void>((resolve) => {
+            gates.releaseFinalAnswer = resolve;
+          });
+
+          options.onDelta("text", finalReply);
+          options.onTraceEvent({ type: "assistant.message", turnIndex: 1, text: finalReply });
+          options.onReplyText(`${midProse}\n\n${finalReply}`);
+          return { exitCode: 0, sessionId: "sess-seg-1", reusable: true };
+        })();
+        return {
+          driverId: "acp",
+          capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: false, mode: "cancel_and_continue" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 900 });
+      page.on("pageerror", (err) => {
+        pageErrors.push(err instanceof Error ? err.message : String(err));
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="composer-input"]');
+      await page.type('[data-testid="composer-input"]', "优化侧边栏多项目加载跳动");
+      await page.click('[data-testid="composer-send-btn"]');
+
+      // 1. Live collapsed state: Stage 1 steps -> midProse (outside any step container!) -> Question card -> Stage 2 live steps
+      await page.waitForSelector('[data-testid="live-execution-steps-segment-0"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="execution-question-q1"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="live-execution-steps"]', { timeout: 10_000 });
+
+      const liveCollapsedLayout = await page.evaluate((p1) => {
+        const live = document.querySelector('[data-testid="live-run-stream"]');
+        if (!live) return null;
+        const seg0 = live.querySelector('[data-testid="live-execution-steps-segment-0"]');
+        const proseBlock = live.querySelector('[data-testid^="msg-prose-block-"]');
+        const qCard = live.querySelector('[data-testid="execution-question-q1"]');
+        const seg1 = live.querySelector('[data-testid="live-execution-steps"]');
+        if (!seg0 || !proseBlock || !qCard || !seg1) return null;
+        return {
+          seg0Bottom: Math.round(seg0.getBoundingClientRect().bottom),
+          proseTop: Math.round(proseBlock.getBoundingClientRect().top),
+          proseBottom: Math.round(proseBlock.getBoundingClientRect().bottom),
+          proseInsideCollapsible: Boolean(proseBlock.closest('[data-slot="collapsible-panel"]')),
+          proseText: proseBlock.textContent ?? "",
+          qTop: Math.round(qCard.getBoundingClientRect().top),
+          qBottom: Math.round(qCard.getBoundingClientRect().bottom),
+          qText: qCard.textContent ?? "",
+          seg1Top: Math.round(seg1.getBoundingClientRect().top),
+          hasFalseCursorOnMidProse: Boolean(proseBlock.querySelector(".console-stream-cursor")),
+          duplicateCount: Array.from(live.querySelectorAll("p")).filter((el) => (el.textContent ?? "").includes(p1)).length,
+        };
+      }, midPara1);
+
+      expect(liveCollapsedLayout).not.toBeNull();
+      expect(liveCollapsedLayout!.proseInsideCollapsible).toBe(false);
+      expect(liveCollapsedLayout!.hasFalseCursorOnMidProse).toBe(false);
+      expect(liveCollapsedLayout!.duplicateCount).toBe(1);
+      expect(liveCollapsedLayout!.proseText).toContain(midPara1);
+      expect(liveCollapsedLayout!.qText).toContain("方案 A：后端预填充缓存");
+      expect(liveCollapsedLayout!.seg0Bottom).toBeLessThanOrEqual(liveCollapsedLayout!.proseTop + 2);
+      expect(liveCollapsedLayout!.proseBottom).toBeLessThanOrEqual(liveCollapsedLayout!.qTop + 2);
+      expect(liveCollapsedLayout!.qBottom).toBeLessThanOrEqual(liveCollapsedLayout!.seg1Top + 2);
+
+      // 2. Expanding & collapsing Stage 2 live steps MUST NOT move midProse or pull it inside the steps panel
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
+      const proseTopExpanded = await page.$eval(
+        '[data-testid="live-run-stream"] [data-testid^="msg-prose-block-"]',
+        (el) => Math.round(el.getBoundingClientRect().top),
+      );
+      expect(Math.abs(proseTopExpanded - liveCollapsedLayout!.proseTop)).toBeLessThanOrEqual(4);
+
+      await page.click('[data-testid="live-execution-steps-trigger"]');
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="live-execution-steps-trigger"]')?.getAttribute("aria-expanded") === "false",
+      );
+      const proseTopReCollapsed = await page.$eval(
+        '[data-testid="live-run-stream"] [data-testid^="msg-prose-block-"]',
+        (el) => Math.round(el.getBoundingClientRect().top),
+      );
+      expect(Math.abs(proseTopReCollapsed - liveCollapsedLayout!.proseTop)).toBeLessThanOrEqual(4);
+
+      // 3. Complete turn, reload page (cold load with persisted msg.blocks before fetching trace JSONL!)
+      gates.releaseFinalAnswer?.();
+      await page.waitForFunction(
+        (expected) =>
+          (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes(expected) &&
+          !document.querySelector('[data-testid="live-run-stream"]'),
+        { timeout: 10_000 },
+        finalReply,
+      );
+
+      await page.reload({ waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="message-execution-steps"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="message-execution-steps-segment-1"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="execution-question-q1"]', { timeout: 10_000 });
+
+      const coldReloadOrder = await page.evaluate(
+        ({ p1, fin }) => {
+          const msg = document.querySelector('[data-testid^="msg-assistant-"]');
+          if (!msg) return null;
+          const seg0 = msg.querySelector('[data-testid="message-execution-steps"]');
+          const qCard = msg.querySelector('[data-testid="execution-question-q1"]');
+          const seg1 = msg.querySelector('[data-testid="message-execution-steps-segment-1"]');
+          const paragraphs = Array.from(msg.querySelectorAll("p"));
+          const midEl = paragraphs.find((p) => (p.textContent ?? "").includes(p1));
+          const finEl = paragraphs.find((p) => (p.textContent ?? "").includes(fin));
+          if (!seg0 || !midEl || !qCard || !seg1 || !finEl) return null;
+          return {
+            seg0Top: seg0.getBoundingClientRect().top,
+            midTop: midEl.getBoundingClientRect().top,
+            qTop: qCard.getBoundingClientRect().top,
+            seg1Top: seg1.getBoundingClientRect().top,
+            finTop: finEl.getBoundingClientRect().top,
+            seg0Expanded: seg0.querySelector('[data-testid="message-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
+            seg1Expanded: seg1.querySelector('[data-testid="message-execution-steps-segment-trigger-1"]')?.getAttribute("aria-expanded"),
+          };
+        },
+        { p1: midPara1, fin: finalReply },
+      );
+
+      expect(coldReloadOrder).not.toBeNull();
+      expect(coldReloadOrder!.seg0Expanded).toBe("false");
+      expect(coldReloadOrder!.seg1Expanded).toBe("false");
+      expect(coldReloadOrder!.seg0Top).toBeLessThan(coldReloadOrder!.midTop);
+      expect(coldReloadOrder!.midTop).toBeLessThan(coldReloadOrder!.qTop);
+      expect(coldReloadOrder!.qTop).toBeLessThan(coldReloadOrder!.seg1Top);
+      expect(coldReloadOrder!.seg1Top).toBeLessThan(coldReloadOrder!.finTop);
+
+      // F-3: Clicking a cold-loaded answered question card ONCE must lazy-load trace and STAY open
+      // showing full question options without auto-collapsing after hydration!
+      await page.click('[data-testid="execution-question-toggle-q1"]');
+      await page.waitForFunction(
+        () => {
+          const toggle = document.querySelector('[data-testid="execution-question-toggle-q1"]');
+          const detail = document.querySelector('[data-testid="execution-question-detail-q1"]');
+          return (
+            toggle?.getAttribute("aria-expanded") === "true" &&
+            Boolean(detail?.textContent?.includes("方案 B：保留延迟骨架屏")) &&
+            Boolean(detail?.textContent?.includes("方案 A：后端预填充缓存"))
+          );
+        },
+        { timeout: 10_000 },
+      );
+
+      // Expanding ONLY Stage 2 leaves Stage 1 collapsed while midProse stays stationary and question stays open
+      await page.click('[data-testid="message-execution-steps-segment-trigger-1"]');
+      await page.waitForSelector('[data-testid="execution-step-w1"]', { timeout: 10_000 });
+      const afterColdExpand = await page.evaluate((p1) => {
+        const msg = document.querySelector('[data-testid^="msg-assistant-"]');
+        const midEl = Array.from(msg?.querySelectorAll("p") ?? []).find((p) => (p.textContent ?? "").includes(p1));
+        return {
+          seg0Expanded: msg?.querySelector('[data-testid="message-execution-steps-trigger"]')?.getAttribute("aria-expanded"),
+          seg1Expanded: msg?.querySelector('[data-testid="message-execution-steps-segment-trigger-1"]')?.getAttribute("aria-expanded"),
+          qExpanded: msg?.querySelector('[data-testid="execution-question-toggle-q1"]')?.getAttribute("aria-expanded"),
+          midTop: midEl ? Math.round(midEl.getBoundingClientRect().top) : -1,
+        };
+      }, midPara1);
+      expect(afterColdExpand.seg0Expanded).toBe("false");
+      expect(afterColdExpand.seg1Expanded).toBe("true");
+      expect(afterColdExpand.qExpanded).toBe("true");
+      expect(Math.abs(afterColdExpand.midTop - Math.round(coldReloadOrder!.midTop))).toBeLessThanOrEqual(4);
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 45_000);
 });

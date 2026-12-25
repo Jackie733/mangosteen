@@ -72,6 +72,23 @@ export interface TaskMessageStepSummary {
   totalTools: number;
 }
 
+export type TaskMessageBlock =
+  | {
+      kind: "steps";
+      summary: TaskMessageStepSummary;
+    }
+  | {
+      kind: "prose";
+      text: string;
+    }
+  | {
+      kind: "question";
+      callId: string;
+      title: string;
+      answerSummary?: string;
+      durationMs?: number;
+    };
+
 export const TASK_REWIND_MODES = ["conversation_and_code", "conversation_only", "code_only"] as const;
 export type TaskRewindMode = (typeof TASK_REWIND_MODES)[number];
 
@@ -179,6 +196,8 @@ export interface TaskMessage {
   slashCommand?: SlashCommandKind;
   skillName?: string;
   stepsSummary?: TaskMessageStepSummary;
+  /** Optional chronological semantic blocks persisted when a turn contains substantial mid-turn prose or answered questions. */
+  blocks?: TaskMessageBlock[];
   checkpoint?: TaskMessageCheckpoint;
   reviewReport?: ReviewReport;
   checksSnapshot?: TaskChecksSnapshot;
