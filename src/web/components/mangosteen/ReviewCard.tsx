@@ -150,6 +150,7 @@ export function ReviewCard({
   return (
     <section
       data-testid={`msg-reviewer-${msg.id}`}
+      data-scroll-item-key={`msg:${msg.id}`}
       className={cn(
         "group/msg relative flex flex-col overflow-hidden rounded-xl border border-border bg-surface before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px]",
         toneClass,

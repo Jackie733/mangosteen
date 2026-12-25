@@ -8,7 +8,7 @@ import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
-import { createBrowserTestHarness, FEED_VIEWPORT, makeSiblingGitRepo, readFeedDistance, readFeedScrollTop, sampleComposerMotion, seedLongConversation, waitForCompletedTaskRuns, waitForComposerSettled, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
+import { createBrowserTestHarness, FEED_VIEWPORT, makeSiblingGitRepo, readFeedDistance, readFeedScrollTop, sampleComposerMotion, seedLongConversation, waitForCompletedTaskRuns, waitForComposerSettled, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
@@ -522,10 +522,16 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
       expect(await readFeedDistance(page)).toBeGreaterThan(500);
 
-      // Switching to the cached, equally sized conversation must land on its newest content.
+      // Switching to the cached, equally sized conversation (left at bottom) must land on its newest content.
       await openTask(taskB.id, "SESSION-BETA");
       await waitForFeedBottom(page);
       expect(await page.$('[data-testid="scroll-to-bottom-btn"]')).toBeNull();
+
+      // Returning to taskA must restore the reading position where the user left off.
+      await openTask(taskA.id, "SESSION-ALPHA");
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      expect(await readFeedScrollTop(page)).toBeLessThanOrEqual(4);
+      expect(await readFeedDistance(page)).toBeGreaterThan(500);
       expect(pageErrors).toEqual([]);
     } finally {
       await browser.close();
@@ -594,6 +600,31 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
       await page.click('[data-testid="scroll-to-bottom-btn"]');
       await waitForFeedBottom(page);
+      // Wait for the smooth scroll-to-bottom animation to settle at rest before sending the small upward wheel.
+      await page.evaluate(
+        (selector: string) =>
+          new Promise<void>((resolve) => {
+            const vp = document.querySelector<HTMLElement>(selector)!;
+            let stableFrames = 0;
+            let prevTop = vp.scrollTop;
+            const tick = () => {
+              const dist = vp.scrollHeight - vp.scrollTop - vp.clientHeight;
+              if (dist <= 1 && Math.abs(vp.scrollTop - prevTop) < 0.5) {
+                stableFrames += 1;
+                if (stableFrames >= 3) {
+                  resolve();
+                  return;
+                }
+              } else {
+                stableFrames = 0;
+              }
+              prevTop = vp.scrollTop;
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }),
+        FEED_VIEWPORT,
+      );
 
       const { x, y } = await page.$eval(FEED_VIEWPORT, (el: Element) => {
         const rect = el.getBoundingClientRect();
@@ -2022,7 +2053,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     }
   }, 60_000);
 
-  runTest("anchors newly sent turns to the top of the viewport with a shrinking bottom spacer and clears spacer on task switch", async () => {
+  runTest("anchors newly sent turns to the top of the viewport with a shrinking bottom spacer and preserves turn-top on return", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
     const taskA = await seedLongConversation(repoRoot, "Top-anchor task", "ANCHOR-HIST");
@@ -2212,7 +2243,57 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       expect(afterFinishState.spacerHeight).toBeGreaterThan(200);
       expect(afterFinishState.hasJumpBtn).toBe(false);
 
-      // Switching away and returning to taskA clears the transient spacer and opens cleanly at the bottom.
+      // Switching away to a newly opened taskB clears the spacer on taskB and opens at its bottom.
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("OTHER-HIST"),
+        { timeout: 10_000 },
+      );
+      await waitForFeedBottom(page);
+      const taskBSpacer = await page.$eval('[data-testid="feed-turn-spacer"]', (el: Element) => el.getBoundingClientRect().height);
+      expect(taskBSpacer).toBe(0);
+
+      // Returning to taskA preserves Turn 2 anchored at the viewport top with its dynamic spacer intact.
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("第二轮简短提问"),
+        { timeout: 10_000 },
+      );
+      await page.waitForFunction(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]');
+        const users = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="msg-user-"]'));
+        const lastUser = users[users.length - 1];
+        if (!vp || !lastUser) return false;
+        const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+        return Math.abs(offsetFromTop - 24) <= 2;
+      }, { timeout: 5_000 });
+      const returnedState = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        return {
+          scrollTop: vp.scrollTop,
+          spacerHeight: spacer.getBoundingClientRect().height,
+          hasJumpBtn: Boolean(document.querySelector('[data-testid="scroll-to-bottom-btn"]')),
+        };
+      });
+      expect(Math.abs(returnedState.scrollTop - afterFinishState.scrollTop)).toBeLessThanOrEqual(4);
+      expect(returnedState.spacerHeight).toBeGreaterThan(200);
+      expect(returnedState.hasJumpBtn).toBe(false);
+
+      // F-1: Scrolling slightly upward while inside the spacer-dependent zone must NOT jump up to
+      // realViewportBottom when switching away and returning.
+      const nudgedBeforeLeave = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        const spacerHeight = spacer.getBoundingClientRect().height;
+        const realBottom = Math.max(0, vp.scrollHeight - spacerHeight - vp.clientHeight);
+        const targetTop = Math.max(realBottom + 80, Math.round(vp.scrollTop - 100));
+        vp.scrollTop = targetTop;
+        return { scrollTop: vp.scrollTop, realBottom };
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(nudgedBeforeLeave.scrollTop).toBeGreaterThan(nudgedBeforeLeave.realBottom + 50);
+
       await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
       await page.waitForFunction(
         () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("OTHER-HIST"),
@@ -2223,9 +2304,17 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("第二轮简短提问"),
         { timeout: 10_000 },
       );
-      await waitForFeedBottom(page);
-      const returnedSpacer = await page.$eval('[data-testid="feed-turn-spacer"]', (el: Element) => el.getBoundingClientRect().height);
-      expect(returnedSpacer).toBe(0);
+      await new Promise((r) => setTimeout(r, 80));
+      const nudgedAfterReturn = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        return {
+          scrollTop: vp.scrollTop,
+          spacerHeight: spacer.getBoundingClientRect().height,
+        };
+      });
+      expect(Math.abs(nudgedAfterReturn.scrollTop - nudgedBeforeLeave.scrollTop)).toBeLessThanOrEqual(4);
+      expect(nudgedAfterReturn.spacerHeight).toBeGreaterThan(200);
       expect(pageErrors).toEqual([]);
     } finally {
       turn1Finish.resolve();
@@ -2233,4 +2322,293 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await browser.close();
     }
   }, 45_000);
+
+  runTest("preserves turn-top across background long completion and restores mid-history reading across MessageFeed remount", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const taskA = await seedLongConversation(repoRoot, "Background turn task", "BG-TASK-A", 14);
+    const taskB = await seedLongConversation(repoRoot, "Reading history task", "READ-TASK-B", 18);
+
+    const turnStream = Promise.withResolvers<(text: string) => void>();
+    const turnFinish = Promise.withResolvers<void>();
+    const longCompletedReply =
+      "后台完成的长回复开头标记。\n\n" +
+      "这是一段用于确保回复高度超过单屏的详细说明文本。\n\n".repeat(30) +
+      "BG-LONG-REPLY-END";
+
+    const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => capabilities,
+      attach: (_child, options) => {
+        turnStream.resolve((text) => options.onDelta("text", text));
+        return {
+          driverId: "mock",
+          capabilities,
+          done: turnFinish.promise.then(() => {
+            options.onReplyText(longCompletedReply);
+            return { exitCode: 0 };
+          }),
+          cancel: turnFinish.resolve,
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) }),
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      await page.setViewport({ width: 1360, height: 860 });
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      // 1. Open taskA, send a new turn, and immediately switch away to taskB while it streams.
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForSelector(FEED_VIEWPORT);
+      await waitForFeedBottom(page);
+
+      await page.type('[data-testid="composer-input"]', "发完立刻切走看别的任务");
+      await page.click('[data-testid="composer-send-btn"]');
+      await page.waitForSelector('[data-testid="live-run-stream"]');
+
+      // Switch to taskB before taskA finishes streaming.
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("READ-TASK-B"),
+        { timeout: 10_000 },
+      );
+      await waitForFeedBottom(page);
+
+      // Complete taskA's long reply in the background while viewing taskB, and wait until
+      // both the completed run status and persisted reply are written on disk BEFORE switching back (F-3).
+      const emit = await turnStream.promise;
+      emit(longCompletedReply);
+      turnFinish.resolve();
+      await waitForCondition(() => {
+        const current = getTask(repoRoot, taskA.id).state;
+        const latestRun = current.runs[current.runs.length - 1];
+        return Boolean(
+          latestRun &&
+            latestRun.status === "succeeded" &&
+            current.messages.some(
+              (m) => m.role === "assistant" && m.text.includes("BG-LONG-REPLY-END"),
+            ),
+        );
+      }, 10_000);
+
+      // Switch back to taskA now that completion has already persisted in the background.
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("BG-LONG-REPLY-END"),
+        { timeout: 10_000 },
+      );
+      await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true });
+
+      // Prompt must still be anchored at the top, spacer dropped to 0, and scroll-to-bottom visible.
+      await page.waitForFunction(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]');
+        const users = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="msg-user-"]'));
+        const lastUser = users[users.length - 1];
+        if (!vp || !lastUser) return false;
+        const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+        return Math.abs(offsetFromTop - 24) <= 2;
+      }, { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      const bgReturnedState = await page.evaluate(() => {
+        const spacer = document.querySelector<HTMLElement>('[data-testid="feed-turn-spacer"]')!;
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        return {
+          spacerHeight: spacer.getBoundingClientRect().height,
+          distance: vp.scrollHeight - vp.scrollTop - vp.clientHeight,
+        };
+      });
+      expect(bgReturnedState.spacerHeight).toBe(0);
+      expect(bgReturnedState.distance).toBeGreaterThan(200);
+
+      // Clicking "scroll to bottom" transitions taskA back to bottom-follow mode across future switches.
+      await page.click('[data-testid="scroll-to-bottom-btn"]');
+      await waitForFeedBottom(page);
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("READ-TASK-B"),
+        { timeout: 10_000 },
+      );
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("BG-LONG-REPLY-END"),
+        { timeout: 10_000 },
+      );
+      await waitForFeedBottom(page);
+      expect(await page.$('[data-testid="scroll-to-bottom-btn"]')).toBeNull();
+
+      // 2. Scroll to a mid-history message in taskB, unmount MessageFeed via New Task Canvas, and return.
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("READ-TASK-B"),
+        { timeout: 10_000 },
+      );
+      const savedReading = await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const items = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="msg-assistant-"]'));
+        const target = items[4]!;
+        const targetTop = target.getBoundingClientRect().top - vp.getBoundingClientRect().top + vp.scrollTop - 48;
+        vp.scrollTop = Math.max(0, Math.round(targetTop));
+        return {
+          testId: target.getAttribute("data-testid")!,
+        };
+      });
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      const offsetBeforeLeave = await page.evaluate((testId: string) => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const el = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)!;
+        return el.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+      }, savedReading.testId);
+
+      // Navigate to blank new-task canvas so MessageFeed completely unmounts.
+      await page.click('[data-testid="sidebar-new-task-btn"]');
+      await page.waitForSelector('[data-testid="new-task-canvas"]');
+
+      // Return to taskB (MessageFeed remounts) -> exact reading position must be restored.
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForSelector(FEED_VIEWPORT);
+      await page.waitForFunction(
+        (testId: string) => Boolean(document.querySelector(`[data-testid="${testId}"]`)),
+        { timeout: 10_000 },
+        savedReading.testId,
+      );
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      const offsetAfterReturn = await page.evaluate((testId: string) => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const el = document.querySelector<HTMLElement>(`[data-testid="${testId}"]`)!;
+        return el.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+      }, savedReading.testId);
+      expect(Math.abs(offsetAfterReturn - offsetBeforeLeave)).toBeLessThanOrEqual(4);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      turnFinish.resolve();
+      await browser.close();
+    }
+  }, 45_000);
+
+  runTest("keeps an anchored long reply visible when widening the viewport shrinks it while away", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
+    const taskA = await createTask(repoRoot, { title: "Reflow shrink task" });
+    await appendTaskMessage(repoRoot, taskA.id, { role: "user", text: "请给一份详尽的长篇说明" });
+    const { message: longReplyMsg } = await appendTaskMessage(repoRoot, taskA.id, {
+      role: "assistant",
+      text:
+        "REFLOW-ANCHOR-START " +
+        "这段连续长文本在窄视口下会折成很多行，在宽视口下行数明显减少从而使单条消息高度大幅收缩。".repeat(75) +
+        " REFLOW-ANCHOR-END",
+    });
+    for (let i = 0; i < 12; i++) {
+      await appendTaskMessage(repoRoot, taskA.id, {
+        role: "assistant",
+        text: `TRAILING-MSG-${i + 1}\n\n${"后续历史段落，用于在锚定消息下方提供充足的可滚动高度。".repeat(4)}`,
+      });
+    }
+    const taskB = await seedLongConversation(repoRoot, "Other reflow task", "REFLOW-OTHER-B", 10);
+
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor: new HubExecutor({ initialHarnesses: [] }),
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+    const pageErrors: string[] = [];
+    try {
+      const page = await browser.newPage();
+      page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      // Start narrow (with sidebar open) so the long reply wraps very tall.
+      await page.setViewport({ width: 760, height: 700 });
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForSelector(`[data-testid="msg-assistant-${longReplyMsg.id}"]`);
+      await waitForFeedBottom(page);
+
+      // Scroll deep inside the long reply (120px before its bottom).
+      const beforeLeave = await page.evaluate((msgId: string) => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const target = document.querySelector<HTMLElement>(`[data-testid="msg-assistant-${msgId}"]`)!;
+        const rect = target.getBoundingClientRect();
+        const itemTopInScroll = vp.scrollTop + (rect.top - vp.getBoundingClientRect().top);
+        const depthIntoItem = Math.max(0, Math.round(rect.height - 120));
+        vp.scrollTop = Math.round(itemTopInScroll + depthIntoItem);
+        return {
+          narrowHeight: rect.height,
+          depthIntoItem,
+        };
+      }, longReplyMsg.id);
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Switch to taskB and widen the viewport so taskA's long reply shrinks significantly.
+      await page.click(`[data-testid="sidebar-task-${taskB.id}"]`);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="message-feed"]')?.textContent ?? "").includes("REFLOW-OTHER-B"),
+        { timeout: 10_000 },
+      );
+      await page.setViewport({ width: 1440, height: 700 });
+      await new Promise((r) => setTimeout(r, 100));
+
+      // Return to taskA: the old negative offset exceeds the wide reply's height, yet
+      // the restored viewport must still show the anchored reply instead of overshooting past it.
+      await page.click(`[data-testid="sidebar-task-${taskA.id}"]`);
+      await page.waitForSelector(`[data-testid="msg-assistant-${longReplyMsg.id}"]`);
+      await new Promise((r) => setTimeout(r, 80));
+
+      const afterReturn = await page.evaluate((msgId: string) => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="message-feed"] [data-slot="scroll-area-viewport"]')!;
+        const target = document.querySelector<HTMLElement>(`[data-testid="msg-assistant-${msgId}"]`)!;
+        const vpRect = vp.getBoundingClientRect();
+        const rect = target.getBoundingClientRect();
+        return {
+          wideHeight: rect.height,
+          topOffset: rect.top - vpRect.top,
+          bottomOffset: rect.bottom - vpRect.top,
+          viewportHeight: vpRect.height,
+        };
+      }, longReplyMsg.id);
+
+      // Confirm the test genuinely exercised the shrink overshoot condition.
+      expect(afterReturn.wideHeight).toBeLessThan(beforeLeave.narrowHeight - 250);
+      expect(beforeLeave.depthIntoItem).toBeGreaterThan(afterReturn.wideHeight + 100);
+      // Anchored reply remains visible in the viewport instead of scrolled off the top.
+      expect(afterReturn.bottomOffset).toBeGreaterThanOrEqual(40);
+      expect(afterReturn.topOffset).toBeLessThan(afterReturn.viewportHeight);
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
 });

@@ -1,4 +1,9 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import {
+  computeReadingRestoreScrollTop,
+  type ReadingScrollPosition,
+  type ScrollIntentState,
+} from "../stores/chatScrollStore.ts";
 
 export const SHOW_JUMP_DISTANCE = 80;
 export const BOTTOM_TOLERANCE = 1; // scrollTop can be fractional, unlike dimensions.
@@ -7,6 +12,57 @@ export const MAX_ANCHORED_USER_HEIGHT_RATIO = 0.65;
 
 export function getViewportBottom(el: Pick<HTMLElement, "scrollHeight" | "clientHeight">): number {
   return Math.max(0, el.scrollHeight - el.clientHeight);
+}
+
+function findScrollItemElement(content: HTMLElement, key: string): HTMLElement | null {
+  for (let i = 0; i < content.children.length; i++) {
+    const child = content.children[i] as HTMLElement;
+    if (child.dataset?.scrollItemKey === key) {
+      return child;
+    }
+  }
+  return null;
+}
+
+function captureReadingPosition(viewport: HTMLElement, content: HTMLElement | null): ReadingScrollPosition {
+  if (!content) {
+    return {
+      anchorItemKey: null,
+      offsetFromViewportTop: 0,
+      anchorItemHeight: null,
+      scrollTop: viewport.scrollTop,
+    };
+  }
+  const viewportTop = viewport.getBoundingClientRect().top;
+  let lastKey: string | null = null;
+  let lastOffset = 0;
+  let lastHeight: number | null = null;
+
+  for (let i = 0; i < content.children.length; i++) {
+    const child = content.children[i] as HTMLElement;
+    const key = child.dataset?.scrollItemKey;
+    if (!key) continue;
+    const rect = child.getBoundingClientRect();
+    const offset = rect.top - viewportTop;
+    lastKey = key;
+    lastOffset = offset;
+    lastHeight = rect.height;
+    if (rect.bottom > viewportTop + 1) {
+      return {
+        anchorItemKey: key,
+        offsetFromViewportTop: offset,
+        anchorItemHeight: rect.height,
+        scrollTop: viewport.scrollTop,
+      };
+    }
+  }
+
+  return {
+    anchorItemKey: lastKey,
+    offsetFromViewportTop: lastOffset,
+    anchorItemHeight: lastHeight,
+    scrollTop: viewport.scrollTop,
+  };
 }
 
 export interface TurnTopAnchorLayout {
@@ -63,25 +119,35 @@ export interface ChatScrollController {
     targetEl: HTMLElement,
     options?: { behavior?: ScrollBehavior },
   ) => void;
-  adoptTurnAnchor: (targetEl: HTMLElement) => void;
+  adoptTurnAnchor: (targetEl: HTMLElement) => boolean;
   clearTurnAnchor: () => void;
+  restoreBottom: () => void;
+  restoreTurnTop: (targetEl: HTMLElement) => void;
+  restoreReadingPosition: (saved: ReadingScrollPosition, spacerAnchorEl?: HTMLElement | null) => void;
 }
 
 export function useChatScroll({
-  resetKey,
   active,
+  onStateChange,
 }: {
-  resetKey: string | null;
   active: boolean;
+  onStateChange?: (state: ScrollIntentState) => void;
 }): ChatScrollController {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const spacerRef = useRef<HTMLDivElement | null>(null);
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+
   const followBottomRef = useRef(true);
   const jumpTargetRef = useRef<number | null>(null);
   const elementJumpRef = useRef<{
     targetTop: number;
     instant: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const restoreGuardRef = useRef<{
+    expectedTop: number;
     timer: ReturnType<typeof setTimeout> | null;
   } | null>(null);
   const turnAnchorRef = useRef<{
@@ -93,6 +159,36 @@ export function useChatScroll({
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const emitState = useCallback((state: ScrollIntentState) => {
+    onStateChangeRef.current?.(state);
+  }, []);
+
+  const emitCurrentViewportState = useCallback(
+    (el: HTMLElement) => {
+      if (followBottomRef.current) {
+        emitState({ mode: "bottom" });
+      } else if (turnAnchorRef.current?.pinned) {
+        emitState({ mode: "turn-top" });
+      } else {
+        const content = contentRef.current;
+        const realBottom =
+          spacerHeightRef.current > 0 && content
+            ? Math.max(0, content.offsetHeight - el.clientHeight)
+            : getViewportBottom(el);
+        const needsSpacer =
+          turnAnchorRef.current !== null &&
+          spacerHeightRef.current > 0 &&
+          el.scrollTop > realBottom + BOTTOM_TOLERANCE;
+        emitState({
+          mode: "reading",
+          needsSpacer,
+          ...captureReadingPosition(el, content),
+        });
+      }
+    },
+    [emitState],
+  );
 
   const applySpacerHeight = useCallback((height: number) => {
     const next = Math.max(0, Math.ceil(height));
@@ -121,15 +217,35 @@ export function useChatScroll({
     elementJumpRef.current = null;
   }, []);
 
+  const clearRestoreGuard = useCallback(() => {
+    if (restoreGuardRef.current?.timer) {
+      clearTimeout(restoreGuardRef.current.timer);
+    }
+    restoreGuardRef.current = null;
+  }, []);
+
+  const armRestoreGuard = useCallback(
+    (expectedTop: number) => {
+      clearRestoreGuard();
+      const timer = setTimeout(() => {
+        restoreGuardRef.current = null;
+      }, 150);
+      restoreGuardRef.current = { expectedTop, timer };
+    },
+    [clearRestoreGuard],
+  );
+
   const clearTurnAnchor = useCallback(() => {
+    clearRestoreGuard();
     turnAnchorRef.current = null;
     applySpacerHeight(0);
     const el = viewportRef.current;
     if (el) {
       lastScrollHeightRef.current = el.scrollHeight;
       setShowScrollToBottom(getRealViewportBottom(el) - el.scrollTop > SHOW_JUMP_DISTANCE);
+      emitCurrentViewportState(el);
     }
-  }, [applySpacerHeight, getRealViewportBottom]);
+  }, [applySpacerHeight, clearRestoreGuard, emitCurrentViewportState, getRealViewportBottom]);
 
   const pinToBottom = useCallback((el: HTMLElement, bottom: number) => {
     clearElementJump();
@@ -197,22 +313,31 @@ export function useChatScroll({
         const clampedTarget = Math.max(0, Math.min(bottom, layout.targetTop));
         if (Math.abs(clampedTarget - el.scrollTop) > BOTTOM_TOLERANCE) {
           startElementScroll(el, clampedTarget, behavior);
+          if (behavior === "instant") {
+            anchor.lastTargetTop = el.scrollTop;
+          }
         } else {
           clearElementJump();
+          anchor.lastTargetTop = el.scrollTop;
           lastScrollTopRef.current = el.scrollTop;
           lastScrollHeightRef.current = el.scrollHeight;
         }
-      } else if (scrollMode === "compensate" && anchor.pinned && targetChanged) {
-        // Content above the anchored turn resized (e.g., previous turn's ExecutionSteps auto-collapsed):
+      } else if (scrollMode === "compensate" && anchor.pinned) {
+        // Content above or below the anchored turn resized (e.g., previous turn's ExecutionSteps
+        // collapsed or live-run-stream settled slightly shorter and clamped scrollTop):
         // keep the newly sent turn glued to the top without re-enabling followBottom.
         const bottom = getViewportBottom(el);
         const clampedTarget = Math.max(0, Math.min(bottom, layout.targetTop));
-        if (elementJumpRef.current !== null && !elementJumpRef.current.instant) {
-          startElementScroll(el, clampedTarget, "smooth");
-        } else if (Math.abs(clampedTarget - el.scrollTop) > BOTTOM_TOLERANCE) {
-          el.scrollTo({ top: clampedTarget, behavior: "instant" });
-          lastScrollTopRef.current = el.scrollTop;
-          lastScrollHeightRef.current = el.scrollHeight;
+        const needsScroll = targetChanged || Math.abs(clampedTarget - el.scrollTop) > BOTTOM_TOLERANCE;
+        if (needsScroll) {
+          if (elementJumpRef.current !== null && !elementJumpRef.current.instant) {
+            startElementScroll(el, clampedTarget, "smooth");
+          } else if (Math.abs(clampedTarget - el.scrollTop) > BOTTOM_TOLERANCE) {
+            el.scrollTo({ top: clampedTarget, behavior: "instant" });
+            anchor.lastTargetTop = el.scrollTop;
+            lastScrollTopRef.current = el.scrollTop;
+            lastScrollHeightRef.current = el.scrollHeight;
+          }
         }
       }
 
@@ -240,6 +365,17 @@ export function useChatScroll({
     const distance = getViewportBottom(el) - top;
     const realDistance = getRealViewportBottom(el) - top;
 
+    // Ignore the queued async scroll echo produced by an instant task-switch restore,
+    // while immediately releasing the guard if the user/script actually moved elsewhere.
+    const activeRestoreGuard = restoreGuardRef.current;
+    if (activeRestoreGuard !== null) {
+      clearRestoreGuard();
+      if (Math.abs(top - activeRestoreGuard.expectedTop) <= BOTTOM_TOLERANCE) {
+        setShowScrollToBottom(realDistance > SHOW_JUMP_DISTANCE);
+        return;
+      }
+    }
+
     // A programmatic jump to a specific turn must never re-enable auto-follow even if clamped at the bottom.
     const activeElementJump = elementJumpRef.current;
     if (activeElementJump !== null) {
@@ -254,7 +390,11 @@ export function useChatScroll({
       return;
     }
 
-    if (turnAnchorRef.current?.pinned && Math.abs(top - turnAnchorRef.current.lastTargetTop) > BOTTOM_TOLERANCE) {
+    if (
+      turnAnchorRef.current?.pinned &&
+      !shrank &&
+      Math.abs(top - turnAnchorRef.current.lastTargetTop) > BOTTOM_TOLERANCE
+    ) {
       turnAnchorRef.current.pinned = false;
     }
 
@@ -276,7 +416,8 @@ export function useChatScroll({
       return;
     }
     setShowScrollToBottom(realDistance > SHOW_JUMP_DISTANCE);
-  }, [clearElementJump, getRealViewportBottom]);
+    emitCurrentViewportState(el);
+  }, [clearElementJump, clearRestoreGuard, emitCurrentViewportState, getRealViewportBottom]);
 
   const handleViewportResize = useCallback(() => {
     const el = viewportRef.current;
@@ -307,6 +448,7 @@ export function useChatScroll({
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
       setShowScrollToBottom(getRealViewportBottom(el) - el.scrollTop > SHOW_JUMP_DISTANCE);
+      emitCurrentViewportState(el);
       return;
     }
     const target = jumpTargetRef.current;
@@ -314,23 +456,27 @@ export function useChatScroll({
     const bottom = getViewportBottom(el);
     if (el.scrollTop >= Math.min(target, bottom) - BOTTOM_TOLERANCE) {
       pinToBottom(el, bottom);
+      emitState({ mode: "bottom" });
     } else {
       // Native input can interrupt the smooth jump without moving upward.
       jumpTargetRef.current = null;
       followBottomRef.current = false;
       setShowScrollToBottom(getRealViewportBottom(el) - el.scrollTop > SHOW_JUMP_DISTANCE);
+      emitCurrentViewportState(el);
     }
-  }, [clearElementJump, getRealViewportBottom, pinToBottom]);
+  }, [clearElementJump, emitCurrentViewportState, emitState, getRealViewportBottom, pinToBottom]);
 
   const scrollToBottom = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
+    clearRestoreGuard();
     clearElementJump();
     turnAnchorRef.current = null;
     applySpacerHeight(0);
     const bottom = getViewportBottom(el);
     followBottomRef.current = true;
     lastScrollTopRef.current = el.scrollTop;
+    emitState({ mode: "bottom" });
     if (bottom - el.scrollTop <= BOTTOM_TOLERANCE) {
       pinToBottom(el, bottom);
     } else {
@@ -338,7 +484,7 @@ export function useChatScroll({
       setShowScrollToBottom(false);
       el.scrollTo({ top: bottom, behavior: "smooth" });
     }
-  }, [applySpacerHeight, clearElementJump, pinToBottom]);
+  }, [applySpacerHeight, clearElementJump, clearRestoreGuard, emitState, pinToBottom]);
 
   const scrollToElement = useCallback(
     (
@@ -347,6 +493,7 @@ export function useChatScroll({
     ): boolean => {
       const el = viewportRef.current;
       if (!el) return false;
+      clearRestoreGuard();
       clearElementJump();
       const offset = options?.offset ?? 20;
       const prefersReducedMotion =
@@ -384,15 +531,29 @@ export function useChatScroll({
           setShowScrollToBottom(getRealViewportBottom(el) - el.scrollTop > SHOW_JUMP_DISTANCE);
         }
       }
+
+      const itemKey = targetEl.dataset?.scrollItemKey ?? null;
+      emitState({
+        mode: "reading",
+        needsSpacer:
+          turnAnchorRef.current !== null &&
+          spacerHeightRef.current > 0 &&
+          targetTop > getRealViewportBottom(el) + BOTTOM_TOLERANCE,
+        anchorItemKey: itemKey,
+        offsetFromViewportTop: offset + (rawTargetTop - targetTop),
+        anchorItemHeight: targetRect.height,
+        scrollTop: targetTop,
+      });
       return willMove;
     },
-    [applySpacerHeight, clearElementJump, getRealViewportBottom, startElementScroll],
+    [applySpacerHeight, clearElementJump, clearRestoreGuard, emitState, getRealViewportBottom, startElementScroll],
   );
 
   const scrollToTurnTop = useCallback(
     (targetEl: HTMLElement, options?: { behavior?: ScrollBehavior }) => {
       const el = viewportRef.current;
       if (!el) return;
+      clearRestoreGuard();
       clearElementJump();
       followBottomRef.current = false;
       jumpTargetRef.current = null;
@@ -404,35 +565,127 @@ export function useChatScroll({
         lastTargetTop: -1,
       };
       syncTurnAnchorLayout({ scrollMode: "scroll", behavior: options?.behavior });
+      emitState({ mode: "turn-top" });
     },
-    [clearElementJump, syncTurnAnchorLayout],
+    [clearElementJump, clearRestoreGuard, emitState, syncTurnAnchorLayout],
   );
 
   const adoptTurnAnchor = useCallback(
-    (targetEl: HTMLElement) => {
-      if (!turnAnchorRef.current) return;
+    (targetEl: HTMLElement): boolean => {
+      if (!turnAnchorRef.current) return false;
       turnAnchorRef.current.element = targetEl;
       syncTurnAnchorLayout({ scrollMode: "compensate" });
+      return Boolean(turnAnchorRef.current?.pinned);
     },
     [syncTurnAnchorLayout],
   );
 
-  // Jump to the newest content when the task changes: cached conversations reuse the same
-  // viewport node, so scrollTop would otherwise carry over to the incoming task.
-  useLayoutEffect(() => {
+  const restoreBottom = useCallback(() => {
+    clearRestoreGuard();
     clearElementJump();
     turnAnchorRef.current = null;
     applySpacerHeight(0);
     followBottomRef.current = true;
     const el = viewportRef.current;
-    if (el) pinToBottom(el, getViewportBottom(el));
-  }, [resetKey, active, applySpacerHeight, clearElementJump, pinToBottom]);
+    if (!el) return;
+    pinToBottom(el, getViewportBottom(el));
+    armRestoreGuard(el.scrollTop);
+  }, [applySpacerHeight, armRestoreGuard, clearElementJump, clearRestoreGuard, pinToBottom]);
+
+  const restoreTurnTop = useCallback(
+    (targetEl: HTMLElement) => {
+      const el = viewportRef.current;
+      if (!el) return;
+      clearRestoreGuard();
+      clearElementJump();
+      followBottomRef.current = false;
+      jumpTargetRef.current = null;
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      turnAnchorRef.current = {
+        element: targetEl,
+        pinned: true,
+        lastTargetTop: -1,
+      };
+      syncTurnAnchorLayout({ scrollMode: "scroll", behavior: "instant" });
+      // Replace the short elementJump with restoreGuard so an immediate user/test scroll
+      // is never swallowed, while the browser's async echo for `el.scrollTop` is ignored.
+      clearElementJump();
+      armRestoreGuard(el.scrollTop);
+    },
+    [armRestoreGuard, clearElementJump, clearRestoreGuard, syncTurnAnchorLayout],
+  );
+
+  const restoreReadingPosition = useCallback(
+    (saved: ReadingScrollPosition, spacerAnchorEl?: HTMLElement | null) => {
+      const el = viewportRef.current;
+      if (!el) return;
+      clearRestoreGuard();
+      clearElementJump();
+      turnAnchorRef.current = null;
+      applySpacerHeight(0);
+      jumpTargetRef.current = null;
+
+      const content = contentRef.current;
+      if (spacerAnchorEl && content && spacerAnchorEl.isConnected) {
+        const contentRect = content.getBoundingClientRect();
+        const elemRect = spacerAnchorEl.getBoundingClientRect();
+        const layout = computeTurnTopAnchorLayout({
+          userTop: elemRect.top - contentRect.top,
+          userHeight: elemRect.height,
+          viewportHeight: el.clientHeight,
+          realContentHeight: content.offsetHeight,
+        });
+        if (layout.spacerHeight > 0) {
+          turnAnchorRef.current = {
+            element: spacerAnchorEl,
+            pinned: false,
+            lastTargetTop: layout.targetTop,
+          };
+          applySpacerHeight(layout.spacerHeight);
+        }
+      }
+
+      const anchorEl =
+        saved.anchorItemKey && content ? findScrollItemElement(content, saved.anchorItemKey) : null;
+      const anchorRect = anchorEl ? anchorEl.getBoundingClientRect() : null;
+      const bottom = getViewportBottom(el);
+      const targetTop = computeReadingRestoreScrollTop({
+        currentScrollTop: el.scrollTop,
+        viewportTop: el.getBoundingClientRect().top,
+        viewportBottom: bottom,
+        anchorItemTop: anchorRect ? anchorRect.top : null,
+        anchorItemHeight: anchorRect ? anchorRect.height : null,
+        savedItemHeight: saved.anchorItemHeight,
+        savedOffsetFromViewportTop: saved.offsetFromViewportTop,
+        fallbackScrollTop: saved.scrollTop,
+      });
+
+      // Drop the transient spacer if the restored position now fits inside real content
+      // (for example, the reply grew while the user was away).
+      if (turnAnchorRef.current && targetTop <= getRealViewportBottom(el) + BOTTOM_TOLERANCE) {
+        turnAnchorRef.current = null;
+        applySpacerHeight(0);
+      }
+
+      const finalBottom = getViewportBottom(el);
+      const clampedTargetTop = Math.max(0, Math.min(finalBottom, targetTop));
+      followBottomRef.current = !anchorEl && spacerHeightRef.current === 0 && finalBottom - clampedTargetTop <= BOTTOM_TOLERANCE;
+      el.scrollTo({ top: clampedTargetTop, behavior: "instant" });
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      armRestoreGuard(el.scrollTop);
+      setShowScrollToBottom(getRealViewportBottom(el) - el.scrollTop > SHOW_JUMP_DISTANCE);
+    },
+    [applySpacerHeight, armRestoreGuard, clearElementJump, clearRestoreGuard, getRealViewportBottom],
+  );
 
   useLayoutEffect(() => {
     const el = viewportRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
     const handleManualInterrupt = (event: Event) => {
+      clearRestoreGuard();
       if (elementJumpRef.current !== null) {
         clearElementJump();
       }
@@ -456,8 +709,9 @@ export function useChatScroll({
       el.removeEventListener("wheel", handleManualInterrupt);
       el.removeEventListener("touchstart", handleManualInterrupt);
       clearElementJump();
+      clearRestoreGuard();
     };
-  }, [active, clearElementJump, handleViewportResize, handleJumpEnd]);
+  }, [active, clearElementJump, clearRestoreGuard, handleViewportResize, handleJumpEnd]);
 
   return {
     viewportRef,
@@ -470,5 +724,8 @@ export function useChatScroll({
     scrollToTurnTop,
     adoptTurnAnchor,
     clearTurnAnchor,
+    restoreBottom,
+    restoreTurnTop,
+    restoreReadingPosition,
   };
 }
