@@ -2377,7 +2377,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           await sendRequest(
             "initialize",
             {
-              clientInfo: { name: "mangosteen", title: "Mangosteen", version: "7.0.0" },
+              clientInfo: { name: "mangosteen", title: "Mangosteen", version: "7.1.0" },
               capabilities: { experimentalApi: true },
             },
             remainingMs("initialize"),
