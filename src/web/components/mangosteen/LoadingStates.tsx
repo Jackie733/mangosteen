@@ -7,9 +7,9 @@ import { Skeleton } from "../ui/skeleton.tsx";
 export function TaskListSkeleton({ rows = 4 }: { rows?: number }) {
   const widths = ["w-3/4", "w-2/3", "w-5/6", "w-3/5", "w-4/5"];
   return (
-    <div className="flex flex-col gap-1 px-2" data-testid="task-list-skeleton" aria-busy="true">
+    <div className="flex flex-col gap-0.5 px-2" data-testid="task-list-skeleton" aria-busy="true">
       {Array.from({ length: rows }).map((_, index) => (
-        <div key={index} className="flex items-center gap-2 rounded-lg px-2 py-2">
+        <div key={index} className="flex items-center gap-2 rounded-md px-2 py-1.5">
           <Skeleton className="size-2 shrink-0 rounded-full" />
           <Skeleton className={`h-3.5 rounded-md ${widths[index % widths.length]}`} />
           <Skeleton className="ms-auto h-3 w-7 shrink-0 rounded-md" />

@@ -1,4 +1,4 @@
-import type { PendingElicitationItem } from "../../core/types.ts";
+import type { PendingElicitationItem, TaskSummary } from "../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig, HubTerminalConfig } from "../types.ts";
 
 export const LOCAL_NODE_ID = "local";
@@ -44,6 +44,7 @@ export interface NodeProjectSnapshot {
   openCount: number;
   attentionCount: number;
   runningCount: number;
+  openTasks?: TaskSummary[];
 }
 
 export interface NodeLiveRunSnapshot {

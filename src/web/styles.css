@@ -966,7 +966,7 @@ body:has(.right-panel-resizer[data-dragging]) {
   position: relative;
   overflow: hidden;
   border-radius: 6px;
-  background: var(--token-surface);
+  background: color-mix(in srgb, var(--token-ink) 9%, transparent);
   min-width: 0;
   animation: ws-skeleton-pulse 1.6s ease-in-out infinite;
 }

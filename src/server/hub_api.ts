@@ -252,7 +252,8 @@ export function createHubApiHandler(context: HubApiContext) {
           snap = fresh;
         } catch {
           // Isolate per-project corrupt/legacy metadata errors so one broken project
-          // cannot fail /api/hub/state for healthy projects.
+          // cannot fail /api/hub/state for healthy projects. Omit `openTasks` so the
+          // client never pre-seeds an empty cache that masks `/api/tasks` errors.
           snap = {
             initialized: false,
             openCount: 0,
@@ -268,6 +269,7 @@ export function createHubApiHandler(context: HubApiContext) {
         openCount: snap.openCount,
         attentionCount: snap.attentionCount,
         runningCount: localRunCounts.get(entry.root) ?? 0,
+        ...(snap.openTasks !== undefined ? { openTasks: snap.openTasks } : {}),
       };
     });
   };
@@ -294,6 +296,7 @@ export function createHubApiHandler(context: HubApiContext) {
       openCount: snap.openCount,
       attentionCount: snap.attentionCount,
       runningCount,
+      ...(snap.openTasks !== undefined ? { openTasks: snap.openTasks } : {}),
     };
   };
 

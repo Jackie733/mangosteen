@@ -83,7 +83,7 @@ import { Input } from "../ui/input.tsx";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { getGlobalSearchShortcutHint } from "./GlobalSearchDialog.tsx";
-import { TaskListErrorState, TaskListSkeleton } from "./LoadingStates.tsx";
+import { TaskListErrorState } from "./LoadingStates.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
 
 const GENERAL_PREVIEW_LIMIT = 5;
@@ -98,6 +98,27 @@ function projectCollapseKey(key: string): string {
 
 function isAttentionStatus(status: TaskDerivedStatus): boolean {
   return status === "needs_attention" || status === "checks_failed" || status === "review_concern";
+}
+
+export function shouldShowTaskListError(input: {
+  isError: boolean;
+  hasData: boolean;
+  dataUpdatedAt: number;
+}): boolean {
+  return input.isError && (!input.hasData || input.dataUpdatedAt === 0);
+}
+
+function useDelayedLoading(active: boolean, delayMs = 150): boolean {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    if (!active) {
+      setVisible(false);
+      return;
+    }
+    const timer = setTimeout(() => setVisible(true), delayMs);
+    return () => clearTimeout(timer);
+  }, [active, delayMs]);
+  return visible;
 }
 
 function sortTasksForSidebar(items: TaskSummary[]): TaskSummary[] {
@@ -527,7 +548,12 @@ function SidebarGeneralSection({
   const lastRevealedGeneralRef = useRef<string | null>(null);
 
   const apiScope = filter === "closed" ? "closed" : "open";
-  const { data, isLoading, isError, error, refetch } = useTasksQuery(GENERAL_WORKSPACE_ID, apiScope, "", true);
+  const { data, dataUpdatedAt, isLoading, isError, error, refetch } = useTasksQuery(
+    GENERAL_WORKSPACE_ID,
+    apiScope,
+    "",
+    true,
+  );
 
   useEffect(() => {
     if (data?.items) {
@@ -554,7 +580,9 @@ function SidebarGeneralSection({
   }, [activeProjectId, selectedTaskId, taskSelectionVersion, data, hasOverflow, items]);
 
   const attentionCount = data ? items.filter((t) => isAttentionStatus(t.derivedStatus)).length : generalWorkspace.attentionCount;
-  const hasContent = isLoading || isError || items.length > 0;
+  const showInlineLoading = useDelayedLoading(isLoading && !data);
+  const showTaskListError = shouldShowTaskListError({ isError, hasData: Boolean(data), dataUpdatedAt });
+  const hasContent = showTaskListError || items.length > 0;
   if (filter === "closed" && Boolean(data) && !isLoading && !isError && items.length === 0) {
     return null;
   }
@@ -581,7 +609,13 @@ function SidebarGeneralSection({
             />
           }
         >
-          {isCollapsed ? (
+          {showInlineLoading ? (
+            <Loader2
+              aria-hidden="true"
+              data-testid="general-loading-indicator"
+              className="size-3 shrink-0 animate-spin text-muted-foreground/75 motion-reduce:animate-none"
+            />
+          ) : isCollapsed ? (
             <ChevronRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/75" />
           ) : (
             <ChevronDown aria-hidden="true" className="size-3 shrink-0 text-muted-foreground/75" />
@@ -626,14 +660,13 @@ function SidebarGeneralSection({
 
       {hasContent && (
         <CollapsiblePanel>
-          {isLoading && !data ? (
-            <TaskListSkeleton rows={2} />
-          ) : isError && !data ? (
+          {showTaskListError && (
             <TaskListErrorState
               message={error instanceof Error ? error.message : undefined}
               onRetry={() => refetch()}
             />
-          ) : items.length === 0 ? null : (
+          )}
+          {items.length === 0 ? null : (
             <div>
               {hasOverflow && expandedMore ? (
                 <ScrollArea
@@ -725,7 +758,12 @@ function SidebarProjectItem({
   const isActiveProject = (proj.id ?? null) === (activeProjectId ?? null);
 
   const apiScope = filter === "closed" ? "closed" : "open";
-  const { data, isLoading, isError, error, refetch } = useTasksQuery(proj.id, apiScope, "", proj.nodeOnline);
+  const { data, dataUpdatedAt, isLoading, isError, error, refetch } = useTasksQuery(
+    proj.id,
+    apiScope,
+    "",
+    proj.nodeOnline,
+  );
   const { data: overlapData } = useWorktreeOverlapsQuery(
     proj.id,
     proj.nodeOnline && apiScope === "open" && (data?.items?.length ?? 0) >= 2,
@@ -745,7 +783,9 @@ function SidebarProjectItem({
     : proj.attentionCount;
   const hasNoVisibleItems = proj.nodeOnline && Boolean(data) && !isLoading && !isError && items.length === 0;
   const isTrulyEmptyOpenProject = filter === "open" && hasNoVisibleItems;
-  const hasCollapsibleBody = !proj.nodeOnline || isLoading || isError || items.length > 0;
+  const showInlineLoading = useDelayedLoading(proj.nodeOnline && isLoading && !data);
+  const showTaskListError = shouldShowTaskListError({ isError, hasData: Boolean(data), dataUpdatedAt });
+  const hasCollapsibleBody = !proj.nodeOnline || showTaskListError || items.length > 0;
 
   if (filter === "closed" && (!proj.nodeOnline || hasNoVisibleItems)) {
     return null;
@@ -788,7 +828,13 @@ function SidebarProjectItem({
 
   const headerInner = (
     <>
-      {hasNoVisibleItems ? (
+      {showInlineLoading ? (
+        <Loader2
+          aria-hidden="true"
+          data-testid={`project-loading-${key}`}
+          className="size-3 shrink-0 animate-spin text-muted-foreground/75 motion-reduce:animate-none"
+        />
+      ) : hasNoVisibleItems ? (
         proj.isGitRepo ? (
           <FolderGit2 aria-hidden="true" className="size-3.5 shrink-0 opacity-55" />
         ) : (
@@ -958,28 +1004,29 @@ function SidebarProjectItem({
             <div className={cn("py-1 text-xs text-muted-foreground/70", nested ? "pl-8 pr-3" : "pl-6 pr-3")}>
               设备离线，上线后自动同步任务
             </div>
-          ) : isLoading && !data ? (
-            <div className={nested ? "pl-3" : undefined}>
-              <TaskListSkeleton rows={2} />
-            </div>
-          ) : isError && !data ? (
-            <div className={nested ? "pl-3" : undefined}>
-              <TaskListErrorState
-                message={error instanceof Error ? error.message : undefined}
-                onRetry={() => refetch()}
-              />
-            </div>
-          ) : items.length === 0 ? null : (
-            <div className="mt-0.5 mb-1">
-              <TaskRowsList
-                items={items}
-                projectId={proj.id}
-                nested={nested}
-                overlapsByTask={overlapsByTask}
-                onDirtyClosePrompt={onDirtyClosePrompt}
-                onForceDeletePrompt={onForceDeletePrompt}
-              />
-            </div>
+          ) : (
+            <>
+              {showTaskListError && (
+                <div className={nested ? "pl-3" : undefined}>
+                  <TaskListErrorState
+                    message={error instanceof Error ? error.message : undefined}
+                    onRetry={() => refetch()}
+                  />
+                </div>
+              )}
+              {items.length > 0 && (
+                <div className="mt-0.5 mb-1">
+                  <TaskRowsList
+                    items={items}
+                    projectId={proj.id}
+                    nested={nested}
+                    overlapsByTask={overlapsByTask}
+                    onDirtyClosePrompt={onDirtyClosePrompt}
+                    onForceDeletePrompt={onForceDeletePrompt}
+                  />
+                </div>
+              )}
+            </>
           )}
         </CollapsiblePanel>
       )}
