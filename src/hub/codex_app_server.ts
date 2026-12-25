@@ -490,18 +490,73 @@ function joinTextSegments(v: unknown): string {
   return "";
 }
 
+const CODEX_MCP_FORWARD_EXACT_ENV_VARS = new Set<string>([
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_STATE_HOME",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "REQUESTS_CA_BUNDLE",
+  "CURL_CA_BUNDLE",
+  "NVM_DIR",
+  "FNM_DIR",
+  "FNM_MULTISHELL_PATH",
+  "VOLTA_HOME",
+  "PNPM_HOME",
+  "BUN_INSTALL",
+  "GOPATH",
+  "GOBIN",
+  "CARGO_HOME",
+  "RUSTUP_HOME",
+  "UV_CACHE_DIR",
+  "UV_PYTHON_INSTALL_DIR",
+]);
+
+const CODEX_MCP_FORWARD_ENV_PREFIXES = ["MISE_", "NPM_CONFIG_", "npm_config_"] as const;
+
+export function collectCodexMcpForwardEnvVars(hostEnv: NodeJS.ProcessEnv = process.env): string[] {
+  const vars: string[] = [];
+  for (const [key, val] of Object.entries(hostEnv)) {
+    if (!val) continue;
+    if (
+      CODEX_MCP_FORWARD_EXACT_ENV_VARS.has(key) ||
+      CODEX_MCP_FORWARD_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))
+    ) {
+      vars.push(key);
+    }
+  }
+  vars.sort();
+  return vars;
+}
+
 export function buildCodexMcpServersConfig(
   servers?: readonly ResolvedMcpServer[],
+  hostEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, Record<string, unknown>> | undefined {
   if (!servers || servers.length === 0) return undefined;
+  const forwardEnvVars = collectCodexMcpForwardEnvVars(hostEnv);
   const map: Record<string, Record<string, unknown>> = {};
   for (const s of servers) {
     if (s.transport === "stdio" && s.command) {
+      const explicitEnvKeys = new Set(Object.keys(s.env ?? {}));
+      const envVars = forwardEnvVars.filter((k) => !explicitEnvKeys.has(k));
       map[s.id] = {
         command: s.command,
         ...(s.args && s.args.length > 0 ? { args: s.args } : {}),
         ...(s.cwd ? { cwd: s.cwd } : {}),
         ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+        ...(envVars.length > 0 ? { env_vars: envVars } : {}),
+        startup_timeout_sec: 30,
         enabled: true,
       };
     } else if (s.transport === "http" && s.url) {
@@ -1637,6 +1692,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           turn.reportedMcpStatuses.add(dedupKey);
           options.onActivity?.();
           if (status === "failed") {
+            activeThread = null;
             const detail = errText ? `：${errText}` : "";
             options.onWarning?.(`[mangosteen] ⚠️ MCP「${name}」启动失败${detail}\n`);
           } else {

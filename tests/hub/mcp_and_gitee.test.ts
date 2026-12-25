@@ -354,12 +354,20 @@ describe("MCP config store, resolution, and protocol wire formatting", () => {
       headers: [{ name: "Authorization", value: "Bearer tok-2" }],
     });
 
-    const codexCfg = buildCodexMcpServersConfig(servers);
+    const codexCfg = buildCodexMcpServersConfig(servers, {
+      HTTP_PROXY: "http://127.0.0.1:7890",
+      HTTPS_PROXY: "http://127.0.0.1:7890",
+      MISE_DATA_DIR: "/home/dev/.local/share/mise",
+      MANGOSTEEN_AUTH_PASSWORD: "never-forward-secret",
+      GITEE_ENT_MCP_ACCESS_TOKEN: "overridden-by-explicit-env",
+    });
     expect(codexCfg).toEqual({
       "gitee-ent": {
         command: "/usr/bin/npx",
         args: ["-y", "@gitee/mcp-gitee-ent@latest"],
         env: { GITEE_ENT_MCP_ACCESS_TOKEN: "tok-1" },
+        env_vars: ["HTTPS_PROXY", "HTTP_PROXY", "MISE_DATA_DIR"],
+        startup_timeout_sec: 30,
         enabled: true,
       },
       "remote-mcp": {
