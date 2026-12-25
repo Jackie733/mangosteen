@@ -212,7 +212,7 @@ describe("Project Gitee & Project/Global MCP Server APIs", () => {
     expect(dupCreate.status).toBe(409);
   });
 
-  test("rejects non-local project MCP mutations/tests and strips embedded remote URL credentials (F-1, F-3)", async () => {
+  test("allows authenticated non-local project MCP management and strips embedded remote URL credentials (F-3)", async () => {
     const repoRoot = makeTempGiteeRepo();
     execFileSync(
       "git",
@@ -243,21 +243,37 @@ describe("Project Gitee & Project/Global MCP Server APIs", () => {
     expect(statusText).not.toContain("super-secret-remote-pw");
     expect(JSON.parse(statusText).detectedRepo).toBe("acme/demo-app");
 
-    // F-1: Non-local requests cannot create, update, delete, or test project MCP servers
-    for (const [method, p] of [
-      ["POST", "/api/project/mcp"],
-      ["PUT", "/api/project/mcp"],
-      ["DELETE", "/api/project/mcp/gitee-ent"],
-      ["POST", "/api/project/mcp/gitee-ent/test"],
-    ] as const) {
-      const req = new Request(`http://127.0.0.1:4318${p}`, {
-        method,
+    // Authenticated non-local sessions (e.g. Desktop/LAN behind gateway auth) can manage project MCP servers
+    const createRes = await handleProjectApi(
+      new Request("http://127.0.0.1:4318/api/project/mcp", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: method === "DELETE" || p.endsWith("/test") ? undefined : JSON.stringify(buildGiteeEntMcpPreset()),
-      });
-      await expect(
-        handleProjectApi(req, new URL(req.url), repoRoot, { isLocal: false }),
-      ).rejects.toMatchObject({ code: "forbidden" });
-    }
+        body: JSON.stringify(buildGiteeEntMcpPreset()),
+      }),
+      new URL("http://127.0.0.1:4318/api/project/mcp"),
+      repoRoot,
+      { isLocal: false },
+    );
+    expect(createRes?.status).toBe(201);
+
+    const updateRes = await handleProjectApi(
+      new Request("http://127.0.0.1:4318/api/project/mcp", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...buildGiteeEntMcpPreset(), enabled: false }),
+      }),
+      new URL("http://127.0.0.1:4318/api/project/mcp"),
+      repoRoot,
+      { isLocal: false },
+    );
+    expect(updateRes?.status).toBe(200);
+
+    const deleteRes = await handleProjectApi(
+      new Request("http://127.0.0.1:4318/api/project/mcp/gitee-ent", { method: "DELETE" }),
+      new URL("http://127.0.0.1:4318/api/project/mcp/gitee-ent"),
+      repoRoot,
+      { isLocal: false },
+    );
+    expect(deleteRes?.status).toBe(200);
   });
 });

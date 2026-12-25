@@ -376,7 +376,8 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
               },
             });
             try {
-              // 1. Privileged ACP agent & MCP mutations/tests fail closed unless isLocal === true
+              // 1. Privileged ACP agent mutations/tests fail closed unless isLocal === true;
+              // authenticated MCP mutations/tests forward to the target node for both local and remote sessions
               const acpReq = new Request(`http://127.0.0.1:4318/api/hub/acp-agents/${agentId}`, {
                 method: "PUT",
                 headers: { "Content-Type": "application/json" },
@@ -392,18 +393,14 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
               });
               if (reqCtx?.isLocal !== true) {
                 await expect(handler(acpReq, new URL(acpReq.url), reqCtx)).rejects.toMatchObject({ code: "forbidden" });
-                await expect(handler(hubMcpPostReq, new URL(hubMcpPostReq.url), reqCtx)).rejects.toMatchObject({
-                  code: "forbidden",
-                });
-                await expect(handler(hubMcpTestReq, new URL(hubMcpTestReq.url), reqCtx)).rejects.toMatchObject({
-                  code: "forbidden",
-                });
                 expect(proxyCalls.length).toBe(0);
-              } else {
-                const proxied = await handler(hubMcpPostReq, new URL(hubMcpPostReq.url), reqCtx);
-                expect(proxied.status).toBe(200);
-                expect(proxyCalls.at(-1)).toEqual({ nodeId, isLocal: true });
               }
+              const proxiedPost = await handler(hubMcpPostReq, new URL(hubMcpPostReq.url), reqCtx);
+              expect(proxiedPost.status).toBe(200);
+              expect(proxyCalls.at(-1)).toEqual({ nodeId, isLocal: reqCtx?.isLocal === true });
+              const proxiedTest = await handler(hubMcpTestReq, new URL(hubMcpTestReq.url), reqCtx);
+              expect(proxiedTest.status).toBe(200);
+              expect(proxyCalls.at(-1)).toEqual({ nodeId, isLocal: reqCtx?.isLocal === true });
 
               // 2. Disabling remote terminal with isLocal=true triggers revocation callback and propagates isLocal=true
               const termDisableReq = new Request(`http://127.0.0.1:4318/api/hub/preferences?node=${nodeId}`, {

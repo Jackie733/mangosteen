@@ -803,11 +803,14 @@ export function GlobalSettingsModal() {
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/30 px-3.5 py-2.5">
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <Server aria-hidden="true" className="size-3.5" />
-                <span>配置设备</span>
+                <Label htmlFor="cli-settings-node" className="text-xs font-normal text-muted-foreground">
+                  配置设备
+                </Label>
               </div>
               <div className="w-full sm:w-56">
                 <SimpleSelect
                   id="cli-settings-node"
+                  aria-label="配置设备"
                   data-testid="cli-settings-node-select"
                   size="sm"
                   value={effectiveCliNodeId}
@@ -889,11 +892,49 @@ export function GlobalSettingsModal() {
       )}
 
       {section === "mcp" && (
-        <McpSettingsSection
-          scope="global"
-          nodeId={multiNode ? cliNodeId : undefined}
-          open={open && section === "mcp"}
-        />
+        <div className="flex flex-col gap-4">
+          {multiNode && (hub?.nodes?.length ?? 0) > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-muted/30 px-3.5 py-2.5">
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Server aria-hidden="true" className="size-3.5" />
+                <Label htmlFor="mcp-settings-node" className="text-xs font-normal text-muted-foreground">
+                  配置设备
+                </Label>
+              </div>
+              <div className="w-full sm:w-56">
+                <SimpleSelect
+                  id="mcp-settings-node"
+                  aria-label="配置设备"
+                  data-testid="mcp-settings-node-select"
+                  size="sm"
+                  value={effectiveCliNodeId}
+                  onValueChange={(next) => {
+                    if (next) setCliNodeId(next);
+                  }}
+                  options={(hub?.nodes ?? []).map((n) => ({
+                    value: n.id,
+                    label: n.isLocal
+                      ? `${n.name}（本机）`
+                      : `${n.name}${n.online ? "" : "（离线）"}`,
+                  }))}
+                />
+              </div>
+            </div>
+          )}
+
+          {!cliNodeOnline ? (
+            <div className="rounded-xl border border-border bg-muted/30 px-4 py-6 text-center text-xs text-muted-foreground">
+              设备「{selectedCliNode?.name ?? effectiveCliNodeId}」当前离线，上线后可查看并配置其全局 MCP Server。
+            </div>
+          ) : (
+            <McpSettingsSection
+              key={effectiveCliNodeId}
+              scope="global"
+              nodeId={multiNode ? effectiveCliNodeId : undefined}
+              open={open && section === "mcp"}
+            />
+          )}
+        </div>
       )}
 
       {section === "workspace" && (

@@ -65,9 +65,8 @@ export async function handleProjectRoutes(
   pathname: string,
   base: string,
   ctx: ProjectApiContext,
-  reqCtx?: { isLocal?: boolean },
+  _reqCtx?: { isLocal?: boolean },
 ): Promise<Response | null> {
-  const isLocal = reqCtx?.isLocal === true;
   if (method === "GET" && pathname === "/api/project") {
     const status = getProjectStatus(base);
     const workspaceKind = resolveWorkspaceKind(status.project);
@@ -355,9 +354,6 @@ export async function handleProjectRoutes(
     if (isGeneralWorkspace(base)) {
       throw new MangosteenError("invalid_input", "内置通用会话空间不支持项目级 MCP 配置，请在全局设置中配置");
     }
-    if (method !== "GET" && !isLocal) {
-      throw new MangosteenError("forbidden", "仅允许在本机管理项目级 MCP Server");
-    }
     if (method === "GET") {
       const projectCfg = readProjectMcpConfig(base);
       const globalCfg = readGlobalMcpConfig();
@@ -400,9 +396,6 @@ export async function handleProjectRoutes(
   if (projectMcpMatch) {
     if (isGeneralWorkspace(base)) {
       throw new MangosteenError("invalid_input", "内置通用会话空间不支持项目级 MCP 配置");
-    }
-    if (!isLocal) {
-      throw new MangosteenError("forbidden", "仅允许在本机管理或测试项目级 MCP Server");
     }
     const serverId = projectMcpMatch[1]!;
     const subAction = projectMcpMatch[2];

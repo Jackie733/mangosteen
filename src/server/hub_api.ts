@@ -1022,9 +1022,6 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (pathname === "/api/hub/mcp") {
-      if (method !== "GET" && !isLocal) {
-        throw new MangosteenError("forbidden", "仅允许在本机管理全局 MCP Server");
-      }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
         return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
@@ -1061,9 +1058,6 @@ export function createHubApiHandler(context: HubApiContext) {
 
     const hubMcpMatch = /^\/api\/hub\/mcp\/([a-z0-9][a-z0-9_-]{0,47})(?:\/(test))?$/.exec(pathname);
     if (hubMcpMatch) {
-      if (!isLocal) {
-        throw new MangosteenError("forbidden", "仅允许在本机管理或测试全局 MCP Server");
-      }
       const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
       if (remoteNodeId && nodeTunnel) {
         return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
