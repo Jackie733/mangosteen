@@ -34,8 +34,8 @@ import {
   getQuickNewTaskShortcutHint,
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
-import { formatCheckFixPrompt } from "../../lib/checkFixPrompt.ts";
-import { formatReviewFixPrompt } from "../../lib/reviewFixPrompt.ts";
+import { formatCheckFixPrompt } from "../../../core/check_fix_prompt.ts";
+import { formatReviewFixPrompt } from "../../../core/review_fix_prompt.ts";
 import {
   applyAuthoritativeTaskDetail,
   invalidateProjectTasks,

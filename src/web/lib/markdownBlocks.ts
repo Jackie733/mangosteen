@@ -246,16 +246,9 @@ export function splitMarkdownBlocks(markdown: string): string[] {
   return sliceTopLevelBlocks(normalized, tree);
 }
 
-export interface MindMapNode {
-  id: string;
-  label: string;
-  depth: number;
-  children: MindMapNode[];
-}
-
 /**
- * Checks whether a `mindmap` / `markmap` fenced block actually uses Mermaid's
- * native `mindmap` grammar (`mindmap\n  root((...))`) rather than Markdown headings/lists.
+ * Checks whether a `mindmap` / `markmap` fenced block uses Mermaid's
+ * native `mindmap` grammar (`mindmap\n  root((...))`).
  */
 export function isMermaidMindmapSyntax(code: string): boolean {
   const firstLine = code
@@ -265,91 +258,4 @@ export function isMermaidMindmapSyntax(code: string): boolean {
     .find((l) => l.length > 0 && !l.startsWith("%%"));
   if (!firstLine) return false;
   return /^mindmap(?:\s|$)/i.test(firstLine);
-}
-
-function stripInlineMarkdown(raw: string): string {
-  return raw
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/\*([^*]+)\*/g, "$1")
-    .replace(/_([^_]+)_/g, "$1")
-    .replace(/~~([^~]+)~~/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .trim();
-}
-
-/**
- * Parses a Markdown heading outline (`# Root\n## Branch\n- Leaf`) or indented bullet/text tree
- * into a rooted `MindMapNode` hierarchy for interactive SVG mind map rendering.
- */
-export function parseMindMapTree(source: string): MindMapNode | null {
-  const rawLines = source.replace(/\r\n?/g, "\n").split("\n");
-  interface Entry {
-    level: number;
-    label: string;
-  }
-  const entries: Entry[] = [];
-  let currentHeadingLevel = 0;
-
-  for (const raw of rawLines) {
-    const expanded = raw.replace(/\t/g, "  ");
-    const trimmed = expanded.trim();
-    if (!trimmed) continue;
-
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
-    if (headingMatch) {
-      const level = headingMatch[1]!.length;
-      currentHeadingLevel = level;
-      const label = stripInlineMarkdown(headingMatch[2]!);
-      if (label) entries.push({ level, label });
-      continue;
-    }
-
-    const indent = expanded.length - expanded.trimStart().length;
-    const listMatch = /^(?:[-*+]|\d+[.)])\s+(.+)$/.exec(trimmed);
-    const label = stripInlineMarkdown(listMatch ? listMatch[1]! : trimmed);
-    if (!label) continue;
-
-    // Indent steps of 2 spaces below current heading (or top level if no headings exist)
-    const indentDepth = Math.floor(indent / 2);
-    const level = currentHeadingLevel > 0 ? currentHeadingLevel + 1 + indentDepth : 1 + indentDepth;
-    entries.push({ level, label });
-  }
-
-  if (entries.length === 0) return null;
-
-  const minLevel = Math.min(...entries.map((e) => e.level));
-  const topLevelCount = entries.filter((e) => e.level === minLevel).length;
-
-  let nextId = 1;
-  const makeNode = (label: string, depth: number): MindMapNode => ({
-    id: `mm-${nextId++}`,
-    label,
-    depth,
-    children: [],
-  });
-
-  const root: MindMapNode =
-    topLevelCount === 1
-      ? makeNode(entries[0]!.label, 0)
-      : makeNode("思维导图", 0);
-
-  const stack: Array<{ level: number; node: MindMapNode }> = [
-    { level: topLevelCount === 1 ? entries[0]!.level : minLevel - 1, node: root },
-  ];
-
-  const startIndex = topLevelCount === 1 ? 1 : 0;
-  for (let i = startIndex; i < entries.length; i++) {
-    const entry = entries[i]!;
-    while (stack.length > 1 && stack[stack.length - 1]!.level >= entry.level) {
-      stack.pop();
-    }
-    const parent = stack[stack.length - 1]!.node;
-    const child = makeNode(entry.label, parent.depth + 1);
-    parent.children.push(child);
-    stack.push({ level: entry.level, node: child });
-  }
-
-  return root;
 }

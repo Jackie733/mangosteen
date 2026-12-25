@@ -20,7 +20,7 @@ import {
   REPO_FILE_LINE_WINDOW,
   REPO_FILE_MAX_RENDERED_LINES,
 } from "../../src/web/components/mangosteen/RepoFilePreview.tsx";
-import { useStreamStore } from "../../src/web/stores/streamStore.ts";
+import { MAX_STREAM_TRACE_EVENTS, useStreamStore } from "../../src/web/stores/streamStore.ts";
 
 describe("ExecutionSteps helpers", () => {
   test("extracts thinking and paired tool steps with durations, error state, and cleaned titles", () => {
@@ -639,7 +639,7 @@ describe("ExecutionSteps helpers", () => {
         2000 + seq,
       );
     }
-    expect(useStreamStore.getState().tracesByRun["run-bg-proj"]!.length).toBe(400);
+    expect(useStreamStore.getState().tracesByRun["run-bg-proj"]!.length).toBe(500);
     expect(useStreamStore.getState().stepCountByRun["run-bg-proj"]).toBe(250);
   });
 
@@ -745,8 +745,27 @@ describe("ExecutionSteps helpers", () => {
     expect(computeTraceSeqGapSignature([mkEvt(2), mkEvt(3)])).toBe("0->2");
     expect(computeTraceSeqGapSignature([mkEvt(1), mkEvt(2), mkEvt(5), mkEvt(6)])).toBe("2->5");
     expect(computeTraceSeqGapSignature([mkEvt(2), mkEvt(5), mkEvt(9)])).toBe("0->2,2->5,5->9");
-    const fullWindow = Array.from({ length: 400 }, (_, i) => mkEvt(51 + i));
+    // Missing leading events below MAX_STREAM_TRACE_EVENTS (2000) must still trigger hydration.
+    const partialWindow = Array.from({ length: 500 }, (_, i) => mkEvt(51 + i));
+    expect(computeTraceSeqGapSignature(partialWindow)).toBe("0->51");
+    const fullWindow = Array.from({ length: MAX_STREAM_TRACE_EVENTS }, (_, i) => mkEvt(51 + i));
     expect(computeTraceSeqGapSignature(fullWindow)).toBeNull();
+  });
+
+  test("notice events that flush assistant prose advance the shared trailing-text boundary without duplication", () => {
+    const events: RunTraceEvent[] = [
+      { seq: 1, ts: 1000, type: "assistant.message", turnIndex: 1, text: "First phase summary" },
+      { seq: 2, ts: 1100, type: "user.steer", turnIndex: 1, steerId: "s-1", mode: "native_mid_turn", text: "Switch to approach B" },
+      { seq: 3, ts: 1200, type: "assistant.message", turnIndex: 1, text: "Updated plan after steer" },
+      { seq: 4, ts: 1300, type: "context.compaction", turnIndex: 1, mode: "explicit" },
+      { seq: 5, ts: 1400, type: "assistant.message", turnIndex: 1, text: "Final trailing response" },
+    ];
+    const timeline = buildProcessTimeline(events);
+    expect(extractRenderedProseTexts(timeline)).toEqual([
+      "First phase summary",
+      "Updated plan after steer",
+    ]);
+    expect(resolveTrailingLiveText(events)).toBe("Final trailing response");
   });
 
   test("P2-2 & P2-3: older global snapshot cannot resurrect runs removed by newer project snapshot, and removed runs bridge reply state through settlement", () => {

@@ -199,6 +199,9 @@ export class HubExecutor {
       onAvailableCommands: (harness, commands, runtimeIdentity) => {
         this.harnessCatalog.updateSlashCommands(harness, commands, runtimeIdentity);
       },
+      onDiscoveredModels: (agentId, models) => {
+        this.harnessCatalog.updateDiscoveredCustomAcpModels(agentId, models);
+      },
       workerPoolOptions: options.workerPoolOptions,
     });
 
@@ -626,10 +629,14 @@ export class HubExecutor {
     }
 
     if (target.harness === "codex") {
+      const codeRoot = task.worktree.enabled && task.worktree.path ? task.worktree.path : base;
+      const codexExecutable = harnesses.find((h) => h.id === "codex")?.executable;
       const res = await this.supervisor.compactCodexThread({
         root: base,
         taskId,
         threadId: existingCursor.sessionId,
+        cwd: codeRoot,
+        executable: codexExecutable,
       });
       if (!res.ok) {
         return { handled: false };
@@ -752,6 +759,8 @@ export class HubExecutor {
     });
 
     let prompt = "";
+    let developerInstructions: string | undefined;
+    let promptWithoutRolePrefix: string | undefined;
     let promptSections: HandoffSectionMetric[] = [];
     let truncatedSections: string[] = [];
     let fallbackFreshPrompt: string | (() => string) | undefined;
@@ -920,6 +929,8 @@ export class HubExecutor {
         excludeMessageId: opts.userMessageId,
       });
       prompt = builtTurn.prompt;
+      developerInstructions = builtTurn.rolePrefix;
+      promptWithoutRolePrefix = builtTurn.promptWithoutRolePrefix;
       promptSections = builtTurn.sections;
       truncatedSections = builtTurn.truncatedSections;
       if (opts.forceNativeCompact && isProtocolOnlyHarness(target.harness)) {
@@ -1094,6 +1105,8 @@ export class HubExecutor {
       targetHarnessInfo,
       harnesses,
       prompt,
+      ...(developerInstructions ? { developerInstructions } : {}),
+      ...(promptWithoutRolePrefix ? { promptWithoutRolePrefix } : {}),
       fallbackFreshPrompt,
       ...(nativeSlashPrompt ? { nativeSlashPrompt } : {}),
       ...(fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt } : {}),
@@ -1104,7 +1117,6 @@ export class HubExecutor {
       existingCursor,
       handoffMode,
       parentRunId: opts.parentRunId,
-      disableRpcStdio: opts.disableRpcStdio,
       summarySignal: opts.summarySignal,
       consumeQueuedTurnId: opts.consumeQueuedTurnId,
       tracePath,

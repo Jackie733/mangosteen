@@ -17,7 +17,7 @@ import {
 import type { ModelTarget, TaskCheckResult, TaskDetail } from "../../../core/types.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../../../hub/types.ts";
 import { api, type SandboxPreviewInfo } from "../../api.ts";
-import { isFailedCheckResult } from "../../lib/checkFixPrompt.ts";
+import { isFailedCheckResult } from "../../../core/check_fix_prompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { cn } from "../../lib/utils.ts";
 import { Alert, AlertDescription } from "../ui/alert.tsx";

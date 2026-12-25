@@ -339,7 +339,10 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
                   return [];
                 },
                 listPendingElicitations: () => [{ runId: "run-local", elicitationId: "el-local" }],
+                listActiveRuns: () => [],
                 getActiveRuns: () => [],
+                getActiveTaskIdsForRoot: () => new Set<string>(),
+                getRuntimeSignalsForRoot: () => new Map(),
                 getActivePipelinePhases: () => [],
                 getModelCooldownsSnapshot: () => ({}),
                 getPoolCooldownsSnapshot: () => ({}),
@@ -353,6 +356,12 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
                 findNodeForElicitation: () => nodeId,
                 findNodeForRun: () => nodeId,
                 listNodes: () => [],
+                listNodeSummaries: (local: unknown) => [local],
+                listRemoteProjects: () => [],
+                listRemoteActiveRuns: () => [],
+                listRemotePendingElicitations: () => [],
+                listRemoteActivePipelinePhases: () => [],
+                listRemoteHarnesses: () => ({}),
               } as never,
               defaultRoot: repo,
               hubMode: true,
@@ -406,13 +415,13 @@ describe("Server Auth, Routing, Hub/Project API & CLI Property Tests (Historical
               expect(localProjectApiCalls).toBe(1);
               expect(proxyCalls.length).toBe(beforeProxyCount);
 
-              // 4. Hub mode rejects ?project=default and never calls refreshHarnesses on GET /api/hub/harnesses
+              // 4. Hub mode rejects ?project=default and never calls refreshHarnesses on GET /api/hub/state
               const defReq = new Request("http://127.0.0.1:4318/api/tasks?project=default");
               await expect(handler(defReq, new URL(defReq.url), { isLocal: true })).rejects.toMatchObject({
                 code: "not_found",
               });
-              const harnessReq = new Request("http://127.0.0.1:4318/api/hub/harnesses");
-              expect((await handler(harnessReq, new URL(harnessReq.url), { isLocal: true })).status).toBe(200);
+              const stateReq = new Request("http://127.0.0.1:4318/api/hub/state");
+              expect((await handler(stateReq, new URL(stateReq.url), { isLocal: true })).status).toBe(200);
               expect(refreshHarnessesCalls).toBe(0);
             } finally {
               handler.stop();

@@ -68,7 +68,7 @@ describe("Mangosteen Server General Workspace API", () => {
     const { plainDir } = makeNonGitWorkspace();
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -79,7 +79,7 @@ describe("Mangosteen Server General Workspace API", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -234,7 +234,7 @@ describe("Mangosteen Server General Workspace API", () => {
     const { project } = registerHubProject(repoRoot, { name: "PromoRepo", activate: false });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
@@ -244,7 +244,7 @@ describe("Mangosteen Server General Workspace API", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
           done,
           cancel: () => {},
@@ -440,7 +440,7 @@ describe("Mangosteen Server General Workspace API", () => {
       releaseRun = resolve;
     });
     const blockingDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-blocking", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
@@ -451,7 +451,7 @@ describe("Mangosteen Server General Workspace API", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
           done,
           cancel: () => {
@@ -547,12 +547,12 @@ describe("Mangosteen Server General Workspace API", () => {
     const { root: genRoot } = ensureGeneralWorkspaceInitializedSync();
 
     const fastDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-fast", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
         done: (async () => {
           options.onReplyText("ok");

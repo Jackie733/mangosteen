@@ -36,10 +36,8 @@ import { gfm } from "micromark-extension-gfm";
 import ReactMarkdown, { type Components, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { scratchFileUrl, taskAttachmentUrl, taskDiffImageUrl } from "../../api.ts";
-import { isChartLanguage } from "../../lib/chartSpec.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { getCachedHighlighter, loadCodeHighlighter } from "../../lib/codeHighlightLoader.ts";
-import { isDecisionLanguage } from "../../lib/decisionSpec.ts";
 import {
   canManuallyPreviewHtml,
   isHtmlLanguage,
@@ -59,13 +57,10 @@ import { useUiStore } from "../../stores/uiStore.ts";
 import { Button } from "../ui/button.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { ImageLightbox, isSameOriginDownloadUrl, type LightboxImageItem } from "./AttachmentPreview.tsx";
-import { ChartBlock } from "./ChartBlock.tsx";
-import { DecisionCard } from "./DecisionCard.tsx";
 import { useFileLinkHandler, type FileLinkHandler } from "./FileLinkContext.tsx";
 import { HtmlSandboxPreview } from "./HtmlSandboxPreview.tsx";
 import { useMarkdownMediaContext, type MarkdownMediaContextValue } from "./MarkdownMediaContext.tsx";
 import { MermaidDiagram } from "./MermaidDiagram.tsx";
-import { MindMapView } from "./MindMapView.tsx";
 
 const InsideMarkdownLinkContext = createContext(false);
 
@@ -257,7 +252,6 @@ function shortBlockHash(input: string): string {
 
 function CodeBlock({ code, lang }: { code: string; lang: string }) {
   const blockCtx = useContext(MarkdownBlockContext);
-  const theme = useUiStore((s) => s.resolvedTheme);
   const lowerLang = lang.trim().toLowerCase();
   // Use one uniform identity scheme across both streaming block renders and historical full-document renders.
   const stateKey = blockCtx.scopeKey
@@ -276,21 +270,12 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
         blockCtx.unclosedFence.body === code,
     );
 
-  // Route diagram, mindmap, declarative chart/decision, and sandboxed HTML fences
+  // Route diagram and sandboxed HTML fences
   if (lowerLang === "mermaid") {
     return <MermaidDiagram code={code} streaming={blockCtx.streaming} />;
   }
-  if (lowerLang === "mindmap" || lowerLang === "markmap") {
-    if (isMermaidMindmapSyntax(code)) {
-      return <MermaidDiagram code={code} streaming={blockCtx.streaming} />;
-    }
-    return <MindMapView code={code} dark={theme === "dark"} stateKey={stateKey} />;
-  }
-  if (isChartLanguage(lowerLang)) {
-    return <ChartBlock code={code} streaming={isUnclosedThisBlock} stateKey={stateKey} />;
-  }
-  if (isDecisionLanguage(lowerLang)) {
-    return <DecisionCard code={code} streaming={isUnclosedThisBlock} stateKey={stateKey} />;
+  if ((lowerLang === "mindmap" || lowerLang === "markmap") && isMermaidMindmapSyntax(code)) {
+    return <MermaidDiagram code={code} streaming={blockCtx.streaming} />;
   }
   if (isHtmlLanguage(lowerLang)) {
     if (isUnclosedThisBlock) {

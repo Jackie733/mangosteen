@@ -148,8 +148,27 @@ export class DeliverySummarizer {
     });
     this.summaryWaiters.set(token, resolveWaiter);
     const summaryTimeout = new AbortController();
+    const timeoutMs = opts.timeoutMs ?? DELIVERY_SUMMARY_TIMEOUT_MS;
+    const startupTimeoutMs = Math.max(timeoutMs, 15_000);
+    let runId: string | undefined;
+    let resolveStartupAbort!: () => void;
+    const startupAbortPromise = new Promise<never>((_resolve, reject) => {
+      resolveStartupAbort = () => reject(new Error("summary_startup_timeout"));
+    });
+    // Prevent unhandled rejection if startupAbortPromise rejects after startRun already won.
+    startupAbortPromise.catch(() => {});
+    const triggerTimeout = () => {
+      summaryTimeout.abort();
+      const currentRunId = this.summaryRunIds.get(token) ?? runId;
+      if (currentRunId) {
+        this.deps.supervisor.abortRunningHandle(currentRunId);
+      }
+      this.resolveWaiter(token, { succeeded: false, replyText: "", timedOut: true, reason: "timeout" });
+      resolveStartupAbort();
+    };
+    const startupTimer = setTimeout(triggerTimeout, startupTimeoutMs);
+    startupTimer.unref?.();
 
-    let runId: string;
     let summarizeStarted = false;
     try {
       const hasUsableHarness = harnesses.some((h) => h.installed && (h.defaultModel || h.models.length > 0));
@@ -157,46 +176,57 @@ export class DeliverySummarizer {
         (h) => h.id === resolvedTarget.harness && h.installed && (h.defaultModel || h.models.length > 0),
       );
       if (!hasUsableHarness || !harnessUsable) {
+        clearTimeout(startupTimer);
         this.summaryWaiters.delete(token);
         return fallbackResponse(resolvedTarget, "no_usable_harness");
       }
 
+      const startRunPromise = this.deps.startRun({
+        root: base,
+        taskId,
+        action: "summarize",
+        dispatchReason: "delivery_suggest",
+        userText: "",
+        runnerOverride: resolvedTarget,
+        summarizeToken: token,
+        summarySignal: summaryTimeout.signal,
+      });
       try {
-        runId = await this.deps.startRun({
-          root: base,
-          taskId,
-          action: "summarize",
-          dispatchReason: "delivery_suggest",
-          userText: "",
-          runnerOverride: resolvedTarget,
-          summarizeToken: token,
-          summarySignal: summaryTimeout.signal,
-        });
-      } catch {
+        runId = await Promise.race([startRunPromise, startupAbortPromise]);
+      } catch (err) {
+        clearTimeout(startupTimer);
+        const timedOutDuringStart = err instanceof Error && err.message === "summary_startup_timeout";
+        if (timedOutDuringStart) {
+          // If a stalled startRun eventually resolves after we gave up, abort that late run immediately.
+          void startRunPromise
+            .then((lateRunId) => {
+              if (lateRunId) this.deps.supervisor.abortRunningHandle(lateRunId);
+            })
+            .catch(() => {});
+        }
         const failedRunId = this.summaryRunIds.get(token);
         this.summaryWaiters.delete(token);
         this.summaryRunIds.delete(token);
         if (failedRunId) {
           this.deps.supervisor.forceCleanupPartialRun(failedRunId, taskKey);
         }
-        return fallbackResponse(resolvedTarget, "run_start_failed");
+        return fallbackResponse(resolvedTarget, timedOutDuringStart ? "timeout" : "run_start_failed");
       }
+      clearTimeout(startupTimer);
       summarizeStarted = true;
       this.summaryRunIds.set(token, runId);
+      if (summaryTimeout.signal.aborted) {
+        this.deps.supervisor.abortRunningHandle(runId);
+      }
     } finally {
+      clearTimeout(startupTimer);
       this.deps.supervisor.removePendingStart(taskKey);
       if (!summarizeStarted) {
         await this.deps.drainNextQueuedTurn(base, taskId).catch(() => {});
       }
     }
 
-    const timeoutMs = opts.timeoutMs ?? DELIVERY_SUMMARY_TIMEOUT_MS;
-    const timer = setTimeout(() => {
-      summaryTimeout.abort();
-      const currentRunId = this.summaryRunIds.get(token) ?? runId;
-      this.deps.supervisor.abortRunningHandle(currentRunId);
-      this.resolveWaiter(token, { succeeded: false, replyText: "", timedOut: true, reason: "timeout" });
-    }, timeoutMs);
+    const timer = setTimeout(triggerTimeout, timeoutMs);
     timer.unref?.();
 
     let completion: SummaryCompletion;

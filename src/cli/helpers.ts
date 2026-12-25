@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import { canonicalRoot } from "../core/fs.ts";
 
 export function resolveDefaultRoot(): string {
@@ -38,8 +37,4 @@ export function helpText(): string {
     "  --json           以 JSON 格式输出",
     "  --help           显示帮助信息",
   ].join("\n");
-}
-
-export function resolveSafeSubPath(base: string, rel: string): string {
-  return path.resolve(base, rel);
 }

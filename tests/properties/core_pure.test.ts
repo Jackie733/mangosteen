@@ -6,9 +6,9 @@ import {
   isFailedCheckResult,
   isGeneratedCheckFixPrompt,
 } from "../../src/core/check_fix_prompt.ts";
-import { extractMessageRef, MangosteenError } from "../../src/core/errors.ts";
-import { buildGiteeReasonMessageDetails, viewGiteePr } from "../../src/core/gitee.ts";
-import { buildGitHubReasonMessageDetails, viewGitHubPr } from "../../src/core/github.ts";
+import { MangosteenError } from "../../src/core/errors.ts";
+import { viewGiteePr } from "../../src/core/gitee.ts";
+import { viewGitHubPr } from "../../src/core/github.ts";
 import {
   createReplySegmentTracker,
   isBriefPreToolCommentary,
@@ -478,7 +478,7 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
         } catch (err) {
           expect(err).toBeInstanceOf(MangosteenError);
           expect((err as MangosteenError).code).toBe("invalid_input");
-          expect(extractMessageRef(err)).not.toBeNull();
+          expect(typeof (err as MangosteenError).details?.messageKey).toBe("string");
         }
       }),
       pbtParams(),
@@ -549,7 +549,7 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
             validateGitRemoteName(raw);
           } catch (err) {
             expect(err).toBeInstanceOf(MangosteenError);
-            expect(extractMessageRef(err)).not.toBeNull();
+            expect(typeof (err as MangosteenError).details?.messageKey).toBe("string");
           }
         }
       }),
@@ -583,69 +583,6 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
         },
       ),
       pbtParams({ numRuns: 40 }),
-    );
-
-    fc.assert(
-      fc.property(
-        fc.record({
-          tokenConfigured: fc.boolean(),
-          authenticated: fc.boolean(),
-          repo: fc.option(fc.constant("org/repo"), { nil: null }),
-          reasonCode: fc.constantFrom(
-            undefined,
-            "token_missing" as const,
-            "auth_invalid_response" as const,
-            "auth_failed" as const,
-            "network_failed" as const,
-            "repo_missing" as const,
-          ),
-          reasonDetail: fc.option(fc.oneof(fc.constant(""), fc.constant("   "), fc.string({ maxLength: 40 })), { nil: undefined }),
-          httpStatus: fc.option(fc.constantFrom(401, 403, 404, 500), { nil: undefined }),
-        }),
-        fc.record({
-          ghInstalled: fc.boolean(),
-          authenticated: fc.boolean(),
-          repo: fc.option(fc.constant("org/repo"), { nil: null }),
-          reasonCode: fc.constantFrom(
-            undefined,
-            "gh_missing" as const,
-            "gh_unauthenticated" as const,
-            "repo_missing" as const,
-          ),
-        }),
-        (giteeStatus, ghStatus) => {
-          const giteeMsg = buildGiteeReasonMessageDetails(giteeStatus);
-          expect(giteeMsg.messageKey.length).toBeGreaterThan(0);
-          if (giteeMsg.messageParams && "detail" in giteeMsg.messageParams) {
-            expect(String(giteeMsg.messageParams.detail).trim().length).toBeGreaterThan(0);
-          }
-          const ghMsg = buildGitHubReasonMessageDetails(ghStatus);
-          expect(ghMsg.messageKey.length).toBeGreaterThan(0);
-        },
-      ),
-      pbtParams(),
-    );
-
-    // extractMessageRef filters only string|number params and returns null for non-Mangosteen errors
-    fc.assert(
-      fc.property(
-        fc.stringMatching(/^[a-z.]{1,24}$/),
-        fc.dictionary(
-          fc.stringMatching(/^[a-z]{1,8}$/),
-          fc.oneof(fc.string({ maxLength: 10 }), fc.integer(), fc.boolean(), fc.constant(null)),
-        ),
-        (key, params) => {
-          const err = new MangosteenError("invalid_input", "msg", { messageKey: key, messageParams: params });
-          const ref = extractMessageRef(err);
-          expect(ref).not.toBeNull();
-          expect(ref!.key).toBe(key);
-          for (const v of Object.values(ref!.params ?? {})) {
-            expect(typeof v === "string" || typeof v === "number").toBe(true);
-          }
-          expect(extractMessageRef(new Error("plain"))).toBeNull();
-        },
-      ),
-      pbtParams(),
     );
   });
 

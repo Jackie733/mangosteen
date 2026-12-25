@@ -11,6 +11,7 @@ import type { GitHubCommandDeps } from "../core/github.ts";
 
 export const DEFAULT_PR_WATCH_INTERVAL_MS = 3 * 60_000;
 const MAX_PR_SYNC_CONCURRENCY = 2;
+const MAX_NOTIFIED_CI_FAILURES = 512;
 
 export interface PrWatcherOptions {
   getRoots: () => string[];
@@ -89,6 +90,7 @@ export class PrWatcher {
           continue;
         }
         for (const item of openTasks) {
+          if (!item.hasDelivery) continue;
           try {
             const state = readTaskState(base, item.id);
             const pr = state.delivery?.pr;
@@ -147,6 +149,11 @@ export class PrWatcher {
               const dedupeKey = `${target.root}::${target.taskId}::${res.pr.number}::${res.pr.headRefOid ?? "unknown"}`;
               if (!this.notifiedCiFailures.has(dedupeKey)) {
                 this.notifiedCiFailures.add(dedupeKey);
+                while (this.notifiedCiFailures.size > MAX_NOTIFIED_CI_FAILURES) {
+                  const oldest = this.notifiedCiFailures.values().next().value;
+                  if (!oldest) break;
+                  this.notifiedCiFailures.delete(oldest);
+                }
                 summary.ciFailuresNotified += 1;
                 const failedList =
                   res.pr.ciFailedNames && res.pr.ciFailedNames.length > 0

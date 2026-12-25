@@ -41,7 +41,7 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
     let turnNum = 0;
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({
         command: process.execPath,
@@ -68,7 +68,7 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},

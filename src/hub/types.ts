@@ -80,7 +80,6 @@ export interface ModelPriceOverride {
 }
 
 export interface HubObservabilityConfig {
-  traceRetentionDays?: number;
   billingOverrides?: Record<string, RunBillingMode>;
   pricingOverrides?: Record<string, ModelPriceOverride>;
 }
@@ -120,11 +119,6 @@ export interface HubTerminalConfig {
   allowRemote?: boolean;
 }
 
-export interface HubSandboxConfig {
-  /** Additional host environment variable names or `PREFIX_*` patterns explicitly allowed through env sanitization. */
-  extraEnvAllowlist?: string[];
-}
-
 /** Feishu private-chat bot settings. The App Secret is stored separately in a 0600 file, never here. */
 export interface HubFeishuConfig {
   enabled?: boolean;
@@ -143,7 +137,6 @@ export interface HubConfig {
   modelVisibility?: HubModelVisibilityConfig;
   notifications?: HubNotificationsConfig;
   terminal?: HubTerminalConfig;
-  sandbox?: HubSandboxConfig;
   feishu?: HubFeishuConfig;
 
   observability?: HubObservabilityConfig;

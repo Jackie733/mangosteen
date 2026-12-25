@@ -4,7 +4,6 @@ import {
   detectLanguageFromText,
   normalizeOutputLanguage,
   resolveConfiguredOutputLanguage,
-  resolveEffectiveOutputLanguage,
 } from "../../src/core/language.ts";
 
 describe("Output Language Resolution", () => {
@@ -25,9 +24,5 @@ describe("Output Language Resolution", () => {
     expect(resolveConfiguredOutputLanguage({ projectLanguage: "en", hubLanguage: "zh-CN" })).toBe("en");
     expect(resolveConfiguredOutputLanguage({ hubLanguage: "zh-CN" })).toBe("zh-CN");
     expect(resolveConfiguredOutputLanguage({})).toBe("auto");
-    expect(resolveEffectiveOutputLanguage({ projectLanguage: "en", hubLanguage: "zh-CN" })).toBe("en");
-    expect(resolveEffectiveOutputLanguage({ hubLanguage: "en" })).toBe("en");
-    expect(resolveEffectiveOutputLanguage({ contextText: "Please explain this diff clearly" })).toBe("en");
-    expect(resolveEffectiveOutputLanguage({})).toBe("zh-CN");
   });
 });

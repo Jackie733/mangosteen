@@ -23,7 +23,7 @@ describe("Mangosteen v7 Browser E2E — Unified Stepped Elicitation & Codex Asyn
       const recordedResponses: Array<{ scenario: string; response?: ElicitationResponsePayload; prompt?: string }> = [];
 
       const mockDriver: HarnessRunDriver = {
-        id: "headless_cli",
+        id: "mock",
         canHandle: () => true,
         resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
         capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -317,7 +317,7 @@ describe("Mangosteen v7 Browser E2E — Unified Stepped Elicitation & Codex Asyn
           })();
 
           return {
-            driverId: "headless_cli",
+            driverId: "mock",
             capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
             done,
             cancel: () => {},

@@ -270,6 +270,15 @@ export type RunTraceEvent =
   | {
       seq: number;
       ts: number;
+      type: "tool.progress";
+      turnIndex: number;
+      callId: string;
+      outputDelta?: string;
+      statusText?: string;
+    }
+  | {
+      seq: number;
+      ts: number;
       type: "tool.end";
       turnIndex: number;
       callId: string;

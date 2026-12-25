@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { HARNESS_IDS, REASONING_EFFORTS, type ModelTarget, type ReasoningEffort } from "../../core/types.ts";
+import { browserStorage, readPrefixedStorageEntries, type StorageLike } from "./storageHelpers.ts";
 
 /** 按项目记住 Composer 上次显式选择的模型，仅保存在本地浏览器。 */
 export const LAST_MODEL_KEY_PREFIX = "mgs-composer-last-model::";
@@ -11,14 +12,6 @@ export const SUMMARIZER_MODEL_KEY_PREFIX = "mgs-summarizer-last-model::";
 export const MODEL_EFFORT_KEY_PREFIX = "mgs-model-effort::";
 
 export type RememberedModelEffort = ReasoningEffort | "default";
-
-interface StorageLike {
-  readonly length: number;
-  key: (index: number) => string | null;
-  getItem: (key: string) => string | null;
-  setItem: (key: string, value: string) => void;
-  removeItem: (key: string) => void;
-}
 
 export interface LastModelState {
   targetsByProject: Record<string, ModelTarget>;
@@ -63,65 +56,35 @@ export function normalizeLastModelTarget(raw: unknown): ModelTarget | null {
   return { harness, model, reasoningEffort };
 }
 
-function browserStorage(): StorageLike | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function readScopedModels(storage: StorageLike | null, prefix: string): Record<string, ModelTarget> | null {
-  if (!storage) return {};
-  try {
-    const names: string[] = [];
-    const total = storage.length;
-    for (let i = 0; i < total; i += 1) {
-      const name = storage.key(i);
-      if (typeof name === "string" && name.startsWith(prefix)) names.push(name);
+  const entries = readPrefixedStorageEntries(storage, prefix);
+  if (entries === null) return null;
+  const targets: Record<string, ModelTarget> = {};
+  for (const [projectKey, raw] of entries) {
+    if (!raw) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
     }
-    const targets: Record<string, ModelTarget> = {};
-    for (const name of names) {
-      const projectKey = name.slice(prefix.length);
-      if (!projectKey) continue;
-      const raw = storage.getItem(name);
-      if (!raw) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(raw);
-      } catch {
-        continue;
-      }
-      const target = normalizeLastModelTarget(parsed);
-      if (target) targets[projectKey] = target;
-    }
-    return targets;
-  } catch {
-    return null;
+    const target = normalizeLastModelTarget(parsed);
+    if (target) targets[projectKey] = target;
   }
+  return targets;
 }
 
 function readModelEfforts(storage: StorageLike | null): Record<string, RememberedModelEffort> | null {
-  if (!storage) return {};
-  try {
-    const names: string[] = [];
-    const total = storage.length;
-    for (let i = 0; i < total; i += 1) {
-      const name = storage.key(i);
-      if (typeof name === "string" && name.startsWith(MODEL_EFFORT_KEY_PREFIX)) names.push(name);
-    }
-    const efforts: Record<string, RememberedModelEffort> = {};
-    for (const name of names) {
-      const modelKey = normalizeModelEffortKey(name.slice(MODEL_EFFORT_KEY_PREFIX.length));
-      if (!modelKey) continue;
-      const raw = storage.getItem(name);
-      const effort = normalizeRememberedModelEffort(raw);
-      if (effort) efforts[modelKey] = effort;
-    }
-    return efforts;
-  } catch {
-    return null;
+  const entries = readPrefixedStorageEntries(storage, MODEL_EFFORT_KEY_PREFIX);
+  if (entries === null) return null;
+  const efforts: Record<string, RememberedModelEffort> = {};
+  for (const [rawKey, raw] of entries) {
+    const modelKey = normalizeModelEffortKey(rawKey);
+    if (!modelKey) continue;
+    const effort = normalizeRememberedModelEffort(raw);
+    if (effort) efforts[modelKey] = effort;
   }
+  return efforts;
 }
 
 function persistScopedModel(

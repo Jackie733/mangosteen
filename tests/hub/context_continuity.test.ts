@@ -365,84 +365,6 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     expect(latest.providerSessions["lead::codex"]?.sessionId).toBe("sess-new");
   });
 
-  test("6: Headless expired session automatically invalidates cursor and retries once with fresh_handoff", async () => {
-    const repoRoot = makeTempGitRepo();
-    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
-    const task = await createTask(repoRoot, { title: "Headless expiry" });
-    await createTaskWorktree(repoRoot, task.id);
-
-    let callCount = 0;
-    const seenResumedIds: Array<string | undefined> = [];
-    const headlessMock: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: true, osSandbox: "none" }),
-      resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock-headless", stdioPipe: false }),
-      attach: (_child, options) => {
-        callCount += 1;
-        seenResumedIds.push(options.resumedSessionId);
-        if (callCount === 1) {
-          options.onSessionId("agy-sess-1");
-          options.onReplyText("turn 1 done");
-          return {
-            driverId: "headless_cli",
-            capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: true, osSandbox: "none" },
-            done: Promise.resolve({ exitCode: 0, sessionId: "agy-sess-1" }),
-            cancel: () => {},
-            flush: () => {},
-            readReplyTail: () => "",
-          };
-        }
-        if (callCount === 2) {
-          options.onDisplayText("Error: conversation not found: agy-sess-1\n");
-          return {
-            driverId: "headless_cli",
-            capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: true, osSandbox: "none" },
-            done: Promise.resolve({ exitCode: 1, errorMessage: "conversation not found" }),
-            cancel: () => {},
-            flush: () => {},
-            readReplyTail: () => "",
-          };
-        }
-        options.onSessionId("agy-sess-2");
-        options.onReplyText("turn 2 recovered");
-        return {
-          driverId: "headless_cli",
-          capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: true, osSandbox: "none" },
-          done: Promise.resolve({ exitCode: 0, sessionId: "agy-sess-2" }),
-          cancel: () => {},
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
-
-    const executor = new HubExecutor({
-      initialHarnesses: makeHarnessCatalog(),
-      driverRegistry: new RunDriverRegistry([headlessMock]),
-    });
-
-    await executor.dispatchTaskTurn(repoRoot, task.id, {
-      text: "First task prompt",
-      runnerOverride: { harness: "agy", model: "gemini-4-hydrogen" },
-    });
-    await waitForTaskIdle(executor, repoRoot, task.id);
-
-    await executor.dispatchTaskTurn(repoRoot, task.id, {
-      text: "Second prompt after expiry",
-      runnerOverride: { harness: "agy", model: "gemini-4-hydrogen" },
-    });
-    await waitForTaskIdle(executor, repoRoot, task.id);
-
-    expect(callCount).toBe(3);
-    expect(seenResumedIds).toEqual([undefined, "agy-sess-1", undefined]);
-    const state = getTask(repoRoot, task.id).state;
-    expect(state.runs.at(-1)?.status).toBe("succeeded");
-    expect(state.runs.at(-1)?.handoffMode).toBe("fresh_handoff");
-    expect(state.providerSessions["lead::agy"]?.sessionId).toBe("agy-sess-2");
-    expect(state.providerSessions["lead::agy"]?.healthy).toBe(true);
-  });
-
   test("7: /compact sets compactedUpToMessageId, carries modifiedFiles, and excludes pre-compaction messages from next Hot Brief", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
@@ -580,7 +502,7 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
 
     const capturedPrompts: string[] = [];
     const fakeDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false }),
       resolveSpawn: () => ({
@@ -593,7 +515,7 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
         capturedPrompts.push(options.prompt);
         options.onReplyText("Done turn.");
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
           done: Promise.resolve({ exitCode: 0 }),
           cancel: () => {},
@@ -654,7 +576,7 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     let allowSteer = true;
 
     const fakeDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: false }),
       resolveSpawn: () => ({
@@ -672,7 +594,7 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: false },
           done,
           cancel: () => releaseRun.resolve(),

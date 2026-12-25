@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { createLineFramer } from "./drivers/jsonrpc_process.ts";
 import {
   formatElicitationAnswerSummary,
   normalizePersistedQuestions,
@@ -23,7 +24,6 @@ import type { CapturedGeneratedMedia } from "./media_ingest.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
-  extractMgsCommand,
   formatToolInputBounded,
   formatToolOutputBounded,
   formatTraceTextBounded,
@@ -37,6 +37,8 @@ export interface CodexAppServerOptions {
   prompt: string;
   /** Optional developer-role instructions delivered via Codex `thread/start` `developerInstructions`. */
   developerInstructions?: string;
+  /** Prompt text with `role_prefix` omitted when `developerInstructions` is sent via `thread/start`. */
+  promptWithoutRolePrefix?: string;
   fallbackFreshPrompt?: string | (() => string);
   /** Local image file paths to send as native `localImage` items in `turn/start`. */
   inputImages?: string[];
@@ -80,7 +82,11 @@ export interface CodexAppServerHandle {
     reusable?: boolean;
   }>;
   cancel: () => void;
-  gracefulInterrupt: (graceMs?: number, onBeforeInterrupt?: () => void) => Promise<boolean>;
+  gracefulInterrupt: (
+    graceMs?: number,
+    onBeforeInterrupt?: () => void,
+    onBeforeHardCancel?: () => void,
+  ) => Promise<boolean>;
   steer: (input: { text: string; steerId: string }) => Promise<SteerResult>;
 }
 
@@ -482,6 +488,8 @@ interface CodexActiveThreadState {
   threadId: string;
   cwd: string;
   sandboxMode: CodexNativeSandboxMode;
+  model?: string;
+  inPlanCollaborationMode?: boolean;
 }
 
 interface CodexTurnBinding {
@@ -751,7 +759,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
   let childExited = false;
   let initialized = false;
   let granularApprovalUnsupported = false;
-  let lineBuf = "";
   let activeThread: CodexActiveThreadState | null = null;
   let currentTurn: CodexTurnBinding | null = null;
   const pending = new Map<number, PendingRpc>();
@@ -770,7 +777,11 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     }
   };
 
-  const sendRequest = <T = unknown>(method: string, params: Record<string, unknown>): Promise<T> => {
+  const sendRequest = <T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> => {
     const id = nextId++;
     return new Promise<T>((resolve, reject) => {
       // 已关闭的传输必须立即失败，避免在进程退出后继续等待永不返回的响应。
@@ -778,10 +789,24 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         reject(new Error("codex app-server 传输已关闭"));
         return;
       }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (timeoutMs !== undefined) {
+        timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`${method} timed out`));
+        }, Math.max(1, timeoutMs));
+        timer.unref?.();
+      }
       pending.set(id, {
         method,
-        resolve: (res) => resolve(res as T),
-        reject,
+        resolve: (res) => {
+          if (timer) clearTimeout(timer);
+          resolve(res as T);
+        },
+        reject: (err) => {
+          if (timer) clearTimeout(timer);
+          reject(err);
+        },
       });
       writeJsonLine({ jsonrpc: "2.0", id, method, params });
     });
@@ -991,18 +1016,16 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       turn.replyTracker.onToolCall("exec");
       turn.startedToolItems.set(callId, Date.now());
       const command = typeof item.command === "string" ? item.command : "";
-      const mgsCommand = extractMgsCommand("bash", { command });
       const inp = formatToolInputBounded({ command });
       options.onTraceEvent?.({
         type: "tool.start",
         turnIndex: turnNum,
         callId,
         toolName: "exec",
-        category: mgsCommand ? "mgs_cli" : "bash",
+        category: "bash",
         summary: command.replace(/\s+/g, " ").trim().slice(0, 90),
         ...(inp.text !== undefined ? { inputText: inp.text } : {}),
         ...(inp.truncated ? { inputTruncated: true } : {}),
-        ...(mgsCommand ? { mgsCommand } : {}),
       });
       return;
     }
@@ -1012,7 +1035,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       turn.replyTracker.onToolCall(toolName);
       turn.startedToolItems.set(callId, Date.now());
       const argsObj = item.arguments;
-      const mgsCommand = extractMgsCommand(toolName, argsObj);
       const files = extractTouchedFiles(toolName, argsObj).all;
       const inp = formatToolInputBounded(argsObj);
       options.onTraceEvent?.({
@@ -1020,12 +1042,11 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         turnIndex: turnNum,
         callId,
         toolName,
-        category: mgsCommand ? "mgs_cli" : "mcp",
+        category: "mcp",
         summary: summarizeToolInput(argsObj),
         ...(inp.text !== undefined ? { inputText: inp.text } : {}),
         ...(inp.truncated ? { inputTruncated: true } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
-        ...(mgsCommand ? { mgsCommand } : {}),
       });
       return;
     }
@@ -1056,12 +1077,19 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       turn.startedToolItems.set(callId, Date.now());
       const promptPreview = typeof item.prompt === "string" ? item.prompt.replace(/\s+/g, " ").trim().slice(0, 90) : "";
       const summary = promptPreview || toolName;
+      const parentCallId =
+        typeof item.parentCallId === "string"
+          ? item.parentCallId
+          : typeof item.parent_call_id === "string"
+            ? item.parent_call_id
+            : undefined;
       options.onTraceEvent?.({
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName,
-        category: "other",
+        category: "subagent",
         summary,
       });
       return;
@@ -1177,6 +1205,25 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       return;
     }
 
+    if (itemType === "plan") {
+      turn.completedAgentItems.add(callId);
+      const rawText = typeof item.text === "string" ? item.text : turn.agentMessageDeltas.get(callId) ?? "";
+      turn.agentMessageDeltas.delete(callId);
+      const clean = rawText.trim();
+      if (!clean) return;
+      const bounded = formatTraceTextBounded(clean);
+      options.onTraceEvent?.({
+        type: "assistant.message",
+        turnIndex: turnNum,
+        text: bounded.text,
+        phase: "final_answer",
+        ...(bounded.truncated ? { truncated: true } : {}),
+      });
+      options.onDisplayText?.(`${clean}\n`);
+      turn.replyTracker.pushAssistantMessage(clean, "final_answer");
+      return;
+    }
+
     if (itemType === "reasoning") {
       turn.completedReasoningItems.add(callId);
       const summaryTxt = joinTextSegments(item.summary).trim();
@@ -1199,8 +1246,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       const command = typeof item.command === "string" ? item.command : "";
       const rawOut = typeof item.aggregatedOutput === "string" ? item.aggregatedOutput : "";
       const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
-      const mgsCommand = extractMgsCommand("bash", { command });
-      const cat = mgsCommand ? "mgs_cli" : "bash";
       const summary = command.replace(/\s+/g, " ").trim().slice(0, 90);
       if (startedAt === undefined) {
         const inp = formatToolInputBounded({ command });
@@ -1209,11 +1254,10 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           turnIndex: turnNum,
           callId,
           toolName: "exec",
-          category: cat,
+          category: "bash",
           summary,
           ...(inp.text !== undefined ? { inputText: inp.text } : {}),
           ...(inp.truncated ? { inputTruncated: true } : {}),
-          ...(mgsCommand ? { mgsCommand } : {}),
         });
       }
       const boundedOut = formatToolOutputBounded(rawOut);
@@ -1222,7 +1266,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         turnIndex: turnNum,
         callId,
         toolName: "exec",
-        category: cat,
+        category: "bash",
         summary,
         ...(boundedOut.output !== undefined ? { output: boundedOut.output } : {}),
         ...(boundedOut.outputBytes !== undefined ? { outputBytes: boundedOut.outputBytes } : {}),
@@ -1230,7 +1274,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         ...(exitCode !== null && exitCode !== 0 ? { isError: true } : {}),
         exitCode,
         ...(durationMs !== undefined ? { durationMs } : {}),
-        ...(mgsCommand ? { mgsCommand } : {}),
       });
       options.onDisplayText?.(`exec: ${summary}\n`);
       return;
@@ -1239,7 +1282,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     if (itemType === "mcpToolCall" || itemType === "dynamicToolCall") {
       const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool";
       const argsObj = item.arguments;
-      const mgsCommand = extractMgsCommand(toolName, argsObj);
       const files = extractTouchedFiles(toolName, argsObj).all;
       const summary = summarizeToolInput(argsObj);
       if (startedAt === undefined) {
@@ -1249,12 +1291,11 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           turnIndex: turnNum,
           callId,
           toolName,
-          category: mgsCommand ? "mgs_cli" : "mcp",
+          category: "mcp",
           summary,
           ...(inp.text !== undefined ? { inputText: inp.text } : {}),
           ...(inp.truncated ? { inputTruncated: true } : {}),
           ...(files.length > 0 ? { filesTouched: files } : {}),
-          ...(mgsCommand ? { mgsCommand } : {}),
         });
       }
       const boundedOut = formatToolOutputBounded(item.error ?? item.result ?? item.contentItems);
@@ -1264,7 +1305,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         turnIndex: turnNum,
         callId,
         toolName,
-        category: mgsCommand ? "mgs_cli" : "mcp",
+        category: "mcp",
         summary,
         ...(boundedOut.output !== undefined ? { output: boundedOut.output } : {}),
         ...(boundedOut.outputBytes !== undefined ? { outputBytes: boundedOut.outputBytes } : {}),
@@ -1272,7 +1313,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         ...(isError ? { isError: true } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
-        ...(mgsCommand ? { mgsCommand } : {}),
       });
       options.onDisplayText?.(`🔧 调用工具: ${toolName}\n`);
       return;
@@ -1308,13 +1348,20 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       const promptPreview = typeof item.prompt === "string" ? item.prompt.replace(/\s+/g, " ").trim().slice(0, 90) : "";
       const statusStr = typeof item.status === "string" ? item.status : "";
       const summary = promptPreview || toolName;
+      const parentCallId =
+        typeof item.parentCallId === "string"
+          ? item.parentCallId
+          : typeof item.parent_call_id === "string"
+            ? item.parent_call_id
+            : undefined;
       if (startedAt === undefined) {
         options.onTraceEvent?.({
           type: "tool.start",
           turnIndex: turnNum,
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName,
-          category: "other",
+          category: "subagent",
           summary,
         });
       }
@@ -1325,8 +1372,9 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.end",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName,
-        category: "other",
+        category: "subagent",
         summary,
         ...(boundedOut.output !== undefined ? { output: boundedOut.output } : {}),
         ...(statusStr === "failed" ? { isError: true } : {}),
@@ -1501,7 +1549,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       return;
     }
 
-    if (method === "item/agentMessage/delta") {
+    if (method === "item/agentMessage/delta" || method === "item/plan/delta") {
       const delta = typeof params.delta === "string" ? params.delta : "";
       const itemId = typeof params.itemId === "string" ? params.itemId : "";
       if (!delta) return;
@@ -1528,9 +1576,38 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       method === "item/fileChange/outputDelta"
     ) {
       const delta = typeof params.delta === "string" ? params.delta : "";
+      const itemId = typeof params.itemId === "string" ? params.itemId : "";
       if (delta) {
         options.onActivity?.();
         options.onDisplayText?.(delta);
+        if (itemId) {
+          options.onTraceEvent?.({
+            type: "tool.progress",
+            turnIndex: Math.max(1, turn.turnIndex),
+            callId: itemId,
+            outputDelta: delta.slice(0, 512),
+          });
+        }
+      }
+      return;
+    }
+
+    if (method === "item/mcpToolCall/progress") {
+      const itemId = typeof params.itemId === "string" ? params.itemId : "";
+      const statusText =
+        typeof params.message === "string"
+          ? params.message
+          : typeof params.status === "string"
+            ? params.status
+            : "";
+      if (itemId && statusText) {
+        options.onActivity?.();
+        options.onTraceEvent?.({
+          type: "tool.progress",
+          turnIndex: Math.max(1, turn.turnIndex),
+          callId: itemId,
+          statusText: statusText.slice(0, 240),
+        });
       }
       return;
     }
@@ -1699,7 +1776,6 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     }
   };
 
-  const utf8Decoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
   let stderrTail = "";
   const onStderrData = (buf: Buffer) => {
@@ -1714,32 +1790,10 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     }
     stderrTail = combined.length > 512 ? combined.slice(-512) : combined;
   };
-  const onStdoutData = (buf: Buffer) => {
-    if (buf.length > 0) currentTurn?.options.onActivity?.();
-    const chunk = utf8Decoder.write(buf);
-    let nlIdx = chunk.indexOf("\n");
-    if (nlIdx === -1) {
-      lineBuf += chunk;
-      return;
-    }
-    let start = 0;
-    let first = true;
-    while (nlIdx !== -1) {
-      const piece = chunk.slice(start, nlIdx);
-      let line = first ? lineBuf + piece : piece;
-      if (first) {
-        lineBuf = "";
-        first = false;
-      }
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      handleLine(line);
-      start = nlIdx + 1;
-      nlIdx = chunk.indexOf("\n", start);
-    }
-    if (start < chunk.length) {
-      lineBuf = chunk.slice(start);
-    }
-  };
+  const lineFramer = createLineFramer(handleLine, {
+    onActivity: () => currentTurn?.options.onActivity?.(),
+  });
+  const onStdoutData = (buf: Buffer) => lineFramer.push(buf);
 
   const rejectAllPending = (err: Error) => {
     for (const req of pending.values()) {
@@ -1761,7 +1815,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       currentTurn.turnCompleted = true;
       currentTurn.runFinished = true;
     }
-    if (!expectedShutdown) {
+    if (pending.size > 0 || !expectedShutdown) {
       rejectAllPending(new Error(`codex app-server exited unexpectedly (code=${code ?? "null"})`));
     }
   };
@@ -1876,6 +1930,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             activeThread.sandboxMode === sandboxMode,
         );
 
+        let developerInstructionsInjected = false;
         let resolvedThreadId: string | undefined;
         if (hotThreadHit && activeThread) {
           resolvedThreadId = activeThread.threadId;
@@ -1901,8 +1956,10 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
                 turn.actuallyResumedSession = true;
               }
             } catch (err) {
-              // 仅明确“会话不存在/过期”可透明新建；传输中断、超时或瞬时错误必须向上抛出。
-              if (closed || !isSessionExpiredRpcError(err)) throw err;
+              // 仅明确“会话不存在/过期”或跨 model_provider 不匹配可透明新建；传输中断、超时或瞬时错误必须向上抛出。
+              const errMsg = err instanceof Error ? err.message : String(err);
+              const isProviderMismatch = /model[_\s-]?provider|different provider|provider mismatch/i.test(errMsg);
+              if (closed || (!isSessionExpiredRpcError(err) && !isProviderMismatch)) throw err;
             }
           }
 
@@ -1911,15 +1968,15 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
               actuallyResumed = false;
               options.onWarning?.("[mangosteen] ⚠️ Codex 原生会话已失效，已自动切换为完整交接上下文重建会话\n");
             }
+            const devInstr = options.developerInstructions?.trim();
             threadResult = await sendWithApprovalFallback<Record<string, unknown>>("thread/start", (policy) => ({
               cwd: options.cwd,
               approvalPolicy: policy,
               sandbox: sandboxMode,
               ...(resolvedModel ? { model: resolvedModel } : {}),
-              ...(options.developerInstructions?.trim()
-                ? { developerInstructions: options.developerInstructions.trim() }
-                : {}),
+              ...(devInstr ? { developerInstructions: devInstr } : {}),
             }));
+            if (devInstr) developerInstructionsInjected = true;
           }
 
           const threadObj = (threadResult?.thread && typeof threadResult.thread === "object"
@@ -1929,10 +1986,20 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           if (!resolvedThreadId) {
             throw new Error("codex app-server thread/start did not return thread.id");
           }
+          const threadModel =
+            (typeof threadResult?.model === "string" && threadResult.model.trim()
+              ? threadResult.model.trim()
+              : undefined) ?? resolvedModel;
+          const resumedCollab =
+            threadResult?.collaborationMode && typeof threadResult.collaborationMode === "object"
+              ? (threadResult.collaborationMode as Record<string, unknown>)
+              : undefined;
           activeThread = {
             threadId: resolvedThreadId,
             cwd: options.cwd,
             sandboxMode,
+            ...(threadModel ? { model: threadModel } : {}),
+            ...(resumedCollab?.mode === "plan" ? { inPlanCollaborationMode: true } : {}),
           };
         }
 
@@ -1949,6 +2016,27 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         );
 
         options.onPhase?.("awaiting_first_token");
+        const collabModel = resolvedModel ?? activeThread?.model;
+        const desiredCollaborationMode =
+          collabModel && options.permissionPolicy === "plan"
+            ? {
+                mode: "plan" as const,
+                settings: {
+                  model: collabModel,
+                  reasoning_effort: options.reasoningEffort ?? null,
+                  developer_instructions: null,
+                },
+              }
+            : collabModel && activeThread?.inPlanCollaborationMode && options.permissionPolicy !== "plan"
+              ? {
+                  mode: "default" as const,
+                  settings: {
+                    model: collabModel,
+                    reasoning_effort: options.reasoningEffort ?? null,
+                    developer_instructions: null,
+                  },
+                }
+              : undefined;
         const resolvedFallbackPrompt =
           actuallyResumed === false && options.fallbackFreshPrompt
             ? typeof options.fallbackFreshPrompt === "function"
@@ -1956,7 +2044,14 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
               : options.fallbackFreshPrompt
             : undefined;
         const usingFreshFallback = Boolean(resolvedFallbackPrompt);
-        const effectivePrompt = resolvedFallbackPrompt ?? options.prompt;
+        // When sending native `collaborationMode` with `developer_instructions: null`, Codex applies
+        // its built-in mode instructions (taking precedence over thread `developerInstructions`), so
+        // retain the mode-independent role prefix in the Turn 1 user prompt to preserve workspace rules.
+        const effectivePrompt =
+          resolvedFallbackPrompt ??
+          (developerInstructionsInjected && !desiredCollaborationMode && options.promptWithoutRolePrefix
+            ? options.promptWithoutRolePrefix
+            : options.prompt);
         const effectiveInputImages =
           usingFreshFallback && options.fallbackInputImages ? options.fallbackInputImages : (options.inputImages ?? []);
         const turnInput: Array<Record<string, unknown>> = [{ type: "text", text: effectivePrompt }];
@@ -1965,15 +2060,42 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           turnInput.push({ type: "localImage", path: imgPath });
         }
         turn.turnDispatched = true;
-        const turnRes = await sendWithApprovalFallback<Record<string, unknown>>("turn/start", (policy) => ({
+        const buildTurnStartParams = (policy: CodexNativeApprovalPolicy, includeCollaborationMode: boolean) => ({
           threadId: resolvedThreadId,
           cwd: options.cwd,
           approvalPolicy: policy,
           sandboxPolicy,
+          ...(includeCollaborationMode && desiredCollaborationMode
+            ? { collaborationMode: desiredCollaborationMode }
+            : {}),
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(options.reasoningEffort ? { effort: options.reasoningEffort } : {}),
           input: turnInput,
-        }));
+        });
+        let turnRes: Record<string, unknown>;
+        let collaborationModeApplied = Boolean(desiredCollaborationMode);
+        try {
+          turnRes = await sendWithApprovalFallback<Record<string, unknown>>("turn/start", (policy) =>
+            buildTurnStartParams(policy, true),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (
+            desiredCollaborationMode &&
+            !closed &&
+            /collaborationMode|unknown field|invalid params|unsupported/i.test(msg)
+          ) {
+            collaborationModeApplied = false;
+            turnRes = await sendWithApprovalFallback<Record<string, unknown>>("turn/start", (policy) =>
+              buildTurnStartParams(policy, false),
+            );
+          } else {
+            throw err;
+          }
+        }
+        if (activeThread && collaborationModeApplied && desiredCollaborationMode) {
+          activeThread.inPlanCollaborationMode = desiredCollaborationMode.mode === "plan";
+        }
         const startedTurnObj = (turnRes?.turn && typeof turnRes.turn === "object"
           ? turnRes.turn
           : {}) as Record<string, unknown>;
@@ -1985,10 +2107,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         }
 
         const completedTurn = await turn.turnCompletionPromise;
-        if (lineBuf.trim()) {
-          handleLine(lineBuf);
-          lineBuf = "";
-        }
+        lineFramer.flush();
 
         // Flush any trailing deltas if item/completed was skipped for an item.
         for (const [itemId, text] of turn.agentMessageDeltas.entries()) {
@@ -2160,7 +2279,11 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       rejectAllPending(new Error("cancelled"));
     };
 
-    const gracefulInterrupt = async (graceMs = 4000, onBeforeInterrupt?: () => void): Promise<boolean> => {
+    const gracefulInterrupt = async (
+      graceMs = 4000,
+      onBeforeInterrupt?: () => void,
+      onBeforeHardCancel?: () => void,
+    ): Promise<boolean> => {
       if (turn.runFinished) return true;
       turn.interrupting = true;
       tainted = true;
@@ -2190,6 +2313,11 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         }),
       ]);
       if (!settled) {
+        try {
+          onBeforeHardCancel?.();
+        } catch {
+          // Ignore callback errors.
+        }
         hardCancel();
       }
       return settled;
@@ -2221,13 +2349,16 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       opts?: { cwd?: string; timeoutMs?: number },
     ): Promise<{ ok: boolean; error?: string }> => {
       if (closed || childExited) return { ok: false, error: "codex connection closed" };
+      if (currentTurn !== null) return { ok: false, error: "codex connection busy" };
       const timeoutMs = Math.max(50, opts?.timeoutMs ?? 60_000);
       const deadline = Date.now() + timeoutMs;
-      const withRemainingTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+      const remainingMs = (label: string): number => {
         const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(`${label} timed out`);
-        }
+        if (remaining <= 0) throw new Error(`${label} timed out`);
+        return remaining;
+      };
+      const withRemainingTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+        const remaining = remainingMs(label);
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           return await Promise.race([
@@ -2243,30 +2374,34 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       };
       try {
         if (!initialized) {
-          await withRemainingTimeout(
-            sendRequest("initialize", {
-              clientInfo: { name: "mangosteen", version: "7.0.0" },
-            }),
+          await sendRequest(
             "initialize",
+            {
+              clientInfo: { name: "mangosteen", title: "Mangosteen", version: "7.0.0" },
+              capabilities: { experimentalApi: true },
+            },
+            remainingMs("initialize"),
           );
           writeJsonLine({ jsonrpc: "2.0", method: "initialized", params: {} });
           initialized = true;
         }
+        let resolvedThreadId = threadId;
         if (!activeThread || activeThread.threadId !== threadId) {
-          const resumed = await withRemainingTimeout(
-            sendRequest<Record<string, unknown>>("thread/resume", {
+          const resumed = await sendRequest<Record<string, unknown>>(
+            "thread/resume",
+            {
               threadId,
               ...(opts?.cwd ? { cwd: opts.cwd } : {}),
               approvalPolicy: "never",
               sandbox: "danger-full-access",
-            }),
-            "thread/resume",
+            },
+            remainingMs("thread/resume"),
           );
-          const tid =
+          resolvedThreadId =
             resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string"
               ? ((resumed.thread as Record<string, unknown>).id as string)
               : threadId;
-          activeThread = { threadId: tid, cwd: opts?.cwd ?? "", sandboxMode: "danger-full-access" };
+          activeThread = { threadId: resolvedThreadId, cwd: opts?.cwd ?? "", sandboxMode: "danger-full-access" };
         }
         const compactTurn = createCodexTurnBinding({
           cwd: opts?.cwd ?? activeThread.cwd,
@@ -2275,10 +2410,14 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           externalSandboxActive: false,
           onApprovalRequest: () => true,
         });
-        compactTurn.threadId = threadId;
+        compactTurn.threadId = resolvedThreadId;
         currentTurn = compactTurn;
         try {
-          await withRemainingTimeout(sendRequest("thread/compact/start", { threadId }), "thread/compact/start");
+          await sendRequest(
+            "thread/compact/start",
+            { threadId: resolvedThreadId },
+            remainingMs("thread/compact/start"),
+          );
           const completedTurn = await withRemainingTimeout(
             compactTurn.turnCompletionPromise,
             "thread/compact/start",
@@ -2296,6 +2435,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             tainted = true;
             return { ok: false, error: `thread/compact did not complete (${detail})` };
           }
+          // Reset cumulative thread usage baseline so post-compaction deltas never underflow.
+          lastTotalUsageByThread.delete(resolvedThreadId);
           return { ok: true };
         } finally {
           if (currentTurn === compactTurn) currentTurn = null;
@@ -2324,8 +2465,8 @@ export function driveCodexAppServerProcess(
       conn.disposeAsync(150);
     }),
     steer: handle.steer,
-    gracefulInterrupt: async (graceMs, onBeforeInterrupt) => {
-      const clean = await handle.gracefulInterrupt(graceMs, onBeforeInterrupt);
+    gracefulInterrupt: async (graceMs, onBeforeInterrupt, onBeforeHardCancel) => {
+      const clean = await handle.gracefulInterrupt(graceMs, onBeforeInterrupt, onBeforeHardCancel);
       if (!clean) conn.disposeAsync(0);
       return clean;
     },

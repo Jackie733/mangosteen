@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -12,6 +13,7 @@ import {
 import { findPendingAsyncQuestionMessage, normalizePersistedQuestions } from "./elicitation.ts";
 import { MangosteenError } from "./errors.ts";
 import { canonicalRoot, withProjectWriteLock } from "./fs.ts";
+import { truncateUtf8 } from "./validate/primitives.ts";
 import { deleteGitRefsWithPrefixSync } from "./git/commands.ts";
 import { isGeneralWorkspace, removeGeneralTaskScratchDir } from "./general_workspace.ts";
 import {
@@ -841,30 +843,12 @@ export async function peekQueuedTurn(
   taskId: string,
 ): Promise<{ status: TaskStatus; mode: TaskInteractionMode; turn: QueuedTurn | null }> {
   const base = canonicalRoot(root);
-  return withProjectWriteLock(base, () => {
-    const current = readTaskState(base, taskId);
-    return {
-      status: current.status,
-      mode: current.mode,
-      turn: current.queuedTurns[0] ?? null,
-    };
-  });
-}
-
-export async function dequeueTurn(root: string, taskId: string): Promise<{ state: TaskState; turn: QueuedTurn | null }> {
-  let popped: QueuedTurn | null = null;
-  const state = await mutateTask(root, taskId, undefined, (current) => {
-    if (current.queuedTurns.length === 0) return { state: current };
-    const [first, ...rest] = current.queuedTurns;
-    popped = first ?? null;
-    return {
-      state: {
-        ...current,
-        queuedTurns: rest,
-      },
-    };
-  });
-  return { state, turn: popped };
+  const current = readTaskState(base, taskId);
+  return {
+    status: current.status,
+    mode: current.mode,
+    turn: current.queuedTurns[0] ?? null,
+  };
 }
 
 export async function removeQueuedTurn(root: string, taskId: string, queuedId: string): Promise<TaskState> {
@@ -1349,12 +1333,7 @@ function sanitizePromotionField(raw: string, fallback: string, maxBytes = 200): 
     .trim();
   const base = cleaned || fallback;
   if (Buffer.byteLength(base, "utf8") <= maxBytes) return base;
-  let out = "";
-  for (const ch of base) {
-    if (Buffer.byteLength(`${out}${ch}...`, "utf8") > maxBytes) break;
-    out += ch;
-  }
-  return `${out.trimEnd()}...`;
+  return `${truncateUtf8(base, Math.max(0, maxBytes - 3)).text.trimEnd()}...`;
 }
 
 export type TaskPromotionCloseSkippedReason = "running" | "queued_turns" | "size_limit";
@@ -1621,30 +1600,54 @@ export function listCodeRootFiles(codeRoot: string, query = "", limit = 40): str
   const out: string[] = [];
   const IGNORE_DIRS = new Set([".git", "node_modules", ".mangosteen", "dist", "build", ".next", ".turbo", ".cache", "coverage"]);
 
-  const walk = (dir: string, relPrefix: string) => {
-    if (out.length >= 2000) return;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (out.length >= 2000) break;
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (IGNORE_DIRS.has(entry.name)) continue;
-        walk(path.join(dir, entry.name), relPrefix ? `${relPrefix}/${entry.name}` : entry.name);
-      } else if (entry.isFile()) {
-        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-        if (!q || rel.toLowerCase().includes(q)) {
-          out.push(rel);
-        }
+  // Fast path for Git repositories: delegate traversal & .gitignore filtering to `git ls-files`.
+  let listedViaGit = false;
+  try {
+    const buf = execFileSync("git", ["-C", base, "ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    listedViaGit = true;
+    for (const rel of buf.toString("utf8").split("\0")) {
+      if (!rel) continue;
+      const firstSeg = rel.split("/")[0] ?? "";
+      if (IGNORE_DIRS.has(firstSeg)) continue;
+      if (!q || rel.toLowerCase().includes(q)) {
+        if (!fs.existsSync(path.join(base, rel))) continue;
+        out.push(rel);
+        if (out.length >= 2000) break;
       }
     }
-  };
+  } catch {
+    listedViaGit = false;
+  }
 
-  walk(base, "");
+  if (!listedViaGit) {
+    const walk = (dir: string, relPrefix: string) => {
+      if (out.length >= 2000) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (out.length >= 2000) break;
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          if (IGNORE_DIRS.has(entry.name)) continue;
+          walk(path.join(dir, entry.name), relPrefix ? `${relPrefix}/${entry.name}` : entry.name);
+        } else if (entry.isFile()) {
+          const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (!q || rel.toLowerCase().includes(q)) {
+            out.push(rel);
+          }
+        }
+      }
+    };
+    walk(base, "");
+  }
+
   out.sort((a, b) => {
     if (q) {
       const aBase = path.basename(a).toLowerCase();

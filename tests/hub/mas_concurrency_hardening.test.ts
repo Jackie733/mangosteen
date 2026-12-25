@@ -22,7 +22,6 @@ import {
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { classifyCheckInfraFailure } from "../../src/hub/executor/post_run_pipeline.ts";
 import {
   buildSteerPromptText,
   buildTurnPromptWithMetrics,
@@ -560,41 +559,6 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     expect(dirtyFiles.findings?.[0]?.files?.[0]).toBe("src/ bad.ts");
     expect((dirtyFiles.findings?.[0]?.files?.[1]?.length ?? 0)).toBeLessThanOrEqual(300);
     expect(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(dirtyFiles.findings?.[0]?.files?.join("") ?? "")).toBe(false);
-  });
-
-  test("classifyCheckInfraFailure identifies EADDRINUSE port collisions to avoid blind autoHeal loops", () => {
-    expect(
-      classifyCheckInfraFailure([
-        {
-          passed: false,
-          timedOut: false,
-          exitCode: 1,
-          outputPreview: "Error: listen EADDRINUSE: address already in use 127.0.0.1:4318",
-        },
-      ]),
-    ).toBe("resource_conflict");
-
-    expect(
-      classifyCheckInfraFailure([
-        {
-          passed: false,
-          timedOut: true,
-          exitCode: null,
-          outputPreview: "timed out",
-        },
-      ]),
-    ).toBe("infra");
-
-    expect(
-      classifyCheckInfraFailure([
-        {
-          passed: false,
-          timedOut: false,
-          exitCode: 1,
-          outputPreview: "expect(received).toBe(expected)",
-        },
-      ]),
-    ).toBe("none");
   });
 
   test("buildSteerPromptText preserves mentions/attachments and TurnDispatcher allows steering active coding runs", async () => {

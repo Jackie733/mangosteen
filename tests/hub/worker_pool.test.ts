@@ -7,13 +7,12 @@ import { isProcessAlive } from "../../src/core/fs.ts";
 import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import {
-  computeSandboxSignature,
+  computeEnvSignature,
   DEFAULT_IDLE_TTL_MS,
   DEFAULT_WARM_WORKER_HARNESSES,
   ProtocolWorkerPool,
   resolveIdleTtlMsFromEnv,
 } from "../../src/hub/executor/worker_pool.ts";
-import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 
 const tempDirs: string[] = [];
@@ -408,26 +407,20 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     });
     activePools.push(pool);
 
-    const autoSig = computeSandboxSignature({ mode: "none", wrapped: false });
-    const planSig = computeSandboxSignature({
-      mode: "plan_ro",
-      wrapped: true,
-      allowedWriteRoots: [path.join(repo, ".mangosteen/tasks/task-a")],
-      readOnlyRoots: [repo],
-    });
-    expect(autoSig).not.toBe(planSig);
+    const envSigA = computeEnvSignature({ TEST_PROFILE: "a" });
+    const envSigB = computeEnvSignature({ TEST_PROFILE: "b" });
+    expect(envSigA).not.toBe(envSigB);
 
-    // Acquire Auto worker for task-a, then release to idle
+    // Acquire worker for task-a with TEST_PROFILE=a, then release to idle
     const w1 = pool.acquire({
       harness: "agy",
       profile: AGY_ACP_PROFILE,
       root: repo,
       taskId: "task-a",
       codeRoot: repo,
-      sandboxSignature: autoSig,
       command: binPath,
       args: ["acp"],
-      env: { ...process.env },
+      env: { ...process.env, TEST_PROFILE: "a" },
     });
     expect(w1.workerMode).toBe("cold_spawn");
     // Mark connection initialized by running one quick turn so isReusable() becomes true
@@ -441,17 +434,16 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     pool.release(w1.worker.id, { healthy: true });
     expect(pool.snapshotStats().idle).toBe(1);
 
-    // Switching task-a to Plan sandboxSignature MUST NOT reuse Auto worker and MUST evict old slot
+    // Switching task-a to a different env MUST NOT reuse old worker and MUST evict old slot
     const w2 = pool.acquire({
       harness: "agy",
       profile: AGY_ACP_PROFILE,
       root: repo,
       taskId: "task-a",
       codeRoot: repo,
-      sandboxSignature: planSig,
       command: binPath,
       args: ["acp"],
-      env: { ...process.env },
+      env: { ...process.env, TEST_PROFILE: "b" },
     });
     expect(w2.workerMode).toBe("cold_spawn");
     expect(w2.worker.id).not.toBe(w1.worker.id);
@@ -475,10 +467,9 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
       root: repo,
       taskId: "task-b",
       codeRoot: repo,
-      sandboxSignature: autoSig,
       command: binPath,
       args: ["acp"],
-      env: { ...process.env },
+      env: { ...process.env, TEST_PROFILE: "a" },
     });
     const turn3 = w3.worker.connection.executeTurn({
       cwd: repo,
@@ -495,7 +486,7 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     expect(pool.snapshotStats().total).toBe(0);
   });
 
-  test("switching Auto -> Plan via HubExecutor reuses warm worker in local high-trust mode and isolates under MANGOSTEEN_UNTRUSTED_SANDBOX=1", async () => {
+  test("switching Auto -> Plan via HubExecutor reuses warm worker in local high-trust mode", async () => {
     const repo = makeTempGitRepo();
     const binDir = makeTempDir("mgs-pool-plan-");
     const tracePath = path.join(binDir, "trace.jsonl");
@@ -512,7 +503,7 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     });
     activeExecutors.push(executor);
 
-    // 1. Default local high-trust mode: Auto -> Plan hot-switches on the SAME warm worker!
+    // Auto -> Plan hot-switches on the SAME warm worker!
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "Auto turn",
       mode: "auto",
@@ -530,31 +521,6 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     const localSpawns = readTrace(tracePath).filter((e) => e.event === "spawn");
     expect(localSpawns).toHaveLength(1);
     expect(executor.getWorkerPoolStats().idle).toBeLessThanOrEqual(1);
-
-    // 2. Opt-in untrusted sandbox mode: Auto -> Plan enforces separate sandboxSignature (fresh worker)
-    if (!isOsSandboxAvailable()) return;
-    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
-    try {
-      await executor.dispatchTaskTurn(repo, task.id, {
-        text: "Untrusted auto turn",
-        mode: "auto",
-        runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
-      });
-      await waitForIdle(executor, repo, task.id);
-      await executor.dispatchTaskTurn(repo, task.id, {
-        text: "/plan untrusted plan",
-        mode: "plan",
-        runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
-      });
-      await waitForIdle(executor, repo, task.id);
-      const untrustedSpawns = readTrace(tracePath).filter((e) => e.event === "spawn");
-      expect(untrustedSpawns.length).toBeGreaterThanOrEqual(3);
-      expect(untrustedSpawns.at(-1)!.pid).not.toBe(untrustedSpawns.at(-2)!.pid);
-    } finally {
-      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
-    }
   });
 
   test("kills surviving same-pgid descendants when ACP leader exits first on cancel and clears registry only after cleanup", async () => {
@@ -782,7 +748,6 @@ process.stdin.on("data", (chunk: string) => {
       root: repo,
       taskId: "task-shutdown",
       codeRoot: repo,
-      sandboxSignature: computeSandboxSignature({ mode: "none", wrapped: false }),
       command: binPath,
       args: ["acp"],
       env: { ...process.env },

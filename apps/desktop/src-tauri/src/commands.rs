@@ -17,7 +17,7 @@ use crate::provisioner::{
 };
 use crate::tray::{refresh_tray_menu, show_main_window, update_tray_badge};
 use crate::windows::{
-    hide_quickbar, hide_tray_popover, register_quickbar_shortcut, show_quickbar, toggle_quickbar,
+    hide_quickbar, hide_tray_popover, register_quickbar_shortcut, show_quickbar,
 };
 use crate::{launcher_manage_url, DesktopAppState};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
@@ -393,10 +392,12 @@ pub async fn desktop_delete_profile(
 #[tauri::command]
 pub async fn desktop_switch_profile(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     id: String,
     navigate: Option<bool>,
 ) -> Result<DesktopInfo, String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let previous_active = {
         let mut cfg = state.config.lock().unwrap();
         if !cfg.profiles.iter().any(|p| p.id == id) {
@@ -684,7 +685,13 @@ pub fn desktop_take_pending_deeplink(state: State<'_, DesktopAppState>) -> Optio
 }
 
 #[tauri::command]
-pub fn desktop_open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+pub fn desktop_open_external_url(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    url: String,
+) -> Result<(), String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let parsed = Url::parse(url.trim()).map_err(|_| "无效的链接地址".to_string())?;
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
@@ -710,9 +717,11 @@ pub fn desktop_list_editors(state: State<'_, DesktopAppState>) -> EditorEnvironm
 
 #[tauri::command]
 pub fn desktop_set_preferred_editor(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     editor_id: Option<String>,
 ) -> Result<Option<String>, String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let mut cfg = state.config.lock().unwrap();
     cfg.preferred_editor = editor_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     save_config(&state.config_dir, &cfg)?;
@@ -721,10 +730,12 @@ pub fn desktop_set_preferred_editor(
 
 #[tauri::command]
 pub fn desktop_set_node_wsl_distro(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     node_id: String,
     distro: Option<String>,
 ) -> Result<(), String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let nid = node_id.trim().to_string();
     if nid.is_empty() {
         return Err("节点 ID 不能为空".to_string());
@@ -743,9 +754,11 @@ pub fn desktop_set_node_wsl_distro(
 
 #[tauri::command]
 pub fn desktop_open_in_editor(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     req: OpenInEditorRequest,
 ) -> Result<String, String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let (preferred, wsl_map) = {
         let cfg = state.config.lock().unwrap();
         (cfg.preferred_editor.clone(), cfg.node_wsl_map.clone())
@@ -755,32 +768,31 @@ pub fn desktop_open_in_editor(
 
 #[tauri::command]
 pub fn desktop_open_in_terminal(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     path: String,
     node_id: Option<String>,
     wsl_distro: Option<String>,
 ) -> Result<(), String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let wsl_map = state.config.lock().unwrap().node_wsl_map.clone();
     launch_in_terminal(&path, node_id.as_deref(), wsl_distro.as_deref(), &wsl_map)
 }
 
 #[tauri::command]
 pub fn desktop_reveal_in_file_manager(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     path: String,
     node_id: Option<String>,
     wsl_distro: Option<String>,
 ) -> Result<(), String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let wsl_map = state.config.lock().unwrap().node_wsl_map.clone();
     launch_in_file_manager(&path, node_id.as_deref(), wsl_distro.as_deref(), &wsl_map)
 }
 
 // ---------- M2: Global Quick Command Bar & Tray Popover ----------
-
-#[tauri::command]
-pub fn desktop_toggle_quickbar(app: AppHandle) {
-    toggle_quickbar(&app);
-}
 
 #[tauri::command]
 pub fn desktop_open_quickbar(app: AppHandle) {
@@ -926,9 +938,11 @@ pub async fn desktop_quick_list_projects(
 #[tauri::command]
 pub async fn desktop_quick_dispatch_task(
     app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     input: QuickDispatchInput,
 ) -> Result<QuickDispatchResult, String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let prompt = input.prompt.trim();
     if prompt.is_empty() && input.attachment.is_none() {
         return Err("请输入任务内容或粘贴图片".to_string());
@@ -1089,9 +1103,11 @@ pub async fn desktop_tray_snapshot(
 
 #[tauri::command]
 pub async fn desktop_tray_answer_elicitation(
+    window: WebviewWindow,
     state: State<'_, DesktopAppState>,
     input: AnswerElicitationInput,
 ) -> Result<(), String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let Some(target) = state.bridge.get_target().await else {
         return Err("尚未配置活动的 Hub 连接".to_string());
     };
@@ -1126,8 +1142,11 @@ pub async fn desktop_tray_answer_elicitation(
 #[tauri::command]
 pub async fn desktop_pick_directory(
     app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
     default_path: Option<String>,
 ) -> Result<Option<String>, String> {
+    require_trusted_desktop_origin(&window, &state)?;
     let app_clone = app.clone();
     tokio::task::spawn_blocking(move || {
         let mut builder = app_clone.dialog().file().set_title("选择项目文件夹");
@@ -1138,24 +1157,6 @@ pub async fn desktop_pick_directory(
     })
     .await
     .map_err(|e| format!("打开文件夹选择器失败: {e}"))?
-}
-
-#[tauri::command]
-pub fn desktop_read_clipboard_text(
-    app: AppHandle,
-    window: WebviewWindow,
-) -> Result<String, String> {
-    require_bundled_origin(&window)?;
-    app.clipboard()
-        .read_text()
-        .map_err(|e| format!("读取剪贴板失败: {e}"))
-}
-
-#[tauri::command]
-pub fn desktop_write_clipboard_text(app: AppHandle, text: String) -> Result<(), String> {
-    app.clipboard()
-        .write_text(text)
-        .map_err(|e| format!("写入剪贴板失败: {e}"))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1218,6 +1219,42 @@ pub async fn desktop_detect_environment(
     Ok(detect_environment().await)
 }
 
+async fn finish_provision_hub(
+    app: &AppHandle,
+    state: &DesktopAppState,
+    provision: ProvisionResult,
+    profile_id: Option<String>,
+    name: String,
+    patch: ProfileMetadataPatch,
+    save_err: &str,
+) -> Result<ProvisionHubResponse, String> {
+    let saved = {
+        let mut cfg = state.config.lock().unwrap();
+        let profile = upsert_profile_with_meta(
+            &mut cfg,
+            profile_id,
+            name,
+            provision.url.clone(),
+            true,
+            patch,
+        )?;
+        save_config(&state.config_dir, &cfg)?;
+        profile
+    };
+    sync_bridge_to_active_profile(app, state).await?;
+    let profiles = build_profile_views(state);
+    let view = profiles
+        .iter()
+        .find(|p| p.id == saved.id)
+        .cloned()
+        .ok_or_else(|| save_err.to_string())?;
+    Ok(ProvisionHubResponse {
+        provision,
+        profile: view,
+        profiles,
+    })
+}
+
 #[tauri::command]
 pub async fn desktop_provision_local_hub(
     app: AppHandle,
@@ -1228,37 +1265,22 @@ pub async fn desktop_provision_local_hub(
     require_bundled_origin(&window)?;
     let port = port.unwrap_or(4318);
     let provision = provision_local_mac_hub(&app, port).await?;
-    let saved = {
-        let mut cfg = state.config.lock().unwrap();
-        let profile = upsert_profile_with_meta(
-            &mut cfg,
-            Some("local-default".to_string()),
-            "本机 Hub".to_string(),
-            provision.url.clone(),
-            true,
-            ProfileMetadataPatch {
-                kind: Some(HubProfileKind::LocalMac),
-                wsl_distro: Some(None),
-                ssh_target: Some(None),
-                ssh_remote_port: Some(None),
-                use_ssh_tunnel: Some(false),
-            },
-        )?;
-        save_config(&state.config_dir, &cfg)?;
-        profile
-    };
-    sync_bridge_to_active_profile(&app, &state).await?;
-    let profiles = build_profile_views(&state);
-    let view = profiles
-        .iter()
-        .find(|p| p.id == saved.id)
-        .cloned()
-        .ok_or_else(|| "保存本机 Hub 配置失败".to_string())?;
-    Ok(ProvisionHubResponse {
+    finish_provision_hub(
+        &app,
+        &state,
         provision,
-        profile: view,
-        profiles,
-    })
+        Some("local-default".to_string()),
+        "本机 Hub".to_string(),
+        ProfileMetadataPatch {
+            kind: Some(HubProfileKind::LocalMac),
+            wsl_distro: Some(None),
+            ssh_target: Some(None),
+            ssh_remote_port: Some(None),
+            use_ssh_tunnel: Some(false),
+        },
+        "保存本机 Hub 配置失败",
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1279,43 +1301,30 @@ pub async fn desktop_provision_wsl_hub(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("本机 WSL ({distro})"));
-    let saved = {
-        let mut cfg = state.config.lock().unwrap();
-        let existing_id = cfg
-            .profiles
+    let existing_id = {
+        let cfg = state.config.lock().unwrap();
+        cfg.profiles
             .iter()
             .find(|p| p.kind == HubProfileKind::LocalWsl && p.wsl_distro.as_deref() == Some(distro.as_str()))
             .map(|p| p.id.clone())
-            .or_else(|| Some("local-default".to_string()));
-        let profile = upsert_profile_with_meta(
-            &mut cfg,
-            existing_id,
-            name,
-            provision.url.clone(),
-            true,
-            ProfileMetadataPatch {
-                kind: Some(HubProfileKind::LocalWsl),
-                wsl_distro: Some(Some(distro)),
-                ssh_target: Some(None),
-                ssh_remote_port: Some(None),
-                use_ssh_tunnel: Some(false),
-            },
-        )?;
-        save_config(&state.config_dir, &cfg)?;
-        profile
+            .or_else(|| Some("local-default".to_string()))
     };
-    sync_bridge_to_active_profile(&app, &state).await?;
-    let profiles = build_profile_views(&state);
-    let view = profiles
-        .iter()
-        .find(|p| p.id == saved.id)
-        .cloned()
-        .ok_or_else(|| "保存 WSL Hub 配置失败".to_string())?;
-    Ok(ProvisionHubResponse {
+    finish_provision_hub(
+        &app,
+        &state,
         provision,
-        profile: view,
-        profiles,
-    })
+        existing_id,
+        name,
+        ProfileMetadataPatch {
+            kind: Some(HubProfileKind::LocalWsl),
+            wsl_distro: Some(Some(distro)),
+            ssh_target: Some(None),
+            ssh_remote_port: Some(None),
+            use_ssh_tunnel: Some(false),
+        },
+        "保存 WSL Hub 配置失败",
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1373,39 +1382,22 @@ pub async fn desktop_provision_ssh_hub(
         ));
     };
 
-    let saved = {
-        let mut cfg = state.config.lock().unwrap();
-        let profile = upsert_profile_with_meta(
-            &mut cfg,
-            Some(candidate_id),
-            display_name,
-            provision.url.clone(),
-            true,
-            ProfileMetadataPatch {
-                kind: Some(HubProfileKind::RemoteSsh),
-                wsl_distro: Some(None),
-                ssh_target: Some(Some(ssh_target)),
-                ssh_remote_port: Some(Some(remote_port)),
-                use_ssh_tunnel: Some(use_tunnel),
-            },
-        )?;
-        save_config(&state.config_dir, &cfg)?;
-        profile
-    };
-
-    sync_bridge_to_active_profile(&app, &state).await?;
-
-    let profiles = build_profile_views(&state);
-    let view = profiles
-        .iter()
-        .find(|p| p.id == saved.id)
-        .cloned()
-        .ok_or_else(|| "保存 SSH Hub 配置失败".to_string())?;
-    Ok(ProvisionHubResponse {
+    finish_provision_hub(
+        &app,
+        &state,
         provision,
-        profile: view,
-        profiles,
-    })
+        Some(candidate_id),
+        display_name,
+        ProfileMetadataPatch {
+            kind: Some(HubProfileKind::RemoteSsh),
+            wsl_distro: Some(None),
+            ssh_target: Some(Some(ssh_target)),
+            ssh_remote_port: Some(Some(remote_port)),
+            use_ssh_tunnel: Some(use_tunnel),
+        },
+        "保存 SSH Hub 配置失败",
+    )
+    .await
 }
 
 async fn confirm_native_node_provisioning(

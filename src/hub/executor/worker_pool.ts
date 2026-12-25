@@ -43,18 +43,9 @@ export interface WorkerLeaseKeyComponents {
   root: string;
   taskId: string;
   codeRoot: string;
-  sandboxSignature: string;
   command: string;
   args: readonly string[];
   envSignature: string;
-}
-
-export interface SandboxSignatureInput {
-  mode: "none" | "write_scoped" | "plan_ro" | "review_ro" | "general_auto";
-  wrapped: boolean;
-  allowedWriteRoots?: readonly string[];
-  readOnlyRoots?: readonly string[];
-  lockedReadOnlyPaths?: readonly string[];
 }
 
 export interface AcquireWorkerBaseRequest {
@@ -65,7 +56,6 @@ export interface AcquireWorkerBaseRequest {
   root: string;
   taskId: string;
   codeRoot: string;
-  sandboxSignature: string;
   command: string;
   args: readonly string[];
   env: Record<string, string | undefined>;
@@ -211,17 +201,6 @@ export function computeEnvSignature(env: Record<string, string | undefined>): st
   return hash.digest("hex");
 }
 
-export function computeSandboxSignature(input: SandboxSignatureInput): string {
-  const normalized = {
-    mode: input.mode,
-    wrapped: input.wrapped,
-    allowedWriteRoots: Array.from(new Set((input.allowedWriteRoots ?? []).map((p) => canonicalOrSelf(p)))).sort(),
-    readOnlyRoots: Array.from(new Set((input.readOnlyRoots ?? []).map((p) => canonicalOrSelf(p)))).sort(),
-    lockedReadOnlyPaths: Array.from(new Set((input.lockedReadOnlyPaths ?? []).map((p) => canonicalOrSelf(p)))).sort(),
-  };
-  return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
-}
-
 export function computeWorkerLeaseKey(components: WorkerLeaseKeyComponents): string {
   const normalized = {
     harness: components.harness,
@@ -230,7 +209,6 @@ export function computeWorkerLeaseKey(components: WorkerLeaseKeyComponents): str
     root: canonicalOrSelf(components.root),
     taskId: components.taskId,
     codeRoot: canonicalOrSelf(components.codeRoot),
-    sandboxSignature: components.sandboxSignature,
     command: components.command,
     args: [...components.args],
     envSignature: components.envSignature,
@@ -301,7 +279,6 @@ export class ProtocolWorkerPool {
       root: baseRoot,
       taskId: req.taskId,
       codeRoot,
-      sandboxSignature: req.sandboxSignature,
       command: req.command,
       args: req.args,
       envSignature,

@@ -1464,13 +1464,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
     if (!ws) return;
     const key = taskKey(ref);
 
-    if (phase === "checks" || phase === "heal_prepare") {
-      const stageText =
-        phase === "heal_prepare"
-          ? "检查未通过，正在启动自动修复…"
-          : checkName
-            ? `正在自动检查：${checkName}…`
-            : "正在运行项目自动检查…";
+    if (phase === "checks") {
+      const stageText = checkName ? `正在自动检查：${checkName}…` : "正在运行项目自动检查…";
       const existing = activeChecksProgress.get(key);
       if (existing && !existing.finalized) {
         if (existing.stageText !== stageText) {

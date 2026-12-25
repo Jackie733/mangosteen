@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { canonicalRoot } from "../fs.ts";
-import { EXCLUDE_PATHSPECS, execGit, parsePorcelainZ, resolveGitToplevel } from "./commands.ts";
+import { EXCLUDE_PATHSPECS, execGit, isExcludedGitPath, parsePorcelainZ, resolveGitToplevel } from "./commands.ts";
 
 const MAX_OVERLAY_ENTRIES = 1000;
 const MAX_OVERLAY_FILE_HASH_BYTES = 2 * 1024 * 1024;
@@ -18,13 +18,7 @@ export interface GitSyncBaseline {
   dirtyOverlayHash: string | null;
 }
 
-function isExcludedOverlayPath(relPath: string): boolean {
-  if (!relPath || relPath.endsWith("/")) return true;
-  if (relPath === "node_modules" || relPath.startsWith("node_modules/")) return true;
-  if (relPath === ".mangosteen" || relPath.startsWith(".mangosteen/")) return true;
-  if (relPath === ".omp/mangosteen" || relPath.startsWith(".omp/mangosteen/")) return true;
-  return false;
-}
+const isExcludedOverlayPath = (relPath: string): boolean => isExcludedGitPath(relPath);
 
 function hashUntrackedFile(gitRoot: string, relPath: string): string {
   const full = path.join(gitRoot, relPath);

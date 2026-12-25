@@ -575,11 +575,11 @@ export function resolveLiveReplyText(
 }
 
 /**
- * Compute the highest trace sequence number of any event that creates a timeline step
- * (`thinking`, `tool.start`, or an orphan `tool.end` whose `callId` never had a prior
- * `tool.start`, such as Codex `fileChange`).
- * Shared between `buildProcessTimeline` and `resolveTrailingLiveText` so that no
- * `assistant.message` can ever fall through the cracks between both views.
+ * Compute the highest trace sequence number of any event that creates a timeline step or
+ * flushes preceding assistant prose into the timeline (`thinking`, `tool.start`, orphan
+ * `tool.end`, `context.compaction`, `user.steer`, `approval.requested`, or denied
+ * `approval.resolved`). Shared between `buildProcessTimeline` and `resolveTrailingLiveText`
+ * so that no `assistant.message` can ever be duplicated or dropped between both views.
  */
 export function findLastTimelineStepSeq(
   events: readonly RunTraceEvent[],
@@ -600,6 +600,14 @@ export function findLastTimelineStepSeq(
         startedCallIds.add(ev.callId);
         if (ev.seq > lastStepSeq) lastStepSeq = ev.seq;
       }
+    } else if (
+      ev.type === "context.compaction" ||
+      ev.type === "user.steer" ||
+      ev.type === "approval.requested" ||
+      (ev.type === "approval.resolved" &&
+        (ev.resolution === "denied" || ev.resolution === "auto_denied" || ev.resolution === "cancelled"))
+    ) {
+      if (ev.seq > lastStepSeq) lastStepSeq = ev.seq;
     }
   }
 

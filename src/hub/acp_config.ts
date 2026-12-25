@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../core/fs.ts";
 import { REASONING_EFFORTS, type ReasoningEffort } from "../core/types.ts";
 import { isRecord, isSafeText } from "../core/validate.ts";
+import { probeJsonRpcInitialize } from "./drivers/jsonrpc_process.ts";
 import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
 import { resolveHubDir } from "./registry.ts";
 
@@ -419,6 +419,7 @@ export function sanitizeCustomAcpAgent(agent: CustomAcpAgentConfig): SanitizedCu
     ...(agent.supportedEfforts !== undefined ? { supportedEfforts: [...agent.supportedEfforts] } : {}),
     ...(agent.defaultEffort ? { defaultEffort: agent.defaultEffort } : {}),
     ...(agent.modelEfforts ? { modelEfforts: { ...agent.modelEfforts } } : {}),
+    ...(agent.warmPool !== undefined ? { warmPool: agent.warmPool } : {}),
     enabled: agent.enabled !== false,
   };
 }
@@ -462,125 +463,32 @@ export async function testCustomAcpAgent(
   agent: CustomAcpAgentConfig,
   options: { cwd?: string; timeoutMs?: number } = {},
 ): Promise<CustomAcpTestResult> {
-  const startedAt = Date.now();
-  const timeoutMs = options.timeoutMs ?? 6_000;
   const bin = path.isAbsolute(agent.command) ? agent.command : (Bun.which(agent.command) ?? agent.command);
-
-  return new Promise<CustomAcpTestResult>((resolve) => {
-    let settled = false;
-    let buf = "";
-    let stderrBuf = "";
-
-    const child = spawn(bin, agent.args ?? [], {
-      cwd: options.cwd ?? process.cwd(),
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildSanitizedChildEnv({
-        purpose: "acp_test",
-        overrides: agent.env,
-      }),
-    });
-
-    const finish = (result: CustomAcpTestResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // already exited
-      }
-      resolve(result);
-    };
-
-    const timer = setTimeout(() => {
-      finish({
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: `ACP initialize 握手超时（>${Math.round(timeoutMs / 1000)}s）`,
-      });
-    }, timeoutMs);
-
-    child.on("error", (err) => {
-      finish({
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: `无法启动命令 ${agent.command}: ${err.message}`,
-      });
-    });
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      if (stderrBuf.length < 1024) stderrBuf += chunk.toString("utf8");
-    });
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      buf += chunk.toString("utf8");
-      let nl = buf.indexOf("\n");
-      while (nl >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (line.startsWith("{")) {
-          try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
-            if (parsed.id === 1 && parsed.result && typeof parsed.result === "object") {
-              const resObj = parsed.result as Record<string, unknown>;
-              finish({
-                ok: true,
-                latencyMs: Date.now() - startedAt,
-                ...(resObj.agentInfo && typeof resObj.agentInfo === "object"
-                  ? { serverInfo: resObj.agentInfo as Record<string, unknown> }
-                  : resObj.serverInfo && typeof resObj.serverInfo === "object"
-                    ? { serverInfo: resObj.serverInfo as Record<string, unknown> }
-                    : {}),
-              });
-              return;
-            }
-            if (parsed.id === 1 && parsed.error) {
-              const errMsg =
-                typeof (parsed.error as Record<string, unknown>).message === "string"
-                  ? String((parsed.error as Record<string, unknown>).message)
-                  : JSON.stringify(parsed.error);
-              finish({
-                ok: false,
-                latencyMs: Date.now() - startedAt,
-                error: `ACP initialize 返回错误: ${errMsg}`,
-              });
-              return;
-            }
-          } catch {
-            // Ignore non-JSON log lines before handshake response
-          }
-        }
-        nl = buf.indexOf("\n");
-      }
-    });
-
-    child.on("close", (code) => {
-      finish({
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: `进程提前退出 (code=${code ?? "null"})${stderrBuf.trim() ? `: ${stderrBuf.trim().slice(0, 240)}` : ""}`,
-      });
-    });
-
-    try {
-      child.stdin?.write(
-        `${JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {
-            protocolVersion: 1,
-            clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
-            clientInfo: { name: "mangosteen", version: "0.7" },
-          },
-        })}\n`,
-      );
-    } catch (err) {
-      finish({
-        ok: false,
-        latencyMs: Date.now() - startedAt,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
+  const res = await probeJsonRpcInitialize({
+    command: bin,
+    args: agent.args ?? [],
+    cwd: options.cwd ?? process.cwd(),
+    timeoutMs: options.timeoutMs ?? 6_000,
+    env: buildSanitizedChildEnv({ purpose: "acp_test", overrides: agent.env }),
+    params: {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+      clientInfo: { name: "mangosteen", version: "0.7" },
+    },
   });
+  if (!res.ok) {
+    return { ok: false, latencyMs: res.latencyMs, ...(res.error ? { error: res.error } : {}) };
+  }
+  const resObj = res.result ?? {};
+  const serverInfo =
+    resObj.agentInfo && typeof resObj.agentInfo === "object"
+      ? (resObj.agentInfo as Record<string, unknown>)
+      : resObj.serverInfo && typeof resObj.serverInfo === "object"
+        ? (resObj.serverInfo as Record<string, unknown>)
+        : undefined;
+  return {
+    ok: true,
+    latencyMs: res.latencyMs,
+    ...(serverInfo ? { serverInfo } : {}),
+  };
 }

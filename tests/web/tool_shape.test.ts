@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { RunTraceEvent } from "../../src/core/types.ts";
 import { inferToolShape, resolveLiveReplyText } from "../../src/web/lib/toolShape.ts";
-import { pipelinePhaseKey, SETTLED_RUN_TTL_MS, useStreamStore } from "../../src/web/stores/streamStore.ts";
+import { MAX_STREAM_TRACE_EVENTS, pipelinePhaseKey, SETTLED_RUN_TTL_MS, useStreamStore } from "../../src/web/stores/streamStore.ts";
 
 describe("inferToolShape", () => {
   test("parses command tool with exitCode and last 5 lines truncation", () => {
@@ -306,20 +306,21 @@ describe("resolveLiveReplyText", () => {
       { seq: 2, ts: 1030, type: "tool.start", turnIndex: 1, callId: "c1", toolName: "read_file", category: "read", summary: "read" },
       1030,
     );
-    // Push 410 subsequent trace events to force eviction of seq=1 past the 400-event ring buffer.
-    for (let seq = 3; seq <= 412; seq++) {
+    // Push enough subsequent trace events to force eviction of seq=1 past MAX_STREAM_TRACE_EVENTS.
+    const totalPushed = MAX_STREAM_TRACE_EVENTS + 12;
+    for (let seq = 3; seq <= totalPushed; seq++) {
       store.handleRunTrace(
         runId,
         { seq, ts: 1030 + seq, type: "raw.line", stream: "stdout", text: `log-${seq}` },
         1030 + seq,
       );
     }
-    store.handleRunDelta(runId, "text", "Final summary after tool.", 2000);
+    store.handleRunDelta(runId, "text", "Final summary after tool.", 5000);
 
     const delta = useStreamStore.getState().deltasByRun[runId];
     const traces = useStreamStore.getState().tracesByRun[runId] ?? [];
     // Confirm the original assistant.message (seq=1) was actually evicted from tracesByRun.
-    expect(traces.length).toBe(400);
+    expect(traces.length).toBe(MAX_STREAM_TRACE_EVENTS);
     expect(traces.some((ev) => ev.seq === 1)).toBe(false);
     expect(resolveLiveReplyText(traces, delta)).toBe(`${longUntruncated}\n\nFinal summary after tool.`);
 

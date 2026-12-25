@@ -1,3 +1,5 @@
+import { formatCustomAcpModelId, tryReadAcpConfigStatus, type CustomAcpAgentConfig } from "./acp_config.ts";
+import { classifyTier, resolveCustomAcpModelEffort } from "./discovery/capabilities.ts";
 import { HarnessDiscovery, type HarnessProbe, type ProbeDependencies } from "./discovery.ts";
 import {
   areHarnessSlashCommandsEqual,
@@ -36,6 +38,7 @@ export class HarnessCatalog {
   private readonly discovery?: HarnessDiscovery;
   private items: HarnessInfo[];
   private readonly runtimeSlashCommands = new Map<string, HarnessSlashCommand[]>();
+  private readonly discoveredCustomAcpModels = new Map<string, Array<{ id: string; label?: string }>>();
   private readonly nativeCompactSupport = new Map<string, boolean>();
   private controller = new AbortController();
   private readonly pending = new Map<HarnessId, ProbeFlight>();
@@ -186,6 +189,40 @@ export class HarnessCatalog {
     }
   }
 
+  /**
+   * Merges live models reported by a Custom ACP agent during `session/new` (or `configOptions`)
+   * into the `"acp"` harness catalog entry and remembers them across periodic catalog refreshes.
+   */
+  updateDiscoveredCustomAcpModels(
+    agentId: string,
+    discovered: ReadonlyArray<{ id: string; label?: string }>,
+  ): void {
+    const cleanAgentId = agentId.trim();
+    if (!cleanAgentId || discovered.length === 0) return;
+    const existingList = this.discoveredCustomAcpModels.get(cleanAgentId) ?? [];
+    const byId = new Map<string, { id: string; label?: string }>(
+      existingList.map((entry) => [entry.id, entry]),
+    );
+    let mapChanged = false;
+    for (const m of discovered) {
+      const bare = m.id.trim();
+      if (!bare || bare.toLowerCase() === "default") continue;
+      const label = m.label?.trim() || undefined;
+      const prev = byId.get(bare);
+      if (!prev || (label && prev.label !== label)) {
+        byId.set(bare, label ? { id: bare, label } : { id: bare });
+        mapChanged = true;
+      }
+    }
+    if (!mapChanged) return;
+    this.discoveredCustomAcpModels.set(cleanAgentId, Array.from(byId.values()));
+
+    const next = this.attachDiscoveredCustomAcpModels(this.items);
+    if (next.length === this.items.length && next.every((item, i) => item === this.items[i])) return;
+    this.items = next;
+    this.options.onChange();
+  }
+
   getSlashCommandsForRuntime(runtimeIdentity: string, harnessId: HarnessId): HarnessSlashCommand[] | undefined {
     const exact = this.runtimeSlashCommands.get(runtimeIdentity);
     if (exact) return exact;
@@ -229,8 +266,85 @@ export class HarnessCatalog {
     });
   }
 
+  private attachDiscoveredCustomAcpModels(items: HarnessInfo[]): HarnessInfo[] {
+    if (this.discoveredCustomAcpModels.size === 0) return items;
+    const ctx = this.discovery?.getAcpEnrichmentContext();
+    const acpConfig = tryReadAcpConfigStatus(ctx?.hubDir ?? undefined);
+    const configuredById = new Map<string, CustomAcpAgentConfig>();
+    if (acpConfig.ok) {
+      for (const agent of acpConfig.config.agents) {
+        if (agent.enabled !== false) configuredById.set(agent.id, agent);
+      }
+    }
+    const prevAcp = this.items?.find((x) => x.id === "acp");
+    return items.map((item) => {
+      if (item.id !== "acp") return item;
+      const existingIds = new Set(item.models.map((m) => m.id));
+      const added: HarnessInfo["models"] = [];
+      for (const [agentId, discovered] of this.discoveredCustomAcpModels.entries()) {
+        const agent = configuredById.get(agentId);
+        const agentSample = item.models.find((m) => m.provider === agentId);
+        const agentLabelPrefix = agent?.name || agentSample?.label?.split(" · ")[0] || agentId;
+        for (const m of discovered) {
+          const bare = m.id.trim();
+          if (!bare || bare.toLowerCase() === "default") continue;
+          const fullId = formatCustomAcpModelId(agentId, bare);
+          if (existingIds.has(fullId)) continue;
+          existingIds.add(fullId);
+          const effortSpec = resolveCustomAcpModelEffort({
+            bareModel: bare,
+            agentId,
+            modelOverride: agent?.modelEfforts?.[bare],
+            agentDefaults: agent
+              ? {
+                  ...(agent.supportedEfforts !== undefined ? { supportedEfforts: agent.supportedEfforts } : {}),
+                  ...(agent.defaultEffort ? { defaultEffort: agent.defaultEffort } : {}),
+                }
+              : undefined,
+            capIndex: ctx?.capIndex,
+          });
+          added.push({
+            id: fullId,
+            label: `${agentLabelPrefix} · ${m.label?.trim() || bare}`,
+            provider: agentId,
+            tier: classifyTier(bare),
+            source: "detected",
+            supportedEfforts: effortSpec.supportedEfforts,
+            ...(effortSpec.defaultEffort ? { defaultEffort: effortSpec.defaultEffort } : {}),
+            ...(effortSpec.effortLocked ? { effortLocked: true } : {}),
+          });
+        }
+      }
+      if (added.length === 0) return item;
+      const merged = [...item.models, ...added];
+      if (
+        prevAcp &&
+        prevAcp.installed === item.installed &&
+        prevAcp.executable === item.executable &&
+        prevAcp.defaultModel === item.defaultModel &&
+        prevAcp.note === item.note &&
+        prevAcp.detectedAt === item.detectedAt &&
+        areHarnessSlashCommandsEqual(prevAcp.slashCommands, item.slashCommands) &&
+        prevAcp.models.length === merged.length &&
+        prevAcp.models.every((pm, idx) => {
+          const nm = merged[idx]!;
+          return (
+            pm.id === nm.id &&
+            pm.label === nm.label &&
+            pm.defaultEffort === nm.defaultEffort &&
+            Boolean(pm.effortLocked) === Boolean(nm.effortLocked) &&
+            (pm.supportedEfforts?.join(",") ?? "") === (nm.supportedEfforts?.join(",") ?? "")
+          );
+        })
+      ) {
+        return prevAcp;
+      }
+      return { ...item, models: merged };
+    });
+  }
+
   private publish(items: HarnessInfo[]): void {
-    const enriched = this.attachSlashCommands(items);
+    const enriched = this.attachDiscoveredCustomAcpModels(this.attachSlashCommands(items));
     if (enriched.length === this.items.length && enriched.every((item, i) => item === this.items[i])) return;
     this.items = enriched;
     this.options.onChange();

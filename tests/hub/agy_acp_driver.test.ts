@@ -10,9 +10,9 @@ import {
   initProject,
 } from "../../src/core/engine.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { MAX_ARGV_PROMPT_BYTES } from "../../src/hub/harness_cmd.ts";
-import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
+
+const HUGE_PROMPT_THRESHOLD = 96 * 1024;
 
 const tempDirs: string[] = [];
 
@@ -992,8 +992,8 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
 
     const executor = new HubExecutor({ initialHarnesses: [makeAgyHarness(mockBin)] });
     try {
-      // Prompt intentionally exceeds MAX_ARGV_PROMPT_BYTES * 2 to prove zero argv truncation.
-      const hugePayload = `${"X".repeat(MAX_ARGV_PROMPT_BYTES * 2 + 4096)}\nEND_OF_HUGE_PROMPT_SENTINEL`;
+      // Prompt intentionally exceeds HUGE_PROMPT_THRESHOLD * 2 to prove zero argv truncation.
+      const hugePayload = `${"X".repeat(HUGE_PROMPT_THRESHOLD * 2 + 4096)}\nEND_OF_HUGE_PROMPT_SENTINEL`;
       await executor.dispatchTaskTurn(repo, task.id, {
         text: hugePayload,
         attachments: [savedImage],
@@ -1047,7 +1047,7 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect((new1?.additionalDirectories as string[]).length).toBe(1);
 
       const prompt1 = records1.find((r) => r.event === "session/prompt");
-      expect(Number(prompt1?.promptBytes)).toBeGreaterThan(MAX_ARGV_PROMPT_BYTES * 2);
+      expect(Number(prompt1?.promptBytes)).toBeGreaterThan(HUGE_PROMPT_THRESHOLD * 2);
       expect(prompt1?.hasTailSentinel).toBe(true);
       expect(prompt1?.imageBlockCount).toBe(1);
 
@@ -1095,17 +1095,15 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect(records3.filter((r) => r.event === "session/new")).toHaveLength(1);
       expect(records3.filter((r) => r.event === "session/prompt").at(-1)?.sessionId).toBe("agy-acp-sess-1");
 
-      // Summarize action runs via ACP in plan mode (when OS sandbox is available on host).
-      if (isOsSandboxAvailable()) {
-        process.env.MOCK_AGY_MODE = "ok";
-        const worktreePath = getTask(repo, task.id).state.worktree.path!;
-        fs.writeFileSync(path.join(worktreePath, "index.ts"), "export const v = 2;\n", "utf8");
-        const suggestion = await executor.summarizeDelivery(repo, task.id, {
-          target: { harness: "agy", model: "gemini-4-carbon" },
-        });
-        expect(suggestion.source).toBe("model");
-        expect(suggestion.subject).toBe("feat: ACP delivery summary");
-      }
+      // Summarize action runs via ACP cleanly in local high-trust mode.
+      process.env.MOCK_AGY_MODE = "ok";
+      const worktreePath = getTask(repo, task.id).state.worktree.path!;
+      fs.writeFileSync(path.join(worktreePath, "index.ts"), "export const v = 2;\n", "utf8");
+      const suggestion = await executor.summarizeDelivery(repo, task.id, {
+        target: { harness: "agy", model: "gemini-4-carbon" },
+      });
+      expect(suggestion.source).toBe("model");
+      expect(suggestion.subject).toBe("feat: ACP delivery summary");
     } finally {
       await executor.shutdownAll();
     }
@@ -1490,9 +1488,9 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       });
       await waitForIdle(executor, repo, task.id);
 
-      // HarnessCatalog should have adopted live ACP commands with Tier-B filtering (no swarm/schedule/compact).
+      // HarnessCatalog should have adopted live ACP commands (filtering only MGS core commands like compact).
       const agyAfterTurn1 = executor.getHarnessesSnapshot().find((h) => h.id === "agy");
-      expect(agyAfterTurn1?.slashCommands?.map((c) => c.name)).toEqual(["goal", "usage", "custom-probe"]);
+      expect(agyAfterTurn1?.slashCommands?.map((c) => c.name)).toEqual(["goal", "usage", "custom-probe", "swarm", "schedule"]);
       expect(hubUpdates).toContain("harnesses");
 
       // Introduce an external worktree modification so the resumed turn carries a delta contextPrefix.
@@ -1515,7 +1513,7 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       });
       await waitForIdle(executor, repo, task.id);
 
-      // Turn 4: Tier-B blocked /swarm is NOT treated as native passthrough when context prefix exists.
+      // Turn 4: native /swarm passes through cleanly with leading slash preserved.
       fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 4;\n", "utf8");
       await executor.dispatchTaskTurn(repo, task.id, {
         text: "/swarm split task",
@@ -1537,8 +1535,8 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect(prompts[1]).toBe("/usage");
       expect(prompts[2]?.startsWith("/custom-probe check status\n\n")).toBe(true);
       expect(prompts[2]).toContain("[Workspace Modified Externally]");
-      expect(prompts[3]?.startsWith("[Workspace Modified Externally]")).toBe(true);
-      expect(prompts[3]).toContain("### User Message\n/swarm split task");
+      expect(prompts[3]?.startsWith("/swarm split task\n\n")).toBe(true);
+      expect(prompts[3]).toContain("[Workspace Modified Externally]");
     } finally {
       await executor.shutdownAll();
     }

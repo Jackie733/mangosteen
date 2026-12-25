@@ -12,14 +12,10 @@ export const MGS_CORE_SLASH_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Harness-native commands intentionally filtered out under Tier-B policy because they
- * spawn independent multi-workspace UIs or background daemon timers that conflict
- * with Mangosteen's single-task control plane.
+ * Harness-native commands intentionally filtered out.
+ * Kept empty by default so native agent capabilities (including `/swarm` and `/schedule`) remain available.
  */
-export const BLOCKED_HARNESS_SLASH_COMMANDS: ReadonlySet<string> = new Set([
-  "swarm",
-  "schedule",
-]);
+export const BLOCKED_HARNESS_SLASH_COMMANDS: ReadonlySet<string> = new Set();
 
 /**
  * Zero-argument query commands (e.g. AGY `/usage`) that should not have a trailing
@@ -42,6 +38,8 @@ export const AGY_BUILTIN_SLASH_COMMANDS: readonly HarnessSlashCommand[] = [
   { name: "browser", description: "调用浏览器代理执行网页任务", source: "builtin" },
   { name: "grill-me", description: "通过交互式追问对齐方案细节", source: "builtin" },
   { name: "teamwork", description: "调用多代理协作处理复杂任务", source: "builtin" },
+  { name: "swarm", description: "启动多代理 Swarm 协同执行", source: "builtin" },
+  { name: "schedule", description: "创建定时提醒或周期任务", source: "builtin" },
   { name: "learn", description: "复盘经验与纠偏，沉淀为可复用技能或规则", source: "builtin" },
   { name: "boost", description: "启用 Boost 深度规划与多视角验证", source: "builtin" },
   { name: "usage", description: "查看当前会话用量与账号配额", source: "builtin" },

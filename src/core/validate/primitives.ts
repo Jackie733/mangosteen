@@ -57,3 +57,12 @@ export function assertTaskId(id: string): string {
   }
   return id;
 }
+
+/** Truncates UTF-8 text to at most `maxBytes` without splitting multi-byte characters or surrogate pairs. */
+export function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return { text, truncated: false };
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
+  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
+}

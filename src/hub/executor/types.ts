@@ -54,7 +54,7 @@ export interface LiveRunHandle {
   waitingElicitationCount: number;
 }
 
-export type PipelinePhaseName = "wip" | "checks" | "heal_prepare";
+export type PipelinePhaseName = "wip" | "checks";
 
 export interface PipelinePhaseState {
   sourceRunId: string;
@@ -109,11 +109,9 @@ export interface StartRunOptions {
   skillName?: string;
   runnerOverride?: ModelTarget;
   userMessageId?: string;
-  disableRpcStdio?: boolean;
   forceFreshHandoff?: boolean;
   /** Dispatches a native no-arg `/compact` slash prompt on an active protocol session. */
   forceNativeCompact?: boolean;
-  retriedExpiredSession?: boolean;
   retriedTransientHandshake?: boolean;
   parentRunId?: string;
   summarizeToken?: string;

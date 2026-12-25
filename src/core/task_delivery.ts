@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
@@ -19,7 +18,7 @@ import {
   observeGitSnapshot,
   pushBranchToRemote,
   resolveDefaultBaseBranch,
-  resolveGitCommitEnv,
+  resolveGitCommitEnvAsync,
   squashBranchCommitsToSingleCommit,
 } from "./git.ts";
 import { execGit, revParseCommit } from "./git/commands.ts";
@@ -253,7 +252,7 @@ async function squashWorktreeForDelivery(
         if (!/^[0-9a-f]{40,64}$/i.test(treeOid)) {
           throw new MangosteenError("execution_failed", "创建压缩交付提交失败：无法解析当前提交树");
         }
-        const commitEnv = resolveGitCommitEnv(wt);
+        const commitEnv = await resolveGitCommitEnvAsync(wt);
         const gpgSignRes = await execGit(wt, ["config", "--bool", "--get", "commit.gpgSign"]);
         const shouldSign = gpgSignRes.code === 0 && gpgSignRes.stdout.toString("utf8").trim().toLowerCase() === "true";
         const commitArgs = ["commit-tree", treeOid, "-p", floor];
@@ -404,9 +403,7 @@ export async function mergeTaskToMain(
       opts.targetBranch?.trim() ||
       state.worktree.baseBranch?.trim() ||
       (await resolveDefaultBaseBranch(base)) ||
-      execFileSync("git", ["-C", base, "rev-parse", "--abbrev-ref", "HEAD"], { stdio: ["ignore", "pipe", "ignore"] })
-        .toString("utf8")
-        .trim();
+      (await execGit(base, ["rev-parse", "--abbrev-ref", "HEAD"])).stdout.toString("utf8").trim();
     targetBranch = validateGitBranchName(rawTarget);
 
     if (targetBranch === branch) {
@@ -504,6 +501,44 @@ export async function mergeTaskToMain(
       remoteName,
     );
 
+    const mergeIntoCheckedOutDir = async (dir: string, isMainTarget: boolean): Promise<string> => {
+      const env = await resolveGitCommitEnvAsync(dir);
+      let res: Awaited<ReturnType<typeof execGit>>;
+      try {
+        res = await execGit(dir, ["merge", "--ff-only", branch], 60_000, undefined, env);
+        if (res.code !== 0) {
+          res = await execGit(dir, ["merge", "--no-ff", "-m", commitMessage, branch], 60_000, undefined, env);
+        }
+      } catch (err) {
+        await execGit(dir, ["merge", "--abort"]).catch(() => null);
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new MangosteenError(
+          "execution_failed",
+          `合入 ${targetBranch} 执行异常或超时，已尝试中止合并：${sanitizeOutput(detail, 500).text}`,
+        );
+      }
+      if (res.code !== 0) {
+        await execGit(dir, ["merge", "--abort"]).catch(() => null);
+        const detail =
+          res.stderr.toString("utf8").trim() || res.stdout.toString("utf8").trim() || `git merge exited ${res.code}`;
+        const hint = isMainTarget
+          ? `建议先同步 ${targetBranch} 并在对话中让 Agent 解决冲突`
+          : `建议先同步 ${targetBranch} 后重试`;
+        throw new MangosteenError(
+          "conflict",
+          `合入 ${targetBranch} 遇到冲突，已自动中止合并。${hint}：${sanitizeOutput(detail, 500).text}`,
+        );
+      }
+      const landedCommit = await revParseCommit(dir, "HEAD");
+      if (!landedCommit || !(await isAncestorCommit(dir, taskHeadOid, landedCommit))) {
+        throw new MangosteenError(
+          "execution_failed",
+          `合入 ${targetBranch} 后未能验证提交 ${taskHeadOid.slice(0, 8)} 已落地（HEAD=${landedCommit?.slice(0, 8) ?? "unknown"}），已中止清理以防改动丢失`,
+        );
+      }
+      return landedCommit;
+    };
+
     if (!targetWt) {
       // State A: targetBranch is not checked out anywhere — atomic object-layer merge.
       const merged = await mergeIntoUncheckedOutBranch(base, {
@@ -517,65 +552,11 @@ export async function mergeTaskToMain(
       landedHash = merged.landedHash;
     } else if (targetWt.isMain) {
       // State B: targetBranch is checked out in main workspace.
-      try {
-        try {
-          execFileSync("git", ["-C", base, "merge", "--ff-only", branch], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: resolveGitCommitEnv(base),
-          });
-        } catch {
-          execFileSync("git", ["-C", base, "merge", "--no-ff", "-m", commitMessage, branch], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: resolveGitCommitEnv(base),
-          });
-        }
-        landedHash = execFileSync("git", ["-C", base, "rev-parse", "HEAD"], { stdio: ["ignore", "pipe", "pipe"] })
-          .toString("utf8")
-          .trim();
-      } catch (err) {
-        try {
-          execFileSync("git", ["-C", base, "merge", "--abort"], { stdio: "ignore" });
-        } catch {
-          // Ignore.
-        }
-        const msg = err instanceof Error ? err.message : String(err);
-        throw new MangosteenError(
-          "conflict",
-          `合入 ${targetBranch} 遇到冲突，已自动中止合并。建议先同步 ${targetBranch} 并在对话中让 Agent 解决冲突：${sanitizeOutput(msg, 500).text}`,
-        );
-      }
+      landedHash = await mergeIntoCheckedOutDir(base, true);
     } else {
       // State C: targetBranch is checked out in another clean, idle worktree.
-      await withCodeRootLock(targetWt.path, "write", { kind: "delivery:merge-target-wt", taskId }, () => {
-        try {
-          try {
-            execFileSync("git", ["-C", targetWt.path, "merge", "--ff-only", branch], {
-              stdio: ["ignore", "pipe", "pipe"],
-              env: resolveGitCommitEnv(targetWt.path),
-            });
-          } catch {
-            execFileSync("git", ["-C", targetWt.path, "merge", "--no-ff", "-m", commitMessage, branch], {
-              stdio: ["ignore", "pipe", "pipe"],
-              env: resolveGitCommitEnv(targetWt.path),
-            });
-          }
-          landedHash = execFileSync("git", ["-C", targetWt.path, "rev-parse", "HEAD"], {
-            stdio: ["ignore", "pipe", "pipe"],
-          })
-            .toString("utf8")
-            .trim();
-        } catch (err) {
-          try {
-            execFileSync("git", ["-C", targetWt.path, "merge", "--abort"], { stdio: "ignore" });
-          } catch {
-            // Ignore.
-          }
-          const msg = err instanceof Error ? err.message : String(err);
-          throw new MangosteenError(
-            "conflict",
-            `合入 ${targetBranch} 遇到冲突，已自动中止合并。建议先同步 ${targetBranch} 后重试：${sanitizeOutput(msg, 500).text}`,
-          );
-        }
+      await withCodeRootLock(targetWt.path, "write", { kind: "delivery:merge-target-wt", taskId }, async () => {
+        landedHash = await mergeIntoCheckedOutDir(targetWt.path, false);
       });
     }
   });
@@ -1138,22 +1119,19 @@ export async function syncTaskPrStatus(
             }
           }
         } else if (latestState.worktree.branch) {
-          let branchTip: string | null = null;
+          const tipRes = await execGit(base, [
+            "rev-parse",
+            "--verify",
+            `refs/heads/${latestState.worktree.branch}`,
+          ]).catch(() => null);
+          let branchTip: string | null = tipRes && tipRes.code === 0 ? tipRes.stdout.toString("utf8").trim() : null;
           let refMissing = false;
-          try {
-            branchTip = execFileSync("git", ["-C", base, "rev-parse", "--verify", `refs/heads/${latestState.worktree.branch}`], {
-              stdio: ["ignore", "pipe", "pipe"],
-            })
-              .toString("utf8")
-              .trim();
-          } catch {
-            // Check whether the branch ref genuinely does not exist vs Git command failed.
-            try {
-              execFileSync("git", ["-C", base, "rev-parse", "--git-dir"], { stdio: "ignore" });
-              refMissing = true;
-            } catch {
+          if (!branchTip) {
+            const gitDirRes = await execGit(base, ["rev-parse", "--git-dir"]).catch(() => null);
+            if (!gitDirRes || gitDirRes.code !== 0) {
               return { cleaned: false, retainReason: "git_unreadable" };
             }
+            refMissing = true;
           }
           if (!refMissing) {
             if (!branchTip) {

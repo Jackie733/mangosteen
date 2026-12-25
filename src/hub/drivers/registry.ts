@@ -2,8 +2,6 @@ import { MangosteenError } from "../../core/errors.ts";
 import { createAcpDriver, createCustomAcpDriver } from "./acp_driver.ts";
 import { AGY_ACP_PROFILE } from "./acp_profiles.ts";
 import { codexAppServerDriver } from "./codex_driver.ts";
-import { rpcEligible } from "./eligibility.ts";
-import { headlessCliDriver } from "./headless_driver.ts";
 import type {
   DriverCapabilities,
   DriverResolveContext,
@@ -11,20 +9,17 @@ import type {
   HarnessRunDriver,
 } from "./types.ts";
 
-export { rpcEligible };
-
 export interface RunDriverPlan {
   driver: HarnessRunDriver;
   spawn: DriverSpawn;
   capabilities: DriverCapabilities;
 }
 
-/** 固定解析顺序：Codex 私有协议 → 通用 ACP（agy / custom acp）→ 命令行兜底（仅非纯协议 CLI）。 */
+/** 协议原生驱动注册表：Codex App-Server → AGY ACP → 自定义 ACP。 */
 export const DEFAULT_RUN_DRIVERS: readonly HarnessRunDriver[] = [
   codexAppServerDriver,
   createAcpDriver(AGY_ACP_PROFILE),
   createCustomAcpDriver(),
-  headlessCliDriver,
 ];
 
 export class RunDriverRegistry {

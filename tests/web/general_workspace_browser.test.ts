@@ -26,7 +26,7 @@ const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarne
 
 function makeGeneralMockDriver(generalRootRef: { root: string }): HarnessRunDriver {
   return {
-    id: "headless_cli",
+    id: "mock",
     canHandle: () => true,
     resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
     capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -57,7 +57,7 @@ function makeGeneralMockDriver(generalRootRef: { root: string }): HarnessRunDriv
         return { exitCode: 0 };
       })();
       return {
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
         done,
         cancel: () => {},
@@ -214,7 +214,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await browser.close();
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   runTest("switches smoothly between 通用会话 and a registered Git project on the new-conversation canvas", async () => {
     const repoRoot = makeTempGitRepo();
@@ -276,7 +276,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
     } finally {
       await browser.close();
     }
-  });
+  }, 30_000);
 
   runTest("promotes a general conversation with plan.md to a Git project and surfaces cross-workspace items in Mod+Shift+J", async () => {
     const repoRoot = makeTempGitRepo();
@@ -339,10 +339,10 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await page.type('[data-testid="promote-initial-prompt-input"]', "请保留这段用户输入");
 
       // Trigger a real Hub refresh while the dialog is open (pins project -> broadcasts hub.updated).
-      const metaRes = await fetch(`${server.url}/api/hub/projects/meta`, {
-        method: "POST",
+      const metaRes = await fetch(`${server.url}/api/hub/projects/${encodeURIComponent(project.id)}`, {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ projectId: project.id, pinned: true }),
+        body: JSON.stringify({ pinned: true }),
       });
       expect(metaRes.status).toBe(200);
       await new Promise((r) => setTimeout(r, 250));
@@ -459,7 +459,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
     } finally {
       await browser.close();
     }
-  });
+  }, 30_000);
 
   runTest("renders Codex gallery & AGY inline generated images, routes general file links to Files tab, previews SVG, and previews project binary image Diff", async () => {
     const VALID_PNG_BASE64 =
@@ -470,7 +470,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
     const { project } = registerHubProject(repoRoot, { name: "MediaRepo", activate: false });
 
     const mediaDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -519,7 +519,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},

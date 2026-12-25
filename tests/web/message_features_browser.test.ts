@@ -88,14 +88,15 @@ describe("Mangosteen v7 Message Actions, Rewind, Code Blocks & Mind Maps", () =>
       longCode,
       "```",
       "",
-      "```mindmap",
-      "# 会话区优化",
-      "## 消息交互",
-      "- 复制功能",
-      "- Rewind 回退",
-      "## 正文增强",
-      "- 代码语法高亮",
-      "- 思维导图渲染",
+      "```mermaid",
+      "mindmap",
+      "  root((会话区优化))",
+      "    消息交互",
+      "      复制功能",
+      "      Rewind 回退",
+      "    正文增强",
+      "      代码语法高亮",
+      "      思维导图渲染",
       "```",
       "",
       "```mermaid",
@@ -202,20 +203,11 @@ describe("Mangosteen v7 Message Actions, Rewind, Code Blocks & Mind Maps", () =>
         { timeout: 10_000 },
       );
 
-      // 3. Verify interactive MindMap SVG renders nodes and collapses branch on click
-      await page.waitForSelector('[data-testid="markdown-mindmap"] svg', { timeout: 10_000 });
-      const initialNodes = await page.$$eval('[data-testid="markdown-mindmap"] [data-testid^="mindmap-node-"]', (els) => els.length);
-      expect(initialNodes).toBeGreaterThanOrEqual(7);
-      await clickInView('[data-testid="markdown-mindmap"] [data-testid^="mindmap-toggle-"]');
+      // 4. Verify lazy-loaded Mermaid diagrams (standard Mermaid mindmap + flowchart) render SVGs cleanly
       await page.waitForFunction(
-        (before: number) =>
-          document.querySelectorAll('[data-testid="markdown-mindmap"] [data-testid^="mindmap-node-"]').length < before,
-        { timeout: 10_000 },
-        initialNodes,
+        () => document.querySelectorAll('[data-testid="markdown-mermaid"] svg').length >= 2,
+        { timeout: 15_000 },
       );
-
-      // 4. Verify lazy-loaded Mermaid diagram renders SVG cleanly
-      await page.waitForSelector('[data-testid="markdown-mermaid"] svg', { timeout: 15_000 });
 
       // 5. Verify Copy action button exists on both user and assistant messages
       await page.waitForSelector('[data-testid="msg-copy-msg-u1"]');

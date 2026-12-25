@@ -10,17 +10,12 @@ import {
 } from "../types.ts";
 import { EXCLUDE_PATHSPECS, execGit, parsePorcelainZ, resolveGitToplevel } from "./commands.ts";
 import { observeGitSnapshotWithEntries } from "./snapshot.ts";
+import { truncateUtf8 } from "../validate/primitives.ts";
+
+export { truncateUtf8 };
 
 const DEFAULT_MAX_DIFF_BYTES = 512 * 1024;
 const EMPTY_TREE_HASH = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-export function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean } {
-  const buf = Buffer.from(text, "utf8");
-  if (buf.length <= maxBytes) return { text, truncated: false };
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
-  return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
-}
 
 /** Files whose patch body the existing renderer deliberately omits (binary payloads, oversized untracked files). */
 export function detectOmittedDiffContent(diff: string): { binaryFiles: string[]; omittedFiles: string[] } {

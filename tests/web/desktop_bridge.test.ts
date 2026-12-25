@@ -9,7 +9,6 @@ import {
   isDesktopApp,
   isDesktopLocalHub,
   isDesktopWindowFullscreen,
-  isDesktopWindowMaximized,
   isLoopbackHubUrl,
   joinDesktopPath,
   listDesktopEditors,
@@ -53,7 +52,6 @@ describe("desktopBridge", () => {
     expect(await getDesktopInfo()).toBeNull();
     expect(await listDesktopProfiles()).toEqual([]);
     expect(await switchDesktopProfile("p1")).toBeNull();
-    expect(await isDesktopWindowMaximized()).toBe(false);
     expect(await isDesktopWindowFullscreen()).toBe(false);
     await desktopWindowControl("minimize");
     await openDesktopLauncher();
@@ -162,7 +160,6 @@ describe("desktopBridge", () => {
     await setDesktopBadgeCount(5.8);
     await switchDesktopProfile("hub-2");
     await desktopWindowControl("toggleMaximize");
-    expect(await isDesktopWindowMaximized()).toBe(true);
 
     const received: Array<{ project?: string | null; task?: string | null }> = [];
     const unsub = subscribeDesktopNavigate((payload) => {

@@ -46,7 +46,6 @@ import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { prepareGeneralTaskPromoteBundle, promoteGeneralTaskToProject } from "../../src/hub/promote.ts";
 import { buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 import { registerHubProject, updateHubProject } from "../../src/hub/registry.ts";
-import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import { RunTraceCollector } from "../../src/hub/trace_collector.ts";
 
 const tempDirs: string[] = [];
@@ -145,7 +144,7 @@ describe("General Workspace (Non-Project Conversations)", () => {
     const bothStarted = Promise.withResolvers<void>();
 
     const concurrentDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: true }),
@@ -161,7 +160,7 @@ describe("General Workspace (Non-Project Conversations)", () => {
           return { exitCode: 0, sessionId: `sess-${id}` };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: true },
           done,
           cancel: () => {},
@@ -208,86 +207,7 @@ describe("General Workspace (Non-Project Conversations)", () => {
     expect(detailA.state.messages.some((m) => m.role === "assistant" && m.text.includes(taskA.id))).toBe(true);
   });
 
-  test("confines general Auto runs to scratch dir under OS sandbox when available", async () => {
-    if (!isOsSandboxAvailable()) return;
-
-    setupIsolatedHub();
-    const { root } = ensureGeneralWorkspaceInitializedSync();
-    const task = await createTask(root, { title: "沙箱测试" });
-    const siblingTask = await createTask(root, { title: "兄弟会话" });
-    const siblingScratch = (await ensureTaskWorktreeMounted(root, siblingTask.id)).codeRoot;
-    const siblingTarget = path.join(siblingScratch, "escaped-sibling.txt");
-    const metaTarget = path.join(root, ".mangosteen", "escaped-meta.txt");
-
-    const realShellDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: () => ({
-        command: "/bin/sh",
-        args: [
-          "-c",
-          [
-            "echo ok > scratch-ok.txt",
-            `(echo bad > ${JSON.stringify(siblingTarget)} 2>/dev/null && echo SIBLING_ESCAPED || echo SIBLING_BLOCKED)`,
-            `(echo bad > ${JSON.stringify(metaTarget)} 2>/dev/null && echo META_ESCAPED || echo META_BLOCKED)`,
-          ].join("; "),
-        ],
-        displayCommand: "sh sandbox-probe",
-        stdioPipe: false,
-      }),
-      capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
-      attach: (child, options) => {
-        let out = "";
-        child.stdout?.on("data", (buf: Buffer) => {
-          out += buf.toString("utf8");
-        });
-        const done = new Promise<{ exitCode: number }>((resolve) => {
-          child.once("close", (code) => {
-            options.onReplyText(out.trim() || "done");
-            resolve({ exitCode: code ?? 0 });
-          });
-        });
-        return {
-          driverId: "headless_cli",
-          capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
-          done,
-          cancel: () => {},
-          steer: async () => ({ accepted: false, mode: "none" as const }),
-          flush: () => {},
-          readReplyTail: () => out,
-        };
-      },
-    };
-
-    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
-    try {
-      const executor = new HubExecutor({
-        initialHarnesses: [],
-        driverRegistry: new RunDriverRegistry([realShellDriver]),
-      });
-
-      await executor.dispatchTaskTurn(root, task.id, { text: "测试沙箱写入", mode: "auto" });
-      const deadline = Date.now() + 5_000;
-      while (executor.getActiveTaskIdsForRoot(root).size > 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-
-      const scratchFile = path.join(generalTaskScratchDirPath(task.id), "scratch-ok.txt");
-      expect(fs.existsSync(scratchFile)).toBe(true);
-      expect(fs.existsSync(siblingTarget)).toBe(false);
-      expect(fs.existsSync(metaTarget)).toBe(false);
-      const detail = getTask(root, task.id);
-      const reply = detail.state.messages.find((m) => m.role === "assistant")?.text ?? "";
-      expect(reply).toContain("SIBLING_BLOCKED");
-      expect(reply).toContain("META_BLOCKED");
-    } finally {
-      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
-    }
-  });
-
-  test("formats general mode-switch prompt cleanly and suppresses pure_read_drift warnings", async () => {
+  test("formats general mode-switch prompt cleanly", async () => {
     const { parentDir } = setupIsolatedHub();
     const { root } = ensureGeneralWorkspaceInitializedSync();
     const task = await createTask(root, { title: "提示词校验" });
@@ -328,7 +248,7 @@ describe("General Workspace (Non-Project Conversations)", () => {
       collector.append({ type: "turn.end", turnIndex: i });
     }
     const final = collector.finalizeRun({ status: "succeeded", exitCode: 0, durationMs: 100, codeChanged: false });
-    expect(final.healthWarnings ?? []).toEqual([]);
+    expect(final.turnsCount).toBe(16);
   });
 
   test("lists and previews scratch files safely while blocking symlinks and path traversal", async () => {
@@ -425,12 +345,12 @@ describe("General Workspace (Non-Project Conversations)", () => {
     const task = await createTask(root, { title: "无沙箱平滑降级测试" });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
         done: (async () => {
           options.onReplyText("ok");

@@ -37,7 +37,7 @@ export interface LiveDeltaState {
   updatedAt: number;
 }
 
-export type PipelinePhaseName = "wip" | "checks" | "heal_prepare";
+export type PipelinePhaseName = "wip" | "checks";
 
 export interface PipelinePhaseInfo {
   sourceRunId: string;
@@ -61,6 +61,7 @@ export interface SettledRunSnapshot {
 
 export const SETTLED_RUN_TTL_MS = 30_000;
 const MAX_RETAINED_COMPLETED_TRACES = 8;
+export const MAX_STREAM_TRACE_EVENTS = 2000;
 
 let settledExpiryTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -889,7 +890,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       const stepUpdate = collectRunStepKeys(state.seenStepKeysByRun[runId], [event]);
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
-        tracesByRun: { ...state.tracesByRun, [runId]: [...prev.slice(-399), event] },
+        tracesByRun: { ...state.tracesByRun, [runId]: [...prev.slice(-(MAX_STREAM_TRACE_EVENTS - 1)), event] },
         ...(stepUpdate.changed
           ? {
               seenStepKeysByRun: { ...state.seenStepKeysByRun, [runId]: stepUpdate.keys },
@@ -915,7 +916,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       for (const ev of events) bySeq.set(ev.seq, ev);
       for (const ev of existing) bySeq.set(ev.seq, ev);
       const sortedAll = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-      const merged = sortedAll.slice(-400);
+      const merged = sortedAll.slice(-MAX_STREAM_TRACE_EVENTS);
 
       // Merge hydrated boundary events into deltasByRun deduplicated by trace seq so mid-run page
       // reloads keep earlier paragraphs intact even after subsequent live assistant.message events.

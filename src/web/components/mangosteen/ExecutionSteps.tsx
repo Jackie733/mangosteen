@@ -29,7 +29,7 @@ import { api } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { findLastTimelineStepSeq, inferToolShape, type LiveReplyDeltaInput } from "../../lib/toolShape.ts";
 import { cn } from "../../lib/utils.ts";
-import { useStreamStore } from "../../stores/streamStore.ts";
+import { MAX_STREAM_TRACE_EVENTS, useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -49,7 +49,9 @@ export interface ExecutionStepItem {
   status: "running" | "done" | "error";
   durationMs?: number;
   detail?: string;
+  inputTruncated?: boolean;
   output?: string;
+  outputTruncated?: boolean;
   exitCode?: number | null;
   filesTouched?: string[];
   startedAt?: number;
@@ -98,6 +100,13 @@ export type ProcessTimelineNode =
       thinkingMs: number;
       status: "running" | "done";
       durationMs?: number;
+    }
+  | {
+      kind: "notice";
+      id: string;
+      tone: "info" | "warn";
+      label: string;
+      detail?: string;
     };
 
 const COMPACT_VISIBLE_NODES = 14;
@@ -293,6 +302,7 @@ export function extractExecutionSteps(
         title: cleanToolTitle(ev.category, ev.summary, ev.filesTouched, ev.toolName),
         status: "running",
         detail: ev.inputText,
+        ...(ev.inputTruncated ? { inputTruncated: true } : {}),
         filesTouched: ev.filesTouched,
         startedAt: ev.ts,
       };
@@ -545,6 +555,7 @@ export function buildProcessTimeline(
         title: cleanToolTitle(ev.category, ev.summary, ev.filesTouched, ev.toolName),
         status: "running",
         detail: ev.inputText,
+        ...(ev.inputTruncated ? { inputTruncated: true } : {}),
         filesTouched: ev.filesTouched,
         startedAt: ev.ts,
       };
@@ -582,6 +593,107 @@ export function buildProcessTimeline(
       continue;
     }
 
+    if (ev.type === "tool.progress") {
+      const existingTop = toolNodeByCallId.get(ev.callId);
+      const existingChild = childStepByCallId.get(ev.callId);
+      const targetStep = existingTop
+        ? existingTop.step
+        : existingChild
+          ? existingChild.parent.children[existingChild.idx]
+          : undefined;
+      if (targetStep && targetStep.status === "running") {
+        const nextOut = ev.outputDelta
+          ? `${targetStep.output ?? ""}${ev.outputDelta}`.slice(-4096)
+          : targetStep.output;
+        const updatedStep: ExecutionStepItem = {
+          ...targetStep,
+          ...(nextOut !== undefined ? { output: nextOut } : {}),
+          ...(ev.statusText ? { title: collapseOneLine(ev.statusText, 160) } : {}),
+        };
+        if (existingTop) existingTop.step = updatedStep;
+        else if (existingChild) existingChild.parent.children[existingChild.idx] = updatedStep;
+      }
+      continue;
+    }
+
+    if (ev.type === "context.compaction") {
+      flushPendingMsgs();
+      const reclaimed =
+        ev.beforeTokens && ev.afterTokens && ev.beforeTokens > ev.afterTokens
+          ? `（${Math.round(ev.beforeTokens / 1000)}k → ${Math.round(ev.afterTokens / 1000)}k）`
+          : "";
+      rawEntries.push({
+        seq: ev.seq,
+        node: {
+          kind: "notice",
+          id: `compaction-${ev.seq}`,
+          tone: "info",
+          label: `已压缩上下文${reclaimed}`,
+          ...(ev.summary ? { detail: ev.summary } : {}),
+        },
+      });
+      continue;
+    }
+
+    if (ev.type === "user.steer") {
+      flushPendingMsgs();
+      rawEntries.push({
+        seq: ev.seq,
+        node: {
+          kind: "notice",
+          id: `steer-${ev.seq}`,
+          tone: "info",
+          label: `实时纠偏：${collapseOneLine(ev.text, 120)}`,
+        },
+      });
+      continue;
+    }
+
+    if (ev.type === "approval.requested") {
+      flushPendingMsgs();
+      rawEntries.push({
+        seq: ev.seq,
+        node: {
+          kind: "notice",
+          id: `approval-req-${ev.seq}`,
+          tone: "warn",
+          label: `权限请求：${ev.toolName}${ev.summary ? ` (${collapseOneLine(ev.summary, 80)})` : ""}`,
+          ...(ev.reason ? { detail: ev.reason } : {}),
+        },
+      });
+      continue;
+    }
+
+    if (ev.type === "approval.resolved") {
+      const denied = ev.resolution === "denied" || ev.resolution === "auto_denied" || ev.resolution === "cancelled";
+      if (denied) {
+        flushPendingMsgs();
+        rawEntries.push({
+          seq: ev.seq,
+          node: {
+            kind: "notice",
+            id: `approval-res-${ev.seq}`,
+            tone: "warn",
+            label: `权限已拒绝${ev.reason ? `：${collapseOneLine(ev.reason, 100)}` : ""}`,
+          },
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === "trace.truncated") {
+      rawEntries.push({
+        seq: ev.seq,
+        node: {
+          kind: "notice",
+          id: `truncated-${ev.seq}`,
+          tone: "warn",
+          label: "过程轨迹已达容量上限，完整详情请查看运行日志",
+        },
+      });
+      continue;
+    }
+
     if (ev.type === "tool.end") {
       const existingTop = toolNodeByCallId.get(ev.callId);
       if (existingTop) {
@@ -604,6 +716,7 @@ export function buildProcessTimeline(
           status: ev.isError ? "error" : "done",
           durationMs: computedDuration,
           output: ev.output,
+          ...(ev.outputTruncated ? { outputTruncated: true } : {}),
           exitCode: ev.exitCode,
           filesTouched: files,
         };
@@ -631,6 +744,7 @@ export function buildProcessTimeline(
           status: ev.isError ? "error" : "done",
           durationMs: computedDuration,
           output: ev.output,
+          ...(ev.outputTruncated ? { outputTruncated: true } : {}),
           exitCode: ev.exitCode,
           filesTouched: files,
         };
@@ -651,6 +765,7 @@ export function buildProcessTimeline(
         status: ev.isError ? "error" : "done",
         durationMs: ev.durationMs,
         output: ev.output,
+        ...(ev.outputTruncated ? { outputTruncated: true } : {}),
         exitCode: ev.exitCode,
         filesTouched: ev.filesTouched,
       };
@@ -944,12 +1059,12 @@ function buildExploreGroupLabel(
 
 /**
  * Computes a deterministic signature of any leading or interior trace sequence gaps.
- * Returns `null` when trace sequences are contiguous (respecting the 400-event ring window).
+ * Returns `null` when trace sequences are contiguous (respecting the ring buffer window).
  */
 export function computeTraceSeqGapSignature(events: readonly RunTraceEvent[] | undefined): string | null {
   if (!events || events.length === 0) return null;
   const gaps: string[] = [];
-  if (events.length < 400 && events[0]!.seq > 1) {
+  if (events.length < MAX_STREAM_TRACE_EVENTS && events[0]!.seq > 1) {
     gaps.push(`0->${events[0]!.seq}`);
   }
   for (let i = 1; i < events.length; i++) {
@@ -1712,7 +1827,14 @@ function StepRow({
                   {step.detail?.trim() && (
                     <div className="p-3">
                       <div className="mb-1 flex items-center justify-between text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                        <span>输入</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>输入</span>
+                          {step.inputTruncated && (
+                            <Badge variant="outline" size="sm" className="normal-case font-normal">
+                              已截断
+                            </Badge>
+                          )}
+                        </span>
                         {step.filesTouched?.[0] && (
                           <button
                             type="button"
@@ -1731,7 +1853,14 @@ function StepRow({
                   {step.output?.trim() && (
                     <div className="p-3">
                       <div className="mb-1 flex items-center justify-between text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                        <span>输出</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>输出</span>
+                          {step.outputTruncated && (
+                            <Badge variant="outline" size="sm" className="normal-case font-normal">
+                              已截断
+                            </Badge>
+                          )}
+                        </span>
                         <CopyIconButton text={step.output.trim()} label="复制输出" />
                       </div>
                       <pre className="max-h-56 overflow-auto font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-all">
@@ -1866,6 +1995,7 @@ export function ExecutionSteps({
   expanded: controlledExpanded,
   onExpandedChange,
   externalEvents,
+  externalTimelineNodes,
   externalLoading,
   externalTrackedStepCount,
 }: {
@@ -1886,6 +2016,7 @@ export function ExecutionSteps({
   expanded?: boolean;
   onExpandedChange?: (next: boolean) => void;
   externalEvents?: RunTraceEvent[];
+  externalTimelineNodes?: ProcessTimelineNode[];
   externalLoading?: boolean;
   externalTrackedStepCount?: number;
 }) {
@@ -1925,8 +2056,10 @@ export function ExecutionSteps({
     [effectiveEvents, live, liveThinking],
   );
   const timelineNodes = useMemo(
-    () => buildProcessTimeline(effectiveEvents, live ? liveThinking : undefined, liveDelta),
-    [effectiveEvents, live, liveThinking, liveDelta],
+    () =>
+      externalTimelineNodes ??
+      buildProcessTimeline(effectiveEvents, live ? liveThinking : undefined, liveDelta),
+    [externalTimelineNodes, effectiveEvents, live, liveThinking, liveDelta],
   );
 
   const editedFilesList = summary?.editedFiles ?? EMPTY_EDITED_FILES;
@@ -2205,6 +2338,23 @@ export function ExecutionSteps({
                       className="my-1.5 min-w-0"
                     >
                       <MarkdownContent content={node.text} />
+                    </div>
+                  );
+                }
+                if (node.kind === "notice") {
+                  return (
+                    <div
+                      key={node.id}
+                      data-testid={`execution-notice-${node.id}`}
+                      className={cn(
+                        "flex items-center gap-2 rounded-md px-2 py-1 text-xs",
+                        node.tone === "warn"
+                          ? "bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                          : "bg-surface/70 text-muted-foreground",
+                      )}
+                    >
+                      <Sparkles aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+                      <span className="min-w-0 truncate">{node.label}</span>
                     </div>
                   );
                 }

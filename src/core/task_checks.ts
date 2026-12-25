@@ -8,12 +8,6 @@ import { atomicWriteFile, canonicalRoot } from "./fs.ts";
 import { isGeneralWorkspaceMeta } from "./general_workspace.ts";
 import { observeGitSnapshot } from "./git.ts";
 import { buildSanitizedChildEnv } from "../hub/env_sanitizer.ts";
-import {
-  isUntrustedSandboxEnabled,
-  resolveWorktreeWriteSandboxPaths,
-  wrapSpawnWithOsSandbox,
-  wrapSpawnWithResourceLimits,
-} from "../hub/sandbox_guard.ts";
 import { appendTaskMessage, recordTaskChecks } from "./task_engine.ts";
 import { readProjectMeta, readTaskState, taskChecksDir } from "./task_store.ts";
 import { inspectTaskWorktree, resolveBaseBranchTipAsync, resolveTaskCodeRoot } from "./task_worktree.ts";
@@ -96,46 +90,18 @@ async function withGlobalCheckSlot<T>(
   }
 }
 
-function globToRegExp(rawPattern: string): RegExp {
-  const normalized = rawPattern.trim().replace(/\\/g, "/").replace(/^\.\//, "");
-  let pattern = normalized;
-  if (pattern.endsWith("/")) pattern += "**";
-  let regex = "^";
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i]!;
-    if (ch === "*") {
-      if (pattern[i + 1] === "*") {
-        if (pattern[i + 2] === "/") {
-          regex += "(?:.*/)?";
-          i += 2;
-        } else {
-          regex += ".*";
-          i += 1;
-        }
-      } else {
-        regex += "[^/]*";
-      }
-    } else if (ch === "?") {
-      regex += "[^/]";
-    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
-      regex += `\\${ch}`;
-    } else {
-      regex += ch;
-    }
-  }
-  regex += "$";
-  return new RegExp(regex);
-}
-
 /** Returns true if any changed relative path matches any configured glob pattern. */
 export function matchesCheckPathPatterns(changedFiles: readonly string[], patterns: readonly string[]): boolean {
   const cleaned = patterns.map((p) => p.trim()).filter(Boolean);
   if (cleaned.length === 0) return true;
   if (changedFiles.length === 0) return false;
-  const regexes = cleaned.map(globToRegExp);
+  const globs = cleaned.map((raw) => {
+    const normalized = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+    return new Bun.Glob(normalized.endsWith("/") ? `${normalized}**` : normalized);
+  });
   return changedFiles.some((file) => {
     const normalized = file.replace(/\\/g, "/").replace(/^\.\//, "");
-    return regexes.some((re) => re.test(normalized));
+    return globs.some((glob) => glob.match(normalized));
   });
 }
 
@@ -144,11 +110,6 @@ function execCheckCommand(
   command: string,
   timeoutMs = DEFAULT_CHECK_TIMEOUT_MS,
   signal?: AbortSignal,
-  sandboxCtx?: {
-    projectRoot: string;
-    expectedWorktreePath?: string | null;
-    expectedBranch?: string | null;
-  },
 ): Promise<{ exitCode: number | null; timedOut: boolean; cancelled: boolean; durationMs: number; rawOutput: string }> {
   if (signal?.aborted) {
     return Promise.resolve({
@@ -169,41 +130,8 @@ function execCheckCommand(
       },
     });
     const shellBin = process.platform === "win32" ? "sh" : (Bun.which("bash") ?? "sh");
-    let spawnSpec = {
-      command: shellBin,
-      args: ["-lc", command],
-      displayCommand: command,
-      stdioPipe: false,
-    };
-    if (sandboxCtx && isUntrustedSandboxEnabled()) {
-      const paths = resolveWorktreeWriteSandboxPaths(sandboxCtx.projectRoot, cwd, {
-        ...(sandboxCtx.expectedWorktreePath !== undefined
-          ? { expectedWorktreePath: sandboxCtx.expectedWorktreePath }
-          : {}),
-        ...(sandboxCtx.expectedBranch !== undefined ? { expectedBranch: sandboxCtx.expectedBranch } : {}),
-      });
-      const wrapped = wrapSpawnWithOsSandbox(spawnSpec, {
-        readOnly: false,
-        allowedWriteRoots: paths.allowedWriteRoots,
-        readOnlyRoots: paths.readOnlyRoots,
-        lockedReadOnlyPaths: paths.lockedReadOnlyPaths,
-        purpose: "check",
-      });
-      if (!wrapped.wrapped) {
-        resolve({
-          exitCode: 1,
-          timedOut: false,
-          cancelled: false,
-          durationMs: 0,
-          rawOutput: "所需系统沙箱不可用（MANGOSTEEN_UNTRUSTED_SANDBOX=1 下运行 Checks 必须启用 OS 沙箱）",
-        });
-        return;
-      }
-      spawnSpec = wrapped.spawn;
-    }
-    spawnSpec = wrapSpawnWithResourceLimits(spawnSpec, { env: childEnv }).spawn;
 
-    const child = spawn(spawnSpec.command, spawnSpec.args, {
+    const child = spawn(shellBin, ["-lc", command], {
       cwd,
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
@@ -760,15 +688,7 @@ export async function runTaskChecks(
         }
         opts.onCheckStart?.({ id: cmd.id, name: cmd.name, command: cmd.command });
         executedAnyCommand = true;
-        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal, {
-          projectRoot: base,
-          ...(state.worktree.enabled
-            ? {
-                expectedWorktreePath: state.worktree.path,
-                expectedBranch: state.worktree.branch,
-              }
-            : {}),
-        });
+        const res = await execCheckCommand(codeRoot, cmd.command, DEFAULT_CHECK_TIMEOUT_MS, opts.signal);
         const sanitized = sanitizeOutput(res.rawOutput, MAX_CHECK_LOG_BYTES).text;
         atomicWriteFile(path.join(checksDir, `${resultId}.log`), sanitized);
         const preview = sanitized.length > 2000 ? `${sanitized.slice(0, 600)}\n…\n${sanitized.slice(-1200)}` : sanitized;

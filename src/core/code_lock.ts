@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as path from "node:path";
 import { MangosteenError } from "./errors.ts";
 import { canonicalRoot } from "./fs.ts";
 
@@ -60,13 +61,28 @@ function cleanupBucketIfEmpty(canonicalDir: string): void {
  * - If `options.parentLeaseId` matches the active write lease on the same `codeRoot`, returns a no-op re-entrant lease
  *   so post-run WIP checkpoint and auto-verification can run safely under the owning job's exclusive lock.
  */
+function normalizeLockKey(codeRoot: string): string {
+  try {
+    return canonicalRoot(codeRoot);
+  } catch {
+    // Allow locking a deterministic worktree path before `git worktree add` creates it,
+    // while canonicalizing its parent so the lock key matches `canonicalRoot(codeRoot)` afterward.
+    const resolved = path.resolve(codeRoot);
+    try {
+      return path.join(canonicalRoot(path.dirname(resolved)), path.basename(resolved));
+    } catch {
+      return resolved;
+    }
+  }
+}
+
 export function acquireCodeRootLock(
   codeRoot: string,
   mode: CodeRootLockMode,
   owner: CodeRootLockOwner,
   options: { parentLeaseId?: string } = {},
 ): CodeRootLockLease {
-  const canonicalDir = canonicalRoot(codeRoot);
+  const canonicalDir = normalizeLockKey(codeRoot);
   const bucket = getOrCreateBucket(canonicalDir);
 
   if (options.parentLeaseId && bucket.writer && bucket.writer.id === options.parentLeaseId) {

@@ -1,0 +1,63 @@
+import { MangosteenError } from "../core/errors.ts";
+
+export type ServiceManagerKind = "launchd" | "systemd";
+
+// Managed services do not inherit the installing shell's environment. Persist only the standard
+// proxy variables (both casings are used by different agent CLIs) so model traffic can reach the
+// network through the user's system proxy.
+export const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+] as const;
+
+export function validateServiceText(
+  value: string,
+  errorMessage = "服务路径和环境值不能包含控制字符或换行符（NUL、CR 或 LF）",
+): string {
+  if (/[\0\r\n]/.test(value)) {
+    throw new MangosteenError("invalid_input", errorMessage);
+  }
+  return value;
+}
+
+export function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> | undefined {
+  const proxyEnv: Record<string, string> = {};
+  for (const key of PROXY_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value) proxyEnv[key] = validateServiceText(value);
+  }
+  // Omit when empty so old and new installations serialize identically.
+  return Object.keys(proxyEnv).length > 0 ? proxyEnv : undefined;
+}
+
+export function validateProxyEnvRecord(proxyEnv: unknown, labelPrefix: string): void {
+  if (!proxyEnv || typeof proxyEnv !== "object" || Array.isArray(proxyEnv)) {
+    throw new MangosteenError("execution_failed", `${labelPrefix}: proxyEnv`);
+  }
+  for (const [key, value] of Object.entries(proxyEnv)) {
+    if (!(PROXY_ENV_KEYS as readonly string[]).includes(key) || typeof value !== "string" || !value) {
+      throw new MangosteenError("execution_failed", `${labelPrefix}: proxyEnv.${key}`);
+    }
+    validateServiceText(value);
+  }
+}
+
+export function escapeXml(value: string): string {
+  return validateServiceText(value).replace(
+    /[&<>"']/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]!,
+  );
+}
+
+// ExecStart / Environment values are parsed by systemd, not a shell. Escape both specifiers (%) and variable expansion ($).
+export function escapeSystemdValue(value: string, executableArgument = false): string {
+  let escaped = validateServiceText(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  if (executableArgument) escaped = escaped.replace(/\$/g, "$$$$");
+  return `"${escaped}"`;
+}

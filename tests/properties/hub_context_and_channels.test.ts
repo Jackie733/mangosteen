@@ -46,15 +46,12 @@ import {
 } from "../../src/hub/nodes/types.ts";
 import {
   computeRunCost,
-  enrichAgentRunRecord,
-  inferRunMetricsFromRawLog,
   resolveModelSpec,
   resolveQuotaPool,
 } from "../../src/hub/pricing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
   buildReviewPromptWithMetrics,
-  buildTieredDiffForPrompt,
   buildTurnPromptWithMetrics,
   parseDeliverySuggestionFromReply,
   parseReviewReportFromReply,
@@ -71,8 +68,6 @@ import {
 } from "../../src/hub/routing.ts";
 import {
   clearModelCooldown,
-  isModelCoolingDown,
-  isQuotaPoolCoolingDown,
   recordModelRunOutcome,
   summarizeTelemetry,
 } from "../../src/hub/telemetry.ts";
@@ -342,47 +337,8 @@ describe("Hub Context, Prompt, Pricing, Routing, Channels & Multi-Node Property 
     );
   });
 
-  test("[9cd17e8db, e0df4dfa4, f84afec42, 6390304be, 0637d7884] buildTieredDiffForPrompt strict UTF-8 byte ceiling, summarizeTraceSteps normalization, and prompt/parser contracts", () => {
-    // 1. buildTieredDiffForPrompt NEVER exceeds maxBytes even on multi-hunk + lockfile + CJK diffs
-    const arbDiffSection = fc
-      .record({
-        kind: fc.constantFrom("src", "test", "lock"),
-        name: arbShortId,
-        hunkCount: fc.integer({ min: 1, max: 8 }),
-        lineBody: fc.oneof(fc.stringMatching(/^[a-z0-9 ]{10,50}$/), fc.constant("中文改动内容🚀测试行".repeat(4))),
-      })
-      .map(({ kind, name, hunkCount, lineBody }) => {
-        const filePath =
-          kind === "lock" ? `${name}.min.js` : kind === "test" ? `tests/${name}.test.ts` : `src/${name}.ts`;
-        const hunks = Array.from(
-          { length: hunkCount },
-          (_, h) => `@@ -${h * 10 + 1},2 +${h * 10 + 1},2 @@\n-${lineBody}\n+${lineBody} ${h}`,
-        ).join("\n");
-        return `diff --git a/${filePath} b/${filePath}\n--- a/${filePath}\n+++ b/${filePath}\n${hunks}`;
-      });
-
-    fc.assert(
-      fc.property(
-        fc.array(arbDiffSection, { minLength: 1, maxLength: 6 }),
-        fc.integer({ min: 300, max: 4000 }),
-        fc.boolean(),
-        (sections, maxBytes, collapseLockfiles) => {
-          const diffText = sections.join("\n");
-          const res = buildTieredDiffForPrompt(diffText, maxBytes, { collapseLockfiles });
-          expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(maxBytes);
-          if (Buffer.byteLength(diffText, "utf8") <= maxBytes) {
-            expect(res.text).toBe(diffText);
-            expect(res.truncated).toBe(false);
-          } else if (res.omittedFilesCount > 0 || res.collapsedLockfilesCount > 0) {
-            expect(res.truncated).toBe(true);
-          }
-          expect(res.text.includes("\uFFFD")).toBe(false);
-        },
-      ),
-      pbtParams({ numRuns: 80 }),
-    );
-
-    // 2. summarizeTraceSteps deduplicates absolute/relative/backslash paths and reports true editedFilesCount
+  test("[9cd17e8db, e0df4dfa4, f84afec42, 6390304be, 0637d7884] summarizeTraceSteps normalization and prompt/parser contracts", () => {
+    // 1. summarizeTraceSteps deduplicates absolute/relative/backslash paths and reports true editedFilesCount
     fc.assert(
       fc.property(fc.uniqueArray(arbSafeRelPath, { minLength: 1, maxLength: 10 }), (relPaths) => {
         const codeRoot = "/tmp/fake-wt";
@@ -601,115 +557,56 @@ describe("Hub Context, Prompt, Pricing, Routing, Channels & Multi-Node Property 
     expect(carbonSpec.output).toBe(12.0);
     expect(carbonSpec.contextWindow).toBe(1_000_000);
 
-    // 2. inferRunMetricsFromRawLog never fabricates usage from plain text; parses ANSI-stripped "tokens used"
+    // 2. Telemetry modelFallback/rateLimited cooldown isolation
     fc.assert(
       fc.property(
-        fc.stringMatching(/^[A-Za-z0-9 \n]{0,120}$/).filter((s) => !/tokens used/i.test(s)),
-        fc.integer({ min: 10, max: 500_000 }),
-        (plainLog, tokCount) => {
-          expect(inferRunMetricsFromRawLog(plainLog).usage).toBeUndefined();
-          const withMarker = `${plainLog}\n\x1b[32mtokens used\x1b[0m\n${tokCount.toLocaleString("en-US")}\n`;
-          const inferred = inferRunMetricsFromRawLog(withMarker);
-          expect(inferred.usage?.totalTokens).toBe(tokCount);
-          expect((inferred.usage?.inputTokens ?? 0) + (inferred.usage?.outputTokens ?? 0)).toBe(tokCount);
-          expect(inferred.usageSource).toBe("estimated");
-        },
-      ),
-      pbtParams(),
-    );
-
-    // 3. enrichAgentRunRecord uses effectiveModel over requested model
-    const enriched = enrichAgentRunRecord({
-      id: "r1",
-      taskId: "task-abc123",
-      action: "turn",
-      harness: "agy",
-      model: "unknown-requested-model",
-      effectiveModel: "gemini-4-carbon",
-      status: "succeeded",
-      startedAt: 100,
-      endedAt: 200,
-      exitCode: 0,
-      durationMs: 100,
-      logPath: "runs/r1.log",
-      usage: {
-        inputTokens: 1000,
-        uncachedInputTokens: 1000,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        outputTokens: 500,
-        reasoningTokens: 0,
-        totalTokens: 1500,
-      },
-    });
-    expect(enriched.contextWindow).toBe(1_000_000);
-
-    // 4. Telemetry paired cacheHitRatio in [0, 1] and modelFallback/rateLimited cooldown isolation
-    const prevHub = process.env.MANGOSTEEN_HUB_DIR;
-    const tempHub = temps.makeTempDir("mgs-pbt-telem-");
-    process.env.MANGOSTEEN_HUB_DIR = tempHub;
-    try {
-      fc.assert(
-        fc.property(
-          fc.array(
-            fc.record({
-              status: fc.constantFrom("succeeded" as const, "failed" as const),
-              rateLimited: fc.boolean(),
-              modelFallback: fc.boolean(),
-              modelUnavailable: fc.boolean(),
-              inputTokens: fc.option(fc.integer({ min: 0, max: 10_000 }), { nil: undefined }),
-              cacheReadTokens: fc.option(fc.integer({ min: 0, max: 20_000 }), { nil: undefined }),
-            }),
-            { minLength: 1, maxLength: 8 },
-          ),
-          (outcomes) => {
-            clearModelCooldown();
-            const now = Date.now();
-            for (const o of outcomes) {
-              recordModelRunOutcome({
-                harness: "codex",
-                model: "gpt-5",
-                action: "turn",
-                status: o.status,
-                durationMs: 100,
-                rateLimited: o.rateLimited,
-                modelFallback: o.modelFallback,
-                modelUnavailable: o.modelUnavailable,
-                quotaPool: "openai",
-                inputTokens: o.inputTokens,
-                cacheReadTokens: o.cacheReadTokens,
-                now,
-              });
-            }
-            const summary = summarizeTelemetry(now);
-            for (const entry of summary.entries) {
-              if (entry.cacheHitRatio !== undefined) {
-                expect(entry.cacheHitRatio).toBeGreaterThanOrEqual(0);
-                expect(entry.cacheHitRatio).toBeLessThanOrEqual(1);
-              }
-            }
-            // Isolated modelUnavailable cools model ONLY, not pool
-            clearModelCooldown();
+        fc.array(
+          fc.record({
+            status: fc.constantFrom("succeeded" as const, "failed" as const),
+            rateLimited: fc.boolean(),
+            modelFallback: fc.boolean(),
+            modelUnavailable: fc.boolean(),
+          }),
+          { minLength: 1, maxLength: 8 },
+        ),
+        (outcomes) => {
+          clearModelCooldown();
+          const now = Date.now();
+          for (const o of outcomes) {
             recordModelRunOutcome({
               harness: "codex",
               model: "gpt-5",
               action: "turn",
-              status: "failed",
-              durationMs: 50,
-              modelUnavailable: true,
+              status: o.status,
+              durationMs: 100,
+              rateLimited: o.rateLimited,
+              modelFallback: o.modelFallback,
+              modelUnavailable: o.modelUnavailable,
               quotaPool: "openai",
               now,
             });
-            expect(isModelCoolingDown("codex", "gpt-5", now)).toBe(true);
-            expect(isQuotaPoolCoolingDown("openai", now)).toBe(false);
-          },
-        ),
-        ioPbtParams({ numRuns: 10 }),
-      );
-    } finally {
-      if (prevHub === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
-      else process.env.MANGOSTEEN_HUB_DIR = prevHub;
-    }
+          }
+          const summary = summarizeTelemetry(now);
+          expect(Array.isArray(summary.activeCooldowns)).toBe(true);
+          // Isolated modelUnavailable cools model ONLY, not pool
+          clearModelCooldown();
+          recordModelRunOutcome({
+            harness: "codex",
+            model: "gpt-5",
+            action: "turn",
+            status: "failed",
+            durationMs: 50,
+            modelUnavailable: true,
+            quotaPool: "openai",
+            now,
+          });
+          const afterUnavailable = summarizeTelemetry(now);
+          expect(afterUnavailable.activeCooldowns.some((c) => c.harness === "codex" && c.model === "gpt-5")).toBe(true);
+          expect(afterUnavailable.poolCooldowns["openai"]).toBeUndefined();
+        },
+      ),
+      pbtParams({ numRuns: 20 }),
+    );
   });
 
   test("[ca199031b, 41b159192, f83dabfba, 0637d7884, ec57898d5] routing effort/variant idempotence, rate-limit tail-scoping, discovery mergeModels, and HOME auto-register guard", () => {

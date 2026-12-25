@@ -418,6 +418,10 @@ export class HarnessDiscovery {
     return ids;
   }
 
+  getAcpEnrichmentContext(): { hubDir: string | null; capIndex?: CapabilityIndex } {
+    return { hubDir: this.hubDir, capIndex: this.local?.capIndex };
+  }
+
   observe(): { harnesses: HarnessInfo[]; probes: HarnessProbe[] } {
     const home = this.deps.homeDir ?? os.homedir();
     const executables = resolveExecutables(this.which);
@@ -499,8 +503,4 @@ export async function discoverHarnesses(deps: ProbeDependencies = {}): Promise<H
     if (harness) harnesses[harnesses.findIndex((current) => current.id === harness.id)] = harness;
   }));
   return harnesses;
-}
-
-export function isKnownHarnessId(id: string): id is HarnessId {
-  return HARNESS_IDS.some((known) => known === id);
 }

@@ -1,5 +1,4 @@
 import { driveCodexAppServerProcess, type CodexAppServerOptions } from "../codex_app_server.ts";
-import { rpcEligible } from "./eligibility.ts";
 import type {
   DriverAttachOptions,
   DriverCapabilities,
@@ -17,7 +16,7 @@ const CODEX_CAPABILITIES: DriverCapabilities = {
 export const codexAppServerDriver: HarnessRunDriver = {
   id: "codex_app_server",
   warmPoolProtocol: "codex",
-  canHandle: (ctx) => ctx.target.harness === "codex" && rpcEligible(ctx),
+  canHandle: (ctx) => ctx.target.harness === "codex",
   resolveSpawn: (ctx) => {
     const bin = ctx.targetHarnessInfo?.executable || "codex";
     return {
@@ -54,6 +53,8 @@ export function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppSer
   return {
     cwd: options.cwd,
     prompt: options.prompt,
+    ...(options.developerInstructions ? { developerInstructions: options.developerInstructions } : {}),
+    ...(options.promptWithoutRolePrefix ? { promptWithoutRolePrefix: options.promptWithoutRolePrefix } : {}),
     ...(options.fallbackFreshPrompt ? { fallbackFreshPrompt: options.fallbackFreshPrompt } : {}),
     ...(inputImages.length > 0 ? { inputImages } : {}),
     ...(fallbackInputImages.length > 0 ? { fallbackInputImages } : {}),

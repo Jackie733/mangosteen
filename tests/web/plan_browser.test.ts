@@ -5,7 +5,6 @@ import type { HTTPRequest, Page } from "puppeteer-core";
 import { createTask, createTaskWorktree, getTask, initProject, saveTaskPlan } from "../../src/core/engine.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
-import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness, FEED_VIEWPORT, readFeedScrollTop, seedLongConversation, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
@@ -13,7 +12,7 @@ import { createBrowserTestHarness, FEED_VIEWPORT, readFeedScrollTop, seedLongCon
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
 describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
-  const runPlanAutoOpenTest = browserEnv && isOsSandboxAvailable() ? test : test.skip;
+  const runPlanAutoOpenTest = runTest;
   runTest("keeps plan quoting available during streamed chat scrolling and dismisses it for plan scrolling", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
@@ -31,14 +30,14 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     const finish = Promise.withResolvers<void>();
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => {
         stream.resolve((text) => options.onDelta("text", text));
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: finish.promise.then(() => {
             options.onReplyText("流式回复结束。");
@@ -218,7 +217,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     const receivedPrompts: string[] = [];
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -235,7 +234,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -614,7 +613,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -652,7 +651,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -759,7 +758,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -780,7 +779,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -912,192 +911,6 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     }
   }, 60_000);
 
-  runPlanAutoOpenTest("auto-opens when a handshake fallback Plan run finishes before the create response", async () => {
-    const repoRoot = makeTempGitRepo();
-    await initProject(repoRoot, {
-      name: "PlanAutoOpenFallback",
-      automation: { autoCheck: false, autoHeal: false },
-    });
-
-    const endedPlanRuns: Array<{
-      id: string;
-      status: string;
-      parentRunId?: string;
-    }> = [];
-    let releasePlanRunsEnded: () => void = () => {};
-    const planRunsEnded = new Promise<void>((resolve) => {
-      releasePlanRunsEnded = resolve;
-    });
-
-    // The first attempt speaks the RPC transport but fails its handshake before
-    // dispatching a turn. The executor then starts a headless fallback run with
-    // a new runId that is only linked through `parentRunId`.
-    const handshakeFailureDriver: HarnessRunDriver = {
-      id: "acp",
-      canHandle: (ctx) => !ctx.disableRpcStdio,
-      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-rpc", stdioPipe: false }),
-      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
-      attach: () => {
-        const done = (async () => ({ exitCode: 1, handshakeFailed: true }))();
-        return {
-          driverId: "acp",
-          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
-          done,
-          cancel: () => {},
-          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
-
-    const fallbackDriver: HarnessRunDriver = {
-      id: "headless_cli",
-      canHandle: () => true,
-      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-cli", stdioPipe: false }),
-      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
-      attach: (_child, options) => {
-        const done = (async () => {
-          const planMatch = /(?:Plan file:|plan document at) `([^`]+)`/.exec(options.prompt);
-          if (!planMatch) {
-            options.onReplyText("未找到 plan.md 路径。");
-            return { exitCode: 1 };
-          }
-          const planPath = planMatch[1]!;
-          fs.mkdirSync(path.dirname(planPath), { recursive: true });
-          fs.writeFileSync(planPath, "# 回退生成的方案\n\nPLAN_FALLBACK_MARKER\n", "utf8");
-          options.onReplyText("技术方案已生成。");
-          return { exitCode: 0 };
-        })();
-        return {
-          driverId: "headless_cli",
-          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
-          done,
-          cancel: () => {},
-          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
-          flush: () => {},
-          readReplyTail: () => "",
-        };
-      },
-    };
-
-    const executor = new HubExecutor({
-      initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([handshakeFailureDriver, fallbackDriver]),
-    });
-    const unsubscribe = executor.subscribe((event) => {
-      if (event.type !== "run.ended") return;
-      const run = event.run as { id?: string; action?: string; status?: string; parentRunId?: string } | undefined;
-      if (!run || run.action !== "plan" || !run.id || !run.status) return;
-      endedPlanRuns.push({
-        id: run.id,
-        status: run.status,
-        ...(run.parentRunId ? { parentRunId: run.parentRunId } : {}),
-      });
-      if (endedPlanRuns.length >= 2) releasePlanRunsEnded();
-    });
-    const server = await startMangosteenServer({
-      root: repoRoot,
-      port: 0,
-      writeDiscovery: false,
-      hubMode: false,
-      executor,
-    });
-    handles.push(server);
-
-    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
-    const browser = await puppeteer.launch({
-      executablePath: browserEnv!.chromePath,
-      headless: browserEnv!.headless,
-      args: ["--no-sandbox", "--disable-setuid-sandbox"],
-    });
-    const pageErrors: string[] = [];
-    try {
-      const page: Page = await browser.newPage();
-      await page.setViewport({ width: 1440, height: 900 });
-      page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
-
-      // Hold the create response after the server has dispatched the task. Both
-      // runs finish while the UI still awaits the response and has not selected
-      // the task yet, so it can only learn about the fallback from task detail.
-      await page.evaluateOnNewDocument(() => {
-        const originalFetch = window.fetch.bind(window);
-        let holdingCreate = true;
-        let releaseCreate: (() => void) | null = null;
-        (window as unknown as { __mgsReleaseCreate: () => void }).__mgsReleaseCreate = () => {
-          holdingCreate = false;
-          releaseCreate?.();
-        };
-        window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-          const response = await originalFetch(input, init);
-          const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
-          const rawUrl = input instanceof Request ? input.url : input instanceof URL ? input.href : String(input);
-          if (holdingCreate && method === "POST" && new URL(rawUrl, window.location.href).pathname === "/api/tasks") {
-            await new Promise<void>((resolve) => {
-              releaseCreate = resolve;
-            });
-          }
-          return response;
-        }) as typeof fetch;
-      });
-
-      await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="new-task-canvas"]');
-      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
-
-      await page.type('[data-testid="composer-input"]', "/plan 分析需求并写技术方案");
-      await page.click('[data-testid="composer-send-btn"]');
-
-      // The original handshake failure and the successful fallback both end
-      // before the create response is released to the UI.
-      await new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("Plan fallback runs did not finish")), 10_000);
-        void planRunsEnded.then(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-      expect(endedPlanRuns.map((run) => run.status)).toEqual(["failed", "succeeded"]);
-      expect(endedPlanRuns[1]?.parentRunId).toBe(endedPlanRuns[0]?.id);
-      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
-
-      // Release the create response. The UI only registered the original runId,
-      // so it must follow `parentRunId` in the detail to see the successful run.
-      await page.evaluate(() => {
-        (window as unknown as { __mgsReleaseCreate?: () => void }).__mgsReleaseCreate?.();
-      });
-      await page.waitForFunction(
-        () => {
-          const panel = document.getElementById("mgs-right-panel");
-          return Boolean(
-            panel &&
-            !panel.hasAttribute("inert") &&
-            (panel.textContent ?? "").includes("PLAN_FALLBACK_MARKER"),
-          );
-        },
-        { timeout: 10_000 },
-      );
-      expect(await page.$('[data-testid="right-tab-plan"]')).not.toBeNull();
-
-      const taskId = fs
-        .readdirSync(path.join(repoRoot, ".mangosteen", "tasks"))
-        .find((name) => name.startsWith("task-"));
-      expect(taskId).toBeDefined();
-      const runs = getTask(repoRoot, taskId!).state.runs;
-      expect(runs).toHaveLength(2);
-      expect(runs[0]).toMatchObject({ action: "plan", status: "failed" });
-      expect(runs[1]).toMatchObject({
-        action: "plan",
-        status: "succeeded",
-        parentRunId: runs[0]!.id,
-      });
-      expect(pageErrors).toEqual([]);
-    } finally {
-      unsubscribe();
-      await browser.close();
-    }
-  }, 60_000);
-
   runPlanAutoOpenTest("keeps the Plan panel closed when a delayed dispatch response returns after the run was consumed", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
@@ -1112,7 +925,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -1133,7 +946,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -1266,7 +1079,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -1287,7 +1100,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},

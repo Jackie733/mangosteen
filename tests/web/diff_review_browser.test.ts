@@ -39,7 +39,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
     await createTaskWorktree(repoRoot, created.id);
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({
@@ -53,7 +53,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: {
             steerMode: "native_mid_turn",
             tokenStreaming: true,
@@ -250,7 +250,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -287,7 +287,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -392,7 +392,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
     // 完全静默的 driver：只写文件，不发送任何 tool.start/tool.end 等结构化
     // 事件，事件驱动刷新无法触发，只能靠运行期轮询兜底。
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -418,7 +418,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -569,7 +569,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
 
     const receivedPrompts: string[] = [];
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({
@@ -585,7 +585,7 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: {
             steerMode: "native_mid_turn",
             tokenStreaming: true,

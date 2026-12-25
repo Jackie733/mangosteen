@@ -604,180 +604,203 @@ export async function rewindTaskToMessage(
     }
   }
 
-  // Step 1: Capture and strictly verify the durable Git backup BEFORE modifying the worktree.
-  let durableGitBackup: Awaited<ReturnType<typeof captureWorktreeDurableBackup>> | null = null;
-  if (willRestoreCode) {
-    durableGitBackup = await captureWorktreeDurableBackup(base, taskId, backupId);
-  }
+  // Hold an outer write lease on the worktree across backup -> reset/clean -> task.json mutation
+  // (mirroring undoTaskRewind) so no concurrent edit can land in the TOCTOU window and be wiped.
+  const executeRewind = async (parentLeaseId?: string) => {
+    // Step 1: Capture and strictly verify the durable Git backup BEFORE modifying the worktree.
+    let durableGitBackup: Awaited<ReturnType<typeof captureWorktreeDurableBackup>> | null = null;
+    if (willRestoreCode) {
+      durableGitBackup = await captureWorktreeDurableBackup(base, taskId, backupId, {
+        ...(parentLeaseId ? { parentLeaseId } : {}),
+      });
+    }
 
-  // Step 2: Persist the undo backup JSON record to disk BEFORE executing git reset/clean.
-  const backupDir = taskRewindBackupsDir(base, taskId);
-  fs.mkdirSync(backupDir, { recursive: true });
-  const backupPath = resolveSafePath(backupDir, `${backupId}.json`);
-  const backup: PersistedRewindBackup = {
-    backupId,
-    createdAt: Date.now(),
-    targetMessageId: targetMsg.id,
-    mode: input.mode,
-    restoredCode: willRestoreCode,
-    restoredPlan: willRestorePlan,
-    previousState: current,
-    previousPlanHash: prevPlanHash,
-    previousGitHead: durableGitBackup?.head ?? null,
-    previousGitSnapshot: durableGitBackup?.snapshotCommit ?? null,
-    previousIndexTree: durableGitBackup?.indexTree ?? null,
-    backupRefName: durableGitBackup?.backupRefName ?? null,
-    indexBackupRefName: durableGitBackup?.indexBackupRefName ?? null,
-  };
-  atomicWriteJson(backupPath, backup);
-
-  // Step 3: Execute the destructive worktree restore now that the durable backup is verified on disk.
-  let nextDiffStats: TaskDiffStats =
-    readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats ?? {
-      additions: 0,
-      deletions: 0,
-      filesChanged: 0,
+    // Step 2: Persist the undo backup JSON record to disk BEFORE executing git reset/clean.
+    const backupDir = taskRewindBackupsDir(base, taskId);
+    fs.mkdirSync(backupDir, { recursive: true });
+    const backupPath = resolveSafePath(backupDir, `${backupId}.json`);
+    const backup: PersistedRewindBackup = {
+      backupId,
+      createdAt: Date.now(),
+      targetMessageId: targetMsg.id,
+      mode: input.mode,
+      restoredCode: willRestoreCode,
+      restoredPlan: willRestorePlan,
+      previousState: current,
+      previousPlanHash: prevPlanHash,
+      previousGitHead: durableGitBackup?.head ?? null,
+      previousGitSnapshot: durableGitBackup?.snapshotCommit ?? null,
+      previousIndexTree: durableGitBackup?.indexTree ?? null,
+      backupRefName: durableGitBackup?.backupRefName ?? null,
+      indexBackupRefName: durableGitBackup?.indexBackupRefName ?? null,
     };
-  let postCodeTreeHash: string | null = null;
-  let postIndexTreeOid: string | null = null;
+    atomicWriteJson(backupPath, backup);
 
-  if (willRestoreCode && resolvedGit.gitCommit) {
-    const gitRes = await restoreTaskWorktreeToCheckpoint(base, taskId, {
-      gitCommit: resolvedGit.gitCommit,
-      baseHead: resolvedGit.baseHead,
-      worktreeBaseHead: resolvedGit.worktreeBaseHead,
-      indexTree: resolvedGit.indexTree,
-    });
-    nextDiffStats = gitRes.diffStats;
-    postCodeTreeHash = gitRes.codeTreeHash;
-    postIndexTreeOid = gitRes.indexTreeOid;
-  } else if (wantsConversationTruncate && !isGeneralWorkspace(base) && current.worktree.enabled) {
-    const fp = await inspectWorktreeStateFingerprint(base, taskId).catch(() => null);
-    postCodeTreeHash = fp?.codeTreeHash ?? null;
-  }
+    // Step 3: Execute the destructive worktree restore now that the durable backup is verified on disk.
+    let nextDiffStats: TaskDiffStats =
+      readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats ?? {
+        additions: 0,
+        deletions: 0,
+        filesChanged: 0,
+      };
+    let postCodeTreeHash: string | null = null;
+    let postIndexTreeOid: string | null = null;
 
-  // Step 4: Atomically mutate task.json (and plan.md when restored).
-  let removedMessages = 0;
-  let updatedState: TaskState;
-  try {
-    updatedState = await mutateTask(base, taskId, current.revision, (latest, now) => {
-      const idx = latest.messages.findIndex((m) => m.id === targetMsg.id);
-      if (idx === -1) {
-        throw new MangosteenError("not_found", "目标消息已变更，请刷新后重试");
-      }
-      const nextWorktree =
-        willRestoreCode && resolvedGit.worktreeBaseHead !== undefined
-          ? { ...latest.worktree, baseHead: resolvedGit.worktreeBaseHead }
-          : latest.worktree;
+    if (willRestoreCode && resolvedGit.gitCommit) {
+      const gitRes = await restoreTaskWorktreeToCheckpoint(base, taskId, {
+        gitCommit: resolvedGit.gitCommit,
+        baseHead: resolvedGit.baseHead,
+        worktreeBaseHead: resolvedGit.worktreeBaseHead,
+        indexTree: resolvedGit.indexTree,
+        ...(parentLeaseId ? { parentLeaseId } : {}),
+      });
+      nextDiffStats = gitRes.diffStats;
+      postCodeTreeHash = gitRes.codeTreeHash;
+      postIndexTreeOid = gitRes.indexTreeOid;
+    } else if (wantsConversationTruncate && !isGeneralWorkspace(base) && current.worktree.enabled) {
+      const fp = await inspectWorktreeStateFingerprint(base, taskId, {
+        ...(parentLeaseId ? { parentLeaseId } : {}),
+      }).catch(() => null);
+      postCodeTreeHash = fp?.codeTreeHash ?? null;
+    }
 
-      if (!wantsConversationTruncate) {
-        const snippet = summarizeMessageSnippet(targetMsg.text);
-        const sysMsg: TaskMessage = {
-          id: `msg-${randomBytes(5).toString("hex")}`,
-          role: "system",
-          at: now,
-          text:
-            willRestorePlan && !willRestoreCode
-              ? `已将方案文档（plan.md）恢复到「${snippet}」之前的状态。`
-              : `已将 Worktree 代码恢复到发送「${snippet}」前的检查点。`,
-        };
+    // Step 4: Atomically mutate task.json (and plan.md when restored).
+    let removedMessages = 0;
+    let updatedState: TaskState;
+    try {
+      updatedState = await mutateTask(base, taskId, current.revision, (latest, now) => {
+        const idx = latest.messages.findIndex((m) => m.id === targetMsg.id);
+        if (idx === -1) {
+          throw new MangosteenError("not_found", "目标消息已变更，请刷新后重试");
+        }
+        const nextWorktree =
+          willRestoreCode && resolvedGit.worktreeBaseHead !== undefined
+            ? { ...latest.worktree, baseHead: resolvedGit.worktreeBaseHead }
+            : latest.worktree;
+
+        if (!wantsConversationTruncate) {
+          const snippet = summarizeMessageSnippet(targetMsg.text);
+          const sysMsg: TaskMessage = {
+            id: `msg-${randomBytes(5).toString("hex")}`,
+            role: "system",
+            at: now,
+            text:
+              willRestorePlan && !willRestoreCode
+                ? `已将方案文档（plan.md）恢复到「${snippet}」之前的状态。`
+                : `已将 Worktree 代码恢复到发送「${snippet}」前的检查点。`,
+          };
+          return {
+            state: {
+              ...latest,
+              worktree: nextWorktree,
+              messages: [...latest.messages, sysMsg],
+              attentionReason: null,
+            },
+            ...(nextPlanMarkdown !== undefined ? { planMarkdown: nextPlanMarkdown } : {}),
+            diffStats: nextDiffStats,
+          };
+        }
+
+        const keptMessages = latest.messages.slice(0, idx);
+        const removedSlice = latest.messages.slice(idx);
+        removedMessages = removedSlice.length;
+
+        const removedRunIds = new Set(removedSlice.map((m) => m.runId).filter((id): id is string => Boolean(id)));
+        const rewoundRuns: AgentRunRecord[] = [];
+        const nextRuns = latest.runs.map((run) => {
+          if (removedRunIds.has(run.id) || run.startedAt >= targetMsg.at) {
+            rewoundRuns.push(run);
+            return { ...run, rewound: true };
+          }
+          return run;
+        });
+
+        const keptIds = new Set(keptMessages.map((m) => m.id));
+        const preservedProviderSessions = resolvePreservedProviderSessions({
+          providerSessions: latest.providerSessions,
+          keptMessageIds: keptIds,
+          removedMessages: removedSlice,
+          rewoundRuns,
+          postCodeTreeHash,
+        });
+        const compactionSurvives = Boolean(
+          latest.compactedUpToMessageId && keptIds.has(latest.compactedUpToMessageId),
+        );
+
+        let nextChecks = latest.latestChecks;
+        if (nextChecks && nextChecks.ranAt >= targetMsg.at) {
+          const prevCheckMsg = [...keptMessages].reverse().find((m) => m.checksSnapshot);
+          nextChecks = prevCheckMsg?.checksSnapshot ?? null;
+        }
+
+        let nextReview = latest.latestReview;
+        if (nextReview && nextReview.reviewedAt >= targetMsg.at) {
+          const prevReviewMsg = [...keptMessages].reverse().find((m) => m.reviewReport);
+          nextReview = prevReviewMsg?.reviewReport ?? null;
+        }
+
         return {
           state: {
             ...latest,
             worktree: nextWorktree,
-            messages: [...latest.messages, sysMsg],
+            messages: keptMessages,
+            queuedTurns: [],
+            runs: nextRuns,
+            // Preserve untouched native sessions strictly before the rewind boundary when code tree hash matches;
+            // invalidate any session touched by a dispatched/succeeded rewound run.
+            providerSessions: preservedProviderSessions,
+            latestChecks: nextChecks,
+            latestReview: nextReview,
             attentionReason: null,
+            ...(compactionSurvives
+              ? {}
+              : {
+                  compactedSummary: null,
+                  compactedUpToMessageId: null,
+                  compactedFiles: null,
+                }),
           },
           ...(nextPlanMarkdown !== undefined ? { planMarkdown: nextPlanMarkdown } : {}),
           diffStats: nextDiffStats,
         };
-      }
-
-      const keptMessages = latest.messages.slice(0, idx);
-      const removedSlice = latest.messages.slice(idx);
-      removedMessages = removedSlice.length;
-
-      const removedRunIds = new Set(removedSlice.map((m) => m.runId).filter((id): id is string => Boolean(id)));
-      const rewoundRuns: AgentRunRecord[] = [];
-      const nextRuns = latest.runs.map((run) => {
-        if (removedRunIds.has(run.id) || run.startedAt >= targetMsg.at) {
-          rewoundRuns.push(run);
-          return { ...run, rewound: true };
-        }
-        return run;
       });
-
-      const keptIds = new Set(keptMessages.map((m) => m.id));
-      const preservedProviderSessions = resolvePreservedProviderSessions({
-        providerSessions: latest.providerSessions,
-        keptMessageIds: keptIds,
-        removedMessages: removedSlice,
-        rewoundRuns,
-        postCodeTreeHash,
-      });
-      const compactionSurvives = Boolean(
-        latest.compactedUpToMessageId && keptIds.has(latest.compactedUpToMessageId),
-      );
-
-      let nextChecks = latest.latestChecks;
-      if (nextChecks && nextChecks.ranAt >= targetMsg.at) {
-        const prevCheckMsg = [...keptMessages].reverse().find((m) => m.checksSnapshot);
-        nextChecks = prevCheckMsg?.checksSnapshot ?? null;
+    } catch (err) {
+      // If task.json mutation failed after restoring git, attempt best-effort rollback from the durable backup.
+      if (willRestoreCode && durableGitBackup) {
+        await restoreTaskWorktreeToCheckpoint(base, taskId, {
+          gitCommit: durableGitBackup.snapshotCommit,
+          baseHead: durableGitBackup.head,
+          indexTree: durableGitBackup.indexTree,
+          ...(parentLeaseId ? { parentLeaseId } : {}),
+        }).catch(() => {});
       }
-
-      let nextReview = latest.latestReview;
-      if (nextReview && nextReview.reviewedAt >= targetMsg.at) {
-        const prevReviewMsg = [...keptMessages].reverse().find((m) => m.reviewReport);
-        nextReview = prevReviewMsg?.reviewReport ?? null;
-      }
-
-      return {
-        state: {
-          ...latest,
-          worktree: nextWorktree,
-          messages: keptMessages,
-          queuedTurns: [],
-          runs: nextRuns,
-          // Preserve untouched native sessions strictly before the rewind boundary when code tree hash matches;
-          // invalidate any session touched by a dispatched/succeeded rewound run.
-          providerSessions: preservedProviderSessions,
-          latestChecks: nextChecks,
-          latestReview: nextReview,
-          attentionReason: null,
-          ...(compactionSurvives
-            ? {}
-            : {
-                compactedSummary: null,
-                compactedUpToMessageId: null,
-                compactedFiles: null,
-              }),
-        },
-        ...(nextPlanMarkdown !== undefined ? { planMarkdown: nextPlanMarkdown } : {}),
-        diffStats: nextDiffStats,
-      };
-    });
-  } catch (err) {
-    // If task.json mutation failed after restoring git, attempt best-effort rollback from the durable backup.
-    if (willRestoreCode && durableGitBackup) {
-      await restoreTaskWorktreeToCheckpoint(base, taskId, {
-        gitCommit: durableGitBackup.snapshotCommit,
-        baseHead: durableGitBackup.head,
-        indexTree: durableGitBackup.indexTree,
-      }).catch(() => {});
+      throw err;
     }
-    throw err;
-  }
 
-  // Step 5: Stamp post-rewind revision & workspace fingerprints onto the backup for stale-undo validation.
-  const postPlan = readTaskPlanMarkdown(base, taskId);
-  const postPlanHash = postPlan !== null ? computeTaskPlanSha256(postPlan) : null;
-  atomicWriteJson(backupPath, {
-    ...backup,
-    postRewindRevision: updatedState.revision,
-    postRewindCodeTreeHash: postCodeTreeHash,
-    postRewindIndexTreeOid: postIndexTreeOid,
-    postRewindPlanHash: postPlanHash,
-  } satisfies PersistedRewindBackup);
+    // Step 5: Stamp post-rewind revision & workspace fingerprints onto the backup for stale-undo validation.
+    const postPlan = readTaskPlanMarkdown(base, taskId);
+    const postPlanHash = postPlan !== null ? computeTaskPlanSha256(postPlan) : null;
+    atomicWriteJson(backupPath, {
+      ...backup,
+      postRewindRevision: updatedState.revision,
+      postRewindCodeTreeHash: postCodeTreeHash,
+      postRewindIndexTreeOid: postIndexTreeOid,
+      postRewindPlanHash: postPlanHash,
+    } satisfies PersistedRewindBackup);
+
+    return { updatedState, removedMessages, nextDiffStats };
+  };
+
+  const rewindWtPath =
+    willRestoreCode && current.worktree.enabled && current.worktree.path && fs.existsSync(current.worktree.path)
+      ? canonicalRoot(current.worktree.path)
+      : null;
+
+  const { updatedState, removedMessages, nextDiffStats } = rewindWtPath
+    ? await withCodeRootLock(rewindWtPath, "write", { kind: "worktree:rewind", taskId }, (lease) =>
+        executeRewind(lease.id),
+      )
+    : await executeRewind();
 
   pruneOldRewindBackupsAndRefs(base, taskId, updatedState);
 

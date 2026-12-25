@@ -30,10 +30,7 @@ import {
   REPO_FILE_MAX_RENDERED_LINES,
 } from "../../src/web/components/mangosteen/RepoFilePreview.tsx";
 import { computeTurnTopAnchorLayout } from "../../src/web/hooks/useChatScroll.ts";
-import { advanceSmoothCursor } from "../../src/web/hooks/useSmoothedStreamText.ts";
-import { formatChartAsTsv, parseChartSpec } from "../../src/web/lib/chartSpec.ts";
-import { formatCheckFixPrompt, isFailedCheckResult } from "../../src/web/lib/checkFixPrompt.ts";
-import { parseDecisionSpec } from "../../src/web/lib/decisionSpec.ts";
+import { formatCheckFixPrompt, isFailedCheckResult } from "../../src/core/check_fix_prompt.ts";
 import {
   canOpenPathLocally,
   formatDesktopShortcut,
@@ -53,7 +50,6 @@ import {
 } from "../../src/web/lib/htmlSandbox.ts";
 import {
   detectTrailingUnclosedFence,
-  parseMindMapTree,
   splitMarkdownBlocks,
   splitMarkdownBlocksWithMeta,
 } from "../../src/web/lib/markdownBlocks.ts";
@@ -88,7 +84,7 @@ import {
   serializePlanQuotes,
   validatePlanQuote,
 } from "../../src/web/lib/planQuotes.ts";
-import { formatReviewFixPrompt } from "../../src/web/lib/reviewFixPrompt.ts";
+import { formatReviewFixPrompt } from "../../src/core/review_fix_prompt.ts";
 import {
   buildDeterministicDeliveryDraft,
   deriveTaskDeliveryView,
@@ -402,9 +398,9 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
       pbtParams({ numRuns: 80 }),
     );
 
-    // Cumulative stepCount survives >400 ring truncation and deduplicates matching tool.start + tool.end
+    // Cumulative stepCount survives >2000 ring truncation and deduplicates matching tool.start + tool.end
     fc.assert(
-      fc.property(fc.integer({ min: 405, max: 430 }), (totalEvents) => {
+      fc.property(fc.integer({ min: 2005, max: 2030 }), (totalEvents) => {
         resetStreamStore();
         const st = useStreamStore.getState();
         st.handleRunStarted(makeLiveRun("run-ring", "proj-a", "task-1", "turn", 100), 100);
@@ -424,10 +420,10 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
           }
         }
         const state = useStreamStore.getState();
-        expect(state.tracesByRun["run-ring"]!.length).toBeLessThanOrEqual(400);
+        expect(state.tracesByRun["run-ring"]!.length).toBeLessThanOrEqual(2000);
         expect(state.stepCountByRun["run-ring"]).toBe(expectedKeys.size);
       }),
-      pbtParams({ numRuns: 10 }),
+      pbtParams({ numRuns: 5 }),
     );
   });
 
@@ -1111,29 +1107,6 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
     });
     expect(mergedFeed.at(-1)?.kind).toBe("active");
 
-    // advanceSmoothCursor strictly progresses, terminates, and NEVER cuts a UTF-16 surrogate pair in half
-    const arbEmojiMarkdown = fc
-      .array(fc.constantFrom("a", "b", "中", "🚀", "🧪", "```", "\n", " "), { minLength: 1, maxLength: 60 })
-      .map((a) => a.join(""));
-    fc.assert(
-      fc.property(arbEmojiMarkdown, (target) => {
-        let cur = "";
-        let steps = 0;
-        while (cur !== target && steps < target.length + 5) {
-          const next = advanceSmoothCursor(cur, target);
-          expect(next.length).toBeGreaterThan(cur.length);
-          expect(target.startsWith(next)).toBe(true);
-          const lastCode = next.charCodeAt(next.length - 1);
-          // Never ends on an unpaired high surrogate!
-          expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
-          cur = next;
-          steps += 1;
-        }
-        expect(cur).toBe(target);
-      }),
-      pbtParams({ numRuns: 80 }),
-    );
-
     // 5. TurnRail & Turn-Top scroll anchor layout monotonicity
     fc.assert(
       fc.property(
@@ -1218,57 +1191,7 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
       pbtParams(),
     );
 
-    // 2. Chart.js spec parser & TSV spreadsheet formula-injection neutralization
-    fc.assert(
-      fc.property(
-        fc.constantFrom("=", "+", "-", "@"),
-        fc.stringMatching(/^[A-Za-z0-9()'!]{1,20}$/),
-        (formulaLead, rest) => {
-          const spec = parseChartSpec(
-            JSON.stringify({
-              type: "bar",
-              labels: [`${formulaLead}${rest}`, "safe"],
-              datasets: [{ label: `${formulaLead}SUM(A1:A2)`, data: [10, 20] }],
-            }),
-          );
-          expect(spec).not.toBeNull();
-          const tsv = formatChartAsTsv(spec!);
-          for (const line of tsv.split("\n")) {
-            for (const cell of line.split("\t")) {
-              if (cell.includes(rest) || cell.includes("SUM")) {
-                expect(cell.startsWith("'")).toBe(true);
-              }
-            }
-          }
-        },
-      ),
-      pbtParams(),
-    );
-
-    // 3. DecisionSpec enforces unique IDs and caps pros/cons/metrics <= 6
-    fc.assert(
-      fc.property(fc.integer({ min: 2, max: 6 }), (n) => {
-        const raw = JSON.stringify({
-          title: "Compare",
-          items: Array.from({ length: n }, (_, i) => ({
-            id: "dup-id",
-            title: `Opt ${i}`,
-            pros: Array.from({ length: 10 }, (_, j) => `pro-${j}`),
-            cons: Array.from({ length: 10 }, (_, j) => `con-${j}`),
-          })),
-        });
-        const parsed = parseDecisionSpec(raw);
-        expect(parsed).not.toBeNull();
-        expect(new Set(parsed!.items.map((x) => x.id)).size).toBe(parsed!.items.length);
-        for (const item of parsed!.items) {
-          expect(item.pros.length).toBeLessThanOrEqual(6);
-          expect(item.cons.length).toBeLessThanOrEqual(6);
-        }
-      }),
-      pbtParams({ numRuns: 20 }),
-    );
-
-    // 4. Unclosed fence detection round-trip & splitMarkdownBlocks parity & MindMap depth
+    // 2. Unclosed fence detection round-trip & splitMarkdownBlocks parity
     fc.assert(
       fc.property(
         fc.constantFrom("`", "~"),
@@ -1289,10 +1212,7 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
       pbtParams(),
     );
 
-    const mind = parseMindMapTree("mindmap\n  root\n    child1\n      leaf1\n    child2");
-    expect(mind?.depth).toBe(0);
-
-    // 5. Block-state LRU cache bounds at 240 and refreshes recency on get
+    // 3. Block-state LRU cache bounds at 240 and refreshes recency on get
     clearMarkdownBlockStateCache();
     setMarkdownBlockState("hot-key", { v: 1 });
     for (let i = 0; i < 239; i++) {

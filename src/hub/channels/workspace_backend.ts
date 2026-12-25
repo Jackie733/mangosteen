@@ -212,7 +212,12 @@ export function createHubChannelBackend(options: {
     Partial<
       Pick<
         HubExecutor,
-        "getHarnessesSnapshot" | "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy" | "withExclusiveTaskLock"
+        | "getHarnessesSnapshot"
+        | "summarizeDelivery"
+        | "getActiveTaskIdsForRoot"
+        | "isTaskBusy"
+        | "withExclusiveTaskLock"
+        | "evictTaskWorkers"
       >
     >;
   createTask?: typeof createTask;
@@ -228,6 +233,14 @@ export function createHubChannelBackend(options: {
   const createTaskImpl = options.createTask ?? createTask;
 
   const isRemote = (ws: ChannelWorkspace): boolean => Boolean(ws.nodeId && ws.nodeId !== LOCAL_NODE_ID);
+
+  const releaseLocalTaskRuntime = (root: string, taskId: string, opts: { closeTerminal?: boolean } = {}) => {
+    executor.evictTaskWorkers?.(root, taskId);
+    previewManager?.stopPreview(root, taskId, "cleanup");
+    if (opts.closeTerminal !== false) {
+      terminalManager?.closeByTask(root, taskId);
+    }
+  };
 
   const runExclusiveLocal = async <T>(
     root: string,
@@ -561,8 +574,7 @@ export function createHubChannelBackend(options: {
           taskId,
           "任务正在运行中，请等待当前运行完成或停止后再合入主干",
           async () => {
-            previewManager?.stopPreview(ws.root, taskId, "cleanup");
-            terminalManager?.closeByTask(ws.root, taskId);
+            releaseLocalTaskRuntime(ws.root, taskId);
             const activeIds = executor.getActiveTaskIdsForRoot
               ? new Set(executor.getActiveTaskIdsForRoot(ws.root))
               : undefined;
@@ -598,8 +610,9 @@ export function createHubChannelBackend(options: {
           "任务正在运行中，请等待当前运行完成或停止后再提交分支",
           async () => {
             if (opts.releaseLocalWorktree !== false) {
-              previewManager?.stopPreview(ws.root, taskId, "cleanup");
-              terminalManager?.closeByTask(ws.root, taskId);
+              releaseLocalTaskRuntime(ws.root, taskId);
+            } else {
+              executor.evictTaskWorkers?.(ws.root, taskId);
             }
             return commitTaskAttachedBranchCore(ws.root, taskId, {
               commitMessage: opts.commitMessage,
@@ -650,8 +663,9 @@ export function createHubChannelBackend(options: {
           "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
           async () => {
             if (opts.releaseLocalWorktree) {
-              previewManager?.stopPreview(ws.root, taskId, "cleanup");
-              terminalManager?.closeByTask(ws.root, taskId);
+              releaseLocalTaskRuntime(ws.root, taskId);
+            } else {
+              executor.evictTaskWorkers?.(ws.root, taskId);
             }
             return createTaskPrCore(ws.root, taskId, opts);
           },
@@ -673,8 +687,7 @@ export function createHubChannelBackend(options: {
           isTaskBusy: executor.isTaskBusy?.(ws.root, taskId),
         });
         if (res.cleanedWorktree) {
-          previewManager?.stopPreview(ws.root, taskId, "cleanup");
-          terminalManager?.closeByTask(ws.root, taskId);
+          releaseLocalTaskRuntime(ws.root, taskId);
         }
         return res;
       }
@@ -700,7 +713,10 @@ export function createHubChannelBackend(options: {
           ws.root,
           taskId,
           "任务正在运行中，请等待当前运行完成或停止后再同步主干",
-          () => syncTaskWorktreeWithMainCore(ws.root, taskId),
+          async () => {
+            executor.evictTaskWorkers?.(ws.root, taskId);
+            return syncTaskWorktreeWithMainCore(ws.root, taskId);
+          },
         );
       }
       const nodeId = assertOnline(ws);
@@ -726,6 +742,7 @@ export function createHubChannelBackend(options: {
           }
         }
         await executor.cancelTaskRun(ws.root, taskId);
+        executor.evictTaskWorkers?.(ws.root, taskId);
         previewManager?.stopPreview(ws.root, taskId, "cleanup");
         const cleanup = await cleanupTaskWorktree(ws.root, taskId, {
           force: opts.discardWorktree === true,

@@ -1,7 +1,7 @@
 import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import { isValidGitRefName } from "../validate.ts";
-import { EXCLUDE_PATHSPECS, GIT_TIMEOUT_MS, execGit, parsePorcelainZ, resolveGitCommitEnv, resolveGitToplevel } from "./commands.ts";
+import { EXCLUDE_PATHSPECS, GIT_TIMEOUT_MS, execGit, isExcludedGitPath, parsePorcelainZ, resolveGitCommitEnvAsync, resolveGitToplevel } from "./commands.ts";
 import { observeGitSnapshot } from "./snapshot.ts";
 
 /**
@@ -63,22 +63,13 @@ export async function squashBranchCommitsToSingleCommit(
         ? stagedRes.stdout
             .toString("utf8")
             .split("\0")
-            .filter(
-              (p) =>
-                p &&
-                p !== "node_modules" &&
-                !p.startsWith("node_modules/") &&
-                p !== ".mangosteen" &&
-                !p.startsWith(".mangosteen/") &&
-                p !== ".omp/mangosteen" &&
-                !p.startsWith(".omp/mangosteen/"),
-            )
+            .filter((p) => !isExcludedGitPath(p))
         : [];
     if (stagedFiles.length === 0) {
       throw new MangosteenError("invalid_input", "沙箱相对基线没有可压缩交付的代码改动");
     }
 
-    const commitEnv = resolveGitCommitEnv(wt);
+    const commitEnv = await resolveGitCommitEnvAsync(wt);
     const commitRes = await execGit(wt, ["commit", "--no-verify", "-F", "-"], 30_000, commitMessage, commitEnv);
     if (commitRes.code !== 0) {
       const msg = commitRes.stderr.toString("utf8").trim() || commitRes.stdout.toString("utf8").trim();
@@ -164,27 +155,5 @@ export async function countCommitsBetween(root: string, baseRef: string, headRef
     return Number.isSafeInteger(count) && count >= 0 ? count : 0;
   } catch {
     return 0;
-  }
-}
-
-/** Lists non-mangosteen files changed between baseRef and headRef. */
-export async function listCommittedFilesBetween(root: string, baseRef: string, headRef = "HEAD"): Promise<string[]> {
-  const base = canonicalRoot(root);
-  if (!isValidGitRefName(baseRef) || !isValidGitRefName(headRef)) return [];
-  try {
-    const res = await execGit(base, [
-      "diff",
-      "--name-only",
-      "-z",
-      "--no-renames",
-      `${baseRef}..${headRef}`,
-      "--",
-      ".",
-      ...EXCLUDE_PATHSPECS,
-    ]);
-    if (res.code !== 0) return [];
-    return res.stdout.toString("utf8").split("\0").filter(Boolean);
-  } catch {
-    return [];
   }
 }

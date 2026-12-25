@@ -31,6 +31,28 @@ export interface FeishuCardJson {
   };
 }
 
+function cardFrame(
+  title: string,
+  template: string,
+  elements: Record<string, unknown>[],
+  subtitle?: string,
+): FeishuCardJson {
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      title: { tag: "plain_text", content: title },
+      ...(subtitle ? { subtitle: { tag: "plain_text", content: subtitle } } : {}),
+      template,
+    },
+    body: { elements },
+  };
+}
+
+function taskSubtitle(workspaceName: string, title: string, index?: number): string {
+  return `${shorten(workspaceName, 14)} · ${shorten(title, 28)}${index ? ` #${index}` : ""}`;
+}
+
 function shorten(text: string, max: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
@@ -215,16 +237,12 @@ function buildTasksCard(card: TasksCardPayload): FeishuCardJson {
     button("新会话", { action: "new_chat" }, { type: "default" }),
     button("刷新", { action: "refresh_tasks" }, { type: "default" }),
   ]));
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: "最近开放任务" },
-      subtitle: { tag: "plain_text", content: "点击「切换」设为当前任务，之后直接发消息即可续聊" },
-      template: "blue",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    "最近开放任务",
+    "blue",
+    elements,
+    "点击「切换」设为当前任务，之后直接发消息即可续聊",
+  );
 }
 
 function buildProjectsCard(card: ProjectsCardPayload): FeishuCardJson {
@@ -248,16 +266,12 @@ function buildProjectsCard(card: ProjectsCardPayload): FeishuCardJson {
     elements.push(hr());
     elements.push(markdown("下一条直接发送的消息会在已选定项目中创建任务。"));
   }
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: "工作空间与项目" },
-      subtitle: { tag: "plain_text", content: "点击「在此新建」后，直接发下一条消息即可在该项目建任务" },
-      template: "blue",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    "工作空间与项目",
+    "blue",
+    elements,
+    "点击「在此新建」后，直接发下一条消息即可在该项目建任务",
+  );
 }
 
 function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
@@ -356,16 +370,12 @@ function buildModelsCard(card: ModelsCardPayload): FeishuCardJson {
   ]));
 
   const subtitlePrefix = card.nodeName ? `[${shorten(card.nodeName, 14)}] ` : "";
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: isReviewScope ? "切换审查模型" : "切换主程模型" },
-      subtitle: { tag: "plain_text", content: `${subtitlePrefix}当前：${shorten(currentLabel, 44)}` },
-      template: isReviewScope ? "indigo" : "blue",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    isReviewScope ? "切换审查模型" : "切换主程模型",
+    isReviewScope ? "indigo" : "blue",
+    elements,
+    `${subtitlePrefix}当前：${shorten(currentLabel, 44)}`,
+  );
 }
 
 function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
@@ -410,25 +420,17 @@ function buildStatusCard(card: StatusCardPayload): FeishuCardJson {
     actions.push(linkButton("在 MGS 打开", card.openUrl));
   }
   elements.push(hr(), ...buttonRows(actions));
-  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: card.heading ?? "任务状态" },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template: card.isRunning
-        ? "wathet"
-        : card.mode === "plan"
-          ? "purple"
-          : card.status === "checks_failed"
-            ? "red"
-            : card.status === "ready_to_deliver"
-              ? "green"
-              : "blue",
-    },
-    body: { elements },
-  };
+  const subtitle = taskSubtitle(card.workspaceName, card.title, card.index);
+  const template = card.isRunning
+    ? "wathet"
+    : card.mode === "plan"
+      ? "purple"
+      : card.status === "checks_failed"
+        ? "red"
+        : card.status === "ready_to_deliver"
+          ? "green"
+          : "blue";
+  return cardFrame(card.heading ?? "任务状态", template, elements, subtitle);
 }
 
 function canRenderOptionButtons(fields: ElicitationField[]): ElicitationField | null {
@@ -568,16 +570,12 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
     elements.push(hr());
     const icon = card.resolvedStatus === "accepted" ? "✅" : "⏹";
     elements.push(markdown(`${icon} ${card.resolvedSummary ?? (card.resolvedStatus === "accepted" ? "已提交回答，任务继续运行" : "已放弃回答")}`));
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: card.resolvedStatus === "accepted" ? "已确认" : "已取消确认" },
-        subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
-        template: card.resolvedStatus === "accepted" ? "green" : "grey",
-      },
-      body: { elements },
-    };
+    return cardFrame(
+      card.resolvedStatus === "accepted" ? "已确认" : "已取消确认",
+      card.resolvedStatus === "accepted" ? "green" : "grey",
+      elements,
+      taskSubtitle(card.workspaceName, card.title),
+    );
   }
 
   if (item.mode === "url") {
@@ -615,16 +613,12 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
         ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
       ]),
     );
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: "AI 需要你完成网页授权" },
-        subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
-        template: "orange",
-      },
-      body: { elements },
-    };
+    return cardFrame(
+      "AI 需要你完成网页授权",
+      "orange",
+      elements,
+      taskSubtitle(card.workspaceName, card.title),
+    );
   }
 
   if (item.fields.length === 0) {
@@ -670,16 +664,12 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
         ...(card.openUrl ? [linkButton("在 MGS 打开", card.openUrl)] : []),
       ]),
     );
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: "AI 需要你确认" },
-        subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
-        template: "orange",
-      },
-      body: { elements },
-    };
+    return cardFrame(
+      "AI 需要你确认",
+      "orange",
+      elements,
+      taskSubtitle(card.workspaceName, card.title),
+    );
   }
 
   const buttonField = canRenderOptionButtons(item.fields);
@@ -796,16 +786,12 @@ function buildElicitationCard(card: ElicitationCardPayload): FeishuCardJson {
     ]));
   }
 
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: "AI 需要你确认" },
-      subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
-      template: "orange",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    "AI 需要你确认",
+    "orange",
+    elements,
+    taskSubtitle(card.workspaceName, card.title),
+  );
 }
 
 function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
@@ -837,16 +823,12 @@ function buildAttentionCard(card: AttentionCardPayload): FeishuCardJson {
     : card.kind === "review_block" || card.kind === "pr_failed"
       ? "red"
       : "orange";
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: shorten(card.alertTitle, 40) },
-      subtitle: { tag: "plain_text", content: `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}` },
-      template,
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    shorten(card.alertTitle, 40),
+    template,
+    elements,
+    taskSubtitle(card.workspaceName, card.title),
+  );
 }
 
 function buildResultCard(card: ResultCardPayload): FeishuCardJson {
@@ -951,16 +933,7 @@ function buildResultCard(card: ResultCardPayload): FeishuCardJson {
 
   elements.push(hr(), ...buttonRows(actions));
 
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: title },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template,
-    },
-    body: { elements },
-  };
+  return cardFrame(title, template, elements, subtitle);
 }
 
 function buildPlanCard(card: PlanCardPayload): FeishuCardJson {
@@ -1026,23 +999,16 @@ function buildPlanCard(card: PlanCardPayload): FeishuCardJson {
     card.modelLabel ? shorten(card.modelLabel, 22) : null,
   ].filter(Boolean).join(" · ");
 
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: {
-        tag: "plain_text",
-        content: card.heading ?? (isPlanMode ? "技术方案 · Plan 只读模式" : "当前技术方案"),
-      },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template: isPlanMode ? "purple" : "blue",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    card.heading ?? (isPlanMode ? "技术方案 · Plan 只读模式" : "当前技术方案"),
+    isPlanMode ? "purple" : "blue",
+    elements,
+    subtitle,
+  );
 }
 
 function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
-  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  const subtitle = taskSubtitle(card.workspaceName, card.title, card.index);
   const elements: Record<string, unknown>[] = [];
   const canGuidePr = Boolean(card.remoteProvider) && card.hasOriginRemote !== false;
   const isAttach = card.branchMode === "attach" || card.mode === "commit";
@@ -1193,19 +1159,12 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
 
     elements.push(hr(), ...buttonRows(auxButtons));
 
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: {
-          tag: "plain_text",
-          content: preferPr ? "确认交付 · 创建/更新 PR" : isAttach ? "确认提交到分支" : "确认交付任务",
-        },
-        subtitle: { tag: "plain_text", content: subtitle },
-        template: "blue",
-      },
-      body: { elements },
-    };
+    return cardFrame(
+      preferPr ? "确认交付 · 创建/更新 PR" : isAttach ? "确认提交到分支" : "确认交付任务",
+      "blue",
+      elements,
+      subtitle,
+    );
   }
 
   elements.push(hr());
@@ -1275,16 +1234,7 @@ function buildDeliverCard(card: DeliverCardPayload): FeishuCardJson {
   };
   const header = headerMap[card.phase];
 
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: header.title },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template: header.template,
-    },
-    body: { elements },
-  };
+  return cardFrame(header.title, header.template, elements, subtitle);
 }
 
 function buildProgressCard(card: ProgressCardPayload): FeishuCardJson {
@@ -1338,17 +1288,7 @@ function buildProgressCard(card: ProgressCardPayload): FeishuCardJson {
   if (actions.length > 0) {
     elements.push(hr(), ...buttonRows(actions));
   }
-  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: title },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template,
-    },
-    body: { elements },
-  };
+  return cardFrame(title, template, elements, taskSubtitle(card.workspaceName, card.title, card.index));
 }
 
 function buildDiffCard(card: DiffCardPayload): FeishuCardJson {
@@ -1381,17 +1321,12 @@ function buildDiffCard(card: DiffCardPayload): FeishuCardJson {
   );
   if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
   elements.push(hr(), ...buttonRows(actions));
-  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: "代码变更摘要" },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template: card.filesChanged > 0 ? "blue" : "grey",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    "代码变更摘要",
+    card.filesChanged > 0 ? "blue" : "grey",
+    elements,
+    taskSubtitle(card.workspaceName, card.title, card.index),
+  );
 }
 
 function buildCloseConfirmCard(card: CloseConfirmCardPayload): FeishuCardJson {
@@ -1407,23 +1342,18 @@ function buildCloseConfirmCard(card: CloseConfirmCardPayload): FeishuCardJson {
     if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
     elements.push(hr(), ...buttonRows(actions));
   }
-  const subtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: card.resolvedSummary ? "关闭任务" : "确认关闭任务" },
-      subtitle: { tag: "plain_text", content: subtitle },
-      template: card.resolvedSummary ? "grey" : "orange",
-    },
-    body: { elements },
-  };
+  return cardFrame(
+    card.resolvedSummary ? "关闭任务" : "确认关闭任务",
+    card.resolvedSummary ? "grey" : "orange",
+    elements,
+    taskSubtitle(card.workspaceName, card.title, card.index),
+  );
 }
 
 const PROMOTE_LIST_MAX_ROWS = 8;
 
 function buildPromoteCard(card: PromoteCardPayload): FeishuCardJson {
-  const sourceSubtitle = `${shorten(card.workspaceName, 14)} · ${shorten(card.title, 28)}${card.index ? ` #${card.index}` : ""}`;
+  const sourceSubtitle = taskSubtitle(card.workspaceName, card.title, card.index);
   const elements: Record<string, unknown>[] = [];
 
   if (card.phase === "select") {
@@ -1536,33 +1466,17 @@ function buildPromoteCard(card: PromoteCardPayload): FeishuCardJson {
     if (card.openUrl) footerActions.push(linkButton("在 MGS 打开", card.openUrl));
     elements.push(hr(), ...buttonRows(footerActions));
 
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: "转入项目" },
-        subtitle: { tag: "plain_text", content: sourceSubtitle },
-        template: "blue",
-      },
-      body: { elements },
-    };
+    return cardFrame("转入项目", "blue", elements, sourceSubtitle);
   }
 
   if (card.phase === "submitting") {
     elements.push(markdown(card.statusMessage || "⏳ 正在创建项目任务并迁移上下文…"));
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: "正在转入项目…" },
-        subtitle: {
-          tag: "plain_text",
-          content: card.targetProjectName ? `${shorten(card.targetProjectName, 16)} · ${shorten(card.title, 26)}` : sourceSubtitle,
-        },
-        template: "wathet",
-      },
-      body: { elements },
-    };
+    return cardFrame(
+      "正在转入项目…",
+      "wathet",
+      elements,
+      card.targetProjectName ? `${shorten(card.targetProjectName, 16)} · ${shorten(card.title, 26)}` : sourceSubtitle,
+    );
   }
 
   if (card.phase === "succeeded") {
@@ -1583,18 +1497,9 @@ function buildPromoteCard(card: PromoteCardPayload): FeishuCardJson {
     if (actions.length > 0) elements.push(hr(), ...buttonRows(actions));
 
     const targetSubtitle = card.targetProjectName && card.targetTaskTitle
-      ? `${shorten(card.targetProjectName, 14)} · ${shorten(card.targetTaskTitle, 28)}`
+      ? taskSubtitle(card.targetProjectName, card.targetTaskTitle)
       : sourceSubtitle;
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: "已转入项目" },
-        subtitle: { tag: "plain_text", content: targetSubtitle },
-        template: "green",
-      },
-      body: { elements },
-    };
+    return cardFrame("已转入项目", "green", elements, targetSubtitle);
   }
 
   if (card.phase === "failed") {
@@ -1608,29 +1513,11 @@ function buildPromoteCard(card: PromoteCardPayload): FeishuCardJson {
     ];
     if (card.openUrl) actions.push(linkButton("在 MGS 打开", card.openUrl));
     elements.push(hr(), ...buttonRows(actions));
-    return {
-      schema: "2.0",
-      config: { update_multi: true },
-      header: {
-        title: { tag: "plain_text", content: "转入项目失败" },
-        subtitle: { tag: "plain_text", content: sourceSubtitle },
-        template: "red",
-      },
-      body: { elements },
-    };
+    return cardFrame("转入项目失败", "red", elements, sourceSubtitle);
   }
 
   elements.push(markdown(card.statusMessage || "已取消转入，通用会话保持不变。"));
-  return {
-    schema: "2.0",
-    config: { update_multi: true },
-    header: {
-      title: { tag: "plain_text", content: "已取消转入" },
-      subtitle: { tag: "plain_text", content: sourceSubtitle },
-      template: "grey",
-    },
-    body: { elements },
-  };
+  return cardFrame("已取消转入", "grey", elements, sourceSubtitle);
 }
 
 export function renderFeishuCard(card: ChannelCardPayload): FeishuCardJson {

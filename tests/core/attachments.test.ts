@@ -12,7 +12,6 @@ import {
   removeAttachment,
   stageUpload,
   sweepStagedUploads,
-  verifyAttachmentIntegrity,
 } from "../../src/core/attachments.ts";
 import {
   MAX_ATTACHMENT_BYTES,
@@ -130,8 +129,6 @@ describe("附件核心模块", () => {
     );
     expect(claimed).toHaveLength(2);
     expect(fs.existsSync(path.join(target, `${claimed[0]!.id}.png`))).toBe(true);
-    expect(verifyAttachmentIntegrity(target, claimed[0]!)).toBe(true);
-    expect(verifyAttachmentIntegrity(target, { ...claimed[0]!, sha256: "0".repeat(64) })).toBe(false);
 
     const image = readAttachmentForServe(target, claimed[0]!.id, claimed);
     expect(image.bytes.equals(pngBytes)).toBe(true);

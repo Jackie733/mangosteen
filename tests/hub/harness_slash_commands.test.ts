@@ -29,12 +29,12 @@ describe("harness_slash_commands (Tier-B policy)", () => {
       "runtime",
     );
 
-    expect(filtered.map((c) => c.name)).toEqual(["goal", "usage", "grill-me"]);
-    expect(filtered[2]?.inputHint).toBe("<topic>");
+    expect(filtered.map((c) => c.name)).toEqual(["goal", "swarm", "schedule", "usage", "grill-me"]);
+    expect(filtered[4]?.inputHint).toBe("<topic>");
     expect(filtered.every((c) => c.source === "runtime")).toBe(true);
   });
 
-  test("matches allowed native slash commands and rejects core or blocked commands", () => {
+  test("matches allowed native slash commands including /swarm and /schedule while rejecting MGS core commands", () => {
     const commands = filterHarnessSlashCommands("agy", AGY_BUILTIN_SLASH_COMMANDS, "builtin");
 
     expect(matchNativeHarnessSlashCommand("/goal finish migration", commands)).toEqual({
@@ -52,10 +52,18 @@ describe("harness_slash_commands (Tier-B policy)", () => {
       rawUserText: "/usage detail",
       isNoArgCommand: false,
     });
+    expect(matchNativeHarnessSlashCommand("/swarm split work", commands)).toEqual({
+      command: "swarm",
+      rawUserText: "/swarm split work",
+      isNoArgCommand: false,
+    });
+    expect(matchNativeHarnessSlashCommand("/schedule every 5m", commands)).toEqual({
+      command: "schedule",
+      rawUserText: "/schedule every 5m",
+      isNoArgCommand: false,
+    });
     expect(matchNativeHarnessSlashCommand("/plan write spec", commands)).toBeNull();
     expect(matchNativeHarnessSlashCommand("/compact now", commands)).toBeNull();
-    expect(matchNativeHarnessSlashCommand("/swarm split work", commands)).toBeNull();
-    expect(matchNativeHarnessSlashCommand("/schedule every 5m", commands)).toBeNull();
     expect(matchNativeHarnessSlashCommand("plain text /goal", commands)).toBeNull();
   });
 
@@ -94,24 +102,26 @@ describe("harness_slash_commands (Tier-B policy)", () => {
 
     const initialAgy = catalog.snapshot().find((h) => h.id === "agy");
     expect(initialAgy?.slashCommands?.some((c) => c.name === "goal" && c.source === "builtin")).toBe(true);
-    expect(initialAgy?.slashCommands?.some((c) => c.name === "swarm")).toBe(false);
+    expect(initialAgy?.slashCommands?.some((c) => c.name === "swarm" && c.source === "builtin")).toBe(true);
     expect(catalog.snapshot().find((h) => h.id === "codex")?.slashCommands).toBeUndefined();
 
-    // Runtime ACP update replaces builtin seed and filters blocked commands.
+    // Runtime ACP update replaces builtin seed and filters only MGS core commands.
     catalog.updateSlashCommands("agy", [
       { name: "goal", description: "Live goal" },
-      { name: "swarm", description: "Blocked swarm" },
-      { name: "schedule", description: "Blocked schedule" },
+      { name: "swarm", description: "Live swarm" },
+      { name: "schedule", description: "Live schedule" },
       { name: "compact", description: "Core compact" },
       { name: "boost", description: "Live boost" },
     ]);
     expect(changes).toBe(1);
     const updatedAgy = catalog.snapshot().find((h) => h.id === "agy");
-    expect(updatedAgy?.slashCommands?.map((c) => c.name)).toEqual(["goal", "boost"]);
+    expect(updatedAgy?.slashCommands?.map((c) => c.name)).toEqual(["goal", "swarm", "schedule", "boost"]);
 
     // Identical update does not re-broadcast.
     catalog.updateSlashCommands("agy", [
       { name: "goal", description: "Live goal" },
+      { name: "swarm", description: "Live swarm" },
+      { name: "schedule", description: "Live schedule" },
       { name: "boost", description: "Live boost" },
     ]);
     expect(changes).toBe(1);
@@ -119,7 +129,7 @@ describe("harness_slash_commands (Tier-B policy)", () => {
     // Subsequent model probe refresh must keep the runtime slash commands intact.
     await catalog.refresh();
     const afterRefresh = catalog.snapshot().find((h) => h.id === "agy");
-    expect(afterRefresh?.slashCommands?.map((c) => c.name)).toEqual(["goal", "boost"]);
+    expect(afterRefresh?.slashCommands?.map((c) => c.name)).toEqual(["goal", "swarm", "schedule", "boost"]);
     expect(afterRefresh?.slashCommands?.[0]?.source).toBe("runtime");
   });
 
@@ -170,6 +180,7 @@ describe("harness_slash_commands (Tier-B policy)", () => {
       "command:compact",
       "harness:goal",
       "harness:usage",
+      "harness:swarm",
       "skill:coss",
     ]);
     expect(agyEntries.find((e) => e.id === "goal")?.insertText).toBe("/goal ");

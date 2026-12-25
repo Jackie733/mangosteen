@@ -16,7 +16,6 @@ import { withProjectWriteLock } from "../../src/core/fs.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
-import { isOsSandboxAvailable } from "../../src/hub/sandbox_guard.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import type { HarnessInfo, ReasoningEffort } from "../../src/hub/types.ts";
 
@@ -111,7 +110,7 @@ function makeCodexHarness(installed = true): HarnessInfo {
 
 function makeNoopMockDriver(): HarnessRunDriver {
   return {
-    id: "headless_cli",
+    id: "mock",
     canHandle: () => true,
     resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
     capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -121,7 +120,7 @@ function makeNoopMockDriver(): HarnessRunDriver {
         return { exitCode: 0 };
       })();
       return {
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
         done,
         cancel: () => {},
@@ -145,8 +144,8 @@ function makeArgCaptureDriver(capture: {
     id: "acp",
     canHandle: () => true,
     resolveSpawn: (ctx) => {
-      capture.args = ctx.built?.args;
-      capture.hadBuilt = ctx.built !== undefined;
+      capture.args = undefined;
+      capture.hadBuilt = false;
       capture.action = ctx.action;
       capture.resumedSessionId = ctx.resumedSessionId;
       const modelInfo =
@@ -179,40 +178,13 @@ function makeArgCaptureDriver(capture: {
 }
 
 describe("Mangosteen v7 L1 HubExecutor", () => {
-  test("Plan refuses to launch when untrusted OS sandbox mode is enabled and system sandbox is disabled", async () => {
+  test("Codex Plan enforces native readOnly per-turn policy and Hub persists structured plan.md (app-server)", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     const task = await createTask(repoRoot);
-    const executor = new HubExecutor({
-      initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([makeNoopMockDriver()]),
-    });
-    const previous = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
-    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
-    process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
-    try {
-      await expect(executor.dispatchTaskTurn(repoRoot, task.id, { text: "/plan inspect app" }))
-        .rejects.toThrow("所需系统沙箱不可用");
-      expect(getTask(repoRoot, task.id).state.runs).toEqual([]);
-    } finally {
-      if (previous === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
-      else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = previous;
-      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
-    }
-  });
-
-  test.each(["app-server", "CLI fallback"])(
-    "Codex Plan enforces native readOnly per-turn policy and Hub persists structured plan.md (%s)",
-    async (transport) => {
-      const repoRoot = makeTempGitRepo();
-      await initProject(repoRoot);
-      const task = await createTask(repoRoot);
-      const worktree = await createTaskWorktree(repoRoot, task.id);
-      const executable = path.join(path.dirname(repoRoot), "codex");
-      const useFallback = transport === "CLI fallback";
-      fs.writeFileSync(executable, `#!/usr/bin/env bun
+    const worktree = await createTaskWorktree(repoRoot, task.id);
+    const executable = path.join(path.dirname(repoRoot), "codex");
+    fs.writeFileSync(executable, `#!/usr/bin/env bun
 import { createInterface } from "node:readline";
 const send = (message) => console.log(JSON.stringify(message));
 function buildPlan(cwd, round) {
@@ -220,19 +192,6 @@ function buildPlan(cwd, round) {
   if (source.exitCode !== 0) throw new Error(source.stderr.toString());
   return "# Plan Round " + round + "\\n\\n## Analysis\\n- Inspect " + source.stdout.toString().trim() + "\\n\\n## Steps\\n1. Verify architecture\\n2. Implement changes safely\\n";
 }
-if (process.argv[2] === "exec") {
-  const sIdx = process.argv.indexOf("-s");
-  const hasReadOnlyFlag =
-    (sIdx >= 0 && process.argv[sIdx + 1] === "read-only") ||
-    process.argv.includes('sandbox_mode="read-only"');
-  if (!hasReadOnlyFlag) process.exit(2);
-  const reply = buildPlan(process.cwd(), "cli");
-  send({ type: "thread.started", thread_id: "fixture-headless-thread" });
-  send({ type: "item.completed", item: { type: "agent_message", text: reply } });
-  send({ type: "turn.completed" });
-  process.exit(0);
-}
-if (${useFallback}) process.exit(1);
 let round = 0;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
@@ -262,29 +221,26 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `, { mode: 0o755 });
-      const executor = new HubExecutor({ initialHarnesses: [{ ...makeCodexHarness(), executable }] });
-      const runnerOverride = { harness: "codex", model: "gpt" } as const;
-      await executor.dispatchTaskTurn(repoRoot, task.id, { mode: "plan", text: "Inspect app", runnerOverride });
-      await waitForIdle(executor, repoRoot);
-      await executor.dispatchTaskTurn(repoRoot, task.id, { text: "/plan verify app", runnerOverride });
-      await waitForIdle(executor, repoRoot);
+    const executor = new HubExecutor({ initialHarnesses: [{ ...makeCodexHarness(), executable }] });
+    const runnerOverride = { harness: "codex", model: "gpt" } as const;
+    await executor.dispatchTaskTurn(repoRoot, task.id, { mode: "plan", text: "Inspect app", runnerOverride });
+    await waitForIdle(executor, repoRoot);
+    await executor.dispatchTaskTurn(repoRoot, task.id, { text: "/plan verify app", runnerOverride });
+    await waitForIdle(executor, repoRoot);
 
-      const { state, planMarkdown } = getTask(repoRoot, task.id);
-      expect(state.attentionReason).toBeNull();
-      expect(state.runs.map(({ status }) => status)).toEqual(useFallback
-        ? ["failed", "succeeded", "failed", "succeeded"]
-        : ["succeeded", "succeeded"]);
-      const successfulPlans = state.runs.filter(({ status }) => status === "succeeded");
-      expect(successfulPlans.map(({ action, handoffMode }) => [action, handoffMode])).toEqual([
-        ["plan", useFallback ? "fresh_handoff" : "first_run"],
-        ["plan", "native_resume"],
-      ]);
-      expect(planMarkdown).toContain("- Inspect export const x = 1;");
-      for (const root of [repoRoot, worktree.path!]) {
-        expect(fs.readFileSync(path.join(root, "app.ts"), "utf8")).toBe("export const x = 1;\n");
-      }
-    },
-  );
+    const { state, planMarkdown } = getTask(repoRoot, task.id);
+    expect(state.attentionReason).toBeNull();
+    expect(state.runs.map(({ status }) => status)).toEqual(["succeeded", "succeeded"]);
+    const successfulPlans = state.runs.filter(({ status }) => status === "succeeded");
+    expect(successfulPlans.map(({ action, handoffMode }) => [action, handoffMode])).toEqual([
+      ["plan", "first_run"],
+      ["plan", "native_resume"],
+    ]);
+    expect(planMarkdown).toContain("- Inspect export const x = 1;");
+    for (const root of [repoRoot, worktree.path!]) {
+      expect(fs.readFileSync(path.join(root, "app.ts"), "utf8")).toBe("export const x = 1;\n");
+    }
+  });
 
   test("completes coding turns without automatic checks/heal/review, and supports manual /check and /review with selected models", async () => {
     const repoRoot = makeTempGitRepo();
@@ -297,7 +253,7 @@ for await (const line of createInterface({ input: process.stdin })) {
 
     let codingRuns = 0;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -326,7 +282,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -685,7 +641,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const seenPrompts: string[] = [];
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -703,7 +659,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -826,12 +782,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     });
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities,
         done: (async () => {
           fs.writeFileSync(path.join(options.cwd, "app.ts"), "export const x = 9;\n", "utf8");
@@ -872,14 +828,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     let attached = false;
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => {
         attached = true;
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: (async () => {
             await new Promise<void>((r) => {

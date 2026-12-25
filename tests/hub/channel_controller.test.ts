@@ -45,7 +45,7 @@ import {
   sanitizeMarkdownForFeishu,
 } from "../../src/hub/channels/format.ts";
 import { parseChannelText } from "../../src/hub/channels/router.ts";
-import { summarizeToolInput } from "../../src/hub/stream_adapters/shared.ts";
+import { summarizeToolInput } from "../../src/hub/stream_adapters.ts";
 
 // Minimal valid 1x1 PNG header + chunks for raster image verification.
 const TINY_PNG = Buffer.from(

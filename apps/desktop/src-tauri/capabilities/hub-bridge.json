@@ -24,7 +24,6 @@
     "core:window:allow-is-fullscreen",
     "core:window:allow-set-badge-count",
     "core:event:default",
-    "clipboard-manager:allow-write-text",
     "notification:default",
     "opener:default"
   ]

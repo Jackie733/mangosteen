@@ -23,20 +23,33 @@
   }
 
   function extractQuickElicitationChoices(item) {
-    const schema = item?.requestedSchema;
-    const props = schema && typeof schema === "object" ? schema.properties : null;
-    if (!props || typeof props !== "object") {
+    const fields = Array.isArray(item?.fields) ? item.fields : [];
+    if (item?.mode === "url") {
+      return { simple: false };
+    }
+    if (fields.length === 0) {
       return { simple: true, kind: "confirm" };
     }
-    const keys = Object.keys(props);
-    if (keys.length !== 1) return { simple: false };
-    const key = keys[0];
-    const prop = props[key];
-    if (prop?.type === "boolean") {
-      return { simple: true, kind: "boolean", key };
+    if (fields.length !== 1) return { simple: false };
+    const field = fields[0];
+    if (!field || field.secret) return { simple: false };
+    const fieldKind = field.kind || field.type;
+    if (fieldKind === "boolean") {
+      return { simple: true, kind: "boolean", key: field.key };
     }
-    if (Array.isArray(prop?.enum) && prop.enum.length > 0 && prop.enum.length <= 4) {
-      return { simple: true, kind: "enum", key, options: prop.enum };
+    if (
+      (fieldKind === "single_select" || fieldKind === "select") &&
+      Array.isArray(field.options) &&
+      field.options.length > 0 &&
+      field.options.length <= 4
+    ) {
+      return {
+        simple: true,
+        kind: "enum",
+        key: field.key,
+        options: field.options.map((opt) => (typeof opt === "string" ? opt : opt.value)),
+        labels: field.options.map((opt) => (typeof opt === "string" ? opt : opt.label || opt.value)),
+      };
     }
     return { simple: false };
   }
@@ -109,11 +122,13 @@
         actions.appendChild(yesBtn);
         actions.appendChild(noBtn);
       } else if (quick.simple && quick.kind === "enum") {
-        for (const opt of quick.options) {
+        for (let idx = 0; idx < quick.options.length; idx++) {
+          const opt = quick.options[idx];
+          const label = quick.labels?.[idx] ?? String(opt);
           const btn = document.createElement("button");
           btn.type = "button";
           btn.className = "btn btn-sm";
-          btn.textContent = String(opt);
+          btn.textContent = String(label);
           btn.onclick = () => void answerElicitation(item, "accept", { [quick.key]: opt });
           actions.appendChild(btn);
         }

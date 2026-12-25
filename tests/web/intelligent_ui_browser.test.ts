@@ -30,8 +30,8 @@ async function resolveSandboxInnerFrame(page: Page, outerSelector: string): Prom
   return innerFrame!;
 }
 
-describe("Mangosteen v7 Browser E2E — Intelligent UI Sandboxed HTML, Chart.js & DecisionCard", () => {
-  runTest("enforces pre-parse CSP & navigation blocking, renders Chart.js & DecisionCard, preserves widget state across task switches, and keeps fullscreen resize isolated", async () => {
+describe("Mangosteen v7 Browser E2E — Intelligent UI Sandboxed HTML", () => {
+  runTest("enforces pre-parse CSP & navigation blocking, preserves widget state across task switches, and keeps fullscreen resize isolated", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
       name: "IntelligentUiDemo",
@@ -112,46 +112,7 @@ describe("Mangosteen v7 Browser E2E — Intelligent UI Sandboxed HTML, Chart.js 
       interactiveHtml,
       "```",
       "",
-      "性能对比图表：",
-      "",
-      "```chart",
-      JSON.stringify({
-        type: "bar",
-        title: "首屏渲染耗时",
-        unit: "ms",
-        labels: ["冷启动", "增量更新"],
-        datasets: [
-          { label: "旧版", data: [640, 180] },
-          { label: "新版", data: [210, 45] },
-        ],
-      }),
-      "```",
-      "",
-      "方案对比（含重复 ID 测试去重与第二脚注[^2]）：",
-      "",
-      "```options",
-      JSON.stringify({
-        title: "原型预览策略",
-        items: [
-          {
-            id: "sandbox",
-            title: "零信任沙箱 iframe",
-            recommended: true,
-            summary: "安全隔离且模型开箱即用",
-            pros: ["无同源权限", "支持交互状态"],
-            cons: ["禁止外网 CDN"],
-            actionPrompt: "采纳零信任沙箱方案并继续补充暗色主题适配。",
-          },
-          {
-            id: "sandbox",
-            title: "纯源码展示",
-            summary: "零风险但无法直接操作原型",
-            pros: ["实现简单"],
-            cons: ["体验割裂"],
-          },
-        ],
-      }),
-      "```",
+      "补充第二条脚注[^2]。",
       "",
       "[guide]: https://example.com/guide",
       "[^1]: 第一条脚注说明",
@@ -291,48 +252,25 @@ describe("Mangosteen v7 Browser E2E — Intelligent UI Sandboxed HTML, Chart.js 
       expect(leakedUrls).toEqual([]);
       expect(innerFrame.url()).not.toContain("nav-exfil-blocked");
 
-      // Toggle HTML source view and back to preview (recovers cleanly from blocked navigation)
+      // Toggle HTML source view, switch tasks to verify state persistence, then switch back to preview
       await page.click('[data-testid="html-sandbox-tab-source"]');
       await page.waitForFunction(
         () => document.querySelector('[data-testid="html-sandbox-iframe"]') === null,
         { timeout: 5_000 },
       );
-      await page.click('[data-testid="html-sandbox-tab-preview"]');
-      const recoveredInner = await resolveSandboxInnerFrame(page, '[data-testid="html-sandbox-iframe"]');
-      await recoveredInner.waitForSelector("#title", { timeout: 10_000 });
-      expect(await recoveredInner.$eval("#title", (el) => el.textContent)).toBe("SaaS 定价试算");
 
-      // 4. Chart.js renders canvas, switches to table view, AND preserves table view after switching tasks
-      await page.waitForSelector('[data-testid="markdown-chart"]', { timeout: 10_000 });
-      await page.$eval('[data-testid="markdown-chart"]', (el) => {
-        el.scrollIntoView({ block: "center", inline: "center" });
-      });
-      await page.waitForSelector('[data-testid="chart-block-canvas"]', { timeout: 10_000 });
-      await page.click('[data-testid="chart-tab-table"]');
-      const tableText = await page.$eval('[data-testid="markdown-chart"]', (el) => el.textContent ?? "");
-      expect(tableText).toContain("冷启动");
-      expect(tableText).toContain("640 ms");
-
-      // Switch to task2 and back to task1: unified widget identity keeps ChartBlock in table view
+      // Switch to task2 and back to task1: unified widget identity keeps HtmlSandboxPreview in source view
       await page.click(`[data-testid="sidebar-task-${task2.id}"]`);
       await page.waitForSelector('[data-testid="msg-user-msg-t2-u1"]', { timeout: 10_000 }).catch(() => {});
       await new Promise((r) => setTimeout(r, 150));
       await page.click(`[data-testid="sidebar-task-${task1.id}"]`);
-      await page.waitForSelector('[data-testid="markdown-chart"]', { timeout: 10_000 });
-      const tableTabChecked = await page.$eval('[data-testid="chart-tab-table"]', (el) =>
-        el.hasAttribute("data-checked"),
-      );
-      expect(tableTabChecked).toBe(true);
+      await page.waitForSelector('[data-testid="markdown-html-sandbox"]', { timeout: 10_000 });
+      expect(await page.$('[data-testid="html-sandbox-iframe"]')).toBeNull();
 
-      // 5. DecisionCard deduplicates colliding IDs ("sandbox" & "sandbox-2") and fills Composer
-      await page.waitForSelector('[data-testid="decision-option-sandbox"]', { timeout: 10_000 });
-      await page.waitForSelector('[data-testid="decision-option-sandbox-2"]', { timeout: 10_000 });
-      await page.$eval('[data-testid="decision-choose-sandbox"]', (el) => {
-        el.scrollIntoView({ block: "center", inline: "center" });
-      });
-      await page.click('[data-testid="decision-choose-sandbox"]');
-      const composerValue = await page.$eval("#mgs-composer-input", (el) => (el as HTMLTextAreaElement).value);
-      expect(composerValue).toContain("采纳零信任沙箱方案并继续补充暗色主题适配。");
+      await page.click('[data-testid="html-sandbox-tab-preview"]');
+      const recoveredInner = await resolveSandboxInnerFrame(page, '[data-testid="html-sandbox-iframe"]');
+      await recoveredInner.waitForSelector("#title", { timeout: 10_000 });
+      expect(await recoveredInner.$eval("#title", (el) => el.textContent)).toBe("SaaS 定价试算");
 
       expect(pageErrors).toEqual([]);
       expect(unexpectedConsoleErrors).toEqual([]);

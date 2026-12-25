@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import type { TaskDetail, TaskMessage } from "../../src/core/types.ts";
 import { shouldFocusCreatedTask } from "../../src/web/components/mangosteen/Composer.tsx";
 import { mergeFeedItems } from "../../src/web/components/mangosteen/MessageFeed.tsx";
-import { advanceSmoothCursor } from "../../src/web/hooks/useSmoothedStreamText.ts";
 import { applyAuthoritativeTaskDetail, qk, queryClient } from "../../src/web/queries.ts";
 import { useDraftStore } from "../../src/web/stores/draftStore.ts";
 import {
@@ -198,46 +197,6 @@ describe("Phase 1 & Phase 4 frontend state invariants", () => {
     const cachedAfterFresh = queryClient.getQueryData<{ detail: TaskDetail }>(qk.task("proj-1", "task-rev"));
     expect(cachedAfterFresh?.detail.state.revision).toBe(6);
     expect(cachedAfterFresh?.detail.diffStats.additions).toBe(1);
-  });
-
-  test("advanceSmoothCursor passes small deltas immediately, drains bursts smoothly, and never splits surrogate pairs or backtick fences", () => {
-    // Small delta (<= 6 chars) -> immediate pass-through
-    expect(advanceSmoothCursor("hello", "hello world".slice(0, 11))).toBe("hello world");
-    expect(advanceSmoothCursor("", "你好！")).toBe("你好！");
-
-    // Large burst (60 chars) -> converges in a small bounded number of frames
-    const burst = "这是一段来自 AGY ACP 的大块突发文本，用来验证自适应平滑流式渲染在 120-200ms 内完成追赶。";
-    let cur = "";
-    let frames = 0;
-    while (cur !== burst && frames < 40) {
-      const next = advanceSmoothCursor(cur, burst);
-      expect(next.length).toBeGreaterThan(cur.length);
-      expect(burst.startsWith(next)).toBe(true);
-      cur = next;
-      frames += 1;
-    }
-    expect(cur).toBe(burst);
-    expect(frames).toBeGreaterThan(2);
-    expect(frames).toBeLessThanOrEqual(16);
-
-    // Surrogate pair (emoji 🚀 = 2 UTF-16 code units) right at step boundary
-    const emojiTarget = "abcdef🚀ghijklmnopqrstuvwxyz0123456789";
-    // backlog = 38 -> ceil(38*0.22)=9, let's position emoji at index 6..7 and start from "" with step=7
-    const engineered = "012345🚀78901234567890123456789"; // len=31, ceil(31*0.22)=7 -> nextEnd=7 lands right after high surrogate!
-    const step1 = advanceSmoothCursor("", engineered);
-    const lastCode = step1.charCodeAt(step1.length - 1);
-    expect(lastCode >= 0xd800 && lastCode <= 0xdbff).toBe(false);
-    expect(step1).toContain("🚀");
-
-    // Backtick fence (```) right across boundary stays intact
-    const fenceTarget = "012345```ts\nconsole.log('hello world');\n```";
-    const fStep = advanceSmoothCursor("", fenceTarget);
-    if (fStep.includes("`")) {
-      expect(fStep.endsWith("```") || fStep.includes("```")).toBe(true);
-    }
-
-    // Non-prefix reset jumps straight to target
-    expect(advanceSmoothCursor("old text", "completely different")).toBe("completely different");
   });
 
   test("shouldFocusCreatedTask only auto-selects when the user stayed on the same new-task canvas", () => {

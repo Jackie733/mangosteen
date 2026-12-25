@@ -17,28 +17,18 @@ const FAST_TOKEN_RE = /(?:^|[-_/])(flash|fast|small|mini|lite|luna|haiku|free|li
 const SOTA_TOKEN_RE = /(?:^|[-_/])(sol|astra|hydrogen|opus|ultra|pro|max|orchestrator|sonnet|argon)(?:$|[-_/])/i;
 
 export interface ModelCapabilityMeta {
-  intelligence?: number;
-  cost?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   contextWindow?: number;
-  isFree?: boolean;
   isLegacy?: boolean;
   priority?: number;
-  reasoning?: boolean;
   supportedEfforts?: ReasoningEffort[];
   defaultEffort?: ReasoningEffort;
 }
 
-export function classifyTier(modelId: string, meta?: ModelCapabilityMeta): DiscoveredModel["tier"] {
+export function classifyTier(modelId: string): DiscoveredModel["tier"] {
   const clean = modelId.trim();
   const lower = clean.toLowerCase();
   if (REVIEW_TOKEN_RE.test(lower)) return "review";
   if (lower === "fast" || FAST_TOKEN_RE.test(lower)) return "fast";
-  if (meta?.isFree) return "fast";
-  if (typeof meta?.intelligence === "number") {
-    if (meta.intelligence >= 42.5) return "sota";
-    if (meta.intelligence >= 20) return "balanced";
-    return "fast";
-  }
   if (SOTA_TOKEN_RE.test(lower)) return "sota";
   return "balanced";
 }
@@ -49,10 +39,7 @@ export interface RawModelSpec {
   provider?: string;
   supportedEfforts?: ReasoningEffort[];
   defaultEffort?: ReasoningEffort;
-  intelligence?: number;
-  cost?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
   contextWindow?: number;
-  isFree?: boolean;
   isLegacy?: boolean;
   priority?: number;
   effortLocked?: boolean;
@@ -74,16 +61,10 @@ function stripEffortSuffix(id: string): { baseId: string; effort?: ReasoningEffo
   return { baseId: match[1]!, effort };
 }
 
-export interface CapabilityIndex {
-  byProviderAndId: Map<string, ModelCapabilityMeta>;
-  byCanonicalId: Map<string, ModelCapabilityMeta>;
-}
+export type CapabilityIndex = Map<string, ModelCapabilityMeta>;
 
 export function createCapabilityIndex(): CapabilityIndex {
-  return {
-    byProviderAndId: new Map(),
-    byCanonicalId: new Map(),
-  };
+  return new Map();
 }
 
 export interface InferredEffortSpec {
@@ -264,15 +245,15 @@ export function resolveCustomAcpModelEffort(input: {
 
   // 3. Local capability cache match (e.g. ~/.codex/models_cache.json)
   if (input.capIndex) {
-    const lookedUp = lookupCapability(input.capIndex, input.bareModel, input.agentId);
-    if (lookedUp.meta?.supportedEfforts !== undefined) {
-      const efforts = sortEfforts(lookedUp.meta.supportedEfforts);
+    const meta = lookupCapability(input.capIndex, input.bareModel);
+    if (meta?.supportedEfforts !== undefined) {
+      const efforts = sortEfforts(meta.supportedEfforts);
       const def =
         (input.modelOverride?.defaultEffort && efforts.includes(input.modelOverride.defaultEffort)
           ? input.modelOverride.defaultEffort
           : undefined) ??
-        (lookedUp.meta.defaultEffort && efforts.includes(lookedUp.meta.defaultEffort)
-          ? lookedUp.meta.defaultEffort
+        (meta.defaultEffort && efforts.includes(meta.defaultEffort)
+          ? meta.defaultEffort
           : undefined);
       return {
         supportedEfforts: efforts,
@@ -310,33 +291,13 @@ export function resolveCustomAcpModelEffort(input: {
   };
 }
 
-function lookupCapability(
-  index: CapabilityIndex,
-  modelId: string,
-  provider?: string,
-): { meta?: ModelCapabilityMeta; exactProvider: boolean } {
+function lookupCapability(index: CapabilityIndex, modelId: string): ModelCapabilityMeta | undefined {
   const clean = modelId.trim();
   const slashIdx = clean.indexOf("/");
-  const effectiveProvider = provider ?? (slashIdx > 0 ? clean.slice(0, slashIdx) : undefined);
-  const bareId = slashIdx > 0 ? clean.slice(slashIdx + 1) : clean;
-  const bareLower = bareId.toLowerCase();
+  const bareLower = (slashIdx > 0 ? clean.slice(slashIdx + 1) : clean).toLowerCase();
   const canonical = canonicalModelKey(clean);
-  const stripped = stripEffortSuffix(clean);
-  const strippedCanonical = canonicalModelKey(stripped.baseId);
-
-  if (effectiveProvider) {
-    const exactProv =
-      index.byProviderAndId.get(`${effectiveProvider}::${bareLower}`) ??
-      index.byProviderAndId.get(`${effectiveProvider}::${canonical}`) ??
-      index.byProviderAndId.get(`${effectiveProvider}::${strippedCanonical}`);
-    if (exactProv) return { meta: exactProv, exactProvider: true };
-  }
-
-  const cross =
-    index.byCanonicalId.get(bareLower) ??
-    index.byCanonicalId.get(canonical) ??
-    index.byCanonicalId.get(strippedCanonical);
-  return { meta: cross, exactProvider: false };
+  const strippedCanonical = canonicalModelKey(stripEffortSuffix(clean).baseId);
+  return index.get(bareLower) ?? index.get(canonical) ?? index.get(strippedCanonical);
 }
 
 function mergeCapability(
@@ -344,42 +305,21 @@ function mergeCapability(
   index: CapabilityIndex,
   preferredProvider?: string,
 ): RawModelSpec {
-  const { meta, exactProvider } = lookupCapability(index, spec.id, spec.provider ?? preferredProvider);
-  const freeById = /-free$/i.test(spec.id.trim());
-  if (!meta) {
-    return freeById ? { ...spec, isFree: true } : spec;
-  }
-
-  // Only inherit provider-bound properties (supportedEfforts, isFree, cost, reasoning) on exact provider match;
-  // cross-provider fallback only shares intrinsic intelligence score.
+  const meta = lookupCapability(index, spec.id);
+  if (!meta) return spec;
+  const isCodex = (spec.provider ?? preferredProvider) === "openai-codex";
   const supportedEfforts =
-    spec.supportedEfforts !== undefined
-      ? spec.supportedEfforts
-      : exactProvider
-        ? meta.reasoning === false
-          ? []
-          : meta.supportedEfforts
-        : undefined;
-  const isFree = spec.isFree ?? (freeById || (exactProvider ? meta.isFree : undefined));
-  const cost = spec.cost ?? (exactProvider ? meta.cost : undefined);
-  const contextWindow = spec.contextWindow ?? (exactProvider ? meta.contextWindow : meta.contextWindow);
-
+    spec.supportedEfforts !== undefined ? spec.supportedEfforts : isCodex ? meta.supportedEfforts : undefined;
+  const defaultEffort = spec.defaultEffort ?? (isCodex ? meta.defaultEffort : undefined);
+  const contextWindow = spec.contextWindow ?? meta.contextWindow;
+  const priority = spec.priority ?? (isCodex ? meta.priority : undefined);
   return {
     ...spec,
     ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
-    ...(spec.defaultEffort ?? (exactProvider ? meta.defaultEffort : undefined)
-      ? { defaultEffort: spec.defaultEffort ?? meta.defaultEffort }
-      : {}),
-    ...(spec.intelligence ?? meta.intelligence !== undefined
-      ? { intelligence: spec.intelligence ?? meta.intelligence }
-      : {}),
-    ...(cost ? { cost } : {}),
+    ...(defaultEffort ? { defaultEffort } : {}),
     ...(typeof contextWindow === "number" && contextWindow > 0 ? { contextWindow } : {}),
-    ...(isFree ? { isFree: true } : {}),
     ...(spec.isLegacy ?? meta.isLegacy ? { isLegacy: spec.isLegacy ?? meta.isLegacy } : {}),
-    ...(spec.priority ?? (exactProvider ? meta.priority : undefined) !== undefined
-      ? { priority: spec.priority ?? meta.priority }
-      : {}),
+    ...(priority !== undefined ? { priority } : {}),
   };
 }
 
@@ -399,28 +339,15 @@ export function mergeModels(
     seen.add(clean);
 
     const spec = capIndex ? mergeCapability({ ...rawSpec, id: clean }, capIndex, preferredProvider) : { ...rawSpec, id: clean };
-    const meta: ModelCapabilityMeta = {
-      intelligence: spec.intelligence,
-      cost: spec.cost,
-      isFree: spec.isFree,
-      isLegacy: spec.isLegacy,
-      priority: spec.priority,
-      supportedEfforts: spec.supportedEfforts,
-      defaultEffort: spec.defaultEffort,
-    };
-
     out.push({
       id: clean,
       ...(spec.label ? { label: spec.label } : {}),
       ...(spec.provider ? { provider: spec.provider } : {}),
-      tier: classifyTier(clean, meta),
+      tier: classifyTier(clean),
       source,
       ...(spec.supportedEfforts !== undefined ? { supportedEfforts: spec.supportedEfforts } : {}),
       ...(spec.defaultEffort ? { defaultEffort: spec.defaultEffort } : {}),
-      ...(typeof spec.intelligence === "number" ? { intelligence: spec.intelligence } : {}),
-      ...(spec.cost ? { cost: spec.cost } : {}),
       ...(typeof spec.contextWindow === "number" ? { contextWindow: spec.contextWindow } : {}),
-      ...(spec.isFree ? { isFree: true } : {}),
       ...(spec.isLegacy ? { isLegacy: true } : {}),
       ...(typeof spec.priority === "number" ? { priority: spec.priority } : {}),
       ...(spec.effortLocked ? { effortLocked: true } : {}),
@@ -429,93 +356,6 @@ export function mergeModels(
   }
 
   return out;
-}
-
-const TRUSTED_CAPABILITY_PROVIDERS = new Set([
-  "openai-codex",
-  "openai",
-  "anthropic",
-  "google-antigravity",
-  "google",
-  "google-vertex",
-  "deepseek",
-  "moonshot",
-  "zai",
-  "alibaba-coding-plan",
-  "minimax",
-  "minimax-cn",
-  "xai",
-]);
-
-export function upsertCapability(
-  index: CapabilityIndex,
-  provider: string,
-  modelId: string,
-  meta: ModelCapabilityMeta,
-): void {
-  const bare = modelId.trim().toLowerCase();
-  const canonical = canonicalModelKey(modelId);
-  const provKey = `${provider}::${bare}`;
-  const provCanonKey = `${provider}::${canonical}`;
-
-  const mergeMeta = (prev: ModelCapabilityMeta | undefined, next: ModelCapabilityMeta): ModelCapabilityMeta => {
-    if (!prev) return next;
-    return {
-      intelligence: prev.intelligence ?? next.intelligence,
-      cost: prev.cost ?? next.cost,
-      contextWindow: prev.contextWindow ?? next.contextWindow,
-      isFree: prev.isFree ?? next.isFree,
-      isLegacy: prev.isLegacy ?? next.isLegacy,
-      priority: prev.priority ?? next.priority,
-      reasoning: prev.reasoning ?? next.reasoning,
-      supportedEfforts: prev.supportedEfforts ?? next.supportedEfforts,
-      defaultEffort: prev.defaultEffort ?? next.defaultEffort,
-    };
-  };
-
-  index.byProviderAndId.set(provKey, mergeMeta(index.byProviderAndId.get(provKey), meta));
-  index.byProviderAndId.set(provCanonKey, mergeMeta(index.byProviderAndId.get(provCanonKey), meta));
-
-  // Cross-provider canonical index stores intrinsic intelligence, contextWindow, isLegacy,
-  // and trusted-provider reasoning effort capabilities so Custom ACP models sharing a canonical ID can inherit them.
-  const isTrusted = TRUSTED_CAPABILITY_PROVIDERS.has(provider);
-  const prevCanon = index.byCanonicalId.get(canonical);
-  const canonMeta: ModelCapabilityMeta = {
-    ...(meta.intelligence !== undefined ? { intelligence: meta.intelligence } : {}),
-    ...(meta.contextWindow !== undefined ? { contextWindow: meta.contextWindow } : {}),
-    ...(meta.isLegacy ? { isLegacy: true } : {}),
-    ...(isTrusted && meta.supportedEfforts !== undefined ? { supportedEfforts: meta.supportedEfforts } : {}),
-    ...(isTrusted && meta.defaultEffort ? { defaultEffort: meta.defaultEffort } : {}),
-  };
-  if (
-    canonMeta.intelligence === undefined &&
-    canonMeta.contextWindow === undefined &&
-    !canonMeta.isLegacy &&
-    canonMeta.supportedEfforts === undefined
-  ) {
-    return;
-  }
-
-  if (!prevCanon) {
-    index.byCanonicalId.set(canonical, canonMeta);
-  } else if (isTrusted) {
-    index.byCanonicalId.set(canonical, {
-      ...prevCanon,
-      ...(canonMeta.intelligence !== undefined ? { intelligence: canonMeta.intelligence } : {}),
-      ...(canonMeta.contextWindow !== undefined ? { contextWindow: canonMeta.contextWindow } : {}),
-      ...(canonMeta.isLegacy ? { isLegacy: true } : {}),
-      ...(canonMeta.supportedEfforts !== undefined ? { supportedEfforts: canonMeta.supportedEfforts } : {}),
-      ...(canonMeta.defaultEffort ? { defaultEffort: canonMeta.defaultEffort } : {}),
-    });
-  } else {
-    index.byCanonicalId.set(canonical, {
-      intelligence: prevCanon.intelligence ?? canonMeta.intelligence,
-      contextWindow: prevCanon.contextWindow ?? canonMeta.contextWindow,
-      isLegacy: prevCanon.isLegacy ?? canonMeta.isLegacy,
-      ...(prevCanon.supportedEfforts !== undefined ? { supportedEfforts: prevCanon.supportedEfforts } : {}),
-      ...(prevCanon.defaultEffort ? { defaultEffort: prevCanon.defaultEffort } : {}),
-    });
-  }
 }
 
 /**
@@ -604,12 +444,14 @@ export function normalizeAgyModels(specs: RawModelSpec[]): RawModelSpec[] {
 
 export function enrichCodexIndex(index: CapabilityIndex, codexModels: RawModelSpec[]): void {
   for (const m of codexModels) {
-    upsertCapability(index, "openai-codex", m.id, {
+    const meta: ModelCapabilityMeta = {
       ...(m.priority !== undefined ? { priority: m.priority } : {}),
       ...(m.contextWindow !== undefined ? { contextWindow: m.contextWindow } : {}),
       ...(m.isLegacy ? { isLegacy: true } : {}),
       ...(m.supportedEfforts ? { supportedEfforts: m.supportedEfforts } : {}),
       ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
-    });
+    };
+    index.set(m.id.trim().toLowerCase(), meta);
+    index.set(canonicalModelKey(m.id), meta);
   }
 }

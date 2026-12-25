@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -26,8 +26,7 @@ import {
 } from "../../../core/types.ts";
 import { api, stagedAttachmentUrl, taskAttachmentUrl, type LiveRunInfo, type ScratchFileEntry } from "../../api.ts";
 import { useChatScroll } from "../../hooks/useChatScroll.ts";
-import { useSmoothedStreamText } from "../../hooks/useSmoothedStreamText.ts";
-import { isFailedCheckResult } from "../../lib/checkFixPrompt.ts";
+import { isFailedCheckResult } from "../../../core/check_fix_prompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import {
@@ -417,14 +416,13 @@ function AssistantMessageItem({
     }
     return trailingLiveText;
   }, [msg, stepsExpanded, traceEvents, effectiveDelta, trailingLiveText]);
-  const smoothedLiveReplyText = useSmoothedStreamText(liveReplyText, streaming && !msg);
   const contentText = useMemo(() => {
-    if (!msg) return smoothedLiveReplyText;
+    if (!msg) return liveReplyText;
     if (stepsExpanded && renderedProseTexts.length > 0) {
       return stripRenderedProsePrefix(msg.text, renderedProseTexts);
     }
     return msg.text;
-  }, [msg, smoothedLiveReplyText, stepsExpanded, renderedProseTexts]);
+  }, [msg, liveReplyText, stepsExpanded, renderedProseTexts]);
 
   const liveActivityLabel = useMemo(() => {
     if (!streaming) return "";
@@ -521,6 +519,7 @@ function AssistantMessageItem({
               setStepsExpanded(next);
             }}
             externalEvents={traceEvents}
+            externalTimelineNodes={timelineNodes}
             externalLoading={traceLoading}
             externalTrackedStepCount={trackedStepCount}
           />
@@ -741,8 +740,6 @@ function pipelinePhaseLabel(phase: PipelinePhaseInfo): string {
       return "收尾中…";
     case "checks":
       return phase.checkName ? `Checks · ${phase.checkName}` : "Checks…";
-    case "heal_prepare":
-      return "准备修复…";
   }
 }
 
@@ -802,6 +799,93 @@ export function mergeFeedItems(input: {
   }
 
   return items;
+}
+
+function UserMessageBubbleBody({
+  text,
+  pasteBlocks,
+  slashCommand,
+  skillName,
+  mode,
+  mentions,
+  attachments,
+  urlFor,
+  highlighted = false,
+  footer,
+}: {
+  text?: string;
+  pasteBlocks?: TaskMessage["pasteBlocks"];
+  slashCommand?: TaskMessage["slashCommand"];
+  skillName?: string;
+  mode?: TaskMessage["mode"];
+  mentions?: TaskMessage["mentions"];
+  attachments?: TaskMessage["attachments"];
+  urlFor: (id: string) => string;
+  highlighted?: boolean;
+  footer: ReactNode;
+}) {
+  const imageAttachments = (attachments ?? []).filter((a) => a.mimeType.startsWith("image/"));
+  const fileAttachments = (attachments ?? []).filter((a) => !a.mimeType.startsWith("image/"));
+  const hasBadges = Boolean(slashCommand || skillName || mode === "plan");
+  const hasMentions = Boolean(mentions && mentions.length > 0);
+  const hasBubbleContent = Boolean(hasBadges || text || hasMentions || fileAttachments.length > 0);
+  return (
+    <div className="flex max-w-[85%] flex-col items-end gap-2">
+      {imageAttachments.length > 0 && (
+        <div className={cn(!hasBubbleContent && highlighted && "turn-jump-target rounded-xl")}>
+          <AttachmentPreview attachments={imageAttachments} urlFor={urlFor} align="end" />
+        </div>
+      )}
+      {hasBubbleContent && (
+        <div
+          className={cn(
+            "rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground",
+            highlighted && "turn-jump-target",
+          )}
+        >
+          {hasBadges && (
+            <div className="mb-2 flex flex-wrap items-center gap-2">
+              {slashCommand && (
+                <Badge size="sm" variant="secondary">
+                  /{slashCommand}
+                </Badge>
+              )}
+              {skillName && (
+                <Badge size="sm" variant="info">
+                  skill:{skillName}
+                </Badge>
+              )}
+              {mode === "plan" && !slashCommand && (
+                <Badge size="sm" variant="secondary">
+                  Plan
+                </Badge>
+              )}
+            </div>
+          )}
+          {text && <UserMessageContent text={text} pasteBlocks={pasteBlocks} />}
+          {(hasMentions || fileAttachments.length > 0) && (
+            <div className={cn("flex flex-col gap-2", (text || hasBadges) && "mt-2")}>
+              {hasMentions && (
+                <div className="flex flex-wrap gap-2">
+                  {mentions!.map((m) => (
+                    <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="outline" size="sm" className="font-mono">
+                      <FileCode2 aria-hidden="true" className="size-3" />
+                      <span>
+                        {m.path}
+                        {m.startLine ? `:${m.startLine}` : ""}
+                      </span>
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {fileAttachments.length > 0 && <AttachmentPreview attachments={fileAttachments} urlFor={urlFor} />}
+            </div>
+          )}
+        </div>
+      )}
+      {footer}
+    </div>
+  );
 }
 
 export function MessageFeed({
@@ -1198,11 +1282,6 @@ export function MessageFeed({
 
           if (item.kind === "optimistic") {
             const opt = item.msg;
-            const imageAttachments = (opt.attachments ?? []).filter((a) => a.mimeType.startsWith("image/"));
-            const fileAttachments = (opt.attachments ?? []).filter((a) => !a.mimeType.startsWith("image/"));
-            const hasBadges = Boolean(opt.slashCommand || opt.skillName || opt.mode === "plan");
-            const hasMentions = Boolean(opt.mentions && opt.mentions.length > 0);
-            const hasBubbleContent = Boolean(hasBadges || opt.text || hasMentions || fileAttachments.length > 0);
             return (
               <div key={opt.tempId} className="flex flex-col gap-4">
                 <div
@@ -1214,63 +1293,17 @@ export function MessageFeed({
                   data-testid={`msg-user-optimistic-${opt.tempId}`}
                   data-optimistic="true"
                 >
-                  <div className="flex max-w-[85%] flex-col items-end gap-2">
-                    {imageAttachments.length > 0 && (
-                      <AttachmentPreview
-                        attachments={imageAttachments}
-                        urlFor={(id) => stagedAttachmentUrl(id, projectId)}
-                        align="end"
-                      />
-                    )}
-                    {hasBubbleContent && (
-                      <div className="rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground">
-                        {hasBadges && (
-                          <div className="mb-2 flex flex-wrap items-center gap-2">
-                            {opt.slashCommand && (
-                              <Badge size="sm" variant="secondary">
-                                /{opt.slashCommand}
-                              </Badge>
-                            )}
-                            {opt.skillName && (
-                              <Badge size="sm" variant="info">
-                                skill:{opt.skillName}
-                              </Badge>
-                            )}
-                            {opt.mode === "plan" && !opt.slashCommand && (
-                              <Badge size="sm" variant="secondary">
-                                Plan
-                              </Badge>
-                            )}
-                          </div>
-                        )}
-                        {opt.text && <UserMessageContent text={opt.text} pasteBlocks={opt.pasteBlocks} />}
-                        {(hasMentions || fileAttachments.length > 0) && (
-                          <div className={cn("flex flex-col gap-2", (opt.text || hasBadges) && "mt-2")}>
-                            {hasMentions && (
-                              <div className="flex flex-wrap gap-2">
-                                {opt.mentions!.map((m) => (
-                                  <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="outline" size="sm" className="font-mono">
-                                    <FileCode2 aria-hidden="true" className="size-3" />
-                                    <span>
-                                      {m.path}
-                                      {m.startLine ? `:${m.startLine}` : ""}
-                                    </span>
-                                  </Badge>
-                                ))}
-                              </div>
-                            )}
-                            {fileAttachments.length > 0 && (
-                              <AttachmentPreview
-                                attachments={fileAttachments}
-                                urlFor={(id) => stagedAttachmentUrl(id, projectId)}
-                              />
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    <div className="min-h-6" aria-hidden="true" />
-                  </div>
+                  <UserMessageBubbleBody
+                    text={opt.text}
+                    pasteBlocks={opt.pasteBlocks}
+                    slashCommand={opt.slashCommand}
+                    skillName={opt.skillName}
+                    mode={opt.mode}
+                    mentions={opt.mentions}
+                    attachments={opt.attachments}
+                    urlFor={(id) => stagedAttachmentUrl(id, projectId)}
+                    footer={<div className="min-h-6" aria-hidden="true" />}
+                  />
                 </div>
                 {opt.creatingTask && (
                   <div data-testid="optimistic-task-creating" className="min-w-0 py-1">
@@ -1287,11 +1320,6 @@ export function MessageFeed({
 
           const { msg, msgIndex } = item;
           if (msg.role === "user") {
-            const imageAttachments = (msg.attachments ?? []).filter((a) => a.mimeType.startsWith("image/"));
-            const fileAttachments = (msg.attachments ?? []).filter((a) => !a.mimeType.startsWith("image/"));
-            const hasBadges = Boolean(msg.slashCommand || msg.skillName || msg.mode === "plan");
-            const hasMentions = Boolean(msg.mentions && msg.mentions.length > 0);
-            const hasBubbleContent = Boolean(hasBadges || msg.text || hasMentions || fileAttachments.length > 0);
             const isHighlighted = highlightedTurn?.id === msg.id;
             return (
               <div
@@ -1304,96 +1332,46 @@ export function MessageFeed({
                 data-testid={`msg-user-${msg.id}`}
                 data-turn-highlighted={isHighlighted ? "true" : undefined}
               >
-                <div className="flex max-w-[85%] flex-col items-end gap-2">
-                  {imageAttachments.length > 0 && (
-                    <div className={cn(!hasBubbleContent && isHighlighted && "turn-jump-target rounded-xl")}>
-                      <AttachmentPreview
-                        attachments={imageAttachments}
-                        urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
-                        align="end"
-                      />
-                    </div>
-                  )}
-                  {hasBubbleContent && (
+                <UserMessageBubbleBody
+                  text={msg.text}
+                  pasteBlocks={msg.pasteBlocks}
+                  slashCommand={msg.slashCommand}
+                  skillName={msg.skillName}
+                  mode={msg.mode}
+                  mentions={msg.mentions}
+                  attachments={msg.attachments}
+                  urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
+                  highlighted={isHighlighted}
+                  footer={
                     <div
-                      className={cn(
-                        "rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground",
-                        isHighlighted && "turn-jump-target",
-                      )}
+                      data-testid={`msg-actions-${msg.id}`}
+                      className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-80"
                     >
-                      {hasBadges && (
-                        <div className="mb-2 flex flex-wrap items-center gap-2">
-                          {msg.slashCommand && (
-                            <Badge size="sm" variant="secondary">
-                              /{msg.slashCommand}
-                            </Badge>
-                          )}
-                          {msg.skillName && (
-                            <Badge size="sm" variant="info">
-                              skill:{msg.skillName}
-                            </Badge>
-                          )}
-                          {msg.mode === "plan" && !msg.slashCommand && (
-                            <Badge size="sm" variant="secondary">
-                              Plan
-                            </Badge>
-                          )}
-                        </div>
+                      {msg.text && (
+                        <CopyMessageButton
+                          text={msg.text}
+                          testId={`msg-copy-${msg.id}`}
+                          label="复制消息"
+                        />
                       )}
-                      {msg.text && <UserMessageContent text={msg.text} pasteBlocks={msg.pasteBlocks} />}
-                      {(hasMentions || fileAttachments.length > 0) && (
-                        <div className={cn("flex flex-col gap-2", (msg.text || hasBadges) && "mt-2")}>
-                          {hasMentions && (
-                            <div className="flex flex-wrap gap-2">
-                              {msg.mentions!.map((m) => (
-                                <Badge key={`${m.path}:${m.startLine ?? ""}`} variant="outline" size="sm" className="font-mono">
-                                  <FileCode2 aria-hidden="true" className="size-3" />
-                                  <span>
-                                    {m.path}
-                                    {m.startLine ? `:${m.startLine}` : ""}
-                                  </span>
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
-                          {fileAttachments.length > 0 && (
-                            <AttachmentPreview
-                              attachments={fileAttachments}
-                              urlFor={(id) => taskAttachmentUrl(taskId, id, projectId)}
-                            />
-                          )}
-                        </div>
+                      {!taskClosed && onRequestRewind && (
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          disabled={isBusy}
+                          data-testid={`msg-rewind-${msg.id}`}
+                          title={isBusy ? "运行中请先停止后再回退" : "回退到此消息节点"}
+                          aria-label="回退到此消息节点"
+                          onClick={() => onRequestRewind(msg)}
+                          className="size-6 text-muted-foreground hover:text-foreground"
+                        >
+                          <Undo2 aria-hidden="true" className="size-3.5" />
+                        </Button>
                       )}
                     </div>
-                  )}
-                  <div
-                    data-testid={`msg-actions-${msg.id}`}
-                    className="flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-80"
-                  >
-                    {msg.text && (
-                      <CopyMessageButton
-                        text={msg.text}
-                        testId={`msg-copy-${msg.id}`}
-                        label="复制消息"
-                      />
-                    )}
-                    {!taskClosed && onRequestRewind && (
-                      <Button
-                        type="button"
-                        size="icon-xs"
-                        variant="ghost"
-                        disabled={isBusy}
-                        data-testid={`msg-rewind-${msg.id}`}
-                        title={isBusy ? "运行中请先停止后再回退" : "回退到此消息节点"}
-                        aria-label="回退到此消息节点"
-                        onClick={() => onRequestRewind(msg)}
-                        className="size-6 text-muted-foreground hover:text-foreground"
-                      >
-                        <Undo2 aria-hidden="true" className="size-3.5" />
-                      </Button>
-                    )}
-                  </div>
-                </div>
+                  }
+                />
               </div>
             );
           }

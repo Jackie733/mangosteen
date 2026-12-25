@@ -5,6 +5,30 @@ import { canonicalRoot } from "../fs.ts";
 export const GIT_TIMEOUT_MS = 10_000;
 export const EXCLUDE_PATHSPECS = [":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
 
+/** Shared predicate for paths excluded from Mangosteen snapshots, checkpoints, and tree hashes. */
+export function isExcludedGitPath(
+  relPath: string,
+  extraPrefixes?: readonly string[],
+): boolean {
+  if (!relPath || relPath.endsWith("/")) return true;
+  if (
+    relPath === "node_modules" ||
+    relPath.startsWith("node_modules/") ||
+    relPath === ".mangosteen" ||
+    relPath.startsWith(".mangosteen/") ||
+    relPath === ".omp/mangosteen" ||
+    relPath.startsWith(".omp/mangosteen/")
+  ) {
+    return true;
+  }
+  if (extraPrefixes) {
+    for (const prefix of extraPrefixes) {
+      if (relPath === prefix || relPath.startsWith(`${prefix}/`)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Resolves commit environment variables, preserving the repository's configured `user.name` / `user.email`
  * and only injecting `Mangosteen <mangosteen@local>` as fallback when Git identity is unset.
@@ -76,13 +100,18 @@ export function execGit(
           ...(env ? { env } : {}),
         },
         (error, stdout, stderr) => {
-          if (error && typeof (error as NodeJS.ErrnoException).code === "string") {
-            reject(error);
-            return;
+          if (error) {
+            const errObj = error as NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+            // Reject spawn/OS errors, timeouts, signal-terminated processes, and any non-numeric exit failure
+            // so killed Git operations (e.g. a 60s timed-out merge) can never resolve as exit code 0.
+            if (typeof errObj.code !== "number" || errObj.killed || errObj.signal) {
+              reject(error);
+              return;
+            }
           }
           const exitCode =
             error && typeof (error as { code?: unknown }).code === "number"
-              ? ((error as { code: number }).code ?? 1)
+              ? (error as { code: number }).code
               : 0;
           resolve({
             code: exitCode,

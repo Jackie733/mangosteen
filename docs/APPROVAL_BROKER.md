@@ -1,17 +1,16 @@
 # 执行权限与沙箱（本地高信任控制面）
 
-Mangosteen 默认定位为**个人/可信内网本地开发机控制面**：
+Mangosteen 定位为**个人 / 可信内网本地开发机控制面**，不通过脆弱的宿主 OS 沙箱黑魔法（`bwrap` / `sandbox-exec` / `systemd-run`）阉割开发者本机环境，而是充分释放 Agent CLI 与大模型的原生协议能力：
 
-- **默认（本地高信任模式）**：普通对话（`Auto`）、Checks、沙箱预览和内置终端**不套外层 OS 沙箱（`bwrap` / `sandbox-exec`）**，保留完整宿主工具链与环境变量（仅黑名单剥离 Mangosteen Hub 自身内部控制密钥）。Worktree 提供 Git 分支与工作目录隔离，不限制本地工具链缓存、私有包认证、认证代理或 MCP 生态。
-- **Plan 模式**：业务源码与 Git 元数据只读。Codex 在同线程内通过 per-turn 原生 `readOnly` 沙箱执行（支持与 `Auto` 热切不重启进程）；ACP / AGY 切换至原生 `plan` 模式并通过 `approval_policy` 拒绝源码写入，同时以轻量只读命令前缀白名单作为默认本地高信任模式下的软约束（如需内核级强制只读隔离，请开启 `MANGOSTEEN_UNTRUSTED_SANDBOX=1`）。Plan 轮产出的结构化 Markdown 方案由 Hub 自动落盘至任务目录 `plan.md`。
-- **代码审查（`/review`）**：Codex 使用原生 `readOnly`（无网）沙箱；ACP / AGY 使用只读模式与轻量只读命令前缀白名单软约束（强隔离请开启 `MANGOSTEEN_UNTRUSTED_SANDBOX=1`）。
-- **可选不可信强隔离模式（`MANGOSTEEN_UNTRUSTED_SANDBOX=1`）**：仅当部署于共享宿主机或处理外部不可信仓库时显式开启，重新启用外层 `bwrap`/`sandbox-exec`、严格环境变量白名单、`systemd-run` 资源限额与 `git push` 审批拦截。
+- **默认（本地高信任模式）**：普通对话（`Auto`）、Checks、沙箱预览与内置终端保留完整宿主工具链、认证代理与 MCP 生态；`env_sanitizer.ts` 仅通过最小黑名单剥离 Mangosteen Hub 自身内部控制密钥并补充回环 `NO_PROXY`。Worktree 提供 Git 分支与工作目录隔离。
+- **Plan 模式**：业务源码与 Git 元数据保持只读。Codex 在同线程内通过原生 `collaborationMode: "plan"` + per-turn `readOnly` 沙箱执行（支持与 `Auto` 热切不重启进程），并经由原生 `developerInstructions` 传递角色指令；ACP / AGY 切换至原生 `plan` 模式并通过 `_meta.antigravity.systemPrompt.append` 注入角色指令，同时以引号感知的 `approval_policy` 只读命令策略阻止源码与文件系统写入。Plan 轮产出的结构化 Markdown 方案由 Hub 自动落盘至任务目录 `plan.md`。
+- **代码审查（`/review`）与交付总结**：Codex 使用原生 `readOnly` 沙箱；ACP / AGY 使用只读模式与引号感知只读命令策略，允许安全执行 `rg` / `git diff` / 测试与类型检查命令，同时拒绝重定向写盘、配置注入与破坏性命令。
 
-| 操作 | 默认本地高信任模式 | `MANGOSTEEN_UNTRUSTED_SANDBOX=1` |
-|---|---|---|
-| 普通对话（`Auto`） | Full Access；不套外层 OS 沙箱；最小黑名单环境变量 | 外层写限定 OS 沙箱 + 严格环境变量白名单 |
-| `Plan` | Codex 原生 per-turn `readOnly` / ACP 原生 `plan` 模式；Hub 自动持久化 `plan.md` | 叠加外层只读 OS 沙箱（锁死 `task.json`） |
-| `/review` / 交付总结 | Codex 原生 `readOnly` / ACP 只读模式与只读命令白名单 | 非原生沙箱叠加外层只读 OS 沙箱 |
-| Checks / Preview | 宿主 `bash -lc` 直接执行，保留本地工具链与缓存 | 叠加外层写限定 OS 沙箱 + 资源限额 |
+| 操作 | 本地高信任控制面行为 |
+|---|---|
+| 普通对话（`Auto`） | Full Access；保留宿主工具链与生态；最小黑名单环境变量 |
+| `Plan` | Codex 原生 `collaborationMode: "plan"` + per-turn `readOnly` / ACP 原生 `plan` 模式 + 引号感知只读审批策略；Hub 自动持久化 `plan.md` |
+| `/review` / 交付总结 | Codex 原生 `readOnly` / ACP 只读模式与引号感知只读命令策略 |
+| Checks / Preview | 宿主 `bash -lc` 直接执行；Preview 严格校验目标端口归属当前任务进程组（`-pgid`）且仅在 `running` 态放通，防止本地 SSRF |
 
-> 安全提示：在默认本地高信任模式下，本机进程共享同一操作系统用户权限（`~/.mangosteen-hub/` 下凭证文件采用 `0600` 权限且不经环境变量注入子进程）。若开启局域网访问或经飞书远程审查外部不可信仓库，请评估宿主机信任边界或启用 `MANGOSTEEN_UNTRUSTED_SANDBOX=1` / 容器隔离。
+> 安全边界提示：Mangosteen 面向单用户或可信团队开发机，本机进程共享同一操作系统用户权限（`~/.mangosteen-hub/` 下凭证文件采用 `0600` 权限且不经环境变量注入子进程）。如需在多租户共享宿主机上运行或自动审查外部不可信仓库，请在容器或独立 VM 内运行 Mangosteen。

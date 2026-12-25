@@ -10,8 +10,16 @@ import { atomicWriteFile, atomicWriteJson } from "../core/fs.ts";
 import { readNodeClientConfig } from "../hub/nodes/node_registry.ts";
 import { resolveHubDir } from "../hub/registry.ts";
 import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
+import {
+  collectProxyEnv,
+  escapeSystemdValue,
+  escapeXml,
+  validateProxyEnvRecord,
+  validateServiceText,
+  type ServiceManagerKind as Manager,
+} from "./user_service_core.ts";
 
-type Manager = "launchd" | "systemd";
+export { escapeSystemdValue };
 export type NodeServiceAction = "install" | "start" | "stop" | "restart" | "status" | "uninstall";
 
 export interface NodeServiceInstallation {
@@ -71,68 +79,15 @@ const NOT_INSTALLED: NodeServiceStatus = {
   nodeId: null,
 };
 
-// Managed services do not inherit the installing shell's environment. Persist only the standard
-// proxy variables (both casings are used by different agent CLIs) so model traffic on remote
-// nodes can reach the network through the user's system proxy.
-const PROXY_ENV_KEYS = [
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "ALL_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-  "no_proxy",
-] as const;
-
 function fail(message: string): never {
   throw new MangosteenError("execution_failed", message);
 }
 
-function validateText(value: string): string {
-  if (/[\0\r\n]/.test(value)) {
-    throw new MangosteenError("invalid_input", "服务配置包含不允许的控制字符或换行符");
-  }
-  return value;
-}
+const validateText = (value: string): string =>
+  validateServiceText(value, "服务配置包含不允许的控制字符或换行符");
 
-function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> | undefined {
-  const proxyEnv: Record<string, string> = {};
-  for (const key of PROXY_ENV_KEYS) {
-    const value = env[key];
-    if (typeof value === "string" && value) proxyEnv[key] = validateText(value);
-  }
-  return Object.keys(proxyEnv).length > 0 ? proxyEnv : undefined;
-}
-
-function validateProxyEnv(proxyEnv: unknown): void {
-  if (!proxyEnv || typeof proxyEnv !== "object" || Array.isArray(proxyEnv)) {
-    fail("节点服务安装记录字段无效: proxyEnv");
-  }
-  for (const [key, value] of Object.entries(proxyEnv)) {
-    if (!(PROXY_ENV_KEYS as readonly string[]).includes(key)) {
-      fail(`节点服务安装记录字段无效: proxyEnv.${key}`);
-    }
-    if (typeof value !== "string" || !value) {
-      fail(`节点服务安装记录字段无效: proxyEnv.${key}`);
-    }
-    validateText(value);
-  }
-}
-
-function escapeXml(value: string): string {
-  return validateText(value).replace(
-    /[&<>"']/g,
-    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]!,
-  );
-}
-
-// ExecStart is parsed by systemd, not a shell. Escape both specifiers (%) and variable expansion ($).
-export function escapeSystemdValue(value: string, executableArgument = false): string {
-  let escaped = validateText(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
-  if (executableArgument) escaped = escaped.replace(/\$/g, "$$$$");
-  return `"${escaped}"`;
-}
+const validateProxyEnv = (proxyEnv: unknown): void =>
+  validateProxyEnvRecord(proxyEnv, "节点服务安装记录字段无效");
 
 export function nodeCommandTimeoutMs(cmd: string): number | undefined {
   // Only bound auxiliary loginctl probes/enable calls. Lifecycle systemctl/launchctl operations

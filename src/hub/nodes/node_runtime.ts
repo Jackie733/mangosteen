@@ -5,9 +5,9 @@ import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type { GiteeApiDeps } from "../../core/gitee.ts";
 import type { GitHubCommandDeps } from "../../core/github.ts";
-import { MANGOSTEEN_DIR } from "../../core/types.ts";
 import { HubExecutor } from "../executor.ts";
 import { PreviewManager } from "../preview.ts";
+import { createProjectWatchers } from "../project_watchers.ts";
 import { PrWatcher } from "../pr_watcher.ts";
 import { findHubProjectIdByRoot, readHubConfig } from "../registry.ts";
 import { summarizeTelemetry } from "../telemetry.ts";
@@ -59,9 +59,6 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     const roots = readHubConfig().projects.map((p) => p.root);
     return Array.from(new Set(roots));
   };
-
-  const watchers = new Map<string, fs.FSWatcher>();
-  const watchDebounces = new Map<string, ReturnType<typeof setTimeout>>();
 
   let tunnelClient: NodeTunnelClient | null = null;
 
@@ -146,48 +143,9 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     broadcastUi(ev);
   });
 
-  const ensureWatcherFor = (projectRoot: string) => {
-    if (watchers.has(projectRoot)) return;
-    const mgsDir = path.join(projectRoot, MANGOSTEEN_DIR);
-    if (!fs.existsSync(mgsDir)) return;
-    try {
-      const w = fs.watch(mgsDir, { recursive: true }, (_eventType, filename) => {
-        if (
-          typeof filename === "string" &&
-          (filename.includes(".tmp-") || filename === ".lock" || filename.endsWith("/.lock") || filename.endsWith("\\.lock"))
-        ) {
-          return;
-        }
-        const prevTimer = watchDebounces.get(projectRoot);
-        if (prevTimer) clearTimeout(prevTimer);
-        watchDebounces.set(
-          projectRoot,
-          setTimeout(() => {
-            watchDebounces.delete(projectRoot);
-            broadcastUi({ type: "project.updated", reason: "fs", root: projectRoot, at: Date.now() });
-          }, 80),
-        );
-      });
-      watchers.set(projectRoot, w);
-    } catch {
-      // Non-fatal on unsupported filesystems.
-    }
-  };
-
-  const closeWatcherFor = (projectRoot: string) => {
-    const prevTimer = watchDebounces.get(projectRoot);
-    if (prevTimer) clearTimeout(prevTimer);
-    watchDebounces.delete(projectRoot);
-    const watcher = watchers.get(projectRoot);
-    if (watcher) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore.
-      }
-      watchers.delete(projectRoot);
-    }
-  };
+  const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
+    broadcastUi(ev);
+  });
 
   for (const root of getManagedRoots()) {
     ensureWatcherFor(root);
@@ -513,6 +471,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       broadcastUi({ type: "task.updated", root, taskId });
     },
     onWorktreeCleaned: (root, taskId) => {
+      executor.evictTaskWorkers(root, taskId, "pr_cleanup");
       previewManager.stopPreview(root, taskId, "cleanup");
       terminalManager.closeByTask(root, taskId);
     },
@@ -554,15 +513,12 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       shutdownPromise ??= executor.shutdownAll();
       previewManager.stopAll();
       terminalManager.closeAll();
-      for (const timer of watchDebounces.values()) clearTimeout(timer);
-      watchDebounces.clear();
+      closeAllWatchers();
       if (streamFlushTimer) {
         clearTimeout(streamFlushTimer);
         streamFlushTimer = null;
       }
       pendingStreamEvents.clear();
-      for (const w of watchers.values()) w.close();
-      watchers.clear();
     },
     waitForShutdown() {
       return shutdownPromise ?? Promise.resolve();

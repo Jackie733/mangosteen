@@ -8,7 +8,7 @@ import { Alert, AlertDescription } from "./components/ui/alert.tsx";
 import { Button } from "./components/ui/button.tsx";
 import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "./components/ui/card.tsx";
 import { Input } from "./components/ui/input.tsx";
-import { AnchoredToastProvider, ToastProvider } from "./components/ui/toast.tsx";
+import { ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { GlobalSearchDialog, isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
@@ -367,9 +367,7 @@ function App() {
       <QueryClientProvider client={queryClient}>
         <TooltipProvider delay={300}>
           <ToastProvider position="bottom-right">
-            <AnchoredToastProvider>
-              <MangosteenShell />
-            </AnchoredToastProvider>
+            <MangosteenShell />
           </ToastProvider>
         </TooltipProvider>
       </QueryClientProvider>

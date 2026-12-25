@@ -10,7 +10,7 @@ const PERSISTED_CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const PERSISTED_LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 const FORBIDDEN_FIELD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const VALID_FIELD_KINDS = new Set(["single_select", "multi_select", "text", "number", "boolean"]);
-const UTF8_ENCODER = new TextEncoder();
+import { truncateUtf8 } from "./validate/primitives.ts";
 
 export const MAX_PERSISTED_QUESTIONS = 24;
 export const MAX_PERSISTED_QUESTION_OPTIONS = 64;
@@ -36,25 +36,12 @@ export function findPendingAsyncQuestionMessage<
   return null;
 }
 
-function truncateUtf8ByCodePoints(input: string, maxBytes: number): string {
-  if (UTF8_ENCODER.encode(input).length <= maxBytes) return input;
-  let used = 0;
-  let out = "";
-  for (const ch of input) {
-    const bytes = UTF8_ENCODER.encode(ch).length;
-    if (used + bytes > maxBytes) break;
-    out += ch;
-    used += bytes;
-  }
-  return out;
-}
-
 function sanitizePersistedText(raw: unknown, maxBytes: number, allowEmpty = false): string | undefined {
   if (typeof raw !== "string") return undefined;
   const stripped = raw
     .replace(PERSISTED_CONTROL_CHARS_RE, "")
     .replace(PERSISTED_LONE_SURROGATE_RE, "");
-  const bounded = truncateUtf8ByCodePoints(stripped, maxBytes);
+  const bounded = truncateUtf8(stripped, maxBytes).text;
   if (!allowEmpty && bounded.trim().length === 0) return undefined;
   return bounded;
 }
@@ -89,10 +76,10 @@ export function normalizePersistedQuestions(
     if (FORBIDDEN_FIELD_KEYS.has(key)) key = `q_${i + 1}`;
     if (usedKeys.has(key)) {
       let suffix = 2;
-      let candidate = `${truncateUtf8ByCodePoints(key, 116)}_${suffix}`;
+      let candidate = `${truncateUtf8(key, 116).text}_${suffix}`;
       while (usedKeys.has(candidate)) {
         suffix += 1;
-        candidate = `${truncateUtf8ByCodePoints(key, 116)}_${suffix}`;
+        candidate = `${truncateUtf8(key, 116).text}_${suffix}`;
       }
       key = candidate;
     }
@@ -182,7 +169,7 @@ export function normalizePersistedQuestions(
       ...(typeof raw.integer === "boolean" ? { integer: raw.integer } : {}),
     };
 
-    const candidateBytes = UTF8_ENCODER.encode(JSON.stringify(candidate)).length + 1;
+    const candidateBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8") + 1;
     if (totalBytes + candidateBytes > MAX_PERSISTED_QUESTIONS_BYTES) {
       break;
     }

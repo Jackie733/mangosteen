@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { isGeneratedReviewFixPrompt, REVIEW_FIX_GUIDANCE } from "../../src/core/review_fix_prompt.ts";
 import type { ReviewFinding } from "../../src/core/types.ts";
-import { formatReviewFixPrompt } from "../../src/web/lib/reviewFixPrompt.ts";
+import { formatReviewFixPrompt } from "../../src/core/review_fix_prompt.ts";
 
 describe("formatReviewFixPrompt", () => {
   test("returns empty string for empty findings", () => {

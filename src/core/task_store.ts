@@ -84,11 +84,6 @@ export function taskAttachmentsDirPath(root: string, taskId: string): string {
   return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "attachments");
 }
 
-export function taskSnapshotsDir(root: string, taskId: string): string {
-  assertTaskId(taskId);
-  return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "snapshots");
-}
-
 export function taskRewindBackupsDir(root: string, taskId: string): string {
   assertTaskId(taskId);
   return resolveSafePath(canonicalRoot(root), MANGOSTEEN_DIR, "tasks", taskId, "rewind-backups");
@@ -302,7 +297,7 @@ export function rebuildTaskIndex(root: string, existingDiffStats?: Map<string, T
   entries.sort(compareTaskIndexEntries);
   const indexFile: TaskIndexFile = { schemaVersion: SCHEMA_VERSION, tasks: entries };
   if (fs.existsSync(mangosteenDir(root))) {
-    atomicWriteJson(tasksIndexPath(root), indexFile);
+    atomicWriteJson(tasksIndexPath(root), indexFile, { durable: false });
   }
   return indexFile;
 }
@@ -349,7 +344,12 @@ function taskIndexEntryEquals(a: TaskIndexEntry, b: TaskIndexEntry): boolean {
   );
 }
 
-function upsertIndexEntryUnlocked(root: string, state: TaskState, diffStats?: TaskDiffStats): void {
+function upsertIndexEntryUnlocked(
+  root: string,
+  state: TaskState,
+  diffStats?: TaskDiffStats,
+  durable = false,
+): void {
   const current = readTaskIndex(root);
   const prev = current.tasks.find((item) => item.id === state.id);
   const nextEntry = toTaskIndexEntry(root, state, diffStats ?? prev?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 });
@@ -359,13 +359,13 @@ function upsertIndexEntryUnlocked(root: string, state: TaskState, diffStats?: Ta
   const nextTasks = [nextEntry, ...current.tasks.filter((item) => item.id !== state.id)].sort(
     compareTaskIndexEntries,
   );
-  atomicWriteJson(tasksIndexPath(root), { schemaVersion: SCHEMA_VERSION, tasks: nextTasks } satisfies TaskIndexFile);
+  atomicWriteJson(tasksIndexPath(root), { schemaVersion: SCHEMA_VERSION, tasks: nextTasks } satisfies TaskIndexFile, { durable });
 }
 
 function removeIndexEntryUnlocked(root: string, taskId: string): void {
   const current = readTaskIndex(root);
   const nextTasks = current.tasks.filter((item) => item.id !== taskId);
-  atomicWriteJson(tasksIndexPath(root), { schemaVersion: SCHEMA_VERSION, tasks: nextTasks } satisfies TaskIndexFile);
+  atomicWriteJson(tasksIndexPath(root), { schemaVersion: SCHEMA_VERSION, tasks: nextTasks } satisfies TaskIndexFile, { durable: true });
 }
 
 function serializeTaskStateWithinLimit(state: TaskState): string | null {
@@ -408,7 +408,7 @@ export async function createTaskRecord(
     if (initialPlanMarkdown !== undefined && initialPlanMarkdown !== null) {
       writeTaskPlanMarkdown(base, validated.id, initialPlanMarkdown);
     }
-    upsertIndexEntryUnlocked(base, validated);
+    upsertIndexEntryUnlocked(base, validated, undefined, true);
     return validated;
   });
 }
@@ -500,7 +500,7 @@ export async function updateTaskIndexDiffStats(
     }
     const updated = [...current.tasks];
     updated[idx] = { ...prev, diffStats };
-    atomicWriteJson(tasksIndexPath(base), { schemaVersion: SCHEMA_VERSION, tasks: updated } satisfies TaskIndexFile);
+    atomicWriteJson(tasksIndexPath(base), { schemaVersion: SCHEMA_VERSION, tasks: updated } satisfies TaskIndexFile, { durable: false });
   });
 }
 

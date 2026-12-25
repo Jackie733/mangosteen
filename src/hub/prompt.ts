@@ -4,7 +4,7 @@ import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
 import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
 import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
 import { stripReviewVerdictPrefix } from "../core/review_report.ts";
-import { loadSkillPromptContent } from "../core/skills.ts";
+import { discoverProjectSkills, loadSkillPromptContent } from "../core/skills.ts";
 import { readTaskPlanMarkdown, taskPlanPath } from "../core/task_store.ts";
 import {
   type AttachmentMeta,
@@ -45,6 +45,10 @@ export interface BuiltPromptWithMetrics {
   prompt: string;
   /** Prompt sections preceding `user_message`, used when passing native slash commands cleanly to protocol drivers. */
   contextPrefix: string;
+  /** Task-invariant role prefix suitable for native developer/system instruction channels (Codex `developerInstructions` / ACP `systemPrompt.append`). */
+  rolePrefix?: string;
+  /** Prompt body with `role_prefix` omitted when delivered via native system/developer instructions. */
+  promptWithoutRolePrefix?: string;
   sections: HandoffSectionMetric[];
   truncatedSections: string[];
 }
@@ -53,6 +57,8 @@ function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPrompt
   const sections: HandoffSectionMetric[] = [];
   const truncatedSections: string[] = [];
   const contextParts: string[] = [];
+  let rolePrefix: string | undefined;
+  const nonRoleEntries: BuiltPromptSectionEntry[] = [];
   for (const entry of entries) {
     const finalBytes = Buffer.byteLength(entry.text, "utf8");
     sections.push({
@@ -68,10 +74,21 @@ function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPrompt
     if (entry.key !== "user_message" && entry.text) {
       contextParts.push(entry.text);
     }
+    if (entry.key === "role_prefix" && entry.text) {
+      rolePrefix = entry.text;
+    } else {
+      nonRoleEntries.push(entry);
+    }
   }
   return {
     prompt: entries.map((e) => e.text).join("\n\n"),
     contextPrefix: contextParts.join("\n\n"),
+    ...(rolePrefix
+      ? {
+          rolePrefix,
+          promptWithoutRolePrefix: nonRoleEntries.map((e) => e.text).join("\n\n"),
+        }
+      : {}),
     sections,
     truncatedSections,
   };
@@ -124,6 +141,7 @@ function formatAttachments(projectRoot: string, taskId: string, attachments?: At
  */
 export function buildSteerPromptText(input: {
   projectRoot: string;
+  codeRoot?: string;
   taskId: string;
   text: string;
   mentions?: TaskFileMention[];
@@ -132,9 +150,9 @@ export function buildSteerPromptText(input: {
 }): string {
   const parts: string[] = [input.text.trim()];
   if (input.skillName) {
-    const skillBody = loadSkillPromptContent(input.projectRoot, input.skillName);
+    const skillBody = loadSkillPromptContent(input.projectRoot, input.skillName, input.codeRoot);
     if (skillBody?.content.trim()) {
-      const clipped = clipHeadTailUtf8(skillBody.content.trim(), 8000, 4000);
+      const clipped = clipHeadTailUtf8(skillBody.content.trim(), 48_000, 16_000);
       const skillDir = path.dirname(skillBody.skill.path);
       parts.push(
         `### Skill: /${input.skillName}\n_Skill file: \`${skillBody.skill.path}\` (directory: \`${skillDir}\`)_\n\n${clipped.text}`,
@@ -190,52 +208,32 @@ function formatOriginalRequest(request: TaskMessage): string {
 }
 
 /**
- * Builds the task-invariant static role prefix (Token 0) so KV caches can be shared across
- * tasks of the same project. Per-task paths/IDs are emitted separately in `buildTaskWorkspaceSection`.
+ * Builds the task- and mode-invariant static role prefix (Token 0) so KV caches can be shared
+ * across tasks and mode transitions (Plan <-> Auto) without leaving conflicting persistent
+ * developer/system instructions on resumed native sessions.
  */
 function buildRolePrefix(input: {
-  mode: "auto" | "plan";
   workspaceKind?: WorkspaceKind;
   outputLanguage?: OutputLanguage;
   checks?: ProjectChecksConfig;
 }): string {
   if (input.workspaceKind === "general") {
-    if (input.mode === "plan") {
-      return [
-        `You are collaborating in a Mangosteen general conversation in **Plan / Document Mode** (not attached to a code repository).`,
-        `- Focus on structured analysis, architecture, or specification drafting. Write or update the optional document at the task's Plan file path when producing a concrete plan or spec.`,
-        `- Do not modify files outside the task's Plan file.`,
-        `- ${languageDirective(input.outputLanguage)}`,
-      ].join("\n");
-    }
     return [
       `You are an AI assistant in a Mangosteen general conversation (not attached to any code repository).`,
       `- Help the user discuss, research, analyze, write, or brainstorm naturally. Do not assume there is a codebase to inspect unless the user provides files, attachments, or explicit paths.`,
-      `- A clean scratch directory is available if you need to run calculations, test snippets, or save temporary files.`,
+      `- A clean scratch directory is available when running in Auto mode if you need to run calculations, test snippets, or save temporary files.`,
       `- When generating images, charts, reports, or downloadable deliverables, save them in the task's scratch directory (or use built-in image generation tools); Mangosteen automatically surfaces generated images inline and lists scratch files in the Files panel.`,
       `- For interactive UI prototypes, mockups, or custom visual demos, produce a self-contained single-file HTML document using inline CSS/JS/SVG (no external CDN; Mangosteen's offline sandbox also provides local Chart.js and utility CSS classes without external network fetches); either save it as a \`.html\` file in the scratch directory (preferred for iterative edits) or emit a complete \`html\` code block—Mangosteen renders it inline in a secure sandbox preview.`,
-      `- ${languageDirective(input.outputLanguage)}`,
-    ].join("\n");
-  }
-  if (input.mode === "plan") {
-    return [
-      `You are working inside Mangosteen in **Plan Mode**.`,
-      `- Project source and Git metadata are read-only. Do not modify repository source or run destructive commands.`,
-      `- Inspect the codebase as needed, align on requirements/architecture with the user, and present your structured Markdown plan directly in your reply (or update the task's Plan file when writable; Mangosteen automatically saves structured plan replies to \`plan.md\`).`,
-      `- If the user asks to preview a quick throwaway interactive UI prototype without editing repository source, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG; local Chart.js and utility classes are available offline in Mangosteen's sandbox preview).`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
   const configuredChecks = input.checks?.commands ?? [];
   const verificationLine =
     configuredChecks.length > 0
-      ? [
-          `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly.`,
-          `- Verification is agent-driven (Mangosteen does not force heavy post-turn auto-checks). Available project check commands: ${configuredChecks
-            .map((c) => `\`${c.command}\`${c.matchPaths?.length ? ` (when matching ${c.matchPaths.join(", ")})` : ""}`)
-            .join(", ")}. Scale verification proportionally to the risk and blast radius of your edits (following repository guidance such as \`AGENTS.md\`): skip heavy suites for trivial copy/style/comment tweaks, and run fast targeted tests or relevant checks for logic/state/UI behavior changes. Any configured check command that passes on your final working tree is automatically claimed by Mangosteen without re-running.`,
-        ].join("\n")
-      : `- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly and run relevant checks/tests proportional to the change.`;
+      ? `- Verification is agent-driven when implementing changes (Mangosteen does not force heavy post-turn auto-checks). Available project check commands: ${configuredChecks
+          .map((c) => `\`${c.command}\`${c.matchPaths?.length ? ` (when matching ${c.matchPaths.join(", ")})` : ""}`)
+          .join(", ")}. Scale verification proportionally to the risk and blast radius of your edits (following repository guidance such as \`AGENTS.md\`): skip heavy suites for trivial copy/style/comment tweaks, and run fast targeted tests or relevant checks for logic/state/UI behavior changes. Any configured check command that passes on your final working tree is automatically claimed by Mangosteen without re-running.`
+      : `- Verification is agent-driven when implementing changes: run relevant checks/tests proportional to the change.`;
   return [
     `You are working inside Mangosteen in an isolated workspace.`,
     verificationLine,
@@ -243,6 +241,31 @@ function buildRolePrefix(input: {
     `- If the user only asks to preview a quick throwaway interactive UI prototype without modifying repository code, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG; local Chart.js and utility classes are available offline in Mangosteen's sandbox preview) instead of leaving untracked HTML files in the worktree.`,
     `- ${languageDirective(input.outputLanguage)}`,
   ].join("\n");
+}
+
+function buildModeDirective(input: {
+  mode: "auto" | "plan";
+  workspaceKind?: WorkspaceKind;
+  planFile: string;
+}): string {
+  if (input.workspaceKind === "general") {
+    if (input.mode === "plan") {
+      return [
+        `### Active Mode: Plan / Document Mode`,
+        `- Focus on structured analysis, architecture, or specification drafting. Write or update the optional document at \`${input.planFile}\` when producing a concrete plan or spec.`,
+        `- Do not modify files outside the task's Plan file.`,
+      ].join("\n");
+    }
+    return `### Active Mode: Auto\n- General conversation mode is active.`;
+  }
+  if (input.mode === "plan") {
+    return [
+      `### Active Mode: Plan Mode`,
+      `- Project source and Git metadata are read-only. Do not modify repository source or run destructive commands.`,
+      `- Inspect the codebase as needed, align on requirements/architecture with the user, and present your structured Markdown plan directly in your reply (or update \`${input.planFile}\` when writable; Mangosteen automatically saves structured plan replies to \`plan.md\`).`,
+    ].join("\n");
+  }
+  return `### Active Mode: Auto\n- Follow the user's intent naturally: if they ask to discuss or analyze without editing, do not edit files; if they ask to implement, refactor, or fix, make the code changes cleanly.`;
 }
 
 function buildTaskWorkspaceSection(input: {
@@ -311,8 +334,8 @@ export function buildTurnPromptWithMetrics(input: {
             ? `[Mode Switched -> Plan] Focus on discussion and structured document output; write any updates to \`${planFile}\` without modifying other files. ${languageDirective(input.outputLanguage)}`
             : `[Mode Switched -> Auto] General conversation mode is active (scratch directory: \`${input.codeRoot}\`). ${languageDirective(input.outputLanguage)}`
           : input.mode === "plan"
-            ? `[Mode Switched -> Plan] Repository source and Git metadata are now read-only; write any plan updates to \`${planFile}\`. ${languageDirective(input.outputLanguage)}`
-            : `[Mode Switched -> Auto] Full worktree write access is now enabled in \`${input.codeRoot}\`; implement cleanly and never run \`git push\`. ${languageDirective(input.outputLanguage)}`;
+            ? `[Mode Switched -> Plan] Repository source and Git metadata are now read-only; present your structured Markdown plan directly in your reply (or update \`${planFile}\` when writable; Mangosteen automatically saves structured plan replies to \`plan.md\`). ${languageDirective(input.outputLanguage)}`
+            : `[Mode Switched -> Auto] Full worktree write access is now enabled in \`${input.codeRoot}\`; implement cleanly. ${languageDirective(input.outputLanguage)}`;
       entries.push(
         makeSectionEntry(
           "mode_switch",
@@ -406,17 +429,28 @@ export function buildTurnPromptWithMetrics(input: {
       );
     }
   } else {
-    // first_run / fresh_handoff: static role prefix -> Hot Brief -> dynamic per-task workspace paths.
+    // first_run / fresh_handoff: mode-independent static role prefix -> per-turn mode directive -> Hot Brief -> dynamic workspace paths.
     entries.push(
       makeSectionEntry(
         "role_prefix",
         "角色与工作区指令",
         0,
         buildRolePrefix({
-          mode: input.mode,
           workspaceKind: input.workspaceKind,
           outputLanguage: input.outputLanguage,
           checks: input.checks,
+        }),
+      ),
+    );
+    entries.push(
+      makeSectionEntry(
+        "mode_directive",
+        "当前模式指令",
+        1,
+        buildModeDirective({
+          mode: input.mode,
+          workspaceKind: input.workspaceKind,
+          planFile,
         }),
       ),
     );
@@ -445,13 +479,35 @@ export function buildTurnPromptWithMetrics(input: {
         }),
       ),
     );
+
+    // Compact Available Skills catalog on first_run/fresh_handoff so agents can autonomously discover & read SKILL.md files.
+    if (!input.skillName) {
+      try {
+        const availableSkills = discoverProjectSkills(input.projectRoot, input.codeRoot);
+        if (availableSkills.length > 0) {
+          const listed = availableSkills
+            .slice(0, 25)
+            .map((s) => `- \`${s.name}\` (\`${s.path}\`)${s.description ? `: ${s.description}` : ""}`);
+          entries.push(
+            makeSectionEntry(
+              "available_skills",
+              "可用 Skills 目录",
+              4,
+              `### Available Skills\nRead the corresponding \`SKILL.md\` when a task matches a skill:\n${listed.join("\n")}`,
+            ),
+          );
+        }
+      } catch {
+        // Ignore skill discovery errors during prompt construction.
+      }
+    }
   }
 
   // Active Skill injection (explicitly invoked for this turn, including source path for relative scripts/references).
   if (input.skillName) {
-    const loaded = loadSkillPromptContent(input.projectRoot, input.skillName);
+    const loaded = loadSkillPromptContent(input.projectRoot, input.skillName, input.codeRoot);
     if (loaded) {
-      const clipped = clipHeadTailUtf8(loaded.content, 8000, 4000);
+      const clipped = clipHeadTailUtf8(loaded.content, 48_000, 16_000);
       const skillDir = path.dirname(loaded.skill.path);
       entries.push(
         makeSectionEntry(
@@ -521,423 +577,6 @@ export function buildTurnPromptWithMetrics(input: {
 
 export function buildTurnPrompt(input: Parameters<typeof buildTurnPromptWithMetrics>[0]): string {
   return buildTurnPromptWithMetrics(input).prompt;
-}
-
-const LOCK_OR_GENERATED_BASENAMES = new Set([
-  "bun.lock",
-  "bun.lockb",
-  "package-lock.json",
-  "pnpm-lock.yaml",
-  "yarn.lock",
-  "cargo.lock",
-  "poetry.lock",
-  "gemfile.lock",
-  "go.sum",
-  "composer.lock",
-  "podfile.lock",
-]);
-
-function isNoisyDiffFile(filePath: string): boolean {
-  const norm = filePath.replace(/\\/g, "/").toLowerCase();
-  const base = norm.slice(norm.lastIndexOf("/") + 1);
-  if (LOCK_OR_GENERATED_BASENAMES.has(base)) return true;
-  return base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".map") || base.endsWith(".snap");
-}
-
-function isSecondaryDiffFile(filePath: string): boolean {
-  const norm = filePath.replace(/\\/g, "/").toLowerCase();
-  return (
-    norm.startsWith("tests/") ||
-    norm.startsWith("test/") ||
-    norm.startsWith("__tests__/") ||
-    norm.startsWith("docs/") ||
-    norm.startsWith("doc/") ||
-    norm.endsWith(".md") ||
-    /(?:^|\/)[^/]+\.(?:test|spec)\.[a-z0-9]+$/i.test(norm)
-  );
-}
-
-interface ParsedDiffSection {
-  index: number;
-  path: string;
-  raw: string;
-  bytes: number;
-  adds: number;
-  dels: number;
-  tier: 0 | 1 | 2;
-}
-
-function parseUnifiedDiffSections(diffText: string): ParsedDiffSection[] | null {
-  const lines = diffText.split("\n");
-  const starts: number[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i]!.startsWith("diff --git ")) {
-      starts.push(i);
-    }
-  }
-  if (starts.length === 0) return null;
-
-  const sections: ParsedDiffSection[] = [];
-  for (let s = 0; s < starts.length; s++) {
-    const startLine = starts[s]!;
-    const endLine = s + 1 < starts.length ? starts[s + 1]! : lines.length;
-    const slice = lines.slice(startLine, endLine);
-    while (slice.length > 1 && slice[slice.length - 1] === "") {
-      slice.pop();
-    }
-    const raw = slice.join("\n");
-    const first = slice[0] ?? "";
-    const match = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/.exec(first);
-    const filePath = (match?.[2] ?? match?.[1] ?? `file-${s + 1}`).replace(/^"|"$/g, "");
-    let adds = 0;
-    let dels = 0;
-    for (const line of slice) {
-      if (line.startsWith("+") && !line.startsWith("+++")) adds += 1;
-      else if (line.startsWith("-") && !line.startsWith("---")) dels += 1;
-    }
-    const tier: 0 | 1 | 2 = isNoisyDiffFile(filePath) ? 0 : isSecondaryDiffFile(filePath) ? 2 : 1;
-    sections.push({
-      index: s,
-      path: filePath,
-      raw,
-      bytes: Buffer.byteLength(raw, "utf8"),
-      adds,
-      dels,
-      tier,
-    });
-  }
-  return sections;
-}
-
-function clipUtf8PrefixBytes(text: string, maxBytes: number): string {
-  if (maxBytes <= 0) return "";
-  const buf = Buffer.from(text, "utf8");
-  if (buf.byteLength <= maxBytes) return text;
-  let end = maxBytes;
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  return buf.subarray(0, end).toString("utf8");
-}
-
-function renderDiffSectionToBudget(sec: ParsedDiffSection, budgetBytes: number): { text: string; truncated: boolean } {
-  if (sec.bytes <= budgetBytes) {
-    return { text: sec.raw, truncated: false };
-  }
-  const safeBudget = Math.max(0, Math.floor(budgetBytes));
-  if (safeBudget === 0) {
-    return { text: "", truncated: true };
-  }
-  const lines = sec.raw.split("\n");
-  const firstHunkIdx = lines.findIndex((l) => l.startsWith("@@ "));
-  if (firstHunkIdx === -1) {
-    // No standard hunks (e.g. giant single-line change or binary patch): preserve header + head/tail slice.
-    const header = lines[0] ?? `diff --git a/${sec.path} b/${sec.path}`;
-    const rest = lines.slice(1).join("\n");
-    const headerBytes = Buffer.byteLength(header, "utf8");
-    if (headerBytes + 32 >= safeBudget) {
-      return { text: clipUtf8PrefixBytes(header, safeBudget), truncated: true };
-    }
-    const avail = Math.max(0, safeBudget - headerBytes - 1);
-    const clipped = clipHeadTailUtf8(rest, Math.floor(avail * 0.6), Math.floor(avail * 0.25));
-    const combined = `${header}\n${clipped.text}`;
-    return {
-      text: Buffer.byteLength(combined, "utf8") <= safeBudget ? combined : clipUtf8PrefixBytes(combined, safeBudget),
-      truncated: true,
-    };
-  }
-
-  const headerLines = lines.slice(0, Math.min(firstHunkIdx, 12));
-  interface DiffHunk {
-    header: string;
-    body: string[];
-    adds: number;
-    dels: number;
-  }
-  const hunks: DiffHunk[] = [];
-  for (let i = firstHunkIdx; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (line.startsWith("@@ ")) {
-      hunks.push({ header: line, body: [], adds: 0, dels: 0 });
-    } else if (hunks.length > 0) {
-      const cur = hunks[hunks.length - 1]!;
-      cur.body.push(line);
-      if (line.startsWith("+") && !line.startsWith("+++")) cur.adds += 1;
-      else if (line.startsWith("-") && !line.startsWith("---")) cur.dels += 1;
-    }
-  }
-
-  // Precompute per-hunk summaries and suffix totals so moderate multi-hunk files keep `@@` anchors
-  // while huge multi-thousand-hunk files roll up remaining hunks cleanly within `safeBudget`.
-  const summaryLines = hunks.map(
-    (h) => `${h.header}\n# [... hunk omitted: +${h.adds}/-${h.dels} lines; inspect ${sec.path} directly ...]`,
-  );
-  const summaryBytes = summaryLines.map((s) => Buffer.byteLength(s, "utf8") + 1);
-  const suffixSummaryCost = Array.from<number>({ length: hunks.length + 1 }).fill(0);
-  const suffixAdds = Array.from<number>({ length: hunks.length + 1 }).fill(0);
-  const suffixDels = Array.from<number>({ length: hunks.length + 1 }).fill(0);
-  for (let i = hunks.length - 1; i >= 0; i--) {
-    suffixSummaryCost[i] = suffixSummaryCost[i + 1]! + summaryBytes[i]!;
-    suffixAdds[i] = suffixAdds[i + 1]! + hunks[i]!.adds;
-    suffixDels[i] = suffixDels[i + 1]! + hunks[i]!.dels;
-  }
-
-  const buildRollupMarker = (startIdx: number): string => {
-    const remCount = hunks.length - startIdx;
-    return `# [... ${remCount} more hunk(s) omitted (+${suffixAdds[startIdx]!}/-${suffixDels[startIdx]!} lines); inspect ${sec.path} directly ...]`;
-  };
-
-  let out: string[] = [...headerLines];
-  let used = Buffer.byteLength(out.join("\n"), "utf8");
-  if (used > safeBudget) {
-    const minimalHeader = headerLines[0] ?? `diff --git a/${sec.path} b/${sec.path}`;
-    out = [clipUtf8PrefixBytes(minimalHeader, safeBudget)];
-    used = Buffer.byteLength(out[0]!, "utf8");
-  }
-
-  const hunkAreaBudget = Math.max(0, safeBudget - used);
-  const maxAnchorReserve = Math.min(Math.floor(hunkAreaBudget * 0.25), 4096);
-
-  for (let i = 0; i < hunks.length; i++) {
-    const hunk = hunks[i]!;
-    const hasMore = i + 1 < hunks.length;
-    const rollupAfter = hasMore ? buildRollupMarker(i + 1) : "";
-    const rollupAfterBytes = hasMore ? Buffer.byteLength(rollupAfter, "utf8") + 1 : 0;
-    const allRemainingSummaries = suffixSummaryCost[i + 1]!;
-    const reserveAfter =
-      allRemainingSummaries <= maxAnchorReserve && used + allRemainingSummaries <= safeBudget
-        ? allRemainingSummaries
-        : Math.max(rollupAfterBytes, Math.min(allRemainingSummaries, maxAnchorReserve));
-
-    const fullHunkText = `${hunk.header}\n${hunk.body.join("\n")}`;
-    const fullBytes = Buffer.byteLength(fullHunkText, "utf8") + 1;
-    if (used + fullBytes + reserveAfter <= safeBudget) {
-      out.push(fullHunkText);
-      used += fullBytes;
-      continue;
-    }
-
-    const remainingForThis = safeBudget - used - reserveAfter;
-    const hunkHeaderBytes = Buffer.byteLength(hunk.header, "utf8") + 1;
-    const marker = `# [... remaining lines in hunk omitted (+${hunk.adds}/-${hunk.dels} total); inspect ${sec.path} if needed ...]`;
-    const markerBytes = Buffer.byteLength(marker, "utf8") + 1;
-    if (remainingForThis > hunkHeaderBytes + markerBytes + 120) {
-      out.push(hunk.header);
-      used += hunkHeaderBytes;
-      let lineBudget = remainingForThis - hunkHeaderBytes - markerBytes;
-      let emittedLines = 0;
-      for (const bodyLine of hunk.body) {
-        const b = Buffer.byteLength(bodyLine, "utf8") + 1;
-        if (b <= lineBudget) {
-          out.push(bodyLine);
-          used += b;
-          lineBudget -= b;
-          emittedLines += 1;
-        } else if (emittedLines === 0 && lineBudget > 160) {
-          const clippedLine = clipHeadTailUtf8(bodyLine, Math.floor(lineBudget * 0.55), Math.floor(lineBudget * 0.25)).text;
-          const clippedBytes = Buffer.byteLength(clippedLine, "utf8") + 1;
-          if (clippedBytes <= lineBudget) {
-            out.push(clippedLine);
-            used += clippedBytes;
-            emittedLines += 1;
-          }
-          break;
-        } else {
-          break;
-        }
-      }
-      out.push(marker);
-      used += markerBytes;
-      continue;
-    }
-
-    if (used + summaryBytes[i]! + rollupAfterBytes <= safeBudget) {
-      out.push(summaryLines[i]!);
-      used += summaryBytes[i]!;
-      continue;
-    }
-
-    const rollupNow = buildRollupMarker(i);
-    const rollupNowBytes = Buffer.byteLength(rollupNow, "utf8") + 1;
-    if (used + rollupNowBytes <= safeBudget) {
-      out.push(rollupNow);
-      used += rollupNowBytes;
-    } else {
-      const shortRollup = `# [... ${hunks.length - i} hunk(s) omitted ...]`;
-      if (used + Buffer.byteLength(shortRollup, "utf8") + 1 <= safeBudget) {
-        out.push(shortRollup);
-      }
-    }
-    break;
-  }
-
-  const joined = out.join("\n");
-  return {
-    text: Buffer.byteLength(joined, "utf8") <= safeBudget ? joined : clipUtf8PrefixBytes(joined, safeBudget),
-    truncated: true,
-  };
-}
-
-export interface TieredDiffResult {
-  text: string;
-  truncated: boolean;
-  totalFilesCount: number;
-  omittedFilesCount: number;
-  collapsedLockfilesCount: number;
-}
-
-/**
- * Tiered fair per-file structural diff compactor:
- * - Returns full diff untouched when within `maxBytes`.
- * - Collapses noisy lockfiles / minified / snapshot diffs first.
- * - Prioritizes source code over tests/docs and distributes per-file budgets via max-min fairness
- *   so every changed file retains headers and `@@` hunk anchors instead of blind head/tail blackout.
- */
-export function buildTieredDiffForPrompt(
-  diffText: string,
-  maxBytes: number,
-  opts: { collapseLockfiles?: boolean; primaryWeight?: number } = {},
-): TieredDiffResult {
-  const raw = diffText ?? "";
-  if (!raw.trim()) {
-    return { text: "(no diff)", truncated: false, totalFilesCount: 0, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
-  }
-  const sections = parseUnifiedDiffSections(raw);
-  if (!sections || sections.length === 0) {
-    const totalBytes = Buffer.byteLength(raw, "utf8");
-    if (totalBytes <= maxBytes) {
-      return { text: raw, truncated: false, totalFilesCount: 0, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
-    }
-    const clipped = clipHeadTailUtf8(raw, Math.floor(maxBytes * 0.68), Math.floor(maxBytes * 0.28));
-    return { text: clipped.text, truncated: clipped.truncated, totalFilesCount: 0, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
-  }
-
-  if (Buffer.byteLength(raw, "utf8") <= maxBytes) {
-    return { text: raw, truncated: false, totalFilesCount: sections.length, omittedFilesCount: 0, collapsedLockfilesCount: 0 };
-  }
-
-  const collapseLockfiles = opts.collapseLockfiles !== false;
-  const rendered: string[] = Array.from<string>({ length: sections.length }).fill("");
-  let collapsedLockfilesCount = 0;
-  let fixedBytes = sections.length; // joining newlines
-  const primary: ParsedDiffSection[] = [];
-  const secondary: ParsedDiffSection[] = [];
-
-  for (const sec of sections) {
-    if (collapseLockfiles && sec.tier === 0) {
-      const summary = `diff --git a/${sec.path} b/${sec.path}\n# [collapsed lock/generated file: +${sec.adds}/-${sec.dels} lines, ${sec.bytes} bytes]`;
-      rendered[sec.index] = summary;
-      fixedBytes += Buffer.byteLength(summary, "utf8");
-      collapsedLockfilesCount += 1;
-    } else if (sec.tier === 2) {
-      secondary.push(sec);
-    } else {
-      primary.push(sec);
-    }
-  }
-
-  const primaryNeed = primary.reduce((sum, s) => sum + s.bytes, 0);
-  const secondaryNeed = secondary.reduce((sum, s) => sum + s.bytes, 0);
-  const avail = Math.max(0, maxBytes - fixedBytes);
-  let anyTruncated = collapsedLockfilesCount > 0;
-
-  if (fixedBytes <= maxBytes && primaryNeed + secondaryNeed <= avail) {
-    for (const sec of [...primary, ...secondary]) {
-      rendered[sec.index] = sec.raw;
-    }
-  } else {
-    const primaryWeight =
-      typeof opts.primaryWeight === "number" && opts.primaryWeight > 0 && opts.primaryWeight <= 1
-        ? opts.primaryWeight
-        : 0.72;
-    let primaryBudget = 0;
-    let secondaryBudget = 0;
-    if (primary.length > 0 && secondary.length > 0) {
-      primaryBudget = Math.min(primaryNeed, Math.max(Math.floor(avail * primaryWeight), avail - secondaryNeed));
-      secondaryBudget = Math.max(0, avail - primaryBudget);
-    } else if (primary.length > 0) {
-      primaryBudget = avail;
-    } else {
-      secondaryBudget = avail;
-    }
-
-    const primaryAlloc = maxMinFairAllocations(
-      primary.map((s) => s.bytes),
-      primaryBudget,
-    );
-    const secondaryAlloc = maxMinFairAllocations(
-      secondary.map((s) => s.bytes),
-      secondaryBudget,
-    );
-
-    for (let i = 0; i < primary.length; i++) {
-      const sec = primary[i]!;
-      const res = renderDiffSectionToBudget(sec, Math.max(240, primaryAlloc[i]!));
-      rendered[sec.index] = res.text;
-      if (res.truncated) anyTruncated = true;
-    }
-    for (let i = 0; i < secondary.length; i++) {
-      const sec = secondary[i]!;
-      const res = renderDiffSectionToBudget(sec, Math.max(200, secondaryAlloc[i]!));
-      rendered[sec.index] = res.text;
-      if (res.truncated) anyTruncated = true;
-    }
-  }
-
-  // Hard ceiling guard for extremely high file counts where even per-file headers exceed maxBytes.
-  let joined = rendered.join("\n");
-  let omittedFilesCount = 0;
-  if (Buffer.byteLength(joined, "utf8") > maxBytes) {
-    const order = [
-      ...primary.map((s) => s.index),
-      ...secondary.map((s) => s.index),
-      ...sections.filter((s) => collapseLockfiles && s.tier === 0).map((s) => s.index),
-    ];
-    const keptParts = new Map<number, string>();
-    let used = 0;
-    const noticeReserve = Math.min(200, Math.floor(maxBytes * 0.25));
-    const hardCap = Math.max(0, maxBytes - noticeReserve);
-    for (const idx of order) {
-      const piece = rendered[idx]!;
-      const sepBytes = keptParts.size > 0 ? 1 : 0;
-      const b = Buffer.byteLength(piece, "utf8") + sepBytes;
-      if (used + b <= hardCap) {
-        keptParts.set(idx, piece);
-        used += b;
-      } else if (keptParts.size === 0 && hardCap > 0) {
-        const clippedPiece = clipUtf8PrefixBytes(piece, hardCap);
-        keptParts.set(idx, clippedPiece);
-        used += Buffer.byteLength(clippedPiece, "utf8");
-      } else {
-        omittedFilesCount += 1;
-      }
-    }
-    const finalParts: string[] = [];
-    for (let i = 0; i < rendered.length; i++) {
-      const kept = keptParts.get(i);
-      if (kept !== undefined) finalParts.push(kept);
-    }
-    if (omittedFilesCount > 0) {
-      const omittedNotice = `# [... ${omittedFilesCount} additional changed file(s) omitted to stay within diff budget; see Changed Files above and inspect files directly ...]`;
-      const candidate = finalParts.length > 0 ? `${finalParts.join("\n")}\n${omittedNotice}` : omittedNotice;
-      if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
-        finalParts.push(omittedNotice);
-      }
-    }
-    joined = finalParts.join("\n");
-    if (Buffer.byteLength(joined, "utf8") > maxBytes) {
-      joined = clipUtf8PrefixBytes(joined, maxBytes);
-    }
-    anyTruncated = true;
-  }
-
-  return {
-    text: joined,
-    truncated: anyTruncated,
-    totalFilesCount: sections.length,
-    omittedFilesCount,
-    collapsedLockfilesCount,
-  };
 }
 
 function formatChangedFilesSection(
@@ -1382,7 +1021,9 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
   outputLanguage?: OutputLanguage;
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
-  const diffResult = buildTieredDiffForPrompt(input.diffText || "", 20_000, { primaryWeight: 0.85 });
+  const diffRaw = input.diffText || "";
+  const diffClipped = clipHeadTailUtf8(diffRaw, 15_000, 5_000);
+  const diffResult = { text: diffClipped.text, truncated: diffClipped.truncated };
   const entries: BuiltPromptSectionEntry[] = [
     makeSectionEntry(
       "delivery_role",

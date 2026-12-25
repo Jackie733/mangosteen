@@ -427,11 +427,22 @@ export interface HubUpgradeResponse {
   message: string;
 }
 
+function nodeSuffix(nodeId?: string): string {
+  return nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
+}
+
+function sendJson<T>(method: "POST" | "PUT" | "PATCH" | "DELETE", url: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return reqJson<T>(url, {
+    method,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    ...(signal ? { signal } : {}),
+  });
+}
+
 export const api = {
   // Auth
   authStatus: () => reqJson<{ required: boolean; authenticated: boolean }>("/api/auth/status"),
-  login: (password: string) => reqJson<{ authenticated: boolean }>("/api/auth/login", { method: "POST", body: JSON.stringify({ password }) }),
-  logout: () => reqJson<{ authenticated: boolean }>("/api/auth/logout", { method: "POST" }),
+  login: (password: string) => sendJson<{ authenticated: boolean }>("POST", "/api/auth/login", { password }),
 
   // Hub
   hubState: (stats = false) => reqJson<HubStateResponse>(`/api/hub/state${stats ? "?stats=1" : ""}`),
@@ -439,11 +450,8 @@ export const api = {
   hubVersion: () => reqJson<HubVersionInfoResponse>("/api/hub/version"),
   checkHubUpdate: () => reqJson<HubUpdateCheckResponse>("/api/hub/update-check"),
   restartHub: () =>
-    reqJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon"; previousPid?: number }>(
-      "/api/hub/restart",
-      { method: "POST" },
-    ),
-  upgradeHub: () => reqJson<HubUpgradeResponse>("/api/hub/upgrade", { method: "POST" }),
+    sendJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon"; previousPid?: number }>("POST", "/api/hub/restart"),
+  upgradeHub: () => sendJson<HubUpgradeResponse>("POST", "/api/hub/upgrade"),
   updateHubPreferences: (
     payload: {
       outputLanguage?: OutputLanguage;
@@ -452,43 +460,33 @@ export const api = {
       terminal?: HubTerminalConfig | null;
     },
     nodeId?: string,
-  ) => {
-    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
-    return reqJson<{
+  ) =>
+    sendJson<{
       outputLanguage: OutputLanguage;
       modelVisibility?: HubModelVisibilityConfig;
       notifications?: HubNotificationsConfig;
       terminal?: HubTerminalConfig;
-    }>(`/api/hub/preferences${suffix}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
-  },
+    }>("PUT", `/api/hub/preferences${nodeSuffix(nodeId)}`, payload),
   feishuSettings: () => reqJson<FeishuSettingsView>("/api/hub/feishu"),
   updateFeishuSettings: (payload: FeishuSettingsUpdate) =>
-    reqJson<FeishuSettingsView>("/api/hub/feishu", { method: "PUT", body: JSON.stringify(payload) }),
-  testFeishu: () => reqJson<{ ok: boolean }>("/api/hub/feishu/test", { method: "POST" }),
+    sendJson<FeishuSettingsView>("PUT", "/api/hub/feishu", payload),
+  testFeishu: () => sendJson<{ ok: boolean }>("POST", "/api/hub/feishu/test"),
   clearFeishuFocus: (taskId: string) =>
-    reqJson<FeishuSettingsView>(`/api/hub/feishu/focus?taskId=${encodeURIComponent(taskId)}`, { method: "DELETE" }),
+    sendJson<FeishuSettingsView>("DELETE", `/api/hub/feishu/focus?taskId=${encodeURIComponent(taskId)}`),
   testWebhookNotification: (payload: { webhookUrl?: string; publicBaseUrl?: string }) =>
-    reqJson<{ ok: boolean; status?: number }>("/api/hub/notifications/test", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    sendJson<{ ok: boolean; status?: number }>("POST", "/api/hub/notifications/test", payload),
   addHubProject: (input: { root: string; name?: string; initPrivacy?: PrivacyMode; nodeId?: string }) =>
-    reqJson<{ project: HubProjectSummary; activeProjectId: string | null; projects: HubProjectSummary[] }>("/api/hub/projects", {
-      method: "POST",
-      body: JSON.stringify(input),
-    }),
+    sendJson<{ project: HubProjectSummary; activeProjectId: string | null; projects: HubProjectSummary[] }>("POST", "/api/hub/projects", input),
   activateHubProject: (projectId: string) =>
-    reqJson<{ activeProjectId: string }>(`/api/hub/projects/${encodeURIComponent(projectId)}/activate`, { method: "POST" }),
+    sendJson<{ activeProjectId: string }>("POST", `/api/hub/projects/${encodeURIComponent(projectId)}/activate`),
   updateHubProject: (projectId: string, patch: { name?: string; root?: string; pinned?: boolean }) =>
-    reqJson<{ project: HubProjectSummary; activeProjectId: string | null; projects: HubProjectSummary[] }>(
+    sendJson<{ project: HubProjectSummary; activeProjectId: string | null; projects: HubProjectSummary[] }>(
+      "PATCH",
       `/api/hub/projects/${encodeURIComponent(projectId)}`,
-      { method: "PATCH", body: JSON.stringify(patch) },
+      patch,
     ),
   removeHubProject: (projectId: string) =>
-    reqJson<{ activeProjectId: string | null }>(`/api/hub/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" }),
+    sendJson<{ activeProjectId: string | null }>("DELETE", `/api/hub/projects/${encodeURIComponent(projectId)}`),
   browseFs: (dirPath?: string, nodeId?: string) => {
     const qs = new URLSearchParams();
     if (dirPath) qs.set("path", dirPath);
@@ -496,49 +494,32 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     return reqJson<BrowseDirResponse>(`/api/fs/browse${suffix}`);
   },
-  refreshHarnesses: (nodeId?: string) => {
-    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
-    return reqJson<{ harnesses: HarnessInfo[] }>(`/api/hub/harnesses/refresh${suffix}`, { method: "POST" });
-  },
-  getAcpAgents: (nodeId?: string) => {
-    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
-    return reqJson<AcpAgentsResponse>(`/api/hub/acp-agents${suffix}`);
-  },
-  testAcpAgent: (agentId: string, nodeId?: string) => {
-    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
-    return reqJson<CustomAcpTestResult>(`/api/hub/acp-agents/${encodeURIComponent(agentId)}/test${suffix}`, { method: "POST" });
-  },
-  clearCooldown: (nodeId?: string) => {
-    const suffix = nodeId && nodeId !== LOCAL_NODE_ID ? `?node=${encodeURIComponent(nodeId)}` : "";
-    return reqJson<{ ok?: boolean }>(`/api/hub/telemetry/clear-cooldown${suffix}`, { method: "POST", body: JSON.stringify({}) });
-  },
+  refreshHarnesses: (nodeId?: string) =>
+    sendJson<{ harnesses: HarnessInfo[] }>("POST", `/api/hub/harnesses/refresh${nodeSuffix(nodeId)}`),
+  getAcpAgents: (nodeId?: string) =>
+    reqJson<AcpAgentsResponse>(`/api/hub/acp-agents${nodeSuffix(nodeId)}`),
+  testAcpAgent: (agentId: string, nodeId?: string) =>
+    sendJson<CustomAcpTestResult>("POST", `/api/hub/acp-agents/${encodeURIComponent(agentId)}/test${nodeSuffix(nodeId)}`),
+  clearCooldown: (nodeId?: string) =>
+    sendJson<{ ok?: boolean }>("POST", `/api/hub/telemetry/clear-cooldown${nodeSuffix(nodeId)}`, {}),
 
   // Nodes (multi-device execution nodes)
-  listNodes: () => reqJson<{ nodes: NodeSummary[] }>("/api/hub/nodes"),
   createNode: (input: { id: string; name?: string }) =>
-    reqJson<{ node: NodeSummary | null; token: string; connectCommand: string; nodes: NodeSummary[] }>("/api/hub/nodes", {
-      method: "POST",
-      body: JSON.stringify(input),
-    }),
+    sendJson<{ node: NodeSummary | null; token: string; connectCommand: string; nodes: NodeSummary[] }>("POST", "/api/hub/nodes", input),
   rotateNodeToken: (nodeId: string) =>
-    reqJson<{ node: NodeSummary | null; token: string; connectCommand: string; nodes: NodeSummary[] }>(
+    sendJson<{ node: NodeSummary | null; token: string; connectCommand: string; nodes: NodeSummary[] }>(
+      "POST",
       `/api/hub/nodes/${encodeURIComponent(nodeId)}/rotate-token`,
-      { method: "POST" },
     ),
   deleteNode: (nodeId: string) =>
-    reqJson<{ ok: boolean; nodes: NodeSummary[] }>(`/api/hub/nodes/${encodeURIComponent(nodeId)}`, {
-      method: "DELETE",
-    }),
+    sendJson<{ ok: boolean; nodes: NodeSummary[] }>("DELETE", `/api/hub/nodes/${encodeURIComponent(nodeId)}`),
   restartNode: (nodeId: string) =>
-    reqJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon" }>(
+    sendJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon" }>(
+      "POST",
       `/api/nodes/${encodeURIComponent(nodeId)}/api/hub/restart`,
-      { method: "POST" },
     ),
   upgradeNode: (nodeId: string) =>
-    reqJson<HubUpgradeResponse>(
-      `/api/nodes/${encodeURIComponent(nodeId)}/api/hub/upgrade`,
-      { method: "POST" },
-    ),
+    sendJson<HubUpgradeResponse>("POST", `/api/nodes/${encodeURIComponent(nodeId)}/api/hub/upgrade`),
 
   // Uploads (staged)
   uploadFiles: async (files: File[], projectId?: string | null): Promise<{ attachments: AttachmentMeta[] }> => {
@@ -594,14 +575,6 @@ export const api = {
   ) =>
     reqJson<{ branch: ProjectBranchItem; branches: ProjectBranchesResponse }>(
       projectUrl("/api/project/branches/create", projectId),
-      { method: "POST", body: JSON.stringify(input) },
-    ),
-  checkoutProjectBranch: (
-    input: { branch: string; source?: BranchRefSource; remote?: string },
-    projectId?: string | null,
-  ) =>
-    reqJson<{ branch: string; head: string | null; switched: boolean; branches: ProjectBranchesResponse }>(
-      projectUrl("/api/project/branches/checkout", projectId),
       { method: "POST", body: JSON.stringify(input) },
     ),
 
@@ -729,10 +702,6 @@ export const api = {
     reqJson<{ planMarkdown: string }>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/plan`, projectId), {
       method: "PUT",
       body: JSON.stringify({ markdown }),
-    }),
-  deleteTaskPlan: (taskId: string, projectId?: string | null) =>
-    reqJson<{ planMarkdown: null }>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/plan`, projectId), {
-      method: "DELETE",
     }),
   searchTaskFiles: (taskId: string, q: string, projectId?: string | null) =>
     reqJson<{ files: string[] }>(
@@ -898,10 +867,6 @@ export const api = {
     reqJson<{ preview: SandboxPreviewInfo }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/preview`, projectId),
       { method: "POST" },
-    ),
-  listTaskTerminals: (taskId: string, projectId?: string | null) =>
-    reqJson<{ terminals: TerminalSessionInfo[] }>(
-      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/terminals`, projectId),
     ),
   createTaskTerminal: (
     taskId: string,

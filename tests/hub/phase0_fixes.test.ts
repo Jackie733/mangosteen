@@ -393,7 +393,6 @@ process.stdin.on("data", (chunk: string) => {
     const dir = makeTempDir("mgs-p0-trace-");
     const tracePath = path.join(dir, "run.events.jsonl");
     const liveEvents: Array<{ type: string; seq: number }> = [];
-    const warnings: string[] = [];
 
     const collector = new RunTraceCollector({
       runId: "run-trace-1",
@@ -404,10 +403,9 @@ process.stdin.on("data", (chunk: string) => {
       quotaPool: "codex",
       modelSpec: { contextWindow: 200_000, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, source: "builtin" },
       onEvent: (ev) => liveEvents.push({ type: ev.type, seq: ev.seq }),
-      onWarning: (w) => warnings.push(w),
     });
 
-    // Simulate Codex fileChange write on turn 1, followed by 16 read turns -> must NOT fire pure_read_drift
+    // Simulate Codex fileChange write on turn 1, followed by 16 read turns
     collector.append({
       type: "tool.end",
       turnIndex: 1,
@@ -420,7 +418,6 @@ process.stdin.on("data", (chunk: string) => {
     for (let i = 1; i <= 17; i++) {
       collector.append({ type: "turn.end", turnIndex: i });
     }
-    expect(warnings.some((w) => w.includes("探索漂移"))).toBe(false);
 
     // Push past MAX_RUN_TRACE_BYTES (8MB) and verify live onEvent STILL receives new tool events
     const bigPayload = "x".repeat(256 * 1024);

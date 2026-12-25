@@ -24,7 +24,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -58,7 +58,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -335,7 +335,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await waitForPanelWidth(page, "mgs-right-panel", 720);
 
       const closing = await samplePanelMotion(page, "mgs-right-panel", () =>
-        page.click('#mgs-right-panel button[title="收起面板"]'),
+        page.click(rightToggle),
       );
       expect(closing.width).toBeGreaterThan(0);
       expect(closing.width).toBeLessThan(720);
@@ -435,7 +435,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       // Verify code actually landed on main!
       await page.waitForFunction(
-        () => document.body.innerText.includes("已 Squash 合入本地主干"),
+        () => document.body.innerText.includes("已合入本地 main 并清理 Worktree"),
         { timeout: 10_000 },
       );
       expect(fs.readFileSync(path.join(repoRoot, "hello.ts"), "utf8")).toContain("greeting = 'v7'");
@@ -1282,8 +1282,8 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
           slashCommands: [
             { name: "goal", description: "持续执行直到目标完成", source: "runtime" },
             { name: "usage", description: "查看当前会话用量与账号配额", source: "runtime" },
-            { name: "swarm", description: "Should stay filtered by Tier-B", source: "runtime" },
-            { name: "schedule", description: "Should stay filtered by Tier-B", source: "runtime" },
+            { name: "swarm", description: "多代理协作编排", source: "runtime" },
+            { name: "schedule", description: "定时或周期执行任务", source: "runtime" },
           ],
         },
       ],
@@ -1327,7 +1327,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       expect(codexSlashText).not.toContain("/goal");
       expect(codexSlashText).not.toContain("/usage");
 
-      // Switch active model to AGY: menu immediately reflects AGY native commands while filtering Tier-B blocked ones.
+      // Switch active model to AGY: menu immediately reflects AGY native commands including /swarm & /schedule.
       await page.click('[data-testid="composer-model-btn"]');
       await page.waitForSelector('[data-testid="composer-model-option-agy::gemini-4-neon"]');
       await page.click('[data-testid="composer-model-option-agy::gemini-4-neon"]');
@@ -1343,9 +1343,9 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       const agySlashText = await page.$eval('[data-testid="composer-slash-menu"]', (el) => el.textContent ?? "");
       expect(agySlashText).toContain("/goal");
       expect(agySlashText).toContain("/usage");
+      expect(agySlashText).toContain("/swarm");
+      expect(agySlashText).toContain("/schedule");
       expect(agySlashText).toContain("AGY");
-      expect(agySlashText).not.toContain("/swarm");
-      expect(agySlashText).not.toContain("/schedule");
 
       // Clicking /goal inserts "/goal " ready for argument entry.
       await page.evaluate(() => {

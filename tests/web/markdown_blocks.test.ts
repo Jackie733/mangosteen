@@ -6,7 +6,6 @@ import { highlightCode, normalizeHighlightLang } from "../../src/web/lib/codeHig
 import {
   hasMarkdownReferenceContext,
   isMermaidMindmapSyntax,
-  parseMindMapTree,
   splitMarkdownBlocks,
 } from "../../src/web/lib/markdownBlocks.ts";
 
@@ -33,27 +32,6 @@ describe("markdownBlocks & mindmap helpers", () => {
       "```ts\nconst a = 1;\n\nconst b = 2;\n```",
       "Final summary.",
     ]);
-  });
-
-  test("parses heading + list markdown outline into rooted mind map tree", () => {
-    const src = [
-      "# Mangosteen 优化",
-      "## 消息交互",
-      "- 一键复制",
-      "- Rewind 回退",
-      "  - 对话与代码",
-      "  - 仅对话",
-      "## 正文增强",
-      "- **代码高亮**",
-      "- `思维导图`",
-    ].join("\n");
-
-    const root = parseMindMapTree(src);
-    expect(root).not.toBeNull();
-    expect(root!.label).toBe("Mangosteen 优化");
-    expect(root!.children.map((c) => c.label)).toEqual(["消息交互", "正文增强"]);
-    expect(root!.children[0]!.children[1]!.children.map((c) => c.label)).toEqual(["对话与代码", "仅对话"]);
-    expect(root!.children[1]!.children.map((c) => c.label)).toEqual(["代码高亮", "思维导图"]);
   });
 
   test("detects Mermaid mindmap syntax vs Markdown outline syntax", () => {

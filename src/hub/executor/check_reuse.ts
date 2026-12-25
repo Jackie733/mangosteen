@@ -536,23 +536,23 @@ function resolveGitHeadOidFastSync(base: string): string | null {
   }
 }
 
+function isExcludedTreePath(relPath: string): boolean {
+  return (
+    !relPath ||
+    relPath === "node_modules" ||
+    relPath.startsWith("node_modules/") ||
+    relPath === ".mangosteen" ||
+    relPath.startsWith(".mangosteen/")
+  );
+}
+
 function hashPorcelainEntriesSync(gitRoot: string, head: string, statusBuf: Buffer): string {
   const entries = parsePorcelainZ(statusBuf);
   entries.sort((a, b) => a.path.localeCompare(b.path));
   const hash = createHash("sha256");
   hash.update(`head:${head}\0`);
   for (const entry of entries) {
-    if (
-      !entry.path ||
-      entry.path === "node_modules" ||
-      entry.path.startsWith("node_modules/") ||
-      entry.path === ".mangosteen" ||
-      entry.path.startsWith(".mangosteen/") ||
-      entry.path === ".omp/mangosteen" ||
-      entry.path.startsWith(".omp/mangosteen/")
-    ) {
-      continue;
-    }
+    if (isExcludedTreePath(entry.path)) continue;
     const full = path.join(gitRoot, entry.path);
     try {
       const st = fs.lstatSync(full);
@@ -622,17 +622,7 @@ export async function captureQuickTreeTokenAsync(codeRoot: string): Promise<stri
     const hash = createHash("sha256");
     hash.update(`head:${head}\0`);
     for (const entry of entries) {
-      if (
-        !entry.path ||
-        entry.path === "node_modules" ||
-        entry.path.startsWith("node_modules/") ||
-        entry.path === ".mangosteen" ||
-        entry.path.startsWith(".mangosteen/") ||
-        entry.path === ".omp/mangosteen" ||
-        entry.path.startsWith(".omp/mangosteen/")
-      ) {
-        continue;
-      }
+      if (isExcludedTreePath(entry.path)) continue;
       const full = path.join(gitRoot, entry.path);
       try {
         const st = await fs.promises.lstat(full);
@@ -717,13 +707,11 @@ export class AgentVerifiedCheckTracker {
 
         if (matched.length > 0 && this.activeMutatingCalls.size === 0) {
           if (isReadOnlyBash) {
-            // Read-only matched check cannot mutate the tree; track it without bumping `mutationEpoch`
-            // so any preceding in-flight snapshot capture stays valid.
             this.pendingCalls.set(callId, { commands: matched, startEpoch: this.mutationEpoch });
           } else {
-            // Bump epoch before recording so any older in-flight capture from a previous tool is invalidated,
-            // while allowing this isolated check command to track cleanly.
-            this.mutationEpoch += 1;
+            // Track isolated check command WITHOUT bumping `mutationEpoch` so sequential
+            // check commands (e.g. typecheck followed by test:fast) never invalidate each other's
+            // in-flight snapshot capture while still blocking concurrent mutations via `activeMutatingCalls`.
             this.pendingCalls.set(callId, { commands: matched, startEpoch: this.mutationEpoch });
             this.activeMutatingCalls.add(callId);
           }

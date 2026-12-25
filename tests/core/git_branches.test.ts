@@ -7,7 +7,6 @@ import {
   checkoutMainWorkspaceBranch,
   createLocalBranchFromRef,
   fetchProjectBranches,
-  fetchRemoteBranch,
   listGitWorktrees,
   listProjectBranches,
   mergeIntoUncheckedOutBranch,
@@ -347,12 +346,11 @@ describe("git branch topology & unchecked-out merge primitives", () => {
 
     const clone = makeTempDir("mgs-git-cn-clone-");
     execFileSync("git", ["clone", remote, clone], { stdio: "ignore" });
-    const fetched = await fetchRemoteBranch(clone, "功能/中文测试分支", "origin");
-    expect(fetched.ok).toBe(true);
+    await fetchProjectBranches(clone, "origin");
     expect(git(clone, ["rev-parse", "refs/remotes/origin/功能/中文测试分支"])).toBe(cnHead);
   });
 
-  test("pushBranchToRemote and fetchRemoteBranch use full refspecs so '+main' never force-pushes or fetches 'main'", async () => {
+  test("pushBranchToRemote uses full refspecs so '+main' never force-pushes 'main'", async () => {
     const { repo, remote } = setupRepoWithRemote();
 
     // Advance remote main independently via a separate clone so remote main has a unique commit.
@@ -377,9 +375,8 @@ describe("git branch topology & unchecked-out merge primitives", () => {
     expect(git(remote, ["rev-parse", "refs/heads/main"])).toBe(remoteMainOid);
     expect(git(remote, ["rev-parse", "refs/heads/+main"])).toBe(plusMainOid);
 
-    // Fetching `+main` in another clone MUST update `refs/remotes/origin/+main` and keep `origin/main` intact.
-    const fetched = await fetchRemoteBranch(other, "+main", "origin");
-    expect(fetched.ok).toBe(true);
+    // Fetching in another clone MUST update `refs/remotes/origin/+main` and keep `origin/main` intact.
+    await fetchProjectBranches(other, "origin");
     expect(git(other, ["rev-parse", "refs/remotes/origin/+main"])).toBe(plusMainOid);
     expect(git(other, ["rev-parse", "refs/remotes/origin/main"])).toBe(remoteMainOid);
   });

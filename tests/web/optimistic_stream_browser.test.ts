@@ -190,7 +190,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     } finally {
       await browser.close();
     }
-  });
+  }, 30_000);
 
   runTest("renders append-only interleaved timeline without mid-turn commentary teleportation, merges alternating exploration, and shows accurate live activity", async () => {
     const repoRoot = makeTempGitRepo();

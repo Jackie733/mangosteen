@@ -11,9 +11,14 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
+
+const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, Message as TungWsMsg},
@@ -338,6 +343,24 @@ async fn http_proxy_handler(
         return StatusCode::BAD_REQUEST.into_response();
     };
 
+    let has_request_body = method != Method::GET && method != Method::HEAD;
+    let has_transfer_encoding = headers.contains_key("transfer-encoding");
+    let validated_content_length: Option<usize> = match headers.get("content-length") {
+        Some(raw) => {
+            let Ok(text) = raw.to_str() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let Ok(len) = text.trim().parse::<usize>() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            if len > MAX_PROXY_REQUEST_BODY_BYTES {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
+            Some(len)
+        }
+        None => None,
+    };
+
     let mut req_builder = state.client_for(&upstream_url).request(req_method, &upstream_url);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
@@ -350,6 +373,11 @@ async fn http_proxy_handler(
         }
         req_builder = req_builder.header(name.as_str(), value.as_bytes());
     }
+    if has_request_body && !has_transfer_encoding {
+        if let Some(len) = validated_content_length {
+            req_builder = req_builder.header("Content-Length", len.to_string());
+        }
+    }
     if let Some(origin) = upstream_origin_from_base(&target.base_url) {
         req_builder = req_builder.header("Origin", origin);
     }
@@ -357,19 +385,37 @@ async fn http_proxy_handler(
         req_builder = req_builder.header("Authorization", format!("Bearer {token}"));
     }
 
-    if method != Method::GET && method != Method::HEAD {
-        match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
-            Ok(bytes) if !bytes.is_empty() => {
-                req_builder = req_builder.body(bytes);
+    let body_limit_exceeded = Arc::new(AtomicBool::new(false));
+    if has_request_body {
+        let exceeded = body_limit_exceeded.clone();
+        let max_bytes = validated_content_length.unwrap_or(MAX_PROXY_REQUEST_BODY_BYTES);
+        let mut total_bytes: usize = 0;
+        let limited_stream = body.into_data_stream().map(move |chunk_res| match chunk_res {
+            Ok(bytes) => {
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > max_bytes {
+                    exceeded.store(true, Ordering::SeqCst);
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "request body exceeds limit",
+                    ))
+                } else {
+                    Ok(bytes)
+                }
             }
-            Ok(_) => {}
-            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
-        }
+            Err(err) => Err(std::io::Error::new(std::io::ErrorKind::Other, err)),
+        });
+        // Stream request body directly to the upstream Hub with a strict 64 MiB cap
+        // without buffering multi-megabyte uploads in RAM.
+        req_builder = req_builder.body(reqwest::Body::wrap_stream(limited_stream));
     }
 
     let upstream_res = match req_builder.send().await {
         Ok(res) => res,
         Err(err) => {
+            if body_limit_exceeded.load(Ordering::SeqCst) {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            }
             let wants_html = method == Method::GET && !uri.path().starts_with("/api/");
             if wants_html {
                 return (
@@ -564,5 +610,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rebind_host.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn preserves_validated_content_length_and_enforces_64mib_limit() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+        let upstream = Router::new().route(
+            "/api/upload",
+            axum::routing::post(|headers: HeaderMap, body: axum::body::Bytes| async move {
+                let cl = headers
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("missing")
+                    .to_string();
+                format!("cl={cl}|len={}", body.len())
+            }),
+        );
+
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream).await;
+        });
+
+        let started = start_local_bridge(Some(BridgeTarget {
+            profile_id: "p1".into(),
+            profile_name: "Test Hub".into(),
+            base_url: format!("http://127.0.0.1:{upstream_port}"),
+            bearer_token: None,
+        }))
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ok = client
+            .post(format!("{}/api/upload", started.url))
+            .header("Origin", &started.url)
+            .body("hello-upload")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.text().await.unwrap(), "cl=12|len=12");
+
+        // Oversized Content-Length (> 64 MiB) is rejected early with 413 without streaming to upstream.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut raw = tokio::net::TcpStream::connect(("127.0.0.1", started.port))
+            .await
+            .unwrap();
+        let req_head = format!(
+            "POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            started.port,
+            started.url,
+            MAX_PROXY_REQUEST_BODY_BYTES + 1
+        );
+        raw.write_all(req_head.as_bytes()).await.unwrap();
+        let mut resp_buf = Vec::new();
+        raw.read_to_end(&mut resp_buf).await.unwrap();
+        let resp_text = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp_text.starts_with("HTTP/1.1 413 "),
+            "expected 413 Payload Too Large, got: {resp_text}"
+        );
+
+        // Chunked streaming body exceeding 64 MiB (without Content-Length) is aborted with 413.
+        let one_mib = axum::body::Bytes::from(vec![b'a'; 1024 * 1024]);
+        let chunks: Vec<Result<axum::body::Bytes, std::io::Error>> =
+            (0..65).map(|_| Ok(one_mib.clone())).collect();
+        let chunked_res = client
+            .post(format!("{}/api/upload", started.url))
+            .header("Origin", &started.url)
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chunked_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

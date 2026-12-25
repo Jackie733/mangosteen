@@ -22,6 +22,7 @@ import { RemotePreviewProxyManager } from "../hub/nodes/remote_preview_proxy.ts"
 import { LOCAL_NODE_ID, parseScopedProjectId } from "../hub/nodes/types.ts";
 import { sendWebhookNotification, type AttentionNotificationKind } from "../hub/notifications.ts";
 import { PreviewManager } from "../hub/preview.ts";
+import { createProjectWatchers } from "../hub/project_watchers.ts";
 import { PrWatcher } from "../hub/pr_watcher.ts";
 import { TerminalManager } from "../hub/terminal.ts";
 import {
@@ -52,7 +53,6 @@ import {
 } from "./auth.ts";
 import { createHubApiHandler } from "./hub_api.ts";
 import { createProjectApiHandler, httpStatusForError, jsonResponse, readBody } from "./project_api.ts";
-import { removeServerDiscovery, writeServerDiscovery, type ServerRuntimeInfo } from "./runtime.ts";
 import { createWebAssets } from "./web_assets.ts";
 
 type WsClientData =
@@ -159,8 +159,6 @@ export async function startMangosteenServer(options: {
 
   const uiSockets = new Set<ServerWebSocket<WsClientData>>();
   const remoteClientTerminalSockets = new Set<ServerWebSocket<WsClientData>>();
-  const watchers = new Map<string, fs.FSWatcher>();
-  const watchDebounces = new Map<string, ReturnType<typeof setTimeout>>();
 
   const STREAM_BATCH_MS = 32;
   const pendingStreamEvents = new Map<string, Record<string, unknown>>();
@@ -300,48 +298,9 @@ export async function startMangosteenServer(options: {
     dispatchAttentionWebhook(ev);
   });
 
-  const ensureWatcherFor = (projectRoot: string) => {
-    if (watchers.has(projectRoot)) return;
-    const mgsDir = path.join(projectRoot, MANGOSTEEN_DIR);
-    if (!fs.existsSync(mgsDir)) return;
-    try {
-      const w = fs.watch(mgsDir, { recursive: true }, (_eventType, filename) => {
-        if (
-          typeof filename === "string" &&
-          (filename.includes(".tmp-") || filename === ".lock" || filename.endsWith("/.lock") || filename.endsWith("\\.lock"))
-        ) {
-          return;
-        }
-        const prevTimer = watchDebounces.get(projectRoot);
-        if (prevTimer) clearTimeout(prevTimer);
-        watchDebounces.set(
-          projectRoot,
-          setTimeout(() => {
-            watchDebounces.delete(projectRoot);
-            broadcastUi({ type: "project.updated", reason: "fs", root: projectRoot, at: Date.now() });
-          }, 80),
-        );
-      });
-      watchers.set(projectRoot, w);
-    } catch {
-      // Non-fatal on unsupported filesystems.
-    }
-  };
-
-  const closeWatcherFor = (projectRoot: string) => {
-    const prevTimer = watchDebounces.get(projectRoot);
-    if (prevTimer) clearTimeout(prevTimer);
-    watchDebounces.delete(projectRoot);
-    const watcher = watchers.get(projectRoot);
-    if (watcher) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore.
-      }
-      watchers.delete(projectRoot);
-    }
-  };
+  const { ensureWatcherFor, closeWatcherFor, closeAll: closeAllWatchers } = createProjectWatchers((ev) => {
+    broadcastUi(ev);
+  });
 
   for (const root of getManagedRoots()) {
     ensureWatcherFor(root);
@@ -827,16 +786,7 @@ export async function startMangosteenServer(options: {
   const actualPort = server.port ?? 0;
   actualBoundPort = actualPort;
   const serverUrl = hubBindUrl(hostname, actualPort);
-  const info: ServerRuntimeInfo = {
-    pid: process.pid,
-    port: actualPort,
-    url: serverUrl,
-    root: defaultRoot,
-    startedAt: Date.now(),
-  };
-  if (options.writeDiscovery !== false) {
-    writeServerDiscovery(info);
-  }
+  const startedAt = Date.now();
   if (hubMode) {
     const staleDaemon = readDaemonInfo();
     if (staleDaemon && staleDaemon.pid !== process.pid && !isPidAlive(staleDaemon.pid)) {
@@ -853,7 +803,7 @@ export async function startMangosteenServer(options: {
       port: actualPort,
       hostname,
       url: serverUrl,
-      startedAt: info.startedAt,
+      startedAt,
       version: packageInfo.version,
       ...(managedService ? { managedService: true } : {}),
     });
@@ -908,18 +858,12 @@ export async function startMangosteenServer(options: {
       shutdownPromise ??= executor.shutdownAll();
       previewManager.stopAll();
       terminalManager.closeAll();
-      for (const timer of watchDebounces.values()) clearTimeout(timer);
-      watchDebounces.clear();
+      closeAllWatchers();
       if (streamFlushTimer) {
         clearTimeout(streamFlushTimer);
         streamFlushTimer = null;
       }
       pendingStreamEvents.clear();
-      for (const w of watchers.values()) w.close();
-      watchers.clear();
-      if (options.writeDiscovery !== false) {
-        removeServerDiscovery(defaultRoot, process.pid);
-      }
       if (hubMode) {
         removeDaemonInfo(process.pid);
       }

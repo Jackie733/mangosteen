@@ -40,10 +40,20 @@ describe("Mangosteen v7 Browser E2E — Persistent Worktree Terminal (M5)", () =
       await page.waitForSelector(`[data-testid="sidebar-task-${task.id}"]`);
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
 
-      // Open right panel via Diff toggle, then switch to Terminal tab
+      // Open right panel via Diff toggle, wait for the slide-open panel to expose the tab, then switch to Terminal tab
       await page.waitForSelector("#mgs-right-panel-toggle");
       await page.click("#mgs-right-panel-toggle");
-      await page.waitForSelector('[data-testid="right-tab-terminal"]');
+      await page.waitForFunction(
+        () => {
+          const panel = document.getElementById("mgs-right-panel");
+          const tab = document.querySelector<HTMLElement>('[data-testid="right-tab-terminal"]');
+          if (!panel || !tab) return false;
+          const panelRect = panel.getBoundingClientRect();
+          const tabRect = tab.getBoundingClientRect();
+          return panelRect.width > 200 && tabRect.width > 0 && tabRect.right <= window.innerWidth;
+        },
+        { timeout: 10_000 },
+      );
       await page.click('[data-testid="right-tab-terminal"]');
 
       // Wait for lazy TerminalTab + xterm + WebSocket connection ("运行中")

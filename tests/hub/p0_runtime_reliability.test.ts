@@ -352,12 +352,12 @@ describe("P0-2: Persistent monotonic dispatchSeq across Hub restarts", () => {
 
     let emittedSession = "sess-after-restart-1";
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
         done: (async () => {
           options.onSessionId(emittedSession);
@@ -420,7 +420,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
     let callIndex = 0;
 
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" }),
@@ -428,7 +428,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
         const idx = ++callIndex;
         promptsSeen.push(options.prompt);
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
           done: (async () => {
             if (idx === 1) {
@@ -485,7 +485,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
     let runCount = 0;
 
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: (ctx: DriverResolveContext) => {
         if (shouldFailResolve && ctx.target.harness === "acp") {
@@ -497,7 +497,7 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
       attach: (_child, options) => {
         const idx = ++runCount;
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
           done: (async () => {
             if (idx === 1) {
@@ -559,12 +559,12 @@ describe("P0-3: Reliable persistent queue (non-LLM commands & startup failure pr
     await createTaskWorktree(repo, task.id);
 
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
         done: (async () => {
           options.onReplyText("在 /check 之后顺利执行");
@@ -662,12 +662,12 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
     });
 
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" }),
       attach: (_child, options: DriverAttachOptions) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
         done: (async () => {
           reviewStarted();
@@ -718,12 +718,12 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
     await createTaskWorktree(repo, task.id);
 
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
         done: (async () => {
           options.onDisplayText("persisted-log-line\n");
@@ -764,7 +764,7 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
 
     let faultMode: "resolve" | "attach" | "none" = "resolve";
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => {
         if (faultMode === "resolve") {
@@ -778,7 +778,7 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
           throw new Error("driver.attach boom");
         }
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
           done: (async () => {
             options.onReplyText("recovered ok");
@@ -827,12 +827,12 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
 
     let releaseLive!: () => void;
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "sleep", args: ["10"], displayCommand: "sleep 10", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" },
         done: (async () => {
           await new Promise<void>((resolve) => {

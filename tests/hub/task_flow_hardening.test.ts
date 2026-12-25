@@ -29,22 +29,18 @@ import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { AgentVerifiedCheckTracker, isReadOnlyInspectionBashCommand, matchAutoCheckCommands } from "../../src/hub/executor/check_reuse.ts";
 import { computeRunCost, estimateTokens } from "../../src/hub/pricing.ts";
-import { readModelTelemetry, recordModelRunOutcome } from "../../src/hub/telemetry.ts";
+import { recordModelRunOutcome, summarizeTelemetry } from "../../src/hub/telemetry.ts";
 import { collectDiagnostics } from "../../src/hub/diagnostics.ts";
-import { buildHarnessCommand, clipArgvPromptSafe, MAX_ARGV_PROMPT_BYTES } from "../../src/hub/harness_cmd.ts";
 import { resolveModelSpec } from "../../src/hub/pricing.ts";
 import { resolveAgyVariant, resolveTargetVariant } from "../../src/hub/routing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
   buildReviewPromptWithMetrics,
-  buildTieredDiffForPrompt,
   buildTurnPromptWithMetrics,
   summarizeTraceSteps,
 } from "../../src/hub/prompt.ts";
 import { normalizeAcpUsage } from "../../src/hub/drivers/acp_driver.ts";
 import { AGY_ACP_PROFILE, resolveAgyAcpSelection } from "../../src/hub/drivers/acp_profiles.ts";
-import { headlessCliDriver, shouldFallbackToHeadless } from "../../src/hub/drivers/headless_driver.ts";
-import { createHarnessStreamAdapter } from "../../src/hub/stream_adapters.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 
@@ -406,44 +402,12 @@ describe("AGY ACP protocol-only routing, config selection & usage normalization"
         target: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "low" },
         targetHarnessInfo: agyInfo,
         action,
-        structuredJsonEnabled: true,
-        disableRpcStdio: true,
-        rpcFallbackHarnesses: new Set(["agy"]),
-        commandBuilderAvailable: true,
         resumedSessionId: "conv-123",
       });
       expect(plan.driver.id).toBe("acp");
       expect(plan.spawn.args).toEqual(["acp"]);
       expect(plan.spawn.stdioPipe).toBe(true);
     }
-
-    expect(
-      headlessCliDriver.canHandle({
-        target: { harness: "agy", model: "gemini-4-neon" },
-        action: "turn",
-        structuredJsonEnabled: true,
-        rpcFallbackHarnesses: new Set(),
-        commandBuilderAvailable: false,
-      }),
-    ).toBe(false);
-
-    expect(
-      shouldFallbackToHeadless({
-        harness: "agy",
-        rpcStdio: true,
-        cancelled: false,
-        timedOut: false,
-        exitCode: 1,
-        handshakeFailed: true,
-      }),
-    ).toBe(false);
-
-    expect(() =>
-      buildHarnessCommand(
-        { harness: "agy", model: "gemini-4-neon", reasoningEffort: "low" },
-        { root: "/tmp/repo", action: "turn", prompt: "hello", harnesses },
-      ),
-    ).toThrow("ACP");
 
     // Family, explicit variant, and historical variant resolution all map to ACP base model + thought_level.
     expect(
@@ -552,10 +516,7 @@ describe("AGY ACP protocol-only routing, config selection & usage normalization"
       totalTokens: 7300,
     });
 
-    // Telemetry computes normalized cacheHitRatio <= 1 and isolates inside temp MANGOSTEEN_HUB_DIR.
-    const isoHub = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-telemetry-iso-"));
-    tempDirs.push(isoHub);
-    process.env.MANGOSTEEN_HUB_DIR = isoHub;
+    // Telemetry records cooldowns in-memory cleanly.
     const snap = recordModelRunOutcome({
       harness: "agy",
       model: "gemini-4-neon",
@@ -563,150 +524,9 @@ describe("AGY ACP protocol-only routing, config selection & usage normalization"
       status: "succeeded",
       durationMs: 1200,
       quotaPool: "google-antigravity",
-      tokens: agyDisjoint.totalTokens,
-      inputTokens: agyDisjoint.inputTokens,
-      cacheReadTokens: agyDisjoint.cacheReadTokens,
     });
-    const entry = snap.entries["agy::gemini-4-neon::turn"]!;
-    expect(entry.totalInputTokens).toBe(81_200);
-    expect(entry.totalCacheReadTokens).toBe(80_000);
-    expect(entry.cacheHitSampleReadTokens).toBe(80_000);
-    expect(entry.cacheHitRatio).toBeGreaterThan(0.98);
-    expect(entry.cacheHitRatio).toBeLessThanOrEqual(1);
-    expect(readModelTelemetry().entries["agy::gemini-4-neon::turn"]?.cacheHitRatio).toBe(entry.cacheHitRatio);
-  });
-
-  test("F-5: legacy model-stats.json upgrade does not mix historical cache reads with new input-tracked cacheHitRatio", () => {
-    const isoHub = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-telemetry-upgrade-"));
-    tempDirs.push(isoHub);
-    process.env.MANGOSTEEN_HUB_DIR = isoHub;
-
-    // Seed legacy v1 model-stats.json that accumulated totalCacheReadTokens without totalInputTokens.
-    const telemetryDir = path.join(isoHub, "telemetry");
-    fs.mkdirSync(telemetryDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(telemetryDir, "model-stats.json"),
-      JSON.stringify(
-        {
-          schemaVersion: 1,
-          updatedAt: Date.now() - 10_000,
-          entries: {
-            "codex::gpt-6.2-sol::turn": {
-              harness: "codex",
-              model: "gpt-6.2-sol",
-              action: "turn",
-              totalRuns: 10,
-              succeededRuns: 10,
-              failedRuns: 0,
-              timedOutRuns: 0,
-              rateLimitedRuns: 0,
-              degradedRuns: 0,
-              totalDurationMs: 50_000,
-              avgDurationMs: 5_000,
-              lastRunAt: Date.now() - 10_000,
-              totalTokens: 500_000,
-              totalCacheReadTokens: 200_000,
-            },
-          },
-          cooldowns: {},
-          poolCooldowns: {},
-        },
-        null,
-        2,
-      ),
-      "utf8",
-    );
-
-    // First post-upgrade run reports 1,000 input tokens and 0 cache read -> cacheHitRatio MUST be 0 (not 1!).
-    const snap1 = recordModelRunOutcome({
-      harness: "codex",
-      model: "gpt-6.2-sol",
-      action: "turn",
-      status: "succeeded",
-      durationMs: 1000,
-      tokens: 1_200,
-      inputTokens: 1_000,
-      cacheReadTokens: 0,
-    });
-    const e1 = snap1.entries["codex::gpt-6.2-sol::turn"]!;
-    expect(e1.totalCacheReadTokens).toBe(200_000);
-    expect(e1.totalInputTokens).toBe(1_000);
-    expect(e1.cacheHitSampleReadTokens).toBe(0);
-    expect(e1.cacheHitRatio).toBe(0);
-
-    // Second post-upgrade run reports 3,000 input and 2,000 cache read -> ratio across matched samples = 2,000 / 4,000 = 0.5.
-    const snap2 = recordModelRunOutcome({
-      harness: "codex",
-      model: "gpt-6.2-sol",
-      action: "turn",
-      status: "succeeded",
-      durationMs: 1000,
-      tokens: 3_500,
-      inputTokens: 3_000,
-      cacheReadTokens: 2_000,
-    });
-    const e2 = snap2.entries["codex::gpt-6.2-sol::turn"]!;
-    expect(e2.totalCacheReadTokens).toBe(202_000);
-    expect(e2.totalInputTokens).toBe(4_000);
-    expect(e2.cacheHitSampleReadTokens).toBe(2_000);
-    expect(e2.cacheHitRatio).toBe(0.5);
-
-    // Third run reporting cacheReadTokens WITHOUT inputTokens preserves totalCacheReadTokens without skewing cacheHitRatio.
-    const snap3 = recordModelRunOutcome({
-      harness: "codex",
-      model: "gpt-6.2-sol",
-      action: "turn",
-      status: "succeeded",
-      durationMs: 1000,
-      cacheReadTokens: 5_000,
-    });
-    const e3 = snap3.entries["codex::gpt-6.2-sol::turn"]!;
-    expect(e3.totalCacheReadTokens).toBe(207_000);
-    expect(e3.totalInputTokens).toBe(4_000);
-    expect(e3.cacheHitSampleInputTokens).toBe(4_000);
-    expect(e3.cacheHitSampleReadTokens).toBe(2_000);
-    expect(e3.cacheHitRatio).toBe(0.5);
-
-    // Legacy entry that ALREADY recorded totalInputTokens (100k) and totalCacheReadTokens (80k)
-    // without paired sample fields initializes both sample counters cleanly on the first new run.
-    const rawStatsPath = path.join(telemetryDir, "model-stats.json");
-    const parsedStats = JSON.parse(fs.readFileSync(rawStatsPath, "utf8")) as { entries: Record<string, unknown> };
-    parsedStats.entries["agy::gemini-4-neon::turn"] = {
-      harness: "agy",
-      model: "gemini-4-neon",
-      action: "turn",
-      totalRuns: 5,
-      succeededRuns: 5,
-      failedRuns: 0,
-      timedOutRuns: 0,
-      rateLimitedRuns: 0,
-      degradedRuns: 0,
-      totalDurationMs: 25_000,
-      avgDurationMs: 5_000,
-      lastRunAt: Date.now() - 5_000,
-      totalTokens: 120_000,
-      totalInputTokens: 100_000,
-      totalCacheReadTokens: 80_000,
-      cacheHitRatio: 0.8,
-    };
-    fs.writeFileSync(rawStatsPath, JSON.stringify(parsedStats, null, 2), "utf8");
-
-    const snap4 = recordModelRunOutcome({
-      harness: "agy",
-      model: "gemini-4-neon",
-      action: "turn",
-      status: "succeeded",
-      durationMs: 1000,
-      tokens: 1_200,
-      inputTokens: 1_000,
-      cacheReadTokens: 800,
-    });
-    const e4 = snap4.entries["agy::gemini-4-neon::turn"]!;
-    expect(e4.totalInputTokens).toBe(101_000);
-    expect(e4.totalCacheReadTokens).toBe(80_800);
-    expect(e4.cacheHitSampleInputTokens).toBe(1_000);
-    expect(e4.cacheHitSampleReadTokens).toBe(800);
-    expect(e4.cacheHitRatio).toBe(0.8);
+    expect(snap.cooldowns).toEqual({});
+    expect(summarizeTelemetry().activeCooldowns).toEqual([]);
   });
 });
 
@@ -1047,12 +867,12 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
 
     let failReview = true;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "native" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "native" },
         done: (async () => {
           options.onSessionId("rev-sess-1");
@@ -1116,12 +936,12 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
 
     let editAfterCheck = false;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
         done: (async () => {
           fs.writeFileSync(path.join(options.cwd, "app.ts"), `export const value = ${editAfterCheck ? 3 : 2};\n`, "utf8");
@@ -1278,7 +1098,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     let lastAction: string = "turn";
     const runActions: string[] = [];
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: (ctx) => {
         lastAction = ctx.action;
@@ -1293,7 +1113,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       attach: (_child, options) => {
         const action = lastAction;
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
           done: (async () => {
             runActions.push(action);
@@ -1409,7 +1229,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     fs.writeFileSync(path.join(wt.path!, "config.js"), "export default { env: 'local-wt' };\n", "utf8");
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({
         command: "/bin/sh",
@@ -1419,7 +1239,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
       attach: (child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
         done: new Promise((resolve) => {
           let stderr = "";
@@ -1487,7 +1307,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     let runSeq = 0;
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({
         command: process.execPath,
@@ -1497,7 +1317,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false, osSandbox: "none" },
         done: (async () => {
           const idx = ++runSeq;
@@ -1583,38 +1403,6 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     ]);
   });
 
-  test("buildTieredDiffForPrompt collapses lockfiles and preserves headers + hunk anchors across files fairly", () => {
-    const lockSection = `diff --git a/bun.lock b/bun.lock\n--- a/bun.lock\n+++ b/bun.lock\n@@ -1,2 +1,200 @@\n${"+lockline\n".repeat(400)}`;
-    const srcA = `diff --git a/src/alpha.ts b/src/alpha.ts\n--- a/src/alpha.ts\n+++ b/src/alpha.ts\n@@ -1,2 +1,50 @@ export function alpha()\n${"+const a = 1;\n".repeat(200)}@@ -200,2 +250,4 @@ export function alphaTail()\n+return true;\n`;
-    const srcB = `diff --git a/src/zeta.ts b/src/zeta.ts\n--- a/src/zeta.ts\n+++ b/src/zeta.ts\n@@ -10,2 +10,5 @@ export function zeta()\n+export const z = 42;\n`;
-    const testSec = `diff --git a/tests/huge.test.ts b/tests/huge.test.ts\n--- a/tests/huge.test.ts\n+++ b/tests/huge.test.ts\n@@ -1,2 +1,200 @@\n${"+expect(1).toBe(1);\n".repeat(300)}`;
-    const combined = [lockSection, srcA, testSec, srcB].join("\n");
-
-    const res = buildTieredDiffForPrompt(combined, 4_000);
-    expect(res.truncated).toBe(true);
-    expect(res.collapsedLockfilesCount).toBe(1);
-    expect(res.text).toContain("collapsed lock/generated file");
-    expect(res.text).toContain("diff --git a/src/alpha.ts b/src/alpha.ts");
-    expect(res.text).toContain("@@ -200,2 +250,4 @@ export function alphaTail()");
-    expect(res.text).toContain("diff --git a/src/zeta.ts b/src/zeta.ts");
-    expect(res.text).toContain("export const z = 42;");
-    expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(4_200);
-  });
-
-  test("buildHarnessCommand delivers codex headless prompt over stdin and bounds argv prompts for headless CLIs", () => {
-    const harnesses = makeHarnesses();
-    const codexCmd = buildHarnessCommand(
-      { harness: "codex", model: "gpt-6.2-sol" },
-      { root: "/repo", action: "turn", prompt: "hello codex prompt", harnesses },
-    );
-    expect(codexCmd.args[codexCmd.args.length - 1]).toBe("-");
-    expect(codexCmd.stdinPrompt).toBe("hello codex prompt");
-
-    const hugePrompt = "A".repeat(MAX_ARGV_PROMPT_BYTES + 20_000);
-    expect(Buffer.byteLength(clipArgvPromptSafe(hugePrompt), "utf8")).toBeLessThanOrEqual(MAX_ARGV_PROMPT_BYTES);
-    expect(clipArgvPromptSafe("short")).toBe("short");
-  });
-
   test("summarizeTraceSteps normalizes repo-relative paths, retains >20 edited files, and records editedFilesCount", () => {
     const events = Array.from({ length: 28 }, (_, i) => ({
       seq: i + 1,
@@ -1653,37 +1441,6 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
     expect(projEntry?.legacyConfigFields).toEqual(["routing", "automation", "automation.autoReview"]);
   });
 
-  test("buildTieredDiffForPrompt enforces maxBytes on a 2,000-hunk file without starving a small second file", () => {
-    const bigHunks = Array.from({ length: 2_000 }, (_, i) => [
-      `@@ -${i * 10 + 1},2 +${i * 10 + 1},2 @@ function f${i}()`,
-      `-const old${i} = ${i};`,
-      `+const next${i} = ${i + 1};`,
-    ].join("\n")).join("\n");
-    const bigFile = [
-      "diff --git a/src/giant.ts b/src/giant.ts",
-      "--- a/src/giant.ts",
-      "+++ b/src/giant.ts",
-      bigHunks,
-    ].join("\n");
-    const smallFile = [
-      "diff --git a/src/small.ts b/src/small.ts",
-      "--- a/src/small.ts",
-      "+++ b/src/small.ts",
-      "@@ -1,2 +1,3 @@",
-      " export const ok = true;",
-      "+export const preservedSmallChange = 'must-not-be-starved';",
-    ].join("\n");
-
-    const res = buildTieredDiffForPrompt(`${bigFile}\n${smallFile}`, 52_000);
-    expect(res.truncated).toBe(true);
-    expect(res.omittedFilesCount).toBe(0);
-    expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(52_000);
-    expect(res.text).toContain("diff --git a/src/giant.ts b/src/giant.ts");
-    expect(res.text).toContain("more hunk(s) omitted");
-    expect(res.text).toContain("diff --git a/src/small.ts b/src/small.ts");
-    expect(res.text).toContain("preservedSmallChange");
-  });
-
   test("buildReviewPromptWithMetrics guides reviewer to run git diff <baselineHead> -- <path> when compacted", async () => {
     const hugeLines = Array.from({ length: 2_000 }, (_, i) => `+export const line_${i} = "${"x".repeat(40)}";`).join("\n");
     const diffText = [
@@ -1707,23 +1464,6 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       codeTreeHash: null,
     });
     expect(built.prompt).toContain(`git diff ${baselineHead} -- <path>`);
-  });
-
-  test("buildTieredDiffForPrompt enforces maxBytes on a diff containing ONLY 500 collapsed .snap files", () => {
-    const snapDiff = Array.from({ length: 500 }, (_, i) => [
-      `diff --git a/__snapshots__/case_${String(i).padStart(4, "0")}.snap b/__snapshots__/case_${String(i).padStart(4, "0")}.snap`,
-      `--- a/__snapshots__/case_${String(i).padStart(4, "0")}.snap`,
-      `+++ b/__snapshots__/case_${String(i).padStart(4, "0")}.snap`,
-      "@@ -1,2 +1,2 @@",
-      `-old snapshot ${i}`,
-      `+new snapshot ${i}`,
-    ].join("\n")).join("\n");
-
-    const res = buildTieredDiffForPrompt(snapDiff, 52_000);
-    expect(res.truncated).toBe(true);
-    expect(res.collapsedLockfilesCount).toBe(500);
-    expect(res.omittedFilesCount).toBeGreaterThan(0);
-    expect(Buffer.byteLength(res.text, "utf8")).toBeLessThanOrEqual(52_000);
   });
 
   test("buildTurnPromptWithMetrics sends language update on empty-context native_resume when outputLanguage changes", async () => {
@@ -1946,7 +1686,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
 
     const reviewPrompts: string[] = [];
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-review", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
@@ -1963,7 +1703,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
           "```",
         ].join("\n");
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
           done: (async () => {
             options.onReplyText(reply);

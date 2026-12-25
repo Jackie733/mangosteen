@@ -6,6 +6,7 @@ import {
   type ProjectBranchesResponse,
   type TaskBranchMode,
 } from "../../core/types.ts";
+import { browserStorage, readPrefixedStorageEntries, type StorageLike } from "./storageHelpers.ts";
 
 /** 按项目记住 Composer 上次显式选择的分支执行模式与分支，仅保存在本地浏览器。 */
 export const LAST_BRANCH_KEY_PREFIX = "mgs-composer-last-branch::";
@@ -14,14 +15,6 @@ export interface BranchSelection {
   branchMode: TaskBranchMode;
   branch: string;
   branchSource: BranchRefSource;
-}
-
-interface StorageLike {
-  readonly length: number;
-  key: (index: number) => string | null;
-  getItem: (key: string) => string | null;
-  setItem: (key: string, value: string) => void;
-  removeItem: (key: string) => void;
 }
 
 export interface LastBranchState {
@@ -46,36 +39,20 @@ export function normalizeBranchSelection(raw: unknown): BranchSelection | null {
   return { branchMode, branch, branchSource };
 }
 
-function browserStorage(): StorageLike | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function readAllSelections(storage: StorageLike | null): Record<string, BranchSelection> | null {
-  if (!storage) return {};
-  try {
-    const out: Record<string, BranchSelection> = {};
-    for (let i = 0; i < storage.length; i += 1) {
-      const name = storage.key(i);
-      if (typeof name !== "string" || !name.startsWith(LAST_BRANCH_KEY_PREFIX)) continue;
-      const projectKey = name.slice(LAST_BRANCH_KEY_PREFIX.length);
-      if (!projectKey) continue;
-      const raw = storage.getItem(name);
-      if (!raw) continue;
-      try {
-        const parsed = normalizeBranchSelection(JSON.parse(raw));
-        if (parsed) out[projectKey] = parsed;
-      } catch {
-        // Ignore corrupt entry.
-      }
+  const entries = readPrefixedStorageEntries(storage, LAST_BRANCH_KEY_PREFIX);
+  if (entries === null) return null;
+  const out: Record<string, BranchSelection> = {};
+  for (const [projectKey, raw] of entries) {
+    if (!raw) continue;
+    try {
+      const parsed = normalizeBranchSelection(JSON.parse(raw));
+      if (parsed) out[projectKey] = parsed;
+    } catch {
+      // Ignore corrupt entry.
     }
-    return out;
-  } catch {
-    return null;
   }
+  return out;
 }
 
 export function createLastBranchStore(storage: StorageLike | null = browserStorage()) {

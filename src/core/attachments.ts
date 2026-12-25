@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteBuffer, canonicalRoot, readJsonStrict, resolveSafePath } from "./fs.ts";
+import { CONTROL_CHARS, LONE_SURROGATE, SHA256_RE, TOKEN_ID_RE, truncateUtf8 } from "./validate/primitives.ts";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_CAPTION_CHARS,
@@ -63,10 +64,6 @@ export const ATTACHMENT_ALLOWED_EXTENSIONS = Object.keys(ATTACHMENT_MIME_BY_EXT)
 export const ATTACHMENT_STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 
 const ATTACHMENT_ID_RE = /^ATT-[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/;
-const TOKEN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SHA256_RE = /^[a-f0-9]{64}$/;
-const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export function isAttachmentId(value: unknown): value is string {
   return typeof value === "string" && ATTACHMENT_ID_RE.test(value);
@@ -98,15 +95,7 @@ export function normalizeAttachmentName(raw: string): string {
   const suffixBytes = Buffer.byteLength(suffix, "utf8");
   const maxBaseBytes = Math.max(1, MAX_ATTACHMENT_NAME_CHARS - suffixBytes);
   if (Buffer.byteLength(base, "utf8") > maxBaseBytes) {
-    let usedBytes = 0;
-    let truncated = "";
-    for (const ch of base) {
-      const chBytes = Buffer.byteLength(ch, "utf8");
-      if (usedBytes + chBytes > maxBaseBytes) break;
-      truncated += ch;
-      usedBytes += chBytes;
-    }
-    base = truncated.trim() || "attachment";
+    base = truncateUtf8(base, maxBaseBytes).text.trim() || "attachment";
   }
   const candidate = `${base}${suffix}`;
   if (Buffer.byteLength(candidate, "utf8") > MAX_ATTACHMENT_NAME_CHARS) {
@@ -176,15 +165,7 @@ export function normalizeAttachmentCaption(raw: string | undefined): string | un
   }
   const ellipsis = "…";
   const budget = Math.max(0, MAX_ATTACHMENT_CAPTION_CHARS - Buffer.byteLength(ellipsis, "utf8"));
-  let used = 0;
-  let out = "";
-  for (const ch of cleaned) {
-    const chBytes = Buffer.byteLength(ch, "utf8");
-    if (used + chBytes > budget) break;
-    out += ch;
-    used += chBytes;
-  }
-  const result = `${out.trimEnd()}${ellipsis}`;
+  const result = `${truncateUtf8(cleaned, budget).text.trimEnd()}${ellipsis}`;
   return Buffer.byteLength(result, "utf8") <= MAX_ATTACHMENT_CAPTION_CHARS ? result : undefined;
 }
 
@@ -248,7 +229,7 @@ function isSafeDisplayName(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.trim().length > 0 &&
-    Buffer.byteLength(value, "utf8") <= MAX_ATTACHMENT_NAME_CHARS * 4 &&
+    Buffer.byteLength(value, "utf8") <= MAX_ATTACHMENT_NAME_CHARS &&
     !CONTROL_CHARS.test(value) &&
     !LONE_SURROGATE.test(value)
   );
@@ -693,19 +674,6 @@ export function copyAttachments(
     throw error;
   }
   return metas.map((m) => ({ ...m }));
-}
-
-export function verifyAttachmentIntegrity(baseDir: string, meta: AttachmentMeta): boolean {
-  try {
-    if (!fs.existsSync(baseDir)) return false;
-    const base = canonicalRoot(baseDir);
-    const filePath = resolveSafePath(base, attachmentFileName(meta));
-    if (fs.lstatSync(filePath).isSymbolicLink()) return false;
-    const bytes = fs.readFileSync(filePath);
-    return bytes.length === meta.size && createHash("sha256").update(bytes).digest("hex") === meta.sha256;
-  } catch {
-    return false;
-  }
 }
 
 export interface ServedAttachment {

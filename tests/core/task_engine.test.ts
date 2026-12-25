@@ -12,7 +12,6 @@ import {
   createTask,
   createTaskPr,
   createTaskWorktree,
-  dequeueTurn,
   discoverProjectSkills,
   enqueueTurn,
   ensureTaskWorktreeMounted,
@@ -25,9 +24,11 @@ import {
   listTasks,
   listTaskWipCheckpoints,
   mergeTaskToMain,
+  peekQueuedTurn,
   pushTaskDeliveryToRemote,
   recycleIdleCleanWorktrees,
   recordTaskReview,
+  removeQueuedTurn,
   rollbackTaskToWipCheckpoint,
   runTaskChecks,
   saveTaskPlan,
@@ -199,9 +200,11 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     });
     expect(afterMsg.title).toBe("重构登录重试逻辑并补单元测试");
 
-    await enqueueTurn(repoRoot, created.id, { text: "顺便检查一下超时日志", mode: "auto" });
-    const { turn } = await dequeueTurn(repoRoot, created.id);
-    expect(turn?.text).toBe("顺便检查一下超时日志");
+    const queued = await enqueueTurn(repoRoot, created.id, { text: "顺便检查一下超时日志", mode: "auto" });
+    const peeked = await peekQueuedTurn(repoRoot, created.id);
+    expect(peeked.turn?.text).toBe("顺便检查一下超时日志");
+    await removeQueuedTurn(repoRoot, created.id, queued.queued.id);
+    expect((await peekQueuedTurn(repoRoot, created.id)).turn).toBeNull();
 
     await saveTaskPlan(repoRoot, created.id, "# Plan\n- Step 1\n");
     const detail = getTask(repoRoot, created.id);

@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { isProcessAlive } from "../core/fs.ts";
 import { buildSelfSpawnArgs, isCompiledBinary } from "../core/runtime_binary.ts";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,15 +19,7 @@ const DEFAULT_HUB_PORT = 4318;
 const DEFAULT_HUB_HOST = "127.0.0.1";
 const MAX_HUB_LOG_BYTES = 5 * 1024 * 1024;
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
+const isPidAlive = isProcessAlive;
 
 export async function isDaemonHealthy(info: DaemonInfo, hubDir = resolveHubDir()): Promise<boolean> {
   if (!isPidAlive(info.pid)) return false;

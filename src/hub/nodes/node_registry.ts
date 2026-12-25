@@ -1,8 +1,9 @@
-import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteJson, readJsonStrict } from "../../core/fs.ts";
+import { encodeScryptSecret, verifyScryptSecret } from "../../core/scrypt.ts";
 import { resolveHubDir } from "../registry.ts";
 import {
   isValidRemoteNodeId,
@@ -29,23 +30,8 @@ function generateNodeToken(): string {
   return `${NODE_TOKEN_PREFIX}${randomBytes(24).toString("base64url")}`;
 }
 
-function encodeTokenHash(token: string): string {
-  const salt = randomBytes(16).toString("hex");
-  const hash = scryptSync(token, Buffer.from(salt, "hex"), 64).toString("hex");
-  return `scrypt$${salt}$${hash}`;
-}
-
-function verifyTokenHash(token: string, encoded: string): boolean {
-  const parts = encoded.split("$");
-  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
-  try {
-    const expected = Buffer.from(parts[2]!, "hex");
-    const actual = scryptSync(token, Buffer.from(parts[1]!, "hex"), expected.length);
-    return expected.length === actual.length && timingSafeEqual(expected, actual);
-  } catch {
-    return false;
-  }
-}
+const encodeTokenHash = encodeScryptSecret;
+const verifyTokenHash = verifyScryptSecret;
 
 export function normalizeNodeId(raw: string): string {
   const cleaned = raw

@@ -54,6 +54,9 @@ function buildDefaultPlanPrompt(isGeneral: boolean, messages?: readonly TaskMess
  * queued turns, and never drop queued turns on startup failures.
  */
 export class TurnDispatcher {
+  private readonly drainingTasks = new Set<string>();
+  private readonly drainAgainTasks = new Set<string>();
+
   constructor(
     private readonly deps: {
       supervisor: RunSupervisor;
@@ -266,6 +269,7 @@ export class TurnDispatcher {
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId, { skipLock: true });
         const steerText = buildSteerPromptText({
           projectRoot: base,
+          codeRoot: activeHandle.codeRoot,
           taskId,
           text: input.text.trim(),
           mentions: input.mentions,
@@ -427,7 +431,23 @@ export class TurnDispatcher {
   async drainNextQueuedTurn(root: string, taskId: string): Promise<void> {
     const base = canonicalRoot(root);
     const key = makeTaskKey(base, taskId);
+    if (this.drainingTasks.has(key)) {
+      this.drainAgainTasks.add(key);
+      return;
+    }
+    this.drainingTasks.add(key);
+    try {
+      do {
+        this.drainAgainTasks.delete(key);
+        await this.drainNextQueuedTurnOnce(base, taskId, key);
+      } while (this.drainAgainTasks.has(key) && !this.deps.supervisor.isTaskBusy(base, taskId));
+    } finally {
+      this.drainAgainTasks.delete(key);
+      this.drainingTasks.delete(key);
+    }
+  }
 
+  private async drainNextQueuedTurnOnce(base: string, taskId: string, key: string): Promise<void> {
     while (!this.deps.supervisor.isTaskBusy(base, taskId)) {
       let peeked: Awaited<ReturnType<typeof peekQueuedTurn>>;
       try {
@@ -448,6 +468,7 @@ export class TurnDispatcher {
 
       this.deps.supervisor.addPendingStart(key);
       let appendedUserMsgId: string | undefined;
+      let capturedCheckpointRef: string | undefined;
       try {
         if (isGeneral && (command === "check" || command === "review")) {
           await removeQueuedTurn(base, taskId, nextTurn.id);
@@ -479,6 +500,7 @@ export class TurnDispatcher {
         if (command === "review") {
           const msgId = `msg-${randomBytes(5).toString("hex")}`;
           const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
+          capturedCheckpointRef = checkpoint?.refName ?? undefined;
           const { message } = await appendTaskMessage(base, taskId, {
             id: msgId,
             role: "user",
@@ -505,6 +527,7 @@ export class TurnDispatcher {
         }
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
+        capturedCheckpointRef = checkpoint?.refName ?? undefined;
         const { message: userMsg } = await appendTaskMessage(base, taskId, {
           id: msgId,
           role: "user",
@@ -538,9 +561,13 @@ export class TurnDispatcher {
         this.deps.emit({ type: "task.updated", root: base, taskId });
         return;
       } catch (err) {
-        // Preserve the queued turn and roll back the uncommitted user message on startup failure.
+        // Preserve the queued turn and roll back the uncommitted user message + pinned snapshot ref on startup failure.
         if (appendedUserMsgId) {
           await removeTaskMessage(base, taskId, appendedUserMsgId).catch(() => {});
+        }
+        if (capturedCheckpointRef) {
+          deleteWorktreeSnapshotRef(base, capturedCheckpointRef);
+          deleteWorktreeSnapshotRef(base, `${capturedCheckpointRef}-idx`);
         }
         const msg = err instanceof Error ? err.message : String(err);
         await updateTaskMeta(base, taskId, {

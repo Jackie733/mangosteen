@@ -2,7 +2,9 @@ import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { isProcessAlive } from "../../core/fs.ts";
+import { isProcessGroupAlive } from "../executor/types.ts";
+import { createLineFramer } from "./jsonrpc_process.ts";
 import {
   formatElicitationAnswerPrompt,
   formatElicitationAnswerSummary,
@@ -29,13 +31,12 @@ import {
 } from "../acp_config.ts";
 import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
-import { buildHarnessIsolationArgs, isSessionExpiredRpcError } from "../harness_cmd.ts";
+import { isSessionExpiredRpcError } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import { clampEffortToModel } from "../routing.ts";
 import {
   classifyToolName,
   extractTouchedFiles,
-  extractMgsCommand,
   formatToolInputBounded,
   formatToolOutputBounded,
   formatTraceTextBounded,
@@ -44,7 +45,6 @@ import {
   type PartialTraceEvent,
 } from "../stream_adapters.ts";
 import type { DiscoveredModel, HarnessSlashCommand } from "../types.ts";
-import { rpcEligible } from "./eligibility.ts";
 import type { AcpHarnessProfile } from "./acp_profiles.ts";
 import type {
   DriverAttachOptions,
@@ -61,6 +61,8 @@ import type {
 export interface AcpSessionOptions {
   cwd: string;
   prompt: string;
+  developerInstructions?: string;
+  promptWithoutRolePrefix?: string;
   fallbackFreshPrompt?: string | (() => string);
   nativeSlashPrompt?: NativeSlashPromptPayload;
   fallbackNativeSlashPrompt?: () => NativeSlashPromptPayload;
@@ -81,6 +83,7 @@ export interface AcpSessionOptions {
   onSessionTitle?: (title: string) => void;
   onEffectiveModel?: (update: { model?: string; fallback?: boolean }) => void;
   onAvailableCommands?: (commands: HarnessSlashCommand[]) => void;
+  onDiscoveredModels?: (models: Array<{ id: string; label?: string }>) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
   onTraceEvent?: (event: PartialTraceEvent) => void;
   onContextUsage?: (update: { contextTokens?: number; contextWindow?: number; usage?: RunTokenUsage }) => void;
@@ -107,7 +110,11 @@ export interface AcpHandle {
     reusable?: boolean;
   }>;
   cancel: () => void;
-  gracefulInterrupt: (graceMs?: number, onBeforeInterrupt?: () => void) => Promise<boolean>;
+  gracefulInterrupt: (
+    graceMs?: number,
+    onBeforeInterrupt?: () => void,
+    onBeforeHardCancel?: () => void,
+  ) => Promise<boolean>;
   steer: (input: { text: string; steerId: string }) => Promise<SteerResult>;
 }
 
@@ -279,18 +286,35 @@ function toApprovalKind(permClass: ToolPermissionClass): ApprovalKind {
   return "other";
 }
 
+const ACP_WRITE_AUTO_MODES = new Set([
+  "yolo",
+  "bypassPermissions",
+  "bypass-permissions",
+  "acceptEdits",
+  "accept-edits",
+  "build",
+  "full-auto",
+  "auto-edit",
+]);
+
+function isRestrictedAcpPolicy(policy: RunPermissionPolicy): boolean {
+  return policy === "plan" || policy === "active_review";
+}
+
 /**
  * 从 Agent 宣告的会话模式中选择当前操作支持的第一个候选。
  * 写入运行优先匹配通用 ACP 的 `yolo`、`build` 或 AGY `accept-edits`
  * （AGY 的 `accept-edits` 自动批准工作区内编辑，Shell 命令仍走 `session/request_permission` 守住审批策略）。
+ * 只读/方案模式优先匹配 `plan`，并回退到 `readOnly`/`ask`/`default` 以脱离热会话上的全自动写入模式。
  */
 export function resolveAcpNativeModeCandidates(
   policy: RunPermissionPolicy,
-  osSandboxActive: boolean,
+  _osSandboxActive = false,
 ): string[] {
-  if (policy === "plan") return ["plan", "dontAsk"];
-  if (policy === "active_review") return osSandboxActive ? ["plan", "yolo", "dontAsk"] : ["plan", "dontAsk"];
-  return ["yolo", "build", "accept-edits"];
+  if (isRestrictedAcpPolicy(policy)) {
+    return ["plan", "readOnly", "read-only", "ask", "default"];
+  }
+  return ["yolo", "bypassPermissions", "build", "acceptEdits", "accept-edits"];
 }
 
 function extractAcpContentText(content: unknown): string {
@@ -400,9 +424,10 @@ function buildAcpPromptBlocks(
   return blocks;
 }
 
-function extractConfigOptionValues(options: unknown): string[] {
+function extractConfigOptionEntries(options: unknown): Array<{ id: string; label?: string }> {
   if (!Array.isArray(options)) return [];
-  const out: string[] = [];
+  const out: Array<{ id: string; label?: string }> = [];
+  const seen = new Set<string>();
   const pushOption = (entry: unknown) => {
     if (!entry || typeof entry !== "object") return;
     const rec = entry as Record<string, unknown>;
@@ -410,16 +435,28 @@ function extractConfigOptionValues(options: unknown): string[] {
       for (const nested of rec.options) pushOption(nested);
       return;
     }
-    const val =
+    const id =
       typeof rec.value === "string"
-        ? rec.value
+        ? rec.value.trim()
         : typeof rec.id === "string"
-          ? rec.id
+          ? rec.id.trim()
           : "";
-    if (val && !out.includes(val)) out.push(val);
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const label =
+      typeof rec.name === "string" && rec.name.trim()
+        ? rec.name.trim()
+        : typeof rec.label === "string" && rec.label.trim()
+          ? rec.label.trim()
+          : undefined;
+    out.push(label ? { id, label } : { id });
   };
   for (const item of options) pushOption(item);
   return out;
+}
+
+function extractConfigOptionValues(options: unknown): string[] {
+  return extractConfigOptionEntries(options).map((entry) => entry.id);
 }
 
 function normalizeEffortAlias(raw: string): ReasoningEffort | undefined {
@@ -639,23 +676,7 @@ function createTurnBinding(options: AcpSessionOptions): AcpTurnBinding {
   };
 }
 
-function isProcessGroupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
+const isPidAlive = isProcessAlive;
 
 function sendProcessGroupSignal(child: ChildProcess, signal: NodeJS.Signals): boolean {
   const pid = child.pid;
@@ -847,7 +868,6 @@ export function createAcpClientConnection(
   let supportsSessionLoad = false;
   let supportsSessionResume = false;
   let supportsSystemPromptAppend = false;
-  let lineBuf = "";
   let activeSession: AcpActiveSessionState | null = null;
   let currentTurn: AcpTurnBinding | null = null;
   let titleWatch: {
@@ -1071,6 +1091,17 @@ export function createAcpClientConnection(
       activeSession.currentConfigOptions = raw.filter(
         (item): item is Record<string, unknown> => Boolean(item) && typeof item === "object",
       );
+      if (profile.harness === "acp" && currentTurn?.options.onDiscoveredModels) {
+        const modelConfig = activeSession.currentConfigOptions.find(
+          (c) => c?.id === "model" || c?.category === "model",
+        );
+        if (modelConfig) {
+          const discovered = extractConfigOptionEntries(modelConfig.options);
+          if (discovered.length > 0) {
+            currentTurn.options.onDiscoveredModels(discovered);
+          }
+        }
+      }
     }
   };
 
@@ -1431,7 +1462,6 @@ export function createAcpClientConnection(
       const rawInput = update.rawInput !== undefined ? update.rawInput : update.args;
       const summary = summarizeToolInput(rawInput) || rawTitle || rawName || "";
       const category = classifyToolName(toolKind || rawName || toolName, rawInput);
-      const mgsCommand = extractMgsCommand(toolName, rawInput);
       const files = Array.from(
         new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
       ).slice(0, 24);
@@ -1447,7 +1477,6 @@ export function createAcpClientConnection(
         files,
         rawInput,
         command: extractCommandFromRawInput(rawInput),
-        mgsCommand,
         ended: false,
       });
 
@@ -1461,7 +1490,6 @@ export function createAcpClientConnection(
         ...(inp.text !== undefined ? { inputText: inp.text } : {}),
         ...(inp.truncated ? { inputTruncated: true } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
-        ...(mgsCommand ? { mgsCommand } : {}),
       });
       const initialStatus = typeof update.status === "string" ? update.status.toLowerCase() : "";
       if (initialStatus === "pending" && isAgyAskQuestionTool(rawName, toolName)) {
@@ -1487,7 +1515,6 @@ export function createAcpClientConnection(
         const rawInput = update.rawInput !== undefined ? update.rawInput : update.args;
         const summary = summarizeToolInput(rawInput) || rawTitle || rawName || "";
         const category = classifyToolName(toolKind || rawName || toolName, rawInput);
-        const mgsCommand = extractMgsCommand(toolName, rawInput);
         const files = Array.from(
           new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
         ).slice(0, 24);
@@ -1503,7 +1530,6 @@ export function createAcpClientConnection(
           files,
           rawInput,
           command: extractCommandFromRawInput(rawInput),
-          mgsCommand,
           ended: false,
         };
         turn.activeTools.set(callId, created);
@@ -1517,7 +1543,6 @@ export function createAcpClientConnection(
           ...(inp.text !== undefined ? { inputText: inp.text } : {}),
           ...(inp.truncated ? { inputTruncated: true } : {}),
           ...(files.length > 0 ? { filesTouched: files } : {}),
-          ...(mgsCommand ? { mgsCommand } : {}),
         });
       }
 
@@ -1534,6 +1559,19 @@ export function createAcpClientConnection(
         }
         if (status === "pending" && isAgyAskQuestionTool(rawName, targetTool.toolName)) {
           scheduleSyntheticAskQuestion(turn, callId, effectiveRawInput);
+        }
+        if (!isTerminal && (status === "in_progress" || Array.isArray(update.content))) {
+          const progressText = Array.isArray(update.content) ? extractAcpContentText(update.content).trim() : "";
+          const statusTitle = typeof update.title === "string" && update.title.trim() ? update.title.trim() : "";
+          if (progressText || statusTitle) {
+            turn.options.onTraceEvent?.({
+              type: "tool.progress",
+              turnIndex: Math.max(1, turn.turnIndex),
+              callId: targetTool.callId,
+              ...(progressText ? { outputDelta: progressText.slice(0, 512) } : {}),
+              ...(statusTitle && statusTitle !== targetTool.toolName ? { statusText: statusTitle.slice(0, 200) } : {}),
+            });
+          }
         }
       }
       if (isTerminal && targetTool && !targetTool.ended) {
@@ -1595,7 +1633,13 @@ export function createAcpClientConnection(
           })
           .filter(Boolean);
         if (lines.length > 0) {
-          currentTurn.options.onDisplayText?.(`📋 Plan:\n${lines.join("\n")}\n`);
+          const formatted = `📋 Plan:\n${lines.join("\n")}`;
+          currentTurn.options.onDisplayText?.(`${formatted}\n`);
+          currentTurn.options.onTraceEvent?.({
+            type: "thinking",
+            turnIndex: Math.max(1, currentTurn.turnIndex),
+            text: formatted,
+          });
         }
       }
       return;
@@ -1706,33 +1750,10 @@ export function createAcpClientConnection(
     }
   };
 
-  const utf8Decoder = new StringDecoder("utf8");
-  const onStdoutData = (buf: Buffer) => {
-    if (buf.length > 0) currentTurn?.options.onActivity?.();
-    const chunk = utf8Decoder.write(buf);
-    let nlIdx = chunk.indexOf("\n");
-    if (nlIdx === -1) {
-      lineBuf += chunk;
-      return;
-    }
-    let start = 0;
-    let first = true;
-    while (nlIdx !== -1) {
-      const piece = chunk.slice(start, nlIdx);
-      let line = first ? lineBuf + piece : piece;
-      if (first) {
-        lineBuf = "";
-        first = false;
-      }
-      if (line.endsWith("\r")) line = line.slice(0, -1);
-      handleLine(line);
-      start = nlIdx + 1;
-      nlIdx = chunk.indexOf("\n", start);
-    }
-    if (start < chunk.length) {
-      lineBuf = chunk.slice(start);
-    }
-  };
+  const lineFramer = createLineFramer(handleLine, {
+    onActivity: () => currentTurn?.options.onActivity?.(),
+  });
+  const onStdoutData = (buf: Buffer) => lineFramer.push(buf);
 
   const rejectAllPending = (err: Error) => {
     for (const req of pending.values()) {
@@ -1753,7 +1774,7 @@ export function createAcpClientConnection(
       currentTurn.runFinished = true;
       currentTurn.promptActive = false;
     }
-    if (!expectedShutdown) {
+    if (pending.size > 0 || !expectedShutdown) {
       rejectAllPending(new Error(`${profile.logName} exited unexpectedly (code=${code ?? "null"})`));
     }
   };
@@ -1960,10 +1981,9 @@ export function createAcpClientConnection(
               options.onWarning?.(`[mangosteen] ⚠️ ${profile.logName} 原生会话已失效，已自动切换为完整交接上下文重建会话\n`);
             }
             const nativeSlashForNew = getEffectiveNativeSlash();
-            const appendSystemPrompt =
-              supportsSystemPromptAppend && nativeSlashForNew?.contextPrefix.trim()
-                ? nativeSlashForNew.contextPrefix.trim()
-                : undefined;
+            const appendSystemPrompt = supportsSystemPromptAppend
+              ? nativeSlashForNew?.contextPrefix.trim() || options.developerInstructions?.trim() || undefined
+              : undefined;
             sessionResult = await sendRequest<Record<string, unknown>>("session/new", {
               cwd: options.cwd,
               mcpServers: [],
@@ -1993,11 +2013,22 @@ export function createAcpClientConnection(
             typeof rawModelsField?.currentModelId === "string" && rawModelsField.currentModelId.trim()
               ? rawModelsField.currentModelId.trim()
               : undefined;
-          const availableModelIds = Array.isArray(rawModelsField?.availableModels)
+          const rawAvailableModels = Array.isArray(rawModelsField?.availableModels)
             ? (rawModelsField.availableModels as Array<Record<string, unknown>>)
-                .map((m) => (typeof m?.modelId === "string" ? m.modelId : typeof m?.id === "string" ? m.id : ""))
-                .filter(Boolean)
             : [];
+          const availableModelIds = rawAvailableModels
+            .map((m) => (typeof m?.modelId === "string" ? m.modelId : typeof m?.id === "string" ? m.id : ""))
+            .filter(Boolean);
+          if (profile.harness === "acp" && options.onDiscoveredModels && rawAvailableModels.length > 0) {
+            const discovered = rawAvailableModels
+              .map((m) => {
+                const id = typeof m?.modelId === "string" ? m.modelId : typeof m?.id === "string" ? m.id : "";
+                const label = typeof m?.name === "string" ? m.name : typeof m?.label === "string" ? m.label : undefined;
+                return id ? { id, ...(label ? { label } : {}) } : null;
+              })
+              .filter((m): m is { id: string; label?: string } => Boolean(m));
+            if (discovered.length > 0) options.onDiscoveredModels(discovered);
+          }
 
           const rawModesField =
             sessionResult.modes && typeof sessionResult.modes === "object"
@@ -2174,6 +2205,11 @@ export function createAcpClientConnection(
         // Calibration 5: Never silently trap a user on the old model after resuming a shared runtime session!
         // If explicit model switching fails on a resumed session, transparently fall back to a fresh session/new.
         if (!switchedOk && actuallyResumed === true && targetModel && targetModel !== "default") {
+          if (options.nativeSlashPrompt?.requireExistingSession) {
+            throw new Error(
+              `${profile.logName} 续聊会话无法切换至目标模型 ${targetModel}，无法在空会话上执行 /${options.nativeSlashPrompt.command}`,
+            );
+          }
           modelSwitchFailedOnResume = true;
           actuallyResumed = false;
           modelFallback = false;
@@ -2181,10 +2217,9 @@ export function createAcpClientConnection(
             `[mangosteen] ⚠️ ${profile.logName} 续聊会话无法切换至目标模型 ${targetModel}，已自动新建干净会话并注入交接上下文\n`,
           );
           const nativeSlashForNew = getEffectiveNativeSlash();
-          const appendSystemPrompt =
-            supportsSystemPromptAppend && nativeSlashForNew?.contextPrefix.trim()
-              ? nativeSlashForNew.contextPrefix.trim()
-              : undefined;
+          const appendSystemPrompt = supportsSystemPromptAppend
+            ? nativeSlashForNew?.contextPrefix.trim() || options.developerInstructions?.trim() || undefined
+            : undefined;
           const freshResult = await sendRequest<Record<string, unknown>>("session/new", {
             cwd: options.cwd,
             mcpServers: [],
@@ -2277,6 +2312,25 @@ export function createAcpClientConnection(
           }
         }
 
+        // Guard restricted turns (Plan / Review / Read-Only): never dispatch a restricted turn
+        // on a session that remains stuck in an auto-write/full-access mode (e.g. a warm `yolo`
+        // session whose downgrade RPC failed or that advertises no non-write mode).
+        if (isRestrictedAcpPolicy(options.permissionPolicy)) {
+          const latestModeConfig = activeSession.currentConfigOptions.find(
+            (c) => c?.id === "mode" || c?.category === "mode",
+          );
+          const effectiveMode =
+            (typeof latestModeConfig?.currentValue === "string" && latestModeConfig.currentValue.trim()
+              ? latestModeConfig.currentValue.trim()
+              : undefined) ?? activeSession.currentModeId;
+          if (effectiveMode && ACP_WRITE_AUTO_MODES.has(effectiveMode)) {
+            tainted = true;
+            throw new Error(
+              `${profile.logName} 无法从自动写入模式 (${effectiveMode}) 切换到只读/方案模式，已中止本次只读执行以防意外改动代码`,
+            );
+          }
+        }
+
         if (targetEffort) {
           const effortConfig = activeSession.currentConfigOptions.find((c) => {
             const id = typeof c?.id === "string" ? c.id.toLowerCase() : "";
@@ -2348,7 +2402,10 @@ export function createAcpClientConnection(
             effectiveNativeSlash.isNoArgCommand
             ? effectiveNativeSlash.rawUserText
             : `${effectiveNativeSlash.rawUserText}\n\n${effectiveNativeSlash.contextPrefix.trim()}`
-          : (resolvedFallbackPrompt ?? options.prompt);
+          : (resolvedFallbackPrompt ??
+            (contextInjectedViaSystemPrompt && options.promptWithoutRolePrefix
+              ? options.promptWithoutRolePrefix
+              : options.prompt));
         let currentAttachments: readonly DriverInputAttachment[] | undefined =
           actuallyResumed === false && options.fallbackInputAttachments
             ? options.fallbackInputAttachments
@@ -2372,10 +2429,7 @@ export function createAcpClientConnection(
             turn.promptActive = false;
           }
 
-          if (lineBuf.trim()) {
-            handleLine(lineBuf);
-            lineBuf = "";
-          }
+          lineFramer.flush();
           flushBuffers(turn);
 
           if (turn.steerCancelInFlight) {
@@ -2571,7 +2625,11 @@ export function createAcpClientConnection(
       rejectAllPending(new Error("cancelled"));
     };
 
-    const gracefulInterrupt = async (graceMs = 4000, onBeforeInterrupt?: () => void): Promise<boolean> => {
+    const gracefulInterrupt = async (
+      graceMs = 4000,
+      onBeforeInterrupt?: () => void,
+      onBeforeHardCancel?: () => void,
+    ): Promise<boolean> => {
       if (turn.runFinished) return true;
       turn.interrupting = true;
       tainted = true;
@@ -2601,6 +2659,11 @@ export function createAcpClientConnection(
         }),
       ]);
       if (!settled) {
+        try {
+          onBeforeHardCancel?.();
+        } catch {
+          // Ignore callback errors.
+        }
         hardCancel();
       }
       return settled;
@@ -2693,8 +2756,7 @@ export function createAcpDriver(profile: AcpHarnessProfile): HarnessRunDriver {
     warmPoolProtocol: "acp",
     canHandle: (ctx) =>
       ctx.target.harness === profile.harness &&
-      profile.supportedActions.includes(ctx.action) &&
-      (profile.protocolOnly === true || rpcEligible(ctx)),
+      profile.supportedActions.includes(ctx.action),
     resolveSpawn: (ctx) => {
       const bin = ctx.targetHarnessInfo?.executable || profile.defaultExecutable;
       const modelInfo =
@@ -2704,7 +2766,6 @@ export function createAcpDriver(profile: AcpHarnessProfile): HarnessRunDriver {
         );
       const baseArgs = dedupeArgs([
         ...profile.spawnArgs,
-        ...buildHarnessIsolationArgs(profile.harness, ctx.isolateGlobalConfig !== false),
         ...(profile.launchModelArgs?.(ctx.target, modelInfo) ?? []),
       ]);
       const extraArgs = profile.extraSpawnArgs?.(ctx) ?? [];
@@ -2761,6 +2822,20 @@ export function resolveCustomAcpRuntimeTarget(
     supportedActions: ["turn", "plan", "heal", "review", "summarize"],
     protocolOnly: true,
     resolveConfigSelection: (target, modelInfo) => {
+      // Resolve dynamically per turn so warm-pooled custom ACP workers honor model switches
+      // instead of staying pinned to Turn 1's closure-captured `bareModel`.
+      const rawTargetModel = target.model?.trim() ?? "";
+      let dynamicBareModel: string | undefined;
+      if (rawTargetModel && rawTargetModel !== "default") {
+        const prefix = `${agent.id}/`;
+        if (rawTargetModel.startsWith(prefix)) {
+          const rest = rawTargetModel.slice(prefix.length).trim();
+          dynamicBareModel = rest && rest !== "default" ? rest : undefined;
+        } else {
+          dynamicBareModel = rawTargetModel;
+        }
+      }
+      const resolvedModel = dynamicBareModel ?? agent.defaultModel;
       const adaptedEffort = modelInfo
         ? modelInfo.effortLocked
           ? modelInfo.defaultEffort
@@ -2769,7 +2844,7 @@ export function resolveCustomAcpRuntimeTarget(
             : clampEffortToModel(target.reasoningEffort, modelInfo)
         : target.reasoningEffort;
       return {
-        ...(bareModel ? { model: bareModel } : {}),
+        ...(resolvedModel ? { model: resolvedModel } : {}),
         ...(adaptedEffort ? { reasoningEffort: adaptedEffort } : {}),
       };
     },
@@ -2828,6 +2903,8 @@ export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOpt
   return {
     cwd: options.cwd,
     prompt: options.prompt,
+    ...(options.developerInstructions ? { developerInstructions: options.developerInstructions } : {}),
+    ...(options.promptWithoutRolePrefix ? { promptWithoutRolePrefix: options.promptWithoutRolePrefix } : {}),
     ...(options.fallbackFreshPrompt ? { fallbackFreshPrompt: options.fallbackFreshPrompt } : {}),
     ...(options.nativeSlashPrompt ? { nativeSlashPrompt: options.nativeSlashPrompt } : {}),
     ...(options.fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt: options.fallbackNativeSlashPrompt } : {}),
@@ -2852,6 +2929,7 @@ export function mapAcpAttachOptions(options: DriverAttachOptions): AcpSessionOpt
     ...(options.onSessionTitle ? { onSessionTitle: options.onSessionTitle } : {}),
     ...(options.onEffectiveModel ? { onEffectiveModel: options.onEffectiveModel } : {}),
     ...(options.onAvailableCommands ? { onAvailableCommands: options.onAvailableCommands } : {}),
+    ...(options.onDiscoveredModels ? { onDiscoveredModels: options.onDiscoveredModels } : {}),
     onDelta: options.onDelta,
     onTraceEvent: options.onTraceEvent,
     ...(options.onContextUsage ? { onContextUsage: options.onContextUsage } : {}),

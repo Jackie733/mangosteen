@@ -4,14 +4,10 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MangosteenError } from "../core/errors.ts";
-import { canonicalRoot } from "../core/fs.ts";
+import { canonicalRoot, isProcessAlive } from "../core/fs.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import { buildSanitizedChildEnv } from "./env_sanitizer.ts";
-import {
-  isUntrustedSandboxEnabled,
-  resolveWorktreeWriteSandboxPaths,
-  wrapSpawnWithOsSandbox,
-} from "./sandbox_guard.ts";
+import { isProcessGroupAlive } from "./executor/types.ts";
 
 export type SandboxPreviewState = "idle" | "starting" | "running" | "failed" | "stopped";
 
@@ -327,26 +323,8 @@ export function verifyPortOwnedByProcessGroup(rootPid: number, port: number, hos
   return hosts.length > 0;
 }
 
-function isPidAlive(pid: number | null | undefined): boolean {
-  if (!pid || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function isGroupAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
-  if (process.platform === "win32") return false;
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "EPERM";
-  }
-}
+const isPidAlive = (pid: number | null | undefined): boolean => Boolean(pid && isProcessAlive(pid));
+const isGroupAlive = isProcessGroupAlive;
 
 function reapProcessGroup(pid: number | undefined | null, child?: ChildProcess | null): void {
   if (!pid || pid <= 0) return;
@@ -696,52 +674,6 @@ export class PreviewManager {
           MANGOSTEEN_TASK_ID: input.taskId,
         },
       });
-      const untrustedSandbox = isUntrustedSandboxEnabled();
-      const failSandboxUnavailable = (): never => {
-        const err = new MangosteenError(
-          "capability_unsupported",
-          "所需系统沙箱不可用（MANGOSTEEN_UNTRUSTED_SANDBOX=1 下预览必须启用 OS 沙箱）",
-        );
-        if (!isCancelled()) {
-          entry.state = "failed";
-          entry.error = err.message;
-          this.onChange?.(toSnapshot(entry));
-        }
-        throw err;
-      };
-      if (process.platform === "win32" && untrustedSandbox) {
-        failSandboxUnavailable();
-      }
-      const posixSpawn =
-        process.platform === "win32"
-          ? null
-          : (() => {
-              const baseSpawn = {
-                command: "bash",
-                args: ["-lc", cleanCommand],
-                displayCommand: cleanCommand,
-                stdioPipe: false,
-              };
-              if (!untrustedSandbox) return baseSpawn;
-              const paths = resolveWorktreeWriteSandboxPaths(base, resolvedCodeRoot, {
-                ...(input.expectedWorktreePath !== undefined
-                  ? { expectedWorktreePath: input.expectedWorktreePath }
-                  : {}),
-                ...(input.expectedBranch !== undefined ? { expectedBranch: input.expectedBranch } : {}),
-              });
-              const wrapped = wrapSpawnWithOsSandbox(baseSpawn, {
-                readOnly: false,
-                allowedWriteRoots: paths.allowedWriteRoots,
-                readOnlyRoots: paths.readOnlyRoots,
-                lockedReadOnlyPaths: paths.lockedReadOnlyPaths,
-                purpose: "preview",
-              });
-              if (!wrapped.wrapped) {
-                failSandboxUnavailable();
-              }
-              return wrapped.spawn;
-            })();
-
       const child =
         process.platform === "win32"
           ? spawn("cmd", ["/c", cleanCommand], {
@@ -749,7 +681,7 @@ export class PreviewManager {
               stdio: ["ignore", "pipe", "pipe"],
               env: childEnv,
             })
-          : spawn(posixSpawn!.command, posixSpawn!.args, {
+          : spawn("bash", ["-lc", cleanCommand], {
               cwd: resolvedCodeRoot,
               detached: true,
               stdio: ["ignore", "pipe", "pipe"],
@@ -984,6 +916,14 @@ export class PreviewManager {
     entry.child = null;
     delete entry.error;
     const snap = toSnapshot(entry);
+    if (this.entries.size > 64) {
+      for (const [k, item] of this.entries) {
+        if (k !== entry.key && (item.state === "stopped" || item.state === "failed" || item.state === "idle")) {
+          this.entries.delete(k);
+          if (this.entries.size <= 64) break;
+        }
+      }
+    }
     if (reason !== "shutdown" && wasActive) {
       this.onChange?.(snap);
     }
@@ -1010,7 +950,8 @@ export class PreviewManager {
   isActivePort(port: number, taskId?: string): boolean {
     if (!Number.isInteger(port) || port <= 0) return false;
     for (const entry of this.entries.values()) {
-      if ((entry.state === "running" || entry.state === "starting") && entry.port === port && isPidAlive(entry.pid)) {
+      // Only authorize ports AFTER listening ownership by this preview's -pgid has transitioned to `running`.
+      if (entry.state === "running" && entry.port === port && isPidAlive(entry.pid)) {
         if (taskId && entry.taskId !== taskId) continue;
         return true;
       }
@@ -1026,12 +967,10 @@ export class PreviewManager {
   touchActivePort(port: number, taskId?: string): { host: string; port: number } | null {
     if (!Number.isInteger(port) || port <= 0) return null;
     for (const entry of this.entries.values()) {
-      if ((entry.state === "running" || entry.state === "starting") && entry.port === port && isPidAlive(entry.pid)) {
+      if (entry.state === "running" && entry.port === port && isPidAlive(entry.pid)) {
         if (taskId && entry.taskId !== taskId) continue;
-        if (entry.state === "running") {
-          entry.lastAccessAt = Date.now();
-          this.armIdleTimer(entry);
-        }
+        entry.lastAccessAt = Date.now();
+        this.armIdleTimer(entry);
         return { host: entry.host || this.bindHost, port };
       }
     }

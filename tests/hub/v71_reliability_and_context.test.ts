@@ -260,12 +260,12 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
 
     let runCount = 0;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
       capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
         done: (async () => {
           runCount += 1;
@@ -318,12 +318,12 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
 
     let mode: "quota" | "ok" = "quota";
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
       capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
         done: (async () => {
           if (mode === "quota") {
@@ -491,12 +491,12 @@ describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & p
     const task = await createTask(repo, { title: "Context Inspector API" });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
       capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true }),
       attach: (_child, options) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: true },
         done: (async () => {
           options.onSessionId("sess-codex-001");

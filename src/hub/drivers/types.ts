@@ -10,7 +10,6 @@ import type {
 } from "../../core/types.ts";
 import type { RunApprovalHandler } from "../approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "../elicitation_broker.ts";
-import type { BuiltCommand } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { PartialTraceEvent } from "../stream_adapters.ts";
 import type { DiscoveredModel, HarnessInfo, HarnessSlashCommand, ModelTarget } from "../types.ts";
@@ -29,35 +28,25 @@ export interface SteerResult {
 
 export type RunPermissionPolicy = "active_review" | "plan" | "write";
 
-export type RunDriverId = "codex_app_server" | "acp" | "headless_cli";
+export type RunDriverId = "codex_app_server" | "acp" | "mock";
 
 export type RunExecutionPhase = "spawning" | "initializing" | "resuming_session" | "awaiting_first_token";
 
 export interface DriverResolveContext {
   target: ModelTarget;
   action: AgentAction;
-  structuredJsonEnabled: boolean;
-  disableRpcStdio?: boolean;
-  rpcFallbackHarnesses: ReadonlySet<HarnessId>;
-  commandBuilderAvailable: boolean;
   targetHarnessInfo?: HarnessInfo;
-  /** 现有 buildHarnessCommand / 自定义 commandBuilder 的产物，仅非纯协议 harness 的 headless 兜底使用。 */
-  built?: BuiltCommand;
   resumedSessionId?: string;
   /** Additional readable workspace directories (e.g. task attachments dir for AGY `--add-dir` / ACP `additionalDirectories`). */
   extraDirs?: string[];
-  /** 与 buildHarnessCommand 同义：是否注入 harness 级全局技能 / 钩子隔离参数（默认 true）。 */
-  isolateGlobalConfig?: boolean;
 }
 
 export interface DriverSpawn {
   command: string;
   args: string[];
   displayCommand: string;
-  /** true 表示需要为子进程打开 stdin 管道（协议 JSON-RPC 或 headless stdin prompt）。 */
+  /** true 表示需要为子进程打开 stdin 管道（协议 JSON-RPC）。 */
   stdioPipe: boolean;
-  /** Optional prompt written to child stdin and closed immediately by headlessCliDriver. */
-  stdinPrompt?: string;
   /** Optional extra environment variables for this driver (e.g. custom ACP agents). */
   env?: Record<string, string>;
 }
@@ -92,6 +81,10 @@ export interface DriverAttachOptions {
   harness: HarnessId;
   cwd: string;
   prompt: string;
+  /** Task-invariant role instructions delivered via native developer/system prompt channels when supported. */
+  developerInstructions?: string;
+  /** Prompt body with `role_prefix` omitted when `developerInstructions` is injected natively. */
+  promptWithoutRolePrefix?: string;
   /** Optional prompt payload delivered over child stdin for headless CLI drivers. */
   stdinPrompt?: string;
   /** Complete fresh-handoff prompt (or lazy builder) to send if protocol resume fails and transparently starts a new session. */
@@ -139,6 +132,8 @@ export interface DriverAttachOptions {
   onEffectiveModel?(update: { model?: string; fallback?: boolean }): void;
   /** Live protocol-advertised slash commands (e.g. ACP `available_commands_update`). */
   onAvailableCommands?(commands: HarnessSlashCommand[]): void;
+  /** Live models advertised by a Custom ACP agent during `session/new`. */
+  onDiscoveredModels?(models: Array<{ id: string; label?: string }>): void;
   onApprovalRequest: RunApprovalHandler;
   onElicitationRequest?: (req: ElicitationRequestInput) => Promise<ElicitationResponsePayload>;
   onCancelElicitation?: (
@@ -170,7 +165,11 @@ export interface RunDriverSession {
    * and waits up to `graceMs` for clean protocol settlement before hard-cancelling.
    * Returns `true` when the turn settled cleanly (safe to preserve native session cursor).
    */
-  gracefulInterrupt?(graceMs?: number, onBeforeInterrupt?: () => void): Promise<boolean>;
+  gracefulInterrupt?(
+    graceMs?: number,
+    onBeforeInterrupt?: () => void,
+    onBeforeHardCancel?: () => void,
+  ): Promise<boolean>;
   /** 冲刷未换行的 stdout 缓冲与适配器尾部状态；必须幂等。 */
   flush(): void;
   /** headless 模式用于 finalize 兜底回复文本；协议驱动返回空串。 */

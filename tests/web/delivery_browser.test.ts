@@ -25,7 +25,7 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -36,7 +36,7 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -247,7 +247,7 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
 
     const runningTurn = Promise.withResolvers<void>();
     const gatedDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -258,7 +258,7 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {

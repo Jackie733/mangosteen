@@ -4,9 +4,7 @@ export {
   observeGitDirtyStatus,
   observeGitSnapshot,
   observeGitSnapshotWithEntries,
-  inspectWorkingTreeForDelivery,
   computeCommitContentTreeFingerprint,
-  computeSelectedFilesContentTreeFingerprint,
   captureWorkingTreeTreeOid,
 } from "./git/snapshot.ts";
 export {
@@ -24,7 +22,6 @@ export {
   squashBranchCommitsToSingleCommit,
   getHeadCommitInfo,
   countCommitsBetween,
-  listCommittedFilesBetween,
   listRecentCommitSubjects,
 } from "./git/commits.ts";
 export {
@@ -32,7 +29,6 @@ export {
   readCurrentGitBranch,
   resolveDefaultBaseBranch,
   pushBranchToRemote,
-  fetchRemoteBranch,
   listGitWorktrees,
   listProjectBranches,
   fetchProjectBranches,

@@ -9,13 +9,10 @@ import { resolveGitToplevel } from "../../src/core/git/commands.ts";
 import {
   captureWorkingTreeTreeOid,
   computeCommitContentTreeFingerprint,
-  computeSelectedFilesContentTreeFingerprint,
   countCommitsBetween,
-  fetchRemoteBranch,
   hasMergeCommitsBetween,
   isAncestorCommit,
   isBranchContentLanded,
-  listCommittedFilesBetween,
   listRecentCommitSubjects,
   observeCommitChanges,
   observeGitChanges,
@@ -155,14 +152,12 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
           expect(await countCommitsBetween(repo, `refs/heads/${baseBranch}`, `refs/heads/${workBranch}`)).toBe(
             normalCommits + wipCommits,
           );
-          expect((await listCommittedFilesBetween(repo, baseBranch, "HEAD")).sort()).toEqual([...expectedFiles].sort());
           expect(await hasMergeCommitsBetween(repo, baseBranch, workBranch)).toBe(false);
           expect(await isBranchContentLanded(repo, baseBranch, workBranch)).toBe(normalCommits + wipCommits === 0);
 
           // Range injection or flag injection always fails closed
           expect(await countCommitsBetween(repo, `${baseBranch}..HEAD`, "HEAD")).toBe(0);
           expect(await countCommitsBetween(repo, "-n", "HEAD")).toBe(0);
-          expect(await listCommittedFilesBetween(repo, `${baseBranch}..HEAD`, "HEAD")).toEqual([]);
           expect(await hasMergeCommitsBetween(repo, `${baseBranch}..HEAD`, "HEAD")).toBe(true);
           expect(await isBranchContentLanded(repo, "-bad", workBranch)).toBe(false);
           const subjects = await listRecentCommitSubjects(repo, baseBranch, 20);
@@ -263,10 +258,8 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
           const headSha = git(repo, "rev-parse", "HEAD");
 
           const fpCommit = await computeCommitContentTreeFingerprint(repo, headSha);
-          const fpSelected = await computeSelectedFilesContentTreeFingerprint(repo, [], headSha);
           const fpLive = (await observeGitSnapshot(repo, { bypassCoalesce: true }))?.fingerprint ?? null;
           expect(fpCommit).not.toBeNull();
-          expect(fpCommit).toBe(fpSelected);
           expect(fpCommit).toBe(fpLive);
 
           // Live dirt + glob-char filenames + metadata dirs
@@ -278,11 +271,9 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
 
           // Committed fingerprints are immune to live dirt
           expect(await computeCommitContentTreeFingerprint(repo, headSha)).toBe(fpCommit);
-          expect(await computeSelectedFilesContentTreeFingerprint(repo, [], headSha)).toBe(fpCommit);
 
           // Hostile/non-existent refs return null
           expect(await computeCommitContentTreeFingerprint(repo, badRef)).toBeNull();
-          expect(await computeSelectedFilesContentTreeFingerprint(repo, [], badRef)).toBeNull();
 
           // captureWorkingTreeTreeOid handles literal pathspecs and excludes .mangosteen/ & node_modules/
           const capturedCommit = await captureWorkingTreeTreeOid(repo, "HEAD", { strict: true });
@@ -346,25 +337,18 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
     );
   });
 
-  test("[50d1deca6, 4dd8a4951, 9cd17e8db] resolveDefaultBaseBranch, concurrent fetchRemoteBranch coalescing, pinned pushBranchToRemote, and safe FF", async () => {
+  test("[50d1deca6, 4dd8a4951, 9cd17e8db] resolveDefaultBaseBranch, pinned pushBranchToRemote, and safe FF", async () => {
     await fc.assert(
       fc.asyncProperty(
         arbBranchName.filter((b) => b !== "main" && b !== "master"),
-        fc.integer({ min: 2, max: 5 }),
-        async (featureBranch, concurrency) => {
+        async (featureBranch) => {
           // 1. Repo without main/master/origin HEAD: allowCurrentBranch=false returns null
           const solo = temps.makeTempGitRepo({ branch: featureBranch });
           expect(await resolveDefaultBaseBranch(solo, "origin", { allowCurrentBranch: false })).toBeNull();
           expect(await resolveDefaultBaseBranch(solo, "origin", { allowCurrentBranch: true })).toBe(featureBranch);
 
-          // 2. Concurrent fetchRemoteBranch coalesces cleanly and sees subsequent updates
+          // 2. Pinned pushBranchToRemote pushes exact commitHash C1 even when branch is at C2
           const { bare, repo } = makeBareAndClone("main");
-          const fetches = await Promise.all(
-            Array.from({ length: concurrency }, () => fetchRemoteBranch(repo, "main", "origin")),
-          );
-          expect(fetches.every((r) => r.ok)).toBe(true);
-
-          // 3. Pinned pushBranchToRemote pushes exact commitHash C1 even when branch is at C2
           fs.writeFileSync(path.join(repo, "c1.txt"), "one\n", "utf8");
           git(repo, "add", "c1.txt");
           git(repo, "commit", "-m", "c1");

@@ -96,10 +96,7 @@ describe("Mangosteen v7 Server Task API", () => {
       expect(stateResponse.status).toBe(200);
       const state = await stateResponse.json();
       expect(state.projects.map((project: { id: string }) => project.id).sort()).toEqual([first.id, second.id].sort());
-
-      const harnessResponse = await fetch(`${server.url}/api/hub/harnesses`, { signal });
-      expect(harnessResponse.status).toBe(200);
-      expect(await harnessResponse.json()).toEqual({ harnesses: state.harnesses });
+      expect(Array.isArray(state.harnesses)).toBe(true);
     } finally {
       pending.resolve([]);
     }
@@ -113,7 +110,7 @@ describe("Mangosteen v7 Server Task API", () => {
     });
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -124,7 +121,7 @@ describe("Mangosteen v7 Server Task API", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},

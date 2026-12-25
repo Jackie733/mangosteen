@@ -28,7 +28,7 @@ import {
   resolveGitCommitEnv,
   resolveGitCommitEnvAsync,
 } from "./git.ts";
-import { execGit, revParseCommit } from "./git/commands.ts";
+import { execGit, isExcludedGitPath, revParseCommit } from "./git/commands.ts";
 import { buildSanitizedChildEnv } from "../hub/env_sanitizer.ts";
 import {
   readProjectMetaOrNull,
@@ -108,7 +108,6 @@ async function isGitRepoDirAsync(dir: string): Promise<boolean> {
 function gitRun(cwd: string, args: string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: resolveGitCommitEnv(cwd),
   })
     .toString("utf8")
     .trim();
@@ -431,21 +430,24 @@ export async function createTaskWorktree(
 
   const mode: "spawn" | "attach" = opts.branchMode === "attach" ? "attach" : "spawn";
   const safeRemote = validateGitRemoteName(opts.remote?.trim() || "origin");
+  const wtPath = projectWorktreeDir(base, taskId);
+  fs.mkdirSync(path.dirname(wtPath), { recursive: true });
+  const canonicalWtPath = path.join(canonicalRoot(path.dirname(wtPath)), path.basename(wtPath));
 
-  return withCodeRootLock(base, "write", { kind: "worktree:create", taskId }, async () => {
-    const wtPath = projectWorktreeDir(base, taskId);
-    fs.mkdirSync(path.dirname(wtPath), { recursive: true });
-    const canonicalWtPath = path.join(canonicalRoot(path.dirname(wtPath)), path.basename(wtPath));
-
-    const prepareTargetDir = async () => {
-      if (fs.existsSync(wtPath)) {
-        const rmRes = await execGit(base, ["worktree", "remove", "--force", wtPath], 30_000).catch(() => null);
-        if (!rmRes || rmRes.code !== 0) {
-          fs.rmSync(wtPath, { recursive: true, force: true });
+  // Serialize creation + setup per worktree BEFORE any destructive directory preparation
+  // (matching `cleanupTaskWorktree`'s `wt -> base` lock order). Hold the project-wide `base`
+  // write lock ONLY for Git worktree creation/pruning so long setup scripts never stall other tasks.
+  return withCodeRootLock(canonicalWtPath, "write", { kind: "worktree:create", taskId }, async () => {
+    const created = await withCodeRootLock(base, "write", { kind: "worktree:create", taskId }, async () => {
+      const prepareTargetDir = async () => {
+        if (fs.existsSync(wtPath)) {
+          const rmRes = await execGit(base, ["worktree", "remove", "--force", wtPath], 30_000).catch(() => null);
+          if (!rmRes || rmRes.code !== 0) {
+            fs.rmSync(wtPath, { recursive: true, force: true });
+          }
         }
-      }
-      await execGit(base, ["worktree", "prune"], 15_000).catch(() => {});
-    };
+        await execGit(base, ["worktree", "prune"], 15_000).catch(() => {});
+      };
 
     const commitEnv = await resolveGitCommitEnvAsync(base);
 
@@ -534,17 +536,6 @@ export async function createTaskWorktree(
       }
 
       await ensureLocalWorktreeExcludeAsync(wtPath);
-      const copiedFiles = await copyGitIgnoredConfigsAsync(base, wtPath, projectMeta);
-
-      let setupStatus: "ok" | "failed" | "skipped" = "skipped";
-      let setupError: string | undefined;
-      const setupScript = projectMeta?.worktree?.setupScript?.trim();
-      if (setupScript) {
-        const res = await runSetupScript(wtPath, base, setupScript);
-        setupStatus = res.status;
-        setupError = res.error;
-      }
-
       const existingTask = readTaskState(base, taskId);
       const effectiveBaseHead =
         existingTask.worktree.branchMode === "attach" &&
@@ -553,22 +544,21 @@ export async function createTaskWorktree(
           ? existingTask.worktree.baseHead
           : mountedHead;
 
-      const wtState: TaskWorktreeState = {
-        enabled: true,
-        branchMode: "attach",
-        branchOwned: false,
-        path: canonicalRoot(wtPath),
-        branch: targetBranch,
-        baseBranch: upstreamBaseBranch,
-        baseRef: upstreamBaseRef,
-        baseHead: effectiveBaseHead,
-        setupStatus,
-        ...(setupError ? { setupError } : {}),
-        ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
-        recycledAt: undefined,
+      return {
+        kind: "mounted" as const,
+        wtPath,
+        baseState: {
+          enabled: true,
+          branchMode: "attach" as const,
+          branchOwned: false,
+          path: canonicalRoot(wtPath),
+          branch: targetBranch,
+          baseBranch: upstreamBaseBranch,
+          baseRef: upstreamBaseRef,
+          baseHead: effectiveBaseHead,
+          recycledAt: undefined,
+        },
       };
-      await updateTaskMeta(base, taskId, { worktree: wtState });
-      return wtState;
     }
 
     // Spawn mode: strictly resolve chosen baseline ref and create isolated `task/<shortId>` branch.
@@ -590,7 +580,7 @@ export async function createTaskWorktree(
         baseHead: null,
       };
       await updateTaskMeta(base, taskId, { worktree: fallback });
-      return fallback;
+      return { kind: "fallback" as const, state: fallback };
     }
 
     const baseBranch = resolved.branchName;
@@ -612,6 +602,29 @@ export async function createTaskWorktree(
     }
 
     await ensureLocalWorktreeExcludeAsync(wtPath);
+    return {
+      kind: "mounted" as const,
+      wtPath,
+      baseState: {
+        enabled: true,
+        branchMode: "spawn" as const,
+        branchOwned: true,
+        path: canonicalRoot(wtPath),
+        branch,
+        baseBranch,
+        baseRef,
+        baseHead,
+        recycledAt: undefined,
+      },
+    };
+  });
+
+    if (created.kind === "fallback") {
+      return created.state;
+    }
+
+    // Project-wide `base` lock is released; continue config copy & setup under the outer `canonicalWtPath` write lock.
+    const { baseState } = created;
     const copiedFiles = await copyGitIgnoredConfigsAsync(base, wtPath, projectMeta);
 
     let setupStatus: "ok" | "failed" | "skipped" = "skipped";
@@ -621,29 +634,23 @@ export async function createTaskWorktree(
       const res = await runSetupScript(wtPath, base, setupScript);
       setupStatus = res.status;
       setupError = res.error;
-      if (res.status === "failed" && !opts.ignoreSetupFailure) {
-        // Persist worktree metadata with failure info so user can inspect or retry.
-      }
     }
 
     const wtState: TaskWorktreeState = {
-      enabled: true,
-      branchMode: "spawn",
-      branchOwned: true,
-      path: canonicalRoot(wtPath),
-      branch,
-      baseBranch,
-      baseRef,
-      baseHead,
+      ...baseState,
       setupStatus,
       ...(setupError ? { setupError } : {}),
       ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
-      recycledAt: undefined,
     };
     await updateTaskMeta(base, taskId, { worktree: wtState });
     return wtState;
   });
 }
+
+const inFlightWorktreeMounts = new Map<
+  string,
+  Promise<{ codeRoot: string; worktree: TaskWorktreeState; remounted: boolean }>
+>();
 
 /**
  * Ensures a task's worktree is physically mounted before running an agent turn.
@@ -698,91 +705,48 @@ export async function ensureTaskWorktreeMounted(
   if (state.status === "closed") {
     throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再挂载 Worktree");
   }
-  const branchMode = resolveTaskBranchMode(state.worktree);
-  let attachSource: BranchRefSource = "local";
-  if (branchMode === "attach" && state.worktree.branch) {
-    const hasLocal = Boolean(await revParseCommit(base, `refs/heads/${state.worktree.branch}`));
-    if (!hasLocal && (await revParseCommit(base, `refs/remotes/origin/${state.worktree.branch}`))) {
-      attachSource = "remote";
-    }
+  const mountKey = `${base}::${taskId}`;
+  const existingMount = inFlightWorktreeMounts.get(mountKey);
+  if (existingMount) {
+    return existingMount;
   }
-  const remountedState = await createTaskWorktree(
-    base,
-    taskId,
-    branchMode === "attach"
-      ? {
-          branchMode: "attach",
-          branch: state.worktree.branch ?? undefined,
-          branchSource: attachSource,
-          baseBranch: state.worktree.baseBranch ?? undefined,
-        }
-      : {
-          branchMode: "spawn",
-          baseBranch: state.worktree.baseBranch ?? undefined,
-          baseRef: state.worktree.baseRef ?? undefined,
-        },
-  );
-  return {
-    codeRoot: resolveTaskCodeRoot(base, remountedState),
-    worktree: remountedState,
-    remounted: true,
-  };
-}
-
-export function parseGitNumstat(codeRoot: string, baseHead: string | null): TaskDiffStats {
-  let additions = 0;
-  let deletions = 0;
-  const touched = new Set<string>();
-  try {
-    const args = baseHead
-      ? ["diff", "--numstat", baseHead, "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"]
-      : ["diff", "--numstat", "HEAD", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
-    const out = gitRun(codeRoot, args);
-    for (const line of out.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const [addStr, delStr, ...rest] = line.split("\t");
-      const filePath = rest.join("\t").trim();
-      if (filePath) touched.add(filePath);
-      const a = Number(addStr);
-      const d = Number(delStr);
-      if (Number.isFinite(a)) additions += a;
-      if (Number.isFinite(d)) deletions += d;
-    }
-  } catch {
-    // Ignore numstat error.
-  }
-
-  // Count untracked files as additions.
-  try {
-    const untracked = execFileSync(
-      "git",
-      ["-C", codeRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).mangosteen", ":(exclude).omp/mangosteen"],
-      { stdio: ["ignore", "pipe", "ignore"] },
-    )
-      .toString("utf8")
-      .split("\0")
-      .filter((p) => p && p !== "node_modules" && !p.startsWith("node_modules/"));
-    for (const rel of untracked) {
-      touched.add(rel);
-      try {
-        const full = path.join(codeRoot, rel);
-        const st = fs.lstatSync(full);
-        if (st.isFile() && st.size <= 512 * 1024) {
-          const buf = fs.readFileSync(full);
-          if (!buf.includes(0)) {
-            const lines = buf.toString("utf8").split("\n").length;
-            additions += lines;
-          }
-        }
-      } catch {
-        // Ignore single untracked read failure.
+  const mountPromise = (async () => {
+    const branchMode = resolveTaskBranchMode(state.worktree);
+    let attachSource: BranchRefSource = "local";
+    if (branchMode === "attach" && state.worktree.branch) {
+      const hasLocal = Boolean(await revParseCommit(base, `refs/heads/${state.worktree.branch}`));
+      if (!hasLocal && (await revParseCommit(base, `refs/remotes/origin/${state.worktree.branch}`))) {
+        attachSource = "remote";
       }
     }
-  } catch {
-    // Ignore untracked listing failure.
-  }
-
-  return { additions, deletions, filesChanged: touched.size };
+    const remountedState = await createTaskWorktree(
+      base,
+      taskId,
+      branchMode === "attach"
+        ? {
+            branchMode: "attach",
+            branch: state.worktree.branch ?? undefined,
+            branchSource: attachSource,
+            baseBranch: state.worktree.baseBranch ?? undefined,
+          }
+        : {
+            branchMode: "spawn",
+            baseBranch: state.worktree.baseBranch ?? undefined,
+            baseRef: state.worktree.baseRef ?? undefined,
+          },
+    );
+    return {
+      codeRoot: resolveTaskCodeRoot(base, remountedState),
+      worktree: remountedState,
+      remounted: true,
+    };
+  })().finally(() => {
+    if (inFlightWorktreeMounts.get(mountKey) === mountPromise) {
+      inFlightWorktreeMounts.delete(mountKey);
+    }
+  });
+  inFlightWorktreeMounts.set(mountKey, mountPromise);
+  return mountPromise;
 }
 
 export async function parseGitNumstatAsync(
@@ -1079,11 +1043,6 @@ export async function inspectTaskWorktree(
     diffStats,
     changedFiles,
   };
-}
-
-export async function listTaskChangedFiles(projectRoot: string, taskId: string): Promise<string[]> {
-  const inspection = await inspectTaskWorktree(projectRoot, taskId, { syncIndex: false });
-  return inspection.changedFiles ?? [];
 }
 
 const MAX_OVERLAP_SCAN_CONCURRENCY = 4;
@@ -1510,19 +1469,28 @@ export async function rollbackTaskToWipCheckpoint(
   }
 
   return withCodeRootLock(wt, "write", { kind: "worktree:rollback", taskId }, async () => {
-    try {
-      execFileSync("git", ["-C", wt, "reset", "--hard", targetCommit], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: resolveGitCommitEnv(wt),
-      });
-      execFileSync("git", ["-C", wt, "clean", "-fd", "-e", ".mangosteen", "-e", ".omp/mangosteen"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: resolveGitCommitEnv(wt),
-      });
-    } catch (err) {
-      throw new MangosteenError("execution_failed", `回滚检查点失败: ${err instanceof Error ? err.message : String(err)}`);
+    const env = await resolveGitCommitEnvAsync(wt);
+    const resetRes = await execGit(wt, ["reset", "--hard", targetCommit], 30_000, undefined, env);
+    if (resetRes.code !== 0) {
+      throw new MangosteenError(
+        "execution_failed",
+        `回滚检查点失败: ${resetRes.stderr.toString("utf8").trim() || `git reset exited ${resetRes.code}`}`,
+      );
     }
-    const head = gitRun(wt, ["rev-parse", "HEAD"]);
+    const cleanRes = await execGit(
+      wt,
+      ["clean", "-fd", "-e", ".mangosteen", "-e", ".omp/mangosteen"],
+      30_000,
+      undefined,
+      env,
+    );
+    if (cleanRes.code !== 0) {
+      throw new MangosteenError(
+        "execution_failed",
+        `回滚检查点失败: ${cleanRes.stderr.toString("utf8").trim() || `git clean exited ${cleanRes.code}`}`,
+      );
+    }
+    const head = (await revParseCommit(wt, "HEAD")) ?? targetCommit;
     const baseHead = await taskComparisonBaseAsync(wt, state.worktree);
     const { diffStats } = await parseGitNumstatAsync(wt, baseHead);
     await updateTaskIndexDiffStats(base, taskId, diffStats);
@@ -1530,14 +1498,16 @@ export async function rollbackTaskToWipCheckpoint(
   });
 }
 
-function pinWorktreeSnapshotRef(wt: string, refName: string, commitOid: string, strict = false): void {
+async function pinWorktreeSnapshotRefAsync(wt: string, refName: string, commitOid: string, strict = false): Promise<void> {
   try {
-    execFileSync("git", ["-C", wt, "update-ref", refName, commitOid], {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: resolveGitCommitEnv(wt),
-    });
+    const env = await resolveGitCommitEnvAsync(wt);
+    const updateRes = await execGit(wt, ["update-ref", refName, commitOid], 15_000, undefined, env);
+    if (updateRes.code !== 0) {
+      throw new Error(updateRes.stderr.toString("utf8").trim() || `git update-ref exited ${updateRes.code}`);
+    }
     if (strict) {
-      const verified = gitRun(wt, ["rev-parse", "--verify", refName]);
+      const verifyRes = await execGit(wt, ["rev-parse", "--verify", refName]);
+      const verified = verifyRes.code === 0 ? verifyRes.stdout.toString("utf8").trim() : "";
       if (verified !== commitOid) {
         throw new Error(`ref ${refName} mismatch (${verified} !== ${commitOid})`);
       }
@@ -1615,26 +1585,6 @@ export function deleteEphemeralTaskSnapshotRefs(projectRoot: string, taskId: str
 }
 
 /**
- * Deletes all Mangosteen-owned hidden snapshot refs belonging to a task across every namespace
- * (message checkpoints, post-turn run checkpoints, review snapshots, and rewind backups).
- * Called ONLY on permanent task deletion (`deleteTask`).
- */
-export function deleteAllTaskSnapshotRefs(projectRoot: string, taskId: string): void {
-  const base = canonicalRoot(projectRoot);
-  if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return;
-  for (const prefix of [
-    `refs/mangosteen/checkpoints/${taskId}/`,
-    `refs/mangosteen/run-checkpoints/${taskId}/`,
-    `refs/mangosteen/reviews/${taskId}/`,
-    `refs/mangosteen/rewind-backups/${taskId}/`,
-  ]) {
-    for (const refName of listRefsWithPrefix(base, prefix)) {
-      deleteWorktreeSnapshotRef(base, refName);
-    }
-  }
-}
-
-/**
  * Captures a non-intrusive post-turn working tree snapshot under a dedicated ref namespace
  * (`refs/mangosteen/run-checkpoints/<taskId>/<runId>`) without touching `HEAD` or `.git/index`.
  * Separate from `refs/mangosteen/checkpoints/` so message rewind pruning never deletes it.
@@ -1684,9 +1634,9 @@ export async function captureTaskRunCheckpoint(
       const indexCommit = await captureStagedIndexCommit(wt, baseHead);
       const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
       const refName = `refs/mangosteen/run-checkpoints/${taskId}/${safeTag}`;
-      pinWorktreeSnapshotRef(wt, refName, commitOid);
+      await pinWorktreeSnapshotRefAsync(wt, refName, commitOid);
       if (indexCommit) {
-        pinWorktreeSnapshotRef(wt, `${refName}-idx`, indexCommit);
+        await pinWorktreeSnapshotRefAsync(wt, `${refName}-idx`, indexCommit);
       }
       return {
         captured: true,
@@ -1729,7 +1679,7 @@ export async function captureTaskReviewSnapshot(
   const commitOid = /^[0-9a-f]{7,64}$/i.test(snapshotCommit) ? snapshotCommit : baseHead;
   const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
   const refName = `refs/mangosteen/reviews/${taskId}/${safeTag}`;
-  pinWorktreeSnapshotRef(codeRoot, refName, commitOid);
+  await pinWorktreeSnapshotRefAsync(codeRoot, refName, commitOid);
   return { commitOid, baseHead, refName };
 }
 
@@ -1799,13 +1749,13 @@ export async function captureTaskWorktreeCheckpoint(
   const persistedWorktreeBaseHead = state.worktree.baseHead ?? null;
   if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
     // Recycled clean worktree fallback: pin the branch head from the main repo if available.
-    if (state.worktree.enabled && state.worktree.branch && isGitRepoDir(base)) {
+    if (state.worktree.enabled && state.worktree.branch && (await isGitRepoDirAsync(base))) {
       try {
-        const branchHead = gitRun(base, ["rev-parse", "--verify", `refs/heads/${state.worktree.branch}`]);
-        if (/^[0-9a-f]{7,64}$/i.test(branchHead)) {
+        const branchHead = await revParseCommit(base, `refs/heads/${state.worktree.branch}`);
+        if (branchHead) {
           const safeTag = refTag.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
           const refName = `refs/mangosteen/checkpoints/${taskId}/${safeTag}`;
-          pinWorktreeSnapshotRef(base, refName, branchHead);
+          await pinWorktreeSnapshotRefAsync(base, refName, branchHead);
           return {
             gitCommit: branchHead,
             baseHead: branchHead,
@@ -1836,9 +1786,9 @@ export async function captureTaskWorktreeCheckpoint(
     const indexCommit = await captureStagedIndexCommit(wt, baseHead);
     const safeTag = refTag.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
     const refName = `refs/mangosteen/checkpoints/${taskId}/${safeTag}`;
-    pinWorktreeSnapshotRef(wt, refName, validCommit);
+    await pinWorktreeSnapshotRefAsync(wt, refName, validCommit);
     if (indexCommit) {
-      pinWorktreeSnapshotRef(wt, `${refName}-idx`, indexCommit);
+      await pinWorktreeSnapshotRefAsync(wt, `${refName}-idx`, indexCommit);
     }
     return {
       gitCommit: validCommit,
@@ -1975,16 +1925,7 @@ export async function captureWorktreeDurableBackup(
     if (!/^[0-9a-f]{7,64}$/i.test(snapshotCommit)) {
       throw new MangosteenError("execution_failed", "生成回退前工作区快照失败，已中止回退");
     }
-    const hasNonExcludedDirty = (observed?.entries ?? []).some(
-      (e) =>
-        e.path &&
-        e.path !== "node_modules" &&
-        !e.path.startsWith("node_modules/") &&
-        e.path !== ".mangosteen" &&
-        !e.path.startsWith(".mangosteen/") &&
-        e.path !== ".omp/mangosteen" &&
-        !e.path.startsWith(".omp/mangosteen/"),
-    );
+    const hasNonExcludedDirty = (observed?.entries ?? []).some((e) => !isExcludedGitPath(e.path));
     if (hasNonExcludedDirty && snapshotCommit === curHead) {
       throw new MangosteenError("execution_failed", "未能可靠快照当前未提交改动，已中止回退以防止数据丢失");
     }
@@ -1995,12 +1936,12 @@ export async function captureWorktreeDurableBackup(
     const indexCommit = await captureStagedIndexCommit(wt, curHead);
     const safeTag = backupRefTag.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
     const backupRefName = `refs/mangosteen/rewind-backups/${taskId}/${safeTag}`;
-    pinWorktreeSnapshotRef(wt, backupRefName, snapshotCommit, true);
+    await pinWorktreeSnapshotRefAsync(wt, backupRefName, snapshotCommit, true);
 
     let indexBackupRefName: string | null = null;
     if (indexCommit) {
       indexBackupRefName = `${backupRefName}-idx`;
-      pinWorktreeSnapshotRef(wt, indexBackupRefName, indexCommit, true);
+      await pinWorktreeSnapshotRefAsync(wt, indexBackupRefName, indexCommit, true);
     }
 
     return {
@@ -2091,42 +2032,30 @@ export async function restoreTaskWorktreeToCheckpoint(
       throw new MangosteenError("not_found", "目标检查点对应的 Git 快照已不存在，无法恢复代码");
     }
 
-    try {
-      execFileSync("git", ["-C", wt, "reset", "--hard", opts.gitCommit], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: resolveGitCommitEnv(wt),
-      });
-      execFileSync(
-        "git",
-        ["-C", wt, "clean", "-fd", "-e", ".mangosteen", "-e", ".omp/mangosteen", "-e", "node_modules"],
-        {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(wt),
-        },
-      );
-      if (opts.baseHead && opts.baseHead !== opts.gitCommit && /^[0-9a-f]{7,64}$/i.test(opts.baseHead)) {
-        const verifyBase = await execGit(wt, ["cat-file", "-e", `${opts.baseHead}^{commit}`]);
-        if (verifyBase.code === 0) {
-          execFileSync("git", ["-C", wt, "reset", "--mixed", opts.baseHead], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: resolveGitCommitEnv(wt),
-          });
-        }
+    const env = await resolveGitCommitEnvAsync(wt);
+    const runChecked = async (args: string[]) => {
+      const res = await execGit(wt, args, 30_000, undefined, env);
+      if (res.code !== 0) {
+        const detail = res.stderr.toString("utf8").trim() || res.stdout.toString("utf8").trim() || `git ${args[0]} exited ${res.code}`;
+        throw new MangosteenError("execution_failed", `恢复检查点失败: ${detail}`);
       }
-      if (opts.indexTree && /^[0-9a-f]{7,64}$/i.test(opts.indexTree)) {
-        const verifyIdx = await execGit(wt, ["cat-file", "-e", `${opts.indexTree}^{tree}`]);
-        if (verifyIdx.code === 0) {
-          execFileSync("git", ["-C", wt, "read-tree", `${opts.indexTree}^{tree}`], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: resolveGitCommitEnv(wt),
-          });
-        }
+    };
+    await runChecked(["reset", "--hard", opts.gitCommit]);
+    await runChecked(["clean", "-fd", "-e", ".mangosteen", "-e", ".omp/mangosteen", "-e", "node_modules"]);
+    if (opts.baseHead && opts.baseHead !== opts.gitCommit && /^[0-9a-f]{7,64}$/i.test(opts.baseHead)) {
+      const verifyBase = await execGit(wt, ["cat-file", "-e", `${opts.baseHead}^{commit}`]);
+      if (verifyBase.code === 0) {
+        await runChecked(["reset", "--mixed", opts.baseHead]);
       }
-    } catch (err) {
-      throw new MangosteenError("execution_failed", `恢复检查点失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (opts.indexTree && /^[0-9a-f]{7,64}$/i.test(opts.indexTree)) {
+      const verifyIdx = await execGit(wt, ["cat-file", "-e", `${opts.indexTree}^{tree}`]);
+      if (verifyIdx.code === 0) {
+        await runChecked(["read-tree", `${opts.indexTree}^{tree}`]);
+      }
     }
 
-    const head = gitRun(wt, ["rev-parse", "HEAD"]);
+    const head = (await revParseCommit(wt, "HEAD")) ?? opts.gitCommit;
     const effectiveWorktree =
       opts.worktreeBaseHead !== undefined
         ? { ...state.worktree, baseHead: opts.worktreeBaseHead }
@@ -2241,27 +2170,16 @@ export async function cleanupTaskWorktree(
       base,
       "write",
       { kind: "worktree:cleanup", taskId },
-      () => {
+      async () => {
         if (wt.path && fs.existsSync(wt.path)) {
-          try {
-            execFileSync("git", ["-C", base, "worktree", "remove", "--force", wt.path], {
-              stdio: ["ignore", "pipe", "pipe"],
-            });
-          } catch {
+          const rmRes = await execGit(base, ["worktree", "remove", "--force", wt.path], 30_000).catch(() => null);
+          if (!rmRes || rmRes.code !== 0) {
             fs.rmSync(wt.path, { recursive: true, force: true });
-            try {
-              execFileSync("git", ["-C", base, "worktree", "prune"], { stdio: "ignore" });
-            } catch {
-              // Ignore prune errors.
-            }
+            await execGit(base, ["worktree", "prune"], 15_000).catch(() => null);
           }
         }
         if (willDeleteBranch && wt.branch) {
-          try {
-            execFileSync("git", ["-C", base, "branch", "-D", wt.branch], { stdio: "ignore" });
-          } catch {
-            // Ignore if branch was already deleted.
-          }
+          await execGit(base, ["branch", "-D", wt.branch], 15_000).catch(() => null);
         }
         // Clean only ephemeral run/review refs on worktree cleanup; keep message checkpoints &
         // rewind backups reachable until permanent task deletion so reopening retains Rewind.
@@ -2435,10 +2353,11 @@ export async function cascadeFastForwardCleanWorktrees(
           driftedBehind = await countCommitsBetween(base, lockedHead, targetHead).catch(() => 1);
           return;
         }
-        execFileSync("git", ["-C", inspection.codeRoot, "reset", "--hard", targetHead], {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: resolveGitCommitEnv(inspection.codeRoot),
-        });
+        const resetEnv = await resolveGitCommitEnvAsync(inspection.codeRoot);
+        const resetRes = await execGit(inspection.codeRoot, ["reset", "--hard", targetHead], 30_000, undefined, resetEnv);
+        if (resetRes.code !== 0) {
+          throw new Error(resetRes.stderr.toString("utf8").trim() || `git reset exited ${resetRes.code}`);
+        }
         syncedInLock = true;
       });
       if (!syncedInLock) {
@@ -2494,7 +2413,13 @@ export async function syncTaskWorktreeWithMain(
     // Only ephemeral spawn branches with zero edits may fast-forward via reset --hard;
     // attached user branches MUST preserve their pre-task commit history via merge.
     if (branchMode === "spawn" && !inspection.hasUnsavedWork) {
-      execFileSync("git", ["-C", wt, "reset", "--hard", mainHead], { stdio: "ignore" });
+      const resetRes = await execGit(wt, ["reset", "--hard", mainHead], 30_000);
+      if (resetRes.code !== 0) {
+        throw new MangosteenError(
+          "execution_failed",
+          `同步 ${targetLabel} 失败：${resetRes.stderr.toString("utf8").trim() || `git reset exited ${resetRes.code}`}`,
+        );
+      }
       await updateTaskMeta(base, taskId, { worktree: { ...state.worktree, baseHead: mainHead } });
       return { synced: true, conflict: false, head: mainHead, message: `已快进同步到最新 ${targetLabel}` };
     }
@@ -2507,7 +2432,7 @@ export async function syncTaskWorktreeWithMain(
           rightRef: rightSnapshot,
         });
         if (!preConflict.unavailable && !preConflict.clean) {
-          const head = gitRun(wt, ["rev-parse", "HEAD"]);
+          const head = (await revParseCommit(wt, "HEAD")) ?? "";
           const fileHint =
             preConflict.conflictFiles.length > 0
               ? `（冲突文件：${preConflict.conflictFiles.slice(0, 6).join(", ")}${
@@ -2524,41 +2449,19 @@ export async function syncTaskWorktreeWithMain(
       }
       await commitTaskWipCheckpoint(base, taskId, "pre-sync", { parentLeaseId: lease.id });
     }
-    let mergeErr: unknown = null;
     const syncMergeMsg = `sync(${taskId}): merge ${declaredBaseBranch || mainHead.slice(0, 8)} (${mainHead.slice(0, 8)})`;
-    try {
-      execFileSync("git", ["-C", wt, "merge", "--no-edit", "-m", syncMergeMsg, mainHead], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: resolveGitCommitEnv(wt),
-      });
-    } catch (err) {
-      mergeErr = err;
-    }
-    if (mergeErr) {
-      const errObj = mergeErr as { stderr?: Buffer | string; stdout?: Buffer | string; message?: string } | null;
-      const stderrText = [
-        typeof errObj?.stderr === "string" ? errObj.stderr : Buffer.isBuffer(errObj?.stderr) ? errObj.stderr.toString("utf8") : "",
-        typeof errObj?.stdout === "string" ? errObj.stdout : Buffer.isBuffer(errObj?.stdout) ? errObj.stdout.toString("utf8") : "",
-      ].join("\n");
+    const mergeEnv = await resolveGitCommitEnvAsync(wt);
+    const mergeRes = await execGit(wt, ["merge", "--no-edit", "-m", syncMergeMsg, mainHead], 60_000, undefined, mergeEnv);
+    if (mergeRes.code !== 0) {
+      const stderrText = [mergeRes.stderr.toString("utf8"), mergeRes.stdout.toString("utf8")].join("\n");
       let isConflict = /CONFLICT|Automatic merge failed/i.test(stderrText);
       if (!isConflict) {
-        try {
-          const unmerged = execFileSync("git", ["-C", wt, "diff", "--name-only", "--diff-filter=U"], {
-            encoding: "utf8",
-            stdio: ["ignore", "pipe", "ignore"],
-          }).trim();
-          isConflict = unmerged.length > 0;
-        } catch {
-          // Ignore probe errors.
-        }
+        const unmergedRes = await execGit(wt, ["diff", "--name-only", "--diff-filter=U"]).catch(() => null);
+        isConflict = Boolean(unmergedRes && unmergedRes.code === 0 && unmergedRes.stdout.toString("utf8").trim().length > 0);
       }
-      try {
-        execFileSync("git", ["-C", wt, "merge", "--abort"], { stdio: "ignore" });
-      } catch {
-        // Ignore abort errors.
-      }
+      await execGit(wt, ["merge", "--abort"]).catch(() => null);
       if (isConflict) {
-        const head = gitRun(wt, ["rev-parse", "HEAD"]);
+        const head = (await revParseCommit(wt, "HEAD")) ?? "";
         return {
           synced: false,
           conflict: true,
@@ -2569,7 +2472,7 @@ export async function syncTaskWorktreeWithMain(
       const detail = stderrText.replace(/\s+/g, " ").trim().slice(0, 240);
       throw new MangosteenError("execution_failed", detail ? `同步 ${targetLabel} 失败：${detail}` : `同步 ${targetLabel} 失败`);
     }
-    const head = gitRun(wt, ["rev-parse", "HEAD"]);
+    const head = (await revParseCommit(wt, "HEAD")) ?? mainHead;
     const latestState = readTaskState(base, taskId);
     if (branchMode === "spawn") {
       await updateTaskMeta(base, taskId, { worktree: { ...latestState.worktree, baseHead: mainHead } });

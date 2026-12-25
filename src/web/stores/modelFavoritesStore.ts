@@ -1,15 +1,8 @@
 import { create } from "zustand";
+import { browserStorage, readPrefixedStorageEntries, type StorageLike } from "./storageHelpers.ts";
 
 /** 收藏以“一条一个键”保存，与既有本地收藏完全兼容。 */
 export const MODEL_FAVORITE_KEY_PREFIX = "mgs-model-favorite::";
-
-interface StorageLike {
-  readonly length: number;
-  key: (index: number) => string | null;
-  getItem: (key: string) => string | null;
-  setItem: (key: string, value: string) => void;
-  removeItem: (key: string) => void;
-}
 
 export interface ModelFavoritesState {
   favorites: string[];
@@ -27,37 +20,18 @@ export function normalizeModelFavoriteKey(raw: unknown): string | null {
   return `${harness}::${model}`;
 }
 
-function browserStorage(): StorageLike | null {
-  try {
-    return typeof localStorage === "undefined" ? null : localStorage;
-  } catch {
-    return null;
-  }
-}
-
 function readModelFavorites(storage: StorageLike | null): string[] | null {
-  if (!storage) return [];
-  try {
-    const names: string[] = [];
-    const total = storage.length;
-    for (let i = 0; i < total; i += 1) {
-      const name = storage.key(i);
-      if (typeof name === "string" && name.startsWith(MODEL_FAVORITE_KEY_PREFIX)) {
-        names.push(name);
-      }
-    }
-    const seen = new Set<string>();
-    const favorites: string[] = [];
-    for (const name of names) {
-      const key = normalizeModelFavoriteKey(name.slice(MODEL_FAVORITE_KEY_PREFIX.length));
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      favorites.push(key);
-    }
-    return favorites.sort();
-  } catch {
-    return null;
+  const entries = readPrefixedStorageEntries(storage, MODEL_FAVORITE_KEY_PREFIX);
+  if (entries === null) return null;
+  const seen = new Set<string>();
+  const favorites: string[] = [];
+  for (const [suffix] of entries) {
+    const key = normalizeModelFavoriteKey(suffix);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    favorites.push(key);
   }
+  return favorites.sort();
 }
 
 function persistModelFavorite(

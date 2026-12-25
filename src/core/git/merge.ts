@@ -2,7 +2,19 @@ import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import { isValidGitRefName, sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "../validate.ts";
 import { listGitWorktrees, readCurrentGitBranch } from "./branches.ts";
-import { execGit, resolveGitCommitEnv, revParseCommit } from "./commands.ts";
+import { execGit, isExcludedGitPath, resolveGitCommitEnvAsync, revParseCommit } from "./commands.ts";
+
+function parseMergeTreeConflictFiles(stdout: Buffer): string[] {
+  const tokens = stdout.toString("utf8").split("\0");
+  return Array.from(
+    new Set(
+      tokens
+        .slice(1)
+        .map((s) => s.trim())
+        .filter((s) => !isExcludedGitPath(s)),
+    ),
+  ).sort();
+}
 
 export async function isAncestorCommit(repoDir: string, ancestor: string, descendant: string): Promise<boolean> {
   if (!ancestor || !descendant || ancestor.startsWith("-") || descendant.startsWith("-")) return false;
@@ -59,25 +71,7 @@ export async function inspectMergeTreeConflict(
       return { clean: true, conflictFiles: [], unavailable: false };
     }
     if (res.code === 1) {
-      const tokens = res.stdout.toString("utf8").split("\0");
-      // First NUL token is the resulting tree OID; subsequent non-empty tokens are conflicted filenames.
-      const files = Array.from(
-        new Set(
-          tokens
-            .slice(1)
-            .map((s) => s.trim())
-            .filter(
-              (s) =>
-                s.length > 0 &&
-                s !== ".mangosteen" &&
-                !s.startsWith(".mangosteen/") &&
-                s !== ".omp/mangosteen" &&
-                !s.startsWith(".omp/mangosteen/") &&
-                s !== "node_modules" &&
-                !s.startsWith("node_modules/"),
-            ),
-        ),
-      ).sort();
+      const files = parseMergeTreeConflictFiles(res.stdout);
       if (files.length === 0) {
         return { clean: true, conflictFiles: [], unavailable: false };
       }
@@ -155,7 +149,7 @@ export async function mergeIntoUncheckedOutBranch(
   }
   const targetRef = `refs/heads/${safeTarget}`;
   const remoteRef = `refs/remotes/${safeRemote}/${safeTarget}`;
-  const commitEnv = resolveGitCommitEnv(base);
+  const commitEnv = await resolveGitCommitEnvAsync(base);
 
   // Fail-closed guard: never update a ref via object-layer update-ref if that branch is
   // currently checked out in the main checkout or any active worktree.
@@ -263,24 +257,7 @@ export async function mergeIntoUncheckedOutBranch(
   }
 
   if (mtRes.code === 1) {
-    const tokens = mtRes.stdout.toString("utf8").split("\0");
-    const conflictFiles = Array.from(
-      new Set(
-        tokens
-          .slice(1)
-          .map((s) => s.trim())
-          .filter(
-            (s) =>
-              s.length > 0 &&
-              s !== ".mangosteen" &&
-              !s.startsWith(".mangosteen/") &&
-              s !== ".omp/mangosteen" &&
-              !s.startsWith(".omp/mangosteen/") &&
-              s !== "node_modules" &&
-              !s.startsWith("node_modules/"),
-          ),
-      ),
-    ).sort();
+    const conflictFiles = parseMergeTreeConflictFiles(mtRes.stdout);
     const fileHint =
       conflictFiles.length > 0
         ? `（冲突文件：${conflictFiles.slice(0, 6).join(", ")}${

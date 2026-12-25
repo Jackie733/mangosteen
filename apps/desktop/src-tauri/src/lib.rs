@@ -148,7 +148,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(
             tauri_plugin_window_state::Builder::default()
@@ -197,7 +196,6 @@ pub fn run() {
             commands::desktop_open_in_terminal,
             commands::desktop_reveal_in_file_manager,
             // M2: Quick Command Bar & Tray Popover
-            commands::desktop_toggle_quickbar,
             commands::desktop_open_quickbar,
             commands::desktop_hide_quickbar,
             commands::desktop_hide_tray_popover,
@@ -206,10 +204,8 @@ pub fn run() {
             commands::desktop_quick_dispatch_task,
             commands::desktop_tray_snapshot,
             commands::desktop_tray_answer_elicitation,
-            // M2: Native Dialog & Clipboard
+            // M2: Native Dialog
             commands::desktop_pick_directory,
-            commands::desktop_read_clipboard_text,
-            commands::desktop_write_clipboard_text,
             // Unified Provisioning, SSH Tunnel & Auto-Update
             commands::desktop_detect_environment,
             commands::desktop_provision_local_hub,

@@ -6,12 +6,12 @@
  * a new runtime dependency. Monochrome glyphs use currentColor so they remain
  * visible in both light and dark themes.
  */
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { Cpu } from "lucide-react";
 import { MODEL_VENDOR_LABELS, type ModelVendorId } from "../../lib/modelVendor.ts";
 import { cn } from "../../lib/utils.ts";
 
-const VENDOR_GLYPHS: Record<ModelVendorId, ReactNode> = {
+const STATIC_VENDOR_GLYPHS: Partial<Record<ModelVendorId, ReactNode>> = {
   openai: (
     <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd">
       <path d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z">
@@ -22,38 +22,6 @@ const VENDOR_GLYPHS: Record<ModelVendorId, ReactNode> = {
     <svg viewBox="0 0 24 24">
       <path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z" fill="#D97757" fillRule="nonzero">
       </path>
-    </svg>
-  ),
-  google: (
-    <svg viewBox="0 0 24 24">
-      <path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="#3186FF">
-      </path>
-      <path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="url(#lobe-icons-gemini-0-_R_0_)">
-      </path>
-      <path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="url(#lobe-icons-gemini-1-_R_0_)">
-      </path>
-      <path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="url(#lobe-icons-gemini-2-_R_0_)">
-      </path>
-      <defs>
-      <linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-gemini-0-_R_0_" x1="7" x2="11" y1="15.5" y2="12">
-      <stop stopColor="#08B962">
-      </stop>
-      <stop offset="1" stopColor="#08B962" stopOpacity="0">
-      </stop>
-      </linearGradient>
-      <linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-gemini-1-_R_0_" x1="8" x2="11.5" y1="5.5" y2="11">
-      <stop stopColor="#F94543">
-      </stop>
-      <stop offset="1" stopColor="#F94543" stopOpacity="0">
-      </stop>
-      </linearGradient>
-      <linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-gemini-2-_R_0_" x1="3.5" x2="17.5" y1="13.5" y2="12">
-      <stop stopColor="#FABC12">
-      </stop>
-      <stop offset=".46" stopColor="#FABC12" stopOpacity="0">
-      </stop>
-      </linearGradient>
-      </defs>
     </svg>
   ),
   qwen: (
@@ -80,34 +48,6 @@ const VENDOR_GLYPHS: Record<ModelVendorId, ReactNode> = {
       </path>
       <path d="M11.065 11.199l7.257-7.2c.137-.136.06-.41-.116-.41H14.3a.164.164 0 00-.117.051l-7.82 7.756c-.122.12-.302.013-.302-.179V3.82c0-.127-.083-.23-.185-.23H3.186c-.103 0-.186.103-.186.23V19.77c0 .128.083.23.186.23h2.69c.103 0 .186-.102.186-.23v-3.25c0-.069.025-.135.069-.178l2.424-2.406a.158.158 0 01.205-.023l6.484 4.772a7.677 7.677 0 003.453 1.283c.108.012.2-.095.2-.23v-3.06c0-.117-.07-.212-.164-.227a5.028 5.028 0 01-2.027-.807l-5.613-4.064c-.117-.078-.132-.279-.028-.381z" fill="currentColor">
       </path>
-    </svg>
-  ),
-  minimax: (
-    <svg viewBox="0 0 24 24">
-      <defs>
-      <linearGradient id="lobe-icons-minimax-_R_0_" x1="0%" x2="100.182%" y1="50.057%" y2="50.057%">
-      <stop offset="0%" stopColor="#E2167E">
-      </stop>
-      <stop offset="100%" stopColor="#FE603C">
-      </stop>
-      </linearGradient>
-      </defs>
-      <path d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z" fill="url(#lobe-icons-minimax-_R_0_)" fillRule="nonzero">
-      </path>
-    </svg>
-  ),
-  stepfun: (
-    <svg viewBox="0 0 24 24">
-      <path d="M22.012 0h1.032v.927H24v.968h-.956V3.78h-1.032V1.896h-1.878v-.97h1.878V0zM2.6 12.371V1.87h.969v10.502h-.97zm10.423.66h10.95v.918h-6.208v9.579h-4.742V13.03zM5.629 3.333v12.356H0v4.51h10.386V8L20.859 8l-.003-4.668-15.227.001z" fill="url(#lobe-icons-stepfun-_R_0_)" fillRule="evenodd">
-      </path>
-      <defs>
-      <linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-stepfun-_R_0_" x1="1.646" x2="18.342" y1="1.916" y2="22.091">
-      <stop stopColor="#01A9FF">
-      </stop>
-      <stop offset="1" stopColor="#0160FF">
-      </stop>
-      </linearGradient>
-      </defs>
     </svg>
   ),
   xiaomi: (
@@ -144,122 +84,6 @@ const VENDOR_GLYPHS: Record<ModelVendorId, ReactNode> = {
       </path>
     </svg>
   ),
-  meta: (
-    <svg viewBox="0 0 24 24">
-      <path d="M6.897 4h-.024l-.031 2.615h.022c1.715 0 3.046 1.357 5.94 6.246l.175.297.012.02 1.62-2.438-.012-.019a48.763 48.763 0 00-1.098-1.716 28.01 28.01 0 00-1.175-1.629C10.413 4.932 8.812 4 6.896 4z" fill="url(#lobe-icons-meta-0-_R_0_)">
-      </path>
-      <path d="M6.873 4C4.95 4.01 3.247 5.258 2.02 7.17a4.352 4.352 0 00-.01.017l2.254 1.231.011-.017c.718-1.083 1.61-1.774 2.568-1.785h.021L6.896 4h-.023z" fill="url(#lobe-icons-meta-1-_R_0_)">
-      </path>
-      <path d="M2.019 7.17l-.011.017C1.2 8.447.598 9.995.274 11.664l-.005.022 2.534.6.004-.022c.27-1.467.786-2.828 1.456-3.845l.011-.017L2.02 7.17z" fill="url(#lobe-icons-meta-2-_R_0_)">
-      </path>
-      <path d="M2.807 12.264l-2.533-.6-.005.022c-.177.918-.267 1.851-.269 2.786v.023l2.598.233v-.023a12.591 12.591 0 01.21-2.44z" fill="url(#lobe-icons-meta-3-_R_0_)">
-      </path>
-      <path d="M2.677 15.537a5.462 5.462 0 01-.079-.813v-.022L0 14.468v.024a8.89 8.89 0 00.146 1.652l2.535-.585a4.106 4.106 0 01-.004-.022z" fill="url(#lobe-icons-meta-4-_R_0_)">
-      </path>
-      <path d="M3.27 16.89c-.284-.31-.484-.756-.589-1.328l-.004-.021-2.535.585.004.021c.192 1.01.568 1.85 1.106 2.487l.014.017 2.018-1.745a2.106 2.106 0 01-.015-.016z" fill="url(#lobe-icons-meta-5-_R_0_)">
-      </path>
-      <path d="M10.78 9.654c-1.528 2.35-2.454 3.825-2.454 3.825-2.035 3.2-2.739 3.917-3.871 3.917a1.545 1.545 0 01-1.186-.508l-2.017 1.744.014.017C2.01 19.518 3.058 20 4.356 20c1.963 0 3.374-.928 5.884-5.33l1.766-3.13a41.283 41.283 0 00-1.227-1.886z" fill="#0082FB">
-      </path>
-      <path d="M13.502 5.946l-.016.016c-.4.43-.786.908-1.16 1.416.378.483.768 1.024 1.175 1.63.48-.743.928-1.345 1.367-1.807l.016-.016-1.382-1.24z" fill="url(#lobe-icons-meta-6-_R_0_)">
-      </path>
-      <path d="M20.918 5.713C19.853 4.633 18.583 4 17.225 4c-1.432 0-2.637.787-3.723 1.944l-.016.016 1.382 1.24.016-.017c.715-.747 1.408-1.12 2.176-1.12.826 0 1.6.39 2.27 1.075l.015.016 1.589-1.425-.016-.016z" fill="#0082FB">
-      </path>
-      <path d="M23.998 14.125c-.06-3.467-1.27-6.566-3.064-8.396l-.016-.016-1.588 1.424.015.016c1.35 1.392 2.277 3.98 2.361 6.971v.023h2.292v-.022z" fill="url(#lobe-icons-meta-7-_R_0_)">
-      </path>
-      <path d="M23.998 14.15v-.023h-2.292v.022c.004.14.006.282.006.424 0 .815-.121 1.474-.368 1.95l-.011.022 1.708 1.782.013-.02c.62-.96.946-2.293.946-3.91 0-.083 0-.165-.002-.247z" fill="url(#lobe-icons-meta-8-_R_0_)">
-      </path>
-      <path d="M21.344 16.52l-.011.02c-.214.402-.519.67-.917.787l.778 2.462a3.493 3.493 0 00.438-.182 3.558 3.558 0 001.366-1.218l.044-.065.012-.02-1.71-1.784z" fill="url(#lobe-icons-meta-9-_R_0_)">
-      </path>
-      <path d="M19.92 17.393c-.262 0-.492-.039-.718-.14l-.798 2.522c.449.153.927.222 1.46.222.492 0 .943-.073 1.352-.215l-.78-2.462c-.167.05-.341.075-.517.073z" fill="url(#lobe-icons-meta-10-_R_0_)">
-      </path>
-      <path d="M18.323 16.534l-.014-.017-1.836 1.914.016.017c.637.682 1.246 1.105 1.937 1.337l.797-2.52c-.291-.125-.573-.353-.9-.731z" fill="url(#lobe-icons-meta-11-_R_0_)">
-      </path>
-      <path d="M18.309 16.515c-.55-.642-1.232-1.712-2.303-3.44l-1.396-2.336-.011-.02-1.62 2.438.012.02.989 1.668c.959 1.61 1.74 2.774 2.493 3.585l.016.016 1.834-1.914a2.353 2.353 0 01-.014-.017z" fill="url(#lobe-icons-meta-12-_R_0_)">
-      </path>
-      <defs>
-      <linearGradient id="lobe-icons-meta-0-_R_0_" x1="75.897%" x2="26.312%" y1="89.199%" y2="12.194%">
-      <stop offset=".06%" stopColor="#0867DF">
-      </stop>
-      <stop offset="45.39%" stopColor="#0668E1">
-      </stop>
-      <stop offset="85.91%" stopColor="#0064E0">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-1-_R_0_" x1="21.67%" x2="97.068%" y1="75.874%" y2="23.985%">
-      <stop offset="13.23%" stopColor="#0064DF">
-      </stop>
-      <stop offset="99.88%" stopColor="#0064E0">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-2-_R_0_" x1="38.263%" x2="60.895%" y1="89.127%" y2="16.131%">
-      <stop offset="1.47%" stopColor="#0072EC">
-      </stop>
-      <stop offset="68.81%" stopColor="#0064DF">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-3-_R_0_" x1="47.032%" x2="52.15%" y1="90.19%" y2="15.745%">
-      <stop offset="7.31%" stopColor="#007CF6">
-      </stop>
-      <stop offset="99.43%" stopColor="#0072EC">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-4-_R_0_" x1="52.155%" x2="47.591%" y1="58.301%" y2="37.004%">
-      <stop offset="7.31%" stopColor="#007FF9">
-      </stop>
-      <stop offset="100%" stopColor="#007CF6">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-5-_R_0_" x1="37.689%" x2="61.961%" y1="12.502%" y2="63.624%">
-      <stop offset="7.31%" stopColor="#007FF9">
-      </stop>
-      <stop offset="100%" stopColor="#0082FB">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-6-_R_0_" x1="34.808%" x2="62.313%" y1="68.859%" y2="23.174%">
-      <stop offset="27.99%" stopColor="#007FF8">
-      </stop>
-      <stop offset="91.41%" stopColor="#0082FB">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-7-_R_0_" x1="43.762%" x2="57.602%" y1="6.235%" y2="98.514%">
-      <stop offset="0%" stopColor="#0082FB">
-      </stop>
-      <stop offset="99.95%" stopColor="#0081FA">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-8-_R_0_" x1="60.055%" x2="39.88%" y1="4.661%" y2="69.077%">
-      <stop offset="6.19%" stopColor="#0081FA">
-      </stop>
-      <stop offset="100%" stopColor="#0080F9">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-9-_R_0_" x1="30.282%" x2="61.081%" y1="59.32%" y2="33.244%">
-      <stop offset="0%" stopColor="#027AF3">
-      </stop>
-      <stop offset="100%" stopColor="#0080F9">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-10-_R_0_" x1="20.433%" x2="82.112%" y1="50.001%" y2="50.001%">
-      <stop offset="0%" stopColor="#0377EF">
-      </stop>
-      <stop offset="99.94%" stopColor="#0279F1">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-11-_R_0_" x1="40.303%" x2="72.394%" y1="35.298%" y2="57.811%">
-      <stop offset=".19%" stopColor="#0471E9">
-      </stop>
-      <stop offset="100%" stopColor="#0377EF">
-      </stop>
-      </linearGradient>
-      <linearGradient id="lobe-icons-meta-12-_R_0_" x1="32.254%" x2="68.003%" y1="19.719%" y2="84.908%">
-      <stop offset="27.65%" stopColor="#0867DF">
-      </stop>
-      <stop offset="100%" stopColor="#0471E9">
-      </stop>
-      </linearGradient>
-      </defs>
-    </svg>
-  ),
   xai: (
     <svg viewBox="0 0 24 24" fill="currentColor" fillRule="evenodd">
       <path d="M6.469 8.776L16.512 23h-4.464L2.005 8.776H6.47zm-.004 7.9l2.233 3.164L6.467 23H2l4.465-6.324zM22 2.582V23h-3.659V7.764L22 2.582zM22 1l-9.952 14.095-2.233-3.163L17.533 1H22z">
@@ -290,150 +114,6 @@ const VENDOR_GLYPHS: Record<ModelVendorId, ReactNode> = {
       </path>
     </svg>
   ),
-  antigravity: (
-    <svg viewBox="0 0 24 24">
-      <mask height="23" id="lobe-icons-antigravity-0-_R_0_" maskUnits="userSpaceOnUse" width="24" x="0" y="1">
-      <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="#fff">
-      </path>
-      </mask>
-      <g mask="url(#lobe-icons-antigravity-0-_R_0_)">
-      <g filter="url(#lobe-icons-antigravity-1-_R_0_)">
-      <path d="M-1.018-3.992c-.408 3.591 2.686 6.89 6.91 7.37 4.225.48 7.98-2.043 8.387-5.633.408-3.59-2.686-6.89-6.91-7.37-4.225-.479-7.98 2.043-8.387 5.633z" fill="#FFE432">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-2-_R_0_)">
-      <path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-3-_R_0_)">
-      <path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-4-_R_0_)">
-      <path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-5-_R_0_)">
-      <path d="M-7.608 14.703c3.352 3.424 9.126 3.208 12.896-.483 3.77-3.69 4.108-9.459.756-12.883C2.69-2.087-3.083-1.871-6.853 1.82c-3.77 3.69-4.108 9.458-.755 12.883z" fill="#00B95C">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-6-_R_0_)">
-      <path d="M9.932 27.617c1.04 4.482 5.384 7.303 9.7 6.3 4.316-1.002 6.971-5.448 5.93-9.93-1.04-4.483-5.384-7.304-9.7-6.301-4.316 1.002-6.971 5.448-5.93 9.93z" fill="#3186FF">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-7-_R_0_)">
-      <path d="M2.572-8.185C.392-3.329 2.778 2.472 7.9 4.771c5.122 2.3 11.042.227 13.222-4.63 2.18-4.855-.205-10.656-5.327-12.955-5.122-2.3-11.042-.227-13.222 4.63z" fill="#FBBC04">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-8-_R_0_)">
-      <path d="M-3.267 38.686c-5.277-2.072 3.742-19.117 5.984-24.83 2.243-5.712 8.34-8.664 13.616-6.592 5.278 2.071 11.533 13.482 9.29 19.195-2.242 5.713-23.613 14.298-28.89 12.227z" fill="#3186FF">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-9-_R_0_)">
-      <path d="M28.71 17.471c-1.413 1.649-5.1.808-8.236-1.878-3.135-2.687-4.531-6.201-3.118-7.85 1.412-1.649 5.1-.808 8.235 1.878s4.532 6.2 3.119 7.85z" fill="#749BFF">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-10-_R_0_)">
-      <path d="M18.163 9.077c5.81 3.93 12.502 4.19 14.946.577 2.443-3.612-.287-9.727-6.098-13.658-5.81-3.931-12.502-4.19-14.946-.577-2.443 3.612.287 9.727 6.098 13.658z" fill="#FC413D">
-      </path>
-      </g>
-      <g filter="url(#lobe-icons-antigravity-11-_R_0_)">
-      <path d="M-.915 2.684c-1.44 3.473-.97 6.967 1.05 7.804 2.02.837 4.824-1.3 6.264-4.772 1.44-3.473.97-6.967-1.05-7.804-2.02-.837-4.824 1.3-6.264 4.772z" fill="#FFEE48">
-      </path>
-      </g>
-      </g>
-      <defs>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="17.587" id="lobe-icons-antigravity-1-_R_0_" width="19.838" x="-3.288" y="-11.917">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="1.117">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="38.565" id="lobe-icons-antigravity-2-_R_0_" width="38.9" x="4.251" y="-13.493">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="5.4">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="lobe-icons-antigravity-3-_R_0_" width="40.955" x="-21.889" y="-10.592">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id="lobe-icons-antigravity-4-_R_0_" width="40.955" x="-21.889" y="-10.592">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="36.595" id="lobe-icons-antigravity-5-_R_0_" width="36.632" x="-19.099" y="-10.278">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.591">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="34.087" id="lobe-icons-antigravity-6-_R_0_" width="33.533" x=".981" y="8.758">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="4.363">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="35.276" id="lobe-icons-antigravity-7-_R_0_" width="35.978" x="-6.143" y="-21.659">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.954">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="46.523" id="lobe-icons-antigravity-8-_R_0_" width="45.114" x="-11.96" y="-.46">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.531">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="24.054" id="lobe-icons-antigravity-9-_R_0_" width="25.094" x="10.485" y=".58">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.159">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="30.007" id="lobe-icons-antigravity-10-_R_0_" width="33.508" x="5.833" y="-12.467">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="2.669">
-      </feGaussianBlur>
-      </filter>
-      <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="26.151" id="lobe-icons-antigravity-11-_R_0_" width="22.194" x="-8.355" y="-8.876">
-      <feFlood floodOpacity="0" result="BackgroundImageFix">
-      </feFlood>
-      <feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape">
-      </feBlend>
-      <feGaussianBlur result="effect1_foregroundBlur_977_115" stdDeviation="3.303">
-      </feGaussianBlur>
-      </filter>
-      </defs>
-    </svg>
-  ),
   openrouter: (
     <svg viewBox="0 0 24 24">
       <path d="M18.654 3.87a5.087 5.087 0 110 10.174L23.7 19.09c.64.641.187 1.737-.72 1.737H8.48a8.479 8.479 0 010-16.958h10.175zM8.479 7.26a5.087 5.087 0 100 10.176 5.087 5.087 0 000-10.175z" fill="#C8FF00">
@@ -443,6 +123,141 @@ const VENDOR_GLYPHS: Record<ModelVendorId, ReactNode> = {
   generic: null,
 };
 
+function renderScopedGlyph(vendor: ModelVendorId, uid: string): ReactNode {
+  const id = (name: string) => `mgs-vi-${name}-${uid}`;
+  switch (vendor) {
+    case "google": {
+      const d =
+        "M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z";
+      return (
+        <svg viewBox="0 0 24 24">
+          <path d={d} fill="#3186FF" />
+          <path d={d} fill={`url(#${id("g0")})`} />
+          <path d={d} fill={`url(#${id("g1")})`} />
+          <path d={d} fill={`url(#${id("g2")})`} />
+          <defs>
+            <linearGradient gradientUnits="userSpaceOnUse" id={id("g0")} x1="7" x2="11" y1="15.5" y2="12">
+              <stop stopColor="#08B962" />
+              <stop offset="1" stopColor="#08B962" stopOpacity="0" />
+            </linearGradient>
+            <linearGradient gradientUnits="userSpaceOnUse" id={id("g1")} x1="8" x2="11.5" y1="5.5" y2="11">
+              <stop stopColor="#F94543" />
+              <stop offset="1" stopColor="#F94543" stopOpacity="0" />
+            </linearGradient>
+            <linearGradient gradientUnits="userSpaceOnUse" id={id("g2")} x1="3.5" x2="17.5" y1="13.5" y2="12">
+              <stop stopColor="#FABC12" />
+              <stop offset=".46" stopColor="#FABC12" stopOpacity="0" />
+            </linearGradient>
+          </defs>
+        </svg>
+      );
+    }
+    case "minimax":
+      return (
+        <svg viewBox="0 0 24 24">
+          <defs>
+            <linearGradient id={id("mm")} x1="0%" x2="100.182%" y1="50.057%" y2="50.057%">
+              <stop offset="0%" stopColor="#E2167E" />
+              <stop offset="100%" stopColor="#FE603C" />
+            </linearGradient>
+          </defs>
+          <path
+            d="M16.278 2c1.156 0 2.093.927 2.093 2.07v12.501a.74.74 0 00.744.709.74.74 0 00.743-.709V9.099a2.06 2.06 0 012.071-2.049A2.06 2.06 0 0124 9.1v6.561a.649.649 0 01-.652.645.649.649 0 01-.653-.645V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v7.472a2.037 2.037 0 01-2.048 2.026 2.037 2.037 0 01-2.048-2.026v-12.5a.785.785 0 00-.788-.753.785.785 0 00-.789.752l-.001 15.904A2.037 2.037 0 0113.441 22a2.037 2.037 0 01-2.048-2.026V18.04c0-.356.292-.645.652-.645.36 0 .652.289.652.645v1.934c0 .263.142.506.372.638.23.131.514.131.744 0a.734.734 0 00.372-.638V4.07c0-1.143.937-2.07 2.093-2.07zm-5.674 0c1.156 0 2.093.927 2.093 2.07v11.523a.648.648 0 01-.652.645.648.648 0 01-.652-.645V4.07a.785.785 0 00-.789-.78.785.785 0 00-.789.78v14.013a2.06 2.06 0 01-2.07 2.048 2.06 2.06 0 01-2.071-2.048V9.1a.762.762 0 00-.766-.758.762.762 0 00-.766.758v3.8a2.06 2.06 0 01-2.071 2.049A2.06 2.06 0 010 12.9v-1.378c0-.357.292-.646.652-.646.36 0 .653.29.653.646V12.9c0 .418.343.757.766.757s.766-.339.766-.757V9.099a2.06 2.06 0 012.07-2.048 2.06 2.06 0 012.071 2.048v8.984c0 .419.343.758.767.758.423 0 .766-.339.766-.758V4.07c0-1.143.937-2.07 2.093-2.07z"
+            fill={`url(#${id("mm")})`}
+            fillRule="nonzero"
+          />
+        </svg>
+      );
+    case "stepfun":
+      return (
+        <svg viewBox="0 0 24 24">
+          <path
+            d="M22.012 0h1.032v.927H24v.968h-.956V3.78h-1.032V1.896h-1.878v-.97h1.878V0zM2.6 12.371V1.87h.969v10.502h-.97zm10.423.66h10.95v.918h-6.208v9.579h-4.742V13.03zM5.629 3.333v12.356H0v4.51h10.386V8L20.859 8l-.003-4.668-15.227.001z"
+            fill={`url(#${id("sf")})`}
+            fillRule="evenodd"
+          />
+          <defs>
+            <linearGradient gradientUnits="userSpaceOnUse" id={id("sf")} x1="1.646" x2="18.342" y1="1.916" y2="22.091">
+              <stop stopColor="#01A9FF" />
+              <stop offset="1" stopColor="#0160FF" />
+            </linearGradient>
+          </defs>
+        </svg>
+      );
+    case "meta":
+      return (
+        <svg viewBox="0 0 24 24">
+          <path d="M6.897 4h-.024l-.031 2.615h.022c1.715 0 3.046 1.357 5.94 6.246l.175.297.012.02 1.62-2.438-.012-.019a48.763 48.763 0 00-1.098-1.716 28.01 28.01 0 00-1.175-1.629C10.413 4.932 8.812 4 6.896 4z" fill={`url(#${id("m0")})`} />
+          <path d="M6.873 4C4.95 4.01 3.247 5.258 2.02 7.17a4.352 4.352 0 00-.01.017l2.254 1.231.011-.017c.718-1.083 1.61-1.774 2.568-1.785h.021L6.896 4h-.023z" fill={`url(#${id("m1")})`} />
+          <path d="M2.019 7.17l-.011.017C1.2 8.447.598 9.995.274 11.664l-.005.022 2.534.6.004-.022c.27-1.467.786-2.828 1.456-3.845l.011-.017L2.02 7.17z" fill={`url(#${id("m2")})`} />
+          <path d="M2.807 12.264l-2.533-.6-.005.022c-.177.918-.267 1.851-.269 2.786v.023l2.598.233v-.023a12.591 12.591 0 01.21-2.44z" fill={`url(#${id("m3")})`} />
+          <path d="M2.677 15.537a5.462 5.462 0 01-.079-.813v-.022L0 14.468v.024a8.89 8.89 0 00.146 1.652l2.535-.585a4.106 4.106 0 01-.004-.022z" fill={`url(#${id("m4")})`} />
+          <path d="M3.27 16.89c-.284-.31-.484-.756-.589-1.328l-.004-.021-2.535.585.004.021c.192 1.01.568 1.85 1.106 2.487l.014.017 2.018-1.745a2.106 2.106 0 01-.015-.016z" fill={`url(#${id("m5")})`} />
+          <path d="M10.78 9.654c-1.528 2.35-2.454 3.825-2.454 3.825-2.035 3.2-2.739 3.917-3.871 3.917a1.545 1.545 0 01-1.186-.508l-2.017 1.744.014.017C2.01 19.518 3.058 20 4.356 20c1.963 0 3.374-.928 5.884-5.33l1.766-3.13a41.283 41.283 0 00-1.227-1.886z" fill="#0082FB" />
+          <path d="M13.502 5.946l-.016.016c-.4.43-.786.908-1.16 1.416.378.483.768 1.024 1.175 1.63.48-.743.928-1.345 1.367-1.807l.016-.016-1.382-1.24z" fill={`url(#${id("m6")})`} />
+          <path d="M20.918 5.713C19.853 4.633 18.583 4 17.225 4c-1.432 0-2.637.787-3.723 1.944l-.016.016 1.382 1.24.016-.017c.715-.747 1.408-1.12 2.176-1.12.826 0 1.6.39 2.27 1.075l.015.016 1.589-1.425-.016-.016z" fill="#0082FB" />
+          <path d="M23.998 14.125c-.06-3.467-1.27-6.566-3.064-8.396l-.016-.016-1.588 1.424.015.016c1.35 1.392 2.277 3.98 2.361 6.971v.023h2.292v-.022z" fill={`url(#${id("m7")})`} />
+          <path d="M23.998 14.15v-.023h-2.292v.022c.004.14.006.282.006.424 0 .815-.121 1.474-.368 1.95l-.011.022 1.708 1.782.013-.02c.62-.96.946-2.293.946-3.91 0-.083 0-.165-.002-.247z" fill={`url(#${id("m8")})`} />
+          <path d="M21.344 16.52l-.011.02c-.214.402-.519.67-.917.787l.778 2.462a3.493 3.493 0 00.438-.182 3.558 3.558 0 001.366-1.218l.044-.065.012-.02-1.71-1.784z" fill={`url(#${id("m9")})`} />
+          <path d="M19.92 17.393c-.262 0-.492-.039-.718-.14l-.798 2.522c.449.153.927.222 1.46.222.492 0 .943-.073 1.352-.215l-.78-2.462c-.167.05-.341.075-.517.073z" fill={`url(#${id("m10")})`} />
+          <path d="M18.323 16.534l-.014-.017-1.836 1.914.016.017c.637.682 1.246 1.105 1.937 1.337l.797-2.52c-.291-.125-.573-.353-.9-.731z" fill={`url(#${id("m11")})`} />
+          <path d="M18.309 16.515c-.55-.642-1.232-1.712-2.303-3.44l-1.396-2.336-.011-.02-1.62 2.438.012.02.989 1.668c.959 1.61 1.74 2.774 2.493 3.585l.016.016 1.834-1.914a2.353 2.353 0 01-.014-.017z" fill={`url(#${id("m12")})`} />
+          <defs>
+            <linearGradient id={id("m0")} x1="75.897%" x2="26.312%" y1="89.199%" y2="12.194%"><stop offset=".06%" stopColor="#0867DF" /><stop offset="45.39%" stopColor="#0668E1" /><stop offset="85.91%" stopColor="#0064E0" /></linearGradient>
+            <linearGradient id={id("m1")} x1="21.67%" x2="97.068%" y1="75.874%" y2="23.985%"><stop offset="13.23%" stopColor="#0064DF" /><stop offset="99.88%" stopColor="#0064E0" /></linearGradient>
+            <linearGradient id={id("m2")} x1="38.263%" x2="60.895%" y1="89.127%" y2="16.131%"><stop offset="1.47%" stopColor="#0072EC" /><stop offset="68.81%" stopColor="#0064DF" /></linearGradient>
+            <linearGradient id={id("m3")} x1="47.032%" x2="52.15%" y1="90.19%" y2="15.745%"><stop offset="7.31%" stopColor="#007CF6" /><stop offset="99.43%" stopColor="#0072EC" /></linearGradient>
+            <linearGradient id={id("m4")} x1="52.155%" x2="47.591%" y1="58.301%" y2="37.004%"><stop offset="7.31%" stopColor="#007FF9" /><stop offset="100%" stopColor="#007CF6" /></linearGradient>
+            <linearGradient id={id("m5")} x1="37.689%" x2="61.961%" y1="12.502%" y2="63.624%"><stop offset="7.31%" stopColor="#007FF9" /><stop offset="100%" stopColor="#0082FB" /></linearGradient>
+            <linearGradient id={id("m6")} x1="34.808%" x2="62.313%" y1="68.859%" y2="23.174%"><stop offset="27.99%" stopColor="#007FF8" /><stop offset="91.41%" stopColor="#0082FB" /></linearGradient>
+            <linearGradient id={id("m7")} x1="43.762%" x2="57.602%" y1="6.235%" y2="98.514%"><stop offset="0%" stopColor="#0082FB" /><stop offset="99.95%" stopColor="#0081FA" /></linearGradient>
+            <linearGradient id={id("m8")} x1="60.055%" x2="39.88%" y1="4.661%" y2="69.077%"><stop offset="6.19%" stopColor="#0081FA" /><stop offset="100%" stopColor="#0080F9" /></linearGradient>
+            <linearGradient id={id("m9")} x1="30.282%" x2="61.081%" y1="59.32%" y2="33.244%"><stop offset="0%" stopColor="#027AF3" /><stop offset="100%" stopColor="#0080F9" /></linearGradient>
+            <linearGradient id={id("m10")} x1="20.433%" x2="82.112%" y1="50.001%" y2="50.001%"><stop offset="0%" stopColor="#0377EF" /><stop offset="99.94%" stopColor="#0279F1" /></linearGradient>
+            <linearGradient id={id("m11")} x1="40.303%" x2="72.394%" y1="35.298%" y2="57.811%"><stop offset=".19%" stopColor="#0471E9" /><stop offset="100%" stopColor="#0377EF" /></linearGradient>
+            <linearGradient id={id("m12")} x1="32.254%" x2="68.003%" y1="19.719%" y2="84.908%"><stop offset="27.65%" stopColor="#0867DF" /><stop offset="100%" stopColor="#0471E9" /></linearGradient>
+          </defs>
+        </svg>
+      );
+    case "antigravity":
+      return (
+        <svg viewBox="0 0 24 24">
+          <mask height="23" id={id("ag0")} maskUnits="userSpaceOnUse" width="24" x="0" y="1">
+            <path d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z" fill="#fff" />
+          </mask>
+          <g mask={`url(#${id("ag0")})`}>
+            <g filter={`url(#${id("ag1")})`}><path d="M-1.018-3.992c-.408 3.591 2.686 6.89 6.91 7.37 4.225.48 7.98-2.043 8.387-5.633.408-3.59-2.686-6.89-6.91-7.37-4.225-.479-7.98 2.043-8.387 5.633z" fill="#FFE432" /></g>
+            <g filter={`url(#${id("ag2")})`}><path d="M15.269 7.747c1.058 4.557 5.691 7.374 10.348 6.293 4.657-1.082 7.575-5.653 6.516-10.21-1.058-4.556-5.691-7.374-10.348-6.292-4.657 1.082-7.575 5.653-6.516 10.21z" fill="#FC413D" /></g>
+            <g filter={`url(#${id("ag3")})`}><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C" /></g>
+            <g filter={`url(#${id("ag4")})`}><path d="M-12.443 10.804c1.338 4.703 7.36 7.11 13.453 5.378 6.092-1.733 9.947-6.95 8.61-11.652C8.282-.173 2.26-2.58-3.833-.848-9.925.884-13.78 6.1-12.443 10.804z" fill="#00B95C" /></g>
+            <g filter={`url(#${id("ag5")})`}><path d="M-7.608 14.703c3.352 3.424 9.126 3.208 12.896-.483 3.77-3.69 4.108-9.459.756-12.883C2.69-2.087-3.083-1.871-6.853 1.82c-3.77 3.69-4.108 9.458-.755 12.883z" fill="#00B95C" /></g>
+            <g filter={`url(#${id("ag6")})`}><path d="M9.932 27.617c1.04 4.482 5.384 7.303 9.7 6.3 4.316-1.002 6.971-5.448 5.93-9.93-1.04-4.483-5.384-7.304-9.7-6.301-4.316 1.002-6.971 5.448-5.93 9.93z" fill="#3186FF" /></g>
+            <g filter={`url(#${id("ag7")})`}><path d="M2.572-8.185C.392-3.329 2.778 2.472 7.9 4.771c5.122 2.3 11.042.227 13.222-4.63 2.18-4.855-.205-10.656-5.327-12.955-5.122-2.3-11.042-.227-13.222 4.63z" fill="#FBBC04" /></g>
+            <g filter={`url(#${id("ag8")})`}><path d="M-3.267 38.686c-5.277-2.072 3.742-19.117 5.984-24.83 2.243-5.712 8.34-8.664 13.616-6.592 5.278 2.071 11.533 13.482 9.29 19.195-2.242 5.713-23.613 14.298-28.89 12.227z" fill="#3186FF" /></g>
+            <g filter={`url(#${id("ag9")})`}><path d="M28.71 17.471c-1.413 1.649-5.1.808-8.236-1.878-3.135-2.687-4.531-6.201-3.118-7.85 1.412-1.649 5.1-.808 8.235 1.878s4.532 6.2 3.119 7.85z" fill="#749BFF" /></g>
+            <g filter={`url(#${id("ag10")})`}><path d="M18.163 9.077c5.81 3.93 12.502 4.19 14.946.577 2.443-3.612-.287-9.727-6.098-13.658-5.81-3.931-12.502-4.19-14.946-.577-2.443 3.612.287 9.727 6.098 13.658z" fill="#FC413D" /></g>
+            <g filter={`url(#${id("ag11")})`}><path d="M-.915 2.684c-1.44 3.473-.97 6.967 1.05 7.804 2.02.837 4.824-1.3 6.264-4.772 1.44-3.473.97-6.967-1.05-7.804-2.02-.837-4.824 1.3-6.264 4.772z" fill="#FFEE48" /></g>
+          </g>
+          <defs>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="17.587" id={id("ag1")} width="19.838" x="-3.288" y="-11.917"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="1.117" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="38.565" id={id("ag2")} width="38.9" x="4.251" y="-13.493"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="5.4" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id={id("ag3")} width="40.955" x="-21.889" y="-10.592"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="36.517" id={id("ag4")} width="40.955" x="-21.889" y="-10.592"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="36.595" id={id("ag5")} width="36.632" x="-19.099" y="-10.278"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.591" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="34.087" id={id("ag6")} width="33.533" x=".981" y="8.758"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="4.363" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="35.276" id={id("ag7")} width="35.978" x="-6.143" y="-21.659"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.954" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="46.523" id={id("ag8")} width="45.114" x="-11.96" y="-.46"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.531" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="24.054" id={id("ag9")} width="25.094" x="10.485" y=".58"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.159" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="30.007" id={id("ag10")} width="33.508" x="5.833" y="-12.467"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="2.669" /></filter>
+            <filter colorInterpolationFilters="sRGB" filterUnits="userSpaceOnUse" height="26.151" id={id("ag11")} width="22.194" x="-8.355" y="-8.876"><feFlood floodOpacity="0" result="BackgroundImageFix" /><feBlend in="SourceGraphic" in2="BackgroundImageFix" result="shape" /><feGaussianBlur stdDeviation="3.303" /></filter>
+          </defs>
+        </svg>
+      );
+    default:
+      return STATIC_VENDOR_GLYPHS[vendor] ?? null;
+  }
+}
+
 export function ModelVendorIcon({
   vendor,
   className,
@@ -450,6 +265,7 @@ export function ModelVendorIcon({
   vendor: ModelVendorId;
   className?: string;
 }) {
+  const uid = useId().replace(/:/g, "");
   return (
     <span
       data-vendor={vendor}
@@ -461,7 +277,7 @@ export function ModelVendorIcon({
         className ?? "size-4",
       )}
     >
-      {VENDOR_GLYPHS[vendor] ?? <Cpu className="size-full text-muted-foreground" />}
+      {renderScopedGlyph(vendor, uid) ?? <Cpu className="size-full text-muted-foreground" />}
     </span>
   );
 }

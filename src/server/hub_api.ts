@@ -66,7 +66,6 @@ import {
   setActiveRemoteProject,
   updateHubPreferences,
   updateHubProject,
-  updateHubProjectMeta,
 } from "../hub/registry.ts";
 import { isHarnessDisabled } from "../hub/model_visibility.ts";
 import { sendWebhookNotification } from "../hub/notifications.ts";
@@ -235,9 +234,6 @@ export function createHubApiHandler(context: HubApiContext) {
   };
 
   const projectSnapshotCache = new Map<string, CachedProjectSnapshot>();
-  let statsRefresh: Promise<void> | null = null;
-  let statsRefreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let stopped = false;
 
   const buildHubProjectsFast = (cfg: HubConfig) => {
     if (!hubMode) return [];
@@ -332,6 +328,20 @@ export function createHubApiHandler(context: HubApiContext) {
       }
     }
     return { cfg, projects: buildHubProjectsFast(cfg) };
+  };
+
+  /** Unified Hub projects list combining local projects (annotated with node metadata) + remote node projects. */
+  const buildAllHubProjects = (opts: { forceRefresh?: boolean } = {}) => {
+    const { cfg, projects: localProjects } = buildHubProjectsSnapshot(opts);
+    const hostName = localNodeName();
+    const annotatedLocal = localProjects.map((p) => ({
+      ...p,
+      nodeId: LOCAL_NODE_ID,
+      nodeName: hostName,
+      nodeOnline: true,
+    }));
+    const projects = hubMode && nodeTunnel ? [...annotatedLocal, ...nodeTunnel.listRemoteProjects()] : annotatedLocal;
+    return { cfg, projects };
   };
 
   const handleApi = async (req: Request, url: URL, reqCtx?: { isLocal?: boolean }): Promise<Response> => {
@@ -744,12 +754,7 @@ export function createHubApiHandler(context: HubApiContext) {
           setActiveRemoteProject(scopedId);
         }
         broadcastUi({ type: "hub.updated", reason: "project.added", nodeId: targetNodeId, projectId: scopedId, at: Date.now() });
-        const { projects: localProjects } = buildHubProjectsSnapshot();
-        const hostName = localNodeName();
-        const allProjects = [
-          ...localProjects.map((p) => ({ ...p, nodeId: LOCAL_NODE_ID, nodeName: hostName, nodeOnline: true })),
-          ...nodeTunnel.listRemoteProjects(),
-        ];
+        const { projects: allProjects } = buildAllHubProjects();
         return jsonResponse(
           {
             project: {
@@ -781,7 +786,7 @@ export function createHubApiHandler(context: HubApiContext) {
       }
       ensureWatcherFor(project.root);
       broadcastUi({ type: "hub.updated", reason: "project.added", projectId: project.id, at: Date.now() });
-      const { cfg, projects } = buildHubProjectsSnapshot({ forceRefresh: true });
+      const { cfg, projects } = buildAllHubProjects({ forceRefresh: true });
       return jsonResponse({ project, activeProjectId: cfg.activeProjectId, projects }, 201);
     }
 
@@ -797,11 +802,7 @@ export function createHubApiHandler(context: HubApiContext) {
         );
         setActiveRemoteProject(projectId);
         broadcastUi({ type: "hub.updated", reason: "project.activated", nodeId: scoped.nodeId, projectId, at: Date.now() });
-        const hostName = localNodeName();
-        const allProjects = [
-          ...buildHubProjectsSnapshot().projects.map((p) => ({ ...p, nodeId: LOCAL_NODE_ID, nodeName: hostName, nodeOnline: true })),
-          ...nodeTunnel.listRemoteProjects(),
-        ];
+        const { projects: allProjects } = buildAllHubProjects();
         const activated = allProjects.find((p) => p.id === projectId) ?? null;
         return jsonResponse({
           project: activated,
@@ -815,7 +816,7 @@ export function createHubApiHandler(context: HubApiContext) {
         setActiveGeneralWorkspace();
         ensureWatcherFor(root);
         broadcastUi({ type: "hub.updated", reason: "project.activated", projectId: GENERAL_WORKSPACE_ID, at: Date.now() });
-        const { projects } = buildHubProjectsSnapshot();
+        const { projects } = buildAllHubProjects();
         const generalWorkspace = buildGeneralWorkspaceSummary();
         return jsonResponse({
           project: generalWorkspace,
@@ -827,36 +828,13 @@ export function createHubApiHandler(context: HubApiContext) {
       const { project } = setActiveHubProject(projectId);
       ensureWatcherFor(project.root);
       broadcastUi({ type: "hub.updated", reason: "project.activated", projectId: project.id, at: project.lastOpenedAt });
-      const { cfg, projects } = buildHubProjectsSnapshot();
+      const { cfg, projects } = buildAllHubProjects();
       return jsonResponse({
         project,
         activeProjectId: cfg.activeProjectId,
         generalWorkspace: buildGeneralWorkspaceSummary(),
         projects,
       });
-    }
-
-    if (method === "POST" && pathname === "/api/hub/projects/meta") {
-      const body = await readBody(req);
-      const id = typeof body.projectId === "string" ? body.projectId.trim() : "";
-      const scoped = parseScopedProjectId(id);
-      if (scoped.isRemote && nodeTunnel) {
-        await nodeTunnel.requestJson(scoped.nodeId, "POST", "/api/hub/projects/meta", {
-          ...body,
-          projectId: scoped.localProjectId,
-        });
-        broadcastUi({ type: "hub.updated", reason: "project.meta", nodeId: scoped.nodeId, projectId: id, at: Date.now() });
-        return jsonResponse({ ok: true });
-      }
-      if (id === GENERAL_WORKSPACE_ID) {
-        throw new MangosteenError("invalid_input", "内置通用会话空间不支持修改项目属性");
-      }
-      if (!id || typeof body.pinned !== "boolean") {
-        throw new MangosteenError("invalid_input", "请提供 projectId 与 pinned 字段");
-      }
-      updateHubProjectMeta(id, { pinned: body.pinned });
-      broadcastUi({ type: "hub.updated", reason: "project.meta", projectId: id, at: Date.now() });
-      return jsonResponse({ ok: true });
     }
 
     const hubProjectMatch = /^\/api\/hub\/projects\/([^/]+)$/.exec(pathname);
@@ -906,7 +884,7 @@ export function createHubApiHandler(context: HubApiContext) {
         await updateProjectConfig(project.root, { name: project.name });
       }
       broadcastUi({ type: "hub.updated", reason: "project.updated", projectId: project.id, rootChanged, at: Date.now() });
-      const { cfg, projects } = buildHubProjectsSnapshot({ forceRefresh: true });
+      const { cfg, projects } = buildAllHubProjects({ forceRefresh: true });
       return jsonResponse({ project, rootChanged, activeProjectId: cfg.activeProjectId, projects });
     }
 
@@ -920,14 +898,10 @@ export function createHubApiHandler(context: HubApiContext) {
           `/api/hub/projects/${encodeURIComponent(scoped.localProjectId)}`,
         );
         broadcastUi({ type: "hub.updated", reason: "project.removed", nodeId: scoped.nodeId, projectId, at: Date.now() });
-        const hostName = localNodeName();
         return jsonResponse({
           activeProjectId: readHubConfig().activeProjectId ?? (hubMode ? GENERAL_WORKSPACE_ID : null),
           generalWorkspace: buildGeneralWorkspaceSummary(),
-          projects: [
-            ...buildHubProjectsSnapshot().projects.map((p) => ({ ...p, nodeId: LOCAL_NODE_ID, nodeName: hostName, nodeOnline: true })),
-            ...nodeTunnel.listRemoteProjects(),
-          ],
+          projects: buildAllHubProjects().projects,
         });
       }
       if (projectId === GENERAL_WORKSPACE_ID) {
@@ -946,7 +920,7 @@ export function createHubApiHandler(context: HubApiContext) {
       return jsonResponse({
         activeProjectId: cfg.activeProjectId ?? (hubMode ? GENERAL_WORKSPACE_ID : null),
         generalWorkspace: buildGeneralWorkspaceSummary(),
-        projects: buildHubProjectsSnapshot().projects,
+        projects: buildAllHubProjects().projects,
       });
     }
 
@@ -956,14 +930,6 @@ export function createHubApiHandler(context: HubApiContext) {
         return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
       }
       return jsonResponse(browseDirectory(url.searchParams.get("path") ?? undefined));
-    }
-
-    if (method === "GET" && pathname === "/api/hub/harnesses") {
-      const remoteNodeId = resolveExplicitRemoteNodeId(req, url);
-      if (remoteNodeId && nodeTunnel) {
-        return nodeTunnel.proxyHttp(remoteNodeId, req, stripNodeQuery(url), { isLocal });
-      }
-      return jsonResponse({ harnesses: executor.getHarnessesSnapshot() });
     }
 
     if (pathname === "/api/hub/acp-agents") {
@@ -992,9 +958,6 @@ export function createHubApiHandler(context: HubApiContext) {
         });
       }
       if (method === "PUT") {
-        if (!isLocal) {
-          throw new MangosteenError("forbidden", "仅允许在本机管理自定义 ACP Agent");
-        }
         const body = await readBody(req);
         const updated = upsertCustomAcpAgent(body);
         const savedId = typeof (body as { id?: unknown })?.id === "string" ? (body as { id: string }).id.trim() : "";
@@ -1066,11 +1029,6 @@ export function createHubApiHandler(context: HubApiContext) {
       );
       broadcastUi({ type: "hub.updated", reason: "telemetry.cleared", at: Date.now() });
       return jsonResponse({ telemetry: summarizeTelemetry() });
-    }
-
-    if (method === "POST" && pathname === "/api/hub/reload-web") {
-      const res = await reloadWebBundle({ manual: true });
-      return jsonResponse({ ok: true, ...res });
     }
 
     if (method === "GET" && pathname === "/api/runs/elicitations") {
@@ -1389,11 +1347,6 @@ export function createHubApiHandler(context: HubApiContext) {
   };
 
   return Object.assign(handleApi, {
-    stop() {
-      stopped = true;
-      void statsRefresh;
-      clearTimeout(statsRefreshTimer);
-      statsRefreshTimer = undefined;
-    },
+    stop() {},
   });
 }

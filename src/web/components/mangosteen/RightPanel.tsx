@@ -26,7 +26,7 @@ import { GENERAL_WORKSPACE_ID, type TaskCheckResult } from "../../../core/types.
 import { api } from "../../api.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { applyAuthoritativeTaskDetail, invalidateProjectTasks, qk, queryClient, useHubStateQuery, useProjectQuery, useScratchFilesQuery, useTaskDetailQuery, useWorktreeOverlapsQuery } from "../../queries.ts";
-import { formatCheckFixPrompt } from "../../lib/checkFixPrompt.ts";
+import { formatCheckFixPrompt } from "../../../core/check_fix_prompt.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";

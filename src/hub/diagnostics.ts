@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import packageInfo from "../../package.json";
 import { generalWorkspaceRoot, listTasks, readTaskState } from "../core/engine.ts";
-import { atomicWriteFile, canonicalRoot } from "../core/fs.ts";
+import { atomicWriteFile, canonicalRoot, isProcessAlive } from "../core/fs.ts";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../core/types.ts";
 import { discoverHarnesses } from "./discovery.ts";
 import {
@@ -96,16 +96,7 @@ export function scrubSecrets(text: string, options: ScrubSecretsOptions = {}): s
   return out;
 }
 
-export function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return code === "EPERM";
-  }
-}
+export const isPidAlive = isProcessAlive;
 
 /**
  * Append a structured JSON event line to ~/.mangosteen-hub/hub.log.
@@ -500,35 +491,43 @@ export async function collectDiagnostics(
 }
 
 function enforceBundleSizeBudget(bundle: DiagnosticsBundle, maxBytes: number): DiagnosticsBundle {
-  const byteSize = (obj: DiagnosticsBundle) => Buffer.byteLength(JSON.stringify(obj, null, 2), "utf8");
-  if (byteSize(bundle) <= maxBytes) return bundle;
+  const byteSize = () => Buffer.byteLength(JSON.stringify(bundle, null, 2), "utf8");
+  let currentBytes = byteSize();
+  if (currentBytes <= maxBytes) return bundle;
 
   bundle.truncated = true;
 
-  // 1. Trim per-run traceTail and logTail from oldest runs first
-  for (let i = bundle.failedRuns.length - 1; i >= 0 && byteSize(bundle) > maxBytes; i--) {
+  // 1. Drop per-run traceTail and clamp logTail from oldest runs first
+  for (let i = bundle.failedRuns.length - 1; i >= 0 && currentBytes > maxBytes; i--) {
     const run = bundle.failedRuns[i]!;
     if (run.traceTail) {
       delete run.traceTail;
-      if (byteSize(bundle) <= maxBytes) return bundle;
+      currentBytes = byteSize();
+      if (currentBytes <= maxBytes) return bundle;
     }
     if (run.logTail && run.logTail.length > 2048) {
       run.logTail = run.logTail.slice(-2048);
-      if (byteSize(bundle) <= maxBytes) return bundle;
+      currentBytes = byteSize();
+      if (currentBytes <= maxBytes) return bundle;
     }
   }
 
-  // 2. Trim hubLog.tail progressively from the front (keep newest lines)
-  while (byteSize(bundle) > maxBytes && bundle.hubLog.tail.length > 1024) {
+  // 2. Trim hubLog.tail in a single step based on excess bytes
+  if (currentBytes > maxBytes && bundle.hubLog.tail.length > 0) {
     bundle.hubLog.truncated = true;
-    bundle.hubLog.tail = bundle.hubLog.tail.slice(Math.floor(bundle.hubLog.tail.length / 2));
+    const excess = currentBytes - maxBytes;
+    const keepChars = Math.max(0, bundle.hubLog.tail.length - excess - 256);
+    bundle.hubLog.tail = keepChars > 0 ? bundle.hubLog.tail.slice(-keepChars) : "";
+    currentBytes = byteSize();
   }
 
   // 3. Final safety trim if maxBytes is very small
-  while (byteSize(bundle) > maxBytes && bundle.failedRuns.length > 0) {
-    bundle.failedRuns.pop();
+  if (currentBytes > maxBytes && bundle.failedRuns.length > 0) {
+    while (bundle.failedRuns.length > 0 && byteSize() > maxBytes) {
+      bundle.failedRuns.pop();
+    }
   }
-  if (byteSize(bundle) > maxBytes && bundle.hubLog.tail.length > 0) {
+  if (bundle.hubLog.tail.length > 0 && byteSize() > maxBytes) {
     bundle.hubLog.truncated = true;
     bundle.hubLog.tail = "";
   }

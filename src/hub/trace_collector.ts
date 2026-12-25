@@ -25,8 +25,6 @@ export interface TraceCollectorOptions {
   onEvent?: (ev: RunTraceEvent) => void;
   /** Invoked for every `tool.start`/`tool.end` even after `MAX_RUN_TRACE_BYTES` truncation. */
   onToolLifecycle?: (ev: Pick<RunTraceEvent, "type"> & Record<string, unknown>) => void;
-  onMetrics?: (metrics: Partial<AgentRunRecord>) => void;
-  onWarning?: (line: string) => void;
 }
 
 export interface RecentCommandOutcome {
@@ -37,7 +35,6 @@ export interface RecentCommandOutcome {
 }
 
 const MAX_IN_MEMORY_EVENTS = 4000;
-const METRICS_THROTTLE_MS = 500;
 const MAX_TRACKED_TOUCHED_FILES = 120;
 const MAX_RECENT_COMMANDS = 8;
 
@@ -106,7 +103,6 @@ export class RunTraceCollector {
   private pendingPersistLines: string[] = [];
   private pendingPersistBytes = 0;
   private persistFlushTimer: ReturnType<typeof setTimeout> | null = null;
-  private persistWriting = false;
 
   private turnsCount = 0;
   private maxTurnIndexSeen = 0;
@@ -118,7 +114,6 @@ export class RunTraceCollector {
   private sawToolEnd = false;
   private readonly observedToolCalls = new Set<string>();
   private peakContextTokens = 0;
-  private latestContextTokens = 0;
   private prevTurnContextTokens = 0;
   private reportedContextWindow: number | undefined;
   private sawExplicitCompactionInTurn = false;
@@ -133,17 +128,11 @@ export class RunTraceCollector {
 
   private ttftMs: number | undefined;
   private thinkingStartedAt: number | null = null;
-  private thinkingLastDeltaAt: number | null = null;
   private thinkingEndedAt: number | null = null;
   private lastBoundaryAt: number;
   private activeTools = new Set<string>();
   private toolBusyStartedAt: number | null = null;
   private accumulatedToolMs = 0;
-  private lastMetricsEmitAt = 0;
-  private hasWriteActivity = false;
-  private warnedPureReadDrift = false;
-  private warnedContextBloat = false;
-  private readonly healthWarnings: string[] = [];
   private readonly touchedModified = new Set<string>();
   private readonly touchedRead = new Set<string>();
   private readonly recentCommands: RecentCommandOutcome[] = [];
@@ -154,25 +143,7 @@ export class RunTraceCollector {
     this.lastBoundaryAt = opts.startedAt;
   }
 
-  private drainPersistAsync(): void {
-    if (this.persistFlushTimer) {
-      clearTimeout(this.persistFlushTimer);
-      this.persistFlushTimer = null;
-    }
-    if (this.persistWriting || this.pendingPersistLines.length === 0 || !this.traceDirExists) return;
-    const payload = this.pendingPersistLines.join("");
-    this.pendingPersistLines = [];
-    this.pendingPersistBytes = 0;
-    this.persistWriting = true;
-    fs.appendFile(this.opts.traceFilePath, payload, "utf8", () => {
-      this.persistWriting = false;
-      if (this.pendingPersistLines.length > 0) {
-        this.drainPersistAsync();
-      }
-    });
-  }
-
-  flushSync(): void {
+  private drainPersist(): void {
     if (this.persistFlushTimer) {
       clearTimeout(this.persistFlushTimer);
       this.persistFlushTimer = null;
@@ -190,6 +161,14 @@ export class RunTraceCollector {
     }
   }
 
+  flushSync(): void {
+    this.drainPersist();
+  }
+
+  async flushAsync(): Promise<void> {
+    this.drainPersist();
+  }
+
   private persistLine(ev: RunTraceEvent): void {
     if (!this.traceDirExists) return;
     try {
@@ -199,9 +178,9 @@ export class RunTraceCollector {
       this.pendingPersistLines.push(line);
       this.pendingPersistBytes += bytes;
       if (this.pendingPersistBytes >= 16 * 1024) {
-        this.drainPersistAsync();
+        this.drainPersist();
       } else if (!this.persistFlushTimer) {
-        this.persistFlushTimer = setTimeout(() => this.drainPersistAsync(), 50);
+        this.persistFlushTimer = setTimeout(() => this.drainPersist(), 50);
         this.persistFlushTimer.unref?.();
       }
     } catch {
@@ -254,13 +233,6 @@ export class RunTraceCollector {
     return full;
   }
 
-  private maybeEmitMetrics(force = false, now = Date.now()): void {
-    if (!this.opts.onMetrics) return;
-    if (!force && now - this.lastMetricsEmitAt < METRICS_THROTTLE_MS) return;
-    this.lastMetricsEmitAt = now;
-    this.opts.onMetrics(this.snapshotMetrics(now));
-  }
-
   setAuthoritativeTotals(totals: {
     usage?: RunTokenUsage;
     costUsd?: number;
@@ -277,7 +249,6 @@ export class RunTraceCollector {
       this.sawStructuredTurn = true;
       this.authoritativeTurnsCount = Math.floor(totals.turnsCount);
     }
-    this.maybeEmitMetrics(true);
   }
 
   private effectiveContextWindow(): number | undefined {
@@ -293,10 +264,8 @@ export class RunTraceCollector {
       this.reportedContextWindow = Math.floor(update.contextWindow);
     }
     if (typeof update.contextTokens === "number" && update.contextTokens > 0) {
-      this.latestContextTokens = update.contextTokens;
       this.peakContextTokens = Math.max(this.peakContextTokens, update.contextTokens);
     }
-    this.maybeEmitMetrics(false);
   }
 
   /** Records streamed thinking delta timestamps so flushed thinking events capture accurate durationMs. */
@@ -304,7 +273,6 @@ export class RunTraceCollector {
     if (this.thinkingStartedAt === null) {
       this.thinkingStartedAt = now;
     }
-    this.thinkingLastDeltaAt = now;
     this.thinkingEndedAt = null;
   }
 
@@ -325,7 +293,6 @@ export class RunTraceCollector {
         this.maxTurnIndexSeen = Math.max(this.maxTurnIndexSeen, input.turnIndex);
         this.sawExplicitCompactionInTurn = false;
         this.thinkingStartedAt = null;
-        this.thinkingLastDeltaAt = null;
         this.thinkingEndedAt = null;
         this.lastBoundaryAt = now;
         break;
@@ -364,30 +331,6 @@ export class RunTraceCollector {
             );
           }
           this.prevTurnContextTokens = input.contextTokens;
-          this.latestContextTokens = input.contextTokens;
-          const ctxWindow = this.effectiveContextWindow();
-          const bloatThreshold = ctxWindow === undefined ? 0 : Math.floor(ctxWindow * 0.85);
-          if (bloatThreshold > 0 && input.contextTokens >= bloatThreshold && !this.warnedContextBloat) {
-            this.warnedContextBloat = true;
-            this.healthWarnings.push(`context_bloat:单轮上下文达到 ${input.contextTokens} tokens（窗口 85% 阈值 ${bloatThreshold}）`);
-            this.opts.onWarning?.(
-              `[mangosteen] ⚠️ 上下文接近窗口上限：单轮上下文已达 ${input.contextTokens} tokens（窗口 ${ctxWindow}），建议收敛并完成当前任务。\n`,
-            );
-          }
-        }
-        const effectiveTurns = Math.max(this.turnsCount, this.maxTurnIndexSeen);
-        if (
-          this.opts.workspaceKind !== "general" &&
-          (this.opts.action === "turn" || this.opts.action === "heal") &&
-          !this.hasWriteActivity &&
-          effectiveTurns >= 15 &&
-          !this.warnedPureReadDrift
-        ) {
-          this.warnedPureReadDrift = true;
-          this.healthWarnings.push("pure_read_drift:连续15+轮未产生任何代码写操作");
-          this.opts.onWarning?.(
-            `[mangosteen] ⚠️ 探索漂移告警：已连续 ${effectiveTurns} 轮未产生任何代码修改，请收敛范围直接定位并修改目标文件。\n`,
-          );
         }
         this.sawExplicitCompactionInTurn = false;
         break;
@@ -403,7 +346,6 @@ export class RunTraceCollector {
             : Math.max(100, Math.min(120_000, now - this.lastBoundaryAt)));
         eventToEmit = { ...input, durationMs: computedDuration };
         this.thinkingStartedAt = null;
-        this.thinkingLastDeltaAt = null;
         this.thinkingEndedAt = null;
         this.lastBoundaryAt = now;
         break;
@@ -413,13 +355,11 @@ export class RunTraceCollector {
           this.ttftMs = Math.max(0, now - this.opts.startedAt);
         }
         this.thinkingStartedAt = null;
-        this.thinkingLastDeltaAt = null;
         this.thinkingEndedAt = null;
         this.lastBoundaryAt = now;
         break;
       case "tool.start":
         this.thinkingStartedAt = null;
-        this.thinkingLastDeltaAt = null;
         this.thinkingEndedAt = null;
         this.sawToolEvent = true;
         if (this.ttftMs === undefined) {
@@ -428,12 +368,6 @@ export class RunTraceCollector {
         if (!this.observedToolCalls.has(input.callId)) {
           this.observedToolCalls.add(input.callId);
           this.toolCallsCount += 1;
-        }
-        if (
-          input.category === "write" ||
-          /^(edit|write|patch|apply_patch|multiedit|notebookedit|mgs_propose)/i.test(input.toolName)
-        ) {
-          this.hasWriteActivity = true;
         }
         if (this.activeTools.size === 0) {
           this.toolBusyStartedAt = now;
@@ -446,12 +380,6 @@ export class RunTraceCollector {
       case "tool.end":
         this.sawToolEvent = true;
         this.sawToolEnd = true;
-        if (
-          input.category === "write" ||
-          /^(edit|write|patch|apply_patch|multiedit|notebookedit|mgs_propose|file_change)/i.test(input.toolName)
-        ) {
-          this.hasWriteActivity = true;
-        }
         if (Array.isArray(input.filesTouched) && input.filesTouched.length > 0) {
           this.recordTouchedFiles(input.category, input.filesTouched);
         }
@@ -503,9 +431,7 @@ export class RunTraceCollector {
         this.sawExplicitCompactionInTurn = true;
         // Reset context watermark after compaction so UI meter reflects post-compaction level instead of staying stuck >=85%.
         this.peakContextTokens = typeof input.afterTokens === "number" && input.afterTokens > 0 ? input.afterTokens : 0;
-        this.latestContextTokens = this.peakContextTokens;
         this.prevTurnContextTokens = this.peakContextTokens;
-        this.warnedContextBloat = false;
         break;
       default:
         break;
@@ -532,12 +458,10 @@ export class RunTraceCollector {
       // Stop persisting heavy trace payloads to disk past MAX_RUN_TRACE_BYTES,
       // but keep forwarding live events to memoryRing + WebSocket listeners so UI never freezes.
       this.emitRawEvent(eventToEmit, now, false);
-      this.maybeEmitMetrics(input.type === "tool.end", now);
       return;
     }
 
     this.emitRawEvent(eventToEmit, now, true);
-    this.maybeEmitMetrics(input.type === "turn.end" || input.type === "run.end", now);
   }
 
   private effectiveUsage(): RunTokenUsage {
@@ -586,7 +510,6 @@ export class RunTraceCollector {
       toolDurationMs,
       ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}),
       ...(this.traceTruncated ? { traceTruncated: true } : {}),
-      ...(this.healthWarnings.length > 0 ? { healthWarnings: [...this.healthWarnings] } : {}),
     };
   }
 
@@ -631,7 +554,6 @@ export class RunTraceCollector {
     status: "succeeded" | "failed" | "cancelled";
     exitCode: number | null;
     durationMs: number;
-    specChanged?: boolean;
     codeChanged?: boolean;
     errorSummary?: string;
   }): {
@@ -647,7 +569,6 @@ export class RunTraceCollector {
     toolDurationMs: number;
     ttftMs?: number;
     traceTruncated: boolean;
-    healthWarnings?: string[];
     touchedFiles: { modified: string[]; read: string[] };
     recentCommands: RecentCommandOutcome[];
   } {
@@ -679,7 +600,6 @@ export class RunTraceCollector {
       contextWindow: this.effectiveContextWindow(),
       ...(this.authoritativeUsage || this.hasTurnUsage ? { usage } : {}),
       cost,
-      ...(input.specChanged !== undefined ? { specChanged: input.specChanged } : {}),
       ...(input.codeChanged !== undefined ? { codeChanged: input.codeChanged } : {}),
       ...(input.errorSummary ? { errorSummary: input.errorSummary } : {}),
     });
@@ -698,7 +618,6 @@ export class RunTraceCollector {
       toolDurationMs,
       ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}),
       traceTruncated: this.traceTruncated,
-      ...(this.healthWarnings.length > 0 ? { healthWarnings: [...this.healthWarnings] } : {}),
       touchedFiles: this.getTouchedFileOps(),
       recentCommands: this.getRecentCommandOutcomes(),
     };

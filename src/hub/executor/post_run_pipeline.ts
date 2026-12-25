@@ -42,9 +42,7 @@ import {
   mergeCompactedFileOps,
   type WorkspaceSignalSummary,
 } from "../context_brief.ts";
-import { shouldFallbackToHeadless } from "../drivers/headless_driver.ts";
 import type { ElicitationBroker } from "../elicitation_broker.ts";
-import { isSessionExpiredError } from "../harness_cmd.ts";
 import { collectAndIngestRunMedia, type PreRunImageSnapshot } from "../media_ingest.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
 import { parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
@@ -87,17 +85,26 @@ export interface AttachCompletionInput {
   launched: LaunchedRunContext;
 }
 
-const PORT_OR_RESOURCE_CONFLICT_RE = /\bEADDRINUSE\b|address already in use/i;
-
-function shouldPersistPlanReply(reply: string): boolean {
+function shouldPersistPlanReply(reply: string, hasExistingPlan: boolean): boolean {
   const trimmed = reply.trim();
-  if (trimmed.length < 80) return false;
-  // Require concrete plan structure (Markdown heading or multi-step numbered/bulleted outline)
-  // so brief clarifying replies don't overwrite an existing plan.md.
-  if (/^#{1,3}\s+\S+/m.test(trimmed)) return true;
-  const stepLines = trimmed.match(/^(?:\d+\.\s+|\-\s+\S+)/gm);
-  return Boolean(stepLines && stepLines.length >= 3);
+  if (trimmed.length < 60) return false;
+  const headings = trimmed.match(/^#{1,3}\s+\S+/gm) ?? [];
+  const stepLines = trimmed.match(/^(?:\d+\.\s+|\-\s+\S+)/gm) ?? [];
+  if (hasExistingPlan) {
+    // Never let a short Q&A / clarifying reply clobber an already-written plan.md.
+    const hasStrongStructure = headings.length >= 2 || (headings.length >= 1 && stepLines.length >= 3);
+    if (!hasStrongStructure) return false;
+    if (headings.length < 2 && (trimmed.length < 160 || /[?？]\s*$/.test(trimmed))) return false;
+    return true;
+  }
+  // On a fresh task without plan.md, accept valid single-heading plans as well as
+  // numbered/bulleted step plans without headings (while rejecting clarifying questions).
+  if (headings.length >= 1) {
+    return !(headings.length === 1 && stepLines.length === 0 && trimmed.length < 160 && /[?？]\s*$/.test(trimmed));
+  }
+  return stepLines.length >= 3 && trimmed.length >= 80 && !/[?？]\s*$/.test(trimmed);
 }
+
 const DEFAULT_ACP_HANDSHAKE_RETRY_MS = 1500;
 const TRANSIENT_ACP_HANDSHAKE_ERROR_RE =
   /无法加载可用模型目录|exited unexpectedly|econnreset|etimedout|econnrefused|enotfound|fetch failed|socket|network|proxy|tls|timed?\s*out|50[234]|temporar/i;
@@ -159,25 +166,10 @@ async function waitAbortable(ms: number, signal: AbortSignal): Promise<boolean> 
   });
 }
 
-export function classifyCheckInfraFailure(
-  results: readonly Pick<TaskCheckResult, "passed" | "skipped" | "cancelled" | "timedOut" | "exitCode" | "outputPreview">[],
-): "none" | "infra" | "resource_conflict" {
-  let hasResourceConflict = false;
-  for (const r of results) {
-    if (r.passed || r.skipped || r.cancelled) continue;
-    if (r.timedOut || r.exitCode === 127) return "infra";
-    if (PORT_OR_RESOURCE_CONFLICT_RE.test(r.outputPreview ?? "")) {
-      hasResourceConflict = true;
-    }
-  }
-  return hasResourceConflict ? "resource_conflict" : "none";
-}
-
 /**
- * Handles post-run settlement: WIP checkpointing, trace/log flush, telemetry,
- * handshake/expired-session retries, review persistence bound to the immutable
- * pre-run code snapshot, provider session cursor commit, living handoff refresh,
- * L1 auto-check + bounded auto-heal, memory eviction, and queued turn draining.
+ * Handles post-run settlement: non-intrusive snapshot checkpointing, trace/log flush,
+ * cooldown tracking, review persistence bound to pre-run snapshot, provider session cursor
+ * commit, living handoff refresh, passive check claiming, memory eviction, and queued turn draining.
  */
 export class PostRunPipeline {
   constructor(
@@ -233,6 +225,9 @@ export class PostRunPipeline {
       this.deps.supervisor.releaseWorkerForRun(runId, { healthy, reason });
     };
     let lockReleased = false;
+    let persistedFinalRun = false;
+    let persistedFinalRecord: AgentRunRecord | null = null;
+    let settledPostRun = opts.action === "summarize";
     const releaseLockOnce = () => {
       if (lockReleased) return;
       lockReleased = true;
@@ -419,6 +414,7 @@ export class PostRunPipeline {
           const degradedEmptyReply = Boolean(
             baseSucceeded &&
               isTurnOrHeal &&
+              !opts.forceNativeCompact &&
               !codeChanged &&
               rawReplyText === "" &&
               capturedMedia.length === 0 &&
@@ -505,45 +501,24 @@ export class PostRunPipeline {
             codeChanged,
             errorSummary,
           });
+          await traceCollector.flushAsync();
           const effectiveUsage = authoritativeUsage ?? traceFinal.usage;
           const costSummary = computeRunCost(effectiveUsage, modelSpec, billingMode, quotaPool);
           atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
 
-          const willFallbackHeadless = shouldFallbackToHeadless({
-            harness: target.harness,
-            rpcStdio: driver.id !== "headless_cli",
-            disableRpcStdio: opts.disableRpcStdio,
+          const willRetryTransientHandshake = isTransientAcpHandshakeFailure({
+            driverId: driver.id,
+            handshakeFailed: driverResult.handshakeFailed,
             cancelled: handle.cancelled,
             timedOut: isTimedOut(),
-            spawnErr: spawnErrorMsg,
+            rateLimited,
+            spawnErrorMsg,
             exitCode,
-            handshakeFailed: driverResult.handshakeFailed,
+            codeChanged,
+            retriedTransientHandshake: opts.retriedTransientHandshake,
+            action: opts.action,
+            errorSummary,
           });
-          const willRetryTransientHandshake =
-            !willFallbackHeadless &&
-            isTransientAcpHandshakeFailure({
-              driverId: driver.id,
-              handshakeFailed: driverResult.handshakeFailed,
-              cancelled: handle.cancelled,
-              timedOut: isTimedOut(),
-              rateLimited,
-              spawnErrorMsg,
-              exitCode,
-              codeChanged,
-              retriedTransientHandshake: opts.retriedTransientHandshake,
-              action: opts.action,
-              errorSummary,
-            });
-          const willRetryExpiredSession =
-            !willFallbackHeadless &&
-            !willRetryTransientHandshake &&
-            driver.id === "headless_cli" &&
-            canResume &&
-            !handle.cancelled &&
-            !succeeded &&
-            !codeChanged &&
-            !opts.retriedExpiredSession &&
-            isSessionExpiredError(handle.rawLog, exitCode);
 
           if (!willRetryTransientHandshake) {
             const normalizedInputTokens = effectiveUsage
@@ -611,31 +586,12 @@ export class PostRunPipeline {
             toolDurationMs: traceFinal.toolDurationMs,
             ...(traceFinal.ttftMs !== undefined ? { ttftMs: traceFinal.ttftMs } : {}),
             ...(traceFinal.traceTruncated ? { traceTruncated: true } : {}),
-            ...(traceFinal.healthWarnings ? { healthWarnings: traceFinal.healthWarnings } : {}),
             codeChanged,
             ...(wipCommitHash ? { wipCommitHash } : {}),
           };
           await upsertTaskRun(base, opts.taskId, finalRecord);
-
-          // Handshake failure single-hop downgrade to Headless CLI (disabled for protocol-only harnesses like AGY/ACP).
-          if (willFallbackHeadless) {
-            this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
-            try {
-              await this.deps.startRun({
-                ...opts,
-                runnerOverride: target,
-                disableRpcStdio: true,
-                parentRunId: runId,
-                consumeQueuedTurnId: undefined,
-              });
-            } catch (err) {
-              if (!opts.summarySignal?.aborted || err !== opts.summarySignal.reason) throw err;
-              this.deps.supervisor.removePipelineBusy(taskKey, runId);
-              await this.deps.drainNextQueuedTurn(base, opts.taskId);
-            }
-            return;
-          }
+          persistedFinalRun = true;
+          persistedFinalRecord = finalRecord;
 
           // Transient pre-dispatch ACP handshake failure single-hop short-backoff retry
           // (e.g. cold proxy/catalog blip before promptDispatched).
@@ -669,22 +625,6 @@ export class PostRunPipeline {
             await upsertTaskRun(base, opts.taskId, cancelledRecord);
             this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: cancelledRecord });
             this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-            return;
-          }
-
-          // Headless CLI expired-session single-hop recovery: invalidate dead cursor and re-run with fresh_handoff.
-          if (willRetryExpiredSession) {
-            await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey, matchedBucketKey);
-            this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
-            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
-            await this.deps.startRun({
-              ...opts,
-              runnerOverride: target,
-              forceFreshHandoff: true,
-              retriedExpiredSession: true,
-              parentRunId: runId,
-              consumeQueuedTurnId: undefined,
-            });
             return;
           }
 
@@ -797,7 +737,7 @@ export class PostRunPipeline {
               opts.action === "plan" &&
               succeeded &&
               !persistedQuestions &&
-              shouldPersistPlanReply(persistedReplyText)
+              shouldPersistPlanReply(persistedReplyText, planHashBefore !== null)
             ) {
               const planHashAfter = computePlanHash(readTaskPlanMarkdown(base, opts.taskId));
               if (planHashAfter === planHashBefore) {
@@ -847,15 +787,30 @@ export class PostRunPipeline {
             // Independent review runs never resume, so skip storing a dead cursor while still
             // preserving failure attention notifications below when a review fails.
             if (opts.action !== "review") {
+              // On native `/compact`, only advance past the `/compact` message pair if there were
+              // no intervening unsynced messages (e.g. independent `/review` or other-model replies).
+              let effectiveSyncedMessageId = latestMessageId;
+              if (opts.forceNativeCompact && existingCursor?.lastSyncedMessageId) {
+                const postCompactTask = readTaskState(base, opts.taskId);
+                const prevIdx = postCompactTask.messages.findIndex(
+                  (m) => m.id === existingCursor.lastSyncedMessageId,
+                );
+                const compactUserIdx = opts.userMessageId
+                  ? postCompactTask.messages.findIndex((m) => m.id === opts.userMessageId)
+                  : -1;
+                const hasInterveningMessages =
+                  prevIdx === -1 || (compactUserIdx !== -1 && compactUserIdx > prevIdx + 1);
+                if (hasInterveningMessages) {
+                  effectiveSyncedMessageId = existingCursor.lastSyncedMessageId;
+                }
+              }
               await this.deps.sessions.commitCursorOnSuccess({
                 root: base,
                 taskId: opts.taskId,
                 bucketKey,
                 target,
                 sessionId: capturedSessionId,
-                // Preserve pre-compaction watermark on native `/compact` so any intervening
-                // independent `/review` or other-model messages remain unsynced for delta injection.
-                latestMessageId: opts.forceNativeCompact ? existingCursor?.lastSyncedMessageId : latestMessageId,
+                latestMessageId: effectiveSyncedMessageId,
                 runId,
                 endedAt,
                 dispatchSeq,
@@ -883,6 +838,7 @@ export class PostRunPipeline {
               at: Date.now(),
             });
           }
+          settledPostRun = true;
 
           // Incrementally merge touched working-set files into task.compactedFiles in O(1)
           // and refresh deterministic living handoff archive (non-durable mirror, no fsync stall).
@@ -983,8 +939,9 @@ export class PostRunPipeline {
             }
           }
 
-          // Finally, automatically drain the next queued turn if present.
-          if (!handle.cancelled) {
+          // Finally, automatically drain the next queued turn if present (never over a hibernated elicitation).
+          if (!handle.cancelled && !hibernation.hibernated) {
+            this.deps.supervisor.evictRun(runId, taskKey);
             this.deps.supervisor.removePipelineBusy(taskKey, runId);
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
             return;
@@ -1018,9 +975,9 @@ export class PostRunPipeline {
         this.deps.supervisor.removePipelineBusy(activeKey, runId);
         this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
         const msg = err instanceof Error ? err.message : String(err);
-        if (stillExists) {
+        if (stillExists && (!persistedFinalRun || !settledPostRun)) {
           await upsertTaskRun(base, opts.taskId, {
-            ...initialRunRecord,
+            ...(persistedFinalRecord ?? initialRunRecord),
             status: "failed",
             failureCategory: "execution_error",
             endedAt: handle.endedAt,
@@ -1037,6 +994,9 @@ export class PostRunPipeline {
           await updateTaskMeta(base, opts.taskId, { attentionReason: msg }).catch(() => {});
         }
         this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+        if (stillExists && !handle.cancelled) {
+          await this.deps.drainNextQueuedTurn(base, opts.taskId).catch(() => {});
+        }
       });
   }
 }

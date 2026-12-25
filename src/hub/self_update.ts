@@ -1,7 +1,29 @@
-import { spawn, execFileSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+
+function execFileAsync(
+  command: string,
+  args: string[],
+  opts: { cwd: string; timeout: number },
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      { cwd: opts.cwd, encoding: "utf8", timeout: opts.timeout, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          const detail = (stderr || stdout || err.message || "").trim();
+          reject(new Error(detail || err.message));
+          return;
+        }
+        resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
+      },
+    );
+  });
+}
 import { createNodeServiceManager } from "../cli/node_service.ts";
 import { createUserServiceManager } from "../cli/service.ts";
 import { MangosteenError } from "../core/errors.ts";
@@ -453,16 +475,17 @@ export async function performHubUpgrade(opts?: {
     }
 
     const fetchFn = opts?.fetchFn ?? fetch;
-    const resp = await fetchFn(check.downloadUrl);
+    const resp = await fetchFn(check.downloadUrl, { signal: AbortSignal.timeout(120_000) });
     if (!resp.ok) {
       throw new MangosteenError("execution_failed", `下载新版本失败 (HTTP ${resp.status})`);
     }
     const bytes = Buffer.from(await resp.arrayBuffer());
-    if (check.sha256) {
-      const actual = createHash("sha256").update(bytes).digest("hex");
-      if (actual.toLowerCase() !== check.sha256.toLowerCase()) {
-        throw new MangosteenError("execution_failed", "下载文件 SHA256 校验失败，已中止升级");
-      }
+    if (!check.sha256 || !/^[0-9a-f]{64}$/i.test(check.sha256.trim())) {
+      throw new MangosteenError("execution_failed", "发布清单缺少有效的 SHA256 校验值，已中止升级");
+    }
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual.toLowerCase() !== check.sha256.trim().toLowerCase()) {
+      throw new MangosteenError("execution_failed", "下载文件 SHA256 校验失败，已中止升级");
     }
 
     const execPath = fs.realpathSync(process.execPath);
@@ -496,17 +519,15 @@ export async function performHubUpgrade(opts?: {
   // Source-mode upgrade: verify clean git worktree, fast-forward pull, refresh locked deps, then restart.
   const sourceRoot = path.resolve(import.meta.dir, "../..");
   try {
-    const statusOut = execFileSync("git", ["status", "--porcelain"], {
+    const statusRes = await execFileAsync("git", ["status", "--porcelain"], {
       cwd: sourceRoot,
-      encoding: "utf8",
       timeout: 5_000,
-    }).trim();
-    if (statusOut) {
+    });
+    if (statusRes.stdout.trim()) {
       throw new MangosteenError("conflict", "源码目录存在未提交改动，请先提交或暂存后再执行自动升级");
     }
-    execFileSync("git", ["pull", "--ff-only"], {
+    await execFileAsync("git", ["pull", "--ff-only"], {
       cwd: sourceRoot,
-      encoding: "utf8",
       timeout: 30_000,
     });
   } catch (err) {
@@ -523,9 +544,8 @@ export async function performHubUpgrade(opts?: {
     ? ["install", "--frozen-lockfile"]
     : ["install", "--production", "--frozen-lockfile"];
   try {
-    execFileSync(process.execPath, installArgs, {
+    await execFileAsync(process.execPath, installArgs, {
       cwd: sourceRoot,
-      encoding: "utf8",
       timeout: 120_000,
     });
   } catch (err) {

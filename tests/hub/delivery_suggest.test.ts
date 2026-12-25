@@ -240,7 +240,7 @@ describe("HubExecutor.summarizeDelivery", () => {
     exitCode?: number;
   }): HarnessRunDriver {
     return {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: (ctx) => {
         capture.targets.push({ harness: ctx.target.harness, model: ctx.target.model, reasoningEffort: ctx.target.reasoningEffort });
@@ -256,7 +256,7 @@ describe("HubExecutor.summarizeDelivery", () => {
           return { exitCode: capture.exitCode ?? 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -408,7 +408,7 @@ describe("HubExecutor.summarizeDelivery", () => {
     let calls = 0;
     let steerCalls = 0;
     const gatedDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -425,7 +425,7 @@ describe("HubExecutor.summarizeDelivery", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -487,7 +487,7 @@ describe("HubExecutor.summarizeDelivery", () => {
     let turnCalls = 0;
     let steerCalls = 0;
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -507,7 +507,7 @@ describe("HubExecutor.summarizeDelivery", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -659,7 +659,7 @@ describe("HubExecutor.summarizeDelivery", () => {
     let steerCalls = 0;
     let queuedDispatch: ReturnType<HubExecutor["dispatchTaskTurn"]> | null = null;
     const driver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: (ctx) => {
         if (ctx.action === "summarize") {
@@ -684,7 +684,7 @@ describe("HubExecutor.summarizeDelivery", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -770,7 +770,7 @@ describe("HubExecutor.summarizeDelivery", () => {
       release = r;
     });
     const hangingDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -782,7 +782,7 @@ describe("HubExecutor.summarizeDelivery", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -818,7 +818,7 @@ describe("HubExecutor.summarizeDelivery", () => {
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -842,40 +842,23 @@ describe("HubExecutor.summarizeDelivery", () => {
     await new Promise((r) => setTimeout(r, 300));
   });
 
-  test.each(["handshake", "downgrade startup"] as const)("drains the queued turn after timeout during %s", async (phase) => {
+  test("drains the queued turn after timeout during handshake", async () => {
     const repoRoot = makeTempGitRepo();
     const { task } = await setupTaskWithChange(repoRoot);
     const handshakeStarted = Promise.withResolvers<void>();
     const handshakeResult = Promise.withResolvers<{ exitCode: number; handshakeFailed: boolean }>();
-    const downgradeStarting = Promise.withResolvers<void>();
-    const releaseProjectLock = Promise.withResolvers<void>();
-    let projectLock: Promise<void> | undefined;
     const capture = {
       calls: 0,
       policies: [] as string[],
       targets: [] as Array<{ harness: string; model: string; reasoningEffort?: string }>,
       reply: "已执行总结超时期间排队的修改。",
     };
-    const headless = makeDeliveryDriver(capture);
-    const fallbackDriver: HarnessRunDriver = {
-      ...headless,
-      capabilities: (ctx) => ({ ...headless.capabilities(ctx), osSandbox: "native" }),
-      resolveSpawn: (ctx) => {
-        if (phase === "downgrade startup" && ctx.action === "summarize") {
-          // Pause the downgrade after it acquires the code lock, before it can start the process.
-          projectLock = withProjectWriteLock(repoRoot, async () => {
-            downgradeStarting.resolve();
-            await releaseProjectLock.promise;
-          });
-        }
-        return headless.resolveSpawn(ctx);
-      },
-    };
+    const fallbackDriver = makeDeliveryDriver(capture);
     const protocol: HarnessRunDriver = {
-      ...headless,
+      ...fallbackDriver,
       id: "codex_app_server",
-      canHandle: (ctx) => ctx.action === "summarize" && !ctx.disableRpcStdio,
-      capabilities: (ctx) => ({ ...headless.capabilities(ctx), osSandbox: "native" }),
+      canHandle: (ctx) => ctx.action === "summarize",
+      capabilities: (ctx) => ({ ...fallbackDriver.capabilities(ctx), osSandbox: "native" }),
       attach: () => {
         handshakeStarted.resolve();
         return {
@@ -892,23 +875,16 @@ describe("HubExecutor.summarizeDelivery", () => {
       initialHarnesses: [makeHarness("codex", "gpt")],
       driverRegistry: new RunDriverRegistry([protocol, fallbackDriver]),
     });
-    const summary = executor.summarizeDelivery(repoRoot, task.id, { timeoutMs: phase === "handshake" ? 50 : 1_500 });
+    const summary = executor.summarizeDelivery(repoRoot, task.id, { timeoutMs: 50 });
     const failedHandshake = { exitCode: 1, handshakeFailed: true };
     try {
       await Promise.race([handshakeStarted.promise, summary]);
       expect(await executor.dispatchTaskTurn(repoRoot, task.id, {
         text: "总结握手期间发送的修改请求",
       })).toMatchObject({ kind: "queued" });
-      if (phase === "downgrade startup") {
-        handshakeResult.resolve(failedHandshake);
-        expect(await Promise.race([downgradeStarting.promise.then(() => true), summary])).toBe(true);
-      }
       expect(await summary).toMatchObject({ source: "fallback", reason: "timeout" });
     } finally {
-      // The protocol driver reports a failed handshake when the terminated process exits.
       handshakeResult.resolve(failedHandshake);
-      releaseProjectLock.resolve();
-      await projectLock;
     }
 
     const deadline = Date.now() + 3_000;
@@ -921,7 +897,7 @@ describe("HubExecutor.summarizeDelivery", () => {
     expect(capture.policies).toEqual(["write"]);
     const state = getTask(repoRoot, task.id).state;
     const summarizeRuns = state.runs.filter((run) => run.action === "summarize");
-    expect(summarizeRuns).toHaveLength(phase === "handshake" ? 1 : 2);
+    expect(summarizeRuns).toHaveLength(1);
     expect(summarizeRuns.at(-1)).toMatchObject({ status: "failed", errorSummary: "运行超时" });
     expect(state.messages).toContainEqual(expect.objectContaining({ role: "assistant", text: capture.reply }));
     expect(state.queuedTurns).toHaveLength(0);

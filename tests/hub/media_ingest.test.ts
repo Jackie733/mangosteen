@@ -454,9 +454,6 @@ describe("Controlled media ingestion, markdown rewriting & security containment"
     const spawn = agyDriver.resolveSpawn({
       target: { harness: "agy", model: "gemini-4-neon" },
       action: "turn",
-      structuredJsonEnabled: true,
-      rpcFallbackHarnesses: new Set(),
-      commandBuilderAvailable: false,
       extraDirs: [attDir, attDir, extraDir2, path.join(tmp, "nonexistent")],
     });
     expect(spawn.args).toEqual(["acp", "--add-dir", attDir, "--add-dir", extraDir2]);

@@ -214,12 +214,5 @@ export async function handleProjectRoutes(
     return jsonResponse({ recycled });
   }
 
-  if (method === "GET" && pathname === "/api/runs/active") {
-    return jsonResponse({
-      runs: ctx.executor.listActiveRuns(base),
-      pendingElicitations: ctx.executor.listPendingElicitations(base),
-    });
-  }
-
   return null;
 }

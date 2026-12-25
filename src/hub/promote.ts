@@ -237,21 +237,23 @@ export function prepareGeneralTaskPromoteBundle(input: {
   };
 }
 
-/**
- * Materializes a promoted general-conversation bundle inside a target project root.
- * Used on remote execution nodes (receiving uploaded stagedAttachmentIds over tunnel).
- */
-export async function importPromotedTaskIntoProject(
-  input: ImportPromotedTaskInput,
-): Promise<PromoteGeneralTaskResult> {
+async function materializePromotedTask(input: {
+  targetRoot: string;
+  title: string;
+  useWorktree?: boolean;
+  branchMode?: TaskBranchMode;
+  branch?: string;
+  branchSource?: BranchRefSource;
+  baseBranch?: string;
+  planMarkdown?: string | null;
+  compactedSummary?: string | null;
+  handoffMarkdown?: string | null;
+  systemNotice?: string | null;
+  attachToTask: (targetBase: string, taskId: string) => Promise<AttachmentMeta[]>;
+}): Promise<PromoteGeneralTaskResult> {
   const targetBase = canonicalRoot(input.targetRoot);
   if (isGeneralWorkspace(targetBase)) {
     throw new MangosteenError("invalid_input", "目标项目不能是内置通用会话空间");
-  }
-  const stagedIds = input.stagedAttachmentIds ?? [];
-  if (stagedIds.length > 0) {
-    // Validate staged attachments BEFORE initializing or creating any task/worktree.
-    validateStagedAttachmentIds(stagedIds);
   }
   if (!isProjectInitialized(targetBase)) {
     await initProject(targetBase, { privacyMode: "local" });
@@ -307,26 +309,7 @@ export async function importPromotedTaskIntoProject(
       copiedPlan = true;
     }
 
-    let claimedAttachments: AttachmentMeta[] = [];
-    if (stagedIds.length > 0) {
-      const rawClaimed = await claimTaskAttachments(targetBase, created.id, stagedIds);
-      const overrideById = new Map<string, PromotedAttachmentMetadataOverride>();
-      for (const meta of input.attachmentMetadata ?? []) {
-        if (meta && typeof meta.stagedId === "string") {
-          overrideById.set(meta.stagedId, meta);
-        }
-      }
-      claimedAttachments = rawClaimed.map((att) => {
-        const override = overrideById.get(att.id);
-        if (!override) return att;
-        const caption = normalizeAttachmentCaption(override.caption);
-        return {
-          ...att,
-          ...(override.source === "user" || override.source === "assistant" ? { source: override.source } : {}),
-          ...(caption ? { caption } : {}),
-        };
-      });
-    }
+    const attachments = await input.attachToTask(targetBase, created.id);
 
     if (input.handoffMarkdown && input.handoffMarkdown.trim().length > 0) {
       try {
@@ -337,12 +320,12 @@ export async function importPromotedTaskIntoProject(
     }
 
     const seededSummary = input.compactedSummary?.trim() || null;
-    if (seededSummary || claimedAttachments.length > 0) {
+    if (seededSummary || attachments.length > 0) {
       await mutateTask(targetBase, created.id, undefined, (current) => ({
         state: {
           ...current,
           ...(seededSummary ? { compactedSummary: seededSummary } : {}),
-          ...(claimedAttachments.length > 0 ? { attachments: claimedAttachments } : {}),
+          ...(attachments.length > 0 ? { attachments } : {}),
         },
       }));
     }
@@ -354,11 +337,10 @@ export async function importPromotedTaskIntoProject(
       });
     }
 
-    const finalTask = readTaskState(targetBase, created.id);
     return {
-      task: finalTask,
+      task: readTaskState(targetBase, created.id),
       copiedPlan,
-      copiedAttachmentsCount: claimedAttachments.length,
+      copiedAttachmentsCount: attachments.length,
       hasSummary: Boolean(seededSummary),
     };
   } catch (err) {
@@ -366,6 +348,40 @@ export async function importPromotedTaskIntoProject(
     await deleteTask(targetBase, created.id).catch(() => {});
     throw err;
   }
+}
+
+/**
+ * Materializes a promoted general-conversation bundle inside a target project root.
+ * Used on remote execution nodes (receiving uploaded stagedAttachmentIds over tunnel).
+ */
+export async function importPromotedTaskIntoProject(
+  input: ImportPromotedTaskInput,
+): Promise<PromoteGeneralTaskResult> {
+  const stagedIds = input.stagedAttachmentIds ?? [];
+  if (stagedIds.length > 0) {
+    validateStagedAttachmentIds(stagedIds);
+  }
+  return materializePromotedTask({
+    ...input,
+    attachToTask: async (targetBase, taskId) => {
+      if (stagedIds.length === 0) return [];
+      const rawClaimed = await claimTaskAttachments(targetBase, taskId, stagedIds);
+      const overrideById = new Map<string, PromotedAttachmentMetadataOverride>();
+      for (const meta of input.attachmentMetadata ?? []) {
+        if (meta && typeof meta.stagedId === "string") overrideById.set(meta.stagedId, meta);
+      }
+      return rawClaimed.map((att) => {
+        const override = overrideById.get(att.id);
+        if (!override) return att;
+        const caption = normalizeAttachmentCaption(override.caption);
+        return {
+          ...att,
+          ...(override.source === "user" || override.source === "assistant" ? { source: override.source } : {}),
+          ...(caption ? { caption } : {}),
+        };
+      });
+    },
+  });
 }
 
 /**
@@ -377,116 +393,35 @@ export async function promoteGeneralTaskToProject(
   input: PromoteGeneralTaskInput,
 ): Promise<PromoteGeneralTaskResult> {
   const sourceBase = canonicalRoot(input.sourceRoot);
-  const targetBase = canonicalRoot(input.targetRoot);
   if (!isGeneralWorkspace(sourceBase)) {
     throw new MangosteenError("invalid_input", "仅支持从通用会话转入本地项目");
   }
-  if (isGeneralWorkspace(targetBase)) {
-    throw new MangosteenError("invalid_input", "目标项目不能是内置通用会话空间");
-  }
-
   const bundle = prepareGeneralTaskPromoteBundle({
     sourceRoot: sourceBase,
     sourceTaskId: input.sourceTaskId,
     title: input.title,
   });
-
-  if (!isProjectInitialized(targetBase)) {
-    await initProject(targetBase, { privacyMode: "local" });
-  }
-
-  const resolvedBranchMode: TaskBranchMode =
-    input.branchMode === "spawn" || input.branchMode === "attach" || input.branchMode === "main_dir"
-      ? input.branchMode
-      : input.useWorktree === false
-        ? "main_dir"
-        : "spawn";
-  const useWorktree = resolvedBranchMode !== "main_dir";
-  let mainDirBranch: string | null = null;
-  let mainDirHead: string | null = null;
-  if (resolvedBranchMode === "main_dir") {
-    if (input.branch?.trim()) {
-      const switched = await checkoutMainWorkspaceBranch(targetBase, {
-        branch: input.branch.trim(),
-        source: input.branchSource ?? "local",
-      });
-      mainDirBranch = switched.branch;
-      mainDirHead = switched.head;
-    } else {
-      mainDirBranch = await readCurrentGitBranch(targetBase);
-      mainDirHead = await revParseCommit(targetBase, "HEAD");
-    }
-  }
-  const created = await createTask(targetBase, {
+  return materializePromotedTask({
+    targetRoot: input.targetRoot,
     title: bundle.title,
-    mode: "auto",
-    worktree: useWorktree
-      ? { enabled: true, branchMode: resolvedBranchMode, branchOwned: resolvedBranchMode === "spawn" }
-      : { enabled: false, branchMode: "main_dir", branchOwned: false, branch: mainDirBranch, baseHead: mainDirHead },
+    useWorktree: input.useWorktree,
+    branchMode: input.branchMode,
+    branch: input.branch,
+    branchSource: input.branchSource,
+    baseBranch: input.baseBranch,
+    planMarkdown: bundle.planMarkdown,
+    compactedSummary: bundle.compactedSummary,
+    handoffMarkdown: bundle.handoffMarkdown,
+    systemNotice: bundle.systemNotice,
+    attachToTask: async (targetBase, taskId) =>
+      bundle.attachments.length > 0
+        ? copyAttachments(
+            taskAttachmentsDir(sourceBase, bundle.sourceTask.id),
+            bundle.attachments.map((item) => item.meta),
+            taskAttachmentsDir(targetBase, taskId),
+          )
+        : [],
   });
-
-  if (useWorktree) {
-    const strictError = Boolean(input.branch || input.baseBranch || resolvedBranchMode === "attach");
-    try {
-      await createTaskWorktree(targetBase, created.id, {
-        branchMode: resolvedBranchMode === "attach" ? "attach" : "spawn",
-        branch: input.branch,
-        branchSource: input.branchSource,
-        baseBranch: input.baseBranch,
-      });
-    } catch (err) {
-      if (strictError) {
-        await deleteTask(targetBase, created.id).catch(() => {});
-        throw err;
-      }
-    }
-  }
-
-  let copiedPlan = false;
-  if (bundle.planMarkdown) {
-    await saveTaskPlan(targetBase, created.id, bundle.planMarkdown);
-    copiedPlan = true;
-  }
-
-  let copiedAttachments: AttachmentMeta[] = [];
-  if (bundle.attachments.length > 0) {
-    copiedAttachments = copyAttachments(
-      taskAttachmentsDir(sourceBase, bundle.sourceTask.id),
-      bundle.attachments.map((item) => item.meta),
-      taskAttachmentsDir(targetBase, created.id),
-    );
-  }
-
-  if (bundle.handoffMarkdown) {
-    try {
-      atomicWriteFile(taskHandoffPath(targetBase, created.id), bundle.handoffMarkdown);
-    } catch {
-      // Handoff write is best-effort.
-    }
-  }
-
-  if (bundle.compactedSummary || copiedAttachments.length > 0) {
-    await mutateTask(targetBase, created.id, undefined, (current) => ({
-      state: {
-        ...current,
-        ...(bundle.compactedSummary ? { compactedSummary: bundle.compactedSummary } : {}),
-        ...(copiedAttachments.length > 0 ? { attachments: copiedAttachments } : {}),
-      },
-    }));
-  }
-
-  await appendTaskMessage(targetBase, created.id, {
-    role: "system",
-    text: bundle.systemNotice,
-  });
-
-  const finalTask = readTaskState(targetBase, created.id);
-  return {
-    task: finalTask,
-    copiedPlan,
-    copiedAttachmentsCount: copiedAttachments.length,
-    hasSummary: Boolean(bundle.compactedSummary),
-  };
 }
 
 export interface PromoteLocalProjectTarget {
@@ -501,6 +436,10 @@ export interface OrchestratePromoteGeneralTaskInput {
   targetProjectId: string;
   title?: string;
   useWorktree?: boolean;
+  branchMode?: TaskBranchMode;
+  branch?: string;
+  branchSource?: BranchRefSource;
+  baseBranch?: string;
   closeSource?: boolean;
   initialPrompt?: string;
   runnerOverride?: ModelTarget;
@@ -698,6 +637,10 @@ export async function orchestratePromoteGeneralTask(
       {
         title: bundle.title,
         useWorktree: effectiveUseWorktree,
+        ...(input.branchMode ? { branchMode: input.branchMode } : {}),
+        ...(input.branch ? { branch: input.branch } : {}),
+        ...(input.branchSource ? { branchSource: input.branchSource } : {}),
+        ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
         planMarkdown: bundle.planMarkdown,
         compactedSummary: bundle.compactedSummary,
         handoffMarkdown: bundle.handoffMarkdown,
@@ -765,6 +708,10 @@ export async function orchestratePromoteGeneralTask(
     targetRoot: targetProject.root,
     title: input.title,
     useWorktree: effectiveUseWorktree,
+    ...(input.branchMode ? { branchMode: input.branchMode } : {}),
+    ...(input.branch ? { branch: input.branch } : {}),
+    ...(input.branchSource ? { branchSource: input.branchSource } : {}),
+    ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
   });
 
   const sourceStatus = await finalizeSourcePromotionBestEffort({

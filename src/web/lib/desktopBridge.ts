@@ -330,26 +330,12 @@ export function openDesktopQuickBar(): Promise<void> {
   return invokeDesktop<void>("desktop_open_quickbar").then(() => undefined);
 }
 
-export function setDesktopQuickBarShortcut(shortcut: string): Promise<string | null> {
-  return invokeDesktop<string>("desktop_set_quickbar_shortcut", { shortcut });
-}
-
-// ---------- M2: Native Dialog & Clipboard ----------
+// ---------- M2: Native Dialog ----------
 
 export function pickDesktopDirectory(defaultPath?: string): Promise<string | null> {
   return invokeDesktop<string | null>("desktop_pick_directory", {
     defaultPath: defaultPath ?? null,
   });
-}
-
-export function readDesktopClipboardText(): Promise<string | null> {
-  return invokeDesktop<string>("desktop_read_clipboard_text").catch(() => null);
-}
-
-export function writeDesktopClipboardText(text: string): Promise<boolean> {
-  return invokeDesktop<void>("desktop_write_clipboard_text", { text })
-    .then((res) => res !== undefined)
-    .catch(() => false);
 }
 
 // ---------- Window Controls & Events ----------
@@ -358,12 +344,6 @@ export function desktopWindowControl(action: "minimize" | "toggleMaximize" | "cl
   const win = getTauriGlobal()?.window?.getCurrentWindow?.();
   if (!win) return Promise.resolve();
   return win[action]().catch(() => undefined);
-}
-
-export function isDesktopWindowMaximized(): Promise<boolean> {
-  const win = getTauriGlobal()?.window?.getCurrentWindow?.();
-  if (!win) return Promise.resolve(false);
-  return win.isMaximized().catch(() => false);
 }
 
 export function isDesktopWindowFullscreen(): Promise<boolean> {

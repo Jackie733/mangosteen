@@ -26,7 +26,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
 
     const spawnedTargets: Array<{ harness: string; model: string }> = [];
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: (ctx) => {
         spawnedTargets.push({ harness: ctx.target.harness, model: ctx.target.model });
@@ -43,7 +43,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: {
             steerMode: "native_mid_turn",
             tokenStreaming: true,
@@ -175,7 +175,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     const command = "grep -n sidebar src/web/stores/uiStore.ts";
 
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
@@ -243,7 +243,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
           done,
           cancel: () => {},
@@ -540,14 +540,14 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     const finish = Promise.withResolvers<void>();
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => {
         stream.resolve((text) => options.onDelta("text", text));
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: finish.promise.then(() => {
             options.onReplyText("Streaming complete");
@@ -658,14 +658,14 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     const finish = Promise.withResolvers<void>();
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => {
         stream.resolve((text) => options.onDelta("text", text));
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: finish.promise.then(() => {
             options.onReplyText(fullReply);
@@ -930,14 +930,14 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     const promptsSeen: string[] = [];
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => {
         promptsSeen.push(options.prompt);
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: (async () => {
             fs.writeFileSync(path.join(options.cwd, "hello.ts"), "export const greeting = 'healed';\n", "utf8");
@@ -1289,7 +1289,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
 
     const spawnedTargets: Array<{ harness: string; model: string; reasoningEffort?: string }> = [];
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: (ctx) => {
         spawnedTargets.push({
@@ -1310,7 +1310,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           return { exitCode: 0 };
         })();
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities: {
             steerMode: "native_mid_turn",
             tokenStreaming: true,
@@ -1833,14 +1833,14 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
     const finish = Promise.withResolvers<void>();
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
       attach: (_child, options) => {
         stream.resolve((text) => options.onDelta("text", text));
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: finish.promise.then(() => {
             options.onReplyText("流式完成");
@@ -2036,7 +2036,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
 
     const capabilities = { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true } as const;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
       capabilities: () => capabilities,
@@ -2045,7 +2045,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         if (myTurn === 1) {
           turn1Stream.resolve((text) => options.onDelta("text", text));
           return {
-            driverId: "headless_cli",
+            driverId: "mock",
             capabilities,
             done: turn1Finish.promise.then(() => {
               options.onReplyText("第一轮长输出完成。");
@@ -2059,7 +2059,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         }
         turn2Stream.resolve((text) => options.onDelta("text", text));
         return {
-          driverId: "headless_cli",
+          driverId: "mock",
           capabilities,
           done: turn2Finish.promise.then(() => {
             options.onReplyText("简短回答，不足一屏。");

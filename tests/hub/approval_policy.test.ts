@@ -3,23 +3,12 @@ import { createRunApprovalPolicy } from "../../src/hub/approval_policy.ts";
 import { resolveCodexNativePolicies } from "../../src/hub/codex_app_server.ts";
 import { createAcpDriver, resolveAcpNativeModeCandidates } from "../../src/hub/drivers/acp_driver.ts";
 import { AGY_ACP_PROFILE } from "../../src/hub/drivers/acp_profiles.ts";
-import { buildHarnessCommand } from "../../src/hub/harness_cmd.ts";
-import type { HarnessId } from "../../src/core/types.ts";
 
-test("ordinary tool requests are permitted in local high-trust mode; untrusted mode declines git push prompts", () => {
+test("ordinary tool requests are permitted in local high-trust mode", () => {
   const allows = createRunApprovalPolicy("write", false);
   expect(allows({ protocol: "acp", kind: "command", command: 'cd "$PWD" && bun test > /tmp/mgs.log' })).toBe(true);
   expect(allows({ protocol: "acp", kind: "file_write" })).toBe(true);
   expect(allows({ protocol: "acp", kind: "command", command: "git push origin feature/ci" })).toBe(true);
-
-  const prev = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-  process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
-  try {
-    expect(allows({ protocol: "acp", kind: "command", command: "git push --no-verify origin HEAD" })).toBe(false);
-  } finally {
-    if (prev === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
-    else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prev;
-  }
 });
 
 test("Review and Plan reject writes and Codex escalation, and permit safe read-only ACP commands even without OS sandbox", () => {
@@ -36,7 +25,23 @@ test("Review and Plan reject writes and Codex escalation, and permit safe read-o
   expect(planPolicy({ protocol: "acp", kind: "file_write", targetPaths: ["/repo/src/app.ts"] })).toBe(false);
   expect(planPolicy({ protocol: "acp", kind: "file_write", targetPaths: ["/repo/.mangosteen/tasks/t1/plan.md"] })).toBe(true);
   expect(planPolicy({ protocol: "acp", kind: "command", command: "git status" })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: 'rg "foo|bar" src/' })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: 'rg "=>" src/' })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: 'rg "<Button" src/' })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "git diff 2>&1" })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "find . -name '*.ts' 2>/dev/null" })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "bun test tests/core/task_engine.test.ts" })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "bun run typecheck" })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "bun run typecheck:fix" })).toBe(false);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "bun test:mutate" })).toBe(false);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "git -C 'repo' status" })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: 'git -C "my repo" diff --stat' })).toBe(true);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "git -c 'core.fsmonitor=evil' status" })).toBe(false);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "tsc --noEmit" })).toBe(true);
   expect(planPolicy({ protocol: "acp", kind: "command", command: "sed -i 's/a/b/' src/app.ts" })).toBe(false);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "env rm -rf /tmp/x" })).toBe(false);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "git -c core.fsmonitor=evil status" })).toBe(false);
+  expect(planPolicy({ protocol: "acp", kind: "command", command: "git diff --output=leak.patch" })).toBe(false);
 });
 
 test("Codex uses per-turn readOnly for Plan on a danger-full-access thread (enabling hot Plan <-> Auto switching)", () => {
@@ -52,37 +57,19 @@ test("Codex uses per-turn readOnly for Plan on a danger-full-access thread (enab
   expect(resolveCodexNativePolicies("active_review")).toMatchObject({ sandbox: "read-only", approvalPolicy: "never" });
 });
 
-test("ACP selects full-access equivalents for writes and native plan mode for Plan & unsandboxed Review", () => {
-  expect(resolveAcpNativeModeCandidates("write", false)).toEqual(["yolo", "build", "accept-edits"]);
-  expect(resolveAcpNativeModeCandidates("plan", false)).toEqual(["plan", "dontAsk"]);
-  expect(resolveAcpNativeModeCandidates("active_review", false)).not.toContain("yolo");
-  expect(resolveAcpNativeModeCandidates("active_review", false)).not.toContain("accept-edits");
+test("ACP selects full-access equivalents for writes and native plan/safe modes for Plan & Review", () => {
+  expect(resolveAcpNativeModeCandidates("write", false)).toEqual(["yolo", "bypassPermissions", "build", "acceptEdits", "accept-edits"]);
+  expect(resolveAcpNativeModeCandidates("plan", false)).toEqual(["plan", "readOnly", "read-only", "ask", "default"]);
+  expect(resolveAcpNativeModeCandidates("active_review", false)).toEqual(["plan", "readOnly", "read-only", "ask", "default"]);
 });
 
-test("AGY uses ACP exclusively without --dangerously-skip-permissions and rejects headless buildHarnessCommand", () => {
+test("AGY uses ACP exclusively without --dangerously-skip-permissions", () => {
   const agyDriver = createAcpDriver(AGY_ACP_PROFILE);
   const spawn = agyDriver.resolveSpawn({
     target: { harness: "agy", model: "gemini-4-neon" },
     action: "turn",
-    structuredJsonEnabled: true,
-    rpcFallbackHarnesses: new Set(),
-    commandBuilderAvailable: false,
   });
   expect(spawn.args).toEqual(["acp"]);
   expect(spawn.args).not.toContain("--dangerously-skip-permissions");
   expect(spawn.args).not.toContain("--disable-slash-commands");
-  expect(() =>
-    buildHarnessCommand({ harness: "agy", model: "default" }, { root: "/repo", action: "turn", prompt: "task", harnesses: [] }),
-  ).toThrow("ACP");
-});
-
-test.each<[HarnessId, string]>([
-  ["codex", "--dangerously-bypass-approvals-and-sandbox"],
-])("%s headless Auto uses full access while Plan and Review use native read-only", (harness, flag) => {
-  const target = { harness, model: "default" };
-  const ctx = { root: "/repo", prompt: "task", harnesses: [] };
-  expect(buildHarnessCommand(target, { ...ctx, action: "turn" }).args).toContain(flag);
-  expect(buildHarnessCommand(target, { ...ctx, action: "plan" }).args).not.toContain(flag);
-  expect(buildHarnessCommand(target, { ...ctx, action: "plan" }).args).toContain("read-only");
-  expect(buildHarnessCommand(target, { ...ctx, action: "review" }).args).not.toContain(flag);
 });

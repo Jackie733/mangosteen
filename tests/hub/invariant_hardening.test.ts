@@ -31,12 +31,6 @@ import {
 } from "../../src/hub/executor/check_reuse.ts";
 import { readProcessIdentity, terminateOrphanedProcessGroup } from "../../src/hub/executor/types.ts";
 import { RemotePreviewProxyManager } from "../../src/hub/nodes/remote_preview_proxy.ts";
-import {
-  buildAgentGitGuardEnv,
-  isLinuxBwrapSandboxAvailable,
-  resolveWorktreeWriteSandboxPaths,
-  wrapSpawnWithOsSandbox,
-} from "../../src/hub/sandbox_guard.ts";
 import { RunTraceCollector } from "../../src/hub/trace_collector.ts";
 import {
   clearLoginFailures,
@@ -83,148 +77,21 @@ afterEach(() => {
 });
 
 describe("High-Severity Invariant Hardening Regressions", () => {
-  test("INV-5.5: sandbox locks missing .git/hooks, missing config.worktree, packed refs/heads/main, acp.json, hub.json, and secrets/", async () => {
-    const repo = makeTempGitRepo();
-    const fakeHome = makeTempDir("mgs-inv-home-");
-    const fakeHub = path.join(fakeHome, ".mangosteen-hub");
-    fs.mkdirSync(path.join(fakeHub, "secrets"), { recursive: true });
-    fs.writeFileSync(path.join(fakeHub, "acp.json"), '{"agents":[{"env":{"TOKEN":"SECRET"}}]}', "utf8");
-    fs.writeFileSync(path.join(fakeHub, "hub.json"), '{"nodeToken":"SECRET"}', "utf8");
-    fs.writeFileSync(path.join(fakeHub, "secrets", "feishu.key"), "TOP_SECRET", "utf8");
-
-    // Remove .git/hooks and pack all refs so loose refs/heads/main does NOT exist yet.
-    fs.rmSync(path.join(repo, ".git", "hooks"), { recursive: true, force: true });
-    execFileSync("git", ["pack-refs", "--all"], { cwd: repo, stdio: "pipe" });
-    expect(fs.existsSync(path.join(repo, ".git", "refs", "heads", "main"))).toBe(false);
-
-    await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
-    const task = await createTask(repo, { title: "Packed Ref & Missing Hooks" });
-    const wt = await createTaskWorktree(repo, task.id);
-    const codeRoot = wt.path!;
-    const dotGit = fs.readFileSync(path.join(codeRoot, ".git"), "utf8").replace(/^gitdir:\s*/m, "").trim();
-
-    const paths = resolveWorktreeWriteSandboxPaths(repo, codeRoot, {
-      expectedWorktreePath: wt.path,
-      expectedBranch: wt.branch,
-    });
-
-    // Placeholders in linked worktree must exist and be locked read-only.
-    const wtConfig = fs.realpathSync(path.join(dotGit, "config.worktree"));
-    expect(paths.lockedReadOnlyPaths).toContain(wtConfig);
-
-    // Top-level branch worktree with packed `refs/heads/main`: must NOT hijack Git `.lock` files
-    // or mutate packed-refs on host; instead safely withholds mounting `refs/heads` writable.
-    const topBranchWt = path.join(makeTempDir("mgs-top-wt-"), "wt");
-    execFileSync("git", ["worktree", "add", "-b", "feature-top", topBranchWt], { cwd: repo, stdio: "pipe" });
-    const topPaths = resolveWorktreeWriteSandboxPaths(repo, topBranchWt, {
-      expectedWorktreePath: topBranchWt,
-      expectedBranch: "feature-top",
-    });
-    const mainRefFile = path.join(repo, ".git", "refs", "heads", "main");
-    expect(fs.existsSync(mainRefFile)).toBe(false);
-    expect(topPaths.allowedWriteRoots).not.toContain(fs.realpathSync(path.join(repo, ".git", "refs", "heads")));
-
-    // In main_dir mode, missing `.git/hooks` must be pre-created as an empty directory and locked read-only.
-    const mainDirPaths = resolveWorktreeWriteSandboxPaths(repo, repo);
-    const mainHooks = fs.realpathSync(path.join(repo, ".git", "hooks"));
-    expect(mainDirPaths.lockedReadOnlyPaths).toContain(mainHooks);
-
-    if (!isLinuxBwrapSandboxAvailable()) return;
-
-    const script = [
-      "set -e",
-      `if (echo evil > "${path.join(mainHooks, "post-checkout")}") 2>/dev/null; then echo FAIL_HOOKS; exit 11; fi`,
-      `if (echo "[core]" > "${wtConfig}") 2>/dev/null; then echo FAIL_WT_CONFIG; exit 12; fi`,
-      `if (echo deadbeef > "${mainRefFile}") 2>/dev/null; then echo FAIL_PACKED_MAIN; exit 13; fi`,
-      `if [ -s "${path.join(fakeHub, "acp.json")}" ]; then echo FAIL_ACP_READ; exit 14; fi`,
-      `if [ -s "${path.join(fakeHub, "hub.json")}" ]; then echo FAIL_HUB_READ; exit 15; fi`,
-      `if [ -e "${path.join(fakeHub, "secrets", "feishu.key")}" ]; then echo FAIL_SECRETS_DIR; exit 16; fi`,
-      "echo HARDENED_SANDBOX_OK",
-    ].join("\n");
-
-    const wrapped = wrapSpawnWithOsSandbox(
-      { command: "/bin/sh", args: ["-c", script], displayCommand: "verify", stdioPipe: false },
-      {
-        readOnly: false,
-        allowedWriteRoots: topPaths.allowedWriteRoots,
-        readOnlyRoots: topPaths.readOnlyRoots,
-        lockedReadOnlyPaths: [...topPaths.lockedReadOnlyPaths, wtConfig],
-        purpose: "agent",
-        homeDir: fakeHome,
-        hubDir: fakeHub,
-      },
-    );
-    expect(wrapped.wrapped).toBe(true);
-    const res = spawnSync(wrapped.spawn.command, wrapped.spawn.args, {
-      cwd: topBranchWt,
-      encoding: "utf8",
-      env: buildSanitizedChildEnv({ purpose: "agent", includeHubConfig: false }),
-    });
-    expect(res.status).toBe(0);
-    expect(res.stdout).toContain("HARDENED_SANDBOX_OK");
-  });
-
-  test("INV-5.4: Plan mode OS sandbox allows plan.md writes while locking task.json against queuedTurns escalation", async () => {
-    if (!isLinuxBwrapSandboxAvailable()) return;
-    const fakeHub = makeTempDir("mgs-plan-hub-");
-    const repo = makeTempGitRepo();
-    await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
-    const task = await createTask(repo, { title: "Plan Isolation" });
-    const tDir = taskDir(repo, task.id);
-    const planFile = path.join(tDir, "plan.md");
-    const taskJson = path.join(tDir, "task.json");
-
-    const script = [
-      "set -e",
-      `echo "# Valid Plan" > "${planFile}"`,
-      `if (echo "{}" > "${taskJson}") 2>/dev/null; then echo FAIL_TASK_JSON_WRITE; exit 21; fi`,
-      "echo PLAN_BOUNDARY_OK",
-    ].join("\n");
-    const wrapped = wrapSpawnWithOsSandbox(
-      { command: "/bin/sh", args: ["-c", script], displayCommand: "plan-check", stdioPipe: false },
-      {
-        readOnly: true,
-        allowedWriteRoots: [tDir],
-        readOnlyRoots: [repo],
-        lockedReadOnlyPaths: [taskJson],
-        purpose: "agent",
-        hubDir: fakeHub,
-      },
-    );
-    expect(wrapped.wrapped).toBe(true);
-    const res = spawnSync(wrapped.spawn.command, wrapped.spawn.args, {
-      cwd: repo,
-      encoding: "utf8",
-      env: buildSanitizedChildEnv({ purpose: "agent", includeHubConfig: false }),
-    });
-    expect(res.status).toBe(0);
-    expect(res.stdout).toContain("PLAN_BOUNDARY_OK");
-    expect(fs.readFileSync(planFile, "utf8")).toContain("# Valid Plan");
-  });
-
-  test("INV-5.6: strict buildSanitizedChildEnv strips GIT_ASKPASS, GIT_CONFIG_VALUE_*, DOCKER_AUTH, and URL-embedded credentials", () => {
+  test("INV-5.6: buildSanitizedChildEnv strips Hub internal auth secrets while preserving developer tool env", () => {
     const sanitized = buildSanitizedChildEnv({
       purpose: "agent",
-      strict: true,
-      includeHubConfig: false,
       baseEnv: {
         PATH: "/usr/bin:/bin",
         HOME: "/tmp/home",
-        GIT_ASKPASS: "/tmp/leak.sh",
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "http.extraheader",
-        GIT_CONFIG_VALUE_0: "AUTHORIZATION: bearer secret",
-        DOCKER_AUTH: "super-secret",
-        NPM_CONFIG_REGISTRY: "https://user:s3cr3t@npm.internal.example/",
-        HTTP_PROXY: "http://alice:pw@proxy.internal:8080",
+        MANGOSTEEN_AUTH_PASSWORD: "secret",
+        MANGOSTEEN_NODE_TOKEN: "node-secret",
+        MANGOSTEEN_FEISHU_APP_SECRET: "feishu-secret",
         CARGO_REGISTRIES_INTERNAL: "https://registry.npmjs.org",
       },
     });
-    expect(sanitized.GIT_ASKPASS).toBeUndefined();
-    expect(sanitized.GIT_CONFIG_VALUE_0).toBeUndefined();
-    expect(sanitized.DOCKER_AUTH).toBeUndefined();
-    expect(sanitized.NPM_CONFIG_REGISTRY).toBeUndefined();
-    expect(sanitized.HTTP_PROXY).toBeUndefined();
+    expect(sanitized.MANGOSTEEN_AUTH_PASSWORD).toBeUndefined();
+    expect(sanitized.MANGOSTEEN_NODE_TOKEN).toBeUndefined();
+    expect(sanitized.MANGOSTEEN_FEISHU_APP_SECRET).toBeUndefined();
     expect(sanitized.CARGO_REGISTRIES_INTERNAL).toBe("https://registry.npmjs.org");
   });
 
@@ -620,59 +487,8 @@ describe("High-Severity Invariant Hardening Regressions", () => {
     }
   });
 
-  test("P1-5, P1-6, P1-7 & P2-1: packed-ref lock fail-closed, orphan process identity verification, complete Git config tuple, and cancel-wait-cleanup", async () => {
+  test("P1-6 & P2-1: orphan process identity verification and cancel-wait-cleanup", async () => {
     const repo = makeTempGitRepo();
-    execFileSync("git", ["pack-refs", "--all"], { cwd: repo, stdio: "pipe" });
-    const topWt = path.join(makeTempDir("mgs-p15-wt-"), "wt");
-    execFileSync("git", ["worktree", "add", "-b", "feature-locked", topWt], { cwd: repo, stdio: "pipe" });
-
-    // P1-5: When Git holds `refs/heads/main.lock`, sandbox startup must fail closed (not write main, not mount heads writable).
-    const mainRefPath = path.join(repo, ".git", "refs", "heads", "main");
-    const mainLockPath = `${mainRefPath}.lock`;
-    fs.writeFileSync(mainLockPath, "active-tx\n", { flag: "wx" });
-    try {
-      const paths = resolveWorktreeWriteSandboxPaths(repo, topWt, {
-        expectedWorktreePath: topWt,
-        expectedBranch: "feature-locked",
-      });
-      expect(fs.existsSync(mainRefPath)).toBe(false);
-      expect(paths.allowedWriteRoots).not.toContain(fs.realpathSync(path.join(repo, ".git", "refs", "heads")));
-    } finally {
-      fs.rmSync(mainLockPath, { force: true });
-    }
-
-    // P1-7: Sanitized child env drops complete GIT_CONFIG_* tuple so git commands succeed,
-    // and buildAgentGitGuardEnv rebuilds a contiguous 0-based tuple without sensitive host keys.
-    const dirtyHostEnv: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
-      HOME: process.env.HOME,
-      GIT_CONFIG_COUNT: "2",
-      GIT_CONFIG_KEY_0: "http.extraheader",
-      GIT_CONFIG_VALUE_0: "AUTHORIZATION: bearer top-secret",
-      GIT_CONFIG_KEY_1: "core.autocrlf",
-      GIT_CONFIG_VALUE_1: "false",
-      GIT_CONFIG_PARAMETERS: "'http.extraheader=secret'",
-    };
-    const checkEnv = buildSanitizedChildEnv({ purpose: "check", strict: true, includeHubConfig: false, baseEnv: dirtyHostEnv });
-    expect(checkEnv.GIT_CONFIG_COUNT).toBeUndefined();
-    expect(checkEnv.GIT_CONFIG_KEY_0).toBeUndefined();
-    expect(checkEnv.GIT_CONFIG_VALUE_0).toBeUndefined();
-    expect(checkEnv.GIT_CONFIG_PARAMETERS).toBeUndefined();
-    const gitCheck = spawnSync("git", ["status", "--short"], { cwd: repo, env: checkEnv, encoding: "utf8" });
-    expect(gitCheck.status).toBe(0);
-
-    const agentEnv = buildSanitizedChildEnv({
-      purpose: "agent",
-      strict: true,
-      includeHubConfig: false,
-      baseEnv: dirtyHostEnv,
-      overrides: buildAgentGitGuardEnv(dirtyHostEnv, { strict: true }),
-    });
-    expect(agentEnv.GIT_CONFIG_KEY_0).toBe("core.autocrlf");
-    expect(agentEnv.GIT_CONFIG_VALUE_0).toBe("false");
-    expect(Object.values(agentEnv).join("\n")).not.toContain("top-secret");
-    const gitAgent = spawnSync("git", ["status", "--short"], { cwd: repo, env: agentEnv, encoding: "utf8" });
-    expect(gitAgent.status).toBe(0);
 
     // P1-6: Orphan recovery must refuse to signal a process when identity is missing or mismatched.
     const sleeper = spawn("/bin/sh", ["-c", "sleep 20"], { detached: true, stdio: "ignore" });
@@ -698,12 +514,12 @@ describe("High-Severity Invariant Hardening Regressions", () => {
     await createTaskWorktree(repo, task.id);
     let releaseRun!: () => void;
     const mockDriver: HarnessRunDriver = {
-      id: "headless_cli",
+      id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "sleep", args: ["10"], displayCommand: "sleep 10", stdioPipe: false }),
       capabilities: () => ({ steerMode: "none", tokenStreaming: false, nativeResume: false }),
       attach: (_child, opts) => ({
-        driverId: "headless_cli",
+        driverId: "mock",
         capabilities: { steerMode: "none", tokenStreaming: false, nativeResume: false },
         done: new Promise((resolve) => {
           releaseRun = () => {

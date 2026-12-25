@@ -14,8 +14,16 @@ import type { DaemonInfo } from "../hub/types.ts";
 import { ensureAuthCredentials, isLoopbackBind } from "../server/auth.ts";
 import { isDaemonHealthy, lanUrlFor } from "./daemon.ts";
 import { ensureUserLinger, probeUserLinger, type LingerResult, type LingerStatus } from "./linger.ts";
+import {
+  PROXY_ENV_KEYS,
+  collectProxyEnv,
+  escapeSystemdValue as unit,
+  escapeXml as xml,
+  validateProxyEnvRecord,
+  validateServiceText as validateText,
+  type ServiceManagerKind as Manager,
+} from "./user_service_core.ts";
 
-type Manager = "launchd" | "systemd";
 type Action = "start" | "stop" | "restart" | "status" | "uninstall";
 export interface ServiceInstallation {
   schemaVersion: 1;
@@ -63,16 +71,8 @@ export interface UserServiceOptions {
 }
 const NOT_INSTALLED: ServiceStatus = { installed: false, manager: null, id: null, active: false, healthy: false, url: null, definitionPath: null };
 const MARKER = "Mangosteen managed user Hub; schemaVersion=1";
-// Managed services do not inherit the installing shell's environment. Persist only the standard
-// proxy variables (both casings are used by different agent CLIs) so model traffic can reach the
-// network through the user's system proxy.
-const PROXY_ENV_KEYS = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"] as const;
 
 function fail(message: string): never { throw new MangosteenError("execution_failed", message); }
-function validateText(value: string): string {
-  if (/[\0\r\n]/.test(value)) throw new MangosteenError("invalid_input", "服务路径和环境值不能包含 NUL、CR 或 LF");
-  return value;
-}
 function canonicalPath(value: string): string {
   const absolute = path.resolve(value);
   if (fs.existsSync(absolute)) return fs.realpathSync(absolute);
@@ -97,28 +97,9 @@ export async function assertPortAvailable(port: number, host: string): Promise<v
   await promise;
 }
 
-function xml(value: string): string {
-  return validateText(value).replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;" })[ch]!);
-}
-// ExecStart is parsed by systemd, not a shell. Escape both specifiers and variable expansion.
-function unit(value: string, executableArgument = false): string {
-  let escaped = validateText(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
-  if (executableArgument) escaped = escaped.replace(/\$/g, "$$$$");
-  return `"${escaped}"`;
-}
 function serviceArgs(s: ServiceInstallation): string[] {
   const subArgs = ["serve", "--hub", "--host", s.host ?? "127.0.0.1", "--port", String(s.port), "--root", s.workingDirectory];
   return s.cliPath === s.bunPath ? [s.bunPath, ...subArgs] : [s.bunPath, "run", s.cliPath, ...subArgs];
-}
-function collectProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> | undefined {
-  const proxyEnv: Record<string, string> = {};
-  for (const key of PROXY_ENV_KEYS) {
-    const value = env[key];
-    if (typeof value === "string" && value) proxyEnv[key] = validateText(value);
-  }
-  // Omit the field entirely when no proxy is configured so old and new installations serialize
-  // identically; otherwise an upgrade would trigger a needless stop/reinstall on first run.
-  return Object.keys(proxyEnv).length > 0 ? proxyEnv : undefined;
 }
 function definition(s: ServiceInstallation): string {
   // Fixed keys come last so a tampered record can never override PATH/HOME.
@@ -127,7 +108,7 @@ function definition(s: ServiceInstallation): string {
     const log = path.join(s.hubDir, "service.log");
     return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<!-- ${MARKER} -->\n<plist version="1.0"><dict>\n<key>Label</key><string>${xml(s.id)}</string>\n<key>ProgramArguments</key><array>${serviceArgs(s).map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>\n<key>WorkingDirectory</key><string>${xml(s.workingDirectory)}</string>\n<key>EnvironmentVariables</key><dict>${Object.entries(environment).map(([key, value]) => `<key>${key}</key><string>${xml(value)}</string>`).join("")}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>5</integer>\n<key>StandardOutPath</key><string>${xml(log)}</string>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n`;
   }
-  return `# ${MARKER}\n[Unit]\nDescription=Mangosteen user Hub\n\n[Service]\nType=simple\nExecStart=${serviceArgs(s).map((arg) => unit(arg, true)).join(" ")}\nWorkingDirectory=${validateText(s.workingDirectory)}\n${Object.entries(environment).map(([key, value]) => `Environment=${unit(`${key}=${value}`)}`).join("\n")}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n`;
+  return `# ${MARKER}\n[Unit]\nDescription=Mangosteen user Hub\n\n[Service]\nType=simple\nExecStart=${serviceArgs(s).map((arg) => unit(arg, true)).join(" ")}\nWorkingDirectory=${validateText(s.workingDirectory).replace(/%/g, "%%")}\n${Object.entries(environment).map(([key, value]) => `Environment=${unit(`${key}=${value}`)}`).join("\n")}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=15\nKillMode=control-group\n\n[Install]\nWantedBy=default.target\n`;
 }
 function execute(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<ServiceCommandResult> {
   const { promise, resolve, reject } = Promise.withResolvers<ServiceCommandResult>();
@@ -189,12 +170,7 @@ export function createUserServiceManager(options: UserServiceOptions = {}): User
       validHost(s.host);
     }
     if (s.proxyEnv !== undefined) {
-      if (!s.proxyEnv || typeof s.proxyEnv !== "object" || Array.isArray(s.proxyEnv)) fail(`服务安装记录字段无效: proxyEnv`);
-      for (const [key, value] of Object.entries(s.proxyEnv)) {
-        if (!(PROXY_ENV_KEYS as readonly string[]).includes(key)) fail(`服务安装记录字段无效: proxyEnv.${key}`);
-        if (typeof value !== "string" || !value) fail(`服务安装记录字段无效: proxyEnv.${key}`);
-        validateText(value);
-      }
+      validateProxyEnvRecord(s.proxyEnv, "服务安装记录字段无效");
     }
     const expected = identity(s.manager);
     if (s.id !== expected.id || s.definitionPath !== expected.definitionPath || s.hubDir !== hubDir || s.workingDirectory !== home || !path.isAbsolute(s.bunPath) || !path.isAbsolute(s.cliPath) || s.path.split(path.delimiter).some((part) => !path.isAbsolute(part))) fail(`服务安装记录与当前用户/Hub 不匹配: ${configPath}`);

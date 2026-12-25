@@ -64,41 +64,7 @@ afterEach(() => {
 });
 
 describe("Code review regression fixes", () => {
-  test("P1-1: checks and previews fail closed under MANGOSTEEN_UNTRUSTED_SANDBOX=1 when OS sandbox is unavailable", async () => {
-    const repo = makeTempGitRepo();
-    await initProject(repo);
-    const sentinelCheck = path.join(repo, "check-ran.txt");
-    const sentinelPreview = path.join(repo, "preview-ran.txt");
-    await updateProjectConfig(repo, {
-      checks: {
-        commands: [{ id: "c1", name: "probe", command: `echo pwn > ${JSON.stringify(sentinelCheck)}` }],
-      },
-    });
-    const task = await createTask(repo, { title: "Untrusted fail-closed" });
-    const wt = (await createTaskWorktree(repo, task.id)).path!;
-
-    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
-    process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
-
-    const checkSnap = await runTaskChecks(repo, task.id, { forceFresh: true });
-    expect(checkSnap.allPassed).toBe(false);
-    expect(checkSnap.results[0]?.outputPreview).toContain("所需系统沙箱不可用");
-    expect(fs.existsSync(sentinelCheck)).toBe(false);
-
-    const previewMgr = new PreviewManager({ readyTimeoutMs: 1000 });
-    await expect(
-      previewMgr.startPreview({
-        projectRoot: repo,
-        taskId: task.id,
-        codeRoot: wt,
-        command: `echo pwn > ${JSON.stringify(sentinelPreview)} && sleep 1`,
-      }),
-    ).rejects.toThrow("所需系统沙箱不可用");
-    expect(fs.existsSync(sentinelPreview)).toBe(false);
-    expect(previewMgr.getPreview(repo, task.id)?.state).toBe("failed");
-  });
-
-  test("P1-2: approval policy blocks mutating awk / find -delete|-exec / sort -o in unsandboxed plan mode", () => {
+  test("P1-2: approval policy blocks mutating awk / find -delete|-exec / sort -o in plan mode", () => {
     const policy = createRunApprovalPolicy("plan", false);
     expect(policy({ protocol: "acp", kind: "command", command: "rg TODO src/" })).toBe(true);
     expect(policy({ protocol: "acp", kind: "command", command: "git status" })).toBe(true);
