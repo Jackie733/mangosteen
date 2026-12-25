@@ -90,6 +90,7 @@ export interface NodeSummary {
   platform?: string;
   arch?: string;
   version?: string;
+  commit?: string;
   hostname?: string;
   createdAt?: number;
   lastSeenAt: number | null;
@@ -122,6 +123,7 @@ export interface StoredNodeRecord {
     arch?: string;
     hostname?: string;
     version?: string;
+    commit?: string;
   };
   cachedProjects?: StoredCachedProject[];
 }
@@ -146,6 +148,7 @@ export type NodeToHubFrame =
       protocolVersion: number;
       nodeId: string;
       version: string;
+      commit?: string;
       platform: string;
       arch: string;
       hostname: string;

@@ -140,6 +140,7 @@ export function createHubApiHandler(context: HubApiContext) {
   const buildLocalNodeSummary = (localProjectCount: number): NodeSummary => {
     const cfg = readHubConfig();
     const telemetry = summarizeTelemetry();
+    const versionInfo = getHubVersionInfo(hubDir, runtimeRole);
     return {
       id: LOCAL_NODE_ID,
       name: localNodeName(),
@@ -147,7 +148,8 @@ export function createHubApiHandler(context: HubApiContext) {
       online: true,
       platform: process.platform,
       arch: process.arch,
-      version: packageInfo.version,
+      version: versionInfo.version || packageInfo.version,
+      ...(versionInfo.commit ? { commit: versionInfo.commit } : {}),
       hostname: os.hostname(),
       lastSeenAt: Date.now(),
       connectedAt: null,
@@ -355,7 +357,7 @@ export function createHubApiHandler(context: HubApiContext) {
     const isLocal = reqCtx?.isLocal === true;
 
     if (method === "GET" && pathname === "/api/health") {
-      const versionInfo = getHubVersionInfo(hubDir);
+      const versionInfo = getHubVersionInfo(hubDir, runtimeRole);
       return jsonResponse({
         ok: true,
         root: defaultRoot,
@@ -370,7 +372,7 @@ export function createHubApiHandler(context: HubApiContext) {
     }
 
     if (method === "GET" && pathname === "/api/hub/version") {
-      return jsonResponse(getHubVersionInfo(hubDir));
+      return jsonResponse(getHubVersionInfo(hubDir, runtimeRole));
     }
 
     if (method === "GET" && pathname === "/api/hub/update-check") {

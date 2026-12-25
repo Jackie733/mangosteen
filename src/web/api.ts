@@ -515,8 +515,19 @@ export const api = {
     ),
   deleteNode: (nodeId: string) =>
     sendJson<{ ok: boolean; nodes: NodeSummary[] }>("DELETE", `/api/hub/nodes/${encodeURIComponent(nodeId)}`),
+  nodeHealth: (nodeId: string, signal?: AbortSignal) =>
+    reqJson<{
+      ok: boolean;
+      serverPid?: number;
+      version?: string;
+      commit?: string;
+      installMode?: "binary" | "source";
+    }>(`/api/nodes/${encodeURIComponent(nodeId)}/api/health`, {
+      cache: "no-store",
+      ...(signal ? { signal } : {}),
+    }),
   restartNode: (nodeId: string) =>
-    sendJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon" }>(
+    sendJson<{ ok: boolean; scheduled: boolean; strategy: "service" | "daemon"; previousPid?: number }>(
       "POST",
       `/api/nodes/${encodeURIComponent(nodeId)}/api/hub/restart`,
     ),

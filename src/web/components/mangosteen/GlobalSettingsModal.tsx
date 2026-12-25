@@ -45,7 +45,11 @@ import { SimpleSelect } from "../ui/select.tsx";
 import { Switch } from "../ui/switch.tsx";
 import { CliModelSettingsSection } from "./CliModelSettingsSection.tsx";
 import { FeishuChannelSettings } from "./FeishuChannelSettings.tsx";
-import { NodesSettingsSection } from "./NodesSettingsSection.tsx";
+import {
+  NodesSettingsSection,
+  type NodeOperationNotice,
+  type NodeOperationState,
+} from "./NodesSettingsSection.tsx";
 import { SettingsDialogLayout, type SettingsNavGroup } from "./SettingsDialogLayout.tsx";
 
 export function GlobalSettingsModal() {
@@ -82,9 +86,35 @@ export function GlobalSettingsModal() {
   const [feishuDirty, setFeishuDirty] = useState(false);
   const [refreshingCli, setRefreshingCli] = useState(false);
   const [clearingCooldown, setClearingCooldown] = useState(false);
+  const [nodeOps, setNodeOps] = useState<Record<string, NodeOperationState>>({});
+  const [nodeNotices, setNodeNotices] = useState<Record<string, NodeOperationNotice>>({});
   const [notifPermission, setNotifPermission] = useState<NotificationPermission | "unsupported">(() =>
     getBrowserNotificationPermission(),
   );
+
+  const handleNodeOpChange = (nodeId: string, next: NodeOperationState | null) => {
+    setNodeOps((prev) => {
+      if (!next) {
+        if (!(nodeId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[nodeId];
+        return copy;
+      }
+      return { ...prev, [nodeId]: next };
+    });
+  };
+
+  const handleNodeNoticeChange = (nodeId: string, next: NodeOperationNotice | null) => {
+    setNodeNotices((prev) => {
+      if (!next) {
+        if (!(nodeId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[nodeId];
+        return copy;
+      }
+      return { ...prev, [nodeId]: next };
+    });
+  };
 
   const selectedCliNode = hub?.nodes?.find((n) => n.id === cliNodeId) ?? hub?.nodes?.find((n) => n.isLocal) ?? null;
   const savedVisibilityForNode = (nodeId: string): HubModelVisibilityConfig => {
@@ -841,7 +871,13 @@ export function GlobalSettingsModal() {
               </Button>
             </div>
           )}
-          <NodesSettingsSection nodes={hub.nodes ?? []} />
+          <NodesSettingsSection
+            nodes={hub.nodes ?? []}
+            nodeOps={nodeOps}
+            nodeNotices={nodeNotices}
+            onNodeOpChange={handleNodeOpChange}
+            onNodeNoticeChange={handleNodeNoticeChange}
+          />
         </div>
       )}
 

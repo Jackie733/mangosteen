@@ -155,7 +155,7 @@ export function updateRegisteredNodeCache(
   nodeId: string,
   update: {
     lastSeenAt?: number;
-    meta?: { platform?: string; arch?: string; hostname?: string; version?: string };
+    meta?: { platform?: string; arch?: string; hostname?: string; version?: string; commit?: string };
     projects?: NodeProjectSnapshot[];
   },
   hubDir: string = resolveHubDir(),

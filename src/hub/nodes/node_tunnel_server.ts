@@ -142,6 +142,7 @@ interface ConnectedNodeSession {
     arch?: string;
     hostname?: string;
     version?: string;
+    commit?: string;
   };
   snapshot: NodeRuntimeSnapshot;
   cachedProjectsSig: string;
@@ -347,6 +348,7 @@ export class NodeTunnelServer {
           arch: frame.arch,
           hostname: frame.hostname,
           version: frame.version,
+          ...(typeof frame.commit === "string" && frame.commit.trim() ? { commit: frame.commit.trim() } : {}),
         };
         this.applySnapshot(session, frame.snapshot, true);
         this.sendFrame(session, {
@@ -619,6 +621,7 @@ export class NodeTunnelServer {
         platform: session?.meta.platform ?? rec.lastMeta?.platform,
         arch: session?.meta.arch ?? rec.lastMeta?.arch,
         version: session?.meta.version ?? rec.lastMeta?.version,
+        commit: session?.meta.commit ?? rec.lastMeta?.commit,
         hostname: session?.meta.hostname ?? rec.lastMeta?.hostname,
         createdAt: rec.createdAt,
         lastSeenAt: online ? Date.now() : rec.lastSeenAt,

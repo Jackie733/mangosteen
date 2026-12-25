@@ -24,6 +24,7 @@ export interface NodeTunnelClientOptions {
   nodeId: string;
   token: string;
   version: string;
+  commit?: string;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   getSnapshot: () => NodeRuntimeSnapshot;
@@ -195,6 +196,7 @@ export class NodeTunnelClient {
         protocolVersion: NODE_PROTOCOL_VERSION,
         nodeId: this.options.nodeId,
         version: this.options.version,
+        ...(this.options.commit ? { commit: this.options.commit } : {}),
         platform: process.platform,
         arch: process.arch,
         hostname: os.hostname(),

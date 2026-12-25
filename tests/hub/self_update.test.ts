@@ -4,11 +4,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildSelfSpawnArgs, resolveReleaseTargetName } from "../../src/core/runtime_binary.ts";
 import {
+  buildServiceRestartSubArgs,
   buildUnmanagedRestartShellCommand,
   checkHubUpdate,
   compareSemver,
   getHubVersionInfo,
   performHubUpgrade,
+  scheduleHubRestart,
   selectLatestHubRelease,
 } from "../../src/hub/self_update.ts";
 import { registerEmbeddedWebAssets } from "../../src/server/embedded_web_assets.ts";
@@ -241,6 +243,55 @@ describe("self_update & standalone binary runtime", () => {
     const svgRes = await assets.fetch(new Request("http://127.0.0.1/favicon.svg"), new URL("http://127.0.0.1/favicon.svg"));
     expect(svgRes.status).toBe(200);
     expect(svgRes.headers.get("Content-Type")).toBe("image/svg+xml");
+  });
+
+  it("uses valid CLI restart sub-commands for hub and node service restarts", async () => {
+    expect(buildServiceRestartSubArgs("hub")).toEqual(["service", "restart"]);
+    expect(buildServiceRestartSubArgs("node")).toEqual(["node", "restart"]);
+
+    const tmpHubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-node-svc-restart-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmpHubDir, "node_service.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          manager: "systemd",
+          id: "mangosteen-node.service",
+          definitionPath: path.join(tmpHubDir, "mangosteen-node.service"),
+          bunPath: "/usr/bin/bun",
+          cliPath: "/repo/src/cli/index.ts",
+          workingDirectory: tmpHubDir,
+          hubDir: tmpHubDir,
+          path: "/usr/bin",
+        }),
+      );
+
+      expect(getHubVersionInfo(tmpHubDir, "node").serviceManaged).toBe(true);
+      expect(getHubVersionInfo(tmpHubDir, "hub").serviceManaged).toBe(false);
+
+      const calls: Array<{ cmd: string; args: string[]; hubDir?: string }> = [];
+      const res = scheduleHubRestart({
+        hubDir: tmpHubDir,
+        role: "node",
+        delayMs: 5,
+        spawnFn: ((cmd: string, args: string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+          calls.push({ cmd, args: [...args], hubDir: opts?.env?.MANGOSTEEN_HUB_DIR });
+          return { unref() {} } as never;
+        }) as never,
+      });
+
+      expect(res.scheduled).toBe(true);
+      expect(res.strategy).toBe("service");
+      expect(res.previousPid).toBe(process.pid);
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.args.slice(-2)).toEqual(["node", "restart"]);
+      expect(calls[0]!.args).not.toContain("service");
+      expect(calls[0]!.hubDir).toBe(tmpHubDir);
+    } finally {
+      fs.rmSync(tmpHubDir, { recursive: true, force: true });
+    }
   });
 
   it("rejects Hub lifecycle actions on project-only (non-Hub) servers", async () => {

@@ -112,12 +112,17 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function getHubVersionInfo(hubDir?: string): HubVersionInfo {
+export function getHubVersionInfo(hubDir?: string, role: "hub" | "node" = "hub"): HubVersionInfo {
   const meta = getRuntimeBuildMetadata();
   let serviceManaged = false;
   try {
-    const svc = createUserServiceManager({ hubDir });
-    serviceManaged = svc.readServiceInstallation() !== null;
+    if (role === "node") {
+      const nodeSvc = createNodeServiceManager({ hubDir });
+      serviceManaged = nodeSvc.readInstallation() !== null;
+    } else {
+      const svc = createUserServiceManager({ hubDir });
+      serviceManaged = svc.readServiceInstallation() !== null;
+    }
   } catch {
     serviceManaged = false;
   }
@@ -320,6 +325,10 @@ export function buildUnmanagedRestartShellCommand(opts: {
   ].join("; ");
 }
 
+export function buildServiceRestartSubArgs(role: "hub" | "node"): string[] {
+  return role === "node" ? ["node", "restart"] : ["service", "restart"];
+}
+
 export function scheduleHubRestart(opts?: {
   hubDir?: string;
   delayMs?: number;
@@ -328,6 +337,7 @@ export function scheduleHubRestart(opts?: {
   port?: number;
   root?: string;
   onShutdown?: () => void;
+  spawnFn?: typeof spawn;
 }): {
   scheduled: boolean;
   strategy: "service" | "daemon";
@@ -335,6 +345,7 @@ export function scheduleHubRestart(opts?: {
 } {
   const delayMs = opts?.delayMs ?? 350;
   const role = opts?.role ?? "hub";
+  const spawnImpl = opts?.spawnFn ?? spawn;
   const previousPid = process.pid;
   let strategy: "service" | "daemon" = "daemon";
   try {
@@ -350,16 +361,20 @@ export function scheduleHubRestart(opts?: {
   }
 
   if (strategy === "service") {
-    const subArgs = role === "node" ? ["node", "service", "restart"] : ["service", "restart"];
+    const subArgs = buildServiceRestartSubArgs(role);
     const { cmd, args } = buildSelfSpawnArgs(subArgs);
     setTimeout(() => {
       try {
-        const child = spawn(cmd, args, {
+        const childEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          ...(opts?.hubDir ? { MANGOSTEEN_HUB_DIR: opts.hubDir } : {}),
+        };
+        const child = spawnImpl(cmd, args, {
           detached: true,
           stdio: "ignore",
-          env: { ...process.env },
+          env: childEnv,
         });
-        child.unref();
+        child.unref?.();
       } catch {
         // Best-effort service restart trigger.
       }
@@ -396,16 +411,19 @@ export function scheduleHubRestart(opts?: {
 
   setTimeout(() => {
     try {
-      const childEnv = { ...process.env };
+      const childEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        ...(opts?.hubDir ? { MANGOSTEEN_HUB_DIR: opts.hubDir } : {}),
+      };
       delete childEnv.MANGOSTEEN_HUB_PID;
       delete childEnv.INVOCATION_ID;
       delete childEnv.XPC_SERVICE_NAME;
-      const child = spawn("sh", ["-c", handoffCmd], {
+      const child = spawnImpl("sh", ["-c", handoffCmd], {
         detached: true,
         stdio: "ignore",
         env: childEnv,
       });
-      child.unref();
+      child.unref?.();
     } catch {
       return;
     }

@@ -1,10 +1,10 @@
-import packageInfo from "../../../package.json";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { MangosteenError } from "../../core/errors.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type { GiteeApiDeps } from "../../core/gitee.ts";
 import type { GitHubCommandDeps } from "../../core/github.ts";
+import { getRuntimeBuildMetadata } from "../../core/runtime_binary.ts";
 import { HubExecutor } from "../executor.ts";
 import { PreviewManager } from "../preview.ts";
 import { createProjectWatchers } from "../project_watchers.ts";
@@ -177,10 +177,13 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     giteeDeps: options.giteeDeps,
   });
 
+  let stopRuntime: (() => void) | null = null;
+
   const handleApi = createHubApiHandler({
     defaultRoot,
     hubMode: true,
     runtimeRole: "node",
+    shutdownSelf: () => stopRuntime?.(),
     executor,
     reloadWebBundle: async () => ({ reloaded: false }),
     broadcastUi,
@@ -248,11 +251,14 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
     };
   };
 
+  const buildMeta = getRuntimeBuildMetadata();
+
   tunnelClient = new NodeTunnelClient({
     hubUrl: options.hubUrl,
     nodeId: options.nodeId,
     token: options.token,
-    version: packageInfo.version,
+    version: buildMeta.version,
+    commit: buildMeta.commit || undefined,
     baseReconnectMs: options.baseReconnectMs,
     maxReconnectMs: options.maxReconnectMs,
     getSnapshot: buildSnapshot,
@@ -505,27 +511,30 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
   tunnelClient.start();
 
   let shutdownPromise: Promise<void> | null = null;
+  const stop = () => {
+    clearTimeout(harnessRefreshTimer);
+    tunnelClient?.stop();
+    handleApi.stop();
+    unsubExecutor();
+    prWatcher.stop();
+    shutdownPromise ??= executor.shutdownAll();
+    previewManager.stopAll();
+    terminalManager.closeAll();
+    closeAllWatchers();
+    if (streamFlushTimer) {
+      clearTimeout(streamFlushTimer);
+      streamFlushTimer = null;
+    }
+    pendingStreamEvents.clear();
+  };
+  stopRuntime = stop;
+
   return {
     nodeId: options.nodeId,
     hubUrl: options.hubUrl,
     getStatus: () => tunnelClient!.getStatus(),
     waitUntilConnected: (timeoutMs) => tunnelClient!.waitUntilConnected(timeoutMs),
-    stop() {
-      clearTimeout(harnessRefreshTimer);
-      tunnelClient?.stop();
-      handleApi.stop();
-      unsubExecutor();
-      prWatcher.stop();
-      shutdownPromise ??= executor.shutdownAll();
-      previewManager.stopAll();
-      terminalManager.closeAll();
-      closeAllWatchers();
-      if (streamFlushTimer) {
-        clearTimeout(streamFlushTimer);
-        streamFlushTimer = null;
-      }
-      pendingStreamEvents.clear();
-    },
+    stop,
     waitForShutdown() {
       return shutdownPromise ?? Promise.resolve();
     },

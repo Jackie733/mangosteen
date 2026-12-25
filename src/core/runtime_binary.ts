@@ -17,6 +17,7 @@ export interface RuntimeBuildMetadata {
 }
 
 let cachedSourceVersion: string | undefined;
+let cachedSourceCommit: string | undefined;
 
 function readSourcePackageVersion(): string {
   if (cachedSourceVersion !== undefined) return cachedSourceVersion;
@@ -28,6 +29,12 @@ function readSourcePackageVersion(): string {
     cachedSourceVersion = "1.0.0";
   }
   return cachedSourceVersion;
+}
+
+function readCachedSourceCommit(): string {
+  if (cachedSourceCommit !== undefined) return cachedSourceCommit;
+  cachedSourceCommit = readSourceRevision()?.slice(0, 12) ?? "";
+  return cachedSourceCommit;
 }
 
 export function isCompiledBinary(): boolean {
@@ -50,7 +57,7 @@ export function getRuntimeBuildMetadata(): RuntimeBuildMetadata {
   }
   return {
     version: readSourcePackageVersion(),
-    commit: readSourceRevision()?.slice(0, 12) ?? "",
+    commit: readCachedSourceCommit(),
     buildTime: "",
     installMode: isCompiledBinary() ? "binary" : "source",
     protocolVersion: HUB_PROTOCOL_VERSION,

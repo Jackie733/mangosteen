@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, Download, KeyRound, Plus, RotateCcw, Server, Terminal, Trash2, Zap } from "lucide-react";
 import { api, type NodeSummary } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
@@ -22,7 +22,119 @@ import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
 import { Label } from "../ui/label.tsx";
 import { SimpleSelect } from "../ui/select.tsx";
+import { Spinner } from "../ui/spinner.tsx";
 import { useDesktopRuntimeInfo } from "./DesktopTitlebar.tsx";
+
+export interface NodeHealthSnapshot {
+  ok: boolean;
+  serverPid?: number;
+  version?: string;
+  commit?: string;
+  installMode?: "binary" | "source";
+}
+
+export interface NodeOperationState {
+  action: "upgrade" | "restart";
+  phase: "upgrading" | "restarting" | "reconnecting";
+  detail: string;
+}
+
+export interface NodeOperationNotice {
+  tone: "success" | "warning" | "error";
+  text: string;
+}
+
+const NODE_PREFLIGHT_HEALTH_TIMEOUT_MS = 1_500;
+const NODE_POLL_HEALTH_TIMEOUT_MS = 2_500;
+const NODE_RESTART_POLL_INITIAL_DELAY_MS = 600;
+const NODE_RESTART_POLL_INTERVAL_MS = 700;
+const NODE_RESTART_WAIT_TIMEOUT_MS = 30_000;
+
+export async function probeNodeHealth(
+  nodeId: string,
+  timeoutMs: number,
+  fetchHealth: (id: string, signal?: AbortSignal) => Promise<NodeHealthSnapshot> = api.nodeHealth,
+): Promise<NodeHealthSnapshot | null> {
+  if (timeoutMs <= 0) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchHealth(nodeId, controller.signal);
+    return res.ok ? res : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function waitForNodeRestartHealth(
+  nodeId: string,
+  opts: {
+    previousPid: number | null;
+    timeoutMs?: number;
+    initialDelayMs?: number;
+    pollIntervalMs?: number;
+    probeTimeoutMs?: number;
+    onObservedDown?: () => void;
+    fetchHealth?: (id: string, signal?: AbortSignal) => Promise<NodeHealthSnapshot>;
+  },
+): Promise<{ reconnected: boolean; health: NodeHealthSnapshot | null }> {
+  const timeoutMs = opts.timeoutMs ?? NODE_RESTART_WAIT_TIMEOUT_MS;
+  const initialDelayMs = opts.initialDelayMs ?? NODE_RESTART_POLL_INITIAL_DELAY_MS;
+  const pollIntervalMs = opts.pollIntervalMs ?? NODE_RESTART_POLL_INTERVAL_MS;
+  const probeTimeoutMs = opts.probeTimeoutMs ?? NODE_POLL_HEALTH_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  let observedDown = false;
+
+  const firstSleepMs = Math.min(initialDelayMs, Math.max(0, deadline - Date.now()));
+  if (firstSleepMs > 0) {
+    await new Promise((r) => setTimeout(r, firstSleepMs));
+  }
+
+  while (Date.now() < deadline) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    const health = await probeNodeHealth(
+      nodeId,
+      Math.min(probeTimeoutMs, remainingMs),
+      opts.fetchHealth,
+    );
+    if (health) {
+      const nextPid = typeof health.serverPid === "number" ? health.serverPid : null;
+      const pidChanged =
+        opts.previousPid !== null && nextPid !== null
+          ? nextPid !== opts.previousPid
+          : observedDown;
+      if (pidChanged) {
+        return { reconnected: true, health };
+      }
+    } else if (!observedDown) {
+      observedDown = true;
+      opts.onObservedDown?.();
+    }
+    const nextSleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+    if (nextSleepMs <= 0) break;
+    await new Promise((r) => setTimeout(r, nextSleepMs));
+  }
+  return { reconnected: false, health: null };
+}
+
+function formatVersionTag(version?: string, commit?: string): string | null {
+  const shortCommit = commit?.trim().slice(0, 7) || "";
+  if (version && shortCommit) return `v${version} (${shortCommit})`;
+  if (version) return `v${version}`;
+  if (shortCommit) return shortCommit;
+  return null;
+}
+
+function formatConnectedAt(ts: number | null): string | null {
+  if (!ts) return null;
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `连接于 ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
 
 function formatLastSeen(ts: number | null): string {
   if (!ts) return "从未连接";
@@ -70,15 +182,35 @@ function isLocalOnlyCallbackUrl(rawUrl: string | null | undefined): boolean {
   }
 }
 
-export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
+export interface NodesSettingsSectionProps {
+  nodes: NodeSummary[];
+  nodeOps?: Record<string, NodeOperationState>;
+  nodeNotices?: Record<string, NodeOperationNotice>;
+  onNodeOpChange?: (nodeId: string, next: NodeOperationState | null) => void;
+  onNodeNoticeChange?: (nodeId: string, next: NodeOperationNotice | null) => void;
+}
+
+export function NodesSettingsSection({
+  nodes,
+  nodeOps: controlledNodeOps,
+  nodeNotices: controlledNodeNotices,
+  onNodeOpChange,
+  onNodeNoticeChange,
+}: NodesSettingsSectionProps) {
   const showToast = useUiStore((s) => s.showToast);
   const { isDesktop, info: desktopInfo } = useDesktopRuntimeInfo();
   const [newNodeId, setNewNodeId] = useState("");
   const [newNodeName, setNewNodeName] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [localNodeOps, setLocalNodeOps] = useState<Record<string, NodeOperationState>>({});
+  const [localNodeNotices, setLocalNodeNotices] = useState<Record<string, NodeOperationNotice>>({});
   const [adding, setAdding] = useState(false);
   const [issuedCommand, setIssuedCommand] = useState<{ nodeId: string; nodeName: string; command: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const unmountedRef = useRef(false);
+
+  const nodeOps = controlledNodeOps ?? localNodeOps;
+  const nodeNotices = controlledNodeNotices ?? localNodeNotices;
 
   // Desktop 1-click node provisioning state
   const [envInfo, setEnvInfo] = useState<DesktopEnvironmentInfo | null>(null);
@@ -89,10 +221,19 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
   const [provisioningMode, setProvisioningMode] = useState<"local" | "wsl" | "ssh" | null>(null);
   const [provisionLogs, setProvisionLogs] = useState<string[]>([]);
 
-  const localHubVersion = nodes.find((n) => n.isLocal)?.version ?? null;
+  const localHubNode = nodes.find((n) => n.isLocal);
+  const localHubVersion = localHubNode?.version ?? null;
+  const localHubCommit = localHubNode?.commit?.trim().slice(0, 7) || null;
   const activeIsTunneledSsh = Boolean(
     activeDesktopProfile?.kind === "remote_ssh" && activeDesktopProfile?.useSshTunnel,
   );
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isDesktop) return;
@@ -281,29 +422,152 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
     }
   };
 
+  const setNodeOp = (nodeId: string, next: NodeOperationState | null) => {
+    if (onNodeOpChange) {
+      onNodeOpChange(nodeId, next);
+      return;
+    }
+    if (unmountedRef.current) return;
+    setLocalNodeOps((prev) => {
+      if (!next) {
+        if (!(nodeId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[nodeId];
+        return copy;
+      }
+      return { ...prev, [nodeId]: next };
+    });
+  };
+
+  const setNodeNotice = (nodeId: string, next: NodeOperationNotice | null) => {
+    if (onNodeNoticeChange) {
+      onNodeNoticeChange(nodeId, next);
+      return;
+    }
+    if (unmountedRef.current) return;
+    setLocalNodeNotices((prev) => {
+      if (!next) {
+        if (!(nodeId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[nodeId];
+        return copy;
+      }
+      return { ...prev, [nodeId]: next };
+    });
+  };
+
   const handleRestartNode = async (node: NodeSummary) => {
-    setBusyId(node.id);
+    if (nodeOps[node.id] || busyId === node.id) return;
+    setNodeNotice(node.id, null);
+    setNodeOp(node.id, {
+      action: "restart",
+      phase: "restarting",
+      detail: "正在下发重启指令…",
+    });
     try {
-      await api.restartNode(node.id);
-      showToast(`已向节点「${node.name}」下发重启指令，稍后将自动重连`, "info");
-      setTimeout(() => void queryClient.invalidateQueries({ queryKey: qk.hub }), 2_500);
+      const beforeHealth = await probeNodeHealth(node.id, NODE_PREFLIGHT_HEALTH_TIMEOUT_MS);
+      const res = await api.restartNode(node.id);
+      const previousPid =
+        typeof res.previousPid === "number"
+          ? res.previousPid
+          : typeof beforeHealth?.serverPid === "number"
+            ? beforeHealth.serverPid
+            : null;
+      setNodeOp(node.id, {
+        action: "restart",
+        phase: "reconnecting",
+        detail: "已下发重启指令，等待节点新进程重连…",
+      });
+      showToast(`已向节点「${node.name}」下发重启指令，正在等待新进程重连…`, "info");
+
+      const result = await waitForNodeRestartHealth(node.id, {
+        previousPid,
+        onObservedDown: () => {
+          setNodeOp(node.id, {
+            action: "restart",
+            phase: "reconnecting",
+            detail: "节点已断开连接，正在等待新进程重连…",
+          });
+        },
+      });
+      await queryClient.invalidateQueries({ queryKey: qk.hub });
+      if (result.reconnected) {
+        const ver = formatVersionTag(result.health?.version ?? node.version, result.health?.commit);
+        const msg = ver ? `节点「${node.name}」已重启上线（${ver}）` : `节点「${node.name}」已重启并重新上线`;
+        setNodeNotice(node.id, { tone: "success", text: ver ? `已重启上线 · ${ver}` : "已重启并重新上线" });
+        showToast(msg, "success");
+      } else {
+        const warn = `未检测到节点「${node.name}」新进程上线，可能未重启成功，请检查节点服务日志`;
+        setNodeNotice(node.id, { tone: "warning", text: "超时未检测到新进程上线，请检查节点日志" });
+        showToast(warn, "warning");
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "重启节点失败", "error");
+      const msg = err instanceof Error ? err.message : "重启节点失败";
+      setNodeNotice(node.id, { tone: "error", text: msg });
+      showToast(msg, "error");
     } finally {
-      setBusyId(null);
+      setNodeOp(node.id, null);
     }
   };
 
   const handleUpgradeNode = async (node: NodeSummary) => {
-    setBusyId(node.id);
+    if (nodeOps[node.id] || busyId === node.id) return;
+    setNodeNotice(node.id, null);
+    setNodeOp(node.id, {
+      action: "upgrade",
+      phase: "upgrading",
+      detail: "正在拉取更新并刷新依赖…",
+    });
     try {
+      const beforeHealth = await probeNodeHealth(node.id, NODE_PREFLIGHT_HEALTH_TIMEOUT_MS);
       const res = await api.upgradeNode(node.id);
-      showToast(res.message || `已触发节点「${node.name}」更新并重启`, "info");
-      setTimeout(() => void queryClient.invalidateQueries({ queryKey: qk.hub }), 3_500);
+      if (!res.restarting) {
+        const msg = res.message || `节点「${node.name}」已是最新版本，无需升级`;
+        setNodeNotice(node.id, { tone: "success", text: msg });
+        showToast(msg, "success");
+        await queryClient.invalidateQueries({ queryKey: qk.hub });
+        return;
+      }
+      const previousPid =
+        typeof res.previousPid === "number"
+          ? res.previousPid
+          : typeof beforeHealth?.serverPid === "number"
+            ? beforeHealth.serverPid
+            : null;
+      setNodeOp(node.id, {
+        action: "upgrade",
+        phase: "reconnecting",
+        detail: "更新已拉取，正在等待节点重启重连…",
+      });
+      showToast(res.message || `已触发节点「${node.name}」更新并重启，正在等待重连…`, "info");
+
+      const result = await waitForNodeRestartHealth(node.id, {
+        previousPid,
+        onObservedDown: () => {
+          setNodeOp(node.id, {
+            action: "upgrade",
+            phase: "reconnecting",
+            detail: "节点已断开连接，正在等待新进程重连…",
+          });
+        },
+      });
+      await queryClient.invalidateQueries({ queryKey: qk.hub });
+      if (result.reconnected) {
+        const ver = formatVersionTag(result.health?.version ?? res.targetVersion ?? node.version, result.health?.commit);
+        const msg = ver ? `节点「${node.name}」更新并重启完成（${ver}）` : `节点「${node.name}」更新并重启完成`;
+        setNodeNotice(node.id, { tone: "success", text: ver ? `更新并重启完成 · ${ver}` : "更新并重启完成" });
+        showToast(msg, "success");
+      } else {
+        const warn = `节点「${node.name}」已完成拉取，但超时未检测到新进程上线，请检查节点服务日志`;
+        setNodeNotice(node.id, { tone: "warning", text: "已拉取更新，但超时未检测到新进程上线" });
+        showToast(warn, "warning");
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "更新节点失败", "error");
+      const msg = err instanceof Error ? err.message : "更新节点失败";
+      setNodeNotice(node.id, { tone: "error", text: msg });
+      showToast(msg, "error");
     } finally {
-      setBusyId(null);
+      setNodeOp(node.id, null);
     }
   };
 
@@ -331,6 +595,7 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
     try {
       await api.deleteNode(node.id);
       if (issuedCommand?.nodeId === node.id) setIssuedCommand(null);
+      setNodeNotice(node.id, null);
       await queryClient.invalidateQueries({ queryKey: qk.hub });
       showToast(`已移除节点：${node.name}`, "info");
     } catch (err) {
@@ -369,9 +634,18 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
 
       <div className="divide-y divide-border rounded-xl border border-border">
         {nodes.map((node) => {
+          const nodeOp = nodeOps[node.id] ?? null;
+          const nodeNotice = nodeNotices[node.id] ?? null;
+          const isRowBusy = busyId === node.id || Boolean(nodeOp);
+          const nodeCommit = node.commit?.trim().slice(0, 7) || null;
           const versionMismatch = Boolean(
-            !node.isLocal && node.online && localHubVersion && node.version && node.version !== localHubVersion,
+            !node.isLocal &&
+              node.online &&
+              ((localHubVersion && node.version && node.version !== localHubVersion) ||
+                (localHubCommit && nodeCommit && nodeCommit !== localHubCommit)),
           );
+          const versionTag = formatVersionTag(node.version, node.commit);
+          const connectedLabel = !node.isLocal && node.online ? formatConnectedAt(node.connectedAt) : null;
           return (
             <div
               key={node.id}
@@ -382,18 +656,28 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
                 <div className="flex flex-wrap items-center gap-2">
                   <span
                     aria-hidden="true"
-                    className={`size-2 shrink-0 rounded-full ${node.online ? "bg-success" : "bg-muted-foreground/45"}`}
+                    className={`size-2 shrink-0 rounded-full ${
+                      nodeOp
+                        ? "animate-pulse bg-warning"
+                        : node.online
+                          ? "bg-success"
+                          : "bg-muted-foreground/45"
+                    }`}
                   />
                   <Server aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                   <span className="truncate font-medium text-foreground">{node.name}</span>
                   {node.isLocal ? (
                     <Badge size="sm" variant="secondary">本机主控</Badge>
+                  ) : nodeOp ? (
+                    <Badge size="sm" variant="warning">
+                      {nodeOp.phase === "upgrading" ? "更新中" : "重启中"}
+                    </Badge>
                   ) : (
                     <Badge size="sm" variant={node.online ? "success" : "outline"}>
                       {node.online ? "在线" : "离线"}
                     </Badge>
                   )}
-                  {versionMismatch && (
+                  {versionMismatch && !nodeOp && (
                     <Badge size="sm" variant="warning">版本不一致</Badge>
                   )}
                 </div>
@@ -401,20 +685,45 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
                   <span>id: {node.id}</span>
                   <span>{node.projectCount} 个项目</span>
                   {node.platform && <span>{node.platform}{node.arch ? `/${node.arch}` : ""}</span>}
-                  {node.version && <span>v{node.version}</span>}
+                  {versionTag && <span>{versionTag}</span>}
+                  {connectedLabel && <span>{connectedLabel}</span>}
                   {!node.isLocal && !node.online && <span>{formatLastSeen(node.lastSeenAt)}</span>}
                 </div>
+                {nodeOp && (
+                  <div
+                    data-testid={`node-op-status-${node.id}`}
+                    className="mt-1.5 flex items-center gap-1.5 text-xs text-muted-foreground"
+                  >
+                    <Spinner aria-hidden="true" className="size-3 shrink-0" />
+                    <span>{nodeOp.detail}</span>
+                  </div>
+                )}
+                {!nodeOp && nodeNotice && (
+                  <div
+                    data-testid={`node-op-notice-${node.id}`}
+                    className={`mt-1.5 text-xs ${
+                      nodeNotice.tone === "success"
+                        ? "text-success"
+                        : nodeNotice.tone === "warning"
+                          ? "text-warning"
+                          : "text-destructive"
+                    }`}
+                  >
+                    {nodeNotice.text}
+                  </div>
+                )}
               </div>
 
               {!node.isLocal && (
                 <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                  {node.online && (
+                  {(node.online || Boolean(nodeOp)) && (
                     <>
                       <Button
                         type="button"
                         size="xs"
                         variant={versionMismatch ? "default" : "outline"}
-                        disabled={busyId === node.id}
+                        disabled={isRowBusy}
+                        loading={nodeOp?.action === "upgrade"}
                         data-testid={`node-upgrade-btn-${node.id}`}
                         onClick={() => void handleUpgradeNode(node)}
                       >
@@ -425,7 +734,8 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
                         type="button"
                         size="xs"
                         variant="outline"
-                        disabled={busyId === node.id}
+                        disabled={isRowBusy}
+                        loading={nodeOp?.action === "restart"}
                         data-testid={`node-restart-btn-${node.id}`}
                         onClick={() => void handleRestartNode(node)}
                       >
@@ -438,7 +748,7 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
                     type="button"
                     size="xs"
                     variant="outline"
-                    disabled={busyId === node.id}
+                    disabled={isRowBusy}
                     data-testid={`node-rotate-btn-${node.id}`}
                     onClick={() => void handleRotateToken(node)}
                   >
@@ -449,7 +759,7 @@ export function NodesSettingsSection({ nodes }: { nodes: NodeSummary[] }) {
                     type="button"
                     size="xs"
                     variant="ghost"
-                    disabled={busyId === node.id}
+                    disabled={isRowBusy}
                     data-testid={`node-delete-btn-${node.id}`}
                     className="text-destructive hover:text-destructive"
                     onClick={() => void handleDeleteNode(node)}

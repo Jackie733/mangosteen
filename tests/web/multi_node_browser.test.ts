@@ -258,4 +258,210 @@ describe("Mangosteen Multi-Node Browser E2E", () => {
       fs.rmSync(hubDir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  runTest("tracks remote node restart and upgrade until new PID reconnects with inline feedback", async () => {
+    const prevHubDir = process.env.MANGOSTEEN_HUB_DIR;
+    const hubDir = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-web-node-lifecycle-"));
+    process.env.MANGOSTEEN_HUB_DIR = hubDir;
+
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { name: "UbuntuLocal", automation: { autoCheck: false, autoHeal: false } });
+    registerHubProject(repoRoot, { name: "UbuntuLocal", activate: true });
+
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: true,
+      executor,
+    });
+    handles.push(server);
+
+    const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv!.chromePath,
+      headless: browserEnv!.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    let tunnelClient: NodeTunnelClient | null = null;
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 1440, height: 900 });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") consoleErrors.push(msg.text());
+      });
+
+      await page.goto(server.url, { waitUntil: "networkidle0" });
+      await page.waitForSelector('[data-testid="mgs-sidebar"]');
+
+      // Create node via Settings -> Nodes
+      await page.click('[data-testid="sidebar-settings-btn"]');
+      await page.waitForSelector('[data-testid="global-settings-modal"]');
+      await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
+        const nodesBtn = buttons.find((b) => b.textContent?.includes("设备节点"));
+        if (nodesBtn) (nodesBtn as HTMLButtonElement).click();
+      });
+      await page.waitForSelector('[data-testid="nodes-settings-section"]');
+
+      await page.type('[data-testid="new-node-id-input"]', "wsl");
+      await page.type('[data-testid="new-node-name-input"]', "Windows WSL");
+      await page.click('[data-testid="add-node-submit-btn"]');
+      await page.waitForSelector('[data-testid="node-connect-command-text"]');
+      const cmdText = await page.$eval('[data-testid="node-connect-command-text"]', (el) => el.textContent ?? "");
+      const token = /--token\s+(\S+)/.exec(cmdText)?.[1] ?? "";
+      expect(token).toBeTruthy();
+
+      let currentPid = 1001;
+      let currentCommit = "aaa1111deadbeef";
+      const emptySnap: NodeRuntimeSnapshot = {
+        projects: [],
+        harnesses: [],
+        activeRuns: [],
+        pendingElicitations: [],
+        activeCooldowns: [],
+        poolCooldowns: {},
+      };
+
+      const startSimulatedNode = async (pid: number, commit: string) => {
+        currentPid = pid;
+        currentCommit = commit;
+        const client = new NodeTunnelClient({
+          hubUrl: server.url,
+          nodeId: "wsl",
+          token,
+          version: "1.0.0",
+          commit,
+          baseReconnectMs: 100,
+          maxReconnectMs: 300,
+          getSnapshot: () => emptySnap,
+          handleHttp: async (req, url) => {
+            if (req.method === "GET" && url.pathname === "/api/health") {
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  serverPid: currentPid,
+                  version: "1.0.0",
+                  commit: currentCommit,
+                  installMode: "source",
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            if (req.method === "POST" && url.pathname === "/api/hub/restart") {
+              const prev = currentPid;
+              setTimeout(() => {
+                client.stop();
+                setTimeout(() => {
+                  void startSimulatedNode(prev + 1001, currentCommit).then((next) => {
+                    tunnelClient = next;
+                  });
+                }, 400);
+              }, 200);
+              return new Response(
+                JSON.stringify({ ok: true, scheduled: true, strategy: "service", previousPid: prev }),
+                { status: 202, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            if (req.method === "POST" && url.pathname === "/api/hub/upgrade") {
+              const prev = currentPid;
+              await new Promise((r) => setTimeout(r, 350));
+              setTimeout(() => {
+                client.stop();
+                setTimeout(() => {
+                  void startSimulatedNode(prev + 1001, "bbb2222cafebabe").then((next) => {
+                    tunnelClient = next;
+                  });
+                }, 400);
+              }, 200);
+              return new Response(
+                JSON.stringify({
+                  ok: true,
+                  mode: "source",
+                  previousVersion: "1.0.0",
+                  targetVersion: null,
+                  previousPid: prev,
+                  restarting: true,
+                  message: "已拉取最新源码并刷新依赖，正在重启节点服务…",
+                }),
+                { status: 202, headers: { "Content-Type": "application/json" } },
+              );
+            }
+            return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+          },
+        });
+        client.start();
+        await client.waitUntilConnected(5_000);
+        return client;
+      };
+
+      tunnelClient = await startSimulatedNode(1001, "aaa1111deadbeef");
+
+      // Node row should display version + short commit + connected timestamp.
+      await page.waitForFunction(
+        () => {
+          const text = document.querySelector('[data-testid="node-row-wsl"]')?.textContent ?? "";
+          return text.includes("v1.0.0 (aaa1111)") && text.includes("连接于");
+        },
+        { timeout: 10_000 },
+      );
+
+      // 1. Trigger Restart -> shows inline in-progress state, then confirms new PID reconnected.
+      await page.click('[data-testid="node-restart-btn-wsl"]');
+      await page.waitForSelector('[data-testid="node-op-status-wsl"]', { timeout: 5_000 });
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="node-op-notice-wsl"]')?.textContent ?? "").includes("已重启上线"),
+        { timeout: 15_000 },
+      );
+      expect(currentPid).toBe(2002);
+
+      // 2. Trigger Upgrade -> switch away to another settings tab and back ->
+      //    in-progress state and disabled buttons persist, then new commit notice appears.
+      await page.click('[data-testid="node-upgrade-btn-wsl"]');
+      await page.waitForSelector('[data-testid="node-op-status-wsl"]', { timeout: 5_000 });
+      await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
+        const generalBtn = buttons.find((b) => b.textContent?.includes("常规"));
+        if (generalBtn) (generalBtn as HTMLButtonElement).click();
+      });
+      await page.waitForSelector('[data-testid="nodes-settings-section"]', { hidden: true, timeout: 5_000 });
+      await page.evaluate(() => {
+        const buttons = Array.from(document.querySelectorAll('[data-testid="global-settings-modal"] button'));
+        const nodesBtn = buttons.find((b) => b.textContent?.includes("设备节点"));
+        if (nodesBtn) (nodesBtn as HTMLButtonElement).click();
+      });
+      await page.waitForSelector('[data-testid="nodes-settings-section"]', { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="node-op-status-wsl"]', { timeout: 5_000 });
+      const stillDisabledAfterTabSwitch = await page.$eval(
+        '[data-testid="node-upgrade-btn-wsl"]',
+        (el) => (el as HTMLButtonElement).disabled,
+      );
+      expect(stillDisabledAfterTabSwitch).toBe(true);
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="node-op-notice-wsl"]')?.textContent ?? "").includes("更新并重启完成"),
+        { timeout: 15_000 },
+      );
+      await page.waitForFunction(
+        () => (document.querySelector('[data-testid="node-row-wsl"]')?.textContent ?? "").includes("v1.0.0 (bbb2222)"),
+        { timeout: 10_000 },
+      );
+      expect(currentPid).toBe(3003);
+
+      expect(pageErrors).toEqual([]);
+      // Ignore expected transient 502/503 network logs while node intentionally disconnects during simulated restart.
+      const unexpectedConsoleErrors = consoleErrors.filter((m) => !/\b(502|503)\b/.test(m));
+      expect(unexpectedConsoleErrors).toEqual([]);
+    } finally {
+      tunnelClient?.stop();
+      await browser.close();
+      if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
+      else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
+      fs.rmSync(hubDir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });
