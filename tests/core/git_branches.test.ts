@@ -7,9 +7,11 @@ import {
   checkoutMainWorkspaceBranch,
   createLocalBranchFromRef,
   fetchProjectBranches,
+  fetchRemoteBranch,
   listGitWorktrees,
   listProjectBranches,
   mergeIntoUncheckedOutBranch,
+  pushBranchToRemote,
 } from "../../src/core/git.ts";
 
 const tempDirs: string[] = [];
@@ -315,5 +317,70 @@ describe("git branch topology & unchecked-out merge primitives", () => {
     expect(res.createdLocalBranch).toBe(true);
     expect(res.mode).toBe("fast_forward");
     expect(git(repo, ["rev-parse", "refs/heads/release/remote-only"])).toBe(taskHead);
+  });
+
+  test("Unicode/Chinese branch names work natively across create, list, checkout, push, and fetch", async () => {
+    const { repo, remote } = setupRepoWithRemote();
+    const created = await createLocalBranchFromRef(repo, {
+      newBranch: "功能/中文测试分支",
+      fromBranch: "main",
+      fromSource: "local",
+    });
+    expect(created.branch.name).toBe("功能/中文测试分支");
+    expect(created.branches.local.some((b) => b.name === "功能/中文测试分支")).toBe(true);
+
+    const switched = await checkoutMainWorkspaceBranch(repo, {
+      branch: "功能/中文测试分支",
+      source: "local",
+    });
+    expect(switched.switched).toBe(true);
+    expect(switched.branch).toBe("功能/中文测试分支");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("功能/中文测试分支");
+
+    fs.writeFileSync(path.join(repo, "cn-push.txt"), "hello cn push\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-m", "feat: 中文分支提交"]);
+    const cnHead = git(repo, ["rev-parse", "HEAD"]);
+
+    await pushBranchToRemote(repo, "功能/中文测试分支", "origin");
+    expect(git(remote, ["rev-parse", "refs/heads/功能/中文测试分支"])).toBe(cnHead);
+
+    const clone = makeTempDir("mgs-git-cn-clone-");
+    execFileSync("git", ["clone", remote, clone], { stdio: "ignore" });
+    const fetched = await fetchRemoteBranch(clone, "功能/中文测试分支", "origin");
+    expect(fetched.ok).toBe(true);
+    expect(git(clone, ["rev-parse", "refs/remotes/origin/功能/中文测试分支"])).toBe(cnHead);
+  });
+
+  test("pushBranchToRemote and fetchRemoteBranch use full refspecs so '+main' never force-pushes or fetches 'main'", async () => {
+    const { repo, remote } = setupRepoWithRemote();
+
+    // Advance remote main independently via a separate clone so remote main has a unique commit.
+    const other = makeTempDir("mgs-git-plus-other-");
+    execFileSync("git", ["clone", "-b", "main", remote, other], { stdio: "ignore" });
+    fs.writeFileSync(path.join(other, "remote-only-main.txt"), "precious remote main commit\n");
+    git(other, ["add", "-A"]);
+    git(other, ["commit", "-m", "remote main exclusive commit"]);
+    git(other, ["push", "origin", "main"]);
+    const remoteMainOid = git(remote, ["rev-parse", "refs/heads/main"]);
+
+    // Local repo still has older `main`, and creates a branch literally named `+main`.
+    git(repo, ["checkout", "-b", "+main"]);
+    fs.writeFileSync(path.join(repo, "plus-main.txt"), "plus main payload\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-m", "feat: commit on +main"]);
+    const plusMainOid = git(repo, ["rev-parse", "HEAD"]);
+
+    // Pushing `+main` (without forceWithLease) MUST ONLY update remote `refs/heads/+main`,
+    // and MUST NOT force-push local `main` over remote `refs/heads/main`.
+    await pushBranchToRemote(repo, "+main", "origin", { forceWithLease: false });
+    expect(git(remote, ["rev-parse", "refs/heads/main"])).toBe(remoteMainOid);
+    expect(git(remote, ["rev-parse", "refs/heads/+main"])).toBe(plusMainOid);
+
+    // Fetching `+main` in another clone MUST update `refs/remotes/origin/+main` and keep `origin/main` intact.
+    const fetched = await fetchRemoteBranch(other, "+main", "origin");
+    expect(fetched.ok).toBe(true);
+    expect(git(other, ["rev-parse", "refs/remotes/origin/+main"])).toBe(plusMainOid);
+    expect(git(other, ["rev-parse", "refs/remotes/origin/main"])).toBe(remoteMainOid);
   });
 });

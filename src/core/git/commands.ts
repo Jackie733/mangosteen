@@ -4,7 +4,6 @@ import { canonicalRoot } from "../fs.ts";
 
 export const GIT_TIMEOUT_MS = 10_000;
 export const EXCLUDE_PATHSPECS = [":(exclude).mangosteen", ":(exclude).omp/mangosteen"];
-export const GIT_REF_RE = /^[0-9a-zA-Z._/-]{2,128}$/;
 
 /**
  * Resolves commit environment variables, preserving the repository's configured `user.name` / `user.email`

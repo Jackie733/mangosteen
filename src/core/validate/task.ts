@@ -40,7 +40,7 @@ import {
   type TaskStatus,
   type TaskTier,
 } from "../types/task.ts";
-import { GIT_REF_RE } from "./git.ts";
+import { GIT_REF_RE, MAX_GIT_BRANCH_BYTES, MAX_GIT_REF_BYTES } from "./git.ts";
 import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, SHA256_RE, TASK_ID_RE, TOKEN_ID_RE } from "./primitives.ts";
 import { validateModelTarget } from "./project.ts";
 import { validateAgentRunRecord, validateProviderSessions } from "./runs.ts";
@@ -390,7 +390,7 @@ export function validateTaskState(raw: unknown): TaskState {
   if (
     raw.worktree.baseRef !== undefined &&
     raw.worktree.baseRef !== null &&
-    !isSafeText(raw.worktree.baseRef, 256)
+    !isSafeText(raw.worktree.baseRef, MAX_GIT_REF_BYTES)
   ) {
     throw new MangosteenError("corrupt_record", "task.json worktree.baseRef 字段损坏");
   }
@@ -463,7 +463,7 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
       !isSafeText(item.title, 256) ||
       (item.pinned !== undefined && typeof item.pinned !== "boolean") ||
       (item.mode !== undefined && item.mode !== "auto" && item.mode !== "plan") ||
-      (item.baseBranch !== undefined && item.baseBranch !== null && !isSafeText(item.baseBranch, 256)) ||
+      (item.baseBranch !== undefined && item.baseBranch !== null && !isSafeText(item.baseBranch, MAX_GIT_BRANCH_BYTES)) ||
       (item.branchMode !== undefined && !(TASK_BRANCH_MODES as readonly string[]).includes(String(item.branchMode))) ||
       (item.hasPendingQuestions !== undefined && typeof item.hasPendingQuestions !== "boolean")
     ) {

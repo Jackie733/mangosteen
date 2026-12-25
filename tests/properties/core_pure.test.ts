@@ -45,6 +45,8 @@ import {
 import {
   assertSafeExtensionKeys,
   isSafeText,
+  isValidGitBranchName,
+  isValidGitRefName,
   sanitizeHarnessSessionTitle,
   validateAgentRunRecord,
   validateAttachmentMeta,
@@ -436,7 +438,33 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
   test("[REQ-003: b18a5d1eb..90d86b473] MangosteenError extractMessageRef & Git/GitHub/Gitee validators enforce strict formats and structured error refs", () => {
     // Hostile branch/remote names always fail with structured messageRef
     const arbHostileBranch = fc.oneof(
-      fc.constantFrom("", " ", "HEAD", "-flag", ".hidden", "foo.lock", "a..b", "a//b", "a@{0}", "dir/", "dir."),
+      fc.constantFrom(
+        "",
+        " ",
+        "HEAD",
+        "@",
+        "-flag",
+        ".hidden",
+        "foo/.bar",
+        "foo.lock",
+        "foo.lock/bar",
+        "a..b",
+        "a//b",
+        "a@{0}",
+        "/leading",
+        "dir/",
+        "dir.",
+        "a b",
+        "a~1",
+        "a^1",
+        "a:b",
+        "a?b",
+        "a*b",
+        "a[0]",
+        "a\\b",
+        "a\nb",
+        "a\x00b",
+      ),
       fc.string({ minLength: 1, maxLength: 20 }).map((s) => `-${s}`),
       fc.string({ minLength: 1, maxLength: 20 }).map((s) => `${s}..x`),
       fc.string({ minLength: 1, maxLength: 20 }).map((s) => `${s}.lock`),
@@ -456,15 +484,49 @@ describe("Core Pure Property Tests (Historical Bug Fixes)", () => {
       pbtParams(),
     );
 
-    // Valid branch names pass and are idempotent
+    // Valid ASCII, Unicode/Chinese, single-char, and Git-native symbol branch names pass and are idempotent
+    const arbUnicodeBranch = fc.constantFrom(
+      "中文分支",
+      "功能/中文-分支_1.0",
+      "发布/2026年12月",
+      "feature/测试+v2(beta)",
+      "user@domain/topic#1",
+      "a",
+      "中",
+      "日本語ブランチ",
+    );
     fc.assert(
-      fc.property(arbBranchName, (branch) => {
+      fc.property(fc.oneof(arbBranchName, arbUnicodeBranch), (branch) => {
+        expect(isValidGitBranchName(branch)).toBe(true);
+        expect(isValidGitRefName(branch)).toBe(true);
+        expect(isValidGitRefName(`refs/heads/${branch}`)).toBe(true);
         const out = validateGitBranchName(branch);
         expect(out).toBe(branch);
         expect(validateGitBranchName(out)).toBe(out);
       }),
       pbtParams(),
     );
+
+    // Project metadata accepts Unicode/Chinese defaultBaseBranch for both GitHub and Gitee
+    expect(
+      validateProjectMetadata({
+        ...makeBaseProjectMeta(),
+        github: { repo: "owner/repo", defaultBaseBranch: "主分支/发布" },
+        gitee: { repo: "owner/repo", defaultBaseBranch: "发布/中文默认分支" },
+      }).github?.defaultBaseBranch,
+    ).toBe("主分支/发布");
+
+    // Invariant: any valid branch name (including >512-byte full refs) stays valid once prefixed with refs/heads/ or refs/remotes/<remote>/
+    const longCnBranch = `${"分".repeat(56)}/${"支".repeat(56)}/${"测".repeat(56)}`;
+    expect(Buffer.byteLength(longCnBranch, "utf8")).toBe(506);
+    expect(isValidGitBranchName(longCnBranch)).toBe(true);
+    expect(isValidGitRefName(`refs/heads/${longCnBranch}`)).toBe(true);
+    expect(isValidGitRefName(`refs/remotes/${"r".repeat(64)}/${longCnBranch}`)).toBe(true);
+    const maxLenBranch = `${"a".repeat(200)}/${"b".repeat(200)}/${"c".repeat(200)}/${"d".repeat(200)}/${"e".repeat(220)}`;
+    expect(Buffer.byteLength(maxLenBranch, "utf8")).toBe(1024);
+    expect(isValidGitBranchName(maxLenBranch)).toBe(true);
+    expect(isValidGitRefName(`refs/remotes/${"r".repeat(64)}/${maxLenBranch}`)).toBe(true);
+    expect(isValidGitBranchName(`${maxLenBranch}x`)).toBe(false);
 
     // Remote names reject leading `-` or unsafe chars with structured messageRef
     fc.assert(

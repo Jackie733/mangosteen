@@ -3,15 +3,18 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireCodeRootLock } from "../../src/core/code_lock.ts";
+import { isValidGitRefName } from "../../src/core/validate.ts";
 import { canonicalRoot } from "../../src/core/fs.ts";
-import { GIT_REF_RE, resolveGitToplevel } from "../../src/core/git/commands.ts";
+import { resolveGitToplevel } from "../../src/core/git/commands.ts";
 import {
   captureWorkingTreeTreeOid,
   computeCommitContentTreeFingerprint,
   computeSelectedFilesContentTreeFingerprint,
   countCommitsBetween,
   fetchRemoteBranch,
+  hasMergeCommitsBetween,
   isAncestorCommit,
+  isBranchContentLanded,
   listCommittedFilesBetween,
   listRecentCommitSubjects,
   observeCommitChanges,
@@ -110,23 +113,28 @@ function makeBareAndClone(branch = "main"): { bare: string; repo: string } {
 }
 
 describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug Fixes)", () => {
-  test("[85c292e13] GIT_REF_RE & commit helpers support lowercase g-z branch names and fail closed on '..' injection", async () => {
-    const arbGzBranch = fc
-      .tuple(
-        fc.constantFrom("main", "master", "staging", "release", "topic", "zebra"),
-        fc.stringMatching(/^[g-z0-9_-]{1,8}$/),
-      )
-      .map(([a, b]) => `${a}/${b}`);
+  test("[85c292e13] isValidGitRefName & commit/merge helpers support lowercase g-z and Unicode/Chinese branch names and fail closed on '..' / flag injection", async () => {
+    const arbBranch = fc.oneof(
+      fc
+        .tuple(
+          fc.constantFrom("main", "master", "staging", "release", "topic", "zebra"),
+          fc.stringMatching(/^[g-z0-9_-]{1,8}$/),
+        )
+        .map(([a, b]) => `${a}/${b}`),
+      fc.constantFrom("中文分支", "功能/修复-登录", "发布/2026年", "a", "中"),
+    );
 
     await fc.assert(
       fc.asyncProperty(
-        arbGzBranch,
+        arbBranch,
         fc.integer({ min: 0, max: 3 }),
         fc.integer({ min: 0, max: 2 }),
         async (baseBranch, normalCommits, wipCommits) => {
-          expect(GIT_REF_RE.test(baseBranch)).toBe(true);
+          expect(isValidGitRefName(baseBranch)).toBe(true);
+          expect(isValidGitRefName(`refs/heads/${baseBranch}`)).toBe(true);
           const repo = temps.makeTempGitRepo({ branch: baseBranch });
-          git(repo, "checkout", "-b", "work");
+          const workBranch = "功能/开发分支";
+          git(repo, "checkout", "-b", workBranch);
           const expectedFiles = new Set<string>();
           for (let i = 0; i < normalCommits; i++) {
             const fname = `f${i}.txt`;
@@ -144,16 +152,25 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
           }
 
           expect(await countCommitsBetween(repo, baseBranch, "HEAD")).toBe(normalCommits + wipCommits);
+          expect(await countCommitsBetween(repo, `refs/heads/${baseBranch}`, `refs/heads/${workBranch}`)).toBe(
+            normalCommits + wipCommits,
+          );
           expect((await listCommittedFilesBetween(repo, baseBranch, "HEAD")).sort()).toEqual([...expectedFiles].sort());
+          expect(await hasMergeCommitsBetween(repo, baseBranch, workBranch)).toBe(false);
+          expect(await isBranchContentLanded(repo, baseBranch, workBranch)).toBe(normalCommits + wipCommits === 0);
 
-          // Range injection or invalid ref always fails closed
+          // Range injection or flag injection always fails closed
           expect(await countCommitsBetween(repo, `${baseBranch}..HEAD`, "HEAD")).toBe(0);
+          expect(await countCommitsBetween(repo, "-n", "HEAD")).toBe(0);
           expect(await listCommittedFilesBetween(repo, `${baseBranch}..HEAD`, "HEAD")).toEqual([]);
-          const subjects = await listRecentCommitSubjects(repo, "HEAD", 20);
+          expect(await hasMergeCommitsBetween(repo, `${baseBranch}..HEAD`, "HEAD")).toBe(true);
+          expect(await isBranchContentLanded(repo, "-bad", workBranch)).toBe(false);
+          const subjects = await listRecentCommitSubjects(repo, baseBranch, 20);
+          expect(subjects.length).toBeGreaterThanOrEqual(1);
           expect(subjects.every((s) => !s.startsWith("wip(") && !s.startsWith("Merge "))).toBe(true);
         },
       ),
-      ioPbtParams({ numRuns: 6 }),
+      ioPbtParams({ numRuns: 8 }),
     );
   });
 

@@ -1,8 +1,8 @@
 import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
-import { sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "../validate.ts";
+import { isValidGitRefName, sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "../validate.ts";
 import { listGitWorktrees, readCurrentGitBranch } from "./branches.ts";
-import { GIT_REF_RE, execGit, resolveGitCommitEnv, revParseCommit } from "./commands.ts";
+import { execGit, resolveGitCommitEnv, revParseCommit } from "./commands.ts";
 
 export async function isAncestorCommit(repoDir: string, ancestor: string, descendant: string): Promise<boolean> {
   if (!ancestor || !descendant || ancestor.startsWith("-") || descendant.startsWith("-")) return false;
@@ -16,7 +16,7 @@ export async function isAncestorCommit(repoDir: string, ancestor: string, descen
 
 /** Returns true when merge commits exist in `fromRef..toRef` (e.g. after syncing main into a feature branch). */
 export async function hasMergeCommitsBetween(repoDir: string, fromRef: string, toRef = "HEAD"): Promise<boolean> {
-  if (!fromRef || !toRef || fromRef.includes("..") || toRef.includes("..") || fromRef.startsWith("-") || toRef.startsWith("-") || !GIT_REF_RE.test(fromRef)) {
+  if (!isValidGitRefName(fromRef) || !isValidGitRefName(toRef)) {
     return true;
   }
   try {
@@ -99,14 +99,7 @@ export async function isBranchContentLanded(
   targetRef: string,
   taskRef: string,
 ): Promise<boolean> {
-  if (
-    !targetRef ||
-    !taskRef ||
-    targetRef.startsWith("-") ||
-    taskRef.startsWith("-") ||
-    !GIT_REF_RE.test(targetRef) ||
-    !GIT_REF_RE.test(taskRef)
-  ) {
+  if (!isValidGitRefName(targetRef) || !isValidGitRefName(taskRef)) {
     return false;
   }
   const base = canonicalRoot(repoDir);

@@ -1,6 +1,7 @@
 import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
-import { EXCLUDE_PATHSPECS, GIT_REF_RE, GIT_TIMEOUT_MS, execGit, parsePorcelainZ, resolveGitCommitEnv, resolveGitToplevel } from "./commands.ts";
+import { isValidGitRefName } from "../validate.ts";
+import { EXCLUDE_PATHSPECS, GIT_TIMEOUT_MS, execGit, parsePorcelainZ, resolveGitCommitEnv, resolveGitToplevel } from "./commands.ts";
 import { observeGitSnapshot } from "./snapshot.ts";
 
 /**
@@ -137,7 +138,7 @@ export async function getHeadCommitInfo(root: string): Promise<{
 /** Recent commit subjects on `ref` as delivery-title style samples (WIP checkpoints and merges filtered out). */
 export async function listRecentCommitSubjects(root: string, ref = "HEAD", limit = 20): Promise<string[]> {
   const base = canonicalRoot(root);
-  if (!ref || ref.includes("..") || !GIT_REF_RE.test(ref)) return [];
+  if (!isValidGitRefName(ref)) return [];
   const capped = Number.isFinite(limit) ? Math.min(50, Math.max(1, Math.floor(limit))) : 20;
   try {
     const res = await execGit(base, ["log", `-n${capped}`, "--format=%s", ref]);
@@ -155,7 +156,7 @@ export async function listRecentCommitSubjects(root: string, ref = "HEAD", limit
 /** Counts commits reachable from headRef that are not in baseRef. */
 export async function countCommitsBetween(root: string, baseRef: string, headRef = "HEAD"): Promise<number> {
   const base = canonicalRoot(root);
-  if (!baseRef || baseRef.includes("..") || !GIT_REF_RE.test(baseRef)) return 0;
+  if (!isValidGitRefName(baseRef) || !isValidGitRefName(headRef)) return 0;
   try {
     const res = await execGit(base, ["rev-list", "--count", `${baseRef}..${headRef}`]);
     if (res.code !== 0) return 0;
@@ -169,7 +170,7 @@ export async function countCommitsBetween(root: string, baseRef: string, headRef
 /** Lists non-mangosteen files changed between baseRef and headRef. */
 export async function listCommittedFilesBetween(root: string, baseRef: string, headRef = "HEAD"): Promise<string[]> {
   const base = canonicalRoot(root);
-  if (!baseRef || baseRef.includes("..") || !GIT_REF_RE.test(baseRef)) return [];
+  if (!isValidGitRefName(baseRef) || !isValidGitRefName(headRef)) return [];
   try {
     const res = await execGit(base, [
       "diff",

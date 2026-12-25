@@ -1,4 +1,5 @@
 import { MangosteenError } from "../errors.ts";
+import { LONE_SURROGATE } from "./primitives.ts";
 
 export const GIT_REF_RE = /^[0-9a-f]{7,64}$/i;
 
@@ -8,9 +9,42 @@ export const GITEE_ENTERPRISE_RE = /^[A-Za-z0-9_.-]{1,100}$/;
 
 export const GITEE_ISSUE_IDENT_RE = /^[A-Za-z0-9]{4,16}$/;
 
-export const GIT_BRANCH_RE = /^(?![-.])(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._/-]{1,128}(?<!\.lock)(?<![./])$/;
+/** Characters forbidden anywhere in a Git ref per `git-check-ref-format(1)` (ASCII controls, space, DEL, ~^:?*[\). */
+const GIT_REF_FORBIDDEN_CHAR_RE = /[\x00-\x20\x7f~^:?*[\]\\]/;
+export const MAX_GIT_BRANCH_BYTES = 1024;
+/** Accommodates any valid branch name plus `refs/remotes/<remote>/` prefix (up to 78 bytes). */
+export const MAX_GIT_REF_BYTES = 1280;
 
 export const GIT_REMOTE_RE = /^(?![-.])(?!.*\.\.)(?!.*@\{)[A-Za-z0-9._-]{1,64}(?<!\.lock)(?<!\.)$/;
+
+/**
+ * Validates a Git ref or branch-like identifier strictly according to `git-check-ref-format(1)`
+ * without artificially restricting names to ASCII (so Unicode / Chinese branch names work natively).
+ * Also rejects leading `-` so refs can never be parsed as CLI flags by `git` subcommands.
+ */
+export function isValidGitRefName(ref: string): boolean {
+  if (typeof ref !== "string" || ref.length === 0) return false;
+  if (Buffer.byteLength(ref, "utf8") > MAX_GIT_REF_BYTES) return false;
+  if (LONE_SURROGATE.test(ref)) return false;
+  if (ref === "@") return false;
+  if (ref.startsWith("-") || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".")) return false;
+  if (ref.includes("..") || ref.includes("//") || ref.includes("@{")) return false;
+  if (GIT_REF_FORBIDDEN_CHAR_RE.test(ref)) return false;
+  for (const component of ref.split("/")) {
+    if (component.length === 0 || component.startsWith(".") || component.endsWith(".lock")) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Validates a Git branch name according to `git check-ref-format --branch` (native Unicode supported). */
+export function isValidGitBranchName(branch: string): boolean {
+  if (typeof branch !== "string") return false;
+  if (branch === "HEAD") return false;
+  if (Buffer.byteLength(branch, "utf8") > MAX_GIT_BRANCH_BYTES) return false;
+  return isValidGitRefName(branch);
+}
 
 export function validateGitHubRepoSlug(repo: string): string {
   const trimmed = repo.trim();
@@ -58,7 +92,7 @@ export function validateGiteeIssueIdent(ident: string): string {
 
 export function validateGitBranchName(branch: string): string {
   const trimmed = branch.trim();
-  if (!GIT_BRANCH_RE.test(trimmed) || trimmed.includes("//") || trimmed === "HEAD") {
+  if (!isValidGitBranchName(trimmed)) {
     throw new MangosteenError("invalid_input", `非法的 Git 分支名: ${branch}`, {
       messageKey: "git.errInvalidBranch",
       messageParams: { branch },

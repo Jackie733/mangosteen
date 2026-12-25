@@ -326,4 +326,114 @@ describe("task_worktree multi-branch & attach mode", () => {
     expect(git(wtRemoteClean.path!, ["rev-parse", "HEAD"])).toBe(originRel2Head);
     expect(fs.existsSync(path.join(wtRemoteClean.path!, "remote-only.txt"))).toBe(true);
   });
+
+  test("Unicode/Chinese branch names work end-to-end across spawn, attach, inspect, and merge", async () => {
+    const { repo } = setupMultiBranchRepo();
+    await initProject(repo);
+
+    const cnBaseBranch = "发布/中文主分支";
+    const cnFeatureBranch = "功能/支付重构_2026";
+    git(repo, ["checkout", "-b", cnBaseBranch]);
+    fs.writeFileSync(path.join(repo, "cn-base.txt"), "base-v1\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-m", "feat: 初始化中文基线分支"]);
+    const cnBaseHead = git(repo, ["rev-parse", "HEAD"]);
+
+    git(repo, ["checkout", "-b", cnFeatureBranch]);
+    fs.writeFileSync(path.join(repo, "cn-feat.txt"), "feat-v1\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-m", "feat: 中文特性提交"]);
+    git(repo, ["checkout", "main"]);
+
+    // 1. Spawn mode from Chinese base branch
+    const tSpawn = await createTask(repo, { title: "基于中文分支新建会话" });
+    const wtSpawn = await createTaskWorktree(repo, tSpawn.id, {
+      branchMode: "spawn",
+      branch: cnBaseBranch,
+      branchSource: "local",
+    });
+    expect(wtSpawn.enabled).toBe(true);
+    expect(wtSpawn.baseBranch).toBe(cnBaseBranch);
+    expect(wtSpawn.baseRef).toBe(`refs/heads/${cnBaseBranch}`);
+    expect(git(wtSpawn.path!, ["rev-parse", "HEAD"])).toBe(cnBaseHead);
+
+    fs.writeFileSync(path.join(wtSpawn.path!, "spawn-change.txt"), "hello cn\n");
+    const inspSpawn = await inspectTaskWorktree(repo, tSpawn.id, { fresh: true });
+    expect(readTaskState(repo, tSpawn.id).worktree.baseBranch).toBe(cnBaseBranch);
+    expect(inspSpawn.dirty).toBe(true);
+
+    const { delivery } = await mergeTaskToMain(repo, tSpawn.id, {
+      targetBranch: cnBaseBranch,
+      commitMessage: "feat: 合入中文分支改动",
+    });
+    expect(delivery.targetBranch).toBe(cnBaseBranch);
+    expect(git(repo, ["rev-parse", `refs/heads/${cnBaseBranch}`])).toBe(delivery.commitHash!);
+
+    // 2. Attach mode directly on Chinese feature branch with Chinese upstream baseBranch
+    const tAttach = await createTask(repo, { title: "续写中文特性分支" });
+    const wtAttach = await createTaskWorktree(repo, tAttach.id, {
+      branchMode: "attach",
+      branch: cnFeatureBranch,
+      branchSource: "local",
+      baseBranch: cnBaseBranch,
+    });
+    expect(wtAttach.enabled).toBe(true);
+    expect(wtAttach.branch).toBe(cnFeatureBranch);
+    expect(wtAttach.baseBranch).toBe(cnBaseBranch);
+    expect(git(wtAttach.path!, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe(cnFeatureBranch);
+
+    fs.writeFileSync(path.join(wtAttach.path!, "cn-session.txt"), "session commit\n");
+    git(wtAttach.path!, ["add", "-A"]);
+    git(wtAttach.path!, ["commit", "-m", "feat: 会话内新提交"]);
+
+    const inspAttach = await inspectTaskWorktree(repo, tAttach.id, { fresh: true });
+    expect(inspAttach.aheadCommits).toBe(1);
+    expect(inspAttach.behindCommits).toBe(1);
+  });
+
+  test("long multi-segment Chinese baseline branch crossing 512-byte full-ref boundary creates, persists, inspects, and merges cleanly", async () => {
+    const { repo } = setupMultiBranchRepo();
+    await initProject(repo);
+
+    // 3 segments x 56 CJK chars (168 bytes each) + 2 slashes = 506 bytes;
+    // with `refs/heads/` prefix = 517 bytes (> 512), with `refs/remotes/origin/` = 526 bytes.
+    const seg = "分".repeat(56);
+    const longCnBranch = `${seg}/${seg}/${seg}`;
+    expect(Buffer.byteLength(longCnBranch, "utf8")).toBe(506);
+    expect(Buffer.byteLength(`refs/heads/${longCnBranch}`, "utf8")).toBe(517);
+
+    git(repo, ["checkout", "-b", longCnBranch]);
+    fs.writeFileSync(path.join(repo, "long-cn.txt"), "long cn base\n");
+    git(repo, ["add", "-A"]);
+    git(repo, ["commit", "-m", "feat: 超长中文基线分支"]);
+    const longHead = git(repo, ["rev-parse", "HEAD"]);
+    git(repo, ["checkout", "main"]);
+
+    const task = await createTask(repo, { title: "超长中文基线任务" });
+    const wt = await createTaskWorktree(repo, task.id, {
+      branchMode: "spawn",
+      branch: longCnBranch,
+      branchSource: "local",
+    });
+    expect(wt.enabled).toBe(true);
+    expect(wt.baseBranch).toBe(longCnBranch);
+    expect(wt.baseRef).toBe(`refs/heads/${longCnBranch}`);
+    expect(git(wt.path!, ["rev-parse", "HEAD"])).toBe(longHead);
+
+    // Re-reading persisted task.json and inspecting worktree must both succeed without corrupt_record.
+    const persisted = readTaskState(repo, task.id);
+    expect(persisted.worktree.baseRef).toBe(`refs/heads/${longCnBranch}`);
+    expect(persisted.worktree.baseBranch).toBe(longCnBranch);
+
+    fs.writeFileSync(path.join(wt.path!, "long-cn-edit.txt"), "updated\n");
+    const insp = await inspectTaskWorktree(repo, task.id, { fresh: true });
+    expect(insp.dirty).toBe(true);
+
+    const { delivery } = await mergeTaskToMain(repo, task.id, {
+      targetBranch: longCnBranch,
+      commitMessage: "feat: 合入超长中文分支",
+    });
+    expect(delivery.targetBranch).toBe(longCnBranch);
+    expect(git(repo, ["rev-parse", `refs/heads/${longCnBranch}`])).toBe(delivery.commitHash!);
+  });
 });

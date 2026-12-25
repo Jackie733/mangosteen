@@ -17,7 +17,7 @@ import {
   type WorkspaceKind,
 } from "../types/project.ts";
 import { SCHEMA_VERSION } from "../types/shared.ts";
-import { GIT_BRANCH_RE, GITEE_ENTERPRISE_RE, GITHUB_REPO_RE } from "./git.ts";
+import { GITEE_ENTERPRISE_RE, GITHUB_REPO_RE, isValidGitBranchName } from "./git.ts";
 import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, TOKEN_ID_RE } from "./primitives.ts";
 
 function validateProjectGitHubConfig(raw: unknown): ProjectGitHubConfig | undefined {
@@ -29,7 +29,7 @@ function validateProjectGitHubConfig(raw: unknown): ProjectGitHubConfig | undefi
   }
   if (
     raw.defaultBaseBranch !== undefined &&
-    (typeof raw.defaultBaseBranch !== "string" || !GIT_BRANCH_RE.test(raw.defaultBaseBranch.trim()) || raw.defaultBaseBranch.includes("//"))
+    (typeof raw.defaultBaseBranch !== "string" || !isValidGitBranchName(raw.defaultBaseBranch.trim()))
   ) {
     throw new MangosteenError("corrupt_record", "project.github.defaultBaseBranch 格式不合法");
   }
@@ -48,7 +48,7 @@ function validateProjectGiteeConfig(raw: unknown): ProjectGiteeConfig | undefine
   }
   if (
     raw.defaultBaseBranch !== undefined &&
-    (typeof raw.defaultBaseBranch !== "string" || !GIT_BRANCH_RE.test(raw.defaultBaseBranch.trim()) || raw.defaultBaseBranch.includes("//"))
+    (typeof raw.defaultBaseBranch !== "string" || !isValidGitBranchName(raw.defaultBaseBranch.trim()))
   ) {
     throw new MangosteenError("corrupt_record", "project.gitee.defaultBaseBranch 格式不合法");
   }

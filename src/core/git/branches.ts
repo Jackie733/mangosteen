@@ -113,7 +113,9 @@ export async function pushBranchToRemote(
   if (pinnedCommit && !/^[0-9a-f]{7,64}$/i.test(pinnedCommit)) {
     throw new MangosteenError("invalid_input", `无效的提交哈希: ${pinnedCommit}`);
   }
-  const refspec = pinnedCommit ? `${pinnedCommit}:refs/heads/${safeBranch}` : safeBranch;
+  const refspec = pinnedCommit
+    ? `${pinnedCommit}:refs/heads/${safeBranch}`
+    : `refs/heads/${safeBranch}:refs/heads/${safeBranch}`;
   // Explicit commit OID refspecs cannot use `-u` (no local branch source), so set upstream best-effort afterward.
   const args = pinnedCommit
     ? options.forceWithLease
@@ -156,7 +158,8 @@ export async function fetchRemoteBranch(
     try {
       const remoteUrl = await getGitRemoteUrl(base, safeRemote);
       if (!remoteUrl) return { ok: false, error: "no remote" };
-      const res = await execGit(base, ["fetch", "--", safeRemote, safeBranch], timeoutMs);
+      const refspec = `+refs/heads/${safeBranch}:refs/remotes/${safeRemote}/${safeBranch}`;
+      const res = await execGit(base, ["fetch", "--", safeRemote, refspec], timeoutMs);
       if (res.code !== 0) {
         return { ok: false, error: sanitizeOutput(res.stderr.toString("utf8").trim(), 400).text || "git fetch failed" };
       }
