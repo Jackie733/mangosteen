@@ -18,6 +18,14 @@ on:
         description: "Publish draft GitHub Release (automatic on desktop-v* tags)"
         type: boolean
         default: false
+      macos_runner:
+        description: "macOS runner pool (switch if default pool hits capacity limits)"
+        type: choice
+        default: "macos-15"
+        options:
+          - macos-15
+          - macos-26
+          - macos-15-intel
 
 concurrency:
   group: desktop-release-${{ github.ref }}
@@ -29,6 +37,7 @@ permissions:
 jobs:
   build-windows:
     name: Build Windows (x64 NSIS / MSI)
+    timeout-minutes: 45
     if: github.event_name == 'push' || inputs.platforms == 'both' || inputs.platforms == 'windows'
     runs-on: windows-latest
     steps:
@@ -69,8 +78,11 @@ jobs:
 
   build-macos:
     name: Build macOS (Apple Silicon DMG)
+    timeout-minutes: 45
     if: github.event_name == 'push' || inputs.platforms == 'both' || inputs.platforms == 'macos'
-    runs-on: macos-latest
+    # Pin to macos-15 by default to avoid macos-latest (macos-26) capacity queue timeouts;
+    # overridable via workflow_dispatch macos_runner input if a specific pool is congested.
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -110,6 +122,7 @@ jobs:
 
   publish-release:
     name: Publish Draft GitHub Release
+    timeout-minutes: 15
     needs: [build-windows, build-macos]
     if: |
       always() &&

@@ -21,6 +21,7 @@ permissions:
 jobs:
   build-binaries:
     name: Build ${{ matrix.artifact }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -28,12 +29,17 @@ jobs:
           - os: ubuntu-latest
             artifact: mgs-linux-x64
             bun_target: bun-linux-x64
+            native_smoke: true
           - os: ubuntu-24.04-arm
             artifact: mgs-linux-arm64
             bun_target: bun-linux-arm64
-          - os: macos-latest
+            native_smoke: true
+          # Cross-compile darwin-arm64 on Linux to avoid GitHub-hosted macOS runner queue timeouts.
+          # Bun embeds an ad-hoc Mach-O LC_CODE_SIGNATURE automatically when targeting bun-darwin-arm64.
+          - os: ubuntu-latest
             artifact: mgs-darwin-arm64
             bun_target: bun-darwin-arm64
+            native_smoke: false
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -48,10 +54,40 @@ jobs:
       - name: Compile standalone mgs binary
         run: bun run scripts/build-binary.ts --target ${{ matrix.bun_target }} --outfile dist/${{ matrix.artifact }}
 
-      - name: Smoke test binary
+      - name: Smoke test binary (native)
+        if: matrix.native_smoke == true
         run: |
           chmod +x dist/${{ matrix.artifact }}
           ./dist/${{ matrix.artifact }} --help
+
+      - name: Verify cross-compiled Mach-O binary & code signature
+        if: matrix.native_smoke == false
+        run: |
+          chmod +x dist/${{ matrix.artifact }}
+          FILE_INFO="$(file dist/${{ matrix.artifact }})"
+          echo "${FILE_INFO}"
+          echo "${FILE_INFO}" | grep -q "Mach-O 64-bit arm64 executable"
+          python3 -c '
+          import struct, sys
+          path = sys.argv[1]
+          with open(path, "rb") as f:
+              magic, _, _, _, ncmds, _, _, _ = struct.unpack("<IIIIIIII", f.read(32))
+              assert magic == 0xfeedfacf, f"unexpected Mach-O magic: 0x{magic:x}"
+              for _ in range(ncmds):
+                  pos = f.tell()
+                  cmd, cmdsize = struct.unpack("<II", f.read(8))
+                  if cmd == 0x1d:
+                      dataoff, datasize = struct.unpack("<II", f.read(8))
+                      f.seek(dataoff)
+                      sig_magic, sig_len, sig_cnt = struct.unpack(">III", f.read(12))
+                      assert sig_magic == 0xfade0cc0 and sig_len == datasize and sig_cnt >= 1, (
+                          f"invalid LC_CODE_SIGNATURE: magic=0x{sig_magic:x} len={sig_len} datasize={datasize} cnt={sig_cnt}"
+                      )
+                      print(f"Verified Mach-O LC_CODE_SIGNATURE (size={datasize}, blobs={sig_cnt})")
+                      sys.exit(0)
+                  f.seek(pos + cmdsize)
+          sys.exit("Missing LC_CODE_SIGNATURE in Mach-O binary")
+          ' "dist/${{ matrix.artifact }}"
 
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
@@ -62,6 +98,7 @@ jobs:
 
   publish-release:
     name: Publish Draft Hub Release
+    timeout-minutes: 15
     needs: [build-binaries]
     if: |
       always() &&
