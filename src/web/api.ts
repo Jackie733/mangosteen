@@ -65,6 +65,7 @@ export interface HubProjectSummary {
   openCount: number;
   attentionCount: number;
   runningCount: number;
+  openTasks?: TaskSummary[];
   nodeId?: string;
   nodeName?: string;
   nodeOnline?: boolean;
@@ -103,6 +104,7 @@ export interface HubGeneralWorkspaceSummary {
   openCount: number;
   attentionCount: number;
   runningCount: number;
+  openTasks?: TaskSummary[];
 }
 
 export interface HubStateResponse {

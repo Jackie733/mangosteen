@@ -58,6 +58,31 @@ export function useFeishuSettingsQuery(enabled = true) {
   return useQuery({ queryKey: qk.feishu, enabled, queryFn: () => api.feishuSettings() });
 }
 
+/**
+ * Pre-populates cold per-project open task list caches from `/api/hub/state`
+ * using stale-while-revalidate (`updatedAt: 0`) so the sidebar renders
+ * immediately on page load/refresh without vertical layout shifts while still
+ * silently revalidating against fresh `/api/tasks` responses in the background.
+ * Existing cache entries are never overwritten so fresher client mutations
+ * cannot be rolled back by the short-lived server snapshot TTL.
+ */
+export function seedHubOpenTasksCache(data: HubStateResponse, client: QueryClient = queryClient): void {
+  if (!data.hubMode) return;
+  if (data.generalWorkspace && Array.isArray(data.generalWorkspace.openTasks)) {
+    const key = qk.tasks(GENERAL_WORKSPACE_ID, "open", "");
+    if (client.getQueryData(key) === undefined) {
+      client.setQueryData<{ items: TaskSummary[] }>(key, { items: data.generalWorkspace.openTasks }, { updatedAt: 0 });
+    }
+  }
+  for (const proj of data.projects) {
+    if (proj.nodeOnline === false || !Array.isArray(proj.openTasks)) continue;
+    const key = qk.tasks(proj.id, "open", "");
+    if (client.getQueryData(key) === undefined) {
+      client.setQueryData<{ items: TaskSummary[] }>(key, { items: proj.openTasks }, { updatedAt: 0 });
+    }
+  }
+}
+
 export function useHubStateQuery(enabled = true) {
   return useQuery({
     queryKey: qk.hub,
@@ -65,6 +90,7 @@ export function useHubStateQuery(enabled = true) {
     queryFn: async () => {
       const startedAt = Date.now();
       const data = await api.hubState(false);
+      seedHubOpenTasksCache(data);
       useStreamStore.getState().syncSnapshot({
         runs: data.activeRuns,
         elicitations: data.pendingElicitations,

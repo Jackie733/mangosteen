@@ -1,5 +1,13 @@
+import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, test } from "bun:test";
-import type { AgentRunRecord, GitObservation, PendingElicitationItem } from "../../src/core/types.ts";
+import {
+  GENERAL_WORKSPACE_ID,
+  type AgentRunRecord,
+  type GitObservation,
+  type PendingElicitationItem,
+  type TaskSummary,
+} from "../../src/core/types.ts";
+import type { HubStateResponse } from "../../src/web/api.ts";
 import {
   clampLightboxScale,
   MAX_LIGHTBOX_SCALE,
@@ -8,6 +16,8 @@ import {
   stepLightboxScale,
 } from "../../src/web/components/mangosteen/AttachmentPreview.tsx";
 import { matchesMangosteenQueryScope } from "../../src/web/components/mangosteen/QueryRefreshNotice.tsx";
+import { shouldShowTaskListError } from "../../src/web/components/mangosteen/Sidebar.tsx";
+import { qk, seedHubOpenTasksCache } from "../../src/web/queries.ts";
 import {
   buildElicitationNotification,
   buildRunEndedNotification,
@@ -253,5 +263,128 @@ describe("runUsage summary and formatters", () => {
     expect(formatDurationBrief(125000)).toBe("2m 5s");
     expect(formatCostUsd(0.065, true)).toBe("~$0.07");
     expect(formatCostUsd(0.0042, false)).toBe("$0.0042");
+  });
+});
+
+describe("seedHubOpenTasksCache", () => {
+  const makeTask = (id: string, title: string): TaskSummary => ({
+    id,
+    title,
+    status: "open",
+    mode: "auto",
+    tier: "standard",
+    branch: null,
+    baseBranch: null,
+    branchMode: "main_dir",
+    worktreePath: null,
+    hasPlan: false,
+    messageCount: 1,
+    queuedCount: 0,
+    checksAllPassed: null,
+    reviewVerdict: null,
+    hasDelivery: false,
+    attentionReason: null,
+    diffStats: { filesChanged: 0, additions: 0, deletions: 0 },
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    derivedStatus: "idle",
+    isRunning: false,
+    waitingElicitationCount: 0,
+  });
+
+  test("seeds cold open-task caches without overwriting fresher entries or unsupported/offline nodes", () => {
+    const client = new QueryClient();
+    const freshTask = makeTask("task-fresh", "最新任务");
+    const staleTask = makeTask("task-stale", "旧快照任务");
+    const seededGeneral = makeTask("task-gen-1", "通用会话");
+    const seededProject = makeTask("task-p1-1", "项目任务");
+
+    client.setQueryData(qk.tasks("proj-existing", "open", ""), { items: [freshTask] });
+
+    const hubState: HubStateResponse = {
+      hubMode: true,
+      activeProjectId: "proj-1",
+      generalWorkspace: {
+        id: GENERAL_WORKSPACE_ID,
+        kind: "general",
+        name: "通用会话",
+        openCount: 1,
+        attentionCount: 0,
+        runningCount: 0,
+        openTasks: [seededGeneral],
+      },
+      projects: [
+        {
+          id: "proj-1",
+          name: "Project 1",
+          root: "/tmp/p1",
+          initialized: true,
+          isGitRepo: true,
+          openCount: 1,
+          attentionCount: 0,
+          runningCount: 0,
+          openTasks: [seededProject],
+          nodeOnline: true,
+        },
+        {
+          id: "proj-existing",
+          name: "Existing",
+          root: "/tmp/p2",
+          initialized: true,
+          isGitRepo: true,
+          openCount: 1,
+          attentionCount: 0,
+          runningCount: 0,
+          openTasks: [staleTask],
+          nodeOnline: true,
+        },
+        {
+          id: "remote::legacy",
+          name: "Legacy Remote",
+          root: "/tmp/p3",
+          initialized: true,
+          isGitRepo: true,
+          openCount: 2,
+          attentionCount: 0,
+          runningCount: 0,
+          nodeOnline: true,
+        },
+        {
+          id: "remote::offline",
+          name: "Offline Remote",
+          root: "/tmp/p4",
+          initialized: true,
+          isGitRepo: true,
+          openCount: 0,
+          attentionCount: 0,
+          runningCount: 0,
+          openTasks: [staleTask],
+          nodeOnline: false,
+        },
+      ],
+      harnesses: [],
+      outputLanguage: "zh-CN",
+      activeRuns: [],
+      pendingElicitations: [],
+      cooldownCount: 0,
+    };
+
+    seedHubOpenTasksCache(hubState, client);
+
+    expect(client.getQueryData(qk.tasks(GENERAL_WORKSPACE_ID, "open", ""))).toEqual({ items: [seededGeneral] });
+    expect(client.getQueryState(qk.tasks(GENERAL_WORKSPACE_ID, "open", ""))?.dataUpdatedAt).toBe(0);
+    expect(client.getQueryData(qk.tasks("proj-1", "open", ""))).toEqual({ items: [seededProject] });
+    expect(client.getQueryState(qk.tasks("proj-1", "open", ""))?.dataUpdatedAt).toBe(0);
+    expect(client.getQueryData(qk.tasks("proj-existing", "open", ""))).toEqual({ items: [freshTask] });
+    expect(client.getQueryState(qk.tasks("proj-existing", "open", ""))?.dataUpdatedAt).toBeGreaterThan(0);
+    expect(client.getQueryData(qk.tasks("remote::legacy", "open", ""))).toBeUndefined();
+    expect(client.getQueryData(qk.tasks("remote::offline", "open", ""))).toBeUndefined();
+  });
+
+  test("shouldShowTaskListError surfaces refresh failures even when cold cache was pre-seeded (dataUpdatedAt === 0)", () => {
+    expect(shouldShowTaskListError({ isError: true, hasData: false, dataUpdatedAt: 0 })).toBe(true);
+    expect(shouldShowTaskListError({ isError: true, hasData: true, dataUpdatedAt: 0 })).toBe(true);
+    expect(shouldShowTaskListError({ isError: true, hasData: true, dataUpdatedAt: 1_700_000_000_000 })).toBe(false);
+    expect(shouldShowTaskListError({ isError: false, hasData: true, dataUpdatedAt: 0 })).toBe(false);
   });
 });

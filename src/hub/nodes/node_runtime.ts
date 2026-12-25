@@ -204,11 +204,16 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       runCountByRoot.set(run.root, (runCountByRoot.get(run.root) ?? 0) + 1);
     }
     const projects = cfg.projects.map((entry) => {
-      let snap = { initialized: false, openCount: 0, attentionCount: 0, runningCount: 0 };
+      let snap: ReturnType<typeof buildLocalProjectSnapshot> = {
+        initialized: false,
+        openCount: 0,
+        attentionCount: 0,
+        runningCount: 0,
+      };
       try {
         snap = buildLocalProjectSnapshot(entry.root, executor);
       } catch {
-        // Keep zeroed summary for inaccessible project directory.
+        // Keep zeroed summary without `openTasks` for inaccessible project directory.
       }
       return {
         id: entry.id,
@@ -220,6 +225,7 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
         openCount: snap.openCount,
         attentionCount: snap.attentionCount,
         runningCount: runCountByRoot.get(entry.root) ?? 0,
+        ...(snap.openTasks !== undefined ? { openTasks: snap.openTasks } : {}),
       };
     });
 
