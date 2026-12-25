@@ -7,7 +7,6 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
-  HelpCircle,
   Lock,
   Sparkles,
 } from "lucide-react";
@@ -23,21 +22,21 @@ import {
 import type {
   ElicitationField,
   ElicitationResponsePayload,
+  ElicitationSource,
   PendingElicitationItem,
 } from "../../../core/types.ts";
 import { api } from "../../api.ts";
+import { resolveElicitationInstructions, splitOptionLabel } from "../../lib/elicitationDisplay.ts";
 import { cn } from "../../lib/utils.ts";
 import { pruneResolvedElicitationFromCache, qk, queryClient } from "../../queries.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Checkbox } from "../ui/checkbox.tsx";
 import { Input } from "../ui/input.tsx";
-import { Kbd } from "../ui/kbd.tsx";
 import { Label } from "../ui/label.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
-import { Tabs, TabsList, TabsPanel, TabsTab } from "../ui/tabs.tsx";
+import { Tabs, TabsPanel, TabsPrimitive } from "../ui/tabs.tsx";
 
 export const FOCUS_ELICITATION_EVENT = "mgs:focus-elicitation";
 
@@ -215,11 +214,15 @@ export interface ElicitationPagerProps {
   onNext: () => void;
 }
 
+export type ElicitationCardVariant = "embedded" | "standalone";
+
 interface QuestionCardCoreProps {
   cardId: string;
   toolCallId?: string;
   mode: "form" | "url";
+  source?: ElicitationSource;
   isAsync?: boolean;
+  variant?: ElicitationCardVariant;
   message: string;
   url?: string;
   serverName?: string;
@@ -235,7 +238,9 @@ function QuestionCardCore({
   cardId,
   toolCallId,
   mode,
+  source,
   isAsync = false,
+  variant = "standalone",
   message,
   url,
   serverName,
@@ -456,7 +461,11 @@ function QuestionCardCore({
       return;
     }
 
-    if (isMultiQuestion && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+    if (
+      isMultiQuestion &&
+      (e.key === "ArrowLeft" || e.key === "ArrowRight") &&
+      !target?.closest('[role="tablist"]')
+    ) {
       e.preventDefault();
       e.stopPropagation();
       cancelAutoAdvance();
@@ -507,9 +516,6 @@ function QuestionCardCore({
     const customInputId = `${idPrefix}-${field.key}-custom`;
     const allowCustomReplace = fieldAllowsCustomReplacement(field);
     const fieldError = validation.fieldErrors?.[field.key];
-    const showFieldTitle =
-      isMultiQuestion ||
-      field.title.trim().toLowerCase() !== message.trim().toLowerCase();
     const multiCountHint =
       field.minItems !== undefined && field.maxItems !== undefined
         ? `选 ${field.minItems}～${field.maxItems} 项`
@@ -533,29 +539,27 @@ function QuestionCardCore({
       <div
         key={field.key}
         data-testid={`elicitation-field-${field.key}`}
-        className="flex min-w-0 flex-col gap-2"
+        className="flex min-w-0 flex-col gap-2.5"
       >
-        {showFieldTitle && (
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <Label
-              htmlFor={field.options?.length ? undefined : inputId}
-              className="break-words text-sm font-medium leading-snug text-foreground"
-            >
-              <span>{field.title}</span>
-              {field.required && (
-                <span className="ms-1 text-destructive-foreground" aria-hidden="true">
-                  *
-                </span>
-              )}
-            </Label>
-            {field.kind === "multi_select" && (
-              <span className="shrink-0 text-xs text-muted-foreground">
-                {multiCountHint}
-                {selectedMultiCount > 0 ? ` · 已选 ${selectedMultiCount} 项` : ""}
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <Label
+            htmlFor={field.options?.length ? undefined : inputId}
+            className="break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground"
+          >
+            <span>{field.title}</span>
+            {field.required && (
+              <span className="ms-1 text-destructive-foreground" aria-hidden="true">
+                *
               </span>
             )}
-          </div>
-        )}
+          </Label>
+          {field.kind === "multi_select" && (
+            <span className="shrink-0 text-xs text-muted-foreground">
+              {multiCountHint}
+              {selectedMultiCount > 0 ? ` · 已选 ${selectedMultiCount} 项` : ""}
+            </span>
+          )}
+        </div>
 
         {field.description && (
           <p className="break-words text-xs leading-relaxed text-muted-foreground">
@@ -564,9 +568,14 @@ function QuestionCardCore({
         )}
 
         {field.kind === "single_select" && field.options && field.options.length > 0 && (
-          <div role="radiogroup" aria-label={field.title} className="flex flex-col gap-1.5">
+          <div
+            role="radiogroup"
+            aria-label={field.title}
+            className="flex flex-col divide-y divide-border/60 border-y border-border/60"
+          >
             {field.options.map((opt, optIdx) => {
               const selected = !(allowCustomReplace && draft.customText.trim()) && draft.value === opt.value;
+              const display = splitOptionLabel(opt.label, opt.description);
               return (
                 <button
                   key={opt.value}
@@ -584,42 +593,53 @@ function QuestionCardCore({
                     )
                   }
                   className={cn(
-                    "group flex w-full cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+                    "group flex w-full cursor-pointer items-start gap-3 px-1.5 py-2.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50",
                     selected
-                      ? "border-brand bg-brand-soft/60 text-foreground"
-                      : "border-border bg-background text-foreground hover:border-foreground/20 hover:bg-accent/50",
+                      ? "bg-brand-soft/45"
+                      : "hover:bg-muted/45",
                   )}
                 >
                   <span
                     aria-hidden="true"
                     className={cn(
-                      "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border transition-colors",
+                      "mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border-[1.5px] transition-colors",
                       selected
-                        ? "border-brand bg-brand text-primary-foreground"
-                        : "border-input bg-background group-hover:border-foreground/40",
+                        ? "border-brand bg-brand text-brand-foreground"
+                        : "border-muted-foreground/45 bg-transparent group-hover:border-foreground/60",
                     )}
                   >
                     {selected && <span className="size-1.5 rounded-full bg-current" />}
                   </span>
-                  {optIdx < 9 && (
-                    <Kbd className="mt-0.5 hidden shrink-0 sm:inline-flex" aria-hidden="true">
-                      {optIdx + 1}
-                    </Kbd>
-                  )}
                   <span className="min-w-0 flex-1">
-                    <span className="block whitespace-normal break-words text-xs font-medium leading-relaxed text-foreground">
-                      {opt.label}
+                    <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span
+                        className={cn(
+                          "whitespace-normal break-words text-[13px] leading-snug",
+                          selected ? "font-semibold text-brand" : "font-medium text-foreground",
+                        )}
+                      >
+                        {display.title}
+                      </span>
+                      {opt.recommended && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-brand">
+                          <Sparkles aria-hidden="true" className="size-2.5" />
+                          <span>推荐</span>
+                        </span>
+                      )}
                     </span>
-                    {opt.description && (
-                      <span className="mt-0.5 block whitespace-normal break-words text-xs leading-relaxed text-muted-foreground">
-                        {opt.description}
+                    {display.description && (
+                      <span className="mt-1 block whitespace-normal break-words text-xs leading-relaxed text-muted-foreground">
+                        {display.description}
                       </span>
                     )}
                   </span>
-                  {opt.recommended && (
-                    <Badge variant="brand" size="sm" className="mt-0.5 shrink-0">
-                      推荐
-                    </Badge>
+                  {optIdx < 9 && (
+                    <span
+                      aria-hidden="true"
+                      className="mt-0.5 hidden shrink-0 px-1 font-mono text-[11px] text-muted-foreground/55 sm:inline"
+                    >
+                      {optIdx + 1}
+                    </span>
                   )}
                 </button>
               );
@@ -628,27 +648,32 @@ function QuestionCardCore({
         )}
 
         {field.kind === "multi_select" && field.options && field.options.length > 0 && (
-          <div role="group" aria-label={field.title} className="flex flex-col gap-1.5">
+          <div
+            role="group"
+            aria-label={field.title}
+            className="flex flex-col divide-y divide-border/60 border-y border-border/60"
+          >
             {field.options.map((opt, optIdx) => {
               const arr = Array.isArray(draft.value) ? draft.value : [];
               const checked = arr.includes(opt.value);
+              const display = splitOptionLabel(opt.label, opt.description);
               return (
                 <label
                   key={opt.value}
                   data-testid={`elicitation-option-${field.key}-${optIdx}`}
                   data-option-value={opt.value}
                   className={cn(
-                    "flex w-full cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors",
+                    "group flex w-full cursor-pointer items-start gap-3 px-1.5 py-2.5 text-left transition-colors",
                     checked
-                      ? "border-brand bg-brand-soft/60 text-foreground"
-                      : "border-border bg-background text-foreground hover:border-foreground/20 hover:bg-accent/50",
+                      ? "bg-brand-soft/45"
+                      : "hover:bg-muted/45",
                     busyAction !== null && "pointer-events-none opacity-50",
                   )}
                 >
                   <Checkbox
                     checked={checked}
                     disabled={busyAction !== null}
-                    className="mt-0.5"
+                    className="mt-0.5 border-muted-foreground/45 [&_[data-slot=checkbox-indicator]]:data-checked:bg-brand [&_[data-slot=checkbox-indicator]]:text-brand-foreground"
                     onCheckedChange={(nextChecked) => {
                       updateField(field, (prev) => {
                         const prevArr = Array.isArray(prev.value) ? prev.value : [];
@@ -661,25 +686,36 @@ function QuestionCardCore({
                       });
                     }}
                   />
-                  {optIdx < 9 && (
-                    <Kbd className="mt-0.5 hidden shrink-0 sm:inline-flex" aria-hidden="true">
-                      {optIdx + 1}
-                    </Kbd>
-                  )}
                   <span className="min-w-0 flex-1">
-                    <span className="block whitespace-normal break-words text-xs font-medium leading-relaxed text-foreground">
-                      {opt.label}
+                    <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <span
+                        className={cn(
+                          "whitespace-normal break-words text-[13px] leading-snug",
+                          checked ? "font-semibold text-brand" : "font-medium text-foreground",
+                        )}
+                      >
+                        {display.title}
+                      </span>
+                      {opt.recommended && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-brand">
+                          <Sparkles aria-hidden="true" className="size-2.5" />
+                          <span>推荐</span>
+                        </span>
+                      )}
                     </span>
-                    {opt.description && (
-                      <span className="mt-0.5 block whitespace-normal break-words text-xs leading-relaxed text-muted-foreground">
-                        {opt.description}
+                    {display.description && (
+                      <span className="mt-1 block whitespace-normal break-words text-xs leading-relaxed text-muted-foreground">
+                        {display.description}
                       </span>
                     )}
                   </span>
-                  {opt.recommended && (
-                    <Badge variant="brand" size="sm" className="mt-0.5 shrink-0">
-                      推荐
-                    </Badge>
+                  {optIdx < 9 && (
+                    <span
+                      aria-hidden="true"
+                      className="mt-0.5 hidden shrink-0 px-1 font-mono text-[11px] text-muted-foreground/55 sm:inline"
+                    >
+                      {optIdx + 1}
+                    </span>
                   )}
                 </label>
               );
@@ -694,15 +730,15 @@ function QuestionCardCore({
         )}
 
         {(field.kind === "single_select" || field.kind === "multi_select") && field.customFieldKey && (
-          <div className="flex items-center gap-2 pt-0.5">
-            <Input
+          <div className="flex items-center gap-2">
+            <input
               id={customInputId}
-              size="sm"
               type={field.secret && !revealedSecretKeys.has(field.key) ? "password" : "text"}
               value={draft.customText}
               disabled={busyAction !== null}
               data-testid={`elicitation-custom-${field.key}`}
               placeholder={field.customPlaceholder || "其他（输入自定义回答）…"}
+              className="h-8 w-full border-0 border-b border-border/75 bg-transparent px-1 text-xs text-foreground placeholder:text-muted-foreground/65 transition-colors outline-none focus:border-brand disabled:opacity-50"
               onChange={(e) => {
                 const nextCustom = e.target.value;
                 updateField(field, (prev) => ({
@@ -732,7 +768,11 @@ function QuestionCardCore({
         )}
 
         {field.kind === "boolean" && (
-          <div role="radiogroup" aria-label={field.title} className="grid grid-cols-2 gap-2">
+          <div
+            role="radiogroup"
+            aria-label={field.title}
+            className="grid grid-cols-2 divide-x divide-border/60 border-y border-border/60"
+          >
             {(
               [
                 [true, "是", 1],
@@ -757,16 +797,32 @@ function QuestionCardCore({
                     )
                   }
                   className={cn(
-                    "flex cursor-pointer items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+                    "group flex cursor-pointer items-center justify-between gap-2 px-3 py-2.5 text-left text-[13px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset disabled:pointer-events-none disabled:opacity-50",
                     selected
-                      ? "border-brand bg-brand-soft/60 text-foreground"
-                      : "border-border bg-background text-foreground hover:bg-accent/50",
+                      ? "bg-brand-soft/45 font-semibold text-brand"
+                      : "font-medium text-foreground hover:bg-muted/45",
                   )}
                 >
-                  <Kbd className="hidden sm:inline-flex" aria-hidden="true">
+                  <span className="flex items-center gap-2.5">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "flex size-4 shrink-0 items-center justify-center rounded-full border-[1.5px] transition-colors",
+                        selected
+                          ? "border-brand bg-brand text-brand-foreground"
+                          : "border-muted-foreground/45 bg-transparent group-hover:border-foreground/60",
+                      )}
+                    >
+                      {selected && <span className="size-1.5 rounded-full bg-current" />}
+                    </span>
+                    <span>{label}</span>
+                  </span>
+                  <span
+                    aria-hidden="true"
+                    className="hidden font-mono text-[11px] text-muted-foreground/55 sm:inline"
+                  >
                     {num}
-                  </Kbd>
-                  <span>{label}</span>
+                  </span>
                 </button>
               );
             })}
@@ -885,20 +941,273 @@ function QuestionCardCore({
   };
 
   const trimmedMessage = message.trim();
-  const headerTitle =
+  const eyebrowTag =
     mode === "url"
       ? serverName
-        ? `${serverName} 需要网页授权`
-        : "需要网页授权"
-      : isEmptyConfirmation
-        ? serverName
-          ? `${serverName} 需要你确认`
-          : "需要你确认"
-        : isMultiQuestion
-          ? serverName
-            ? `${serverName} · 等待你确认`
-            : "等待你确认"
-          : trimmedMessage || fields[0]?.title || "等待你确认";
+        ? `${serverName} · 网页授权`
+        : "网页授权"
+      : isAsync
+        ? "待回复"
+        : serverName
+          ? `${serverName} · 需要确认`
+          : "需要确认";
+  const instructions =
+    mode === "form" && !isEmptyConfirmation
+      ? resolveElicitationInstructions({
+          message: trimmedMessage,
+          source,
+          isAsync,
+          fields,
+        })
+      : null;
+  const collapsedSummary =
+    mode === "url"
+      ? urlHost || trimmedMessage || "等待完成授权"
+      : isMultiQuestion
+        ? `已答 ${answeredCount}/${fields.length}`
+        : fields[0]?.title || instructions || "点击展开回答";
+  const progressPct =
+    mode === "form" && fields.length > 0
+      ? isMultiQuestion
+        ? Math.max(12, Math.round((answeredCount / fields.length) * 100))
+        : answeredCount > 0
+          ? 100
+          : 12
+      : 100;
+
+  const renderHeaderControls = () => (
+    <div className="flex shrink-0 items-center gap-1">
+      {pager && pager.total > 1 && (
+        <div className="me-0.5 flex items-center gap-0.5 text-muted-foreground">
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            disabled={pager.index <= 0}
+            aria-label="上一条提问"
+            onClick={pager.onPrev}
+          >
+            <ChevronLeft aria-hidden="true" className="size-3" />
+          </Button>
+          <span className="px-0.5 text-[11px] tabular-nums">
+            {pager.index + 1}/{pager.total}
+          </span>
+          <Button
+            type="button"
+            size="icon-xs"
+            variant="ghost"
+            disabled={pager.index >= pager.total - 1}
+            aria-label="下一条提问"
+            onClick={pager.onNext}
+          >
+            <ChevronRight aria-hidden="true" className="size-3" />
+          </Button>
+        </div>
+      )}
+
+      <Button
+        type="button"
+        size="icon-xs"
+        variant="ghost"
+        data-testid="elicitation-collapse-btn"
+        title={collapsed ? "展开问题" : "折叠问题"}
+        aria-label={collapsed ? "展开问题" : "折叠问题"}
+        aria-expanded={!collapsed}
+        onClick={() => setCollapsedAndCache((c) => !c)}
+      >
+        <ChevronDown
+          aria-hidden="true"
+          className={cn("size-3.5 transition-transform duration-150", !collapsed && "rotate-180")}
+        />
+      </Button>
+    </div>
+  );
+
+  const renderExpandedInner = () => (
+    <>
+      {/* Editorial Eyebrow Row */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
+          <span className="shrink-0 font-semibold text-brand">{eyebrowTag}</span>
+          {isMultiQuestion && (
+            <>
+              <span aria-hidden="true" className="text-muted-foreground/50">
+                ·
+              </span>
+              <TabsPrimitive.List
+                aria-label="问题列表"
+                data-testid="elicitation-tabs-list"
+                className="flex min-w-0 flex-wrap items-center gap-1"
+              >
+                {fields.map((field, idx) => {
+                  const answered = isFieldAnswered(field, drafts[field.key]);
+                  const tabLabel = field.header?.trim() || `问题 ${idx + 1}`;
+                  return (
+                    <TabsPrimitive.Tab
+                      key={field.key}
+                      value={field.key}
+                      data-testid={`elicitation-tab-${idx}`}
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] text-muted-foreground transition-colors outline-none hover:bg-muted/60 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring data-active:bg-muted data-active:font-semibold data-active:text-foreground"
+                    >
+                      {answered ? (
+                        <Check aria-hidden="true" className="size-3 shrink-0 text-success-foreground" />
+                      ) : (
+                        <span className="font-mono text-[10.5px] opacity-65">{idx + 1}</span>
+                      )}
+                      <span className="max-w-[140px] truncate">{tabLabel}</span>
+                    </TabsPrimitive.Tab>
+                  );
+                })}
+              </TabsPrimitive.List>
+            </>
+          )}
+        </div>
+        {renderHeaderControls()}
+      </div>
+
+      {/* Body */}
+      {mode === "url" ? (
+        <div className="flex flex-col gap-2.5">
+          <p className="break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
+            {message}
+          </p>
+          {urlHost && (
+            <div className="flex items-center justify-between gap-3 border-y border-border/60 py-2.5">
+              <div className="min-w-0">
+                <div className="text-[11px] text-muted-foreground">即将访问目标站点</div>
+                <div className="truncate font-mono text-xs font-medium text-foreground">{urlHost}</div>
+              </div>
+              {safeUrl && (
+                <a
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="elicitation-url-link"
+                  className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-muted px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  <span>打开授权页面</span>
+                  <ExternalLink aria-hidden="true" className="size-3" />
+                </a>
+              )}
+            </div>
+          )}
+        </div>
+      ) : isEmptyConfirmation ? (
+        <div data-testid="elicitation-empty-confirmation" className="flex flex-col gap-1.5">
+          <p
+            data-testid="elicitation-instructions"
+            className="whitespace-pre-wrap break-words text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground"
+          >
+            {trimmedMessage || "请确认是否继续"}
+          </p>
+        </div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {instructions && (
+            <p
+              data-testid="elicitation-instructions"
+              className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted-foreground"
+            >
+              {instructions}
+            </p>
+          )}
+          <ScrollArea className="h-auto" overscrollContain viewportProps={{ className: "max-h-[280px] pe-1" }}>
+            {isMultiQuestion ? (
+              fields.map((field) => (
+                <TabsPanel key={field.key} value={field.key}>
+                  {renderFieldBody(field)}
+                </TabsPanel>
+              ))
+            ) : activeField ? (
+              renderFieldBody(activeField)
+            ) : null}
+          </ScrollArea>
+        </div>
+      )}
+
+      {/* Footer */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <div className="flex items-center gap-1">
+          {isMultiQuestion && (
+            <>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={resolvedActiveIndex <= 0 || busyAction !== null}
+                data-testid="elicitation-prev-question-btn"
+                onClick={() => {
+                  cancelAutoAdvance();
+                  setActiveKeyAndCache(fields[Math.max(0, resolvedActiveIndex - 1)]!.key);
+                }}
+              >
+                <ChevronLeft aria-hidden="true" className="size-3" />
+                <span>上一题</span>
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={resolvedActiveIndex >= fields.length - 1 || busyAction !== null}
+                data-testid="elicitation-next-question-btn"
+                onClick={() => {
+                  cancelAutoAdvance();
+                  setActiveKeyAndCache(fields[Math.min(fields.length - 1, resolvedActiveIndex + 1)]!.key);
+                }}
+              >
+                <span>下一题</span>
+                <ChevronRight aria-hidden="true" className="size-3" />
+              </Button>
+            </>
+          )}
+          {invalidFieldCount > 0 && mode === "form" && (
+            <span className="ms-1 text-[11px] text-muted-foreground">
+              还有 {invalidFieldCount} 项待完善
+            </span>
+          )}
+        </div>
+
+        <div className="ms-auto flex flex-wrap items-center gap-1.5">
+          {showAcceptRecommended && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="font-medium text-brand hover:bg-brand-soft/60 hover:text-brand"
+              data-testid="elicitation-accept-recommended-btn"
+              disabled={busyAction !== null}
+              loading={busyAction === "recommended"}
+              onClick={() => void handleSubmit("recommended")}
+            >
+              <Sparkles aria-hidden="true" className="size-3" />
+              <span>全部按推荐</span>
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            data-testid="elicitation-skip-btn"
+            disabled={busyAction !== null}
+            loading={busyAction === "decline"}
+            onClick={() => void handleSubmit("decline")}
+          >
+            {skipLabel}
+          </Button>
+          <Button
+            type="button"
+            size="xs"
+            data-testid="elicitation-submit-btn"
+            disabled={busyAction !== null || !canSubmit}
+            loading={busyAction === "accept"}
+            onClick={() => void handleSubmit("accept")}
+          >
+            {primaryLabel}
+          </Button>
+        </div>
+      </div>
+    </>
+  );
 
   return (
     <div
@@ -908,250 +1217,53 @@ function QuestionCardCore({
       data-testid={`elicitation-card-${cardId}`}
       data-elicitation-mode={mode}
       data-elicitation-async={isAsync ? "true" : undefined}
-      className="min-w-0 overflow-hidden rounded-xl border border-brand/35 bg-card text-xs shadow-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className={cn(
+        "min-w-0 overflow-hidden bg-background text-xs outline-none",
+        variant === "embedded"
+          ? "rounded-t-[11px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+          : "rounded-lg border border-border/75 focus-visible:ring-2 focus-visible:ring-ring",
+      )}
     >
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-brand-soft/35 px-3 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <HelpCircle aria-hidden="true" className="size-4 shrink-0 text-brand" />
-          <span className="min-w-0 truncate text-xs font-semibold text-foreground" title={headerTitle}>
-            {headerTitle}
-          </span>
-          {isMultiQuestion && (
-            <Badge variant="outline" size="sm" className="shrink-0 tabular-nums text-muted-foreground">
-              已答 {answeredCount}/{fields.length}
-            </Badge>
-          )}
-          {isAsync && (
-            <Badge variant="secondary" size="sm" className="shrink-0">
-              待回复
-            </Badge>
-          )}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1">
-          {pager && pager.total > 1 && (
-            <div className="me-1 flex items-center gap-0.5 rounded-md border border-border bg-background/80 px-1 py-0.5">
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost"
-                disabled={pager.index <= 0}
-                aria-label="上一条提问"
-                onClick={pager.onPrev}
-              >
-                <ChevronLeft aria-hidden="true" className="size-3" />
-              </Button>
-              <span className="px-1 text-[11px] tabular-nums text-muted-foreground">
-                {pager.index + 1}/{pager.total}
-              </span>
-              <Button
-                type="button"
-                size="icon-xs"
-                variant="ghost"
-                disabled={pager.index >= pager.total - 1}
-                aria-label="下一条提问"
-                onClick={pager.onNext}
-              >
-                <ChevronRight aria-hidden="true" className="size-3" />
-              </Button>
-            </div>
-          )}
-
-          <Button
-            type="button"
-            size="icon-xs"
-            variant="ghost"
-            data-testid="elicitation-collapse-btn"
-            title={collapsed ? "展开问题" : "折叠问题"}
-            aria-label={collapsed ? "展开问题" : "折叠问题"}
-            aria-expanded={!collapsed}
-            onClick={() => setCollapsedAndCache((c) => !c)}
-          >
-            <ChevronDown
-              aria-hidden="true"
-              className={cn("size-3.5 transition-transform duration-150", !collapsed && "rotate-180")}
-            />
-          </Button>
-        </div>
-      </div>
-
-      {/* Body + Footer */}
-      {!collapsed && (
-        <div className="flex flex-col gap-3 p-3">
-          {mode === "url" ? (
-            <div className="flex flex-col gap-2.5">
-              <p className="break-words text-xs leading-relaxed text-foreground">{message}</p>
-              {urlHost && (
-                <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-muted-foreground">即将访问目标站点</div>
-                    <div className="truncate font-mono text-xs font-medium text-foreground">{urlHost}</div>
-                  </div>
-                  {safeUrl && (
-                    <a
-                      href={safeUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      data-testid="elicitation-url-link"
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
-                    >
-                      <span>打开授权页面</span>
-                      <ExternalLink aria-hidden="true" className="size-3" />
-                    </a>
-                  )}
-                </div>
-              )}
-            </div>
-          ) : isEmptyConfirmation ? (
-            <div data-testid="elicitation-empty-confirmation" className="flex flex-col gap-1.5">
-              <p
-                data-testid="elicitation-instructions"
-                className="whitespace-pre-wrap break-words text-xs leading-relaxed text-foreground"
-              >
-                {trimmedMessage || "请确认是否继续"}
-              </p>
-            </div>
-          ) : isMultiQuestion ? (
-            <div className="flex flex-col gap-2.5">
-              {trimmedMessage && trimmedMessage !== headerTitle && (
-                <p
-                  data-testid="elicitation-instructions"
-                  className="whitespace-pre-wrap break-words rounded-lg bg-muted/45 px-2.5 py-2 text-xs leading-relaxed text-foreground/90"
-                >
-                  {trimmedMessage}
-                </p>
-              )}
-              <Tabs
-                value={activeField?.key ?? fields[0]!.key}
-                onValueChange={(nextVal) => {
-                  cancelAutoAdvance();
-                  setActiveKeyAndCache(String(nextVal));
-                }}
-                className="gap-2.5"
-              >
-                <TabsList
-                  size="sm"
-                  className="w-full justify-start overflow-x-auto bg-muted/60"
-                  data-testid="elicitation-tabs-list"
-                >
-                  {fields.map((field, idx) => {
-                    const answered = isFieldAnswered(field, drafts[field.key]);
-                    const tabLabel = field.header?.trim() || `问题 ${idx + 1}`;
-                    return (
-                      <TabsTab
-                        key={field.key}
-                        value={field.key}
-                        data-testid={`elicitation-tab-${idx}`}
-                        className="grow-0 gap-1.5 px-2.5 text-xs"
-                      >
-                        {answered ? (
-                          <Check aria-hidden="true" className="size-3 shrink-0 text-success-foreground" />
-                        ) : field.required ? (
-                          <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-brand/70" />
-                        ) : null}
-                        <span className="max-w-[140px] truncate">{tabLabel}</span>
-                      </TabsTab>
-                    );
-                  })}
-                </TabsList>
-
-                <ScrollArea className="h-auto" overscrollContain viewportProps={{ className: "max-h-[260px] pe-1" }}>
-                  {fields.map((field) => (
-                    <TabsPanel key={field.key} value={field.key} className="pt-0.5">
-                      {renderFieldBody(field)}
-                    </TabsPanel>
-                  ))}
-                </ScrollArea>
-              </Tabs>
-            </div>
-          ) : (
-            <ScrollArea className="h-auto" overscrollContain viewportProps={{ className: "max-h-[260px] pe-1" }}>
-              {activeField ? renderFieldBody(activeField) : null}
-            </ScrollArea>
-          )}
-
-          {/* Footer */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2.5">
-            <div className="flex items-center gap-1.5">
-              {isMultiQuestion && (
-                <>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    disabled={resolvedActiveIndex <= 0 || busyAction !== null}
-                    data-testid="elicitation-prev-question-btn"
-                    onClick={() => {
-                      cancelAutoAdvance();
-                      setActiveKeyAndCache(fields[Math.max(0, resolvedActiveIndex - 1)]!.key);
-                    }}
-                  >
-                    <ChevronLeft aria-hidden="true" className="size-3" />
-                    <span>上一题</span>
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    disabled={resolvedActiveIndex >= fields.length - 1 || busyAction !== null}
-                    data-testid="elicitation-next-question-btn"
-                    onClick={() => {
-                      cancelAutoAdvance();
-                      setActiveKeyAndCache(fields[Math.min(fields.length - 1, resolvedActiveIndex + 1)]!.key);
-                    }}
-                  >
-                    <span>下一题</span>
-                    <ChevronRight aria-hidden="true" className="size-3" />
-                  </Button>
-                </>
-              )}
-              {invalidFieldCount > 0 && mode === "form" && (
-                <span className="text-[11px] text-muted-foreground">
-                  还有 {invalidFieldCount} 项待完善
-                </span>
-              )}
-            </div>
-
-            <div className="ms-auto flex flex-wrap items-center gap-1.5">
-              {showAcceptRecommended && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  data-testid="elicitation-accept-recommended-btn"
-                  disabled={busyAction !== null}
-                  loading={busyAction === "recommended"}
-                  onClick={() => void handleSubmit("recommended")}
-                >
-                  <Sparkles aria-hidden="true" className="size-3 text-brand" />
-                  <span>全部按推荐</span>
-                </Button>
-              )}
-              <Button
-                type="button"
-                size="xs"
-                variant="ghost"
-                data-testid="elicitation-skip-btn"
-                disabled={busyAction !== null}
-                loading={busyAction === "decline"}
-                onClick={() => void handleSubmit("decline")}
-              >
-                {skipLabel}
-              </Button>
-              <Button
-                type="button"
-                size="xs"
-                data-testid="elicitation-submit-btn"
-                disabled={busyAction !== null || !canSubmit}
-                loading={busyAction === "accept"}
-                onClick={() => void handleSubmit("accept")}
-              >
-                {primaryLabel}
-              </Button>
-            </div>
+      {collapsed ? (
+        <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="shrink-0 text-xs font-semibold text-brand">{eyebrowTag}</span>
+            <span aria-hidden="true" className="text-muted-foreground/50">
+              ·
+            </span>
+            <span className="min-w-0 truncate text-xs text-muted-foreground" title={collapsedSummary}>
+              {collapsedSummary}
+            </span>
           </div>
+          {renderHeaderControls()}
         </div>
+      ) : (
+        <>
+          {/* Top 2px Editorial Progress Hairline */}
+          <div aria-hidden="true" className="h-[2px] w-full overflow-hidden bg-border/50">
+            <div
+              className="h-full bg-brand transition-[width] duration-200 ease-out"
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+
+          {isMultiQuestion ? (
+            <Tabs
+              value={activeField?.key ?? fields[0]!.key}
+              onValueChange={(nextVal) => {
+                cancelAutoAdvance();
+                setActiveKeyAndCache(String(nextVal));
+              }}
+              className="gap-3 px-4 pt-3 pb-3"
+            >
+              {renderExpandedInner()}
+            </Tabs>
+          ) : (
+            <div className="flex flex-col gap-3 px-4 pt-3 pb-3">
+              {renderExpandedInner()}
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -1161,10 +1273,12 @@ export function ElicitationCard({
   item,
   projectId,
   pager,
+  variant = "standalone",
 }: {
   item: PendingElicitationItem;
   projectId: string | null;
   pager?: ElicitationPagerProps;
+  variant?: ElicitationCardVariant;
 }) {
   const showToast = useUiStore((s) => s.showToast);
 
@@ -1186,7 +1300,9 @@ export function ElicitationCard({
       cardId={item.elicitationId}
       toolCallId={item.toolCallId}
       mode={item.mode === "url" ? "url" : "form"}
-      message={item.message || "需要确认"}
+      source={item.source}
+      variant={variant}
+      message={item.message ?? ""}
       url={item.url}
       serverName={item.serverName}
       fields={item.fields}
@@ -1204,24 +1320,25 @@ export function ElicitationCard({
 export function AsyncQuestionsCard({
   messageId,
   fields,
+  variant = "standalone",
   onSubmitAnswer,
   onDismiss,
 }: {
   messageId: string;
   fields: readonly ElicitationField[];
+  variant?: ElicitationCardVariant;
   onSubmitAnswer: (formattedPrompt: string) => Promise<void>;
   onDismiss: () => void;
 }) {
   const cardId = `async-${messageId}`;
-  const message =
-    fields.length === 1 ? fields[0]!.title : `模型有 ${fields.length} 个问题等待你回复`;
 
   return (
     <QuestionCardCore
       cardId={cardId}
       mode="form"
       isAsync
-      message={message}
+      variant={variant}
+      message=""
       fields={fields}
       primaryLabel="确认并发送"
       skipLabel="暂不回答"

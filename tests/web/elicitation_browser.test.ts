@@ -371,6 +371,31 @@ describe("Mangosteen v7 Browser E2E — Unified Stepped Elicitation & Codex Asyn
         expect(tabsText).toContain("归档位置");
         expect(tabsText).toContain("附加优化");
 
+        // Roving tabindex & keyboard navigation on stepped tabs: ArrowRight moves focus to tab 1, Enter activates question 2.
+        await page.focus('[data-testid="elicitation-tab-0"]');
+        expect(
+          await page.evaluate(() => ({
+            tab0: document.querySelector('[data-testid="elicitation-tab-0"]')?.getAttribute("tabindex"),
+            tab1: document.querySelector('[data-testid="elicitation-tab-1"]')?.getAttribute("tabindex"),
+          })),
+        ).toEqual({ tab0: "0", tab1: "-1" });
+        await page.keyboard.press("ArrowRight");
+        expect(
+          await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        ).toBe("elicitation-tab-1");
+        await page.keyboard.press("Enter");
+        await page.waitForSelector('[data-testid="elicitation-option-q_2-0"]', { visible: true, timeout: 5_000 });
+        expect(
+          await page.$eval('[data-testid="elicitation-tab-1"]', (el: Element) => el.getAttribute("aria-selected")),
+        ).toBe("true");
+        // Navigate back to tab 0 via keyboard so the rest of the stepped scenario continues from question 1.
+        await page.keyboard.press("ArrowLeft");
+        expect(
+          await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+        ).toBe("elicitation-tab-0");
+        await page.keyboard.press("Enter");
+        await page.waitForSelector('[data-testid="elicitation-option-q_1-1"]', { visible: true, timeout: 5_000 });
+
         // Collapse card, expand live steps, then click "去回答" in ExecutionSteps to uncollapse & focus it!
         await page.click('[data-testid="elicitation-collapse-btn"]');
         await page.waitForSelector('[data-testid="elicitation-tabs-list"]', { hidden: true });

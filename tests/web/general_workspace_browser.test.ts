@@ -440,17 +440,26 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await page.waitForSelector('[data-testid="attention-queue-dialog"] [data-testid^="elicitation-card-"]', {
         timeout: 10_000,
       });
+      await page.waitForFunction(
+        () => {
+          const dialog = document.querySelector('[data-testid="attention-queue-dialog"]');
+          const rows = dialog?.querySelectorAll('[data-testid="attention-queue-list"] > div');
+          const option = dialog?.querySelector('[data-option-value="yes"]');
+          return Boolean(dialog && option && rows?.length === 1 && dialog.getAnimations().length === 0);
+        },
+        { timeout: 5_000 },
+      );
       // Select an option first (no silent pre-selection), then click the primary confirm button inside the attention queue's elicitation card.
       await page.click('[data-testid="attention-queue-dialog"] [data-option-value="yes"]');
-      const clickedConfirm = await page.evaluate(() => {
-        const dialog = document.querySelector('[data-testid="attention-queue-dialog"]');
-        const btns = Array.from(dialog?.querySelectorAll("button") ?? []);
-        const target = btns.find((b) => (b.textContent ?? "").includes("确认并继续"));
-        if (!target || target.disabled) return false;
-        target.click();
-        return true;
-      });
-      expect(clickedConfirm).toBe(true);
+      await page.waitForFunction(
+        () => {
+          const dialog = document.querySelector('[data-testid="attention-queue-dialog"]');
+          const btn = dialog?.querySelector('[data-testid="elicitation-submit-btn"]') as HTMLButtonElement | null;
+          return Boolean(btn && !btn.disabled && (btn.textContent ?? "").includes("确认并继续"));
+        },
+        { timeout: 5_000 },
+      );
+      await page.click('[data-testid="attention-queue-dialog"] [data-testid="elicitation-submit-btn"]');
       await page.waitForFunction(
         () => document.querySelector('[data-testid="attention-queue-dialog"] [data-testid^="elicitation-card-"]') === null,
         { timeout: 10_000 },

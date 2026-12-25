@@ -313,40 +313,17 @@ export function ComposerDock({
     }
   };
 
-  return (
-    <ComposerHeader data-testid="composer-dock" className="gap-2">
-      {activeElicitation ? (
-        <ElicitationCard
-          key={activeElicitation.elicitationId}
-          item={activeElicitation}
-          projectId={projectId}
-          pager={
-            pendingElicitations.length > 1
-              ? {
-                  index: resolvedElicitationIdx,
-                  total: pendingElicitations.length,
-                  onPrev: () => {
-                    const prevIdx = Math.max(0, resolvedElicitationIdx - 1);
-                    setActiveElicitationId(pendingElicitations[prevIdx]!.elicitationId);
-                  },
-                  onNext: () => {
-                    const nextIdx = Math.min(pendingElicitations.length - 1, resolvedElicitationIdx + 1);
-                    setActiveElicitationId(pendingElicitations[nextIdx]!.elicitationId);
-                  },
-                }
-              : undefined
-          }
-        />
-      ) : asyncQuestions && onSubmitAsyncQuestions ? (
-        <AsyncQuestionsCard
-          key={asyncQuestions.messageId}
-          messageId={asyncQuestions.messageId}
-          fields={asyncQuestions.fields}
-          onSubmitAnswer={onSubmitAsyncQuestions}
-          onDismiss={() => onDismissAsyncQuestions?.()}
-        />
-      ) : null}
+  const hasQuestionCard = Boolean(activeElicitation || (asyncQuestions && onSubmitAsyncQuestions));
+  const hasSecondaryItems =
+    queuedTurns.length > 0 ||
+    attachments.length > 0 ||
+    mentions.length > 0 ||
+    Boolean(skillName) ||
+    planQuotes.length > 0 ||
+    pasteBlocks.length > 0;
 
+  const secondaryItems = hasSecondaryItems ? (
+    <>
       {queuedTurns.length > 0 && (
         <div
           className="divide-y divide-border overflow-hidden rounded-lg bg-muted"
@@ -480,6 +457,55 @@ export function ComposerDock({
             />
           )}
         </div>
+      )}
+    </>
+  ) : null;
+
+  return (
+    <ComposerHeader
+      data-testid="composer-dock"
+      className={hasQuestionCard ? "gap-0 p-0" : "gap-2"}
+    >
+      {activeElicitation ? (
+        <ElicitationCard
+          key={activeElicitation.elicitationId}
+          item={activeElicitation}
+          projectId={projectId}
+          variant="embedded"
+          pager={
+            pendingElicitations.length > 1
+              ? {
+                  index: resolvedElicitationIdx,
+                  total: pendingElicitations.length,
+                  onPrev: () => {
+                    const prevIdx = Math.max(0, resolvedElicitationIdx - 1);
+                    setActiveElicitationId(pendingElicitations[prevIdx]!.elicitationId);
+                  },
+                  onNext: () => {
+                    const nextIdx = Math.min(pendingElicitations.length - 1, resolvedElicitationIdx + 1);
+                    setActiveElicitationId(pendingElicitations[nextIdx]!.elicitationId);
+                  },
+                }
+              : undefined
+          }
+        />
+      ) : asyncQuestions && onSubmitAsyncQuestions ? (
+        <AsyncQuestionsCard
+          key={asyncQuestions.messageId}
+          messageId={asyncQuestions.messageId}
+          fields={asyncQuestions.fields}
+          variant="embedded"
+          onSubmitAnswer={onSubmitAsyncQuestions}
+          onDismiss={() => onDismissAsyncQuestions?.()}
+        />
+      ) : null}
+
+      {hasQuestionCard && secondaryItems ? (
+        <div className="flex flex-col gap-2 border-t border-border/70 px-3 py-2">
+          {secondaryItems}
+        </div>
+      ) : (
+        secondaryItems
       )}
     </ComposerHeader>
   );
