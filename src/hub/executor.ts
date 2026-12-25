@@ -572,6 +572,10 @@ export class HubExecutor {
     return this.supervisor.evictRuntimeWorkers(runtimeIdentity, reason);
   }
 
+  evictAllWorkers(reason?: string): number {
+    return this.supervisor.evictAllWorkers(reason);
+  }
+
   getWorkerPoolStats() {
     return this.supervisor.getWorkerPoolStats();
   }

@@ -217,6 +217,10 @@ export class RunSupervisor {
     return this.workerPool.evictRuntime(runtimeIdentity, reason);
   }
 
+  evictAllWorkers(reason?: string): number {
+    return this.workerPool.evictAll(reason);
+  }
+
   /**
    * Tier-1 native Codex compaction (`thread/compact/start`) on an existing healthy warm worker,
    * or an ephemeral short-lived `codex app-server --stdio` connection when no warm worker is idle.
@@ -949,6 +953,7 @@ export class RunSupervisor {
           command: spawnSpec.command,
           args: spawnSpec.args,
           env: baseSpawnEnv,
+          ...(input.mcpSignature ? { mcpSignature: input.mcpSignature } : {}),
         });
         workerMode = leasedWorker.workerMode;
         child = leasedWorker.worker.child;
@@ -965,6 +970,7 @@ export class RunSupervisor {
           command: spawnSpec.command,
           args: spawnSpec.args,
           env: baseSpawnEnv,
+          ...(input.mcpSignature ? { mcpSignature: input.mcpSignature } : {}),
         });
         workerMode = leasedWorker.workerMode;
         child = leasedWorker.worker.child;

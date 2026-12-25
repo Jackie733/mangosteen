@@ -46,6 +46,7 @@ export interface WorkerLeaseKeyComponents {
   command: string;
   args: readonly string[];
   envSignature: string;
+  mcpSignature?: string;
 }
 
 export interface AcquireWorkerBaseRequest {
@@ -59,6 +60,7 @@ export interface AcquireWorkerBaseRequest {
   command: string;
   args: readonly string[];
   env: Record<string, string | undefined>;
+  mcpSignature?: string;
 }
 
 export interface AcquireAcpWorkerRequest extends AcquireWorkerBaseRequest {
@@ -212,6 +214,7 @@ export function computeWorkerLeaseKey(components: WorkerLeaseKeyComponents): str
     command: components.command,
     args: [...components.args],
     envSignature: components.envSignature,
+    mcpSignature: components.mcpSignature ?? "",
   };
   return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
@@ -282,6 +285,7 @@ export class ProtocolWorkerPool {
       command: req.command,
       args: req.args,
       envSignature,
+      mcpSignature: req.mcpSignature,
     });
 
     const now = Date.now();
@@ -516,6 +520,20 @@ export class ProtocolWorkerPool {
     let affected = 0;
     for (const entry of Array.from(this.workers.values())) {
       if (entry.root !== baseRoot) continue;
+      affected += 1;
+      if (entry.state === "idle") {
+        this.disposeWorker(entry, 100);
+      } else if (entry.state === "leased") {
+        entry.evictAfterTurn = true;
+        entry.connection.markTainted();
+      }
+    }
+    return affected;
+  }
+
+  evictAll(_reason?: string): number {
+    let affected = 0;
+    for (const entry of Array.from(this.workers.values())) {
       affected += 1;
       if (entry.state === "idle") {
         this.disposeWorker(entry, 100);

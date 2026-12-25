@@ -1036,6 +1036,7 @@ export function createHubApiHandler(context: HubApiContext) {
       if (method === "POST") {
         const body = await readBody<McpServerUpsertInput>(req);
         const created = createGlobalMcpServer(body);
+        executor.evictAllWorkers?.("global_mcp_created");
         broadcastUi({ type: "hub.updated", reason: "mcp.updated", at: Date.now() });
         return jsonResponse(
           {
@@ -1048,6 +1049,7 @@ export function createHubApiHandler(context: HubApiContext) {
       if (method === "PUT") {
         const body = await readBody<McpServerUpsertInput>(req);
         const updated = upsertGlobalMcpServer(body);
+        executor.evictAllWorkers?.("global_mcp_updated");
         broadcastUi({ type: "hub.updated", reason: "mcp.updated", at: Date.now() });
         return jsonResponse({
           ok: true,
@@ -1069,6 +1071,7 @@ export function createHubApiHandler(context: HubApiContext) {
         if (!res.removed) {
           throw new MangosteenError("not_found", `未找到全局 MCP Server: ${serverId}`);
         }
+        executor.evictAllWorkers?.("global_mcp_deleted");
         broadcastUi({ type: "hub.updated", reason: "mcp.updated", at: Date.now() });
         return jsonResponse({
           ok: true,
