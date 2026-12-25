@@ -21,6 +21,7 @@ import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import {
   buildSandboxedShellDoc,
   createSandboxInstanceToken,
+  detectSandboxVendorNeeds,
   extractHtmlDocumentTitle,
   parseSandboxBridgeMessage,
   SANDBOX_DEFAULT_HEIGHT,
@@ -38,6 +39,16 @@ import { Spinner } from "../ui/spinner.tsx";
 import { useWidgetActions } from "./WidgetActionContext.tsx";
 
 const MAX_ACTIVE_SANDBOX_IFRAMES = 4;
+
+let cachedLocalChartJsPromise: Promise<string | null> | null = null;
+function loadLocalVendorChartJs(): Promise<string | null> {
+  if (!cachedLocalChartJsPromise) {
+    cachedLocalChartJsPromise = fetch("/vendor/chart.umd.min.js")
+      .then((res) => (res.ok ? res.text() : null))
+      .catch(() => null);
+  }
+  return cachedLocalChartJsPromise;
+}
 
 type SlotListener = () => void;
 const activeSlotOrder: string[] = [];
@@ -203,19 +214,41 @@ export function HtmlSandboxPreview({
     fullscreen,
   );
 
-  // Reset transient error/draft state whenever source HTML changes or user reloads.
+  const needsChartJs = useMemo(() => !streaming && detectSandboxVendorNeeds(code).needsChartJs, [code, streaming]);
+  // `undefined` = loading Chart.js bundle; `string` = loaded; `null` = unavailable/not needed.
+  const [vendorChartJs, setVendorChartJs] = useState<string | null | undefined>(() => (needsChartJs ? undefined : null));
+
+  useEffect(() => {
+    if (!needsChartJs) {
+      setVendorChartJs(null);
+      return;
+    }
+    let cancelled = false;
+    setVendorChartJs(undefined);
+    void loadLocalVendorChartJs().then((bundle) => {
+      if (!cancelled) setVendorChartJs(bundle ?? null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsChartJs]);
+
+  // Reset transient error/draft state whenever source HTML changes, Chart.js arrives, or user reloads.
   useEffect(() => {
     setRuntimeError(null);
     setSuggestedDraft(null);
-  }, [code, reloadSeq]);
+  }, [code, reloadSeq, vendorChartJs]);
+
+  const vendorChartJsLoading = needsChartJs && vendorChartJs === undefined;
 
   const srcDoc = useMemo(() => {
-    if (streaming) return "";
+    if (streaming || vendorChartJsLoading) return "";
     return buildSandboxedShellDoc(code, {
       token: instanceToken,
       theme: initialThemeRef.current,
+      ...(vendorChartJs ? { vendorChartJs } : {}),
     });
-  }, [code, instanceToken, streaming]);
+  }, [code, instanceToken, streaming, vendorChartJs, vendorChartJsLoading]);
 
   const syncThemeToWindow = useCallback(
     (win: Window | null | undefined) => {
@@ -542,32 +575,41 @@ export function HtmlSandboxPreview({
 
       {viewMode === "preview" ? (
         slotActive ? (
-          <div
-            className={cn(
-              "flex w-full justify-center bg-background/70",
-              viewport === "mobile" && "bg-muted/30 p-3",
-            )}
-          >
-            <iframe
-              key={`${instanceToken}-${reloadSeq}`}
-              ref={iframeRef}
-              title={displayTitle}
-              data-testid="html-sandbox-iframe"
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              loading="lazy"
-              srcDoc={srcDoc}
-              onLoad={(e) => syncThemeToWindow(e.currentTarget.contentWindow)}
-              style={{
-                height: `${clampedHeight}px`,
-                width: viewport === "mobile" ? "390px" : "100%",
-              }}
+          vendorChartJsLoading ? (
+            <div
+              data-testid="html-sandbox-loading"
+              className="flex min-h-[160px] items-center justify-center bg-background/70 px-4 py-6 text-xs text-muted-foreground"
+            >
+              正在加载图表运行时…
+            </div>
+          ) : (
+            <div
               className={cn(
-                "block max-w-full border-0 bg-background transition-[width] duration-150",
-                viewport === "mobile" && "rounded-lg border border-border shadow-sm",
+                "flex w-full justify-center bg-background/70",
+                viewport === "mobile" && "bg-muted/30 p-3",
               )}
-            />
-          </div>
+            >
+              <iframe
+                key={`${instanceToken}-${reloadSeq}`}
+                ref={iframeRef}
+                title={displayTitle}
+                data-testid="html-sandbox-iframe"
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                loading="lazy"
+                srcDoc={srcDoc}
+                onLoad={(e) => syncThemeToWindow(e.currentTarget.contentWindow)}
+                style={{
+                  height: `${clampedHeight}px`,
+                  width: viewport === "mobile" ? "390px" : "100%",
+                }}
+                className={cn(
+                  "block max-w-full border-0 bg-background transition-[width] duration-150",
+                  viewport === "mobile" && "rounded-lg border border-border shadow-sm",
+                )}
+              />
+            </div>
+          )
         ) : (
           <div
             data-testid="html-sandbox-sleeping"
@@ -661,21 +703,27 @@ export function HtmlSandboxPreview({
               viewport === "mobile" && "bg-muted/30 p-4",
             )}
           >
-            <iframe
-              key={`${instanceToken}-fs-${reloadSeq}`}
-              ref={fullscreenIframeRef}
-              title={`${displayTitle} (全屏)`}
-              data-testid="html-sandbox-fullscreen-iframe"
-              sandbox="allow-scripts"
-              referrerPolicy="no-referrer"
-              srcDoc={srcDoc}
-              onLoad={(e) => syncThemeToWindow(e.currentTarget.contentWindow)}
-              style={{ width: viewport === "mobile" ? "390px" : "100%" }}
-              className={cn(
-                "block h-full max-w-full border-0 bg-background",
-                viewport === "mobile" && "rounded-lg border border-border shadow-sm",
-              )}
-            />
+            {vendorChartJsLoading ? (
+              <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+                正在加载图表运行时…
+              </div>
+            ) : (
+              <iframe
+                key={`${instanceToken}-fs-${reloadSeq}`}
+                ref={fullscreenIframeRef}
+                title={`${displayTitle} (全屏)`}
+                data-testid="html-sandbox-fullscreen-iframe"
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                srcDoc={srcDoc}
+                onLoad={(e) => syncThemeToWindow(e.currentTarget.contentWindow)}
+                style={{ width: viewport === "mobile" ? "390px" : "100%" }}
+                className={cn(
+                  "block h-full max-w-full border-0 bg-background",
+                  viewport === "mobile" && "rounded-lg border border-border shadow-sm",
+                )}
+              />
+            )}
           </div>
         </DialogPopup>
       </Dialog>

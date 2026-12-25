@@ -17,7 +17,8 @@ import {
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import { atomicWriteFile, canonicalRoot } from "../../core/fs.ts";
-import type { TaskInteractionMode } from "../../core/types.ts";
+import { detectLanguageFromText } from "../../core/language.ts";
+import type { TaskInteractionMode, TaskMessage } from "../../core/types.ts";
 import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "../context_brief.ts";
 import { buildSteerPromptText } from "../prompt.ts";
 import type { RunSupervisor } from "./run_supervisor.ts";
@@ -30,6 +31,23 @@ import {
   type StartRunOptions,
 } from "./types.ts";
 
+function buildDefaultPlanPrompt(isGeneral: boolean, messages?: readonly TaskMessage[]): string {
+  const recentUserText = (messages ?? [])
+    .filter((m) => m.role === "user" && m.text.trim())
+    .slice(-4)
+    .map((m) => m.text)
+    .join("\n");
+  const useChinese = recentUserText.trim().length > 0 && detectLanguageFromText(recentUserText) === "zh-CN";
+  if (useChinese) {
+    return isGeneral
+      ? "请梳理当前讨论并撰写或更新结构化方案文档（plan.md）。"
+      : "请分析当前需求并撰写或更新技术方案（plan.md）。";
+  }
+  return isGeneral
+    ? "Synthesize the current discussion and write or update a structured plan document (plan.md)."
+    : "Analyze the current request and write or update a structured technical plan (plan.md).";
+}
+
 /**
  * Unified turn dispatcher & peek-then-ack persistent queue drainer.
  * Ensures /check and /compact hold busy reservations, never stall subsequent
@@ -41,6 +59,17 @@ export class TurnDispatcher {
       supervisor: RunSupervisor;
       emit: ExecutorEventEmitter;
       startRun: (opts: StartRunOptions) => Promise<string>;
+      tryNativeCompact?: (
+        base: string,
+        taskId: string,
+        opts: {
+          rawText: string;
+          rest: string;
+          userMessageId: string;
+          runnerOverride?: DispatchTurnInput["runnerOverride"];
+          consumeQueuedTurnId?: string;
+        },
+      ) => Promise<{ handled: boolean; kind?: "compacted" | "dispatched"; runId?: string }>;
     },
   ) {}
 
@@ -107,7 +136,16 @@ export class TurnDispatcher {
     }
   }
 
-  private async executeCompactCommand(base: string, taskId: string, rawText: string, rest: string) {
+  private async executeCompactCommand(
+    base: string,
+    taskId: string,
+    rawText: string,
+    rest: string,
+    opts?: {
+      runnerOverride?: DispatchTurnInput["runnerOverride"];
+      consumeQueuedTurnId?: string;
+    },
+  ): Promise<{ kind: "compacted" | "dispatched"; runId?: string; userMessageId: string }> {
     const msgId = `msg-${randomBytes(5).toString("hex")}`;
     const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
     await appendTaskMessage(base, taskId, {
@@ -117,12 +155,42 @@ export class TurnDispatcher {
       slashCommand: "compact",
       checkpoint,
     });
+
+    // Tier 1 (Codex `thread/compact/start`) & Tier 2 (ACP/AGY native no-arg `/compact`):
+    // keep the active native session and warm worker alive when no focus argument is supplied.
+    if (this.deps.tryNativeCompact) {
+      try {
+        const nativeRes = await this.deps.tryNativeCompact(base, taskId, {
+          rawText,
+          rest,
+          userMessageId: msgId,
+          runnerOverride: opts?.runnerOverride,
+          consumeQueuedTurnId: opts?.consumeQueuedTurnId,
+        });
+        if (nativeRes.handled) {
+          return {
+            kind: nativeRes.kind ?? "compacted",
+            ...(nativeRes.runId ? { runId: nativeRes.runId } : {}),
+            userMessageId: msgId,
+          };
+        }
+      } catch {
+        // Fall through cleanly to Tier 3 deterministic compaction.
+      }
+    }
+
+    // Tier 3: Deterministic fallback compaction (preserves 6KB Hot Brief budget & user focus).
+    await this.runDeterministicCompaction(base, taskId, rest || undefined);
+    return { kind: "compacted", userMessageId: msgId };
+  }
+
+  async runDeterministicCompaction(base: string, taskId: string, focus?: string): Promise<void> {
     const latestState = readTaskState(base, taskId);
     const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
     const compacted = buildDeterministicCompaction({
       projectRoot: base,
       task: latestState,
-      focus: rest || undefined,
+      focus: focus || undefined,
       changedFiles: insp?.changedFiles,
     });
     const updatedTask = await clearTaskProviderSessions(base, taskId, compacted.summary, {
@@ -266,10 +334,16 @@ export class TurnDispatcher {
         return { kind: "checks", checksAllPassed: snapshot.allPassed };
       }
 
-      // 3. Immediate deterministic context compaction: /compact [focus]
+      // 3. Layered context compaction: /compact [focus]
       if (command === "compact") {
-        await this.executeCompactCommand(base, taskId, input.text, rest);
+        const compactRes = await this.executeCompactCommand(base, taskId, input.text, rest, {
+          runnerOverride: input.runnerOverride,
+        });
         this.deps.emit({ type: "task.updated", root: base, taskId });
+        if (compactRes.kind === "dispatched" && compactRes.runId) {
+          runId = compactRes.runId;
+          return { kind: "dispatched", runId };
+        }
         return { kind: "compacted" };
       }
 
@@ -324,7 +398,7 @@ export class TurnDispatcher {
           dispatchReason: command === "plan" ? "slash_plan" : "user",
           userText:
             command === "plan"
-              ? rest || (isGeneral ? "请梳理当前讨论并撰写或更新结构化方案文档（plan.md）。" : "请分析当前需求并撰写或更新技术方案（plan.md）。")
+              ? rest || buildDefaultPlanPrompt(isGeneral, state.messages)
               : input.text.trim(),
           mode: effectiveMode,
           attachments: input.attachments,
@@ -332,7 +406,6 @@ export class TurnDispatcher {
           skillName: input.skillName,
           runnerOverride: input.runnerOverride,
           userMessageId: userMsg.id,
-          healAttempt: 0,
         });
       }
       return { kind: "dispatched", runId };
@@ -390,7 +463,14 @@ export class TurnDispatcher {
         }
 
         if (command === "compact") {
-          await this.executeCompactCommand(base, taskId, nextTurn.text, rest);
+          const compactRes = await this.executeCompactCommand(base, taskId, nextTurn.text, rest, {
+            runnerOverride: nextTurn.runnerOverride,
+            consumeQueuedTurnId: nextTurn.id,
+          });
+          if (compactRes.kind === "dispatched") {
+            this.deps.emit({ type: "task.updated", root: base, taskId });
+            return;
+          }
           await removeQueuedTurn(base, taskId, nextTurn.id);
           this.deps.emit({ type: "task.updated", root: base, taskId });
           continue;
@@ -445,7 +525,7 @@ export class TurnDispatcher {
           dispatchReason: command === "plan" ? "slash_plan" : "user",
           userText:
             command === "plan"
-              ? rest || (isGeneral ? "请梳理当前讨论并撰写或更新结构化方案文档（plan.md）。" : "请分析当前需求并撰写或更新技术方案（plan.md）。")
+              ? rest || buildDefaultPlanPrompt(isGeneral, readTaskState(base, taskId).messages)
               : nextTurn.text.trim(),
           mode: effectiveMode,
           attachments: nextTurn.attachments,
@@ -453,7 +533,6 @@ export class TurnDispatcher {
           skillName: nextTurn.skillName,
           runnerOverride: nextTurn.runnerOverride,
           userMessageId: userMsg.id,
-          healAttempt: 0,
           consumeQueuedTurnId: nextTurn.id,
         });
         this.deps.emit({ type: "task.updated", root: base, taskId });

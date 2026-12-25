@@ -112,16 +112,17 @@ describe("High-Severity Invariant Hardening Regressions", () => {
     const wtConfig = fs.realpathSync(path.join(dotGit, "config.worktree"));
     expect(paths.lockedReadOnlyPaths).toContain(wtConfig);
 
-    // Top-level branch worktree (where `refs/heads` itself must be writable) must materialize
-    // packed `refs/heads/main` as a loose ref and lock it read-only.
+    // Top-level branch worktree with packed `refs/heads/main`: must NOT hijack Git `.lock` files
+    // or mutate packed-refs on host; instead safely withholds mounting `refs/heads` writable.
     const topBranchWt = path.join(makeTempDir("mgs-top-wt-"), "wt");
     execFileSync("git", ["worktree", "add", "-b", "feature-top", topBranchWt], { cwd: repo, stdio: "pipe" });
     const topPaths = resolveWorktreeWriteSandboxPaths(repo, topBranchWt, {
       expectedWorktreePath: topBranchWt,
       expectedBranch: "feature-top",
     });
-    const looseMainRef = fs.realpathSync(path.join(repo, ".git", "refs", "heads", "main"));
-    expect(topPaths.lockedReadOnlyPaths).toContain(looseMainRef);
+    const mainRefFile = path.join(repo, ".git", "refs", "heads", "main");
+    expect(fs.existsSync(mainRefFile)).toBe(false);
+    expect(topPaths.allowedWriteRoots).not.toContain(fs.realpathSync(path.join(repo, ".git", "refs", "heads")));
 
     // In main_dir mode, missing `.git/hooks` must be pre-created as an empty directory and locked read-only.
     const mainDirPaths = resolveWorktreeWriteSandboxPaths(repo, repo);
@@ -134,7 +135,7 @@ describe("High-Severity Invariant Hardening Regressions", () => {
       "set -e",
       `if (echo evil > "${path.join(mainHooks, "post-checkout")}") 2>/dev/null; then echo FAIL_HOOKS; exit 11; fi`,
       `if (echo "[core]" > "${wtConfig}") 2>/dev/null; then echo FAIL_WT_CONFIG; exit 12; fi`,
-      `if (echo deadbeef > "${looseMainRef}") 2>/dev/null; then echo FAIL_PACKED_MAIN; exit 13; fi`,
+      `if (echo deadbeef > "${mainRefFile}") 2>/dev/null; then echo FAIL_PACKED_MAIN; exit 13; fi`,
       `if [ -s "${path.join(fakeHub, "acp.json")}" ]; then echo FAIL_ACP_READ; exit 14; fi`,
       `if [ -s "${path.join(fakeHub, "hub.json")}" ]; then echo FAIL_HUB_READ; exit 15; fi`,
       `if [ -e "${path.join(fakeHub, "secrets", "feishu.key")}" ]; then echo FAIL_SECRETS_DIR; exit 16; fi`,
@@ -201,9 +202,10 @@ describe("High-Severity Invariant Hardening Regressions", () => {
     expect(fs.readFileSync(planFile, "utf8")).toContain("# Valid Plan");
   });
 
-  test("INV-5.6: buildSanitizedChildEnv strips GIT_ASKPASS, GIT_CONFIG_VALUE_*, DOCKER_AUTH, and URL-embedded credentials", () => {
+  test("INV-5.6: strict buildSanitizedChildEnv strips GIT_ASKPASS, GIT_CONFIG_VALUE_*, DOCKER_AUTH, and URL-embedded credentials", () => {
     const sanitized = buildSanitizedChildEnv({
       purpose: "agent",
+      strict: true,
       includeHubConfig: false,
       baseEnv: {
         PATH: "/usr/bin:/bin",
@@ -651,7 +653,7 @@ describe("High-Severity Invariant Hardening Regressions", () => {
       GIT_CONFIG_VALUE_1: "false",
       GIT_CONFIG_PARAMETERS: "'http.extraheader=secret'",
     };
-    const checkEnv = buildSanitizedChildEnv({ purpose: "check", includeHubConfig: false, baseEnv: dirtyHostEnv });
+    const checkEnv = buildSanitizedChildEnv({ purpose: "check", strict: true, includeHubConfig: false, baseEnv: dirtyHostEnv });
     expect(checkEnv.GIT_CONFIG_COUNT).toBeUndefined();
     expect(checkEnv.GIT_CONFIG_KEY_0).toBeUndefined();
     expect(checkEnv.GIT_CONFIG_VALUE_0).toBeUndefined();
@@ -661,9 +663,10 @@ describe("High-Severity Invariant Hardening Regressions", () => {
 
     const agentEnv = buildSanitizedChildEnv({
       purpose: "agent",
+      strict: true,
       includeHubConfig: false,
       baseEnv: dirtyHostEnv,
-      overrides: buildAgentGitGuardEnv(dirtyHostEnv),
+      overrides: buildAgentGitGuardEnv(dirtyHostEnv, { strict: true }),
     });
     expect(agentEnv.GIT_CONFIG_KEY_0).toBe("core.autocrlf");
     expect(agentEnv.GIT_CONFIG_VALUE_0).toBe("false");

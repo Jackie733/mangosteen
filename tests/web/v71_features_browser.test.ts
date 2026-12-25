@@ -155,7 +155,12 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
       const modelBtnText = await page.$eval('[data-testid="composer-model-btn"]', (el) => el.textContent ?? "");
       expect(modelBtnText).toContain("冷却");
 
-      // 3. Open RightPanel and switch to Context Inspector tab.
+      // 3. Open RightPanel: Context Inspector tab is hidden by default until debug mode is enabled.
+      await page.click('[data-testid="toggle-right-panel-btn"]');
+      expect(await page.$('[data-testid="right-tab-context"]')).toBeNull();
+      await page.evaluate(() => window.localStorage.setItem("mgs:debug:context", "1"));
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="toggle-right-panel-btn"]');
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForSelector('[data-testid="right-tab-context"]');
       await page.click('[data-testid="right-tab-context"]');

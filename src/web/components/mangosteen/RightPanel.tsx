@@ -186,6 +186,7 @@ export function RightPanel({
 }) {
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const rightTab = useUiStore((s) => s.rightTab);
+  const showContextInspector = useUiStore((s) => s.showContextInspector);
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
@@ -266,16 +267,15 @@ export function RightPanel({
         ? "files"
         : rightTab === "runs"
           ? "runs"
-          : rightTab === "context"
+          : rightTab === "context" && showContextInspector
             ? "context"
             : hasPlan || editingPlan
               ? "plan"
-              : scratchFileCount > 0
-                ? "files"
-                : "context"
+              : "files"
     : rightTab === "files" ||
         (rightTab === "file" && !repoFileTarget) ||
-        (rightTab === "plan" && !hasPlan && !editingPlan)
+        (rightTab === "plan" && !hasPlan && !editingPlan) ||
+        (rightTab === "context" && !showContextInspector)
       ? "diff"
       : rightTab;
   const diffStats = diffData?.diffStats ?? detail.diffStats;
@@ -523,14 +523,16 @@ export function RightPanel({
                   )}
                 </TabsTab>
               )}
-              <TabsTab
-                value="context"
-                data-testid="right-tab-context"
-                className="h-9 px-2 text-xs data-active:text-foreground"
-              >
-                <Layers aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                <span>Context</span>
-              </TabsTab>
+              {showContextInspector && (
+                <TabsTab
+                  value="context"
+                  data-testid="right-tab-context"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <Layers aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                  <span>Context</span>
+                </TabsTab>
+              )}
               {!isGeneral && (
                 <TabsTab
                   value="terminal"

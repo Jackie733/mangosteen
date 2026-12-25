@@ -15,12 +15,13 @@ import {
   terminateOrphanedProcessGroup,
 } from "./types.ts";
 
-export const DEFAULT_WARM_WORKER_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>(["agy", "codex"]);
+export const DEFAULT_WARM_WORKER_HARNESSES: ReadonlySet<HarnessId> = new Set<HarnessId>(["agy", "codex", "acp"]);
 export const DEFAULT_MAX_IDLE_PER_HARNESS: Readonly<Partial<Record<HarnessId, number>>> = {
   agy: 2,
   codex: 2,
+  acp: 2,
 };
-export const DEFAULT_MAX_IDLE_GLOBAL = 4;
+export const DEFAULT_MAX_IDLE_GLOBAL = 6;
 export const DEFAULT_IDLE_TTL_MS = 20 * 60_000;
 export const DEFAULT_MAX_TURNS_PER_WORKER = 32;
 export const DEFAULT_MAX_WORKER_AGE_MS = 60 * 60_000;
@@ -36,6 +37,8 @@ export interface WarmWorkerConnection {
 
 export interface WorkerLeaseKeyComponents {
   harness: HarnessId;
+  /** Per-runtime process identity (e.g. `codex`, `agy`, `acp::<agentId>`). Defaults to `harness`. */
+  runtimeIdentity?: string;
   scope?: WarmWorkerScope;
   root: string;
   taskId: string;
@@ -56,6 +59,8 @@ export interface SandboxSignatureInput {
 
 export interface AcquireWorkerBaseRequest {
   harness: HarnessId;
+  /** Per-runtime process identity (e.g. `codex`, `agy`, `acp::<agentId>`). Defaults to `harness`. */
+  runtimeIdentity?: string;
   scope?: WarmWorkerScope;
   root: string;
   taskId: string;
@@ -81,6 +86,7 @@ export type AcquireWorkerRequest = AcquireAcpWorkerRequest | AcquireCodexWorkerR
 interface WarmWorkerEntryBase {
   readonly id: string;
   readonly leaseKey: string;
+  readonly runtimeIdentity: string;
   readonly scope: WarmWorkerScope;
   readonly root: string;
   readonly taskId: string;
@@ -173,7 +179,7 @@ export function resolveEnabledWarmHarnessesFromEnv(
   const allowed = new Set<HarnessId>();
   for (const part of trimmed.split(",")) {
     const id = part.trim() as HarnessId;
-    if (id === "agy" || id === "codex") {
+    if (id === "agy" || id === "codex" || id === "acp") {
       allowed.add(id);
     }
   }
@@ -219,6 +225,7 @@ export function computeSandboxSignature(input: SandboxSignatureInput): string {
 export function computeWorkerLeaseKey(components: WorkerLeaseKeyComponents): string {
   const normalized = {
     harness: components.harness,
+    runtimeIdentity: components.runtimeIdentity ?? components.harness,
     scope: components.scope ?? "lead",
     root: canonicalOrSelf(components.root),
     taskId: components.taskId,
@@ -284,10 +291,12 @@ export class ProtocolWorkerPool {
     const baseRoot = canonicalOrSelf(req.root);
     const codeRoot = canonicalOrSelf(req.codeRoot);
     const scope: WarmWorkerScope = req.scope ?? "lead";
+    const runtimeIdentity = req.runtimeIdentity ?? req.harness;
     const protocol: WarmWorkerProtocol = req.protocol === "codex" ? "codex" : "acp";
     const envSignature = computeEnvSignature(req.env);
     const leaseKey = computeWorkerLeaseKey({
       harness: req.harness,
+      runtimeIdentity,
       scope,
       root: baseRoot,
       taskId: req.taskId,
@@ -323,14 +332,13 @@ export class ProtocolWorkerPool {
       this.disposeWorker(entry, 100);
     }
 
-    // 2. Single-slot-per-(task, harness, scope) replacement: evict any older idle worker in the SAME scope
-    //    (e.g. Plan <-> Auto switch on `lead`) without evicting a warm `lead` worker when a `readonly`
-    //    review/summarize runs on the same harness.
+    // 2. Single-slot-per-(task, runtimeIdentity, scope) replacement: evict any older idle worker in
+    //    the SAME runtime & scope without letting Custom ACP Agent A evict Custom ACP Agent B.
     for (const entry of Array.from(this.workers.values())) {
       if (
         entry.root !== baseRoot ||
         entry.taskId !== req.taskId ||
-        entry.harness !== req.harness ||
+        entry.runtimeIdentity !== runtimeIdentity ||
         entry.scope !== scope
       ) {
         continue;
@@ -368,6 +376,7 @@ export class ProtocolWorkerPool {
         ? {
             id: workerId,
             leaseKey,
+            runtimeIdentity,
             protocol: "codex",
             scope,
             root: baseRoot,
@@ -387,6 +396,7 @@ export class ProtocolWorkerPool {
         : {
             id: workerId,
             leaseKey,
+            runtimeIdentity,
             protocol: "acp",
             scope,
             root: baseRoot,
@@ -453,7 +463,59 @@ export class ProtocolWorkerPool {
     }, this.idleTtlMs);
     entry.idleTimer.unref();
 
-    this.enforceIdleCaps(entry.harness);
+    this.enforceIdleCaps(entry.harness, entry.runtimeIdentity);
+  }
+
+  evictRuntime(runtimeIdentity: string, _reason?: string): number {
+    let affected = 0;
+    for (const entry of Array.from(this.workers.values())) {
+      if (entry.runtimeIdentity !== runtimeIdentity) continue;
+      affected += 1;
+      if (entry.state === "idle") {
+        this.disposeWorker(entry, 100);
+      } else if (entry.state === "leased") {
+        entry.evictAfterTurn = true;
+        entry.connection.markTainted();
+      }
+    }
+    return affected;
+  }
+
+  /**
+   * Leases an existing healthy idle lead Codex warm worker for a task so native
+   * `thread/compact/start` can run in-place without cold-spawning a second app-server.
+   */
+  leaseIdleCodexWorker(root: string, taskId: string): CodexWarmWorkerEntry | null {
+    const baseRoot = canonicalOrSelf(root);
+    const now = Date.now();
+    for (const entry of Array.from(this.workers.values())) {
+      if (
+        entry.protocol !== "codex" ||
+        entry.scope !== "lead" ||
+        entry.root !== baseRoot ||
+        entry.taskId !== taskId ||
+        entry.state !== "idle"
+      ) {
+        continue;
+      }
+      if (
+        entry.evictAfterTurn ||
+        entry.turnsServed >= this.maxTurnsPerWorker ||
+        now - entry.createdAt >= this.maxWorkerAgeMs ||
+        !entry.connection.isReusable()
+      ) {
+        this.disposeWorker(entry, 100);
+        continue;
+      }
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = null;
+      }
+      entry.state = "leased";
+      entry.lastUsedAt = now;
+      return entry;
+    }
+    return null;
   }
 
   evictTask(root: string, taskId: string, _reason?: string): number {
@@ -599,13 +661,13 @@ export class ProtocolWorkerPool {
     return typeof val === "number" ? Math.max(0, val) : 2;
   }
 
-  private enforceIdleCaps(harness: HarnessId): void {
-    const harnessLimit = this.getMaxIdleForHarness(harness);
-    const sameHarnessIdle = Array.from(this.workers.values())
-      .filter((e) => e.state === "idle" && e.harness === harness)
+  private enforceIdleCaps(harness: HarnessId, runtimeIdentity: string): void {
+    const runtimeLimit = this.getMaxIdleForHarness(harness);
+    const sameRuntimeIdle = Array.from(this.workers.values())
+      .filter((e) => e.state === "idle" && e.runtimeIdentity === runtimeIdentity)
       .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
-    while (sameHarnessIdle.length > harnessLimit) {
-      const oldest = sameHarnessIdle.shift();
+    while (sameRuntimeIdle.length > runtimeLimit) {
+      const oldest = sameRuntimeIdle.shift();
       if (oldest) this.disposeWorker(oldest, 150);
     }
 

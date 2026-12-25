@@ -3,6 +3,7 @@ import {
   areHarnessSlashCommandsEqual,
   builtinSlashCommandsForHarness,
   filterHarnessSlashCommands,
+  normalizeSlashCommandName,
 } from "./harness_slash_commands.ts";
 import type { HarnessId, HarnessInfo, HarnessSlashCommand } from "./types.ts";
 
@@ -34,7 +35,8 @@ function needsRefresh(probe: HarnessProbe, now: number): boolean {
 export class HarnessCatalog {
   private readonly discovery?: HarnessDiscovery;
   private items: HarnessInfo[];
-  private readonly runtimeSlashCommands = new Map<HarnessId, HarnessSlashCommand[]>();
+  private readonly runtimeSlashCommands = new Map<string, HarnessSlashCommand[]>();
+  private readonly nativeCompactSupport = new Map<string, boolean>();
   private controller = new AbortController();
   private readonly pending = new Map<HarnessId, ProbeFlight>();
   private manualRefresh?: Promise<HarnessInfo[]>;
@@ -138,18 +140,45 @@ export class HarnessCatalog {
     return done;
   }
 
-  /** Updates live protocol-reported slash commands in memory and broadcasts on change. */
-  updateSlashCommands(harnessId: HarnessId, rawCommands: readonly Partial<HarnessSlashCommand>[]): void {
+  /**
+   * Updates live protocol-reported slash commands in memory and broadcasts on change.
+   * Keyed by `runtimeIdentity` (`codex`, `agy`, `acp::<agentId>`) so multiple Custom ACP agents
+   * never overwrite each other's advertised commands.
+   */
+  updateSlashCommands(
+    harnessId: HarnessId,
+    rawCommands: readonly Partial<HarnessSlashCommand>[],
+    runtimeIdentity?: string,
+  ): void {
+    const runtimeKey = runtimeIdentity || harnessId;
+    const advertisesCompact = rawCommands.some(
+      (cmd) => cmd && typeof cmd.name === "string" && normalizeSlashCommandName(cmd.name)?.toLowerCase() === "compact",
+    );
+    this.nativeCompactSupport.set(runtimeKey, advertisesCompact);
     const filtered = filterHarnessSlashCommands(harnessId, rawCommands, "runtime");
-    const prev = this.runtimeSlashCommands.get(harnessId);
+    const prev = this.runtimeSlashCommands.get(runtimeKey);
     if (prev && areHarnessSlashCommandsEqual(prev, filtered)) return;
-    this.runtimeSlashCommands.set(harnessId, filtered);
+    this.runtimeSlashCommands.set(runtimeKey, filtered);
+
+    // For multi-agent `"acp"`, aggregate deduplicated commands for UI catalog while keeping
+    // exact per-runtime isolation via `getSlashCommandsForRuntime()`.
+    const harnessView =
+      harnessId === "acp"
+        ? filterHarnessSlashCommands(
+            "acp",
+            Array.from(this.runtimeSlashCommands.entries())
+              .filter(([key]) => key === "acp" || key.startsWith("acp::"))
+              .flatMap(([, cmds]) => cmds),
+            "runtime",
+          )
+        : filtered;
+
     let changed = false;
     const next = this.items.map((item) => {
       if (item.id !== harnessId) return item;
-      if (areHarnessSlashCommandsEqual(item.slashCommands, filtered)) return item;
+      if (areHarnessSlashCommandsEqual(item.slashCommands, harnessView)) return item;
       changed = true;
-      return { ...item, slashCommands: filtered };
+      return { ...item, slashCommands: harnessView };
     });
     if (changed) {
       this.items = next;
@@ -157,9 +186,38 @@ export class HarnessCatalog {
     }
   }
 
+  getSlashCommandsForRuntime(runtimeIdentity: string, harnessId: HarnessId): HarnessSlashCommand[] | undefined {
+    const exact = this.runtimeSlashCommands.get(runtimeIdentity);
+    if (exact) return exact;
+    if (runtimeIdentity !== harnessId) {
+      return this.runtimeSlashCommands.get(harnessId);
+    }
+    return this.items.find((item) => item.id === harnessId)?.slashCommands;
+  }
+
+  supportsNativeCompact(runtimeIdentity: string, harnessId: HarnessId): boolean {
+    if (this.nativeCompactSupport.has(runtimeIdentity)) {
+      return this.nativeCompactSupport.get(runtimeIdentity) === true;
+    }
+    if (runtimeIdentity !== harnessId && this.nativeCompactSupport.has(harnessId)) {
+      return this.nativeCompactSupport.get(harnessId) === true;
+    }
+    // AGY natively supports no-arg `/compact` over ACP even after a Hub restart before the first
+    // `available_commands_update` arrives on the new process.
+    return harnessId === "agy";
+  }
+
   private attachSlashCommands(items: HarnessInfo[]): HarnessInfo[] {
     return items.map((item) => {
-      const runtime = this.runtimeSlashCommands.get(item.id);
+      const runtime =
+        item.id === "acp"
+          ? (() => {
+              const allAcp = Array.from(this.runtimeSlashCommands.entries())
+                .filter(([key]) => key === "acp" || key.startsWith("acp::"))
+                .flatMap(([, cmds]) => cmds);
+              return allAcp.length > 0 ? filterHarnessSlashCommands("acp", allAcp, "runtime") : undefined;
+            })()
+          : this.runtimeSlashCommands.get(item.id);
       if (runtime) {
         return areHarnessSlashCommandsEqual(item.slashCommands, runtime)
           ? item

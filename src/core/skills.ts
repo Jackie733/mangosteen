@@ -75,7 +75,7 @@ function scanSkillsDirectory(
 }
 
 /**
- * Discovers user-global SKILL.md definitions (`~/.agents/skills`, `~/.claude/skills`).
+ * Discovers user-global SKILL.md definitions (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/skills`).
  */
 export function discoverUserSkills(): DiscoveredSkill[] {
   const home = os.homedir();
@@ -83,6 +83,8 @@ export function discoverUserSkills(): DiscoveredSkill[] {
   const userDirs = [
     path.join(home, ".agents", "skills"),
     path.join(home, ".claude", "skills"),
+    path.join(home, ".codex", "skills"),
+    path.join(home, ".gemini", "skills"),
   ];
   for (const dir of userDirs) {
     scanSkillsDirectory(dir, "user", seen);
@@ -107,6 +109,8 @@ export function discoverProjectSkills(projectRoot: string): DiscoveredSkill[] {
     path.join(base, ".agents", "skills"),
     path.join(base, ".mangosteen", "skills"),
     path.join(base, ".claude", "skills"),
+    path.join(base, ".codex", "skills"),
+    path.join(base, ".gemini", "skills"),
   ];
   for (const dir of projectDirs) {
     scanSkillsDirectory(dir, "project", seen);
@@ -115,6 +119,8 @@ export function discoverProjectSkills(projectRoot: string): DiscoveredSkill[] {
   const userDirs = [
     path.join(home, ".agents", "skills"),
     path.join(home, ".claude", "skills"),
+    path.join(home, ".codex", "skills"),
+    path.join(home, ".gemini", "skills"),
   ];
   for (const dir of userDirs) {
     scanSkillsDirectory(dir, "user", seen);

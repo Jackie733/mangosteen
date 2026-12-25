@@ -44,7 +44,27 @@ export type ElicitationResolveSource =
   | "human"
   | "run_cleanup"
   | "server_resolved"
-  | "superseded_by_steer";
+  | "superseded_by_steer"
+  | "timeout";
+
+/**
+ * Only non-sensitive, non-MCP structured form questions can safely hibernate into
+ * `TaskMessage.questions` for later text-turn resumption:
+ * - `mode: "url"` (OAuth) and `codex_mcp_elicitation` depend on a live MCP RPC / ephemeral callback.
+ * - `secret: true` fields would leak plaintext credentials if resumed via normal user chat turns.
+ * - Empty confirmation prompts (`fields.length === 0`) cannot be represented as `persistedQuestions`.
+ */
+export function isElicitationHibernatable(
+  item: Pick<PendingElicitationItem, "mode" | "source" | "fields" | "serverName">,
+): boolean {
+  if (item.mode !== "form") return false;
+  if (item.source === "codex_mcp_elicitation") return false;
+  // MCP-backed forms (including ACP MCP elicitations) depend on a live MCP RPC that a later chat turn cannot complete.
+  if (typeof item.serverName === "string" && item.serverName.trim().length > 0) return false;
+  if (!Array.isArray(item.fields) || item.fields.length === 0) return false;
+  if (item.fields.some((f) => f.secret === true)) return false;
+  return true;
+}
 
 export interface ElicitationResolvedPayload {
   elicitationId: string;
@@ -176,7 +196,9 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
         !Array.isArray(customObj.oneOf) &&
         customObj.format === undefined &&
         customObj.minLength === undefined &&
-        customObj.maxLength === undefined;
+        customObj.maxLength === undefined &&
+        customObj.writeOnly !== true &&
+        customObj["x-secret"] !== true;
       if (isPlainCustomString) {
         consumedCustomKeys.add(customKey);
       }
@@ -223,6 +245,7 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
           title,
           ...(description ? { description } : {}),
           required,
+          ...(secret ? { secret: true } : {}),
           options,
           ...(typeof prop.default === "string" ? { defaultValue: prop.default } : {}),
           ...(customProp ? { customFieldKey: customKey, customReplacesSelection: true } : {}),
@@ -256,6 +279,11 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
             ? parseOptionList(items.enum)
             : [];
       if (options.length > 0) {
+        const secret =
+          prop.writeOnly === true ||
+          prop["x-secret"] === true ||
+          items.writeOnly === true ||
+          items["x-secret"] === true;
         const defaultArr = Array.isArray(prop.default)
           ? prop.default.filter((v): v is string => typeof v === "string")
           : undefined;
@@ -268,6 +296,7 @@ export function parseElicitationSchema(schema: Record<string, unknown>): Elicita
           title,
           ...(description ? { description } : {}),
           required,
+          ...(secret ? { secret: true } : {}),
           options,
           ...(defaultArr ? { defaultValue: defaultArr } : {}),
           ...(minItems !== undefined ? { minItems } : {}),
@@ -500,6 +529,51 @@ export class ElicitationBroker {
     };
     this.callbacks.onResolved?.(payload);
     return payload;
+  }
+
+  listPendingForRun(runId: string): PendingElicitationItem[] {
+    return Array.from(this.pendingById.values())
+      .filter((entry) => entry.item.runId === runId)
+      .sort((a, b) => a.seq - b.seq)
+      .map((entry) => entry.item);
+  }
+
+  /**
+   * Cancels all currently pending elicitations for a run without unregistering the run context,
+   * returning the cancelled items in arrival order (used by TTL hibernation / expiry).
+   */
+  cancelRunPending(
+    runId: string,
+    source: Exclude<ElicitationResolveSource, "human"> = "timeout",
+  ): PendingElicitationItem[] {
+    const matching: PendingEntry[] = [];
+    for (const [id, entry] of this.pendingById.entries()) {
+      if (entry.item.runId === runId) {
+        matching.push(entry);
+        this.pendingById.delete(id);
+      }
+    }
+    matching.sort((a, b) => a.seq - b.seq);
+    const prevCount = this.pendingCountByRun.get(runId) ?? matching.length;
+    this.pendingCountByRun.delete(runId);
+    if (matching.length === 0) return [];
+
+    const resolvedAt = Date.now();
+    this.callbacks.onPendingCountChanged?.(runId, 0, prevCount);
+    for (const entry of matching) {
+      entry.resolve({ action: "cancel" });
+      this.callbacks.onResolved?.({
+        elicitationId: entry.item.elicitationId,
+        runId: entry.item.runId,
+        root: entry.item.root,
+        taskId: entry.item.taskId,
+        action: "cancel",
+        source,
+        waitingCount: 0,
+        resolvedAt,
+      });
+    }
+    return matching.map((entry) => entry.item);
   }
 
   clearRun(runId: string): void {

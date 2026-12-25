@@ -1076,7 +1076,8 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
         | { okPerm?: { outcome?: { optionId?: string } }; pushPerm?: { outcome?: { optionId?: string } } }
         | undefined;
       expect(permRec?.okPerm?.outcome?.optionId).toBe("allow_once");
-      expect(permRec?.pushPerm?.outcome?.optionId).toBe("reject_once");
+      // Local high-trust default allows git push in write mode (only blocked under MANGOSTEEN_UNTRUSTED_SANDBOX=1).
+      expect(permRec?.pushPerm?.outcome?.optionId).toBe("allow_once");
 
       // Turn 3: ACP spec allows empty `{}` response on successful resume — must still preserve native_resume & sessionId!
       process.env.MOCK_AGY_MODE = "resume_empty_obj";

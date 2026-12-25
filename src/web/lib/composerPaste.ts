@@ -5,7 +5,7 @@ import {
   type TaskPasteBlockHint,
 } from "../../core/types.ts";
 
-export const PASTE_FOLD_MIN_LINES = 4;
+export const PASTE_FOLD_MIN_LINES = 20;
 export const PASTE_FOLD_MIN_CHARS = 1000;
 const PASTE_PREFIX_CHARS = 64;
 

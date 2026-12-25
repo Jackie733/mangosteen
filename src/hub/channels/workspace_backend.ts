@@ -208,9 +208,15 @@ export function createHubChannelBackend(options: {
     | "cancelTaskRun"
     | "listPendingElicitations"
     | "resolveElicitation"
-    | "getHarnessesSnapshot"
   > &
-    Partial<Pick<HubExecutor, "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy" | "withExclusiveTaskLock">>;
+    Partial<
+      Pick<
+        HubExecutor,
+        "getHarnessesSnapshot" | "summarizeDelivery" | "getActiveTaskIdsForRoot" | "isTaskBusy" | "withExclusiveTaskLock"
+      >
+    >;
+  createTask?: typeof createTask;
+  resolveProjects?: () => ChannelWorkspace[];
   nodeTunnel?: NodeTunnelServer;
   previewManager?: Pick<PreviewManager, "stopPreview">;
   terminalManager?: Pick<TerminalManager, "closeByTask">;
@@ -219,6 +225,7 @@ export function createHubChannelBackend(options: {
   subscribeHubEvents?: (listener: (event: Record<string, unknown>) => void) => () => void;
 }): ChannelWorkspaceBackend {
   const { executor, nodeTunnel, previewManager, terminalManager, ensureWatcherFor, broadcastUi, subscribeHubEvents } = options;
+  const createTaskImpl = options.createTask ?? createTask;
 
   const isRemote = (ws: ChannelWorkspace): boolean => Boolean(ws.nodeId && ws.nodeId !== LOCAL_NODE_ID);
 
@@ -307,12 +314,12 @@ export function createHubChannelBackend(options: {
 
     async createTask(ws, input) {
       if (!isRemote(ws)) {
-        const created = await createTask(ws.root, {
+        const created = await createTaskImpl(ws.root, {
           initialPrompt: input.initialPrompt,
           ...(input.mode ? { mode: input.mode } : {}),
           ...(input.useWorktree ? { worktree: { enabled: true } } : {}),
         });
-        if (input.useWorktree && fs.existsSync(path.join(ws.root, ".git"))) {
+        if (input.useWorktree && !options.createTask && fs.existsSync(path.join(ws.root, ".git"))) {
           await createTaskWorktree(ws.root, created.id).catch(() => {});
         }
         return { id: created.id };
@@ -782,10 +789,16 @@ export function createHubChannelBackend(options: {
         {
           executor,
           nodeTunnel,
-          resolveLocalProject: (projectId) =>
-            projectId === targetWs.id && !isRemote(targetWs)
-              ? { id: targetWs.id, name: targetWs.name, root: targetWs.root }
-              : readHubConfig().projects.find((p) => p.id === projectId),
+          resolveLocalProject: (projectId) => {
+            if (projectId === targetWs.id && !isRemote(targetWs)) {
+              return { id: targetWs.id, name: targetWs.name, root: targetWs.root };
+            }
+            const fromDeps = options.resolveProjects?.().find((p) => p.id === projectId);
+            if (fromDeps) {
+              return { id: fromDeps.id, name: fromDeps.name, root: fromDeps.root };
+            }
+            return readHubConfig().projects.find((p) => p.id === projectId);
+          },
           onSourceUpdated: ({ sourceRoot, sourceTaskId: srcId }) => {
             broadcastUi?.({
               type: "task.updated",
@@ -850,25 +863,31 @@ export function createHubChannelBackend(options: {
       }
     },
 
-    listModelsForNode(nodeId) {
-      if (!nodeId || nodeId === LOCAL_NODE_ID || !nodeTunnel) {
-        return visibleModelsFromHarnesses(executor.getHarnessesSnapshot(), readHubConfig().modelVisibility);
-      }
-      const localPlaceholder = {
-        id: LOCAL_NODE_ID,
-        name: "local",
-        isLocal: true,
-        online: true,
-        lastSeenAt: Date.now(),
-        connectedAt: null,
-        projectCount: 0,
-        harnesses: [],
-        activeCooldowns: [],
-        poolCooldowns: {},
-      };
-      const node = nodeTunnel.listNodeSummaries(localPlaceholder).find((n) => n.id === nodeId);
-      return visibleModelsFromHarnesses(node?.harnesses ?? [], node?.modelVisibility);
-    },
+    ...(executor.getHarnessesSnapshot || nodeTunnel
+      ? {
+          listModelsForNode(nodeId: string | null | undefined) {
+            if (!nodeId || nodeId === LOCAL_NODE_ID || !nodeTunnel) {
+              return executor.getHarnessesSnapshot
+                ? visibleModelsFromHarnesses(executor.getHarnessesSnapshot(), readHubConfig().modelVisibility)
+                : [];
+            }
+            const localPlaceholder = {
+              id: LOCAL_NODE_ID,
+              name: "local",
+              isLocal: true,
+              online: true,
+              lastSeenAt: Date.now(),
+              connectedAt: null,
+              projectCount: 0,
+              harnesses: [],
+              activeCooldowns: [],
+              poolCooldowns: {},
+            };
+            const node = nodeTunnel.listNodeSummaries(localPlaceholder).find((n) => n.id === nodeId);
+            return visibleModelsFromHarnesses(node?.harnesses ?? [], node?.modelVisibility);
+          },
+        }
+      : {}),
 
     getNodeDisplayName(nodeId) {
       if (!nodeId || nodeId === LOCAL_NODE_ID) return "本机";

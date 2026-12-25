@@ -255,7 +255,7 @@ describe("git branch topology & unchecked-out merge primitives", () => {
       fallbackWorktreePath: wt2,
       taskId: "task-t2",
     });
-    expect(["merge_tree", "detached_fallback"]).toContain(mergeRes.mode);
+    expect(mergeRes.mode).toBe("merge_tree");
     expect(git(repo, ["rev-parse", "refs/heads/release/2.x"])).toBe(mergeRes.landedHash);
     // Verify both b.txt and c.txt exist in merged release/2.x tree.
     const treeFiles = git(repo, ["ls-tree", "--name-only", "refs/heads/release/2.x"]).split(/\r?\n/);

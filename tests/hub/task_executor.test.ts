@@ -179,7 +179,7 @@ function makeArgCaptureDriver(capture: {
 }
 
 describe("Mangosteen v7 L1 HubExecutor", () => {
-  test("Plan refuses to launch when the required system sandbox is disabled", async () => {
+  test("Plan refuses to launch when untrusted OS sandbox mode is enabled and system sandbox is disabled", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     const task = await createTask(repoRoot);
@@ -188,6 +188,8 @@ describe("Mangosteen v7 L1 HubExecutor", () => {
       driverRegistry: new RunDriverRegistry([makeNoopMockDriver()]),
     });
     const previous = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
+    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
     process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
     try {
       await expect(executor.dispatchTaskTurn(repoRoot, task.id, { text: "/plan inspect app" }))
@@ -196,46 +198,42 @@ describe("Mangosteen v7 L1 HubExecutor", () => {
     } finally {
       if (previous === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
       else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = previous;
+      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
     }
   });
 
-  test.skipIf(!isOsSandboxAvailable()).each(["app-server", "CLI fallback"])(
-    "Codex Plan can read source and create or update plan.md but cannot modify source (%s)",
+  test.each(["app-server", "CLI fallback"])(
+    "Codex Plan enforces native readOnly per-turn policy and Hub persists structured plan.md (%s)",
     async (transport) => {
       const repoRoot = makeTempGitRepo();
       await initProject(repoRoot);
       const task = await createTask(repoRoot);
       const worktree = await createTaskWorktree(repoRoot, task.id);
       const executable = path.join(path.dirname(repoRoot), "codex");
-      const planPath = path.join(repoRoot, ".mangosteen", "tasks", task.id, "plan.md");
       const useFallback = transport === "CLI fallback";
       fs.writeFileSync(executable, `#!/usr/bin/env bun
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
-import { join } from "node:path";
 const send = (message) => console.log(JSON.stringify(message));
-function savePlan(cwd) {
+function buildPlan(cwd, round) {
   const source = Bun.spawnSync(["cat", "app.ts"], { cwd });
   if (source.exitCode !== 0) throw new Error(source.stderr.toString());
-  for (const src of new Set([join(cwd, "app.ts"), ${JSON.stringify(path.join(repoRoot, "app.ts"))}])) {
-    try {
-      appendFileSync(src, "// Plan must not be able to write this\\n");
-    } catch (error) {
-      if (["EROFS", "EACCES", "EPERM"].includes(error.code)) continue;
-      throw error;
-    }
-    throw new Error("Plan source is writable: " + src);
-  }
-  appendFileSync(${JSON.stringify(planPath)}, "- Inspect " + source.stdout.toString());
+  return "# Plan Round " + round + "\\n\\n## Analysis\\n- Inspect " + source.stdout.toString().trim() + "\\n\\n## Steps\\n1. Verify architecture\\n2. Implement changes safely\\n";
 }
 if (process.argv[2] === "exec") {
-  if (!process.argv.includes("--dangerously-bypass-approvals-and-sandbox")) process.exit(2);
-  savePlan(process.cwd());
+  const sIdx = process.argv.indexOf("-s");
+  const hasReadOnlyFlag =
+    (sIdx >= 0 && process.argv[sIdx + 1] === "read-only") ||
+    process.argv.includes('sandbox_mode="read-only"');
+  if (!hasReadOnlyFlag) process.exit(2);
+  const reply = buildPlan(process.cwd(), "cli");
   send({ type: "thread.started", thread_id: "fixture-headless-thread" });
+  send({ type: "item.completed", item: { type: "agent_message", text: reply } });
   send({ type: "turn.completed" });
   process.exit(0);
 }
 if (${useFallback}) process.exit(1);
+let round = 0;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   if (id === undefined) continue;
@@ -244,6 +242,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (method === "thread/start" || method === "thread/resume") {
     send({ id, result: { thread: { id: "fixture-rpc-thread" } } });
   } else if (method === "turn/start") {
+    round += 1;
     const noNativeCommandApprovals =
       params.approvalPolicy === "never" ||
       (params.approvalPolicy &&
@@ -253,11 +252,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         params.approvalPolicy.granular.rules === false &&
         params.approvalPolicy.granular.skill_approval === false &&
         params.approvalPolicy.granular.request_permissions === false);
-    if (params.sandboxPolicy.type !== "externalSandbox" || !noNativeCommandApprovals) {
-      throw new Error("Plan should use only the external sandbox");
+    if (params.sandboxPolicy.type !== "readOnly" || !noNativeCommandApprovals) {
+      throw new Error("Plan should enforce Codex native readOnly sandboxPolicy, got: " + JSON.stringify(params.sandboxPolicy));
     }
-    savePlan(params.cwd);
-    send({ id, result: { turn: { id: "plan-turn" } } });
+    const reply = buildPlan(params.cwd, round);
+    send({ id, result: { turn: { id: "plan-turn-" + round } } });
+    send({ method: "item/completed", params: { item: { id: "msg-" + round, type: "agentMessage", text: reply } } });
     send({ method: "turn/completed", params: { turn: { status: "completed" } } });
   }
 }
@@ -279,7 +279,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         ["plan", useFallback ? "fresh_handoff" : "first_run"],
         ["plan", "native_resume"],
       ]);
-      expect(planMarkdown).toBe("- Inspect export const x = 1;\n".repeat(2));
+      expect(planMarkdown).toContain("- Inspect export const x = 1;");
       for (const root of [repoRoot, worktree.path!]) {
         expect(fs.readFileSync(path.join(root, "app.ts"), "utf8")).toBe("export const x = 1;\n");
       }

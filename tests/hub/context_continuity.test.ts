@@ -27,7 +27,7 @@ import {
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { DriverAttachOptions, HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { buildHealPrompt, buildTurnPrompt } from "../../src/hub/prompt.ts";
+import { buildTurnPrompt } from "../../src/hub/prompt.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { computeLatestContextUsage } from "../../src/web/lib/runUsage.ts";
 
@@ -159,62 +159,6 @@ describe("M0 context_brief pure utilities", () => {
     expect(computeLatestContextUsage([unreportedRun], [])).toBeNull();
   });
 
-  test("buildHealPrompt attempt #2 includes Hot Brief context instead of flying blind", async () => {
-    const repoRoot = makeTempGitRepo();
-    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
-    const task = await createTask(repoRoot, { title: "Fix auth", initialPrompt: "Add origin check to WS upgrade" });
-    await appendTaskMessage(repoRoot, task.id, { role: "user", text: "Add origin check to WS upgrade" });
-    await saveTaskPlan(repoRoot, task.id, "# Auth Plan\n- Check Origin header\n");
-    const state = getTask(repoRoot, task.id).state;
-    const checks = {
-      id: "chk-1",
-      ranAt: Date.now(),
-      codeTreeHash: "abc",
-      allPassed: false,
-      results: [
-        {
-          id: "r1",
-          checkId: "typecheck",
-          name: "typecheck",
-          command: "bun run typecheck",
-          passed: false,
-          exitCode: 2,
-          timedOut: false,
-          durationMs: 200,
-          outputPreview: "TS2304: Cannot find name foo",
-          logPath: "checks/chk-1-typecheck.log",
-          ranAt: Date.now(),
-        },
-      ],
-    };
-
-    const attempt1Prompt = buildHealPrompt({
-      projectRoot: repoRoot,
-      codeRoot: repoRoot,
-      task: state,
-      checks,
-      attempt: 1,
-      handoffMode: "native_resume",
-    });
-    expect(attempt1Prompt).not.toContain("### Original Task Request");
-    expect(attempt1Prompt).toContain("TS2304");
-
-    const attempt2Prompt = buildHealPrompt({
-      projectRoot: repoRoot,
-      codeRoot: repoRoot,
-      task: state,
-      checks,
-      attempt: 2,
-      handoffMode: "fresh_handoff",
-      workspace: { branch: "task/test", baseBranch: "main", changedFiles: ["src/server/auth.ts"] },
-    });
-    expect(attempt2Prompt).toContain("### Original Task Request");
-    expect(attempt2Prompt).toContain("Add origin check to WS upgrade");
-    expect(attempt2Prompt).toContain("Auth Plan");
-    expect(attempt2Prompt).toContain("src/server/auth.ts");
-    expect(attempt2Prompt).toContain("TS2304");
-  });
-
   test("buildTurnPrompt native_resume handles missing afterMessageId safely without scanning full history", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
@@ -327,17 +271,17 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     expect(observedPrompts[2]!.prompt).toContain("[Plan Updated]");
     expect(observedPrompts[2]!.prompt).toContain("# Updated Plan");
 
-    // Turn 4 (Switch to Model B -> edits foo.ts).
+    // Turn 4 (Switch to different runtime AGY -> triggers fresh_handoff + edits foo.ts).
     nextBehavior = "other_edit";
     await executor.dispatchTaskTurn(repoRoot, task.id, {
       text: "Refactor foo.ts",
-      runnerOverride: { harness: "codex", model: "gpt-6.2-astra" },
+      runnerOverride: { harness: "agy", model: "gemini-4-hydrogen" },
     });
     await waitForTaskIdle(executor, repoRoot, task.id);
     expect(observedPrompts[3]!.prompt).toContain("foo.ts");
     expect(observedPrompts[3]!.prompt).toContain(taskHandoffPath(repoRoot, task.id));
 
-    // Turn 5 (Switch BACK to Model A -> A gets [Workspace Modified Externally] listing foo.ts + B's message delta!).
+    // Turn 5 (Switch BACK to Codex -> Codex gets [Workspace Modified Externally] listing foo.ts + AGY's message delta!).
     nextBehavior = "noop";
     await executor.dispatchTaskTurn(repoRoot, task.id, {
       text: "Review B's edit and continue",
@@ -346,7 +290,7 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     await waitForTaskIdle(executor, repoRoot, task.id);
     expect(observedPrompts[4]!.prompt).toContain("[Workspace Modified Externally]");
     expect(observedPrompts[4]!.prompt).toContain("foo.ts");
-    expect(observedPrompts[4]!.prompt).toContain("Reply from gpt-6.2-astra");
+    expect(observedPrompts[4]!.prompt).toContain("Reply from gemini-4-hydrogen");
 
     // Living handoff.md archive exists and contains real structured summary.
     const handoffText = fs.readFileSync(taskHandoffPath(repoRoot, task.id), "utf8");
@@ -418,7 +362,7 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     const latest = getTask(repoRoot, task.id).state;
     expect(promptActuallySentOnSecondCall).toContain("Original big requirement");
     expect(latest.runs.at(-1)?.handoffMode).toBe("fresh_handoff");
-    expect(latest.providerSessions["lead::codex::gpt-6.2-sol"]?.sessionId).toBe("sess-new");
+    expect(latest.providerSessions["lead::codex"]?.sessionId).toBe("sess-new");
   });
 
   test("6: Headless expired session automatically invalidates cursor and retries once with fresh_handoff", async () => {
@@ -495,8 +439,8 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     const state = getTask(repoRoot, task.id).state;
     expect(state.runs.at(-1)?.status).toBe("succeeded");
     expect(state.runs.at(-1)?.handoffMode).toBe("fresh_handoff");
-    expect(state.providerSessions["lead::agy::gemini-4-hydrogen"]?.sessionId).toBe("agy-sess-2");
-    expect(state.providerSessions["lead::agy::gemini-4-hydrogen"]?.healthy).toBe(true);
+    expect(state.providerSessions["lead::agy"]?.sessionId).toBe("agy-sess-2");
+    expect(state.providerSessions["lead::agy"]?.healthy).toBe(true);
   });
 
   test("7: /compact sets compactedUpToMessageId, carries modifiedFiles, and excludes pre-compaction messages from next Hot Brief", async () => {

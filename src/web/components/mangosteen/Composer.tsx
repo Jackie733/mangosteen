@@ -655,11 +655,14 @@ export function Composer({
         const matchedActiveRun = dispatched?.runId
           ? (useStreamStore.getState().activeRuns[dispatched.runId] ?? null)
           : null;
-        // Pre-populate detail + task list cache BEFORE selectTask so frame 1 renders with zero skeleton flash.
+        // Pre-populate detail + task list cache BEFORE selectTask so frame 1 renders with zero skeleton flash,
+        // then mark the task detail stale so any fast run/fallback settled while POST /api/tasks was in flight
+        // reconciles immediately instead of waiting for staleTime (10s).
         applyAuthoritativeTaskDetail(projectId, res.detail, {
           activeRun: matchedActiveRun,
           upsertTaskList: true,
         });
+        void queryClient.invalidateQueries({ queryKey: qk.task(projectId, res.detail.state.id) });
         void queryClient.invalidateQueries({ queryKey: projectId ? ["tasks", projectId] : ["tasks"] });
         void queryClient.invalidateQueries({ queryKey: qk.hub });
         void queryClient.invalidateQueries({ queryKey: qk.hubAttention });

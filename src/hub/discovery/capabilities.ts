@@ -580,10 +580,22 @@ export function normalizeAgyModels(specs: RawModelSpec[]): RawModelSpec[] {
       });
     } else {
       const single = entries[0]!.raw;
+      // Preserve explicit metadata from live CLI/ACP discovery; only lock fixed-policy models
+      // (e.g. orchestrator) to empty efforts, and leave brand-new unknown models permissive
+      // instead of locking out their reasoning-effort selector.
+      const inferred =
+        single.supportedEfforts !== undefined
+          ? undefined
+          : /orchestrator/i.test(single.id)
+            ? { supportedEfforts: [] as ReasoningEffort[] }
+            : inferVendorModelEffortSpec(single.id);
+      const effectiveEfforts = single.supportedEfforts ?? inferred?.supportedEfforts;
+      const effectiveDefault = single.defaultEffort ?? inferred?.defaultEffort;
       out.push({
         ...single,
         provider: "google-antigravity",
-        supportedEfforts: [],
+        ...(effectiveEfforts !== undefined ? { supportedEfforts: effectiveEfforts } : {}),
+        ...(effectiveDefault !== undefined ? { defaultEffort: effectiveDefault } : {}),
       });
     }
   }

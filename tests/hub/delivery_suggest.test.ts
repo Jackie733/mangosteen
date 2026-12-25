@@ -651,11 +651,8 @@ describe("HubExecutor.summarizeDelivery", () => {
   test("drains a turn queued during the reservation when summarize startup fails", async () => {
     const repoRoot = makeTempGitRepo();
     const { task } = await setupTaskWithChange(repoRoot);
-    // Force the real startup-failure path: with the OS sandbox disabled and a
-    // driver without native sandboxing, startRunInternal throws after the
-    // reservation is taken but before any run is registered or spawned.
-    const prevSandboxEnv = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
-    process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
+    // Force the real startup-failure path: resolveSpawn throws after the reservation is
+    // taken but before any run is registered or spawned, while subsequent queued turns succeed.
     let executor!: HubExecutor;
     let summarizeResolveCalls = 0;
     let turnAttachCalls = 0;
@@ -670,11 +667,12 @@ describe("HubExecutor.summarizeDelivery", () => {
           // resolveSpawn runs synchronously while summarizeDelivery still
           // holds the startup reservation, so this dispatch
           // deterministically queues instead of steering or racing the
-          // startup. The sandbox check right after this throws.
+          // startup. Throwing here exercises the startup-failure cleanup path.
           queuedDispatch = executor.dispatchTaskTurn(repoRoot, task.id, {
             text: "总结启动失败期间发送的修改请求",
             dispatch: "steer",
           });
+          throw new Error("simulated summarize startup failure");
         }
         return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
       },
@@ -704,47 +702,42 @@ describe("HubExecutor.summarizeDelivery", () => {
       driverRegistry: new RunDriverRegistry([driver]),
     });
 
-    try {
-      const res = await executor.summarizeDelivery(repoRoot, task.id, {
-        target: { harness: "codex", model: "gpt" },
-      });
-      expect(res.source).toBe("fallback");
-      expect(res.reason).toBe("run_start_failed");
-      expect(summarizeResolveCalls).toBe(1);
+    const res = await executor.summarizeDelivery(repoRoot, task.id, {
+      target: { harness: "codex", model: "gpt" },
+    });
+    expect(res.source).toBe("fallback");
+    expect(res.reason).toBe("run_start_failed");
+    expect(summarizeResolveCalls).toBe(1);
 
-      // The modification request sent during the reservation queued (never
-      // steered into the read-only summarize session).
-      expect(queuedDispatch).not.toBeNull();
-      const dispatched = await queuedDispatch!;
-      expect(dispatched.kind).toBe("queued");
-      expect(steerCalls).toBe(0);
+    // The modification request sent during the reservation queued (never
+    // steered into the read-only summarize session).
+    expect(queuedDispatch).not.toBeNull();
+    const dispatched = await queuedDispatch!;
+    expect(dispatched.kind).toBe("queued");
+    expect(steerCalls).toBe(0);
 
-      // With the reservation released and no completion callback to drain
-      // for it, the queued turn must still be resumed and actually run.
-      const drainDeadline = Date.now() + 5_000;
-      let drained = false;
-      while (Date.now() < drainDeadline) {
-        const messages = getTask(repoRoot, task.id).state.messages;
-        if (messages.some((m) => m.text.includes("已在总结启动失败后执行排队请求。"))) {
-          drained = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 25));
+    // With the reservation released and no completion callback to drain
+    // for it, the queued turn must still be resumed and actually run.
+    const drainDeadline = Date.now() + 5_000;
+    let drained = false;
+    while (Date.now() < drainDeadline) {
+      const messages = getTask(repoRoot, task.id).state.messages;
+      if (messages.some((m) => m.text.includes("已在总结启动失败后执行排队请求。"))) {
+        drained = true;
+        break;
       }
-      expect(drained).toBe(true);
-      expect(turnAttachCalls).toBeGreaterThanOrEqual(1);
-      expect(steerCalls).toBe(0);
-
-      const idleDeadline = Date.now() + 5_000;
-      while (executor.isTaskBusy(repoRoot, task.id) && Date.now() < idleDeadline) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
-      expect(getTask(repoRoot, task.id).state.queuedTurns).toHaveLength(0);
-    } finally {
-      if (prevSandboxEnv === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
-      else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = prevSandboxEnv;
+      await new Promise((r) => setTimeout(r, 25));
     }
+    expect(drained).toBe(true);
+    expect(turnAttachCalls).toBeGreaterThanOrEqual(1);
+    expect(steerCalls).toBe(0);
+
+    const idleDeadline = Date.now() + 5_000;
+    while (executor.isTaskBusy(repoRoot, task.id) && Date.now() < idleDeadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
+    expect(getTask(repoRoot, task.id).state.queuedTurns).toHaveLength(0);
   });
 
   test("falls back without throwing when the driver fails", async () => {

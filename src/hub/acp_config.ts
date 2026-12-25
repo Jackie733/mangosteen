@@ -35,6 +35,8 @@ export interface CustomAcpAgentConfig {
   defaultEffort?: ReasoningEffort;
   /** Optional per-model reasoning effort overrides keyed by model ID in `models`. */
   modelEfforts?: Record<string, CustomAcpModelEffortSpec>;
+  /** Opt out of warm protocol worker pooling for this agent (defaults to true). */
+  warmPool?: boolean;
   enabled?: boolean;
 }
 
@@ -54,6 +56,7 @@ export interface SanitizedCustomAcpAgent {
   supportedEfforts?: ReasoningEffort[];
   defaultEffort?: ReasoningEffort;
   modelEfforts?: Record<string, CustomAcpModelEffortSpec>;
+  warmPool?: boolean;
   enabled: boolean;
 }
 
@@ -263,6 +266,17 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     }
   }
 
+  let warmPool: boolean | undefined;
+  if (raw.warmPool !== undefined) {
+    if (typeof raw.warmPool !== "boolean") {
+      throw new MangosteenError("corrupt_record", `acp.json 中 ${indexLabel}.warmPool 必须是布尔值`, {
+        messageKey: "acp.errConfigCorrupt",
+        messageParams: { field: `${indexLabel}.warmPool` },
+      });
+    }
+    warmPool = raw.warmPool;
+  }
+
   let enabled = true;
   if (raw.enabled !== undefined) {
     if (typeof raw.enabled !== "boolean") {
@@ -285,6 +299,7 @@ export function validateCustomAcpAgent(raw: unknown, indexLabel = "agent"): Cust
     ...(supportedEfforts !== undefined ? { supportedEfforts } : {}),
     ...(defaultEffort ? { defaultEffort } : {}),
     ...(modelEfforts && Object.keys(modelEfforts).length > 0 ? { modelEfforts } : {}),
+    ...(warmPool !== undefined ? { warmPool } : {}),
     enabled,
   };
 }

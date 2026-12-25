@@ -5,7 +5,7 @@ import { withCodeRootLock } from "./code_lock.ts";
 import { MangosteenError } from "./errors.ts";
 import { atomicWriteJson, canonicalRoot, listDirSafe, readJsonStrict, resolveSafePath } from "./fs.ts";
 import { isGeneralWorkspace } from "./general_workspace.ts";
-import { isAncestorCommit } from "./git.ts";
+import { isAncestorCommit, resolveSnapshotParentHead } from "./git.ts";
 import { execGit, revParseCommit } from "./git/commands.ts";
 import {
   computeTaskPlanSha256,
@@ -60,10 +60,34 @@ function isPreDispatchFailureRun(run: AgentRunRecord): boolean {
   );
 }
 
+function runtimeBucketKeyForRunOrCursor(harness: string, model: string): string {
+  if (harness === "acp") {
+    const slash = model.indexOf("/");
+    if (slash > 0) {
+      const agentId = model.slice(0, slash);
+      const bare = model.slice(slash + 1);
+      const provSlash = bare.indexOf("/");
+      if (provSlash > 0) {
+        const provider = bare.slice(0, provSlash).toLowerCase();
+        if (/^[a-z0-9][a-z0-9._-]{0,31}$/.test(provider)) {
+          return `acp::${agentId}::${provider}`;
+        }
+      }
+      return `acp::${agentId}`;
+    }
+  }
+  return harness;
+}
+
 function runTouchesProviderCursor(run: AgentRunRecord, cursor: ProviderSessionCursor): boolean {
   if (run.id === cursor.lastSyncedRunId || run.id === cursor.lastDispatchId) return true;
   if (run.nativeSessionId && run.nativeSessionId === cursor.sessionId) return true;
-  if (run.harness === cursor.harness && run.model === cursor.model) return true;
+  if (
+    runtimeBucketKeyForRunOrCursor(run.harness, run.model) ===
+    runtimeBucketKeyForRunOrCursor(cursor.harness, cursor.model)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -76,9 +100,15 @@ function runTouchesProviderCursor(run: AgentRunRecord, cursor: ProviderSessionCu
 function resolvePreservedProviderSessions(input: {
   providerSessions: Record<string, ProviderSessionCursor>;
   keptMessageIds: ReadonlySet<string>;
+  removedMessages: readonly TaskMessage[];
   rewoundRuns: readonly AgentRunRecord[];
   postCodeTreeHash: string | null;
 }): Record<string, ProviderSessionCursor> {
+  // Rewinding across a native `/compact` message invalidates in-place compacted remote sessions
+  // whose `lastSyncedMessageId` was preserved prior to compaction.
+  if (input.removedMessages.some((m) => m.role === "user" && m.slashCommand === "compact")) {
+    return {};
+  }
   const preserved: Record<string, ProviderSessionCursor> = {};
   for (const [bucketKey, cursor] of Object.entries(input.providerSessions)) {
     if (!cursor?.healthy || !cursor.sessionId) continue;
@@ -202,6 +232,28 @@ function resolveTargetCodeCheckpoint(
   }
 
   return { gitCommit: null, baseHead: null, indexTree: null, kind: "none" };
+}
+
+async function normalizeInferredCheckpointBaseHead(
+  state: TaskState,
+  resolved: ResolvedCodeCheckpoint,
+): Promise<ResolvedCodeCheckpoint> {
+  if (
+    resolved.kind !== "inferred" ||
+    !resolved.gitCommit ||
+    resolved.baseHead !== resolved.gitCommit ||
+    !state.worktree.path ||
+    !fs.existsSync(state.worktree.path)
+  ) {
+    return resolved;
+  }
+  // Legacy fallback may reference a synthetic `mgs-wip-snapshot` commit stored in `run.wipCommitHash`;
+  // resolve its real parent commit so `restoreTaskWorktreeToCheckpoint` never resets HEAD onto a synthetic snapshot.
+  const realHead = await resolveSnapshotParentHead(canonicalRoot(state.worktree.path), resolved.gitCommit);
+  if (realHead && realHead !== resolved.baseHead) {
+    return { ...resolved, baseHead: realHead };
+  }
+  return resolved;
 }
 
 async function resolveEffectiveWorktreeBaseHeadForRewind(
@@ -428,7 +480,10 @@ export async function previewTaskRewind(
   }
 
   const isGeneral = isGeneralWorkspace(base);
-  const resolved = resolveTargetCodeCheckpoint(base, state, targetIdx);
+  const resolved = await normalizeInferredCheckpointBaseHead(
+    state,
+    resolveTargetCodeCheckpoint(base, state, targetIdx),
+  );
   let canRestoreCode = false;
   let affectedFiles: TaskRewindPreview["affectedFiles"] = [];
   let diffStats: TaskDiffStats = { additions: 0, deletions: 0, filesChanged: 0 };
@@ -510,7 +565,10 @@ export async function rewindTaskToMessage(
   let willRestorePlan = false;
 
   if (wantsCodeRestore) {
-    resolvedGit = resolveTargetCodeCheckpoint(base, current, targetIdx);
+    resolvedGit = await normalizeInferredCheckpointBaseHead(
+      current,
+      resolveTargetCodeCheckpoint(base, current, targetIdx),
+    );
     const hasPlanRestore =
       targetMsg.checkpoint !== undefined &&
       targetMsg.checkpoint.planHash !== undefined &&
@@ -653,6 +711,7 @@ export async function rewindTaskToMessage(
       const preservedProviderSessions = resolvePreservedProviderSessions({
         providerSessions: latest.providerSessions,
         keptMessageIds: keptIds,
+        removedMessages: removedSlice,
         rewoundRuns,
         postCodeTreeHash,
       });

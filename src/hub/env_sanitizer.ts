@@ -14,8 +14,36 @@ export interface SanitizeEnvOptions {
   extraAllowlist?: readonly string[];
   /** Set `false` to skip reading `hub.json` `sandbox.extraEnvAllowlist`. Defaults to `true`. */
   includeHubConfig?: boolean;
-  /** Explicit overrides applied AFTER allowlist filtering (`undefined` deletes a key). */
+  /**
+   * Explicitly enable strict allowlist sanitization (used by `--untrusted-sandbox` / `MANGOSTEEN_UNTRUSTED_SANDBOX=1`).
+   * When omitted, defaults to local high-trust minimal blacklist unless `MANGOSTEEN_UNTRUSTED_SANDBOX=1` is set.
+   */
+  strict?: boolean;
+  /** Explicit overrides applied AFTER filtering (`undefined` deletes a key). */
   overrides?: Record<string, string | undefined>;
+}
+
+/** Hub-owned internal control-plane secrets stripped even in local high-trust mode. */
+const INTERNAL_HUB_SECRET_EXACT_KEYS = new Set<string>([
+  "MANGOSTEEN_AUTH_TOKEN",
+  "MANGOSTEEN_AUTH_PASSWORD",
+  "MANGOSTEEN_SESSION_SECRET",
+  "MANGOSTEEN_NODE_TOKEN",
+  "MANGOSTEEN_FEISHU_APP_SECRET",
+  "MANGOSTEEN_FEISHU_ENCRYPT_KEY",
+  "MANGOSTEEN_FEISHU_VERIFICATION_TOKEN",
+  "MANGOSTEEN_WEBHOOK_SECRET",
+]);
+
+const INTERNAL_HUB_SECRET_PREFIXES = ["MANGOSTEEN_HUB_SECRET"] as const;
+
+export function isStrictEnvSanitizerEnabled(baseEnv: NodeJS.ProcessEnv = process.env): boolean {
+  return baseEnv.MANGOSTEEN_UNTRUSTED_SANDBOX === "1";
+}
+
+function isInternalHubSecretKey(key: string): boolean {
+  if (INTERNAL_HUB_SECRET_EXACT_KEYS.has(key)) return true;
+  return INTERNAL_HUB_SECRET_PREFIXES.some((prefix) => key.startsWith(prefix));
 }
 
 const BASE_POSIX_ENV_KEYS = new Set<string>([
@@ -271,16 +299,38 @@ function matchesHarnessRule(key: string, harness: HarnessId): boolean {
 }
 
 /**
- * Builds a strict allowlist-sanitized environment for child processes (Agents, Checks, Preview,
- * Worktree setup scripts, custom ACP probes, and PTY terminals).
+ * Builds the child environment for subprocesses (Agents, Checks, Preview, Worktree setup,
+ * custom ACP probes, and PTY terminals).
  *
- * Host business tokens, cloud credentials, and cross-harness API keys are stripped by default
- * while preserving POSIX/terminal basics, upper+lower proxy/TLS variables, developer toolchains
- * (`mise`, `bun`, `node`, `cargo`, `go`, `pyenv`, `playwright`, `git`, etc.), and strictly
- * scoped per-harness auth variables.
+ * - Default (Local High-Trust Minimal Blacklist): preserves host developer toolchain,
+ *   SSH agent, authenticated proxies, cloud/package credentials, and MCP API keys while
+ *   stripping Mangosteen Hub's own internal control-plane secret env vars.
+ * - Strict Mode (`options.strict === true` or `MANGOSTEEN_UNTRUSTED_SANDBOX=1`): applies
+ *   the legacy strict allowlist + credential-key scrubbing for untrusted multi-tenant runs.
  */
 export function buildSanitizedChildEnv(options: SanitizeEnvOptions): Record<string, string | undefined> {
   const source = options.baseEnv ?? process.env;
+  const strict = options.strict ?? isStrictEnvSanitizerEnabled(source);
+
+  if (!strict) {
+    const out: Record<string, string | undefined> = {};
+    for (const [key, val] of Object.entries(source)) {
+      if (val === undefined) continue;
+      if (isInternalHubSecretKey(key)) continue;
+      out[key] = val;
+    }
+    if (options.overrides) {
+      for (const [key, val] of Object.entries(options.overrides)) {
+        if (val === undefined) {
+          delete out[key];
+        } else {
+          out[key] = val;
+        }
+      }
+    }
+    return out;
+  }
+
   const extraPatterns: string[] = [
     ...parseEnvAllowlistString(source.MANGOSTEEN_EXTRA_ENV_ALLOWLIST),
     ...(options.includeHubConfig !== false ? readHubExtraEnvAllowlist(source) : []),
@@ -291,6 +341,7 @@ export function buildSanitizedChildEnv(options: SanitizeEnvOptions): Record<stri
   const out: Record<string, string | undefined> = {};
   for (const [key, val] of Object.entries(source)) {
     if (val === undefined) continue;
+    if (isInternalHubSecretKey(key)) continue;
     let allowed = false;
     if (BASE_POSIX_ENV_KEYS.has(key)) {
       allowed = true;

@@ -12,6 +12,8 @@ export interface EmbeddedWebAssets {
   xtermCss?: string;
   /** base64 encoded bytes */
   mermaidJs?: string;
+  /** base64 encoded bytes */
+  chartJs?: string;
 }
 
 let embeddedAssets: EmbeddedWebAssets | null = null;

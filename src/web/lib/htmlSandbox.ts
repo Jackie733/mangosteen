@@ -25,6 +25,46 @@ export const SANDBOX_DEFAULT_HEIGHT = 380;
 export const MAX_SANDBOX_DRAFT_CHARS = 2000;
 export const MAX_SANDBOX_ERROR_CHARS = 400;
 
+/**
+ * Compact offline Tailwind-compatible utility CSS kit injected into air-gapped HTML prototypes
+ * so models can use standard utility classes without relying on external CDNs (`connect-src 'none'`).
+ */
+export const SANDBOX_UTILITY_CSS = `
+:root{--mgs-bg:#fff;--mgs-fg:#0f172a;--mgs-muted:#64748b;--mgs-card:#f8fafc;--mgs-border:#e2e8f0;--mgs-accent:#2563eb;}
+:root[data-theme="dark"]{--mgs-bg:#0b0f19;--mgs-fg:#e2e8f0;--mgs-muted:#94a3b8;--mgs-card:#111827;--mgs-border:#1f2937;--mgs-accent:#60a5fa;}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--mgs-bg);color:var(--mgs-fg);line-height:1.5;}
+.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.block{display:block}.hidden{display:none}
+.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-center{align-items:center}.items-start{align-items:flex-start}
+.justify-between{justify-content:space-between}.justify-center{justify-content:center}.flex-1{flex:1 1 0%}
+.grid-cols-1{grid-template-columns:repeat(1,minmax(0,1fr))}.grid-cols-2{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-cols-3{grid-template-columns:repeat(3,minmax(0,1fr))}.grid-cols-4{grid-template-columns:repeat(4,minmax(0,1fr))}
+.gap-1{gap:.25rem}.gap-2{gap:.5rem}.gap-3{gap:.75rem}.gap-4{gap:1rem}.gap-6{gap:1.5rem}
+.p-2{padding:.5rem}.p-3{padding:.75rem}.p-4{padding:1rem}.p-5{padding:1.25rem}.p-6{padding:1.5rem}.px-2{padding-left:.5rem;padding-right:.5rem}.px-3{padding-left:.75rem;padding-right:.75rem}.px-4{padding-left:1rem;padding-right:1rem}.py-1{padding-top:.25rem;padding-bottom:.25rem}.py-2{padding-top:.5rem;padding-bottom:.5rem}.py-3{padding-top:.75rem;padding-bottom:.75rem}
+.m-0{margin:0}.mt-1{margin-top:.25rem}.mt-2{margin-top:.5rem}.mt-3{margin-top:.75rem}.mt-4{margin-top:1rem}.mb-2{margin-bottom:.5rem}.mb-3{margin-bottom:.75rem}.mb-4{margin-bottom:1rem}.mx-auto{margin-left:auto;margin-right:auto}
+.w-full{width:100%}.max-w-3xl{max-width:48rem}.max-w-4xl{max-width:56rem}.max-w-5xl{max-width:64rem}.max-w-6xl{max-width:72rem}
+.text-xs{font-size:.75rem}.text-sm{font-size:.875rem}.text-base{font-size:1rem}.text-lg{font-size:1.125rem}.text-xl{font-size:1.25rem}.text-2xl{font-size:1.5rem}
+.font-medium{font-weight:500}.font-semibold{font-weight:600}.font-bold{font-weight:700}.font-mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.text-muted{color:var(--mgs-muted)}.text-slate-500,.text-gray-500{color:var(--mgs-muted)}.text-blue-600{color:var(--mgs-accent)}.text-emerald-600{color:#059669}.text-rose-600{color:#e11d48}.text-amber-600{color:#d97706}
+.bg-white,.bg-card{background:var(--mgs-card)}.bg-slate-50,.bg-gray-50{background:var(--mgs-card)}.bg-blue-600{background:#2563eb;color:#fff}.bg-emerald-600{background:#059669;color:#fff}
+.border{border:1px solid var(--mgs-border)}.border-b{border-bottom:1px solid var(--mgs-border)}.border-t{border-top:1px solid var(--mgs-border)}
+.rounded{border-radius:.25rem}.rounded-md{border-radius:.375rem}.rounded-lg{border-radius:.5rem}.rounded-xl{border-radius:.75rem}.rounded-full{border-radius:9999px}
+.shadow-sm{box-shadow:0 1px 2px rgba(0,0,0,.06)}.shadow{box-shadow:0 2px 8px rgba(0,0,0,.08)}.cursor-pointer{cursor:pointer}.overflow-auto{overflow:auto}.truncate{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+`.trim();
+
+const EXTERNAL_SCRIPT_OR_LINK_RE =
+  /<script\b[^>]*\bsrc\s*=\s*(?:"https?:\/\/[^"]*"|'https?:\/\/[^']*')[^>]*>\s*<\/script>|<link\b[^>]*\bhref\s*=\s*(?:"https?:\/\/[^"]*"|'https?:\/\/[^']*')[^>]*>/gi;
+const CHART_USAGE_RE = /\bnew\s+Chart\s*\(|\bChart\.(?:register|defaults)\b|chart(?:\.umd)?(?:\.min)?\.js/i;
+const UTILITY_CLASS_RE = /cdn\.tailwindcss\.com|\bclass\s*=\s*["'][^"']*\b(?:flex|grid|grid-cols-\d|gap-\d|rounded-(?:md|lg|xl)|px-\d|py-\d|bg-(?:white|slate|gray|blue|emerald)|text-(?:xs|sm|lg|xl))\b/i;
+
+export function detectSandboxVendorNeeds(rawHtml: string): {
+  needsChartJs: boolean;
+  needsUtilityCss: boolean;
+} {
+  return {
+    needsChartJs: CHART_USAGE_RE.test(rawHtml),
+    needsUtilityCss: UTILITY_CLASS_RE.test(rawHtml),
+  };
+}
+
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const HTML_LANG_RE = /^(?:html|htm|xhtml)$/i;
 const HTML_FILE_RE = /\.html?$/i;
@@ -98,7 +138,10 @@ export function extractHtmlDocumentTitle(code: string): string | null {
 }
 
 export function stripUnsafeDocumentDirectives(html: string): string {
-  return html.replace(META_CSP_OR_REFRESH_RE, "").replace(BASE_TAG_RE, "");
+  return html
+    .replace(META_CSP_OR_REFRESH_RE, "")
+    .replace(BASE_TAG_RE, "")
+    .replace(EXTERNAL_SCRIPT_OR_LINK_RE, "");
 }
 
 function serializeJsString(value: string): string {
@@ -197,19 +240,33 @@ window.addEventListener("load",function(){measure();setTimeout(measure,250);});
  */
 export function buildSandboxedHtmlDoc(
   rawHtml: string,
-  opts: { token: string; theme: "light" | "dark" },
+  opts: { token: string; theme: "light" | "dark"; vendorChartJs?: string },
 ): string {
   const theme = opts.theme === "dark" ? "dark" : "light";
   const bridgeBody = buildInjectedBridgeScriptBody(opts.token, theme);
+  const vendorNeeds = detectSandboxVendorNeeds(rawHtml);
+  const chartJsCode = opts.vendorChartJs?.trim() || "";
 
   if (typeof DOMParser !== "undefined") {
     const parser = new DOMParser();
     const doc = parser.parseFromString(rawHtml, "text/html");
 
-    // Remove attacker-supplied CSP, meta-refresh, and <base> elements via real DOM traversal.
-    for (const el of Array.from(doc.querySelectorAll("meta[http-equiv], base"))) {
-      if (el.tagName.toLowerCase() === "base") {
+    // Remove attacker-supplied CSP, meta-refresh, <base>, and external CDN script/stylesheet tags
+    // (external scripts are blocked by CSP anyway; stripping avoids noisy load errors when local vendor replaces them).
+    for (const el of Array.from(doc.querySelectorAll("meta[http-equiv], base, script[src], link[href]"))) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === "base") {
         el.remove();
+        continue;
+      }
+      if (tag === "script") {
+        const src = (el.getAttribute("src") ?? "").trim();
+        if (/^https?:\/\//i.test(src)) el.remove();
+        continue;
+      }
+      if (tag === "link") {
+        const href = (el.getAttribute("href") ?? "").trim();
+        if (/^https?:\/\//i.test(href)) el.remove();
         continue;
       }
       const equiv = (el.getAttribute("http-equiv") ?? "").trim().toLowerCase();
@@ -242,13 +299,21 @@ export function buildSandboxedHtmlDoc(
 
     const baseStyle = doc.createElement("style");
     baseStyle.setAttribute("data-mgs-base", "1");
-    baseStyle.textContent = `:root{color-scheme:${theme};}*,*::before,*::after{box-sizing:border-box;}`;
+    baseStyle.textContent = `:root{color-scheme:${theme};}*,*::before,*::after{box-sizing:border-box;}${vendorNeeds.needsUtilityCss ? `\n${SANDBOX_UTILITY_CSS}` : ""}`;
 
     const bridgeScript = doc.createElement("script");
     bridgeScript.setAttribute("data-mgs-bridge", "1");
     bridgeScript.textContent = bridgeBody;
 
-    head.prepend(charsetMeta, cspMeta, viewportMeta, baseStyle, bridgeScript);
+    const headNodes: Node[] = [charsetMeta, cspMeta, viewportMeta, baseStyle, bridgeScript];
+    if (chartJsCode) {
+      const chartScript = doc.createElement("script");
+      chartScript.setAttribute("data-mgs-vendor", "chartjs");
+      chartScript.textContent = chartJsCode;
+      headNodes.push(chartScript);
+    }
+
+    head.prepend(...headNodes);
     return `<!doctype html>\n${htmlEl.outerHTML}`;
   }
 
@@ -258,8 +323,9 @@ export function buildSandboxedHtmlDoc(
     `<meta charset="utf-8">`,
     `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_HTML_CSP}">`,
     `<meta name="viewport" content="width=device-width, initial-scale=1">`,
-    `<style data-mgs-base="1">:root{color-scheme:${theme};}*,*::before,*::after{box-sizing:border-box;}</style>`,
+    `<style data-mgs-base="1">:root{color-scheme:${theme};}*,*::before,*::after{box-sizing:border-box;}${vendorNeeds.needsUtilityCss ? `\n${SANDBOX_UTILITY_CSS}` : ""}</style>`,
     `<script data-mgs-bridge="1">${bridgeBody}</script>`,
+    ...(chartJsCode ? [`<script data-mgs-vendor="chartjs">${chartJsCode.replace(/<\/script/gi, "<\\/script")}</script>`] : []),
   ].join("\n");
 
   return [
@@ -283,7 +349,7 @@ export function buildSandboxedHtmlDoc(
  */
 export function buildSandboxedShellDoc(
   rawHtml: string,
-  opts: { token: string; theme: "light" | "dark" },
+  opts: { token: string; theme: "light" | "dark"; vendorChartJs?: string },
 ): string {
   const innerDoc = buildSandboxedHtmlDoc(rawHtml, opts);
   const safeToken = serializeJsString(opts.token);

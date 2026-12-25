@@ -43,7 +43,7 @@ import {
 } from "../core/types.ts";
 import { checkoutMainWorkspaceBranch, readCurrentGitBranch } from "../core/git.ts";
 import { revParseCommit } from "../core/git/commands.ts";
-import { buildDeterministicCompaction, buildLivingHandoffMarkdown } from "./context_brief.ts";
+import { buildLivingHandoffMarkdown, buildPromotionBrief } from "./context_brief.ts";
 import { parseScopedProjectId } from "./nodes/types.ts";
 import type { HubExecutor } from "./executor.ts";
 import type { NodeTunnelServer } from "./nodes/node_tunnel_server.ts";
@@ -201,11 +201,11 @@ export function prepareGeneralTaskPromoteBundle(input: {
   let compactedSummary: string | null = null;
   let handoffMarkdown: string | null = null;
   if (hasDiscussion) {
-    const compacted = buildDeterministicCompaction({
+    const promoBrief = buildPromotionBrief({
       projectRoot: sourceBase,
       task: sourceTask,
     });
-    compactedSummary = `Inherited from general conversation "${sourceTask.title}" (${sourceTask.id}):\n\n${compacted.summary}`;
+    compactedSummary = `Inherited from general conversation "${sourceTask.title}" (${sourceTask.id}):\n\n${promoBrief}`;
     try {
       handoffMarkdown = buildLivingHandoffMarkdown({
         projectRoot: sourceBase,

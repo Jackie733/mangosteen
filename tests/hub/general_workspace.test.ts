@@ -259,25 +259,32 @@ describe("General Workspace (Non-Project Conversations)", () => {
       },
     };
 
-    const executor = new HubExecutor({
-      initialHarnesses: [],
-      driverRegistry: new RunDriverRegistry([realShellDriver]),
-    });
+    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
+    try {
+      const executor = new HubExecutor({
+        initialHarnesses: [],
+        driverRegistry: new RunDriverRegistry([realShellDriver]),
+      });
 
-    await executor.dispatchTaskTurn(root, task.id, { text: "测试沙箱写入", mode: "auto" });
-    const deadline = Date.now() + 5_000;
-    while (executor.getActiveTaskIdsForRoot(root).size > 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
+      await executor.dispatchTaskTurn(root, task.id, { text: "测试沙箱写入", mode: "auto" });
+      const deadline = Date.now() + 5_000;
+      while (executor.getActiveTaskIdsForRoot(root).size > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const scratchFile = path.join(generalTaskScratchDirPath(task.id), "scratch-ok.txt");
+      expect(fs.existsSync(scratchFile)).toBe(true);
+      expect(fs.existsSync(siblingTarget)).toBe(false);
+      expect(fs.existsSync(metaTarget)).toBe(false);
+      const detail = getTask(root, task.id);
+      const reply = detail.state.messages.find((m) => m.role === "assistant")?.text ?? "";
+      expect(reply).toContain("SIBLING_BLOCKED");
+      expect(reply).toContain("META_BLOCKED");
+    } finally {
+      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
     }
-
-    const scratchFile = path.join(generalTaskScratchDirPath(task.id), "scratch-ok.txt");
-    expect(fs.existsSync(scratchFile)).toBe(true);
-    expect(fs.existsSync(siblingTarget)).toBe(false);
-    expect(fs.existsSync(metaTarget)).toBe(false);
-    const detail = getTask(root, task.id);
-    const reply = detail.state.messages.find((m) => m.role === "assistant")?.text ?? "";
-    expect(reply).toContain("SIBLING_BLOCKED");
-    expect(reply).toContain("META_BLOCKED");
   });
 
   test("formats general mode-switch prompt cleanly and suppresses pure_read_drift warnings", async () => {
@@ -412,10 +419,10 @@ describe("General Workspace (Non-Project Conversations)", () => {
     expect(() => updateHubProject(project.id, { root: generalDir })).toThrow(/通用会话目录/);
   });
 
-  test("fails closed in general Auto mode when OS sandbox is unavailable unless explicitly opted in", async () => {
+  test("runs smoothly in general Auto mode when OS sandbox is unavailable (no fail-closed strike)", async () => {
     setupIsolatedHub();
     const { root } = ensureGeneralWorkspaceInitializedSync();
-    const task = await createTask(root, { title: "无沙箱保护测试" });
+    const task = await createTask(root, { title: "无沙箱平滑降级测试" });
 
     const mockDriver: HarnessRunDriver = {
       id: "headless_cli",
@@ -437,16 +444,9 @@ describe("General Workspace (Non-Project Conversations)", () => {
     };
 
     const prevDisable = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
-    const prevAllow = process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL;
     process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
-    delete process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL;
     try {
       const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
-      await expect(
-        executor.dispatchTaskTurn(root, task.id, { text: "写个脚本", mode: "auto" }),
-      ).rejects.toThrow("所需系统沙箱不可用");
-
-      process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL = "1";
       const dispatched = await executor.dispatchTaskTurn(root, task.id, { text: "写个脚本", mode: "auto" });
       expect(dispatched.kind).toBe("dispatched");
       const deadline = Date.now() + 5_000;
@@ -457,8 +457,6 @@ describe("General Workspace (Non-Project Conversations)", () => {
     } finally {
       if (prevDisable === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
       else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = prevDisable;
-      if (prevAllow === undefined) delete process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL;
-      else process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL = prevAllow;
     }
   });
 

@@ -27,7 +27,7 @@ export interface SteerResult {
   detail?: string;
 }
 
-export type RunPermissionPolicy = "active_review" | "write";
+export type RunPermissionPolicy = "active_review" | "plan" | "write";
 
 export type RunDriverId = "codex_app_server" | "acp" | "headless_cli";
 
@@ -84,6 +84,8 @@ export interface NativeSlashPromptPayload {
   contextPrefix: string;
   /** True for zero-arg local query commands like `/usage` that must not carry trailing text. */
   isNoArgCommand?: boolean;
+  /** True when the command MUST run on an existing resumed session (e.g. native `/compact`) and never start an empty `session/new`. */
+  requireExistingSession?: boolean;
 }
 
 export interface DriverAttachOptions {
@@ -124,8 +126,8 @@ export interface DriverAttachOptions {
   onSessionTitle?(title: string): void;
   onDelta(channel: "text" | "thinking", delta: string): void;
   onTraceEvent(event: PartialTraceEvent): void;
-  /** 运行中的上下文用量通知（ACP usage_update / Codex tokenUsage），用于实时指标与峰值。 */
-  onContextUsage?(update: { contextTokens?: number; usage?: RunTokenUsage }): void;
+  /** 运行中的上下文用量通知（ACP usage_update / Codex tokenUsage），用于实时指标、权威窗口上限与峰值。 */
+  onContextUsage?(update: { contextTokens?: number; contextWindow?: number; usage?: RunTokenUsage }): void;
   onAuthoritativeTotals(totals: DriverAuthoritativeTotals): void;
   onReplyText(text: string): void;
   /** Optional authoritative reply replacement (e.g. after filtering pre-tool/subagent filler). */
@@ -163,6 +165,12 @@ export interface RunDriverSession {
   readonly capabilities: DriverCapabilities;
   readonly done: Promise<DriverRunResult>;
   cancel(): void;
+  /**
+   * Gracefully interrupts an active turn (flushing any pending RPC cancel responses first)
+   * and waits up to `graceMs` for clean protocol settlement before hard-cancelling.
+   * Returns `true` when the turn settled cleanly (safe to preserve native session cursor).
+   */
+  gracefulInterrupt?(graceMs?: number, onBeforeInterrupt?: () => void): Promise<boolean>;
   /** 冲刷未换行的 stdout 缓冲与适配器尾部状态；必须幂等。 */
   flush(): void;
   /** headless 模式用于 finalize 兜底回复文本；协议驱动返回空串。 */

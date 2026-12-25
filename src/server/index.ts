@@ -348,6 +348,7 @@ export async function startMangosteenServer(options: {
   }
 
   const previewManager = new PreviewManager({
+    getExcludedPorts: () => (actualBoundPort > 0 ? new Set([actualBoundPort]) : new Set()),
     onChange: (info) => {
       broadcastUi({
         type: "task.updated",

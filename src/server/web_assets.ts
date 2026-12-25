@@ -347,6 +347,30 @@ export async function createWebAssets(
     return null;
   };
 
+  let cachedChartJs: WebAsset | null | undefined;
+  const loadChartJs = (): WebAsset | null => {
+    if (cachedChartJs !== undefined) return cachedChartJs;
+    if (embedded?.chartJs) {
+      cachedChartJs = prepareLazyWebAsset(decodeBase64Bytes(embedded.chartJs));
+      return cachedChartJs;
+    }
+    const candidates = [
+      path.resolve(webDir, "../../node_modules/chart.js/dist/chart.umd.min.js"),
+      path.resolve(process.cwd(), "node_modules/chart.js/dist/chart.umd.min.js"),
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        const buf = fs.readFileSync(candidate);
+        const bytes = new Uint8Array(buf.byteLength);
+        bytes.set(buf);
+        cachedChartJs = prepareLazyWebAsset(bytes);
+        return cachedChartJs;
+      }
+    }
+    cachedChartJs = null;
+    return null;
+  };
+
   return {
     reloadWebBundle,
     async fetch(req: Request, url: URL): Promise<Response> {
@@ -419,6 +443,11 @@ export async function createWebAssets(
         const mermaidAsset = loadMermaidJs();
         if (!mermaidAsset) return new Response("Not Found", { status: 404 });
         return serveWebAsset(req, mermaidAsset, "application/javascript; charset=utf-8", "public, max-age=86400");
+      }
+      if (url.pathname === "/vendor/chart.umd.min.js") {
+        const chartAsset = loadChartJs();
+        if (!chartAsset) return new Response("Not Found", { status: 404 });
+        return serveWebAsset(req, chartAsset, "application/javascript; charset=utf-8", "public, max-age=86400");
       }
       if (url.pathname === "/app.js") {
         return serveWebAsset(req, cachedWeb.js, "application/javascript; charset=utf-8");

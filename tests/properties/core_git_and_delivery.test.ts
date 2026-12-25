@@ -7,12 +7,9 @@ import { canonicalRoot } from "../../src/core/fs.ts";
 import { GIT_REF_RE, resolveGitToplevel } from "../../src/core/git/commands.ts";
 import {
   captureWorkingTreeTreeOid,
-  commitFilesInGit,
   computeCommitContentTreeFingerprint,
   computeSelectedFilesContentTreeFingerprint,
   countCommitsBetween,
-  countWipCommitsBetween,
-  fetchAndFastForwardBranch,
   fetchRemoteBranch,
   isAncestorCommit,
   listCommittedFilesBetween,
@@ -147,7 +144,6 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
           }
 
           expect(await countCommitsBetween(repo, baseBranch, "HEAD")).toBe(normalCommits + wipCommits);
-          expect(await countWipCommitsBetween(repo, baseBranch, "HEAD")).toBe(wipCommits);
           expect((await listCommittedFilesBetween(repo, baseBranch, "HEAD")).sort()).toEqual([...expectedFiles].sort());
 
           // Range injection or invalid ref always fails closed
@@ -192,14 +188,6 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
 
           const treeOid = await captureWorkingTreeTreeOid(sub, "HEAD", { strict: true });
           expect(treeOid).toMatch(/^[0-9a-f]{40}$/);
-
-          // Stage unrelated file too, then commitFilesInGit ONLY relTarget
-          git(repo, "add", relOther);
-          const committed = await commitFilesInGit(sub, [relTarget], "commit target only");
-          const committedFiles = git(repo, "show", "--pretty=", "--name-only", committed.commitHash)
-            .split("\n")
-            .filter(Boolean);
-          expect(committedFiles).toEqual([relTarget]);
         },
       ),
       ioPbtParams({ numRuns: 5 }),
@@ -373,12 +361,6 @@ describe("Core Git, Worktree, Delivery & Rewind Property Tests (Historical Bug F
           await expect(pushBranchToRemote(repo, "main", "origin", { commitHash: "bad-sha!" })).rejects.toMatchObject({
             code: "invalid_input",
           });
-
-          // 4. fetchAndFastForwardBranch refuses dirty worktree with structured reasonRef
-          fs.writeFileSync(path.join(repo, "README.md"), "dirty\n", "utf8");
-          const ff = await fetchAndFastForwardBranch(repo, "main", "origin");
-          expect(ff.updated).toBe(false);
-          expect(ff.reasonRef?.key).toBe("git.ff.dirtyWorktree");
         },
       ),
       ioPbtParams({ numRuns: 4 }),

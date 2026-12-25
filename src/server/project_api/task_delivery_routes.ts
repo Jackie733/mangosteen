@@ -24,6 +24,7 @@ import { MangosteenError } from "../../core/errors.ts";
 import { readBoundedText } from "../../core/fs.ts";
 import { MAX_CHECK_LOG_BYTES } from "../../core/types.ts";
 import { validateModelTarget } from "../../core/validate.ts";
+import { detectDefaultPreviewCommand } from "../../hub/preview.ts";
 import { jsonResponse, readBody, type ProjectApiContext } from "./shared.ts";
 
 export async function handleTaskDeliveryRoutes(
@@ -287,16 +288,30 @@ export async function handleTaskDeliveryRoutes(
 
   if (sub === "preview") {
     const projectMeta = readProjectMeta(base);
-    const command = projectMeta.worktree?.previewCommand?.trim() ?? "";
+    const configuredCommand = projectMeta.worktree?.previewCommand?.trim() ?? "";
     if (method === "GET") {
-      return jsonResponse({ preview: ctx.previewManager.getPreview(base, taskId, command) });
+      const current = ctx.previewManager.getPreview(base, taskId, configuredCommand);
+      if (current.state === "running") {
+        const touched = ctx.previewManager.touchPreview(base, taskId);
+        return jsonResponse({ preview: touched.preview });
+      }
+      if (!configuredCommand && !isGeneralWorkspace(base)) {
+        try {
+          const state = readTaskState(base, taskId);
+          const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
+          const detected = detectDefaultPreviewCommand(codeRoot) ?? "";
+          if (detected) {
+            return jsonResponse({ preview: { ...current, command: detected } });
+          }
+        } catch {
+          // Best-effort auto-detect hint.
+        }
+      }
+      return jsonResponse({ preview: current });
     }
     if (method === "POST") {
       if (isGeneralWorkspace(base)) {
         throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持沙箱预览");
-      }
-      if (!command) {
-        throw new MangosteenError("invalid_input", "项目尚未配置 worktree.previewCommand");
       }
       const state = readTaskState(base, taskId);
       const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
@@ -304,7 +319,7 @@ export async function handleTaskDeliveryRoutes(
         projectRoot: base,
         taskId,
         codeRoot,
-        command,
+        command: configuredCommand,
         ...(state.worktree.enabled
           ? {
               expectedWorktreePath: state.worktree.path,

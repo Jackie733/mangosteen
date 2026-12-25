@@ -19,7 +19,7 @@ import {
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { buildHealPromptWithMetrics, buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
+import { buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 import { classifyRateLimitOrQuotaError, pickRecommendedFailoverTarget } from "../../src/hub/routing.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
@@ -444,37 +444,6 @@ describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & p
     expect(turnBuilt.sections.length).toBeGreaterThan(0);
     expect(turnBuilt.sections.some((s) => s.key === "role_prefix")).toBe(true);
     expect(turnBuilt.sections.some((s) => s.key === "user_message")).toBe(true);
-
-    const healBuilt = buildHealPromptWithMetrics({
-      projectRoot: repo,
-      codeRoot: repo,
-      task: state,
-      attempt: 1,
-      handoffMode: "fresh_handoff",
-      checks: {
-        id: "chk-1",
-        ranAt: Date.now(),
-        codeTreeHash: null,
-        allPassed: false,
-        results: [
-          {
-            id: "c1",
-            checkId: "typecheck",
-            name: "typecheck",
-            command: "tsc",
-            exitCode: 2,
-            passed: false,
-            timedOut: false,
-            durationMs: 120,
-            logPath: "checks/c1.log",
-            ranAt: Date.now(),
-            outputPreview: "error TS2305 ".repeat(600),
-          },
-        ],
-      },
-    });
-    expect(healBuilt.sections.some((s) => s.key === "failed_checks")).toBe(true);
-    expect(healBuilt.truncatedSections).toContain("failed_checks");
 
     const stateWithSkippedCheck = {
       ...state,

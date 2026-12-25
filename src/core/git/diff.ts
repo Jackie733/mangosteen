@@ -442,6 +442,80 @@ export async function observeIncrementalDiff(
 }
 
 /**
+ * Resolves the real branch `HEAD` commit underlying a snapshot commit.
+ * For synthetic working-tree snapshots (`mgs-wip-snapshot` created by `captureWorkingTreeTreeOid`),
+ * returns `commitOid^1`; for real branch commits, returns `commitOid` itself.
+ */
+export async function resolveSnapshotParentHead(root: string, commitOid: string): Promise<string | null> {
+  const base = canonicalRoot(root);
+  if (!commitOid || !/^[0-9a-f]{7,64}$/i.test(commitOid)) return null;
+  const subjRes = await execGit(base, ["log", "-1", "--format=%s", commitOid]);
+  if (subjRes.code !== 0) return null;
+  const subject = subjRes.stdout.toString("utf8").trim();
+  if (subject === "mgs-wip-snapshot") {
+    const parentRes = await execGit(base, ["rev-parse", "--verify", `${commitOid}^1^{commit}`]);
+    if (parentRes.code === 0) {
+      const parent = parentRes.stdout.toString("utf8").trim();
+      if (/^[0-9a-f]{7,64}$/i.test(parent)) return parent;
+    }
+  }
+  const verify = await execGit(base, ["rev-parse", "--verify", `${commitOid}^{commit}`]);
+  return verify.code === 0 ? verify.stdout.toString("utf8").trim() : null;
+}
+
+/**
+ * Exact snapshot-to-snapshot incremental diff between two working-tree snapshot commits
+ * (clean or synthetic `mgs-wip-snapshot`). Because both trees already capture tracked and
+ * untracked files identically, previously-untracked files are never double-counted.
+ */
+export async function observeSnapshotIncrementalDiff(
+  root: string,
+  fromSnapshot: string,
+  toSnapshot: string,
+  maxDiffBytes = 256 * 1024,
+): Promise<{ ok: boolean; files: string[]; diff: string; truncated: boolean }> {
+  const base = canonicalRoot(root);
+  if (
+    !fromSnapshot ||
+    !toSnapshot ||
+    !/^[0-9a-f]{7,64}$/i.test(fromSnapshot) ||
+    !/^[0-9a-f]{7,64}$/i.test(toSnapshot)
+  ) {
+    return { ok: false, files: [], diff: "", truncated: false };
+  }
+  const [vFrom, vTo] = await Promise.all([
+    execGit(base, ["rev-parse", "--verify", `${fromSnapshot}^{commit}`]),
+    execGit(base, ["rev-parse", "--verify", `${toSnapshot}^{commit}`]),
+  ]);
+  if (vFrom.code !== 0 || vTo.code !== 0) {
+    return { ok: false, files: [], diff: "", truncated: false };
+  }
+  const incExcludes = [...EXCLUDE_PATHSPECS, ":(exclude)node_modules"];
+  const [nameRes, diffRes] = await Promise.all([
+    execGit(base, ["diff", "--name-only", "-z", fromSnapshot, toSnapshot, "--", ".", ...incExcludes]),
+    execGit(base, ["diff", "--no-color", fromSnapshot, toSnapshot, "--", ".", ...incExcludes]),
+  ]);
+  if (diffRes.code !== 0) {
+    return { ok: false, files: [], diff: "", truncated: false };
+  }
+  const files =
+    nameRes.code === 0
+      ? nameRes.stdout
+          .toString("utf8")
+          .split("\0")
+          .filter((p) => p && p !== "node_modules" && !p.startsWith("node_modules/"))
+          .sort()
+      : [];
+  const bounded = truncateUtf8(diffRes.stdout.toString("utf8"), maxDiffBytes);
+  return {
+    ok: true,
+    files,
+    diff: bounded.text,
+    truncated: bounded.truncated,
+  };
+}
+
+/**
  * Observes the immutable first-parent diff (`commit^1..commit`) of a specific landed commit
  * without reading the live working tree or index.
  */

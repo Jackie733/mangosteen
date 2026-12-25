@@ -1055,6 +1055,28 @@ export async function clearTaskProviderSessions(
   }));
 }
 
+/**
+ * Records a native in-session compaction (e.g. Codex `thread/compact/start`):
+ * keeps the compacted runtime cursor healthy with `lastSyncedMessageId` advanced past the
+ * `/compact` message, clears other stale runtime buckets, and preserves `compactedUpToMessageId`
+ * so cross-runtime `handoff.md` fallback never loses pre-compaction context.
+ */
+export async function recordNativeCompactionCursor(
+  root: string,
+  taskId: string,
+  preservedBucketKey: string,
+  updatedCursor: ProviderSessionCursor,
+): Promise<TaskState> {
+  return mutateTask(root, taskId, undefined, (current) => ({
+    state: {
+      ...current,
+      providerSessions: {
+        [preservedBucketKey]: updatedCursor,
+      },
+    },
+  }));
+}
+
 export async function markTaskProviderSessionUnhealthy(
   root: string,
   taskId: string,
@@ -1259,7 +1281,7 @@ export async function recordTaskDelivery(
     diffStats?: TaskDiffStats;
   } = {},
 ): Promise<TaskState> {
-  return mutateTask(root, taskId, undefined, (current, now) => {
+  const state = await mutateTask(root, taskId, undefined, (current, now) => {
     const keepBranch =
       opts.preserveBranch === true ||
       (opts.preserveBranch !== false &&
@@ -1291,10 +1313,17 @@ export async function recordTaskDelivery(
           : {}),
     };
   });
+  if (opts.closeTask && !isGeneralWorkspace(canonicalRoot(root))) {
+    const base = canonicalRoot(root);
+    // Preserve `checkpoints/` and `rewind-backups/` so reopening a closed task retains Rewind across git gc.
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/run-checkpoints/${taskId}/`);
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/reviews/${taskId}/`);
+  }
+  return state;
 }
 
 export async function closeTask(root: string, taskId: string): Promise<TaskState> {
-  return mutateTask(root, taskId, undefined, (current, now) => ({
+  const state = await mutateTask(root, taskId, undefined, (current, now) => ({
     state: {
       ...current,
       status: "closed",
@@ -1303,6 +1332,13 @@ export async function closeTask(root: string, taskId: string): Promise<TaskState
       queuedTurns: [],
     },
   }));
+  const base = canonicalRoot(root);
+  if (!isGeneralWorkspace(base)) {
+    // Preserve `checkpoints/` and `rewind-backups/` until permanent `deleteTask` so reopenable tasks keep Rewind.
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/run-checkpoints/${taskId}/`);
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/reviews/${taskId}/`);
+  }
+  return state;
 }
 
 function sanitizePromotionField(raw: string, fallback: string, maxBytes = 200): string {
@@ -1453,6 +1489,8 @@ export async function deleteTask(root: string, taskId: string): Promise<void> {
     removeGeneralTaskScratchDir(taskId);
   } else {
     deleteGitRefsWithPrefixSync(base, `refs/mangosteen/checkpoints/${taskId}/`);
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/run-checkpoints/${taskId}/`);
+    deleteGitRefsWithPrefixSync(base, `refs/mangosteen/reviews/${taskId}/`);
     deleteGitRefsWithPrefixSync(base, `refs/mangosteen/rewind-backups/${taskId}/`);
   }
 }

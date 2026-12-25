@@ -14,12 +14,12 @@ import type {
 
 const REPLY_TAIL_LIMIT = 64 * 1024;
 
-function headlessCapabilities(resumedSessionId?: string): DriverCapabilities {
+function headlessCapabilities(resumedSessionId?: string, nativeReadOnly = false): DriverCapabilities {
   return {
     steerMode: "none",
     tokenStreaming: false,
     nativeResume: Boolean(resumedSessionId),
-    osSandbox: "none",
+    osSandbox: nativeReadOnly ? "native" : "none",
   };
 }
 
@@ -38,9 +38,18 @@ export const headlessCliDriver: HarnessRunDriver = {
       ...(ctx.built.stdinPrompt !== undefined ? { stdinPrompt: ctx.built.stdinPrompt } : {}),
     };
   },
-  capabilities: (ctx) => headlessCapabilities(ctx.resumedSessionId),
+  capabilities: (ctx) =>
+    headlessCapabilities(
+      ctx.resumedSessionId,
+      ctx.target.harness === "codex" &&
+        (ctx.action === "review" || ctx.action === "summarize" || ctx.action === "plan"),
+    ),
   attach: (child, options) => {
-    const capabilities = headlessCapabilities(options.resumedSessionId);
+    const capabilities = headlessCapabilities(
+      options.resumedSessionId,
+      options.harness === "codex" &&
+        (options.permissionPolicy === "active_review" || options.permissionPolicy === "plan"),
+    );
     const adapter = createHarnessStreamAdapter(options.harness, options.model, options.structuredJsonEnabled, {
       isResumed: Boolean(options.resumedSessionId),
     });

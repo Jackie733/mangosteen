@@ -2,7 +2,7 @@ import { OUTPUT_LANGUAGES, type OutputLanguage } from "./types.ts";
 
 export type ResolvedOutputLanguage = "zh-CN" | "en";
 
-export const DEFAULT_OUTPUT_LANGUAGE: OutputLanguage = "zh-CN";
+export const DEFAULT_OUTPUT_LANGUAGE: OutputLanguage = "auto";
 
 export function normalizeOutputLanguage(raw: unknown): OutputLanguage | undefined {
   if (typeof raw !== "string") return undefined;
@@ -32,15 +32,27 @@ export function detectLanguageFromText(text?: string | null): ResolvedOutputLang
 }
 
 /**
- * Resolves the effective document output language using precedence:
- * project.outputLanguage -> hub.outputLanguage -> DEFAULT_OUTPUT_LANGUAGE ("zh-CN").
+ * Resolves the configured output language preference (preserving `"auto"` so prompts can
+ * instruct the model to mirror the user's language directly):
+ * project.outputLanguage -> hub.outputLanguage -> DEFAULT_OUTPUT_LANGUAGE ("auto").
+ */
+export function resolveConfiguredOutputLanguage(options: {
+  projectLanguage?: OutputLanguage;
+  hubLanguage?: OutputLanguage;
+} = {}): OutputLanguage {
+  return options.projectLanguage ?? options.hubLanguage ?? DEFAULT_OUTPUT_LANGUAGE;
+}
+
+/**
+ * Resolves a concrete document output language (`"zh-CN" | "en"`) using precedence:
+ * project.outputLanguage -> hub.outputLanguage -> DEFAULT_OUTPUT_LANGUAGE ("auto" -> detect from contextText).
  */
 export function resolveEffectiveOutputLanguage(options: {
   projectLanguage?: OutputLanguage;
   hubLanguage?: OutputLanguage;
   contextText?: string;
 } = {}): ResolvedOutputLanguage {
-  const chosen = options.projectLanguage ?? options.hubLanguage ?? DEFAULT_OUTPUT_LANGUAGE;
+  const chosen = resolveConfiguredOutputLanguage(options);
   if (chosen === "zh-CN" || chosen === "en") return chosen;
   return detectLanguageFromText(options.contextText);
 }

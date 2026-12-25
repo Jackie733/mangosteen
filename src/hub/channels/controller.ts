@@ -1,33 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import {
-  detectRasterImageFormat,
-  discardStagedAttachments,
-  stageUpload,
-  type StageUploadInput,
-} from "../../core/attachments.ts";
+import { detectRasterImageFormat, type StageUploadInput } from "../../core/attachments.ts";
 import {
   buildFallbackDeliveryText,
-  claimTaskAttachments,
-  cleanupTaskWorktree,
-  closeTask as closeTaskCore,
-  commitTaskAttachedBranch as commitTaskAttachedBranchCore,
   createTask,
-  createTaskPr as createTaskPrCore,
-  createTaskWorktree,
-  discoverProjectSkills,
   formatReviewFixPrompt,
-  getTaskDiff as getTaskDiffCore,
-  listTasks,
-  mergeTaskToMain as mergeTaskToMainCore,
-  pushTaskDeliveryToRemote as pushTaskDeliveryToRemoteCore,
-  readTaskPlanMarkdown,
-  readTaskStateOrNull,
-  serveTaskAttachment,
-  syncTaskPrStatus as syncTaskPrStatusCore,
-  syncTaskWorktreeWithMain as syncTaskWorktreeWithMainCore,
-  updateTaskMeta,
   type TaskDiffResponse,
 } from "../../core/engine.ts";
 import { MangosteenError } from "../../core/errors.ts";
@@ -47,7 +23,6 @@ import type {
   TaskState,
 } from "../../core/types.ts";
 import type { HubExecutor } from "../executor.ts";
-import { orchestratePromoteGeneralTask } from "../promote.ts";
 import type {
   ChannelCardActionResult,
   ChannelCardPayload,
@@ -93,7 +68,7 @@ import {
   type ChannelIntent,
   type ModelSlotScope,
 } from "./router.ts";
-import type { ChannelWorkspaceBackend } from "./workspace_backend.ts";
+import { createHubChannelBackend, type ChannelWorkspaceBackend } from "./workspace_backend.ts";
 
 export interface ChannelWorkspace {
   id: string;
@@ -204,237 +179,13 @@ function lastMessage(state: TaskState | null, match: (msg: TaskMessage) => boole
  */
 export function createChannelController(deps: ChannelControllerDeps) {
   const { store, executor } = deps;
-  const createTaskImpl = deps.createTask ?? createTask;
-  const runExclusiveLocal = async <T>(
-    root: string,
-    taskId: string,
-    busyMessage: string,
-    fn: () => Promise<T>,
-  ): Promise<T> => {
-    if (executor.withExclusiveTaskLock) {
-      return executor.withExclusiveTaskLock(root, taskId, busyMessage, fn);
-    }
-    if (executor.isTaskBusy?.(root, taskId)) {
-      throw new MangosteenError("conflict", busyMessage);
-    }
-    return fn();
-  };
-  const backend: ChannelWorkspaceBackend = deps.backend ?? {
-    async listTasks(ws, opts = {}) {
-      return listTasks(ws.root, {
-        scope: opts.scope,
-        query: opts.query,
-        runtimeByTaskId: executor.getRuntimeSignalsForRoot(ws.root),
-      });
-    },
-    async readTask(ws, taskId) {
-      try {
-        return readTaskStateOrNull(ws.root, taskId);
-      } catch {
-        return null;
-      }
-    },
-    async createTask(ws, input) {
-      const created = await createTaskImpl(ws.root, {
-        initialPrompt: input.initialPrompt,
-        ...(input.mode ? { mode: input.mode } : {}),
-        ...(input.useWorktree ? { worktree: { enabled: true } } : {}),
-      });
-      if (input.useWorktree && !deps.createTask && fs.existsSync(path.join(ws.root, ".git"))) {
-        await createTaskWorktree(ws.root, created.id).catch(() => {});
-      }
-      return { id: created.id };
-    },
-    async dispatchTaskTurn(ws, taskId, input) {
-      let stagedIds: string[] = [];
-      try {
-        let attachments: AttachmentMeta[] | undefined;
-        if (input.files?.length) {
-          const staged = stageUpload(input.files);
-          stagedIds = staged.map((item) => item.id);
-          attachments = await claimTaskAttachments(ws.root, taskId, stagedIds);
-          stagedIds = [];
-        }
-        const result = await executor.dispatchTaskTurn(ws.root, taskId, {
-          text: input.text,
-          ...(input.mode ? { mode: input.mode } : {}),
-          ...(attachments?.length ? { attachments } : {}),
-          ...(input.runnerOverride ? { runnerOverride: input.runnerOverride } : {}),
-          ...(input.skillName ? { skillName: input.skillName } : {}),
-          dispatch: "send",
-        });
-        return {
-          kind: result.kind,
-          ...("runId" in result && typeof result.runId === "string" ? { runId: result.runId } : {}),
-          checksAllPassed: "checksAllPassed" in result ? result.checksAllPassed : undefined,
-          attachmentCount: attachments?.length ?? 0,
-        };
-      } catch (error) {
-        if (stagedIds.length) discardStagedAttachments(stagedIds);
-        throw error;
-      }
-    },
-    async cancelTaskRun(ws, taskId) {
-      return executor.cancelTaskRun(ws.root, taskId);
-    },
-    async listPendingElicitations(ws) {
-      return executor.listPendingElicitations(ws.root);
-    },
-    async resolveElicitation(_ws, runId, elicitationId, response) {
-      executor.resolveElicitation(runId, elicitationId, response);
-    },
-    async listSkills(ws) {
-      try {
-        return discoverProjectSkills(ws.root);
-      } catch {
-        return [];
-      }
-    },
-    async getTaskDiff(ws, taskId) {
-      return getTaskDiffCore(ws.root, taskId);
-    },
-    async readTaskPlan(ws, taskId) {
-      try {
-        return readTaskPlanMarkdown(ws.root, taskId);
-      } catch {
-        return null;
-      }
-    },
-    async setTaskMode(ws, taskId, mode) {
-      await updateTaskMeta(ws.root, taskId, { mode });
-    },
-    async suggestDelivery(ws, taskId, opts = {}) {
-      if (!executor.summarizeDelivery) {
-        throw new MangosteenError("capability_unsupported", "当前后端不支持 AI 生成提交文本");
-      }
-      return executor.summarizeDelivery(ws.root, taskId, opts);
-    },
-    async mergeTaskToMain(ws, taskId, opts = {}) {
-      return runExclusiveLocal(
-        ws.root,
-        taskId,
-        "任务正在运行中，请等待当前运行完成或停止后再合入主干",
-        () => {
-          const activeIds = executor.getActiveTaskIdsForRoot
-            ? new Set(executor.getActiveTaskIdsForRoot(ws.root))
-            : undefined;
-          activeIds?.delete(taskId);
-          return mergeTaskToMainCore(ws.root, taskId, {
-            commitMessage: opts.commitMessage,
-            push: opts.push === true,
-            remote: opts.remote,
-            activeTaskIds: activeIds,
-          });
-        },
-      );
-    },
-    async commitTaskAttachedBranch(ws, taskId, opts = {}) {
-      return runExclusiveLocal(
-        ws.root,
-        taskId,
-        "任务正在运行中，请等待当前运行完成或停止后再提交分支",
-        () =>
-          commitTaskAttachedBranchCore(ws.root, taskId, {
-            commitMessage: opts.commitMessage,
-            push: opts.push === true,
-            remote: opts.remote,
-            releaseLocalWorktree: opts.releaseLocalWorktree,
-          }),
-      );
-    },
-    async pushTaskDelivery(ws, taskId, opts = {}) {
-      return pushTaskDeliveryToRemoteCore(ws.root, taskId, opts);
-    },
-    async createTaskPr(ws, taskId, opts = {}) {
-      return runExclusiveLocal(
-        ws.root,
-        taskId,
-        "任务正在运行中，请等待当前运行完成或停止后再创建或更新 PR",
-        () => createTaskPrCore(ws.root, taskId, opts),
-      );
-    },
-    async syncTaskPr(ws, taskId) {
-      return syncTaskPrStatusCore(ws.root, taskId, {
-        isTaskBusy: executor.isTaskBusy?.(ws.root, taskId),
-      });
-    },
-    async syncWorktreeWithMain(ws, taskId) {
-      return runExclusiveLocal(
-        ws.root,
-        taskId,
-        "任务正在运行中，请等待当前运行完成或停止后再同步主干",
-        () => syncTaskWorktreeWithMainCore(ws.root, taskId),
-      );
-    },
-    async closeTask(ws, taskId, opts = {}) {
-      if (opts.discardWorktree === undefined) {
-        const check = await cleanupTaskWorktree(ws.root, taskId, { dryRun: true });
-        if (check.hadUnsavedWork) {
-          return {
-            closed: false,
-            needsWorktreeDecision: true,
-            message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘。",
-          };
-        }
-      }
-      await executor.cancelTaskRun(ws.root, taskId);
-      const cleanup = await cleanupTaskWorktree(ws.root, taskId, {
-        force: opts.discardWorktree === true,
-        deleteBranch: true,
-      });
-      if (cleanup.hadUnsavedWork && opts.discardWorktree === undefined) {
-        return {
-          closed: false,
-          needsWorktreeDecision: true,
-          message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘。",
-        };
-      }
-      await closeTaskCore(ws.root, taskId);
-      return { closed: true, worktreeCleaned: cleanup.cleaned };
-    },
-    async promoteGeneralTask(sourceWs, sourceTaskId, targetWs, opts = {}) {
-      const result = await orchestratePromoteGeneralTask(
-        {
-          sourceRoot: sourceWs.root,
-          sourceTaskId,
-          targetProjectId: targetWs.id,
-          title: opts.title,
-          closeSource: opts.closeSource,
-        },
-        {
-          executor,
-          resolveLocalProject: (projectId) => {
-            if (projectId === targetWs.id) {
-              return { id: targetWs.id, name: targetWs.name, root: targetWs.root };
-            }
-            const found = deps.projects().find((p) => p.id === projectId);
-            return found ? { id: found.id, name: found.name, root: found.root } : undefined;
-          },
-        },
-      );
-      return {
-        projectId: result.projectId,
-        projectName: result.projectName,
-        targetRoot: result.targetRoot,
-        ...(result.nodeId ? { nodeId: result.nodeId } : {}),
-        taskId: result.taskId,
-        taskTitle: result.taskTitle,
-        copiedPlan: result.copiedPlan,
-        copiedAttachmentsCount: result.copiedAttachmentsCount,
-        hasSummary: result.hasSummary,
-        sourceClosed: result.sourceClosed,
-        ...(result.sourceCloseSkippedReason ? { sourceCloseSkippedReason: result.sourceCloseSkippedReason } : {}),
-        ...(result.sourceUpdateError ? { sourceUpdateError: result.sourceUpdateError } : {}),
-      };
-    },
-    async readAttachment(ws, taskId, attachment) {
-      try {
-        return serveTaskAttachment(ws.root, taskId, attachment.id).bytes;
-      } catch {
-        return null;
-      }
-    },
-  };
+  const backend: ChannelWorkspaceBackend =
+    deps.backend ??
+    createHubChannelBackend({
+      executor,
+      createTask: deps.createTask,
+      resolveProjects: deps.projects,
+    });
   let stopped = false;
   let focusEpoch = 0;
   let inbound: Promise<void> = Promise.resolve();

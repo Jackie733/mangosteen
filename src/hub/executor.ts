@@ -2,6 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { attachmentFileName, taskAttachmentsDir } from "../core/attachments.ts";
 import {
+  appendTaskMessage,
+  captureTaskReviewSnapshot,
   ensureTaskWorktreeMounted,
   getTaskDiff,
   inspectTaskWorktree,
@@ -12,6 +14,7 @@ import {
   makeRunId,
   readProjectMeta,
   readTaskState,
+  recordNativeCompactionCursor,
   recycleIdleCleanWorktrees,
   resolveBaseBranchTipAsync,
   resolveTaskCodeRoot,
@@ -27,9 +30,12 @@ import {
   hasMergeCommitsBetween,
   isAncestorCommit,
   observeIncrementalDiff,
+  observeSnapshotIncrementalDiff,
+  resolveSnapshotParentHead,
   type GitSyncBaseline,
 } from "../core/git.ts";
-import { resolveEffectiveOutputLanguage } from "../core/language.ts";
+import { resolveConfiguredOutputLanguage } from "../core/language.ts";
+import { validateModelTarget } from "../core/validate.ts";
 import {
   MAX_HANDOFF_BYTES,
   type AgentAction,
@@ -81,13 +87,11 @@ import { isHarnessDisabled } from "./model_visibility.ts";
 import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
-  buildHealPrompt,
-  buildHealPromptWithMetrics,
   buildReviewPromptWithMetrics,
   buildTurnPromptWithMetrics,
 } from "./prompt.ts";
 import { readHubConfig } from "./registry.ts";
-import { resolveConversationTarget, resolveTargetVariant } from "./routing.ts";
+import { resolveConversationTarget, resolveRuntimeIdentity, resolveTargetVariant } from "./routing.ts";
 import type { HarnessInfo } from "./types.ts";
 
 export interface TaskContextPreview {
@@ -192,8 +196,8 @@ export class HubExecutor {
       driverRegistry: this.driverRegistry,
       elicitationBroker: this.elicitationBroker,
       emit: (ev) => this.emit(ev),
-      onAvailableCommands: (harness, commands) => {
-        this.harnessCatalog.updateSlashCommands(harness, commands);
+      onAvailableCommands: (harness, commands, runtimeIdentity) => {
+        this.harnessCatalog.updateSlashCommands(harness, commands, runtimeIdentity);
       },
       workerPoolOptions: options.workerPoolOptions,
     });
@@ -204,6 +208,7 @@ export class HubExecutor {
       supervisor: this.supervisor,
       emit: (ev) => this.emit(ev),
       startRun: (opts) => this.startRunInternal(opts),
+      tryNativeCompact: (base, taskId, opts) => this.tryNativeCompact(base, taskId, opts),
     });
 
     this.deliverySummarizer = new DeliverySummarizer({
@@ -222,6 +227,7 @@ export class HubExecutor {
       startRun: (opts) => this.startRunInternal(opts),
       drainNextQueuedTurn: (root, taskId) => this.turns.drainNextQueuedTurn(root, taskId),
       resolveSummaryWaiter: (token, completion) => this.deliverySummarizer.resolveWaiter(token, completion),
+      fallbackDeterministicCompact: (base, taskId) => this.turns.runDeterministicCompaction(base, taskId),
     });
   }
 
@@ -474,7 +480,7 @@ export class HubExecutor {
       !isGeneral && canResume && insp ? await detectExternalCodeChanges(codeRoot, existingCursor, insp) : undefined;
 
     const hubPrefs = this.getHubPreferences();
-    const outputLanguage = resolveEffectiveOutputLanguage({
+    const outputLanguage = resolveConfiguredOutputLanguage({
       projectLanguage: projectMeta.outputLanguage,
       hubLanguage: hubPrefs.outputLanguage,
     });
@@ -555,6 +561,10 @@ export class HubExecutor {
     return this.supervisor.evictProjectWorkers(root, reason);
   }
 
+  evictRuntimeWorkers(runtimeIdentity: string, reason?: string): number {
+    return this.supervisor.evictRuntimeWorkers(runtimeIdentity, reason);
+  }
+
   getWorkerPoolStats() {
     return this.supervisor.getWorkerPoolStats();
   }
@@ -571,6 +581,115 @@ export class HubExecutor {
 
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
     return this.turns.dispatchTaskTurn(root, taskId, input);
+  }
+
+  /**
+   * Layered native compaction (Calibration 4):
+   * - Tier 1 (Codex): in-place `thread/compact/start` on the idle warm worker; preserves the
+   *   active cursor & warm worker without wiping `compactedUpToMessageId`.
+   * - Tier 2 (ACP/AGY): no-arg native `/compact` via `session/prompt` when advertised.
+   * - Any `<focus>` argument, missing healthy session, or unsupported runtime falls back cleanly
+   *   to Tier 3 deterministic compaction in `TurnDispatcher`.
+   */
+  private async tryNativeCompact(
+    base: string,
+    taskId: string,
+    opts: {
+      rawText: string;
+      rest: string;
+      userMessageId: string;
+      runnerOverride?: ModelTarget;
+      consumeQueuedTurnId?: string;
+    },
+  ): Promise<{ handled: boolean; kind?: "compacted" | "dispatched"; runId?: string }> {
+    // Only no-arg `/compact` may invoke protocol-native compaction: Codex has no focus parameter
+    // and AGY `/compact <msg>` immediately runs `<msg>` as a new user prompt.
+    if (opts.rest.trim()) {
+      return { handled: false };
+    }
+    const harnesses = this.getHarnessesSnapshot();
+    const task = readTaskState(base, taskId);
+    if (opts.runnerOverride) {
+      validateModelTarget(opts.runnerOverride, "runnerOverride");
+    }
+    const requestedTarget =
+      opts.runnerOverride ?? resolveConversationTarget(harnesses, task.runs, this.getHubPreferences().modelVisibility);
+    const target = resolveTargetVariant(requestedTarget, harnesses);
+    const { bucketKey, existingCursor, canResume } = this.sessions.resolveSession({
+      task,
+      action: "turn",
+      target,
+      harnesses,
+    });
+    if (!canResume || !existingCursor?.sessionId) {
+      return { handled: false };
+    }
+
+    if (target.harness === "codex") {
+      const res = await this.supervisor.compactCodexThread({
+        root: base,
+        taskId,
+        threadId: existingCursor.sessionId,
+      });
+      if (!res.ok) {
+        return { handled: false };
+      }
+      const { state: postState } = await appendTaskMessage(base, taskId, {
+        role: "system",
+        text: "已完成 Codex 原生上下文压缩（保留当前原生会话与热进程）。",
+      });
+      // Preserve `existingCursor.lastSyncedMessageId` instead of advancing past intervening
+      // independent `/review` or other-model messages that Codex has not yet received.
+      await recordNativeCompactionCursor(base, taskId, bucketKey, {
+        ...existingCursor,
+        lastSyncedAt: Date.now(),
+      });
+      try {
+        const insp = await inspectTaskWorktree(base, taskId, { syncIndex: false }).catch(() => null);
+        atomicWriteFile(
+          taskHandoffPath(base, taskId),
+          buildLivingHandoffMarkdown({
+            projectRoot: base,
+            task: postState,
+            workspace: insp
+              ? {
+                  branch: insp.branch,
+                  baseBranch: postState.worktree.baseBranch,
+                  diffStats: insp.diffStats,
+                  changedFiles: insp.changedFiles,
+                  codeTreeHash: insp.codeTreeHash,
+                }
+              : undefined,
+          }),
+          { durable: false },
+        );
+      } catch {
+        // Best-effort handoff mirror refresh.
+      }
+      return { handled: true, kind: "compacted" };
+    }
+
+    if (isProtocolOnlyHarness(target.harness)) {
+      const runtimeIdentity = resolveRuntimeIdentity(target);
+      if (!this.harnessCatalog.supportsNativeCompact(runtimeIdentity, target.harness)) {
+        return { handled: false };
+      }
+      const runId = await this.startRunInternal({
+        root: base,
+        taskId,
+        action: "turn",
+        dispatchReason: "user",
+        userText: "/compact",
+        mode: "auto",
+        runnerOverride: target,
+        userMessageId: opts.userMessageId,
+        forceNativeCompact: true,
+        consumeQueuedTurnId: opts.consumeQueuedTurnId,
+      });
+      return { handled: true, kind: "dispatched", runId };
+    }
+
+    return { handled: false };
   }
 
   /** Explicitly resumes draining persisted queuedTurns for an idle task (e.g. after Hub restart). */
@@ -601,6 +720,9 @@ export class HubExecutor {
     opts.summarySignal?.throwIfAborted();
     const task = readTaskState(base, opts.taskId);
 
+    if (opts.runnerOverride) {
+      validateModelTarget(opts.runnerOverride, "runnerOverride");
+    }
     const requestedTarget =
       opts.runnerOverride ?? resolveConversationTarget(harnesses, task.runs, this.getHubPreferences().modelVisibility);
     const target = resolveTargetVariant(requestedTarget, harnesses);
@@ -614,16 +736,17 @@ export class HubExecutor {
     const tracePath = path.join(runsDir, `${runId}.events.jsonl`);
     const contextPath = path.join(runsDir, `${runId}.context.json`);
 
-    const { bucketKey, existingCursor, canResume, handoffMode, handoffReason } = this.sessions.resolveSession({
-      task,
-      action: opts.action,
-      target,
-      harnesses,
-      forceFreshHandoff: opts.forceFreshHandoff,
-    });
+    const { bucketKey, matchedBucketKey, existingCursor, canResume, handoffMode, handoffReason } =
+      this.sessions.resolveSession({
+        task,
+        action: opts.action,
+        target,
+        harnesses,
+        forceFreshHandoff: opts.forceFreshHandoff,
+      });
 
     const hubPrefs = this.getHubPreferences();
-    const outputLanguage = resolveEffectiveOutputLanguage({
+    const outputLanguage = resolveConfiguredOutputLanguage({
       projectLanguage: projectMeta.outputLanguage,
       hubLanguage: hubPrefs.outputLanguage,
     });
@@ -666,16 +789,21 @@ export class HubExecutor {
       promptSections = builtDelivery.sections;
       truncatedSections = builtDelivery.truncatedSections;
     } else if (opts.action === "review") {
-      const [diffRes, resolvedBaseTip] = await Promise.all([
+      const [diffRes, resolvedBaseTip, reviewSnap] = await Promise.all([
         getTaskDiff(base, opts.taskId),
         task.worktree.enabled
           ? resolveBaseBranchTipAsync(base, task.worktree.baseBranch, task.worktree.baseRef)
           : Promise.resolve(null),
+        captureTaskReviewSnapshot(base, opts.taskId, runId).catch(() => ({
+          commitOid: null,
+          baseHead: null,
+          refName: null,
+        })),
       ]);
       codeTreeBefore = diffRes.observation.fingerprint;
-      // Only record reviewedCommit when the reviewed working tree was clean; dirty snapshots
-      // cannot be reconstructed from HEAD alone, so re-review safely falls back to full task diff.
-      headBefore = diffRes.observation.dirty ? null : (diffRes.observation.head ?? null);
+      // Pin a hidden review snapshot commit (works cleanly for both clean AND dirty worktrees)
+      // so follow-up incremental reviews can diff snapshot-to-snapshot accurately.
+      headBefore = reviewSnap.commitOid ?? (diffRes.observation.dirty ? null : (diffRes.observation.head ?? null));
       baseBranchHeadBefore = resolvedBaseTip;
       let incrementalDiffText: string | undefined;
       let incrementalFiles: string[] | undefined;
@@ -683,15 +811,24 @@ export class HubExecutor {
       const previousReviewedCommit = task.latestReview?.reviewedCommit ?? null;
       if (previousReviewedCommit && diffRes.observation.isGitRepo) {
         try {
-          const validAncestor = await isAncestorCommit(codeRoot, previousReviewedCommit, "HEAD");
-          const mergedUpstream = validAncestor
-            ? await hasMergeCommitsBetween(codeRoot, previousReviewedCommit, "HEAD")
-            : true;
+          const prevBaseHead = await resolveSnapshotParentHead(codeRoot, previousReviewedCommit);
+          const currBaseHead = reviewSnap.baseHead ?? (diffRes.observation.head || "HEAD");
+          const validAncestor = prevBaseHead
+            ? await isAncestorCommit(codeRoot, prevBaseHead, currBaseHead)
+            : false;
+          const mergedUpstream =
+            validAncestor && prevBaseHead
+              ? await hasMergeCommitsBetween(codeRoot, prevBaseHead, currBaseHead)
+              : true;
           const baselineStillPrecedesReview =
             !diffRes.observation.baselineHead ||
-            (await isAncestorCommit(codeRoot, diffRes.observation.baselineHead, previousReviewedCommit));
+            (prevBaseHead
+              ? await isAncestorCommit(codeRoot, diffRes.observation.baselineHead, prevBaseHead)
+              : false);
           if (validAncestor && !mergedUpstream && baselineStillPrecedesReview) {
-            const inc = await observeIncrementalDiff(codeRoot, previousReviewedCommit, 256 * 1024);
+            const inc = reviewSnap.commitOid
+              ? await observeSnapshotIncrementalDiff(codeRoot, previousReviewedCommit, reviewSnap.commitOid, 256 * 1024)
+              : await observeIncrementalDiff(codeRoot, previousReviewedCommit, 256 * 1024);
             if (inc.ok && inc.diff.trim()) {
               incrementalDiffText = inc.diff;
               incrementalFiles = inc.files;
@@ -721,47 +858,6 @@ export class HubExecutor {
       prompt = builtReview.prompt;
       promptSections = builtReview.sections;
       truncatedSections = builtReview.truncatedSections;
-    } else if (opts.action === "heal" && task.latestChecks) {
-      const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: false });
-      codeTreeBefore = insp.codeTreeHash;
-      headBefore = insp.head;
-      baseBranchHeadBefore = insp.currentBaseBranchHead;
-      workspaceBefore = {
-        branch: insp.branch,
-        baseBranch: task.worktree.baseBranch,
-        diffStats: insp.diffStats,
-        changedFiles: insp.changedFiles,
-        codeTreeHash: insp.codeTreeHash,
-        behindCommits: insp.behindCommits,
-        currentBaseBranchHead: insp.currentBaseBranchHead,
-      };
-      const builtHeal = buildHealPromptWithMetrics({
-        projectRoot: base,
-        codeRoot,
-        task,
-        checks: task.latestChecks,
-        attempt: opts.healAttempt ?? 1,
-        handoffMode,
-        workspace: workspaceBefore,
-        outputLanguage,
-      });
-      prompt = builtHeal.prompt;
-      promptSections = builtHeal.sections;
-      truncatedSections = builtHeal.truncatedSections;
-      if (canResume) {
-        const healChecks = task.latestChecks;
-        fallbackFreshPrompt = () =>
-          buildHealPrompt({
-            projectRoot: base,
-            codeRoot,
-            task,
-            checks: healChecks,
-            attempt: opts.healAttempt ?? 1,
-            handoffMode: "fresh_handoff",
-            workspace: workspaceBefore,
-            outputLanguage,
-          });
-      }
     } else {
       const [insp, syncBaseline] = isGeneral
         ? [null, null]
@@ -826,17 +922,53 @@ export class HubExecutor {
       prompt = builtTurn.prompt;
       promptSections = builtTurn.sections;
       truncatedSections = builtTurn.truncatedSections;
-      const matchedNativeSlash =
-        opts.action === "turn" && isProtocolOnlyHarness(target.harness)
-          ? matchNativeHarnessSlashCommand(opts.userText, targetHarnessInfo?.slashCommands)
-          : null;
-      if (matchedNativeSlash) {
+      if (opts.forceNativeCompact && isProtocolOnlyHarness(target.harness)) {
         nativeSlashPrompt = {
-          command: matchedNativeSlash.command,
-          rawUserText: matchedNativeSlash.rawUserText,
-          contextPrefix: builtTurn.contextPrefix,
-          isNoArgCommand: matchedNativeSlash.isNoArgCommand,
+          command: "compact",
+          rawUserText: "/compact",
+          contextPrefix: "",
+          isNoArgCommand: true,
+          requireExistingSession: true,
         };
+      } else {
+        const runtimeSlashCommands = isProtocolOnlyHarness(target.harness)
+          ? this.harnessCatalog.getSlashCommandsForRuntime(resolveRuntimeIdentity(target), target.harness)
+          : undefined;
+        const matchedNativeSlash =
+          opts.action === "turn" && isProtocolOnlyHarness(target.harness)
+            ? matchNativeHarnessSlashCommand(opts.userText, runtimeSlashCommands)
+            : null;
+        if (matchedNativeSlash) {
+          nativeSlashPrompt = {
+            command: matchedNativeSlash.command,
+            rawUserText: matchedNativeSlash.rawUserText,
+            contextPrefix: builtTurn.contextPrefix,
+            isNoArgCommand: matchedNativeSlash.isNoArgCommand,
+          };
+        }
+        if (canResume && matchedNativeSlash) {
+          fallbackNativeSlashPrompt = () => ({
+            command: matchedNativeSlash.command,
+            rawUserText: matchedNativeSlash.rawUserText,
+            contextPrefix: buildTurnPromptWithMetrics({
+              projectRoot: base,
+              codeRoot,
+              task,
+              userText: opts.userText,
+              mode: effectiveMode,
+              workspaceKind,
+              handoffMode: "fresh_handoff",
+              workspace: workspaceBefore,
+              mentions: opts.mentions,
+              attachments: opts.attachments,
+              skillName: opts.skillName,
+              outputLanguage,
+              checks: projectMeta.checks,
+              excludeMessageId: opts.userMessageId,
+            }).contextPrefix,
+            isNoArgCommand: matchedNativeSlash.isNoArgCommand,
+          });
+        }
       }
       if (canResume) {
         const buildFreshTurn = () =>
@@ -857,14 +989,6 @@ export class HubExecutor {
             excludeMessageId: opts.userMessageId,
           });
         fallbackFreshPrompt = () => buildFreshTurn().prompt;
-        if (matchedNativeSlash) {
-          fallbackNativeSlashPrompt = () => ({
-            command: matchedNativeSlash.command,
-            rawUserText: matchedNativeSlash.rawUserText,
-            contextPrefix: buildFreshTurn().contextPrefix,
-            isNoArgCommand: matchedNativeSlash.isNoArgCommand,
-          });
-        }
       }
     }
 
@@ -1012,6 +1136,8 @@ export class HubExecutor {
       contextPath,
       dispatchSeq: launched.dispatchSeq,
       bucketKey,
+      ...(matchedBucketKey ? { matchedBucketKey } : {}),
+      ...(existingCursor ? { existingCursor } : {}),
       canResume,
       handoffMode,
       codeTreeBefore,

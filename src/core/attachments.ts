@@ -15,7 +15,7 @@ import {
   type AttachmentSource,
 } from "./types.ts";
 
-/** 允许上传的扩展名 → 服务端 MIME 白名单。svg/html 及可执行类型一律不在此表中。 */
+/** 允许上传的扩展名 → 服务端 MIME 白名单。svg/html 及可执行类型仍禁止上传以防 XSS/执行风险。 */
 export const ATTACHMENT_MIME_BY_EXT: Record<string, string> = {
   png: "image/png",
   jpeg: "image/jpeg",
@@ -29,6 +29,33 @@ export const ATTACHMENT_MIME_BY_EXT: Record<string, string> = {
   csv: "text/csv",
   log: "text/plain",
   zip: "application/zip",
+  // Common developer source, config, diff, and diagnostic files (served with Content-Disposition: attachment + nosniff).
+  ts: "text/plain",
+  tsx: "text/plain",
+  js: "text/plain",
+  jsx: "text/plain",
+  mjs: "text/plain",
+  cjs: "text/plain",
+  py: "text/plain",
+  rs: "text/plain",
+  go: "text/plain",
+  java: "text/plain",
+  kt: "text/plain",
+  c: "text/plain",
+  cpp: "text/plain",
+  h: "text/plain",
+  hpp: "text/plain",
+  sql: "text/plain",
+  yaml: "text/plain",
+  yml: "text/plain",
+  toml: "text/plain",
+  xml: "text/plain",
+  diff: "text/plain",
+  patch: "text/plain",
+  sh: "text/plain",
+  css: "text/plain",
+  scss: "text/plain",
+  har: "application/json",
 };
 
 export const ATTACHMENT_ALLOWED_EXTENSIONS = Object.keys(ATTACHMENT_MIME_BY_EXT);

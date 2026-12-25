@@ -152,22 +152,29 @@ describe("M6 Custom ACP Agent Integration", () => {
     expect(reply).toContain("CUSTOM_ACP_REPLY env=secret-marker-42");
     expect(afterTurn.runs[0]?.status).toBe("succeeded");
 
-    // 3. Plan mode enforces OS read-only sandbox when sandbox is available on host
+    // 3. Plan mode enforces OS read-only sandbox when MANGOSTEEN_UNTRUSTED_SANDBOX=1 is enabled on host
     if (isOsSandboxAvailable()) {
-      await executor.dispatchTaskTurn(repoRoot, task.id, {
-        text: "/plan TRY_WRITE_SOURCE",
-        runnerOverride: { harness: "acp", model: "demo-acp/custom-pro" },
-      });
-      const planDeadline = Date.now() + 10_000;
-      while (executor.isTaskBusy(repoRoot, task.id) && Date.now() < planDeadline) {
-        await Bun.sleep(40);
+      const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+      process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
+      try {
+        await executor.dispatchTaskTurn(repoRoot, task.id, {
+          text: "/plan TRY_WRITE_SOURCE",
+          runnerOverride: { harness: "acp", model: "demo-acp/custom-pro" },
+        });
+        const planDeadline = Date.now() + 10_000;
+        while (executor.isTaskBusy(repoRoot, task.id) && Date.now() < planDeadline) {
+          await Bun.sleep(40);
+        }
+        const afterPlan = readTaskState(repoRoot, task.id);
+        const planReply = afterPlan.messages.filter((m) => m.role === "assistant").at(-1)?.text ?? "";
+        expect(planReply).toContain("write=blocked:");
+        expect(fs.readFileSync(path.join(afterPlan.worktree.path!, "index.ts"), "utf8")).toBe(
+          "export const v = 1;\n",
+        );
+      } finally {
+        if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+        else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
       }
-      const afterPlan = readTaskState(repoRoot, task.id);
-      const planReply = afterPlan.messages.filter((m) => m.role === "assistant").at(-1)?.text ?? "";
-      expect(planReply).toContain("write=blocked:");
-      expect(fs.readFileSync(path.join(afterPlan.worktree.path!, "index.ts"), "utf8")).toBe(
-        "export const v = 1;\n",
-      );
     }
 
     // 4. Hub API masks env secrets and supports live handshake test

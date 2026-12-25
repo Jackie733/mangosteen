@@ -17,6 +17,7 @@ import { createReplySegmentTracker } from "../core/reply_segments.ts";
 import { sanitizeOutput } from "../core/validate.ts";
 import type { RunApprovalHandler } from "./approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "./elicitation_broker.ts";
+import { isSessionExpiredRpcError } from "./harness_cmd.ts";
 import type { RunExecutionPhase, RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
 import type { CapturedGeneratedMedia } from "./media_ingest.ts";
 import {
@@ -34,6 +35,8 @@ import {
 export interface CodexAppServerOptions {
   cwd: string;
   prompt: string;
+  /** Optional developer-role instructions delivered via Codex `thread/start` `developerInstructions`. */
+  developerInstructions?: string;
   fallbackFreshPrompt?: string | (() => string);
   /** Local image file paths to send as native `localImage` items in `turn/start`. */
   inputImages?: string[];
@@ -51,7 +54,7 @@ export interface CodexAppServerOptions {
   onSessionTitle?: (title: string) => void;
   onDelta?: (channel: "text" | "thinking", delta: string) => void;
   onTraceEvent?: (event: PartialTraceEvent) => void;
-  onContextUsage?: (update: { contextTokens?: number; usage?: RunTokenUsage }) => void;
+  onContextUsage?: (update: { contextTokens?: number; contextWindow?: number; usage?: RunTokenUsage }) => void;
   onUsage?: (usage: RunTokenUsage, turnsCount?: number) => void;
   onReplyText?: (text: string) => void;
   onGeneratedMedia?: (media: CapturedGeneratedMedia) => void;
@@ -77,6 +80,7 @@ export interface CodexAppServerHandle {
     reusable?: boolean;
   }>;
   cancel: () => void;
+  gracefulInterrupt: (graceMs?: number, onBeforeInterrupt?: () => void) => Promise<boolean>;
   steer: (input: { text: string; steerId: string }) => Promise<SteerResult>;
 }
 
@@ -87,6 +91,7 @@ export interface CodexClientConnection {
   isReusable(): boolean;
   markTainted(): void;
   executeTurn(options: CodexAppServerOptions): CodexAppServerHandle;
+  compactThread(threadId: string, opts?: { cwd?: string; timeoutMs?: number }): Promise<{ ok: boolean; error?: string }>;
   disposeAsync(graceMs?: number, onSettled?: () => void): void;
 }
 
@@ -180,6 +185,15 @@ export function resolveCodexNativePolicies(
       sandbox: "read-only",
       approvalPolicy: "never",
       sandboxPolicy: { type: "readOnly", networkAccess: false },
+    };
+  }
+  if (policy === "plan") {
+    return {
+      // Open thread with danger-full-access so Plan <-> Auto can hot-switch on the exact same
+      // thread via per-turn `sandboxPolicy` without triggering upward-escalation rejection.
+      sandbox: "danger-full-access",
+      approvalPolicy,
+      sandboxPolicy: { type: "readOnly", networkAccess: true },
     };
   }
   return {
@@ -473,6 +487,7 @@ interface CodexActiveThreadState {
 interface CodexTurnBinding {
   options: CodexAppServerOptions;
   cancelled: boolean;
+  interrupting: boolean;
   runFinished: boolean;
   threadId: string | undefined;
   turnId: string | undefined;
@@ -510,6 +525,7 @@ function createCodexTurnBinding(options: CodexAppServerOptions): CodexTurnBindin
   return {
     options,
     cancelled: false,
+    interrupting: false,
     runFinished: false,
     threadId: undefined,
     turnId: undefined,
@@ -1014,6 +1030,43 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       return;
     }
 
+    if (itemType === "fileChange") {
+      turn.replyTracker.onToolCall("file_change");
+      turn.startedToolItems.set(callId, Date.now());
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const files = changes
+        .map((c) => (c && typeof c === "object" ? String((c as Record<string, unknown>).path ?? "") : ""))
+        .filter(Boolean);
+      const summary = files.slice(0, 3).join(", ") + (files.length > 3 ? ` (+${files.length - 3})` : "");
+      options.onTraceEvent?.({
+        type: "tool.start",
+        turnIndex: turnNum,
+        callId,
+        toolName: "file_change",
+        category: "write",
+        summary,
+        ...(files.length > 0 ? { filesTouched: files } : {}),
+      });
+      return;
+    }
+
+    if (itemType === "collabAgentToolCall" || itemType === "collabToolCall") {
+      const toolName = typeof item.tool === "string" ? item.tool : "collab_agent";
+      turn.replyTracker.onToolCall(toolName);
+      turn.startedToolItems.set(callId, Date.now());
+      const promptPreview = typeof item.prompt === "string" ? item.prompt.replace(/\s+/g, " ").trim().slice(0, 90) : "";
+      const summary = promptPreview || toolName;
+      options.onTraceEvent?.({
+        type: "tool.start",
+        turnIndex: turnNum,
+        callId,
+        toolName,
+        category: "other",
+        summary,
+      });
+      return;
+    }
+
     if (itemType === "webSearch") {
       turn.replyTracker.onToolCall("web_search");
       turn.startedToolItems.set(callId, Date.now());
@@ -1249,13 +1302,68 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       return;
     }
 
+    if (itemType === "collabAgentToolCall" || itemType === "collabToolCall") {
+      const toolName = typeof item.tool === "string" ? item.tool : "collab_agent";
+      turn.replyTracker.onToolCall(toolName);
+      const promptPreview = typeof item.prompt === "string" ? item.prompt.replace(/\s+/g, " ").trim().slice(0, 90) : "";
+      const statusStr = typeof item.status === "string" ? item.status : "";
+      const summary = promptPreview || toolName;
+      if (startedAt === undefined) {
+        options.onTraceEvent?.({
+          type: "tool.start",
+          turnIndex: turnNum,
+          callId,
+          toolName,
+          category: "other",
+          summary,
+        });
+      }
+      const boundedOut = formatToolOutputBounded(
+        item.agentsStates ?? item.result ?? (statusStr ? `status=${statusStr}` : summary),
+      );
+      options.onTraceEvent?.({
+        type: "tool.end",
+        turnIndex: turnNum,
+        callId,
+        toolName,
+        category: "other",
+        summary,
+        ...(boundedOut.output !== undefined ? { output: boundedOut.output } : {}),
+        ...(statusStr === "failed" ? { isError: true } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+      });
+      options.onDisplayText?.(`🤖 ${toolName}${promptPreview ? ` (${promptPreview})` : ""}\n`);
+      return;
+    }
+
     if (itemType === "fileChange") {
       turn.replyTracker.onToolCall("file_change");
       const changes = Array.isArray(item.changes) ? item.changes : [];
       const files = changes
         .map((c) => (c && typeof c === "object" ? String((c as Record<string, unknown>).path ?? "") : ""))
         .filter(Boolean);
+      const diffParts = changes
+        .map((c) => {
+          if (!c || typeof c !== "object") return "";
+          const rec = c as Record<string, unknown>;
+          const p = typeof rec.path === "string" ? rec.path : "";
+          const d = typeof rec.diff === "string" ? rec.diff : "";
+          return d ? (p ? `--- ${p}\n${d}` : d) : "";
+        })
+        .filter(Boolean);
       const summary = files.slice(0, 3).join(", ") + (files.length > 3 ? ` (+${files.length - 3})` : "");
+      const boundedOut = formatToolOutputBounded(diffParts.length > 0 ? diffParts.join("\n\n") : summary);
+      if (startedAt === undefined) {
+        options.onTraceEvent?.({
+          type: "tool.start",
+          turnIndex: turnNum,
+          callId,
+          toolName: "file_change",
+          category: "write",
+          summary,
+          ...(files.length > 0 ? { filesTouched: files } : {}),
+        });
+      }
       options.onTraceEvent?.({
         type: "tool.end",
         turnIndex: turnNum,
@@ -1263,7 +1371,10 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         toolName: "file_change",
         category: "write",
         summary,
-        output: summary,
+        ...(boundedOut.output !== undefined ? { output: boundedOut.output } : { output: summary }),
+        ...(boundedOut.outputBytes !== undefined ? { outputBytes: boundedOut.outputBytes } : {}),
+        ...(boundedOut.outputTruncated ? { outputTruncated: true } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
         ...(files.length > 0 ? { filesTouched: files } : {}),
       });
       return;
@@ -1412,6 +1523,27 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       return;
     }
 
+    if (
+      method === "item/commandExecution/outputDelta" ||
+      method === "item/fileChange/outputDelta"
+    ) {
+      const delta = typeof params.delta === "string" ? params.delta : "";
+      if (delta) {
+        options.onActivity?.();
+        options.onDisplayText?.(delta);
+      }
+      return;
+    }
+
+    if (method === "thread/compacted") {
+      options.onTraceEvent?.({
+        type: "context.compaction",
+        turnIndex: Math.max(1, turn.turnIndex),
+        mode: "explicit",
+      });
+      return;
+    }
+
     if (method === "item/started" && params.item && typeof params.item === "object") {
       handleItemStarted(turn, params.item as Record<string, unknown>);
       return;
@@ -1468,10 +1600,12 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         options.onUsage?.(runUsage, Math.max(1, turn.turnIndex));
       }
       const lastInput = last ? toSafeCount(last.inputTokens ?? last.input_tokens) : 0;
+      const modelContextWindow = toSafeCount(tu.modelContextWindow ?? tu.model_context_window);
       if (lastInput > 0) turn.latestContextTokens = lastInput;
-      if (lastInput > 0 || (runUsage && runUsage.totalTokens > 0)) {
+      if (lastInput > 0 || modelContextWindow > 0 || (runUsage && runUsage.totalTokens > 0)) {
         options.onContextUsage?.({
           ...(lastInput > 0 ? { contextTokens: lastInput } : {}),
+          ...(modelContextWindow > 0 ? { contextWindow: modelContextWindow } : {}),
           ...(runUsage && runUsage.totalTokens > 0 ? { usage: runUsage } : {}),
         });
       }
@@ -1767,8 +1901,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
                 turn.actuallyResumedSession = true;
               }
             } catch (err) {
-              // 仅“会话不存在/过期”可透明新建；传输中断必须向上抛出并标记握手失败。
-              if (closed) throw err;
+              // 仅明确“会话不存在/过期”可透明新建；传输中断、超时或瞬时错误必须向上抛出。
+              if (closed || !isSessionExpiredRpcError(err)) throw err;
             }
           }
 
@@ -1782,6 +1916,9 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
               approvalPolicy: policy,
               sandbox: sandboxMode,
               ...(resolvedModel ? { model: resolvedModel } : {}),
+              ...(options.developerInstructions?.trim()
+                ? { developerInstructions: options.developerInstructions.trim() }
+                : {}),
             }));
           }
 
@@ -2004,25 +2141,65 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       }
     };
 
+    const donePromise = runProtocol();
+
+    const hardCancel = () => {
+      turn.cancelled = true;
+      turn.turnActive = false;
+      turn.turnCompleted = true;
+      tainted = true;
+      if (turn.threadId && turn.turnId) {
+        const id = nextId++;
+        writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          method: "turn/interrupt",
+          params: { threadId: turn.threadId, turnId: turn.turnId },
+        });
+      }
+      rejectAllPending(new Error("cancelled"));
+    };
+
+    const gracefulInterrupt = async (graceMs = 4000, onBeforeInterrupt?: () => void): Promise<boolean> => {
+      if (turn.runFinished) return true;
+      turn.interrupting = true;
+      tainted = true;
+      // Allow caller to resolve pending elicitation RPCs so cancel replies flush over stdio
+      // BEFORE we send `turn/interrupt` (while `!turn.cancelled` still permits JSON-RPC replies).
+      try {
+        onBeforeInterrupt?.();
+      } catch {
+        // Ignore callback errors.
+      }
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (turn.runFinished) return true;
+      if (turn.threadId && turn.turnId && !closed) {
+        const id = nextId++;
+        writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          method: "turn/interrupt",
+          params: { threadId: turn.threadId, turnId: turn.turnId },
+        });
+      }
+      const settled = await Promise.race<boolean>([
+        donePromise.then(() => true, () => false),
+        new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => resolve(false), Math.max(100, graceMs));
+          timer.unref?.();
+        }),
+      ]);
+      if (!settled) {
+        hardCancel();
+      }
+      return settled;
+    };
+
     return {
-      done: runProtocol(),
+      done: donePromise,
       steer,
-      cancel: () => {
-        turn.cancelled = true;
-        turn.turnActive = false;
-        turn.turnCompleted = true;
-        tainted = true;
-        if (turn.threadId && turn.turnId) {
-          const id = nextId++;
-          writeJsonLine({
-            jsonrpc: "2.0",
-            id,
-            method: "turn/interrupt",
-            params: { threadId: turn.threadId, turnId: turn.turnId },
-          });
-        }
-        rejectAllPending(new Error("cancelled"));
-      },
+      cancel: hardCancel,
+      gracefulInterrupt,
     };
   };
 
@@ -2039,6 +2216,95 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       tainted = true;
     },
     executeTurn,
+    compactThread: async (
+      threadId: string,
+      opts?: { cwd?: string; timeoutMs?: number },
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (closed || childExited) return { ok: false, error: "codex connection closed" };
+      const timeoutMs = Math.max(50, opts?.timeoutMs ?? 60_000);
+      const deadline = Date.now() + timeoutMs;
+      const withRemainingTimeout = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          throw new Error(`${label} timed out`);
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          return await Promise.race([
+            promise,
+            new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`${label} timed out`)), remaining);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      try {
+        if (!initialized) {
+          await withRemainingTimeout(
+            sendRequest("initialize", {
+              clientInfo: { name: "mangosteen", version: "7.0.0" },
+            }),
+            "initialize",
+          );
+          writeJsonLine({ jsonrpc: "2.0", method: "initialized", params: {} });
+          initialized = true;
+        }
+        if (!activeThread || activeThread.threadId !== threadId) {
+          const resumed = await withRemainingTimeout(
+            sendRequest<Record<string, unknown>>("thread/resume", {
+              threadId,
+              ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+              approvalPolicy: "never",
+              sandbox: "danger-full-access",
+            }),
+            "thread/resume",
+          );
+          const tid =
+            resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string"
+              ? ((resumed.thread as Record<string, unknown>).id as string)
+              : threadId;
+          activeThread = { threadId: tid, cwd: opts?.cwd ?? "", sandboxMode: "danger-full-access" };
+        }
+        const compactTurn = createCodexTurnBinding({
+          cwd: opts?.cwd ?? activeThread.cwd,
+          prompt: "",
+          permissionPolicy: "write",
+          externalSandboxActive: false,
+          onApprovalRequest: () => true,
+        });
+        compactTurn.threadId = threadId;
+        currentTurn = compactTurn;
+        try {
+          await withRemainingTimeout(sendRequest("thread/compact/start", { threadId }), "thread/compact/start");
+          const completedTurn = await withRemainingTimeout(
+            compactTurn.turnCompletionPromise,
+            "thread/compact/start",
+          );
+          const status = typeof completedTurn?.status === "string" ? completedTurn.status : "";
+          if (status !== "completed") {
+            const errObj =
+              completedTurn?.error && typeof completedTurn.error === "object"
+                ? (completedTurn.error as Record<string, unknown>)
+                : null;
+            const detail =
+              typeof errObj?.message === "string" && errObj.message.trim()
+                ? errObj.message.trim()
+                : status || "unknown_status";
+            tainted = true;
+            return { ok: false, error: `thread/compact did not complete (${detail})` };
+          }
+          return { ok: true };
+        } finally {
+          if (currentTurn === compactTurn) currentTurn = null;
+        }
+      } catch (err) {
+        tainted = true;
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
     disposeAsync,
   };
 }
@@ -2058,6 +2324,11 @@ export function driveCodexAppServerProcess(
       conn.disposeAsync(150);
     }),
     steer: handle.steer,
+    gracefulInterrupt: async (graceMs, onBeforeInterrupt) => {
+      const clean = await handle.gracefulInterrupt(graceMs, onBeforeInterrupt);
+      if (!clean) conn.disposeAsync(0);
+      return clean;
+    },
     cancel: () => {
       handle.cancel();
       conn.disposeAsync(0);

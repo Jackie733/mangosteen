@@ -383,8 +383,8 @@ describe("P0-2: Persistent monotonic dispatchSeq across Hub restarts", () => {
 
     const after1 = readTaskState(repo, task.id);
     expect(after1.nextDispatchSeq).toBe(99);
-    expect(after1.providerSessions["lead::codex::gpt"]?.sessionId).toBe("sess-after-restart-1");
-    expect(after1.providerSessions["lead::codex::gpt"]?.dispatchSeq).toBe(99);
+    expect(after1.providerSessions["lead::codex"]?.sessionId).toBe("sess-after-restart-1");
+    expect(after1.providerSessions["lead::codex"]?.dispatchSeq).toBe(99);
 
     // Fresh HubExecutor #2 (simulates a second Hub restart)
     emittedSession = "sess-after-restart-2";
@@ -400,8 +400,8 @@ describe("P0-2: Persistent monotonic dispatchSeq across Hub restarts", () => {
 
     const after2 = readTaskState(repo, task.id);
     expect(after2.nextDispatchSeq).toBe(100);
-    expect(after2.providerSessions["lead::codex::gpt"]?.sessionId).toBe("sess-after-restart-2");
-    expect(after2.providerSessions["lead::codex::gpt"]?.dispatchSeq).toBe(100);
+    expect(after2.providerSessions["lead::codex"]?.sessionId).toBe("sess-after-restart-2");
+    expect(after2.providerSessions["lead::codex"]?.dispatchSeq).toBe(100);
   });
 });
 

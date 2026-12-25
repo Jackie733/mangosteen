@@ -5,6 +5,7 @@ import {
   type ModelTarget,
   type ReasoningEffort,
 } from "../core/types.ts";
+import { parseCustomAcpModelId } from "./acp_config.ts";
 import { resolveQuotaPool } from "./pricing.ts";
 import { isHarnessDisabled, isModelVisible, pickDefaultVisibleModel } from "./model_visibility.ts";
 import type { DiscoveredModel, HarnessInfo, HubModelVisibilityConfig } from "./types.ts";
@@ -156,18 +157,61 @@ export function resolveAgyVariant(
 }
 
 /**
- * Provider-session bucket keys to consult for a target, most preferred first. The normalized
- * family model is the current key, but historical AGY runs keyed cursors by the effort-suffixed
- * variant id (e.g. `gemini-4-hydrogen-low` or the default `gemini-4-hydrogen-high`). Include the
- * variant the command builder will actually launch so an existing native session resumes instead
- * of falling back to a fresh handoff.
+ * Stable runtime process identity for warm-worker pooling, slash-command isolation,
+ * and provider session bucketing:
+ * - Codex -> `codex`
+ * - AGY   -> `agy`
+ * - Custom ACP `<agentId>/<model>` -> `acp::<agentId>`
+ */
+export function resolveRuntimeIdentity(target: { harness: string; model: string }): string {
+  if (target.harness === "acp") {
+    const parsed = parseCustomAcpModelId(target.model);
+    if (parsed?.agentId) return `acp::${parsed.agentId}`;
+  }
+  return target.harness;
+}
+
+/**
+ * Provider-session runtime bucket identifier. For multi-provider custom ACP agents whose
+ * bare model encodes an upstream provider prefix (e.g. `anthropic/claude-...` vs `google/gemini-...`),
+ * includes the provider segment so cross-provider switches don't corrupt session thought signatures.
+ */
+export function resolveSessionRuntimeBucket(target: { harness: string; model: string }): string {
+  if (target.harness === "acp") {
+    const parsed = parseCustomAcpModelId(target.model);
+    if (parsed?.agentId) {
+      const bare = parsed.model?.trim() ?? "";
+      const slashIdx = bare.indexOf("/");
+      if (slashIdx > 0) {
+        const provider = bare.slice(0, slashIdx).toLowerCase();
+        if (/^[a-z0-9][a-z0-9._-]{0,31}$/.test(provider)) {
+          return `acp::${parsed.agentId}::${provider}`;
+        }
+      }
+      return `acp::${parsed.agentId}`;
+    }
+  }
+  return target.harness;
+}
+
+/**
+ * Provider-session bucket keys to consult for a target, most preferred first:
+ * 1. Runtime-scoped bucket (`lead::codex`, `lead::agy`, `lead::acp::<agentId>[::<provider>]`)
+ *    so hot-switching fast/slow models within the same CLI/provider reuses the native session.
+ * 2. Legacy exact-model key (`scope::harness::model`) for seamless upgrade of existing tasks.
+ * 3. Legacy AGY effort-suffixed variant key.
  */
 export function providerSessionBucketKeys(
   scope: "lead" | "review",
   target: ModelTarget,
   harnesses: HarnessInfo[],
 ): string[] {
-  const keys = [`${scope}::${target.harness}::${target.model}`];
+  const keys: string[] = [];
+  const pushUnique = (k: string) => {
+    if (!keys.includes(k)) keys.push(k);
+  };
+  pushUnique(`${scope}::${resolveSessionRuntimeBucket(target)}`);
+  pushUnique(`${scope}::${target.harness}::${target.model}`);
   const family = harnesses
     .find((harness) => harness.id === target.harness)
     ?.models.find((model) => model.id === target.model);
@@ -179,7 +223,7 @@ export function providerSessionBucketKeys(
         ? family.effortVariants[target.reasoningEffort]
         : undefined;
   if (launchedModel && launchedModel !== target.model) {
-    keys.push(`${scope}::${target.harness}::${launchedModel}`);
+    pushUnique(`${scope}::${target.harness}::${launchedModel}`);
   }
   return keys;
 }

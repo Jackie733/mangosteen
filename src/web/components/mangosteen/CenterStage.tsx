@@ -174,6 +174,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     data: taskData,
     dataUpdatedAt,
     isLoading: taskLoading,
+    isFetching: taskFetching,
     isError: taskError,
     error: taskFetchError,
     refetch: refetchTask,
@@ -276,11 +277,18 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       pending?.taskKey === phaseKey && detail
         ? taskRuns.find((r) => r.id === pending.runId)
         : undefined;
+    const pendingHandshakeRetryInFlight = Boolean(
+      pendingRecord &&
+      pendingRecord.status === "failed" &&
+      pendingRecord.handshakeFailed === true &&
+      taskFetching,
+    );
     const recordFinished = Boolean(
       pendingRecord &&
       pendingRecord.status !== "running" &&
       pendingRecord.endedAt !== null &&
-      dataUpdatedAt >= pendingRecord.endedAt,
+      dataUpdatedAt >= pendingRecord.endedAt &&
+      !pendingHandshakeRetryInFlight,
     );
     const runningPlanRunId = liveRun?.action === "plan" ? liveRun.id : null;
     const baseline = planBaselineRef.current;
@@ -318,6 +326,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     liveRun?.action,
     endedRuns,
     dataUpdatedAt,
+    taskFetching,
     registeredPlanRun,
     consumedPlanRunIds,
     takePlanRun,

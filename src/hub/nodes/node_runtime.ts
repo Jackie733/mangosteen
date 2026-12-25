@@ -311,17 +311,21 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       }
     },
     handlePreviewHttp: async (port, req, reqPath, taskId) => {
-      if (!previewManager.isActivePort(port, taskId)) {
+      const activeTarget = previewManager.touchActivePort(port, taskId);
+      if (!activeTarget) {
         return new Response("Preview server is not running on this port", { status: 502 });
       }
-      const upstreamUrl = `http://127.0.0.1:${port}${reqPath}`;
+      const hostAuthority = activeTarget.host.includes(":")
+        ? `[${activeTarget.host}]:${port}`
+        : `${activeTarget.host}:${port}`;
+      const upstreamUrl = `http://${hostAuthority}${reqPath}`;
       const upstreamHeaders = new Headers();
       req.headers.forEach((value, key) => {
         const lower = key.toLowerCase();
         if (lower === "host" || lower === "connection" || lower === "content-length" || lower === "transfer-encoding") return;
         upstreamHeaders.append(key, value);
       });
-      upstreamHeaders.set("host", `127.0.0.1:${port}`);
+      upstreamHeaders.set("host", hostAuthority);
       const method = req.method.toUpperCase();
       const body = method !== "GET" && method !== "HEAD" ? await req.arrayBuffer() : undefined;
       try {
@@ -336,7 +340,13 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
         if (location) {
           try {
             const locUrl = new URL(location);
-            if ((locUrl.hostname === "127.0.0.1" || locUrl.hostname === "localhost") && Number(locUrl.port) === port) {
+            if (
+              (locUrl.hostname === "127.0.0.1" ||
+                locUrl.hostname === "localhost" ||
+                locUrl.hostname === "[::1]" ||
+                locUrl.hostname === "::1") &&
+              Number(locUrl.port) === port
+            ) {
               resHeaders.set("location", `${locUrl.pathname}${locUrl.search}${locUrl.hash}`);
             }
           } catch {
@@ -355,8 +365,12 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
       }
     },
     openPreviewWs: (port, reqPath, protocols, callbacks, taskId) => {
-      if (!previewManager.isActivePort(port, taskId)) return null;
-      const upstreamUrl = `ws://127.0.0.1:${port}${reqPath.startsWith("/") ? reqPath : `/${reqPath}`}`;
+      const activeTarget = previewManager.touchActivePort(port, taskId);
+      if (!activeTarget) return null;
+      const hostAuthority = activeTarget.host.includes(":")
+        ? `[${activeTarget.host}]:${port}`
+        : `${activeTarget.host}:${port}`;
+      const upstreamUrl = `ws://${hostAuthority}${reqPath.startsWith("/") ? reqPath : `/${reqPath}`}`;
       let ws: WebSocket;
       try {
         ws = protocols && protocols.length > 0 ? new WebSocket(upstreamUrl, protocols) : new WebSocket(upstreamUrl);

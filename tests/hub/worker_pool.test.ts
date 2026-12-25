@@ -360,8 +360,8 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     await waitForIdle(executor, repo, task.id);
     expect(executor.getWorkerPoolStats().idle).toBe(1);
 
-    // /compact must evict the warm worker immediately
-    const compactRes = await executor.dispatchTaskTurn(repo, task.id, { text: "/compact" });
+    // /compact with focus argument uses Tier-3 deterministic compaction and evicts the warm worker immediately
+    const compactRes = await executor.dispatchTaskTurn(repo, task.id, { text: "/compact focus on auth" });
     expect(compactRes.kind).toBe("compacted");
     expect(executor.getWorkerPoolStats().total).toBe(0);
 
@@ -495,8 +495,7 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     expect(pool.snapshotStats().total).toBe(0);
   });
 
-  test("switching Auto -> Plan via HubExecutor never reuses Auto worker when OS sandbox is available", async () => {
-    if (!isOsSandboxAvailable()) return;
+  test("switching Auto -> Plan via HubExecutor reuses warm worker in local high-trust mode and isolates under MANGOSTEEN_UNTRUSTED_SANDBOX=1", async () => {
     const repo = makeTempGitRepo();
     const binDir = makeTempDir("mgs-pool-plan-");
     const tracePath = path.join(binDir, "trace.jsonl");
@@ -513,6 +512,7 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     });
     activeExecutors.push(executor);
 
+    // 1. Default local high-trust mode: Auto -> Plan hot-switches on the SAME warm worker!
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "Auto turn",
       mode: "auto",
@@ -527,11 +527,34 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     });
     await waitForIdle(executor, repo, task.id);
 
-    const spawns = readTrace(tracePath).filter((e) => e.event === "spawn");
-    expect(spawns).toHaveLength(2);
-    expect(spawns[0]!.pid).not.toBe(spawns[1]!.pid);
-    // Single-slot replacement ensures at most 1 idle worker for this task
+    const localSpawns = readTrace(tracePath).filter((e) => e.event === "spawn");
+    expect(localSpawns).toHaveLength(1);
     expect(executor.getWorkerPoolStats().idle).toBeLessThanOrEqual(1);
+
+    // 2. Opt-in untrusted sandbox mode: Auto -> Plan enforces separate sandboxSignature (fresh worker)
+    if (!isOsSandboxAvailable()) return;
+    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
+    try {
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "Untrusted auto turn",
+        mode: "auto",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+      });
+      await waitForIdle(executor, repo, task.id);
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/plan untrusted plan",
+        mode: "plan",
+        runnerOverride: { harness: "agy", model: "gemini-4-neon", reasoningEffort: "medium" },
+      });
+      await waitForIdle(executor, repo, task.id);
+      const untrustedSpawns = readTrace(tracePath).filter((e) => e.event === "spawn");
+      expect(untrustedSpawns.length).toBeGreaterThanOrEqual(3);
+      expect(untrustedSpawns.at(-1)!.pid).not.toBe(untrustedSpawns.at(-2)!.pid);
+    } finally {
+      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
+    }
   });
 
   test("kills surviving same-pgid descendants when ACP leader exits first on cancel and clears registry only after cleanup", async () => {

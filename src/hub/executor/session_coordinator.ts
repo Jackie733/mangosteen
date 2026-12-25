@@ -13,12 +13,14 @@ import type {
   TaskState,
 } from "../../core/types.ts";
 import { computePlanHash } from "../context_brief.ts";
-import { providerSessionBucketKeys } from "../routing.ts";
+import { providerSessionBucketKeys, resolveSessionRuntimeBucket } from "../routing.ts";
 import type { HarnessInfo } from "../types.ts";
 
 export interface ResolvedSessionContext {
   sessionScope: "lead" | "review";
   bucketKey: string;
+  /** Actual persisted key matched in `task.providerSessions` (may be a legacy pre-isolation key). */
+  matchedBucketKey?: string;
   existingCursor: ProviderSessionCursor | undefined;
   canResume: boolean;
   handoffMode: RunHandoffMode;
@@ -43,10 +45,17 @@ export class SessionCoordinator {
     forceFreshHandoff?: boolean;
   }): ResolvedSessionContext {
     const sessionScope = input.action === "review" ? "review" : "lead";
-    const bucketKey = `${sessionScope}::${input.target.harness}::${input.target.model}`;
-    const matchedCursor = providerSessionBucketKeys(sessionScope, input.target, input.harnesses)
-      .map((key) => input.task.providerSessions[key])
-      .find((cursor) => Boolean(cursor));
+    const bucketKey = `${sessionScope}::${resolveSessionRuntimeBucket(input.target)}`;
+    let matchedBucketKey: string | undefined;
+    let matchedCursor: ProviderSessionCursor | undefined;
+    for (const key of providerSessionBucketKeys(sessionScope, input.target, input.harnesses)) {
+      const cursor = input.task.providerSessions[key];
+      if (cursor) {
+        matchedBucketKey = key;
+        matchedCursor = cursor;
+        break;
+      }
+    }
     const existingCursor = input.forceFreshHandoff ? undefined : matchedCursor;
     const canResume = Boolean(
       existingCursor?.healthy &&
@@ -82,16 +91,21 @@ export class SessionCoordinator {
       handoffReason = "新建会话：已执行 /compact 压缩，基于紧凑摘要重建上下文";
     } else {
       const prevLeadRun = [...activeRuns].reverse().find((r) => r.action === "turn" || r.action === "plan");
-      if (prevLeadRun && (prevLeadRun.harness !== input.target.harness || prevLeadRun.model !== input.target.model)) {
-        handoffReason = `新建会话：跨模型切换（${prevLeadRun.harness}/${prevLeadRun.model} → ${input.target.harness}/${input.target.model}），注入 Hot Brief + handoff.md`;
+      if (
+        prevLeadRun &&
+        resolveSessionRuntimeBucket({ harness: prevLeadRun.harness, model: prevLeadRun.model }) !==
+          resolveSessionRuntimeBucket(input.target)
+      ) {
+        handoffReason = `新建会话：跨引擎切换（${prevLeadRun.harness}/${prevLeadRun.model} → ${input.target.harness}/${input.target.model}），注入 Hot Brief + handoff.md`;
       } else {
-        handoffReason = "新建会话：当前模型尚无健康原生游标，注入 Hot Brief + handoff.md 交接";
+        handoffReason = "新建会话：当前运行时尚无健康原生游标，注入 Hot Brief + handoff.md 交接";
       }
     }
 
     return {
       sessionScope,
       bucketKey,
+      ...(matchedBucketKey ? { matchedBucketKey } : {}),
       existingCursor,
       canResume,
       handoffMode,
@@ -137,7 +151,15 @@ export class SessionCoordinator {
     });
   }
 
-  async invalidateSession(root: string, taskId: string, bucketKey: string): Promise<void> {
+  async invalidateSession(
+    root: string,
+    taskId: string,
+    bucketKey: string,
+    matchedBucketKey?: string,
+  ): Promise<void> {
     await markTaskProviderSessionUnhealthy(root, taskId, bucketKey);
+    if (matchedBucketKey && matchedBucketKey !== bucketKey) {
+      await markTaskProviderSessionUnhealthy(root, taskId, matchedBucketKey);
+    }
   }
 }

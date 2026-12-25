@@ -53,6 +53,7 @@ export interface TaskDeliveryDialogProps {
   onSyncMain?: () => void;
   onRunChecks?: () => void;
   onSwitchToPr?: () => void;
+  onAskAgentResolveConflict?: () => void;
   onSubjectChange: (value: string) => void;
   onBodyChange: (value: string) => void;
   onPrBodyChange: (value: string) => void;
@@ -95,6 +96,7 @@ export function TaskDeliveryDialog({
   onSyncMain,
   onRunChecks,
   onSwitchToPr,
+  onAskAgentResolveConflict,
   onSubjectChange,
   onBodyChange,
   onPrBodyChange,
@@ -506,6 +508,21 @@ export function TaskDeliveryDialog({
               <Alert variant="error" className="text-xs" data-testid="delivery-submit-error">
                 <AlertTriangle aria-hidden="true" />
                 <AlertDescription className="text-foreground">{submitError}</AlertDescription>
+                {onAskAgentResolveConflict &&
+                  /冲突|CONFLICT|rejected|non-fast-forward|gpg|signing|签名|推送.*失败/i.test(submitError) && (
+                    <AlertAction>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        disabled={submitting || syncingMain}
+                        data-testid="delivery-ask-agent-resolve-btn"
+                        onClick={onAskAgentResolveConflict}
+                      >
+                        <span>让 Agent 同步并解决冲突</span>
+                      </Button>
+                    </AlertAction>
+                  )}
               </Alert>
             )}
           </DialogPanel>

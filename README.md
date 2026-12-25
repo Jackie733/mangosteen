@@ -28,8 +28,8 @@ Repository: [Jackie733/mangosteen](https://github.com/Jackie733/mangosteen)
 
 4. **Layered Transparent Checks & Global Check Queue**
    - Checks and heterogeneous reviews surface objective green/red/stale/skipped signals without blocking developer merge sovereignty.
-   - Supports **L1 fast auto-checks** (`runOnAutoCheck: true`) vs. **L2 heavy delivery checks** (`runOnAutoCheck: false`), optional glob **`matchPaths`** (skip UI/browser suites automatically when untouched), and a **Hub-wide Check concurrency queue** (default `MANGOSTEEN_CHECK_CONCURRENCY=1`) to prevent parallel worktrees from thrashing CPU/Chromium.
-   - Bounded **Auto-Heal** (up to 2 rounds, fresh session on round 2) plus **on-demand Sandbox Preview** with dynamic port allocation and idle reaping.
+   - Supports **L1 fast checks** (`runOnAutoCheck: true`) vs. **L2 heavy delivery checks** (`runOnAutoCheck: false`), optional glob **`matchPaths`** (skip UI/browser suites automatically when untouched), and a **Hub-wide Check concurrency queue** (default `MANGOSTEEN_CHECK_CONCURRENCY=2`) to keep parallel worktrees responsive.
+   - **Agent-driven passive check claiming** (checks already verified by the coding agent on the final working tree are claimed without re-running) plus **zero-config Sandbox Preview** with `package.json` `dev` detection, `-pgid`-verified port discovery, and idle reaping.
 
 5. **Low-Friction Code Review & Delivery**
    - **Inline Diff Line Comments**: click any line in the Diff viewer to add review notes across files, then insert them into Composer or dispatch a structured **one-click fix** directly to the coding agent.

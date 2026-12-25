@@ -997,6 +997,8 @@ export function createHubApiHandler(context: HubApiContext) {
         }
         const body = await readBody(req);
         const updated = upsertCustomAcpAgent(body);
+        const savedId = typeof (body as { id?: unknown })?.id === "string" ? (body as { id: string }).id.trim() : "";
+        if (savedId) executor.evictRuntimeWorkers(`acp::${savedId}`, "acp_config_updated");
         executor.triggerHarnessesCheck();
         broadcastUi({ type: "hub.updated", reason: "acp_agents.updated", at: Date.now() });
         return jsonResponse({
@@ -1022,6 +1024,7 @@ export function createHubApiHandler(context: HubApiContext) {
         if (!res.removed) {
           throw new MangosteenError("not_found", `未找到自定义 ACP Agent: ${agentId}`);
         }
+        executor.evictRuntimeWorkers(`acp::${agentId}`, "acp_config_deleted");
         executor.triggerHarnessesCheck();
         broadcastUi({ type: "hub.updated", reason: "acp_agents.updated", at: Date.now() });
         return jsonResponse({

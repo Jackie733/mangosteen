@@ -10,6 +10,7 @@ import {
   resolveBaseBranchTipAsync,
   resolveHubBaseDir,
   taskDir,
+  taskPlanPath,
   taskRunsDir,
   updateTaskMeta,
   upsertTaskRun,
@@ -38,7 +39,7 @@ import {
   type WorkspaceKind,
 } from "../../core/types.ts";
 import { createRunApprovalPolicy } from "../approval_policy.ts";
-import { mapAcpAttachOptions } from "../drivers/acp_driver.ts";
+import { mapAcpAttachOptions, resolveCustomAcpRuntimeTarget } from "../drivers/acp_driver.ts";
 import { isProtocolOnlyHarness } from "../drivers/acp_profiles.ts";
 import { mapCodexAttachOptions } from "../drivers/codex_driver.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
@@ -50,14 +51,20 @@ import type {
   RunDriverSession,
   RunPermissionPolicy,
 } from "../drivers/types.ts";
-import type { ElicitationBroker } from "../elicitation_broker.ts";
+import { isElicitationHibernatable, type ElicitationBroker } from "../elicitation_broker.ts";
 import { buildSanitizedChildEnv } from "../env_sanitizer.ts";
-import { buildHarnessCommand, buildHarnessIsolationEnv } from "../harness_cmd.ts";
+import {
+  buildHarnessCommand,
+  buildHarnessIsolationEnv,
+  resolveElicitationTtlMs,
+  resolveRunTimeouts,
+} from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
+import { resolveRuntimeIdentity } from "../routing.ts";
 import {
   buildAgentGitGuardEnv,
-  isFullAccessUnsandboxedAllowed,
+  isUntrustedSandboxEnabled,
   resolveWorktreeWriteSandboxPaths,
   wrapSpawnWithOsSandbox,
   wrapSpawnWithResourceLimits,
@@ -75,7 +82,6 @@ import {
 } from "./worker_pool.ts";
 import {
   canonicalOrSelf,
-  DEFAULT_IDLE_TIMEOUT_MS,
   isProcessGroupAlive,
   killProcessGroup,
   makeTaskKey,
@@ -142,6 +148,16 @@ export interface LaunchedRunContext {
   traceCollector: RunTraceCollector;
   watchdog: ReturnType<typeof setInterval>;
   isTimedOut: () => boolean;
+  getTimeoutDetail: () => {
+    timedOut: boolean;
+    reason?: "idle" | "max_duration" | "elicitation_ttl";
+    message?: string;
+  };
+  getHibernationState: () => {
+    hibernated: boolean;
+    questions: ElicitationField[];
+    clean: boolean;
+  };
   readRuntimeOutputs: () => {
     capturedSessionId: string | undefined;
     replyParts: string[];
@@ -176,7 +192,7 @@ export class RunSupervisor {
       driverRegistry: RunDriverRegistry;
       elicitationBroker: ElicitationBroker;
       emit: ExecutorEventEmitter;
-      onAvailableCommands?: (harness: HarnessId, commands: HarnessSlashCommand[]) => void;
+      onAvailableCommands?: (harness: HarnessId, commands: HarnessSlashCommand[], runtimeIdentity?: string) => void;
       workerPoolOptions?: ProtocolWorkerPoolOptions;
     },
   ) {
@@ -201,6 +217,43 @@ export class RunSupervisor {
 
   evictProjectWorkers(root: string, reason?: string): number {
     return this.workerPool.evictProject(root, reason);
+  }
+
+  evictRuntimeWorkers(runtimeIdentity: string, reason?: string): number {
+    return this.workerPool.evictRuntime(runtimeIdentity, reason);
+  }
+
+  /**
+   * Tier-1 native Codex compaction (`thread/compact/start`) on an existing healthy warm worker.
+   * Preserves the warm worker and thread cursor on success; returns `{ ok: false }` if no warm
+   * worker is idle or if the RPC fails so the caller can fall back cleanly.
+   */
+  async compactCodexThread(opts: {
+    root: string;
+    taskId: string;
+    threadId: string;
+    timeoutMs?: number;
+  }): Promise<{ ok: boolean; reason?: string }> {
+    const base = canonicalRoot(opts.root);
+    const worker = this.workerPool.leaseIdleCodexWorker(base, opts.taskId);
+    if (!worker) {
+      return { ok: false, reason: "no_warm_codex_worker" };
+    }
+    let healthy = false;
+    try {
+      const res = await worker.connection.compactThread(opts.threadId, {
+        timeoutMs: opts.timeoutMs ?? 90_000,
+      });
+      healthy = res.ok && worker.connection.isReusable();
+      return res;
+    } catch (err) {
+      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+    } finally {
+      this.workerPool.release(worker.id, {
+        healthy,
+        reason: healthy ? "native_compact_ok" : "native_compact_failed",
+      });
+    }
   }
 
   getWorkerPoolStats(): WorkerPoolStats {
@@ -511,7 +564,8 @@ export class RunSupervisor {
   readRunTrace(root: string, taskId: string, runId: string): { events: RunTraceEvent[]; hasTrace: boolean } {
     const live = this.runs.get(runId);
     if (live && live.root === canonicalRoot(root) && live.taskId === taskId) {
-      return { events: [...live.traceEvents], hasTrace: live.traceEvents.length > 0 };
+      const events = live.traceCollector ? live.traceCollector.getRecentMemoryEvents() : [...live.traceEvents];
+      return { events, hasTrace: events.length > 0 };
     }
     const tracePath = path.join(taskRunsDir(root, taskId), `${runId}.events.jsonl`);
     if (!fs.existsSync(tracePath)) return { events: [], hasTrace: false };
@@ -707,8 +761,8 @@ export class RunSupervisor {
     const isSummarize = input.action === "summarize";
     const isReadOnlyAction = isReview || isSummarize;
     const isPlan = input.action === "plan";
-    const permissionPolicy: RunPermissionPolicy = isReadOnlyAction ? "active_review" : "write";
-    const lockMode = isReadOnlyAction ? "read" : "write";
+    const permissionPolicy: RunPermissionPolicy = isReadOnlyAction ? "active_review" : isPlan ? "plan" : "write";
+    const lockMode = isReadOnlyAction || isPlan ? "read" : "write";
 
     // Phase 1: pure config/driver/sandbox resolution BEFORE taking any lock.
     const built = isProtocolOnlyHarness(input.target.harness)
@@ -739,14 +793,13 @@ export class RunSupervisor {
     const driver = driverPlan.driver;
 
     const isGeneral = input.workspaceKind === "general";
-    // Plan needs writable task data but read-only code, even when a driver can sandbox itself.
-    // General Auto mode confines writes to the task's isolated scratch dir and task metadata dir.
-    // Standard coding runs (Auto/Heal) use write-scoped OS sandbox by default (gracefully degraded if unavailable).
-    const nativeReadOnlyReview = isReadOnlyAction && driverPlan.capabilities.osSandbox === "native";
-    const wantsHubSandbox = isPlan || (isReadOnlyAction && !nativeReadOnlyReview);
-    const wantsGeneralAutoSandbox = isGeneral && !isPlan && !isReadOnlyAction;
-    const wantsWriteScopedCodingSandbox =
-      !isGeneral && !isPlan && !isReadOnlyAction && !isFullAccessUnsandboxedAllowed();
+    const untrustedSandbox = isUntrustedSandboxEnabled();
+    const nativeReadOnly = (isReadOnlyAction || isPlan) && driverPlan.capabilities.osSandbox === "native";
+    // Local high-trust default: skip outer OS sandbox so local toolchains, caches, and Plan <-> Auto
+    // warm-worker hot-switching work unimpeded. Outer OS sandbox is strictly opt-in via MANGOSTEEN_UNTRUSTED_SANDBOX=1.
+    const wantsHubSandbox = untrustedSandbox && (isPlan || (isReadOnlyAction && !nativeReadOnly));
+    const wantsGeneralAutoSandbox = untrustedSandbox && isGeneral && !isPlan && !isReadOnlyAction;
+    const wantsWriteScopedCodingSandbox = untrustedSandbox && !isGeneral && !isPlan && !isReadOnlyAction;
 
     const codingSandboxPaths = wantsWriteScopedCodingSandbox
       ? resolveWorktreeWriteSandboxPaths(input.base, input.codeRoot, {
@@ -757,7 +810,7 @@ export class RunSupervisor {
 
     const taskMetaDir = taskDir(input.base, input.taskId);
     const taskControlLockedPaths =
-      isPlan || wantsGeneralAutoSandbox
+      wantsHubSandbox || wantsGeneralAutoSandbox
         ? [
             path.join(taskMetaDir, "task.json"),
             path.join(taskMetaDir, "handoff.md"),
@@ -801,8 +854,6 @@ export class RunSupervisor {
     const sandboxed = wantsHubSandbox
       ? wrapSpawnWithOsSandbox(driverPlan.spawn, {
           readOnly: true,
-          // Plan mode may write plan.md inside taskDir, while task.json and control/audit
-          // artifacts are unconditionally locked read-only so Plan cannot escalate into Auto.
           allowedWriteRoots: sandboxAllowedWriteRoots,
           readOnlyRoots: sandboxReadOnlyRoots,
           lockedReadOnlyPaths: sandboxLockedReadOnlyPaths,
@@ -845,22 +896,22 @@ export class RunSupervisor {
       readOnlyRoots: sandboxReadOnlyRoots,
       lockedReadOnlyPaths: sandboxLockedReadOnlyPaths,
     });
-    const allowUnsandboxedGeneral = process.env.MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL === "1";
-    if (wantsHubSandbox && !sandboxed.wrapped) {
+    // Under explicit untrusted sandbox mode (MANGOSTEEN_UNTRUSTED_SANDBOX=1), fail closed when
+    // the required OS sandbox cannot be applied instead of silently running unsandboxed.
+    if (
+      untrustedSandbox &&
+      (wantsHubSandbox || wantsGeneralAutoSandbox || wantsWriteScopedCodingSandbox) &&
+      !sandboxed.wrapped
+    ) {
       throw new MangosteenError(
-        "invalid_transition",
-        isPlan ? "所需系统沙箱不可用，无法运行源码只读的 Plan" : "所需系统沙箱不可用，无法安全启动 Agent",
+        "capability_unsupported",
+        `所需系统沙箱不可用（${isPlan ? "Plan 模式" : isGeneral ? "通用工作区" : wantsHubSandbox ? "只读审查" : "写限定运行"}在 MANGOSTEEN_UNTRUSTED_SANDBOX=1 下必须启用 OS 沙箱）`,
       );
     }
-    if (wantsGeneralAutoSandbox && !sandboxed.wrapped && !allowUnsandboxedGeneral) {
-      throw new MangosteenError(
-        "invalid_transition",
-        "所需系统沙箱不可用，无法在隔离沙箱中启动通用会话 Auto 模式（请启用系统沙箱、切换到 Plan 模式，或显式设置 MANGOSTEEN_ALLOW_UNSANDBOXED_GENERAL=1）",
-      );
-    }
+
     const sandboxDegradedWarning =
-      wantsWriteScopedCodingSandbox && !sandboxed.wrapped
-        ? "[sandbox] 系统沙箱不可用，写码模式已降级为非沙箱运行（建议安装 bubblewrap 或检查权限）\n"
+      (wantsHubSandbox || wantsGeneralAutoSandbox || wantsWriteScopedCodingSandbox) && !sandboxed.wrapped
+        ? "[sandbox] 系统沙箱不可用，已平滑降级为原生只读/审批策略运行\n"
         : "";
 
     input.summarySignal?.throwIfAborted();
@@ -879,10 +930,10 @@ export class RunSupervisor {
     });
     const resourceLimited = wrapSpawnWithResourceLimits(sandboxed.spawn, { env: baseSpawnEnv });
     const spawnSpec = resourceLimited.spawn;
-    const osSandboxActive = nativeReadOnlyReview || sandboxed.wrapped;
+    const osSandboxActive = nativeReadOnly || sandboxed.wrapped;
     const capabilities: DriverCapabilities = {
       ...driverPlan.capabilities,
-      osSandbox: nativeReadOnlyReview ? "native" : sandboxed.wrapped ? "hub_wrapped" : "none",
+      osSandbox: nativeReadOnly ? "native" : sandboxed.wrapped ? "hub_wrapped" : "none",
     };
 
     // Phase 2: acquire code-root lock and execute all stateful startup inside RAII rollback.
@@ -969,8 +1020,25 @@ export class RunSupervisor {
       // Spawn or borrow a warm protocol worker in a detached process group for clean -pgid termination.
       // Keep everything from acquire/spawn through attach/executeTurn synchronous (zero awaits)
       // so fast-exiting child processes never miss stdout/stderr/exit listeners.
+      const runtimeIdentity = resolveRuntimeIdentity(input.target);
+      const customAcpRuntime =
+        driver.warmPoolProtocol === "acp" && input.target.harness === "acp"
+          ? (() => {
+              try {
+                return resolveCustomAcpRuntimeTarget(input.target.model);
+              } catch {
+                return undefined;
+              }
+            })()
+          : undefined;
       const acpProfile =
-        driver.warmPoolProtocol === "acp" ? resolveAcpProfileForHarness(input.target.harness) : undefined;
+        driver.warmPoolProtocol === "acp"
+          ? customAcpRuntime
+            ? customAcpRuntime.agent.warmPool === false
+              ? undefined
+              : customAcpRuntime.profile
+            : resolveAcpProfileForHarness(input.target.harness)
+          : undefined;
       const isCodexAppServer = driver.warmPoolProtocol === "codex";
       const workerScope = isReadOnlyAction ? "readonly" : "lead";
       const useWarmPool = Boolean(
@@ -985,6 +1053,7 @@ export class RunSupervisor {
           protocol: "codex",
           scope: workerScope,
           harness: input.target.harness,
+          runtimeIdentity,
           root: input.base,
           taskId: input.taskId,
           codeRoot: input.codeRoot,
@@ -1000,6 +1069,7 @@ export class RunSupervisor {
           protocol: "acp",
           scope: workerScope,
           harness: input.target.harness,
+          runtimeIdentity,
           profile: acpProfile,
           root: input.base,
           taskId: input.taskId,
@@ -1061,10 +1131,10 @@ export class RunSupervisor {
           checkReuseTracker?.observeEvent(ev);
         },
         onEvent: (ev) => {
-          handle.traceEvents.push(ev);
           this.deps.emit({ type: "run.trace", root: input.base, taskId: input.taskId, runId: input.runId, event: ev });
         },
       });
+      handle.traceCollector = traceCollector;
 
       this.deps.emit({
         type: "run.started",
@@ -1232,7 +1302,7 @@ export class RunSupervisor {
         ...(this.deps.onAvailableCommands
           ? {
               onAvailableCommands: (commands: HarnessSlashCommand[]) => {
-                this.deps.onAvailableCommands?.(input.target.harness, commands);
+                this.deps.onAvailableCommands?.(input.target.harness, commands, runtimeIdentity);
               },
             }
           : {}),
@@ -1275,7 +1345,9 @@ export class RunSupervisor {
         onWarning: (msg) => {
           appendLog(`\n[warning] ${msg}\n`);
         },
-        onApprovalRequest: createRunApprovalPolicy(permissionPolicy, osSandboxActive),
+        onApprovalRequest: createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
+          ...(isPlan ? { allowedWritePaths: [taskPlanPath(input.base, input.taskId)] } : {}),
+        }),
         onElicitationRequest: async (req) => {
           return this.deps.elicitationBroker.request(input.runId, req);
         },
@@ -1298,6 +1370,7 @@ export class RunSupervisor {
                 capabilities,
                 done: codexHandle.done,
                 cancel: codexHandle.cancel,
+                gracefulInterrupt: codexHandle.gracefulInterrupt,
                 steer: codexHandle.steer,
                 flush: () => {},
                 readReplyTail: () => "",
@@ -1305,13 +1378,17 @@ export class RunSupervisor {
             })()
           : (() => {
               const acpHandle = leasedWorker.worker.connection.executeTurn(
-                mapAcpAttachOptions(attachOptions),
+                mapAcpAttachOptions({
+                  ...attachOptions,
+                  ...(customAcpRuntime?.bareModel ? { model: customAcpRuntime.bareModel } : {}),
+                }),
               );
               return {
                 driverId: "acp",
                 capabilities,
                 done: acpHandle.done,
                 cancel: acpHandle.cancel,
+                gracefulInterrupt: acpHandle.gracefulInterrupt,
                 steer: acpHandle.steer,
                 flush: () => {},
                 readReplyTail: () => "",
@@ -1320,25 +1397,124 @@ export class RunSupervisor {
         : driver.attach(child, attachOptions);
       handle.session = session;
 
-      // Idle timeout watchdog (paused while waiting for a reply to an agent question).
-      let idleTimedOut = false;
-      const isTimedOut = () => idleTimedOut || input.summarySignal?.aborted === true;
+      // Per-action sliding idle + protective wall-clock timeout watchdog + elicitation TTL guard.
+      const { idleTimeoutMs, maxDurationMs } = resolveRunTimeouts(input.action);
+      const elicitationTtlMs = resolveElicitationTtlMs();
+      let timeoutReason: "idle" | "max_duration" | "elicitation_ttl" | undefined;
+      let timeoutMessage: string | undefined;
+      let hibernated = false;
+      let hibernatedQuestions: ElicitationField[] = [];
+      let hibernatedCleanly = false;
+      let ttlHandling = false;
+
+      const isTimedOut = () =>
+        Boolean(timeoutReason) || input.summarySignal?.aborted === true;
+      const getTimeoutDetail = () => ({
+        timedOut: isTimedOut(),
+        ...(timeoutReason ? { reason: timeoutReason } : {}),
+        ...(timeoutMessage ? { message: timeoutMessage } : {}),
+      });
+      const getHibernationState = () => ({
+        hibernated,
+        questions: hibernatedQuestions,
+        clean: hibernatedCleanly,
+      });
+
+      const terminateForTimeout = (reason: "idle" | "max_duration", message: string) => {
+        timeoutReason = reason;
+        timeoutMessage = message;
+        appendLog(`\n[timeout] ${message}\n`);
+        if (this.workerByRunId.has(input.runId)) {
+          this.releaseWorkerForRun(input.runId, { healthy: false, reason: "timeout" });
+        } else {
+          killProcessGroup(spawnedChild);
+        }
+      };
+
       const spawnedChild = child;
+      const watchdogIntervalMs = Math.min(10_000, Math.max(50, Math.floor(elicitationTtlMs / 3)));
       watchdog = setInterval(() => {
-        if (handle.waitingElicitationCount > 0) {
-          lastActivityAt = Date.now();
+        if (ttlHandling || timeoutReason || handle.cancelled) return;
+        const now = Date.now();
+        if (now - input.startedAt > maxDurationMs) {
+          terminateForTimeout("max_duration", "运行超过最大时长上限，已自动终止");
           return;
         }
-        if (Date.now() - lastActivityAt > DEFAULT_IDLE_TIMEOUT_MS) {
-          idleTimedOut = true;
-          appendLog("\n[timeout] 运行长时间无输出，已自动终止\n");
-          if (this.workerByRunId.has(input.runId)) {
-            this.releaseWorkerForRun(input.runId, { healthy: false, reason: "timeout" });
-          } else {
-            killProcessGroup(spawnedChild);
+        if (handle.waitingElicitationCount > 0) {
+          const pendingItems = this.deps.elicitationBroker.listPendingForRun(input.runId);
+          const oldest = pendingItems[0];
+          if (!oldest || now - oldest.requestedAt < elicitationTtlMs) {
+            lastActivityAt = now;
+            return;
           }
+          ttlHandling = true;
+          const canHibernate = pendingItems.every((item) => isElicitationHibernatable(item));
+          const flushPending = () => {
+            this.deps.elicitationBroker.cancelRunPending(input.runId, "timeout");
+          };
+          if (canHibernate) {
+            hibernated = true;
+            hibernatedQuestions = pendingItems.flatMap((item) => item.fields);
+            // Assume clean settlement while graceful interrupt is in flight; flipped to false
+            // ONLY if graceful interrupt times out before hard-cancelling.
+            hibernatedCleanly = Boolean(session.gracefulInterrupt);
+            appendLog("\n[hibernate] 等待回复超过阈值，正在休眠会话并释放工作区锁\n");
+            void (async () => {
+              let clean = false;
+              try {
+                if (session.gracefulInterrupt) {
+                  clean = await session.gracefulInterrupt(4000, flushPending);
+                } else {
+                  flushPending();
+                  session.cancel();
+                }
+              } catch {
+                clean = false;
+              }
+              if (!clean) {
+                hibernatedCleanly = false;
+                if (this.workerByRunId.has(input.runId)) {
+                  this.releaseWorkerForRun(input.runId, { healthy: false, reason: "hibernated_forced" });
+                } else {
+                  killProcessGroup(spawnedChild);
+                }
+              }
+            })();
+          } else {
+            timeoutReason = "elicitation_ttl";
+            timeoutMessage = "外部授权或敏感表单等待超时，已自动取消并释放工作区锁，请重新触发";
+            appendLog(`\n[timeout] ${timeoutMessage}\n`);
+            void (async () => {
+              let clean = false;
+              try {
+                if (session.gracefulInterrupt) {
+                  clean = await session.gracefulInterrupt(3000, flushPending);
+                } else {
+                  flushPending();
+                  session.cancel();
+                }
+              } catch {
+                clean = false;
+              }
+              if (!clean) {
+                if (this.workerByRunId.has(input.runId)) {
+                  this.releaseWorkerForRun(input.runId, { healthy: false, reason: "elicitation_timeout" });
+                } else {
+                  killProcessGroup(spawnedChild);
+                }
+              }
+            })();
+          }
+          return;
         }
-      }, 10_000);
+        if (now - lastActivityAt > idleTimeoutMs) {
+          terminateForTimeout("idle", "运行长时间无输出，已自动终止");
+          return;
+        }
+        if (now - input.startedAt > maxDurationMs) {
+          terminateForTimeout("max_duration", "运行超过最大时长上限，已自动终止");
+        }
+      }, watchdogIntervalMs);
       watchdog.unref();
 
       return {
@@ -1351,6 +1527,8 @@ export class RunSupervisor {
         traceCollector,
         watchdog,
         isTimedOut,
+        getTimeoutDetail,
+        getHibernationState,
         readRuntimeOutputs: () => ({
           capturedSessionId,
           replyParts,

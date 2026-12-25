@@ -5,7 +5,7 @@ import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
 import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
 import { stripReviewVerdictPrefix } from "../core/review_report.ts";
 import { loadSkillPromptContent } from "../core/skills.ts";
-import { readTaskPlanMarkdown, taskChecksDir, taskPlanPath } from "../core/task_store.ts";
+import { readTaskPlanMarkdown, taskPlanPath } from "../core/task_store.ts";
 import {
   type AttachmentMeta,
   type ChangedFile,
@@ -19,7 +19,6 @@ import {
   type ReviewVerifiedCheck,
   type RunHandoffMode,
   type RunTraceEvent,
-  type TaskChecksSnapshot,
   type TaskFileMention,
   type TaskMessage,
   type TaskMessageStepSummary,
@@ -98,8 +97,8 @@ function makeSectionEntry(
 
 function languageDirective(lang?: OutputLanguage): string {
   if (lang === "en") return "Respond in English.";
-  if (lang === "auto") return "Respond in the same language as the user's message.";
-  return "请使用简体中文回复（代码与标识符保持原样）。";
+  if (lang === "zh-CN") return "请使用简体中文回复（代码与标识符保持原样）。";
+  return "Respond in the same language as the user's message.";
 }
 
 function formatMentions(mentions?: TaskFileMention[]): string {
@@ -135,7 +134,11 @@ export function buildSteerPromptText(input: {
   if (input.skillName) {
     const skillBody = loadSkillPromptContent(input.projectRoot, input.skillName);
     if (skillBody?.content.trim()) {
-      parts.push(`### Skill: /${input.skillName}\n${skillBody.content.trim()}`);
+      const clipped = clipHeadTailUtf8(skillBody.content.trim(), 8000, 4000);
+      const skillDir = path.dirname(skillBody.skill.path);
+      parts.push(
+        `### Skill: /${input.skillName}\n_Skill file: \`${skillBody.skill.path}\` (directory: \`${skillDir}\`)_\n\n${clipped.text}`,
+      );
     }
   }
   const mentionsSection = formatMentions(input.mentions);
@@ -210,16 +213,16 @@ function buildRolePrefix(input: {
       `- Help the user discuss, research, analyze, write, or brainstorm naturally. Do not assume there is a codebase to inspect unless the user provides files, attachments, or explicit paths.`,
       `- A clean scratch directory is available if you need to run calculations, test snippets, or save temporary files.`,
       `- When generating images, charts, reports, or downloadable deliverables, save them in the task's scratch directory (or use built-in image generation tools); Mangosteen automatically surfaces generated images inline and lists scratch files in the Files panel.`,
-      `- For interactive UI prototypes, mockups, or custom visual demos, produce a self-contained single-file HTML document using inline CSS/JS/SVG (no external CDN scripts, stylesheets, or network fetches); either save it as a \`.html\` file in the scratch directory (preferred for iterative edits) or emit a complete \`html\` code block—Mangosteen renders it inline in a secure sandbox preview.`,
+      `- For interactive UI prototypes, mockups, or custom visual demos, produce a self-contained single-file HTML document using inline CSS/JS/SVG (no external CDN; Mangosteen's offline sandbox also provides local Chart.js and utility CSS classes without external network fetches); either save it as a \`.html\` file in the scratch directory (preferred for iterative edits) or emit a complete \`html\` code block—Mangosteen renders it inline in a secure sandbox preview.`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
   if (input.mode === "plan") {
     return [
       `You are working inside Mangosteen in **Plan Mode**.`,
-      `- Project source and Git metadata are read-only. Do not modify source, run destructive commands, or run \`git push\`.`,
-      `- Inspect the codebase as needed, align on requirements/architecture with the user, and write or update the optional plan document at the task's Plan file path when producing a concrete plan.`,
-      `- If the user asks to preview a quick throwaway interactive UI prototype without editing repository source, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG, no external CDNs) for Mangosteen's sandbox preview.`,
+      `- Project source and Git metadata are read-only. Do not modify repository source or run destructive commands.`,
+      `- Inspect the codebase as needed, align on requirements/architecture with the user, and present your structured Markdown plan directly in your reply (or update the task's Plan file when writable; Mangosteen automatically saves structured plan replies to \`plan.md\`).`,
+      `- If the user asks to preview a quick throwaway interactive UI prototype without editing repository source, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG; local Chart.js and utility classes are available offline in Mangosteen's sandbox preview).`,
       `- ${languageDirective(input.outputLanguage)}`,
     ].join("\n");
   }
@@ -236,9 +239,8 @@ function buildRolePrefix(input: {
   return [
     `You are working inside Mangosteen in an isolated workspace.`,
     verificationLine,
-    `- Prefer the simplest, minimal, reversible implementation that solves the task cleanly; avoid introducing new persistent stores, endpoints, or cross-lock coordination unless genuinely required. If a fix suggestion would disproportionately expand complexity, propose a simpler fallback or trade-off rather than piling patches on patches.`,
-    `- Never run \`git push\`, never modify branches outside this worktree, and never touch \`.git/\` metadata directly.`,
-    `- If the user only asks to preview a quick throwaway interactive UI prototype without modifying repository code, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG, no external CDNs) instead of leaving untracked HTML files in the worktree.`,
+    `- Do not modify branches outside this worktree without the user's request, and avoid corrupting \`.git/\` metadata directly.`,
+    `- If the user only asks to preview a quick throwaway interactive UI prototype without modifying repository code, emit a self-contained single-file \`html\` code block (inline CSS/JS/SVG; local Chart.js and utility classes are available offline in Mangosteen's sandbox preview) instead of leaving untracked HTML files in the worktree.`,
     `- ${languageDirective(input.outputLanguage)}`,
   ].join("\n");
 }
@@ -445,16 +447,23 @@ export function buildTurnPromptWithMetrics(input: {
     );
   }
 
-  // Active Skill injection (explicitly invoked for this turn).
+  // Active Skill injection (explicitly invoked for this turn, including source path for relative scripts/references).
   if (input.skillName) {
     const loaded = loadSkillPromptContent(input.projectRoot, input.skillName);
     if (loaded) {
       const clipped = clipHeadTailUtf8(loaded.content, 8000, 4000);
+      const skillDir = path.dirname(loaded.skill.path);
       entries.push(
-        makeSectionEntry("active_skill", `Skill (${loaded.skill.name})`, 5, `### Active Skill: ${loaded.skill.name}\n${clipped.text}`, {
-          rawBytes: Buffer.byteLength(loaded.content, "utf8"),
-          truncated: clipped.truncated,
-        }),
+        makeSectionEntry(
+          "active_skill",
+          `Skill (${loaded.skill.name})`,
+          5,
+          `### Active Skill: ${loaded.skill.name}\n_Skill file: \`${loaded.skill.path}\` (directory: \`${skillDir}\`)_\n\n${clipped.text}`,
+          {
+            rawBytes: Buffer.byteLength(loaded.content, "utf8"),
+            truncated: clipped.truncated,
+          },
+        ),
       );
     }
   }
@@ -484,7 +493,7 @@ export function buildTurnPromptWithMetrics(input: {
   // Emit an explicit language reminder even on empty-context native_resume when the user
   // changed project/Hub outputLanguage OR when resuming a pre-upgrade session whose cursor
   // predates `lastSyncedOutputLanguage` (missing field = not yet synced).
-  const effectiveOutputLanguage: OutputLanguage = input.outputLanguage ?? "zh-CN";
+  const effectiveOutputLanguage: OutputLanguage = input.outputLanguage ?? "auto";
   if (
     input.handoffMode === "native_resume" &&
     !entries.some((e) => e.key === "mode_switch") &&
@@ -512,81 +521,6 @@ export function buildTurnPromptWithMetrics(input: {
 
 export function buildTurnPrompt(input: Parameters<typeof buildTurnPromptWithMetrics>[0]): string {
   return buildTurnPromptWithMetrics(input).prompt;
-}
-
-export function buildHealPromptWithMetrics(input: {
-  projectRoot: string;
-  codeRoot: string;
-  task: TaskState;
-  checks: TaskChecksSnapshot;
-  attempt: number;
-  handoffMode: RunHandoffMode;
-  workspace?: WorkspaceSignalSummary;
-  outputLanguage?: OutputLanguage;
-}): BuiltPromptWithMetrics {
-  const failed = input.checks.results.filter((r) => !r.passed && !r.skipped);
-  const checksDir = taskChecksDir(input.projectRoot, input.task.id);
-  let clippedAny = false;
-  let rawFailBytes = 0;
-  const failureBlocks = failed
-    .map((r) => {
-      rawFailBytes += Buffer.byteLength(r.outputPreview, "utf8");
-      const clipped = clipHeadTailUtf8(r.outputPreview, 1500, 2500);
-      if (clipped.truncated) clippedAny = true;
-      const fullLogPath = r.logPath ? path.join(checksDir, path.basename(r.logPath)) : null;
-      return [
-        `#### Failed Check: ${r.name} (\`${r.command}\`)`,
-        `- Exit code: ${r.timedOut ? "TIMEOUT" : String(r.exitCode ?? "unknown")}${fullLogPath ? ` · Full log: \`${fullLogPath}\`` : ""}`,
-        "```text",
-        clipped.text || "(no output)",
-        "```",
-      ].join("\n");
-    })
-    .join("\n\n");
-
-  const strategyNote =
-    input.attempt >= 2
-      ? "This is retry attempt #2 in a fresh session. Step back, re-examine root causes from scratch, and avoid repeating the previous fix."
-      : "Fix the root cause cleanly without weakening or skipping assertions, then re-verify.";
-
-  const entries: BuiltPromptSectionEntry[] = [
-    makeSectionEntry(
-      "heal_directive",
-      "自动修复指令",
-      0,
-      [
-        `Automatic project checks failed after recent edits in task \`${input.task.id}\` (\`${input.codeRoot}\`).`,
-        strategyNote,
-        languageDirective(input.outputLanguage),
-      ].join("\n\n"),
-    ),
-  ];
-
-  // Attempt #2 (or any fresh_handoff heal) gets the thin Hot Brief so it never flies blind.
-  if (input.handoffMode !== "native_resume") {
-    entries.push(
-      ...buildHotBriefEntries({
-        projectRoot: input.projectRoot,
-        task: input.task,
-        handoffMode: "fresh_handoff",
-        workspace: input.workspace,
-      }),
-    );
-  }
-
-  if (failureBlocks) {
-    entries.push(
-      makeSectionEntry("failed_checks", "失败 Checks 日志", 5, failureBlocks, {
-        rawBytes: Math.max(rawFailBytes, Buffer.byteLength(failureBlocks, "utf8")),
-        truncated: clippedAny,
-      }),
-    );
-  }
-  return finalizePromptSections(entries);
-}
-
-export function buildHealPrompt(input: Parameters<typeof buildHealPromptWithMetrics>[0]): string {
-  return buildHealPromptWithMetrics(input).prompt;
 }
 
 const LOCK_OR_GENERATED_BASENAMES = new Set([
@@ -1078,13 +1012,20 @@ export function buildReviewPromptWithMetrics(input: {
   const priorReviewCount = input.task.messages.filter((m) => m.role === "reviewer").length;
   const reviewRound = Math.max(priorReviewCount, input.task.latestReview ? 1 : 0) + 1;
   const isReReview = reviewRound > 1;
+  const REVIEW_INLINE_DIFF_MAX_BYTES = 16_000;
   const hasIncrementalDiff = Boolean(isReReview && input.incrementalDiffText?.trim());
+  const rawIncrementalBytes = Buffer.byteLength(input.incrementalDiffText || "", "utf8");
+  const rawDiffBytes = Buffer.byteLength(input.diffText || "", "utf8");
+  const inlineIncrementalDiff = hasIncrementalDiff && rawIncrementalBytes <= REVIEW_INLINE_DIFF_MAX_BYTES;
+  const inlineFullDiff = rawDiffBytes > 0 && rawDiffBytes <= REVIEW_INLINE_DIFF_MAX_BYTES;
   const incrementalDiffResult = hasIncrementalDiff
-    ? buildTieredDiffForPrompt(input.incrementalDiffText ?? "", 28_000)
+    ? inlineIncrementalDiff
+      ? { text: input.incrementalDiffText ?? "", truncated: false, totalFilesCount: (input.incrementalFiles ?? []).length }
+      : null
     : null;
-  // On re-reviews with incremental diff, keep cumulative diff compact (14KB) so the reviewer focuses on
-  // the incremental delta and reads files on demand instead of ingesting 60KB of duplicated patches.
-  const diffResult = buildTieredDiffForPrompt(input.diffText || "", hasIncrementalDiff ? 14_000 : 52_000);
+  const diffResult = inlineFullDiff
+    ? { text: input.diffText || "", truncated: false, totalFilesCount: input.changedFiles.length }
+    : null;
 
   const userRequests = input.task.messages.filter(isUserRequest);
   const originalRequest = userRequests[0];
@@ -1109,7 +1050,7 @@ export function buildReviewPromptWithMetrics(input: {
         `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
         `- Focus on real bugs, regressions, security issues, and test validity with a concrete failure path. Avoid nitpicks and speculative micro-edge-cases.`,
         `- Severity & verdict calibration: \`block\` ONLY for \`high\` issues (data loss/corruption, security vulnerability, broken core flow, or definite regression); \`concern\` for actionable \`medium\` defects; \`pass\` when no \`high\` or material \`medium\` defect remains.`,
-        `- Engineering proportionality: judge risks against the project's actual scope and threat model (do not escalate local single-user/reversible UX edge cases into distributed-transaction or adversarial threat models unless the task explicitly targets them). Prefer minimal, practical fixes over complex new subsystems.`,
+        `- Engineering proportionality: judge risks against the project's actual scope and threat model (do not escalate local single-user/reversible UX edge cases into distributed-transaction or adversarial threat models unless the task explicitly targets them).`,
         `- A pre-existing issue that this task does not make worse must not affect the verdict.`,
         ...(isReReview
           ? [
@@ -1186,47 +1127,79 @@ export function buildReviewPromptWithMetrics(input: {
     );
   }
   entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, undefined, 7));
-  if (incrementalDiffResult) {
+  if (hasIncrementalDiff) {
     const sinceLabel = input.previousReviewedCommit ? ` (since \`${input.previousReviewedCommit.slice(0, 9)}\`)` : "";
     const incFiles = input.incrementalFiles ?? [];
-    const incFilesHeader = incFiles.length > 0 ? `\nChanged since last review (${incFiles.length}): ${incFiles.slice(0, 30).map((f) => `\`${f}\``).join(", ")}${incFiles.length > 30 ? ` (+${incFiles.length - 30} more)` : ""}\n` : "";
-    const incTruncated = Boolean(input.incrementalDiffTruncated || incrementalDiffResult.truncated);
+    const incFilesHeader =
+      incFiles.length > 0
+        ? `\nChanged since last review (${incFiles.length}): ${incFiles.slice(0, 30).map((f) => `\`${f}\``).join(", ")}${incFiles.length > 30 ? ` (+${incFiles.length - 30} more)` : ""}\n`
+        : "";
     const inspectIncCmd = input.previousReviewedCommit
       ? `git diff ${input.previousReviewedCommit} -- <path>`
       : "git diff HEAD -- <path>";
-    const incTruncationNote = incTruncated
-      ? `\n> Note: Incremental diff was truncated; inspect omitted changes directly in \`${input.codeRoot}\` (e.g. \`${inspectIncCmd}\`).\n`
-      : "";
+    if (incrementalDiffResult) {
+      const incTruncNote = input.incrementalDiffTruncated
+        ? `\n> Note: Incremental diff was truncated; inspect full per-file changes via \`${inspectIncCmd}\`.\n`
+        : "";
+      entries.push(
+        makeSectionEntry(
+          "incremental_diff",
+          "自上次审查后的增量 Diff",
+          7,
+          `### Incremental Diff Since Last Review${sinceLabel}${incFilesHeader}${incTruncNote}\n\`\`\`diff\n${incrementalDiffResult.text}\n\`\`\``,
+          {
+            rawBytes: rawIncrementalBytes,
+            truncated: Boolean(input.incrementalDiffTruncated),
+          },
+        ),
+      );
+    } else {
+      entries.push(
+        makeSectionEntry(
+          "incremental_diff",
+          "自上次审查后的增量 Diff（按需检查）",
+          7,
+          `### Incremental Changes Since Last Review${sinceLabel}${incFilesHeader}\n> Incremental diff is ${Math.ceil(rawIncrementalBytes / 1024)}KB (>16KB). Inspect changes on demand in \`${input.codeRoot}\` via \`${inspectIncCmd}\` and direct file reads to trace full call chains.`,
+          {
+            rawBytes: rawIncrementalBytes,
+            truncated: true,
+          },
+        ),
+      );
+    }
+  }
+  const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
+  const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff HEAD -- <path>";
+  if (diffResult) {
+    const diffHeading = hasIncrementalDiff
+      ? `### Cumulative Worktree Diff (Background Context)${baseline}`
+      : `### Worktree Diff${baseline}`;
     entries.push(
       makeSectionEntry(
-        "incremental_diff",
-        "自上次审查后的增量 Diff",
-        7,
-        `### Incremental Diff Since Last Review${sinceLabel}${incFilesHeader}${incTruncationNote}\n\`\`\`diff\n${incrementalDiffResult.text}\n\`\`\``,
+        "worktree_diff",
+        hasIncrementalDiff ? "累计 Worktree Diff（背景参考）" : "Worktree Diff",
+        8,
+        `${diffHeading}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
         {
-          rawBytes: Buffer.byteLength(input.incrementalDiffText || "", "utf8"),
-          truncated: incTruncated,
+          rawBytes: rawDiffBytes,
+          truncated: false,
+        },
+      ),
+    );
+  } else if (rawDiffBytes > 0) {
+    entries.push(
+      makeSectionEntry(
+        "worktree_diff",
+        hasIncrementalDiff ? "累计 Worktree Diff（按需检查）" : "Worktree Diff（按需检查）",
+        8,
+        `### ${hasIncrementalDiff ? "Cumulative Worktree Changes (On-Demand Inspection)" : "Worktree Diff Inspection Guide"}${baseline}\n> Full diff is ${Math.ceil(rawDiffBytes / 1024)}KB (>16KB). Rather than reading fragmented diff snippets, inspect relevant files directly in \`${input.codeRoot}\` via \`git status --short\` (including untracked files), \`${inspectDiffCmd}\`, and file reads before finalizing your verdict.`,
+        {
+          rawBytes: rawDiffBytes,
+          truncated: true,
         },
       ),
     );
   }
-  const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
-  const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff HEAD -- <path>";
-  const reviewTruncationNote = diffResult.truncated
-    ? `\n> Note: Large diff was compacted using tiered per-file budgets (${diffResult.totalFilesCount} file(s); headers and \`@@\` hunk signatures preserved). Inspect any omitted hunks directly in \`${input.codeRoot}\` (e.g. \`${inspectDiffCmd}\` or file reads) before finalizing your verdict.\n`
-    : "";
-  entries.push(
-    makeSectionEntry(
-      "worktree_diff",
-      hasIncrementalDiff ? "累计 Worktree Diff（背景参考）" : "Worktree Diff",
-      8,
-      `### ${hasIncrementalDiff ? "Cumulative Worktree Diff (Background Context)" : "Worktree Diff"}${baseline}${reviewTruncationNote}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
-      {
-        rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
-        truncated: diffResult.truncated,
-      },
-    ),
-  );
   entries.push(
     makeSectionEntry(
       "output_format",

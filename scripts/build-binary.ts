@@ -117,6 +117,9 @@ async function buildEmbeddedWebAssets(version: string, commit: string, buildTime
   const mermaidPath = path.join(REPO_ROOT, "node_modules/mermaid/dist/mermaid.min.js");
   const mermaidJs = fs.existsSync(mermaidPath) ? fs.readFileSync(mermaidPath).toString("base64") : undefined;
 
+  const chartPath = path.join(REPO_ROOT, "node_modules/chart.js/dist/chart.umd.min.js");
+  const chartJs = fs.existsSync(chartPath) ? fs.readFileSync(chartPath).toString("base64") : undefined;
+
   return {
     version,
     commit,
@@ -128,6 +131,7 @@ async function buildEmbeddedWebAssets(version: string, commit: string, buildTime
     brand,
     ...(xtermCss ? { xtermCss } : {}),
     ...(mermaidJs ? { mermaidJs } : {}),
+    ...(chartJs ? { chartJs } : {}),
   };
 }
 

@@ -394,9 +394,16 @@ export function ChecksTab({
       <section className="flex items-center justify-between gap-3">
         <div className="min-w-0 flex flex-col gap-1">
           <h3 className="text-sm font-semibold text-foreground">沙箱预览</h3>
-          {previewCommand && (
-            <div className="truncate font-mono text-xs text-muted-foreground" title={previewCommand}>
-              {previewCommand}
+          {previewCommand || preview.command ? (
+            <div
+              className="truncate font-mono text-xs text-muted-foreground"
+              title={previewCommand || preview.command}
+            >
+              {previewCommand || `${preview.command}（自动探测）`}
+            </div>
+          ) : (
+            <div className="truncate text-xs text-muted-foreground">
+              未配置命令，启动时自动探测 package.json dev
             </div>
           )}
         </div>
@@ -421,22 +428,25 @@ export function ChecksTab({
               <Square aria-hidden="true" className="size-3" />
             </Button>
           </div>
-        ) : !previewCommand && onConfigurePreview ? (
-          <Button type="button" size="xs" variant="outline" onClick={onConfigurePreview}>
-            <Settings aria-hidden="true" className="size-3" />
-            <span>配置</span>
-          </Button>
         ) : (
-          <Button
-            size="xs"
-            variant="outline"
-            disabled={!previewCommand || busyAction !== null}
-            loading={busyAction === "start-preview"}
-            onClick={() => void onStartPreview()}
-          >
-            <Play aria-hidden="true" className="size-3" />
-            <span>启动</span>
-          </Button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {!previewCommand && onConfigurePreview && (
+              <Button type="button" size="xs" variant="ghost" onClick={onConfigurePreview}>
+                <Settings aria-hidden="true" className="size-3" />
+                <span>配置</span>
+              </Button>
+            )}
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busyAction !== null}
+              loading={busyAction === "start-preview"}
+              onClick={() => void onStartPreview()}
+            >
+              <Play aria-hidden="true" className="size-3" />
+              <span>启动</span>
+            </Button>
+          </div>
         )}
       </section>
     </div>

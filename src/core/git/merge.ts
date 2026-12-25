@@ -2,8 +2,7 @@ import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import { sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "../validate.ts";
 import { listGitWorktrees, readCurrentGitBranch } from "./branches.ts";
-import { EXCLUDE_PATHSPECS, GIT_REF_RE, execGit, resolveGitCommitEnv, revParseCommit } from "./commands.ts";
-import { truncateUtf8 } from "./diff.ts";
+import { GIT_REF_RE, execGit, resolveGitCommitEnv, revParseCommit } from "./commands.ts";
 
 export async function isAncestorCommit(repoDir: string, ancestor: string, descendant: string): Promise<boolean> {
   if (!ancestor || !descendant || ancestor.startsWith("-") || descendant.startsWith("-")) return false;
@@ -90,20 +89,6 @@ export async function inspectMergeTreeConflict(
   }
 }
 
-/** Extracts unmerged diff / conflict marker excerpts from a worktree when a merge is already in progress. */
-export async function extractMergeConflictContext(wtDir: string, maxBytes = 6144): Promise<string> {
-  const wt = canonicalRoot(wtDir);
-  try {
-    const res = await execGit(wt, ["diff", "--diff-filter=U", "--", ".", ...EXCLUDE_PATHSPECS]);
-    if (res.code !== 0) return "";
-    const text = res.stdout.toString("utf8").trim();
-    if (!text) return "";
-    return truncateUtf8(text, maxBytes).text;
-  } catch {
-    return "";
-  }
-}
-
 /**
  * Checks whether all committed changes on `taskRef` have already landed in `targetRef`
  * (including squash-merged or cherry-picked PRs where commit SHAs differ) using in-memory
@@ -146,7 +131,7 @@ export async function isBranchContentLanded(
 
 export interface UncheckedOutBranchMergeResult {
   landedHash: string;
-  mode: "fast_forward" | "merge_tree" | "detached_fallback";
+  mode: "fast_forward" | "merge_tree";
   createdLocalBranch: boolean;
 }
 
@@ -157,7 +142,6 @@ const ZERO_OID = "0000000000000000000000000000000000000000";
  * touching or switching the main working tree:
  * - Fast-forward: atomic CAS `git update-ref`
  * - 3-way merge: `git merge-tree --write-tree` + `git commit-tree` + CAS `git update-ref` (Git 2.38+)
- * - Legacy fallback: detached merge inside `fallbackWorktreePath` + CAS `git update-ref`
  */
 export async function mergeIntoUncheckedOutBranch(
   repoDir: string,
@@ -316,60 +300,9 @@ export async function mergeIntoUncheckedOutBranch(
     );
   }
 
-  // Path 3: Fallback for older Git (< 2.38) where `merge-tree --write-tree` is unavailable.
-  // Performs detached merge inside the task's own worktree so the main directory stays untouched.
-  if (options.fallbackWorktreePath) {
-    const wt = canonicalRoot(options.fallbackWorktreePath);
-    const wtEnv = resolveGitCommitEnv(wt);
-    const prevRef = await execGit(wt, ["symbolic-ref", "--short", "HEAD"]).catch(() => null);
-    const prevBranch = prevRef && prevRef.code === 0 ? prevRef.stdout.toString("utf8").trim() : null;
-    try {
-      const detachRes = await execGit(wt, ["checkout", "--detach", oldTargetOid], 15_000, undefined, wtEnv);
-      if (detachRes.code !== 0) {
-        throw new MangosteenError("execution_failed", `无法在任务沙箱内准备合入基线 ${safeTarget}`);
-      }
-      const mergeRes = await execGit(
-        wt,
-        ["merge", "--no-ff", "-m", options.commitMessage.trim(), options.taskHeadOid],
-        20_000,
-        undefined,
-        wtEnv,
-      );
-      if (mergeRes.code !== 0) {
-        await execGit(wt, ["merge", "--abort"]).catch(() => {});
-        if (prevBranch) {
-          await execGit(wt, ["checkout", prevBranch], 15_000, undefined, wtEnv).catch(() => {});
-        }
-        const detail = sanitizeOutput(mergeRes.stderr.toString("utf8").trim() || mergeRes.stdout.toString("utf8").trim(), 400).text;
-        throw new MangosteenError(
-          "conflict",
-          `合入 ${safeTarget} 遇到冲突，已自动中止合并。建议先同步 ${safeTarget} 后重试${detail ? `：${detail}` : ""}`,
-        );
-      }
-      const landedHash = await revParseCommit(wt, "HEAD");
-      if (!landedHash) {
-        throw new MangosteenError("execution_failed", "未能读取合入后的提交 SHA");
-      }
-      await updateBranchRefCas(
-        landedHash,
-        `mangosteen: merge ${options.taskId ?? "task"} -> ${safeTarget}`,
-      );
-      return {
-        landedHash,
-        mode: "detached_fallback",
-        createdLocalBranch: creatingLocalBranch,
-      };
-    } catch (err) {
-      if (prevBranch) {
-        await execGit(wt, ["checkout", prevBranch], 15_000, undefined, wtEnv).catch(() => {});
-      }
-      throw err;
-    }
-  }
-
   const detail = sanitizeOutput(mtRes.stderr.toString("utf8").trim(), 400).text;
   throw new MangosteenError(
     "execution_failed",
-    `当前 Git 版本不支持对象层合入 ${safeTarget}${detail ? `：${detail}` : ""}`,
+    `当前 Git 版本不支持对象层合入 ${safeTarget}（需要 Git >= 2.38）${detail ? `：${detail}` : ""}`,
   );
 }

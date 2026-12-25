@@ -163,6 +163,7 @@ describe("Hub Security, Sandbox, Executor & Driver Property Tests (Historical Bu
           const out = buildSanitizedChildEnv({
             purpose,
             harness: purpose === "agent" ? harness : undefined,
+            strict: true,
             includeHubConfig: false,
             baseEnv,
           });
@@ -239,10 +240,10 @@ describe("Hub Security, Sandbox, Executor & Driver Property Tests (Historical Bu
             if (e.val !== undefined) baseEnv[`GIT_CONFIG_VALUE_${idx}`] = e.val;
           });
 
-          const out = buildAgentGitGuardEnv(baseEnv);
-          const count = Number(out.GIT_CONFIG_COUNT);
+          const out = buildAgentGitGuardEnv(baseEnv, { strict: true });
+          const count = out.GIT_CONFIG_COUNT ? Number(out.GIT_CONFIG_COUNT) : 0;
           expect(Number.isInteger(count)).toBe(true);
-          expect(count).toBeGreaterThanOrEqual(5);
+          expect(count).toBeGreaterThanOrEqual(0);
 
           // Strictly contiguous 0..count-1 with zero sensitive keys or embedded-cred URLs
           for (let i = 0; i < count; i++) {
@@ -257,12 +258,8 @@ describe("Hub Security, Sandbox, Executor & Driver Property Tests (Historical Bu
           expect(out[`GIT_CONFIG_KEY_${count}`]).toBeUndefined();
           expect(out[`GIT_CONFIG_VALUE_${count}`]).toBeUndefined();
 
-          // All 5 push-block entries present
-          const pushBlocked = Array.from({ length: count }, (_, i) => [
-            out[`GIT_CONFIG_KEY_${i}`],
-            out[`GIT_CONFIG_VALUE_${i}`],
-          ]).filter(([k]) => k === "url.disabled://mangosteen-push-blocked/.pushInsteadOf");
-          expect(pushBlocked.length).toBe(5);
+          // Local high-trust default no longer injects fake pushInsteadOf rewrites
+          expect(Object.values(out).some((v) => String(v).includes("mangosteen-push-blocked"))).toBe(false);
 
           // buildLocalNoProxyEnv invariants: ensures loopback hosts present and never appends duplicates
           const np = buildLocalNoProxyEnv(baseEnv);
@@ -378,11 +375,10 @@ describe("Hub Security, Sandbox, Executor & Driver Property Tests (Historical Bu
             const headsReal = fs.realpathSync(path.join(repo, ".git", "refs", "heads"));
             if (tamperDotGit) {
               expect(paths.allowedWriteRoots).toEqual([fs.realpathSync(wt)]);
-            } else if (simulateRefLock) {
+            } else {
+              // Packed `refs/heads/main` is never materialized via `.lock` hijacking; headsDir stays read-only.
               expect(fs.existsSync(mainRef)).toBe(false);
               expect(paths.allowedWriteRoots).not.toContain(headsReal);
-            } else {
-              expect(paths.lockedReadOnlyPaths).toContain(fs.realpathSync(mainRef));
               expect(paths.lockedReadOnlyPaths).toContain(path.join(fs.realpathSync(path.join(repo, ".git")), "hooks"));
               expect(paths.lockedReadOnlyPaths.some((p) => p.endsWith("config.worktree"))).toBe(true);
             }
@@ -395,32 +391,41 @@ describe("Hub Security, Sandbox, Executor & Driver Property Tests (Historical Bu
     );
   });
 
-  test("[2c9c94d8d] createRunApprovalPolicy enforces exact permission matrix and unconditionally blocks git push", () => {
-    fc.assert(
-      fc.property(
-        fc.constantFrom<RunPermissionPolicy>("write", "active_review"),
-        fc.boolean(),
-        fc.constantFrom("acp" as const, "codex" as const),
-        fc.constantFrom("command" as const, "file_write" as const, "other" as const),
-        fc.boolean(),
-        fc.constantFrom("", "-C /tmp", "--no-pager", "-c user.name=a"),
-        (policy, osSandboxActive, protocol, kind, isPush, gitFlag) => {
-          const handler = createRunApprovalPolicy(policy, osSandboxActive);
-          const command = isPush ? `git ${gitFlag} push origin main` : `git ${gitFlag} status`;
-          const actual = handler({ protocol, kind, command });
-          if (kind === "command" && isPush) {
-            expect(actual).toBe(false);
-          } else if (policy === "write") {
-            expect(actual).toBe(true);
-          } else if (kind === "file_write" || protocol === "codex") {
-            expect(actual).toBe(false);
-          } else {
-            expect(actual).toBe(osSandboxActive);
-          }
-        },
-      ),
-      pbtParams({ numRuns: 100 }),
-    );
+  test("[2c9c94d8d] createRunApprovalPolicy enforces exact permission matrix and blocks git push under untrusted sandbox", () => {
+    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
+    try {
+      fc.assert(
+        fc.property(
+          fc.constantFrom<RunPermissionPolicy>("write", "active_review", "plan"),
+          fc.boolean(),
+          fc.constantFrom("acp" as const, "codex" as const),
+          fc.constantFrom("command" as const, "file_write" as const, "other" as const),
+          fc.boolean(),
+          fc.constantFrom("", "-C /tmp", "--no-pager", "-c user.name=a"),
+          (policy, osSandboxActive, protocol, kind, isPush, gitFlag) => {
+            const handler = createRunApprovalPolicy(policy, osSandboxActive);
+            const command = isPush ? `git ${gitFlag} push origin main` : `git ${gitFlag} status`;
+            const actual = handler({ protocol, kind, command });
+            if (kind === "command" && isPush) {
+              expect(actual).toBe(false);
+            } else if (policy === "write") {
+              expect(actual).toBe(true);
+            } else if (kind === "file_write" || protocol === "codex") {
+              expect(actual).toBe(false);
+            } else if (kind === "command") {
+              expect(actual).toBe(true);
+            } else {
+              expect(actual).toBe(true);
+            }
+          },
+        ),
+        pbtParams({ numRuns: 100 }),
+      );
+    } finally {
+      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
+    }
   });
 
   test("[5af4ab6a8, 9cd17e8db, 7b20b7f93] resolveRunTimeouts, clipArgvPromptSafe, buildHarnessCommand, and isSessionExpiredError invariants", () => {

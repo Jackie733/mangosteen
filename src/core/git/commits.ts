@@ -3,68 +3,6 @@ import { canonicalRoot } from "../fs.ts";
 import { EXCLUDE_PATHSPECS, GIT_REF_RE, GIT_TIMEOUT_MS, execGit, parsePorcelainZ, resolveGitCommitEnv, resolveGitToplevel } from "./commands.ts";
 import { observeGitSnapshot } from "./snapshot.ts";
 
-/** Stages and commits ONLY the specified files using --only so unrelated staged changes are not swept in. */
-export async function commitFilesInGit(
-  root: string,
-  files: string[],
-  commitMessage: string,
-): Promise<{ commitHash: string; shortHash: string; branch: string | null }> {
-  const base = canonicalRoot(root);
-  if (files.length === 0) {
-    throw new MangosteenError("invalid_input", "请至少选择 1 个要提交的文件", {
-      messageKey: "git.errCommitNoFiles",
-    });
-  }
-  const gitRoot = await resolveGitToplevel(base);
-  const addRes = await execGit(gitRoot, ["add", "--", ...files], 30_000);
-  if (addRes.code !== 0) {
-    const msg = addRes.stderr.toString("utf8").trim() || addRes.stdout.toString("utf8").trim();
-    throw new MangosteenError("execution_failed", `暂存文件失败: ${msg || "git add 返回非零"}`, {
-      messageKey: msg ? "git.errStageFailedDetail" : "git.errStageFailed",
-      ...(msg ? { messageParams: { detail: msg } } : {}),
-    });
-  }
-
-  const commitRes = await execGit(gitRoot, ["commit", "--only", "-F", "-", "--", ...files], 30_000, commitMessage);
-  if (commitRes.code !== 0) {
-    const msg = commitRes.stderr.toString("utf8").trim() || commitRes.stdout.toString("utf8").trim();
-    throw new MangosteenError("execution_failed", `创建 Git 提交失败: ${msg || "git commit 返回非零"}`, {
-      messageKey: msg ? "git.errCommitFailedDetail" : "git.errCommitFailed",
-      ...(msg ? { messageParams: { detail: msg } } : {}),
-    });
-  }
-
-  const headRes = await execGit(base, ["rev-parse", "HEAD"]);
-  const shortRes = await execGit(base, ["rev-parse", "--short", "HEAD"]);
-  const branchRes = await execGit(base, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const commitHash = headRes.code === 0 ? headRes.stdout.toString("utf8").trim() : "";
-  const shortHash = shortRes.code === 0 ? shortRes.stdout.toString("utf8").trim() : commitHash.slice(0, 7);
-  const rawBranch = branchRes.code === 0 ? branchRes.stdout.toString("utf8").trim() : "";
-  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
-  if (!commitHash) {
-    throw new MangosteenError("execution_failed", "提交已创建但无法读取提交哈希", {
-      messageKey: "git.errCommitNoHash",
-    });
-  }
-  return { commitHash, shortHash, branch };
-}
-
-/** Counts automatic WIP checkpoint commits (`wip(...)`) reachable in `baseRef..headRef`. */
-export async function countWipCommitsBetween(root: string, baseRef: string, headRef = "HEAD"): Promise<number> {
-  const base = canonicalRoot(root);
-  if (!baseRef || baseRef.includes("..") || !GIT_REF_RE.test(baseRef)) return 0;
-  try {
-    const res = await execGit(base, ["log", "--format=%s", `${baseRef}..${headRef}`]);
-    if (res.code !== 0) return 0;
-    return res.stdout
-      .toString("utf8")
-      .split(/\r?\n/)
-      .filter((line) => /^wip\(/i.test(line.trim())).length;
-  } catch {
-    return 0;
-  }
-}
-
 /**
  * Squashes all commits since `baseRef` plus any non-mangosteen working-tree edits on a sandbox branch
  * into a single clean commit with `commitMessage`, verifying that the content-tree fingerprint is unchanged.

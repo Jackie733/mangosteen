@@ -49,9 +49,9 @@ describe("M3 Mid-Size Paste Folding", () => {
     }
   });
 
-  test("shouldFoldPaste enforces 4-line / 1000-char threshold and <= 32KB ceiling", () => {
-    expect(shouldFoldPaste("line1\nline2\nline3")).toBe(false);
-    expect(shouldFoldPaste("line1\nline2\nline3\nline4")).toBe(true);
+  test("shouldFoldPaste enforces 20-line / 1000-char threshold and <= 32KB ceiling", () => {
+    expect(shouldFoldPaste(Array.from({ length: 19 }, (_, i) => `line${i + 1}`).join("\n"))).toBe(false);
+    expect(shouldFoldPaste(Array.from({ length: 20 }, (_, i) => `line${i + 1}`).join("\n"))).toBe(true);
     expect(shouldFoldPaste("a".repeat(999))).toBe(false);
     expect(shouldFoldPaste("a".repeat(1000))).toBe(true);
     expect(shouldFoldPaste("x".repeat(33 * 1024))).toBe(false);

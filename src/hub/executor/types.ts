@@ -21,6 +21,7 @@ import type {
 } from "../../core/types.ts";
 import type { RunDriverRegistry } from "../drivers/registry.ts";
 import type { RunDriverSession } from "../drivers/types.ts";
+import type { RunTraceCollector } from "../trace_collector.ts";
 import type { HarnessInfo, HubModelVisibilityConfig } from "../types.ts";
 import type { ProtocolWorkerPoolOptions } from "./worker_pool.ts";
 
@@ -46,6 +47,7 @@ export interface LiveRunHandle {
   lockLease?: CodeRootLockLease;
   rawLog: string;
   traceEvents: RunTraceEvent[];
+  traceCollector?: RunTraceCollector;
   cancelled: boolean;
   /** When true (e.g. task delete or discard-close), post-run settlement skips WIP inspection/checkpointing and releases the worktree lease immediately. */
   skipPostRunWorktree?: boolean;
@@ -107,9 +109,10 @@ export interface StartRunOptions {
   skillName?: string;
   runnerOverride?: ModelTarget;
   userMessageId?: string;
-  healAttempt?: number;
   disableRpcStdio?: boolean;
   forceFreshHandoff?: boolean;
+  /** Dispatches a native no-arg `/compact` slash prompt on an active protocol session. */
+  forceNativeCompact?: boolean;
   retriedExpiredSession?: boolean;
   retriedTransientHandshake?: boolean;
   parentRunId?: string;

@@ -18,7 +18,7 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/ta
     └── task-<id>/
         ├── task.json             # schemaVersion: 7 完整任务状态（含 messages、queuedTurns、runs、providerSessions 四水印游标、compactedUpToMessageId/compactedFiles、latestChecks、latestReview、delivery）
         ├── plan.md               # 可选：按需生成的自由 Markdown 方案文档（≤120 行且 ≤4000 字符内联，超出注入大纲与路径指针）
-        ├── handoff.md            # 常活跨模型交接档案（≤16KB，每轮成功结束与 /compact 后确定性刷新）
+        ├── handoff.md            # 常活跨模型交接档案（≤48KB 写入上限 / ≤128KB 校验上限，每轮成功结束与 /compact 后刷新）
         ├── attachments/          # 附件二进制（含 >32KB 大粘贴自动转存文本附件）
         ├── checks/               # Checks 原始输出日志（check-*.log）
         └── runs/                 # Agent 运行日志与结构化 Trace（run-*.log / .events.jsonl / .context.json）
@@ -43,7 +43,7 @@ Schema v7 采用干净切断策略，统一将任务持久化在 `.mangosteen/ta
 2. **极简 2 态持久 + 实时派生状态**：
    - 持久态仅 `open | closed`；
    - 展示态实时派生为 `needs_attention | running | checks_failed | review_concern | ready_to_deliver | idle | closed`。
-3. **路径与权限安全**：严禁路径穿越或追踪越界符号链接；`Plan` 模式与 `Review` 模式通过 `ApprovalBroker` 在工具层硬拦截对业务源码的写入。
+3. **路径与权限安全**：严禁路径穿越或追踪越界符号链接；`Plan` 模式与 `Review` 模式通过原生只读沙箱 / 原生 `plan` 模式与同步权限策略阻止修改业务源码，`plan.md` 由 Hub 在 Plan 轮完成后自动落盘。
 4. **Worktree 安全保护**：非 `force` 清理绝不静默丢弃含未提交改动或独有提交的 Worktree；合入主干前强制校验主仓无脏改动，遇冲突自动中止。
 5. **跨 Harness 统一指令**：核心指令 `/plan`、`/review`、`/check`、`/compact` 与仓库 `SKILL.md` 均由 Mangosteen 统一解析调度，不依赖单家 CLI 私有斜杠语法。
 6. **无 MCP Server**：Mangosteen v7 已移除旧 `src/mcp/` 与 MCP 边界，统一由 Hub 执行器主动驱动各 Coding Agent CLI。

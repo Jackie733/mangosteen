@@ -17,6 +17,7 @@ import {
   captureWorkingTreeTreeOid,
   checkoutMainWorkspaceBranch,
   countCommitsBetween,
+  inspectMergeTreeConflict,
   isAncestorCommit,
   isBranchContentLanded,
   listGitWorktrees,
@@ -1144,14 +1145,15 @@ async function listTaskOverlapFilesFast(projectRoot: string, taskId: string): Pr
   }
 
   const cacheKey = `${base}::${taskId}`;
-  const cleanSig = isClean
-    ? createHash("sha256").update(`${head}\0${baseTip}\0${wt.baseHead ?? ""}`).digest("hex").slice(0, 24)
-    : null;
-  if (cleanSig) {
-    const cached = overlapFilesCache.get(cacheKey);
-    if (cached && cached.signature === cleanSig) {
-      return cached.files;
-    }
+  // Key by (head, baseTip, baseHead, statusOut) so BOTH clean and dirty worktrees hit the
+  // path-list cache whenever the set of modified/untracked files has not changed.
+  const stateSig = createHash("sha256")
+    .update(`${head}\0${baseTip}\0${wt.baseHead ?? ""}\0${statusOut}`)
+    .digest("hex")
+    .slice(0, 24);
+  const cached = overlapFilesCache.get(cacheKey);
+  if (cached && cached.signature === stateSig) {
+    return cached.files;
   }
 
   const baseHead = await taskComparisonBaseAsync(codeRoot, wt);
@@ -1190,11 +1192,7 @@ async function listTaskOverlapFilesFast(projectRoot: string, taskId: string): Pr
   }
 
   const files = Array.from(touched).sort();
-  if (cleanSig) {
-    setOverlapCache(cacheKey, { signature: cleanSig, files });
-  } else {
-    overlapFilesCache.delete(cacheKey);
-  }
+  setOverlapCache(cacheKey, { signature: stateSig, files });
   return files;
 }
 
@@ -1384,33 +1382,66 @@ export function listTaskWipCheckpoints(projectRoot: string, taskId: string): Com
     return [];
   }
   const wt = canonicalRoot(state.worktree.path);
+  const itemsByHash = new Map<string, CommitInfo>();
+
+  // 1. Real commits on the task branch ahead of baseHead.
   const baseHead = taskComparisonBase(wt, state.worktree);
-  if (!baseHead) return [];
-  try {
-    const out = gitRun(wt, [
-      "log",
-      "--format=%H%x00%h%x00%an%x00%ct%x00%s",
-      "-n",
-      "30",
-      `${baseHead}..HEAD`,
-    ]);
-    if (!out) return [];
-    return out
-      .split(/\r?\n/)
-      .filter((line) => line.trim().length > 0)
-      .map((line) => {
+  if (baseHead) {
+    try {
+      const out = gitRun(wt, [
+        "log",
+        "--format=%H%x00%h%x00%an%x00%ct%x00%s",
+        "-n",
+        "30",
+        `${baseHead}..HEAD`,
+      ]);
+      for (const line of out.split(/\r?\n/)) {
+        if (!line.trim()) continue;
         const [hash = "", shortHash = "", author = "", ts = "0", ...subject] = line.split("\0");
-        return {
+        if (!hash || itemsByHash.has(hash)) continue;
+        itemsByHash.set(hash, {
           hash,
           shortHash,
           author,
           at: Number(ts) * 1000,
           subject: subject.join("\0"),
-        };
-      });
-  } catch {
-    return [];
+        });
+      }
+    } catch {
+      // Ignore branch log errors.
+    }
   }
+
+  // 2. Non-intrusive hidden post-turn run snapshots (`refs/mangosteen/run-checkpoints/<taskId>/*`).
+  const runPrefix = `refs/mangosteen/run-checkpoints/${taskId}/`;
+  try {
+    const out = gitRun(wt, [
+      "for-each-ref",
+      "--sort=-committerdate",
+      "--count=30",
+      "--format=%(objectname)%00%(objectname:short)%00%(authorname)%00%(committerdate:unix)%00%(refname:short)",
+      runPrefix,
+    ]);
+    for (const line of out.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const [hash = "", shortHash = "", author = "", ts = "0", refShort = ""] = line.split("\0");
+      if (!hash || refShort.endsWith("-idx") || itemsByHash.has(hash)) continue;
+      const tag = refShort.split("/").pop() || shortHash;
+      itemsByHash.set(hash, {
+        hash,
+        shortHash,
+        author: author || "Mangosteen",
+        at: Number(ts) * 1000,
+        subject: `checkpoint(${tag})`,
+      });
+    }
+  } catch {
+    // Ignore missing ref prefix.
+  }
+
+  return Array.from(itemsByHash.values())
+    .sort((a, b) => b.at - a.at)
+    .slice(0, 30);
 }
 
 export async function rollbackTaskToWipCheckpoint(
@@ -1430,6 +1461,54 @@ export async function rollbackTaskToWipCheckpoint(
     throw new MangosteenError("invalid_input", "无效的检查点 Commit SHA");
   }
   const wt = canonicalRoot(state.worktree.path);
+
+  // Detect synthetic hidden run-checkpoint snapshots so we NEVER `git reset --hard` HEAD onto a
+  // synthetic `mgs-wip-snapshot` commit; restore via `restoreTaskWorktreeToCheckpoint` instead.
+  let isSyntheticSnapshot = false;
+  let matchingRunRef: string | null = null;
+  try {
+    const subj = gitRun(wt, ["log", "-1", "--format=%s", targetCommit]);
+    if (subj === "mgs-wip-snapshot") {
+      isSyntheticSnapshot = true;
+    }
+    const runRefs = listRefsWithPrefix(wt, `refs/mangosteen/run-checkpoints/${taskId}/`);
+    for (const refName of runRefs) {
+      if (refName.endsWith("-idx")) continue;
+      const oid = gitRun(wt, ["rev-parse", "--verify", refName]);
+      if (oid === targetCommit || oid.startsWith(targetCommit)) {
+        matchingRunRef = refName;
+        break;
+      }
+    }
+  } catch {
+    // Best-effort probe; fall back to standard branch rollback if not a synthetic commit.
+  }
+
+  if (isSyntheticSnapshot) {
+    let realBaseHead: string | null = null;
+    try {
+      const parent = gitRun(wt, ["rev-parse", "--verify", `${targetCommit}^1^{commit}`]);
+      if (/^[0-9a-f]{7,64}$/i.test(parent)) realBaseHead = parent;
+    } catch {
+      // No parent commit.
+    }
+    let indexTree: string | null = null;
+    if (matchingRunRef) {
+      try {
+        const idxOid = gitRun(wt, ["rev-parse", "--verify", `${matchingRunRef}-idx`]);
+        if (/^[0-9a-f]{7,64}$/i.test(idxOid)) indexTree = idxOid;
+      } catch {
+        // Optional staged index snapshot not present.
+      }
+    }
+    const restored = await restoreTaskWorktreeToCheckpoint(base, taskId, {
+      gitCommit: targetCommit,
+      baseHead: realBaseHead,
+      indexTree,
+    });
+    return { head: restored.head, diffStats: restored.diffStats };
+  }
+
   return withCodeRootLock(wt, "write", { kind: "worktree:rollback", taskId }, async () => {
     try {
       execFileSync("git", ["-C", wt, "reset", "--hard", targetCommit], {
@@ -1518,19 +1597,140 @@ export function pruneTaskCheckpointRefs(
 }
 
 /**
- * Deletes all checkpoint and rewind-backup refs belonging to a task (called on task deletion / branch cleanup).
+ * Deletes ephemeral run-checkpoint and review snapshot refs for a task while preserving
+ * message checkpoints (`checkpoints/`) and undo backups (`rewind-backups/`) so reopening
+ * a closed task retains full Rewind capability across Git GC.
+ */
+export function deleteEphemeralTaskSnapshotRefs(projectRoot: string, taskId: string): void {
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return;
+  for (const prefix of [
+    `refs/mangosteen/run-checkpoints/${taskId}/`,
+    `refs/mangosteen/reviews/${taskId}/`,
+  ]) {
+    for (const refName of listRefsWithPrefix(base, prefix)) {
+      deleteWorktreeSnapshotRef(base, refName);
+    }
+  }
+}
+
+/**
+ * Deletes all Mangosteen-owned hidden snapshot refs belonging to a task across every namespace
+ * (message checkpoints, post-turn run checkpoints, review snapshots, and rewind backups).
+ * Called ONLY on permanent task deletion (`deleteTask`).
  */
 export function deleteAllTaskSnapshotRefs(projectRoot: string, taskId: string): void {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return;
   for (const prefix of [
     `refs/mangosteen/checkpoints/${taskId}/`,
+    `refs/mangosteen/run-checkpoints/${taskId}/`,
+    `refs/mangosteen/reviews/${taskId}/`,
     `refs/mangosteen/rewind-backups/${taskId}/`,
   ]) {
     for (const refName of listRefsWithPrefix(base, prefix)) {
       deleteWorktreeSnapshotRef(base, refName);
     }
   }
+}
+
+/**
+ * Captures a non-intrusive post-turn working tree snapshot under a dedicated ref namespace
+ * (`refs/mangosteen/run-checkpoints/<taskId>/<runId>`) without touching `HEAD` or `.git/index`.
+ * Separate from `refs/mangosteen/checkpoints/` so message rewind pruning never deletes it.
+ */
+export async function captureTaskRunCheckpoint(
+  projectRoot: string,
+  taskId: string,
+  runId: string,
+  opts: { parentLeaseId?: string } = {},
+): Promise<{
+  captured: boolean;
+  commitOid: string | null;
+  baseHead: string | null;
+  indexTree: string | null;
+  refName: string | null;
+  codeTreeHash: string | null;
+}> {
+  const empty = {
+    captured: false,
+    commitOid: null,
+    baseHead: null,
+    indexTree: null,
+    refName: null,
+    codeTreeHash: null,
+  };
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return empty;
+  const state = readTaskState(base, taskId);
+  if (!state.worktree.enabled || !state.worktree.path || !fs.existsSync(state.worktree.path)) {
+    return empty;
+  }
+  const wt = canonicalRoot(state.worktree.path);
+  if (!(await isGitRepoDirAsync(wt))) return empty;
+
+  return withCodeRootLock(
+    wt,
+    "read",
+    { kind: "worktree:run_checkpoint", taskId },
+    async () => {
+      const snap = await observeGitSnapshot(wt);
+      const baseHead = snap?.head && /^[0-9a-f]{7,64}$/i.test(snap.head) ? snap.head : null;
+      if (!baseHead) {
+        return { ...empty, codeTreeHash: snap?.fingerprint ?? null };
+      }
+      const snapshotCommit = await captureWorkingTreeTreeOid(wt, baseHead);
+      const commitOid = /^[0-9a-f]{7,64}$/i.test(snapshotCommit) ? snapshotCommit : baseHead;
+      const indexCommit = await captureStagedIndexCommit(wt, baseHead);
+      const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+      const refName = `refs/mangosteen/run-checkpoints/${taskId}/${safeTag}`;
+      pinWorktreeSnapshotRef(wt, refName, commitOid);
+      if (indexCommit) {
+        pinWorktreeSnapshotRef(wt, `${refName}-idx`, indexCommit);
+      }
+      return {
+        captured: true,
+        commitOid,
+        baseHead,
+        indexTree: indexCommit,
+        refName,
+        codeTreeHash: snap?.fingerprint ?? null,
+      };
+    },
+    opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
+  );
+}
+
+/**
+ * Captures a GC-pinned working tree snapshot at the start of a `/review` run under
+ * `refs/mangosteen/reviews/<taskId>/<runId>` so subsequent incremental reviews work
+ * accurately even when the task worktree has uncommitted edits.
+ */
+export async function captureTaskReviewSnapshot(
+  projectRoot: string,
+  taskId: string,
+  runId: string,
+): Promise<{
+  commitOid: string | null;
+  baseHead: string | null;
+  refName: string | null;
+}> {
+  const empty = { commitOid: null, baseHead: null, refName: null };
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base)) return empty;
+  const state = readTaskState(base, taskId);
+  const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
+  if (!fs.existsSync(codeRoot) || !(await isGitRepoDirAsync(codeRoot))) return empty;
+
+  const snap = await observeGitSnapshot(codeRoot);
+  const baseHead = snap?.head && /^[0-9a-f]{7,64}$/i.test(snap.head) ? snap.head : null;
+  if (!baseHead) return empty;
+  const snapshotCommit = await captureWorkingTreeTreeOid(codeRoot, baseHead);
+  const commitOid = /^[0-9a-f]{7,64}$/i.test(snapshotCommit) ? snapshotCommit : baseHead;
+  const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+  const refName = `refs/mangosteen/reviews/${taskId}/${safeTag}`;
+  pinWorktreeSnapshotRef(codeRoot, refName, commitOid);
+  return { commitOid, baseHead, refName };
 }
 
 /**
@@ -2062,7 +2262,11 @@ export async function cleanupTaskWorktree(
           } catch {
             // Ignore if branch was already deleted.
           }
-          deleteAllTaskSnapshotRefs(base, taskId);
+        }
+        // Clean only ephemeral run/review refs on worktree cleanup; keep message checkpoints &
+        // rewind backups reachable until permanent task deletion so reopening retains Rewind.
+        if (!opts.markRecycled) {
+          deleteEphemeralTaskSnapshotRefs(base, taskId);
         }
       },
       wtCanonical === base && opts.parentLeaseId ? { parentLeaseId: opts.parentLeaseId } : undefined,
@@ -2295,6 +2499,29 @@ export async function syncTaskWorktreeWithMain(
       return { synced: true, conflict: false, head: mainHead, message: `已快进同步到最新 ${targetLabel}` };
     }
     if (inspection.dirty) {
+      // Pre-flight conflict check against an ephemeral working-tree snapshot BEFORE mutating HEAD.
+      const rightSnapshot = await captureWorkingTreeTreeOid(wt, "HEAD");
+      if (rightSnapshot && /^[0-9a-f]{7,64}$/i.test(rightSnapshot)) {
+        const preConflict = await inspectMergeTreeConflict(wt, {
+          leftRef: mainHead,
+          rightRef: rightSnapshot,
+        });
+        if (!preConflict.unavailable && !preConflict.clean) {
+          const head = gitRun(wt, ["rev-parse", "HEAD"]);
+          const fileHint =
+            preConflict.conflictFiles.length > 0
+              ? `（冲突文件：${preConflict.conflictFiles.slice(0, 6).join(", ")}${
+                  preConflict.conflictFiles.length > 6 ? ` 等共 ${preConflict.conflictFiles.length} 个` : ""
+                }）`
+              : "";
+          return {
+            synced: false,
+            conflict: true,
+            head,
+            message: `与 ${targetLabel} 存在冲突${fileHint}，未改写当前分支，可在对话中让 Agent 协助解决`,
+          };
+        }
+      }
       await commitTaskWipCheckpoint(base, taskId, "pre-sync", { parentLeaseId: lease.id });
     }
     let mergeErr: unknown = null;

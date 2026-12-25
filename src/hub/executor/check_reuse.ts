@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { canonicalRoot } from "../../core/fs.ts";
 import { observeGitSnapshot } from "../../core/git.ts";
-import { EXCLUDE_PATHSPECS, parsePorcelainZ } from "../../core/git/commands.ts";
+import { EXCLUDE_PATHSPECS, execGit, parsePorcelainZ, resolveGitToplevel } from "../../core/git/commands.ts";
 import type { ReusableCheckResult } from "../../core/task_delivery.ts";
 import type { ProjectCheckCommand, RunTraceEvent } from "../../core/types.ts";
 
@@ -477,33 +477,147 @@ export function matchAutoCheckCommands(
   return Array.from(matched.values());
 }
 
+const gitToplevelCache = new Map<string, string>();
+
+function resolveGitToplevelCachedSync(base: string): string {
+  const cached = gitToplevelCache.get(base);
+  if (cached) return cached;
+  const toplevelRaw = execFileSync("git", ["-C", base, "--no-optional-locks", "rev-parse", "--show-toplevel"], {
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  })
+    .toString("utf8")
+    .trim();
+  const gitRoot = toplevelRaw ? canonicalRoot(toplevelRaw) : base;
+  if (gitToplevelCache.size >= 128) gitToplevelCache.clear();
+  gitToplevelCache.set(base, gitRoot);
+  return gitRoot;
+}
+
+function resolveGitHeadOidFastSync(base: string): string | null {
+  try {
+    const dotGitPath = path.join(base, ".git");
+    let gitDir = dotGitPath;
+    const st = fs.lstatSync(dotGitPath);
+    if (st.isFile()) {
+      const ptr = fs.readFileSync(dotGitPath, "utf8").trim();
+      const m = /^gitdir:\s*(.+)$/i.exec(ptr);
+      if (!m?.[1]) return null;
+      gitDir = path.resolve(base, m[1].trim());
+    }
+    const headRaw = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+    if (/^[0-9a-f]{40,64}$/i.test(headRaw)) return headRaw;
+    const refMatch = /^ref:\s*(\S+)$/.exec(headRaw);
+    if (!refMatch?.[1]) return null;
+    const refName = refMatch[1];
+    const commonDirFile = path.join(gitDir, "commondir");
+    const commonDir = fs.existsSync(commonDirFile)
+      ? path.resolve(gitDir, fs.readFileSync(commonDirFile, "utf8").trim())
+      : gitDir;
+    const looseRef = path.join(commonDir, refName);
+    if (fs.existsSync(looseRef)) {
+      const oid = fs.readFileSync(looseRef, "utf8").trim();
+      if (/^[0-9a-f]{40,64}$/i.test(oid)) return oid;
+    }
+    const packedRefsPath = path.join(commonDir, "packed-refs");
+    if (fs.existsSync(packedRefsPath)) {
+      for (const line of fs.readFileSync(packedRefsPath, "utf8").split(/\r?\n/)) {
+        if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+        const space = line.indexOf(" ");
+        if (space > 0 && line.slice(space + 1).trim() === refName) {
+          const oid = line.slice(0, space).trim();
+          if (/^[0-9a-f]{40,64}$/i.test(oid)) return oid;
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function hashPorcelainEntriesSync(gitRoot: string, head: string, statusBuf: Buffer): string {
+  const entries = parsePorcelainZ(statusBuf);
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  const hash = createHash("sha256");
+  hash.update(`head:${head}\0`);
+  for (const entry of entries) {
+    if (
+      !entry.path ||
+      entry.path === "node_modules" ||
+      entry.path.startsWith("node_modules/") ||
+      entry.path === ".mangosteen" ||
+      entry.path.startsWith(".mangosteen/") ||
+      entry.path === ".omp/mangosteen" ||
+      entry.path.startsWith(".omp/mangosteen/")
+    ) {
+      continue;
+    }
+    const full = path.join(gitRoot, entry.path);
+    try {
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update(`L:${entry.xy}:${entry.path}:${fs.readlinkSync(full)}\0`);
+      } else if (st.isFile() && st.size <= 512 * 1024) {
+        const contentHash = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        hash.update(`F:${entry.xy}:${entry.path}:${st.mode & 0o111}:${contentHash}\0`);
+      } else {
+        hash.update(`M:${entry.xy}:${entry.path}:${st.size}:${st.mtimeMs}:${st.ino}\0`);
+      }
+    } catch {
+      hash.update(`D:${entry.xy}:${entry.path}\0`);
+    }
+  }
+  return hash.digest("hex");
+}
+
 /**
- * Fast synchronous working-tree content token captured immediately inside `tool.end`
- * (and re-verified after async `observeGitSnapshot` settles) to eliminate the TOCTOU window
- * where a post-check edit lands on disk before async snapshot hashing completes.
+ * Lightweight synchronous working-tree content token captured immediately inside `tool.end`
+ * (using cached git root, pure-fs HEAD lookup, and a single `--no-optional-locks` status call)
+ * to eliminate the TOCTOU window where a post-check edit lands before async hashing settles.
  */
 export function captureQuickTreeTokenSync(codeRoot: string): string | null {
   try {
     const base = canonicalRoot(codeRoot);
-    const toplevelRaw = execFileSync("git", ["-C", base, "rev-parse", "--show-toplevel"], {
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
-    })
-      .toString("utf8")
-      .trim();
-    const gitRoot = toplevelRaw ? canonicalRoot(toplevelRaw) : base;
-    const head = execFileSync("git", ["-C", base, "rev-parse", "HEAD"], {
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 5_000,
-    })
-      .toString("utf8")
-      .trim();
+    const gitRoot = resolveGitToplevelCachedSync(base);
+    const head =
+      resolveGitHeadOidFastSync(base) ??
+      execFileSync("git", ["-C", base, "--no-optional-locks", "rev-parse", "HEAD"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 5_000,
+      })
+        .toString("utf8")
+        .trim();
     const statusBuf = execFileSync(
       "git",
-      ["-C", base, "status", "--porcelain=v1", "-z", "-uall", "--", ".", ...EXCLUDE_PATHSPECS],
+      ["-C", base, "--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", "--", ".", ...EXCLUDE_PATHSPECS],
       { stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 },
     );
-    const entries = parsePorcelainZ(statusBuf);
+    return hashPorcelainEntriesSync(gitRoot, head, statusBuf);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Non-blocking async working-tree content token used for post-snapshot re-verification so
+ * settling checks never block the Bun event loop.
+ */
+export async function captureQuickTreeTokenAsync(codeRoot: string): Promise<string | null> {
+  try {
+    const base = canonicalRoot(codeRoot);
+    const [gitRoot, headRes, statusRes] = await Promise.all([
+      resolveGitToplevel(base),
+      execGit(base, ["--no-optional-locks", "rev-parse", "HEAD"], 5_000),
+      execGit(
+        base,
+        ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", "--", ".", ...EXCLUDE_PATHSPECS],
+        5_000,
+      ),
+    ]);
+    if (headRes.code !== 0 || statusRes.code !== 0) return null;
+    const head = headRes.stdout.toString("utf8").trim();
+    const entries = parsePorcelainZ(statusRes.stdout);
     entries.sort((a, b) => a.path.localeCompare(b.path));
     const hash = createHash("sha256");
     hash.update(`head:${head}\0`);
@@ -519,14 +633,15 @@ export function captureQuickTreeTokenSync(codeRoot: string): string | null {
       ) {
         continue;
       }
-      // `git status --porcelain=v1 -z` paths are always relative to `--show-toplevel`, not `base`.
       const full = path.join(gitRoot, entry.path);
       try {
-        const st = fs.lstatSync(full);
+        const st = await fs.promises.lstat(full);
         if (st.isSymbolicLink()) {
-          hash.update(`L:${entry.xy}:${entry.path}:${fs.readlinkSync(full)}\0`);
+          const linkTarget = await fs.promises.readlink(full);
+          hash.update(`L:${entry.xy}:${entry.path}:${linkTarget}\0`);
         } else if (st.isFile() && st.size <= 512 * 1024) {
-          const contentHash = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+          const bytes = await fs.promises.readFile(full);
+          const contentHash = createHash("sha256").update(bytes).digest("hex");
           hash.update(`F:${entry.xy}:${entry.path}:${st.mode & 0o111}:${contentHash}\0`);
         } else {
           hash.update(`M:${entry.xy}:${entry.path}:${st.size}:${st.mtimeMs}:${st.ino}\0`);
@@ -658,12 +773,18 @@ export class AgentVerifiedCheckTracker {
         this.observeSnapshot(this.codeRoot),
         this.resolveBaseBranchHead ? this.resolveBaseBranchHead().catch(() => null) : Promise.resolve(null),
       ])
-        .then(([snap, baseBranchHead]) => {
+        .then(async ([snap, baseBranchHead]) => {
           const hash = snap?.fingerprint;
           if (!hash) return;
           if (this.mutationEpoch !== epochAtEnd || this.activeMutatingCalls.size > 0) return;
-          const syncTokenAfter = this.captureSyncToken(this.codeRoot);
+          const syncTokenAfter =
+            this.captureSyncToken === captureQuickTreeTokenSync
+              ? await captureQuickTreeTokenAsync(this.codeRoot)
+              : this.captureSyncToken(this.codeRoot);
           if (!syncTokenAfter || syncTokenAfter !== syncTokenBefore) return;
+          // Re-verify mutation epoch after awaiting `syncTokenAfter` so an older check
+          // cannot overwrite newer evidence recorded during the async gap.
+          if (this.mutationEpoch !== epochAtEnd || this.activeMutatingCalls.size > 0) return;
           for (const cmd of pending.commands) {
             this.verifiedByCheckId.set(cmd.id, {
               codeTreeHash: hash,

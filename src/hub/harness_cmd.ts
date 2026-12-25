@@ -134,15 +134,49 @@ export function ensureMgsShim(cliEntryPath: string): string {
   return binDir;
 }
 
+export const DEFAULT_ELICITATION_TTL_MS = 30 * 60_000;
+
+export function resolveElicitationTtlMs(raw = process.env.MANGOSTEEN_ELICITATION_TTL_MS): number {
+  if (raw !== undefined && raw.trim() !== "") {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 50) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_ELICITATION_TTL_MS;
+}
+
 export const NON_FATAL_FORM_CANCEL_RE = /Cancelled a request for input this run cannot answer:/i;
 
 const SESSION_EXPIRED_RE =
-  /(session[_\s-]?(not[_\s-]?found|expired|invalid|missing|does not exist)|conversation[_\s-]?(not[_\s-]?found|expired|invalid|missing)|thread[_\s-]?(not[_\s-]?found|expired|invalid)|unknown[_\s-]?(session|thread|conversation)|no such (session|thread|conversation)|cannot resume (session|conversation|thread)|会话不存在|会话已过期)/i;
+  /(session[_\s-]?(not[_\s-]?found|expired|invalid|missing|does not exist)|conversation[_\s-]?(not[_\s-]?found|expired|invalid|missing)|thread[_\s-]?(not[_\s-]?found|expired|invalid)|unknown[_\s-]?(session|thread|conversation)|no such (session|thread|conversation)|no rollout found|rollout not found|cannot resume (session|conversation|thread)|会话不存在|会话已过期)/i;
+
+const TRANSIENT_RESUME_ERROR_RE =
+  /(timed?\s*out|超时|etimedout|econnreset|econnrefused|enotfound|epipe|fetch failed|socket|network|proxy|tls|50[234]|rate[_\s-]?limit|quota|temporar|busy|lock|传输已关闭)/i;
 
 export function isSessionExpiredError(rawLog: string, exitCode: number | null): boolean {
   if (exitCode === 0) return false;
   const tail = rawLog.length > 4096 ? rawLog.slice(-4096) : rawLog;
   return SESSION_EXPIRED_RE.test(tail);
+}
+
+/**
+ * Distinguishes explicit session-not-found/expired/unsupported RPC errors (safe to rebuild via
+ * fresh handoff) from transient RPC timeouts, transport drops, rate limits, or lock errors
+ * (must surface as an error instead of silently wiping native session state).
+ */
+export function isSessionExpiredRpcError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (TRANSIENT_RESUME_ERROR_RE.test(msg)) return false;
+  const rpcCode =
+    err && typeof err === "object" && "rpcCode" in err
+      ? (err as { rpcCode?: unknown }).rpcCode
+      : undefined;
+  // JSON-RPC -32601 (method not found) or -32002 / -32004 (resource/session not found/expired).
+  if (rpcCode === -32601 || rpcCode === -32002 || rpcCode === -32004) {
+    return true;
+  }
+  return SESSION_EXPIRED_RE.test(msg) || /\bnot found\b|\bdoes not exist\b|\bmethod not found\b/i.test(msg);
 }
 
 export function buildHarnessCommand(
@@ -166,8 +200,7 @@ export function buildHarnessCommand(
   const model = target.model;
   const effort = target.reasoningEffort;
   const structuredJson = ctx.structuredJson !== false;
-  // The Hub contains Plan at process launch (including fallback); don't add native tool or sandbox restrictions.
-  const isReadOnly = ctx.action === "review" || ctx.action === "summarize";
+  const isReadOnly = ctx.action === "review" || ctx.action === "summarize" || ctx.action === "plan";
   const effectiveSessionId =
     ctx.nativeSessionId && ctx.action !== "summarize" && (ctx.action !== "review" || ctx.allowResumeOnReview === true)
       ? ctx.nativeSessionId

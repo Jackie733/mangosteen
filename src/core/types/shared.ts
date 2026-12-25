@@ -4,6 +4,10 @@ export const MANGOSTEEN_DIR = ".mangosteen" as const;
 
 export const MAX_PLAN_BYTES = 256 * 1024;
 
+/** Deterministic writer budget for living `.mangosteen/tasks/<id>/handoff.md`. */
+export const LIVING_HANDOFF_MAX_BYTES = 48 * 1024;
+
+/** Permissive storage/validation ceiling for `.mangosteen/tasks/<id>/handoff.md`. */
 export const MAX_HANDOFF_BYTES = 128 * 1024;
 
 export const MAX_TASK_BYTES = 2 * 1024 * 1024;

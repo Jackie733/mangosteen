@@ -1987,7 +1987,8 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       }
     };
 
-    // #1: Uncommitted dirty edit during review -> reviewedCommit must be omitted so re-review falls back cleanly.
+    // #1: Uncommitted dirty edit during review -> pins hidden snapshot ref in reviewedCommit so
+    // snapshot-to-snapshot incremental re-reviews work even on dirty worktrees.
     fs.writeFileSync(path.join(wtPath, "dirty.ts"), "export const dirty = 1;\n", "utf8");
     await executor.dispatchTaskTurn(repo, created.id, {
       text: "/review",
@@ -1995,7 +1996,8 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
     });
     await waitIdle();
-    expect(readTaskState(repo, created.id).latestReview?.reviewedCommit).toBeUndefined();
+    const dirtyReviewedCommit = readTaskState(repo, created.id).latestReview?.reviewedCommit;
+    expect(dirtyReviewedCommit).toMatch(/^[0-9a-f]{40}$/i);
 
     // Commit task edit cleanly -> review records exact reviewedCommit.
     await commitTaskWipCheckpoint(repo, created.id, "turn");

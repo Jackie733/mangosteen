@@ -53,6 +53,7 @@ interface UiState {
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
   desktopNotifications: boolean;
+  showContextInspector: boolean;
   sidebarOpen: boolean;
   sidebarWidth: number;
   /** Sidebar toggle button that should receive focus after the current open/close transition. */
@@ -82,6 +83,7 @@ interface UiState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setDesktopNotifications: (enabled: boolean) => void;
+  setShowContextInspector: (enabled: boolean) => void;
   setSidebarOpen: (open: boolean) => void;
   consumeSidebarToggleFocus: () => void;
   setSidebarWidth: (width: number) => void;
@@ -151,6 +153,13 @@ function readStoredDesktopNotifications(): boolean {
   return window.localStorage.getItem("mgs.desktopNotifications") === "1";
 }
 
+const DEBUG_CONTEXT_STORAGE_KEY = "mgs:debug:context";
+
+function readStoredShowContextInspector(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.localStorage.getItem(DEBUG_CONTEXT_STORAGE_KEY) === "1";
+}
+
 const initialTheme = readStoredTheme();
 const initialResolvedTheme = resolveTheme(initialTheme);
 applyResolvedThemeToDom(initialResolvedTheme, initialTheme);
@@ -161,6 +170,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   theme: initialTheme,
   resolvedTheme: initialResolvedTheme,
   desktopNotifications: readStoredDesktopNotifications(),
+  showContextInspector: readStoredShowContextInspector(),
   sidebarOpen: initialSidebarOpen,
   sidebarWidth: 276,
   sidebarToggleFocus: null,
@@ -201,6 +211,20 @@ export const useUiStore = create<UiState>((set, get) => ({
       window.localStorage.setItem("mgs.desktopNotifications", desktopNotifications ? "1" : "0");
     }
     set({ desktopNotifications });
+  },
+  setShowContextInspector: (showContextInspector) => {
+    if (typeof window !== "undefined") {
+      try {
+        if (showContextInspector) {
+          window.localStorage.setItem(DEBUG_CONTEXT_STORAGE_KEY, "1");
+        } else {
+          window.localStorage.removeItem(DEBUG_CONTEXT_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    set({ showContextInspector });
   },
   setSidebarOpen: (sidebarOpen) =>
     set({ sidebarOpen, sidebarToggleFocus: sidebarOpen ? "collapse" : "expand" }),

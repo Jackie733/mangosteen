@@ -118,7 +118,9 @@ export class RunTraceCollector {
   private sawToolEnd = false;
   private readonly observedToolCalls = new Set<string>();
   private peakContextTokens = 0;
+  private latestContextTokens = 0;
   private prevTurnContextTokens = 0;
+  private reportedContextWindow: number | undefined;
   private sawExplicitCompactionInTurn = false;
 
   private turnUsageAcc: RunTokenUsage = emptyUsage();
@@ -207,7 +209,7 @@ export class RunTraceCollector {
     }
   }
 
-  private pushEvent(ev: RunTraceEvent): void {
+  private pushEvent(ev: RunTraceEvent, persistToDisk = true): void {
     if (this.memorySize < MAX_IN_MEMORY_EVENTS) {
       this.memoryRing[(this.memoryHead + this.memorySize) % MAX_IN_MEMORY_EVENTS] = ev;
       this.memorySize += 1;
@@ -215,7 +217,9 @@ export class RunTraceCollector {
       this.memoryRing[this.memoryHead] = ev;
       this.memoryHead = (this.memoryHead + 1) % MAX_IN_MEMORY_EVENTS;
     }
-    this.persistLine(ev);
+    if (persistToDisk) {
+      this.persistLine(ev);
+    }
     this.opts.onEvent?.(ev);
   }
 
@@ -239,10 +243,14 @@ export class RunTraceCollector {
     return { events, hasMore: remaining > limit };
   }
 
-  private emitRawEvent(partial: CollectorAppendInput | { type: "trace.truncated"; maxBytes: number }, ts = Date.now()): RunTraceEvent {
+  private emitRawEvent(
+    partial: CollectorAppendInput | { type: "trace.truncated"; maxBytes: number },
+    ts = Date.now(),
+    persistToDisk = true,
+  ): RunTraceEvent {
     this.seq += 1;
     const full = { ...partial, seq: this.seq, ts } as RunTraceEvent;
-    this.pushEvent(full);
+    this.pushEvent(full, persistToDisk);
     return full;
   }
 
@@ -272,12 +280,20 @@ export class RunTraceCollector {
     this.maybeEmitMetrics(true);
   }
 
+  private effectiveContextWindow(): number | undefined {
+    return this.reportedContextWindow ?? this.opts.modelSpec.contextWindow;
+  }
+
   /**
-   * 运行中的上下文用量通知：只更新实时上下文峰值并立即刷新运行指标，
+   * 运行中的上下文用量通知：更新实时上下文峰值与模型权威上下文窗口上限，
    * 不参与回合 token 累加；权威总量仍由 turn.end / setAuthoritativeTotals 结算。
    */
-  observeContextUsage(update: { contextTokens?: number; usage?: RunTokenUsage }): void {
+  observeContextUsage(update: { contextTokens?: number; contextWindow?: number; usage?: RunTokenUsage }): void {
+    if (typeof update.contextWindow === "number" && Number.isFinite(update.contextWindow) && update.contextWindow > 0) {
+      this.reportedContextWindow = Math.floor(update.contextWindow);
+    }
     if (typeof update.contextTokens === "number" && update.contextTokens > 0) {
+      this.latestContextTokens = update.contextTokens;
       this.peakContextTokens = Math.max(this.peakContextTokens, update.contextTokens);
     }
     this.maybeEmitMetrics(false);
@@ -348,12 +364,14 @@ export class RunTraceCollector {
             );
           }
           this.prevTurnContextTokens = input.contextTokens;
-          const bloatThreshold = this.opts.modelSpec.contextWindow === undefined ? 0 : Math.floor(this.opts.modelSpec.contextWindow * 0.85);
+          this.latestContextTokens = input.contextTokens;
+          const ctxWindow = this.effectiveContextWindow();
+          const bloatThreshold = ctxWindow === undefined ? 0 : Math.floor(ctxWindow * 0.85);
           if (bloatThreshold > 0 && input.contextTokens >= bloatThreshold && !this.warnedContextBloat) {
             this.warnedContextBloat = true;
             this.healthWarnings.push(`context_bloat:单轮上下文达到 ${input.contextTokens} tokens（窗口 85% 阈值 ${bloatThreshold}）`);
             this.opts.onWarning?.(
-              `[mangosteen] ⚠️ 上下文接近窗口上限：单轮上下文已达 ${input.contextTokens} tokens（窗口 ${this.opts.modelSpec.contextWindow}），建议收敛并完成当前任务。\n`,
+              `[mangosteen] ⚠️ 上下文接近窗口上限：单轮上下文已达 ${input.contextTokens} tokens（窗口 ${ctxWindow}），建议收敛并完成当前任务。\n`,
             );
           }
         }
@@ -428,6 +446,12 @@ export class RunTraceCollector {
       case "tool.end":
         this.sawToolEvent = true;
         this.sawToolEnd = true;
+        if (
+          input.category === "write" ||
+          /^(edit|write|patch|apply_patch|multiedit|notebookedit|mgs_propose|file_change)/i.test(input.toolName)
+        ) {
+          this.hasWriteActivity = true;
+        }
         if (Array.isArray(input.filesTouched) && input.filesTouched.length > 0) {
           this.recordTouchedFiles(input.category, input.filesTouched);
         }
@@ -477,6 +501,11 @@ export class RunTraceCollector {
       case "context.compaction":
         this.compactionCount += 1;
         this.sawExplicitCompactionInTurn = true;
+        // Reset context watermark after compaction so UI meter reflects post-compaction level instead of staying stuck >=85%.
+        this.peakContextTokens = typeof input.afterTokens === "number" && input.afterTokens > 0 ? input.afterTokens : 0;
+        this.latestContextTokens = this.peakContextTokens;
+        this.prevTurnContextTokens = this.peakContextTokens;
+        this.warnedContextBloat = false;
         break;
       default:
         break;
@@ -498,13 +527,16 @@ export class RunTraceCollector {
     if (!isLightweight && this.traceBytesWritten >= MAX_RUN_TRACE_BYTES) {
       if (!this.traceTruncated) {
         this.traceTruncated = true;
-        this.emitRawEvent({ type: "trace.truncated", maxBytes: MAX_RUN_TRACE_BYTES }, now);
+        this.emitRawEvent({ type: "trace.truncated", maxBytes: MAX_RUN_TRACE_BYTES }, now, true);
       }
+      // Stop persisting heavy trace payloads to disk past MAX_RUN_TRACE_BYTES,
+      // but keep forwarding live events to memoryRing + WebSocket listeners so UI never freezes.
+      this.emitRawEvent(eventToEmit, now, false);
       this.maybeEmitMetrics(input.type === "tool.end", now);
       return;
     }
 
-    this.emitRawEvent(eventToEmit, now);
+    this.emitRawEvent(eventToEmit, now, true);
     this.maybeEmitMetrics(input.type === "turn.end" || input.type === "run.end", now);
   }
 
@@ -548,7 +580,7 @@ export class RunTraceCollector {
       ...(this.sawToolEnd || (this.sawStructuredTurn && !this.sawToolEvent) ? { toolErrorCount: this.toolErrorCount } : {}),
       ...(this.compactionCount > 0 ? { compactionCount: this.compactionCount } : {}),
       ...(this.peakContextTokens > 0 ? { peakContextTokens: this.peakContextTokens } : {}),
-      contextWindow: this.opts.modelSpec.contextWindow,
+      contextWindow: this.effectiveContextWindow(),
       durationMs,
       llmDurationMs,
       toolDurationMs,
@@ -644,7 +676,7 @@ export class RunTraceCollector {
       ...(this.sawToolEnd || (this.sawStructuredTurn && !this.sawToolEvent) ? { toolErrorCount: this.toolErrorCount } : {}),
       ...(this.compactionCount > 0 ? { compactionCount: this.compactionCount } : {}),
       ...(this.peakContextTokens > 0 ? { peakContextTokens: this.peakContextTokens } : {}),
-      contextWindow: this.opts.modelSpec.contextWindow,
+      contextWindow: this.effectiveContextWindow(),
       ...(this.authoritativeUsage || this.hasTurnUsage ? { usage } : {}),
       cost,
       ...(input.specChanged !== undefined ? { specChanged: input.specChanged } : {}),
@@ -661,7 +693,7 @@ export class RunTraceCollector {
       ...(this.sawToolEnd || (this.sawStructuredTurn && !this.sawToolEvent) ? { toolErrorCount: this.toolErrorCount } : {}),
       ...(this.compactionCount > 0 ? { compactionCount: this.compactionCount } : {}),
       ...(this.peakContextTokens > 0 ? { peakContextTokens: this.peakContextTokens } : {}),
-      contextWindow: this.opts.modelSpec.contextWindow,
+      contextWindow: this.effectiveContextWindow(),
       llmDurationMs,
       toolDurationMs,
       ...(this.ttftMs !== undefined ? { ttftMs: this.ttftMs } : {}),
@@ -670,6 +702,18 @@ export class RunTraceCollector {
       touchedFiles: this.getTouchedFileOps(),
       recentCommands: this.getRecentCommandOutcomes(),
     };
+  }
+
+  /** Returns the bounded in-memory ring of recent events without hitting disk (O(N <= 4000)). */
+  getRecentMemoryEvents(limit = MAX_IN_MEMORY_EVENTS): RunTraceEvent[] {
+    if (this.memorySize === 0 || limit <= 0) return [];
+    const take = Math.min(this.memorySize, limit);
+    const startOffset = this.memorySize - take;
+    const events: RunTraceEvent[] = new Array(take);
+    for (let i = 0; i < take; i++) {
+      events[i] = this.memoryRing[(this.memoryHead + startOffset + i) % MAX_IN_MEMORY_EVENTS]!;
+    }
+    return events;
   }
 
   getEvents(afterSeq = 0, limit = 2000): {
@@ -704,8 +748,21 @@ export class RunTraceCollector {
             // Skip incomplete line.
           }
         }
-        const hasMore = parsed.length > limit;
-        const events = hasMore ? parsed.slice(0, limit) : parsed;
+        // When disk persistence stopped at MAX_RUN_TRACE_BYTES (`traceTruncated`), newer live
+        // events still live in `memoryRing`. Bridge across the disk boundary seamlessly.
+        if (parsed.length <= limit && this.memorySize > 0) {
+          const lastDiskSeq = parsed.length > 0 ? parsed[parsed.length - 1]!.seq : afterSeq;
+          const remaining = limit - parsed.length + 1;
+          const memTail = this.readMemoryEventsAfter(lastDiskSeq, remaining);
+          for (const ev of memTail.events) {
+            parsed.push(ev);
+            if (parsed.length > limit) break;
+          }
+        }
+        const events = parsed.length > limit ? parsed.slice(0, limit) : parsed;
+        const lastReturnedSeq = events.length > 0 ? events[events.length - 1]!.seq : afterSeq;
+        const hasMore =
+          parsed.length > limit || (this.memorySize > 0 && lastReturnedSeq < this.seq);
         const nextSeq = events.length > 0 ? events[events.length - 1]!.seq : Math.max(afterSeq, this.seq);
         return { events, nextSeq, totalEvents: this.seq, hasMore };
       } catch {

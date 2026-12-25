@@ -1,16 +1,14 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { withCodeRootLock } from "../code_lock.ts";
-import { MangosteenError, type StructuredMessageRef } from "../errors.ts";
+import { MangosteenError } from "../errors.ts";
 import { canonicalRoot } from "../fs.ts";
 import { isGeneralWorkspace } from "../general_workspace.ts";
 import { isProjectInitialized, readProjectMetaOrNull, readTaskIndex } from "../task_store.ts";
 import type { BranchRefSource, ProjectBranchItem, ProjectBranchesResponse } from "../types.ts";
 import { sanitizeOutput, validateGitBranchName, validateGitRemoteName } from "../validate.ts";
 import { execGit, resolveGitCommitEnv, revParseCommit } from "./commands.ts";
-import { countCommitsBetween } from "./commits.ts";
-import { isAncestorCommit } from "./merge.ts";
-import { inspectWorkingTreeForDelivery, observeGitDirtyStatus } from "./snapshot.ts";
+import { observeGitDirtyStatus } from "./snapshot.ts";
 
 /** Reads the configured URL of a Git remote (defaults to origin), or null if unavailable. */
 export async function getGitRemoteUrl(root: string, remote = "origin"): Promise<string | null> {
@@ -97,32 +95,6 @@ export async function resolveDefaultBaseBranch(
   return null;
 }
 
-/** Creates and checks out a feature branch at current HEAD, or switches to it if already at HEAD. */
-export async function createFeatureBranchAtHead(root: string, branchName: string): Promise<string> {
-  const base = canonicalRoot(root);
-  const safeBranch = validateGitBranchName(branchName);
-  const curRes = await execGit(base, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const curBranch = curRes.code === 0 ? curRes.stdout.toString("utf8").trim() : "";
-  if (curBranch === safeBranch) return safeBranch;
-
-  const exists = await execGit(base, ["rev-parse", "--verify", `refs/heads/${safeBranch}`]);
-  if (exists.code === 0) {
-    throw new MangosteenError("revision_conflict", `本地分支 ${safeBranch} 已存在，请换用其他分支名或先切换过去`, {
-      messageKey: "git.errBranchExists",
-      messageParams: { branch: safeBranch },
-    });
-  }
-  const createRes = await execGit(base, ["checkout", "-b", safeBranch], 15_000);
-  if (createRes.code !== 0) {
-    const msg = sanitizeOutput(createRes.stderr.toString("utf8").trim() || createRes.stdout.toString("utf8").trim(), 512).text;
-    throw new MangosteenError("execution_failed", `创建分支 ${safeBranch} 失败: ${msg || "git checkout -b 返回非零"}`, {
-      messageKey: msg ? "git.errCreateBranchFailedDetail" : "git.errCreateBranchFailed",
-      messageParams: msg ? { branch: safeBranch, detail: msg } : { branch: safeBranch },
-    });
-  }
-  return safeBranch;
-}
-
 /** Pushes branchName (or an exact pinned commitHash onto refs/heads/branchName) to remote with upstream tracking. */
 export async function pushBranchToRemote(
   root: string,
@@ -199,150 +171,6 @@ export async function fetchRemoteBranch(
   });
   inFlightRemoteFetches.set(key, task);
   return task;
-}
-
-export interface TargetMainRefInfo {
-  baseBranch: string;
-  refName: string;
-  oid: string;
-  localOid: string | null;
-  remoteOid: string | null;
-  remoteAheadCount: number;
-}
-
-/**
- * Resolves the freshest main integration target across local baseBranch (or HEAD) and origin/<baseBranch>,
- * allowing isolated worktrees to track origin/<baseBranch> even when the main checkout is dirty or on another branch.
- */
-export async function resolveTargetMainRef(
-  root: string,
-  preferredBaseBranch?: string | null,
-  remote = "origin",
-): Promise<TargetMainRefInfo | null> {
-  const base = canonicalRoot(root);
-  const baseBranch = preferredBaseBranch?.trim() || (await resolveDefaultBaseBranch(base, remote)) || "main";
-  const [headOid, localBranchOid, remoteBranchOid] = await Promise.all([
-    revParseCommit(base, "HEAD"),
-    revParseCommit(base, `refs/heads/${baseBranch}`),
-    revParseCommit(base, `refs/remotes/${remote}/${baseBranch}`),
-  ]);
-
-  const localOid = localBranchOid ?? headOid;
-  if (!localOid && !remoteBranchOid) return null;
-
-  let refName = localBranchOid ? `refs/heads/${baseBranch}` : "HEAD";
-  let oid = localOid ?? remoteBranchOid!;
-  let remoteAheadCount = 0;
-
-  if (remoteBranchOid && localOid && remoteBranchOid !== localOid) {
-    const [ahead, isAnc] = await Promise.all([
-      countCommitsBetween(base, localOid, remoteBranchOid),
-      isAncestorCommit(base, localOid, remoteBranchOid),
-    ]);
-    remoteAheadCount = ahead;
-    if (remoteAheadCount > 0 && isAnc) {
-      refName = `${remote}/${baseBranch}`;
-      oid = remoteBranchOid;
-    }
-  } else if (remoteBranchOid && !localOid) {
-    refName = `${remote}/${baseBranch}`;
-    oid = remoteBranchOid;
-  }
-
-  return {
-    baseBranch,
-    refName,
-    oid,
-    localOid: localOid ?? null,
-    remoteOid: remoteBranchOid ?? null,
-    remoteAheadCount,
-  };
-}
-
-/** Checks local remote-tracking ref for divergence (e.g. stale remote branch from an earlier PR attempt). */
-export async function inspectRemoteBranchDivergence(
-  root: string,
-  branchName: string,
-  remote = "origin",
-): Promise<{ remoteBranchExists: boolean; behindRemoteCount: number; diverged: boolean }> {
-  const base = canonicalRoot(root);
-  try {
-    const safeBranch = validateGitBranchName(branchName);
-    const remoteOid = await revParseCommit(base, `refs/remotes/${remote}/${safeBranch}`);
-    if (!remoteOid) {
-      return { remoteBranchExists: false, behindRemoteCount: 0, diverged: false };
-    }
-    const localOid = (await revParseCommit(base, `refs/heads/${safeBranch}`)) ?? (await revParseCommit(base, "HEAD"));
-    if (!localOid) {
-      return { remoteBranchExists: true, behindRemoteCount: 0, diverged: false };
-    }
-    if (remoteOid === localOid) {
-      return { remoteBranchExists: true, behindRemoteCount: 0, diverged: false };
-    }
-    const behindRemoteCount = await countCommitsBetween(base, localOid, remoteOid);
-    const isFf = await isAncestorCommit(base, remoteOid, localOid);
-    return {
-      remoteBranchExists: true,
-      behindRemoteCount,
-      diverged: behindRemoteCount > 0 && !isFf,
-    };
-  } catch {
-    return { remoteBranchExists: false, behindRemoteCount: 0, diverged: false };
-  }
-}
-
-/** Safely fetches and fast-forwards targetBranch in root only when root is clean and on targetBranch. */
-export async function fetchAndFastForwardBranch(
-  root: string,
-  targetBranch: string,
-  remote = "origin",
-): Promise<{ updated: boolean; reason: string | null; reasonRef?: StructuredMessageRef }> {
-  const base = canonicalRoot(root);
-  const safeBranch = validateGitBranchName(targetBranch);
-  const tree = await inspectWorkingTreeForDelivery(base);
-  if (!tree.isGitRepo) {
-    return {
-      updated: false,
-      reason: "主目录不是 Git 仓库",
-      reasonRef: { key: "git.ff.notGitRepo" },
-    };
-  }
-  if (tree.branch !== safeBranch) {
-    const current = tree.branch ?? "HEAD";
-    return {
-      updated: false,
-      reason: `主仓库当前位于分支 ${current}（非 ${safeBranch}），已保留主仓库现状`,
-      reasonRef: { key: "git.ff.branchMismatch", params: { current, target: safeBranch } },
-    };
-  }
-  if (tree.dirty) {
-    return {
-      updated: false,
-      reason: "主仓库存在未提交改动，已跳过自动快进合并，请手工执行 git pull",
-      reasonRef: { key: "git.ff.dirtyWorktree" },
-    };
-  }
-  const fetchRes = await execGit(base, ["fetch", remote, safeBranch], 30_000);
-  if (fetchRes.code !== 0) {
-    const msg = sanitizeOutput(fetchRes.stderr.toString("utf8").trim(), 400).text;
-    return {
-      updated: false,
-      reason: `git fetch 失败: ${msg || "未知错误"}`,
-      reasonRef: msg ? { key: "git.ff.fetchFailedDetail", params: { detail: msg } } : { key: "git.ff.fetchFailed" },
-    };
-  }
-  const ffRes = await execGit(base, ["merge", "--ff-only", `${remote}/${safeBranch}`], 20_000);
-  if (ffRes.code !== 0) {
-    const msg = sanitizeOutput(ffRes.stderr.toString("utf8").trim(), 400).text;
-    return {
-      updated: false,
-      reason: `无法快进合并 ${remote}/${safeBranch}: ${msg || "存在分叉提交"}`,
-      reasonRef: msg
-        ? { key: "git.ff.mergeFailedDetail", params: { remote, branch: safeBranch, detail: msg } }
-        : { key: "git.ff.mergeFailed", params: { remote, branch: safeBranch } },
-    };
-  }
-  return { updated: true, reason: null };
 }
 
 export interface GitWorktreeEntry {

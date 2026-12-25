@@ -474,7 +474,7 @@ export async function collectDiagnostics(
       configExists,
       authConfigured,
       projectCount: projectsSummary.length,
-      outputLanguage: hubConfig.outputLanguage ?? "zh-CN",
+      outputLanguage: hubConfig.outputLanguage ?? "auto",
       notificationsEnabled: Boolean(hubConfig.notifications?.webhookEnabled),
       webhookConfigured: Boolean(hubConfig.notifications?.webhookUrl),
       projects: projectsSummary,

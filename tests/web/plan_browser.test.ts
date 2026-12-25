@@ -76,7 +76,14 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.click('[data-testid="composer-send-btn"]');
       await page.waitForSelector('[data-testid="live-run-stream"]');
       const emit = await stream.promise;
-      emit("开始输出。\n\n");
+      // Under Strategy A (turn-top anchoring), overflow one viewport and click scroll-to-bottom
+      // to enter live bottom-following mode before verifying streamed auto-scroll events.
+      emit("开始输出。\n\n" + "初始化流式占位段落。\n\n".repeat(28) + "INITIAL-OVERFLOW-MARKER\n\n");
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="live-run-stream"]')?.textContent?.includes("INITIAL-OVERFLOW-MARKER"),
+      );
+      await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
+      await page.click('[data-testid="scroll-to-bottom-btn"]');
       await page.waitForSelector('[data-testid="header-plan-pill"]');
       await page.click('[data-testid="header-plan-pill"]');
       const preview = '[data-testid="plan-document-preview"]';
@@ -613,7 +620,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
       attach: (_child, options) => {
         const done = (async () => {
-          const planMatch = /plan document at `([^`]+)`/.exec(options.prompt);
+          const planMatch = /(?:Plan file:|plan document at) `([^`]+)`/.exec(options.prompt);
           if (!planMatch) {
             options.onReplyText("未找到 plan.md 路径。");
             return { exitCode: 1 };
@@ -746,6 +753,10 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     const planEnded = new Promise<void>((resolve) => {
       resolvePlanEnded = resolve;
     });
+    let releasePlanWrite: () => void = () => {};
+    const planWriteGate = new Promise<void>((resolve) => {
+      releasePlanWrite = resolve;
+    });
 
     const mockDriver: HarnessRunDriver = {
       id: "headless_cli",
@@ -754,7 +765,10 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
       attach: (_child, options) => {
         const done = (async () => {
-          const planMatch = /plan document at `([^`]+)`/.exec(options.prompt);
+          // Wait until the first GET /api/tasks/:id request is held by the browser so the
+          // Plan run finishes AFTER POST /api/tasks returns and BEFORE the first detail lands.
+          await planWriteGate;
+          const planMatch = /(?:Plan file:|plan document at) `([^`]+)`/.exec(options.prompt);
           if (!planMatch) {
             options.onReplyText("未找到 plan.md 路径。");
             return { exitCode: 1 };
@@ -816,6 +830,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         const url = new URL(request.url());
         if (holdTaskDetails && request.method() === "GET" && /^\/api\/tasks\/task-[a-z0-9]{6,24}$/.test(url.pathname)) {
           heldDetailRequests += 1;
+          releasePlanWrite();
           void detailGate.then(() => request.continue()).catch(() => {});
           return;
         }
@@ -943,7 +958,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
       attach: (_child, options) => {
         const done = (async () => {
-          const planMatch = /plan document at `([^`]+)`/.exec(options.prompt);
+          const planMatch = /(?:Plan file:|plan document at) `([^`]+)`/.exec(options.prompt);
           if (!planMatch) {
             options.onReplyText("未找到 plan.md 路径。");
             return { exitCode: 1 };
@@ -1103,7 +1118,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
       attach: (_child, options) => {
         const done = (async () => {
-          const planMatch = /plan document at `([^`]+)`/.exec(options.prompt);
+          const planMatch = /(?:Plan file:|plan document at) `([^`]+)`/.exec(options.prompt);
           if (!planMatch) {
             options.onReplyText("未找到 plan.md 路径。");
             return { exitCode: 1 };
@@ -1257,7 +1272,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
       attach: (_child, options) => {
         const done = (async () => {
-          const planMatch = /plan document at `([^`]+)`/.exec(options.prompt);
+          const planMatch = /(?:Plan file:|plan document at) `([^`]+)`/.exec(options.prompt);
           if (!planMatch) {
             options.onReplyText("未找到 plan.md 路径。");
             return { exitCode: 1 };

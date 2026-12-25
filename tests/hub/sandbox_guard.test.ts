@@ -151,6 +151,7 @@ describe("Slice 3.1: env_sanitizer allowlist", () => {
     const codexEnv = buildSanitizedChildEnv({
       purpose: "agent",
       harness: "codex",
+      strict: true,
       baseEnv: hostEnv,
       includeHubConfig: false,
     });
@@ -181,6 +182,7 @@ describe("Slice 3.1: env_sanitizer allowlist", () => {
     const agyEnv = buildSanitizedChildEnv({
       purpose: "agent",
       harness: "agy",
+      strict: true,
       baseEnv: hostEnv,
       includeHubConfig: false,
     });
@@ -191,6 +193,7 @@ describe("Slice 3.1: env_sanitizer allowlist", () => {
 
     const checkEnv = buildSanitizedChildEnv({
       purpose: "check",
+      strict: true,
       baseEnv: hostEnv,
       includeHubConfig: false,
     });
@@ -202,6 +205,7 @@ describe("Slice 3.1: env_sanitizer allowlist", () => {
 
     const terminalEnv = buildSanitizedChildEnv({
       purpose: "terminal",
+      strict: true,
       baseEnv: hostEnv,
       includeHubConfig: false,
     });
@@ -221,6 +225,7 @@ describe("Slice 3.1: env_sanitizer allowlist", () => {
 
       const env = buildSanitizedChildEnv({
         purpose: "check",
+        strict: true,
         baseEnv: {
           MANGOSTEEN_HUB_DIR: hubDir,
           MANGOSTEEN_EXTRA_ENV_ALLOWLIST: "EXTRA_ENV_FLAG",
@@ -722,27 +727,19 @@ describe("Slice 3.2 & 3.3: write-scoped OS sandbox, narrow mounts, credential ma
     });
 
     const prevDisable = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
+    const prevUntrusted = process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
     process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
+    process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = "1";
     try {
-      // Auto mode MUST succeed (graceful degradation) and log the sandbox degradation warning.
-      const run = await executor.dispatchTaskTurn(repo, task.id, {
-        text: "implement feature",
-        runnerOverride: { harness: "codex", model: "m1" },
-      });
-      for (let i = 0; i < 120; i++) {
-        if (!executor.isTaskBusy(repo, task.id)) break;
-        await Bun.sleep(25);
-      }
-      const state = readTaskState(repo, task.id);
-      const completed = state.runs.find((r) => r.id === run.runId);
-      expect(completed?.status).toBe("succeeded");
-      const logContent = fs.readFileSync(
-        path.join(repo, ".mangosteen", "tasks", task.id, "runs", `${run.runId}.log`),
-        "utf8",
-      );
-      expect(logContent).toContain("写码模式已降级为非沙箱运行");
+      // Under explicit untrusted sandbox when OS sandbox is unavailable, BOTH Auto (write-scoped)
+      // and Plan must fail closed rather than silently launching unsandboxed.
+      await expect(
+        executor.dispatchTaskTurn(repo, task.id, {
+          text: "implement feature",
+          runnerOverride: { harness: "codex", model: "m1" },
+        }),
+      ).rejects.toThrow("所需系统沙箱不可用");
 
-      // Plan mode MUST remain strictly fail-closed.
       await expect(
         executor.dispatchTaskTurn(repo, task.id, {
           text: "write plan",
@@ -753,6 +750,8 @@ describe("Slice 3.2 & 3.3: write-scoped OS sandbox, narrow mounts, credential ma
     } finally {
       if (prevDisable === undefined) delete process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
       else process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = prevDisable;
+      if (prevUntrusted === undefined) delete process.env.MANGOSTEEN_UNTRUSTED_SANDBOX;
+      else process.env.MANGOSTEEN_UNTRUSTED_SANDBOX = prevUntrusted;
       executor.shutdownAll();
     }
   });

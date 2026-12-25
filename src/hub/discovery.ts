@@ -44,7 +44,7 @@ function defaultWhich(cmd: string): string | null {
   if (found) return found;
   const home = os.homedir();
   const candidates = [
-    path.join(home, ".local/share/mise/installs/node/24.18.0/bin", cmd),
+    path.join(home, ".local/share/mise/shims", cmd),
     path.join(home, ".local/bin", cmd),
   ];
   for (const candidate of candidates) {

@@ -829,6 +829,39 @@ export function MangosteenWorkspace() {
     }
   };
 
+  const handleAskAgentResolveConflict = async () => {
+    if (!selectedTaskId || !submitError) return;
+    const originProjectId = activeProjectId;
+    const originTaskId = selectedTaskId;
+    const targetLabel =
+      (dialogMode === "pr" ? prBaseBranchOverride.trim() : "") || deliveryView.targetBranch || "main";
+    const errDetail = submitError;
+    const prompt = [
+      `交付到 \`${targetLabel}\` 时遇到以下错误，请在当前任务 Worktree 中协助同步并解决：`,
+      "",
+      `> ${errDetail}`,
+      "",
+      `请将最新 \`${targetLabel}\` 合并到当前任务分支、妥善解决所有冲突或提交/推送前置问题，运行必要验证后向我汇报结果，以便重新交付。`,
+    ].join("\n");
+    try {
+      const res = await api.dispatchTurn(
+        originTaskId,
+        { text: prompt, mode: "auto", dispatch: "send" },
+        originProjectId,
+      );
+      closeDeliveryFormCancel();
+      invalidateProjectTasks(originProjectId, originTaskId);
+      showToast(
+        res.result.kind === "queued"
+          ? "冲突解决指令已加入待发队列"
+          : "已交给 Agent 在 Worktree 中同步并解决冲突",
+        "info",
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "派发冲突解决指令失败", "error");
+    }
+  };
+
   const handlePushDelivery = async () => {
     if (!selectedTaskId || !taskKey) return;
     if (inFlightTasksRef.current.has(taskKey)) return;
@@ -1246,6 +1279,7 @@ export function MangosteenWorkspace() {
         checksRunningDetail={checksRunningDetail}
         onSyncMain={() => void handleSyncMainFromDialog()}
         onRunChecks={() => void handleRunChecksFromDelivery()}
+        onAskAgentResolveConflict={() => void handleAskAgentResolveConflict()}
         onSwitchToPr={() => {
           setSubmitError(null);
           setDialogMode("pr");

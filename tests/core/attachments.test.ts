@@ -62,11 +62,17 @@ describe("附件核心模块", () => {
       { name: "说明.md", bytes: Buffer.from("# hello") },
       { name: "数据.JSON", bytes: Buffer.from("{}") },
       { name: "photo.jpg", bytes: Buffer.from([0xff, 0xd8, 0xff]) },
+      { name: "index.ts", bytes: Buffer.from("export const x = 1;\n") },
+      { name: "schema.sql", bytes: Buffer.from("SELECT 1;\n") },
+      { name: "config.yaml", bytes: Buffer.from("key: value\n") },
+      { name: "fix.diff", bytes: Buffer.from("--- a\n+++ b\n") },
     ]);
-    expect(metas).toHaveLength(4);
+    expect(metas).toHaveLength(8);
     expect(metas[0]!.mimeType).toBe("image/png");
     expect(metas[2]!.mimeType).toBe("application/json");
     expect(metas[3]!.mimeType).toBe("image/jpeg");
+    expect(metas[4]!.mimeType).toBe("text/plain");
+    expect(metas[7]!.mimeType).toBe("text/plain");
   });
 
   test("单文件 10MB、单条 8 个、合计 20MB 限额", () => {

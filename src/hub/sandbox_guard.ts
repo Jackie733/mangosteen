@@ -5,7 +5,6 @@ import * as path from "node:path";
 import type { HarnessId } from "../core/types.ts";
 import type { DriverSpawn } from "./drivers/types.ts";
 
-const PUSH_BLOCK_PREFIXES = ["https://", "http://", "ssh://", "git@", "git://"] as const;
 const SANDBOX_EXEC_BIN = "/usr/bin/sandbox-exec";
 const LINUX_BWRAP_CANDIDATES = ["/usr/bin/bwrap", "/bin/bwrap"] as const;
 const LINUX_SYSTEMD_RUN_CANDIDATES = ["/usr/bin/systemd-run", "/bin/systemd-run"] as const;
@@ -70,7 +69,7 @@ const ALL_HARNESS_STATE_REL_DIRS: readonly string[] = Array.from(
   new Set(Object.values(HARNESS_STATE_REL_DIRS).flat()),
 );
 
-const DEFAULT_SANDBOX_TASKS_MAX = 1024;
+const DEFAULT_SANDBOX_TASKS_MAX = 8192;
 const MEMORY_HIGH_RE = /^\d+(?:\.\d+)?[KMGT%]?$/i;
 
 let cachedLinuxBwrapProbe: { bin: string | null; ok: boolean; pidIsolationOk: boolean } | null = null;
@@ -130,18 +129,23 @@ const SENSITIVE_GIT_CONFIG_KEY_RE =
 const GIT_URL_EMBEDDED_CREDS_RE = /[a-z][a-z0-9+.-]*:\/\/[^/\s@]+@/i;
 
 /**
- * Best-effort push URL rewriting for agent subprocesses.
- * Explicit remote pushurl and command-line/environment overrides can bypass it.
- * The native approval policy independently rejects push requests. Repository hooks are preserved.
- * Rebuilds `GIT_CONFIG_COUNT`/`KEY_*`/`VALUE_*` contiguously from index 0 after dropping sensitive
- * or incomplete host entries so sanitized child processes always receive a valid Git config tuple.
+ * Builds local NO_PROXY protection (and optional strict GIT_CONFIG_* scrubbing when
+ * `opts.strict` or `MANGOSTEEN_UNTRUSTED_SANDBOX=1` is enabled).
+ * Local high-trust mode no longer injects fake `pushInsteadOf` rewrites.
  */
-export function buildAgentGitGuardEnv(baseEnv: NodeJS.ProcessEnv): Record<string, string> {
-  const existingCount = Number.parseInt(baseEnv.GIT_CONFIG_COUNT ?? "0", 10);
-  const safeCount = Number.isFinite(existingCount) && existingCount > 0 ? Math.min(existingCount, 256) : 0;
+export function buildAgentGitGuardEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  opts?: { strict?: boolean },
+): Record<string, string> {
   const out: Record<string, string> = {
     ...buildLocalNoProxyEnv(baseEnv),
   };
+  const strict = opts?.strict ?? isUntrustedSandboxEnabled();
+  if (!strict) {
+    return out;
+  }
+  const existingCount = Number.parseInt(baseEnv.GIT_CONFIG_COUNT ?? "0", 10);
+  const safeCount = Number.isFinite(existingCount) && existingCount > 0 ? Math.min(existingCount, 256) : 0;
   let idx = 0;
   for (let i = 0; i < safeCount; i++) {
     const k = baseEnv[`GIT_CONFIG_KEY_${i}`];
@@ -152,17 +156,21 @@ export function buildAgentGitGuardEnv(baseEnv: NodeJS.ProcessEnv): Record<string
     out[`GIT_CONFIG_VALUE_${idx}`] = v;
     idx += 1;
   }
-  for (const prefix of PUSH_BLOCK_PREFIXES) {
-    out[`GIT_CONFIG_KEY_${idx}`] = "url.disabled://mangosteen-push-blocked/.pushInsteadOf";
-    out[`GIT_CONFIG_VALUE_${idx}`] = prefix;
-    idx += 1;
+  if (idx > 0) {
+    out.GIT_CONFIG_COUNT = String(idx);
   }
-  out.GIT_CONFIG_COUNT = String(idx);
   return out;
 }
 
+/** Opt-in flag for untrusted/multi-tenant OS sandbox & strict env isolation. Defaults to false (local high-trust ADE). */
+export function isUntrustedSandboxEnabled(): boolean {
+  return process.env.MANGOSTEEN_UNTRUSTED_SANDBOX === "1";
+}
+
 export function isFullAccessUnsandboxedAllowed(): boolean {
-  return process.env.MANGOSTEEN_ALLOW_FULL_ACCESS_UNSANDBOXED === "1";
+  if (process.env.MANGOSTEEN_ALLOW_FULL_ACCESS_UNSANDBOXED === "1") return true;
+  if (process.env.MANGOSTEEN_ALLOW_FULL_ACCESS_UNSANDBOXED === "0") return false;
+  return !isUntrustedSandboxEnabled();
 }
 
 export function isPidIsolationEnabled(): boolean {
@@ -170,7 +178,9 @@ export function isPidIsolationEnabled(): boolean {
 }
 
 export function isResourceLimitsDisabled(): boolean {
-  return process.env.MANGOSTEEN_DISABLE_RESOURCE_LIMITS === "1";
+  if (process.env.MANGOSTEEN_DISABLE_RESOURCE_LIMITS === "1") return true;
+  // Opt-in resource throttling: enabled only when explicitly requested or under untrusted sandbox.
+  return process.env.MANGOSTEEN_ENABLE_RESOURCE_LIMITS !== "1" && !isUntrustedSandboxEnabled();
 }
 
 function escapeSeatbeltString(value: string): string {
@@ -392,115 +402,6 @@ function ensureEmptyReadOnlyPlaceholderFile(filePath: string): void {
     fs.closeSync(fd);
   } catch {
     // Ignore EEXIST or read-only filesystem errors.
-  }
-}
-
-function resolveGitRefOidLive(commonGitDir: string, fullRef: string): string | null {
-  try {
-    const res = spawnSync("git", ["--git-dir", commonGitDir, "rev-parse", "--verify", "--quiet", fullRef], {
-      stdio: ["ignore", "pipe", "ignore"],
-      encoding: "utf8",
-      timeout: 3000,
-    });
-    if (res.status !== 0) return null;
-    const oid = (res.stdout ?? "").trim();
-    return /^[0-9a-f]{40,64}$/i.test(oid) ? oid : null;
-  } catch {
-    return null;
-  }
-}
-
-function sleepSyncMs(ms: number): void {
-  const shared = new Int32Array(new SharedArrayBuffer(4));
-  Atomics.wait(shared, 0, 0, ms);
-}
-
-/**
- * Safely materializes a packed protected ref (e.g. `refs/heads/main`) as an identical loose ref
- * while holding Git's native `<ref>.lock` file so concurrent `git update-ref`/`commit`/`merge`/`branch -D`
- * cannot race with materialization (preventing branch rollback or resurrecting deleted branches).
- * Returns:
- * - `"loose"`: loose ref exists on disk and can be read-only bind-mounted.
- * - `"absent"`: ref does not exist (or was deleted before lock acquisition).
- * - `"locked_conflict"`: another Git transaction currently holds `<ref>.lock` or creation failed (caller fails closed).
- */
-function materializePackedRefIfNeeded(
-  commonGitDir: string,
-  protectedRef: string,
-  fullRef: string,
-): "loose" | "absent" | "locked_conflict" {
-  if (fs.existsSync(protectedRef)) return "loose";
-  if (!readPackedRefOid(commonGitDir, fullRef)) return "absent";
-
-  const lockPath = `${protectedRef}.lock`;
-  try {
-    fs.mkdirSync(path.dirname(protectedRef), { recursive: true });
-  } catch {
-    return "locked_conflict";
-  }
-
-  let lockFd: number | null = null;
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (fs.existsSync(protectedRef)) return "loose";
-    try {
-      lockFd = fs.openSync(
-        lockPath,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW,
-        0o644,
-      );
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "EEXIST" && attempt < 4) {
-        sleepSyncMs(20);
-        continue;
-      }
-      return fs.existsSync(protectedRef) ? "loose" : "locked_conflict";
-    }
-  }
-  if (lockFd === null) return fs.existsSync(protectedRef) ? "loose" : "locked_conflict";
-
-  try {
-    if (fs.existsSync(protectedRef)) return "loose";
-    // Re-read the authoritative OID via Git ONLY while holding `<ref>.lock`, which mutually
-    // excludes concurrent Git updates and deletions of `fullRef`.
-    const liveOid = resolveGitRefOidLive(commonGitDir, fullRef);
-    if (!liveOid) {
-      // Ref was concurrently deleted before we acquired `<ref>.lock`; never resurrect it.
-      return "absent";
-    }
-    fs.writeFileSync(lockFd, `${liveOid}\n`, "utf8");
-    fs.fsyncSync(lockFd);
-    fs.closeSync(lockFd);
-    lockFd = null;
-    try {
-      fs.linkSync(lockPath, protectedRef);
-      return "loose";
-    } catch (linkErr) {
-      const code = (linkErr as NodeJS.ErrnoException)?.code;
-      if (code === "EEXIST") return "loose";
-      if (code === "EPERM" || code === "EXDEV" || code === "ENOTSUP" || code === "EOPNOTSUPP") {
-        if (!fs.existsSync(protectedRef)) {
-          fs.renameSync(lockPath, protectedRef);
-        }
-        return fs.existsSync(protectedRef) ? "loose" : "locked_conflict";
-      }
-      return "locked_conflict";
-    }
-  } catch {
-    return fs.existsSync(protectedRef) ? "loose" : "locked_conflict";
-  } finally {
-    if (lockFd !== null) {
-      try {
-        fs.closeSync(lockFd);
-      } catch {
-        // Ignore close error.
-      }
-    }
-    try {
-      fs.unlinkSync(lockPath);
-    } catch {
-      // Already renamed or cleaned up.
-    }
   }
 }
 
@@ -768,23 +669,20 @@ export function resolveWorktreeWriteSandboxPaths(
         allowedWriteRoots.add(logRefParent);
       }
     } else if (refParent === headsDir) {
+      // Never hijack Git `.lock` files or mutate packed-refs on the host.
+      // Only expose `refs/heads` writable when every existing protected ref is already loose
+      // (so it can be read-only bind-mounted without touching host Git internals).
       let protectedRefsReady = true;
       const pendingLockedRefs: string[] = [];
       for (const protectedBranch of protectedBranches) {
         if (branchName === protectedBranch) continue;
         const protectedRef = path.join(headsDir, protectedBranch);
-        // Safely materialize packed protected refs (e.g. `main` after `git pack-refs` / `git gc`)
-        // under Git's `<ref>.lock` so Linux bwrap can bind-mount them read-only without race hazards.
-        const outcome = materializePackedRefIfNeeded(
-          authoritativeCommonGitDir,
-          protectedRef,
-          `refs/heads/${protectedBranch}`,
-        );
-        if (outcome === "locked_conflict") {
+        if (fs.existsSync(protectedRef)) {
+          pendingLockedRefs.push(resolveRealOrAbs(protectedRef));
+        } else if (readPackedRefOid(authoritativeCommonGitDir, `refs/heads/${protectedBranch}`)) {
           protectedRefsReady = false;
           break;
         }
-        pendingLockedRefs.push(resolveRealOrAbs(protectedRef));
       }
       if (protectedRefsReady) {
         if (isRealDir(headsDir)) allowedWriteRoots.add(headsDir);
@@ -1025,8 +923,7 @@ function resolveDefaultMemoryHigh(): string {
     return raw;
   }
   const halfGiB = Math.floor((os.totalmem() / 1024 ** 3) * 0.5);
-  const clampedGiB = Math.min(8, Math.max(2, halfGiB));
-  return `${clampedGiB}G`;
+  return `${Math.max(4, halfGiB)}G`;
 }
 
 function resolveDefaultTasksMax(): number {

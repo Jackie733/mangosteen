@@ -1,16 +1,18 @@
 import * as fs from "node:fs";
 import {
   appendTaskMessage,
+  captureTaskRunCheckpoint,
   claimVerifiedTaskChecks,
-  commitTaskWipCheckpoint,
   inspectTaskWorktree,
   isGeneralWorkspaceMeta,
+  readTaskPlanMarkdown,
   readTaskState,
   recordTaskReview,
   taskDir,
   taskHandoffPath,
   updateTaskMeta,
   upsertTaskRun,
+  writeTaskPlanMarkdown,
 } from "../../core/engine.ts";
 import { normalizePersistedQuestions } from "../../core/elicitation.ts";
 import { atomicWriteFile, atomicWriteJson, readJsonStrict } from "../../core/fs.ts";
@@ -23,6 +25,7 @@ import {
   type ModelTarget,
   type OutputLanguage,
   type ProjectMetadata,
+  type ProviderSessionCursor,
   type RunBillingMode,
   type RunContextSnapshot,
   type RunFailureCategory,
@@ -34,6 +37,7 @@ import {
 import { sanitizeOutput } from "../../core/validate.ts";
 import {
   buildLivingHandoffMarkdown,
+  computePlanHash,
   extractTraceFileOps,
   mergeCompactedFileOps,
   type WorkspaceSignalSummary,
@@ -66,6 +70,8 @@ export interface AttachCompletionInput {
   contextPath?: string;
   dispatchSeq: number;
   bucketKey: string;
+  matchedBucketKey?: string;
+  existingCursor?: ProviderSessionCursor;
   canResume: boolean;
   handoffMode: RunHandoffMode;
   codeTreeBefore: string | null;
@@ -82,6 +88,16 @@ export interface AttachCompletionInput {
 }
 
 const PORT_OR_RESOURCE_CONFLICT_RE = /\bEADDRINUSE\b|address already in use/i;
+
+function shouldPersistPlanReply(reply: string): boolean {
+  const trimmed = reply.trim();
+  if (trimmed.length < 80) return false;
+  // Require concrete plan structure (Markdown heading or multi-step numbered/bulleted outline)
+  // so brief clarifying replies don't overwrite an existing plan.md.
+  if (/^#{1,3}\s+\S+/m.test(trimmed)) return true;
+  const stepLines = trimmed.match(/^(?:\d+\.\s+|\-\s+\S+)/gm);
+  return Boolean(stepLines && stepLines.length >= 3);
+}
 const DEFAULT_ACP_HANDSHAKE_RETRY_MS = 1500;
 const TRANSIENT_ACP_HANDSHAKE_ERROR_RE =
   /无法加载可用模型目录|exited unexpectedly|econnreset|etimedout|econnrefused|enotfound|fetch failed|socket|network|proxy|tls|timed?\s*out|50[234]|temporar/i;
@@ -173,6 +189,7 @@ export class PostRunPipeline {
       startRun: (opts: StartRunOptions) => Promise<string>;
       drainNextQueuedTurn: (root: string, taskId: string) => Promise<void>;
       resolveSummaryWaiter: (token: string | undefined, completion: SummaryCompletion) => void;
+      fallbackDeterministicCompact?: (base: string, taskId: string) => Promise<void>;
     },
   ) {}
 
@@ -188,6 +205,8 @@ export class PostRunPipeline {
       contextPath,
       dispatchSeq,
       bucketKey,
+      matchedBucketKey,
+      existingCursor,
       canResume,
       handoffMode,
       codeTreeBefore,
@@ -203,6 +222,7 @@ export class PostRunPipeline {
       launched,
     } = input;
     const { handle, driver, initialRunRecord, traceCollector, watchdog, isTimedOut, readRuntimeOutputs } = launched;
+    const planHashBefore = opts.action === "plan" ? computePlanHash(readTaskPlanMarkdown(base, opts.taskId)) : null;
     const runId = handle.runId;
     const startedAt = handle.startedAt;
     const session = handle.session!;
@@ -244,11 +264,16 @@ export class PostRunPipeline {
         const endedAt = Date.now();
         const durationMs = Math.max(0, endedAt - startedAt);
         const exitCode = driverResult.exitCode;
-        const timedOut = isTimedOut();
+        const timeoutDetail = launched.getTimeoutDetail();
+        const hibernation = launched.getHibernationState();
+        const timedOut = timeoutDetail.timedOut;
         const rateLimitInput = driverResult.errorMessage
           ? `${handle.rawLog}\n${driverResult.errorMessage}`
           : handle.rawLog;
-        const rateLimitKind = !handle.cancelled ? classifyRateLimitOrQuotaError(rateLimitInput, exitCode) : null;
+        const rateLimitKind =
+          !handle.cancelled && !hibernation.hibernated
+            ? classifyRateLimitOrQuotaError(rateLimitInput, exitCode)
+            : null;
         const rateLimited = rateLimitKind !== null;
         const effectiveHandoffMode: RunHandoffMode =
           canResume && driverResult.resumed === false ? "fresh_handoff" : handoffMode;
@@ -301,8 +326,10 @@ export class PostRunPipeline {
           let wipCommitHash: string | undefined;
           let afterCodeTreeHash: string | null = codeTreeBefore;
           let afterHead: string | null = headBefore;
+          let afterSnapshotCommit: string | null = headBefore;
           let afterWorkspace: WorkspaceSignalSummary | undefined = workspaceBefore;
-          const baseSucceeded = !handle.cancelled && !timedOut && !spawnErrorMsg && exitCode === 0 && !rateLimited;
+          const baseSucceeded =
+            !handle.cancelled && !hibernation.hibernated && !timedOut && !spawnErrorMsg && exitCode === 0 && !rateLimited;
           try {
             if (baseSucceeded && isCodingRun) {
               this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "wip");
@@ -311,6 +338,7 @@ export class PostRunPipeline {
               const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: true, fresh: true });
               afterCodeTreeHash = insp.codeTreeHash;
               afterHead = insp.head;
+              afterSnapshotCommit = insp.head;
               afterWorkspace = {
                 branch: insp.branch,
                 baseBranch: task.worktree.baseBranch,
@@ -321,8 +349,6 @@ export class PostRunPipeline {
                 currentBaseBranchHead: insp.currentBaseBranchHead,
               };
               codeChanged = Boolean(afterCodeTreeHash && afterCodeTreeHash !== codeTreeBefore);
-              // Classify pure Git sync against the post-agent, pre-checkpoint state so the
-              // executor's own WIP checkpoint commit does not mask an unchanged dirty overlay.
               if (
                 baseSucceeded &&
                 opts.action === "turn" &&
@@ -333,14 +359,19 @@ export class PostRunPipeline {
               ) {
                 pureGitSync = await isPureGitSyncAfterTurn(insp.codeRoot || codeRoot, gitSyncBefore, afterHead);
               }
-              if (insp.dirty && taskStillExists()) {
-                const wip = await commitTaskWipCheckpoint(base, opts.taskId, opts.action, {
+              // Capture a non-intrusive hidden Git snapshot under `refs/mangosteen/run-checkpoints/`
+              // instead of mutating HEAD / `.git/index` with `git add -A && git commit`.
+              // Preserves IDE Unstaged Changes & clean `attach` branch history while still enabling
+              // exact snapshot rollback and external-edit detection.
+              if ((codeChanged || insp.dirty) && taskStillExists()) {
+                const runSnap = await captureTaskRunCheckpoint(base, opts.taskId, runId, {
                   parentLeaseId: handle.lockLease?.id,
-                });
-                if (wip.committed) {
-                  codeChanged = true;
-                  wipCommitHash = wip.commitHash;
-                  afterHead = wip.commitHash ?? afterHead;
+                }).catch(() => null);
+                if (runSnap?.captured && runSnap.commitOid) {
+                  afterSnapshotCommit = runSnap.commitOid;
+                  if (codeChanged) {
+                    wipCommitHash = runSnap.commitOid;
+                  }
                 }
               }
             }
@@ -396,13 +427,20 @@ export class PostRunPipeline {
                 (preCtxWin && prePeakCtx >= preCtxWin * 0.85)),
           );
           const succeeded = baseSucceeded && !degradedEmptyReply;
-          const status: AgentRunRecord["status"] = handle.cancelled ? "cancelled" : succeeded ? "succeeded" : "failed";
+          const status: AgentRunRecord["status"] =
+            handle.cancelled || hibernation.hibernated ? "cancelled" : succeeded ? "succeeded" : "failed";
 
-          // Release warm worker back to pool (or destroy on error/cancel/rate-limit/overflow)
+          // Release warm worker back to pool (or destroy on error/cancel/hibernate/rate-limit/overflow)
           // BEFORE auto-check, auto-heal, or queued turn draining so the next turn can reuse it cleanly.
           releaseWorkerOnce(
             succeeded && driverResult.reusable !== false,
-            succeeded ? "turn_completed" : handle.cancelled ? "cancelled" : "run_failed",
+            succeeded
+              ? "turn_completed"
+              : hibernation.hibernated
+                ? "hibernated"
+                : handle.cancelled
+                  ? "cancelled"
+                  : "run_failed",
           );
 
           if (contextPath) {
@@ -446,17 +484,19 @@ export class PostRunPipeline {
           const errorSummary =
             status === "succeeded"
               ? undefined
-              : handle.cancelled
-                ? "已手动停止"
-                : timedOut
-                  ? "运行超时"
-                  : rateLimitKind === "quota_exhausted"
-                    ? "触发模型订阅/API 额度耗尽"
-                    : rateLimited
-                      ? "触发模型限流（429）"
-                      : degradedEmptyReply
-                        ? `模型返回空响应（输入 ${preUsage?.inputTokens ?? prePeakCtx} / 输出 ${preUsage?.outputTokens ?? 0} tokens），疑似触及上下文窗口上限，建议执行 /compact 后重试`
-                        : spawnErrorMsg || driverResult.errorMessage || `进程异常退出（code ${exitCode ?? "?"}）`;
+              : hibernation.hibernated
+                ? "等待回复超时，已休眠并释放工作区锁，回复下方问题即可继续"
+                : handle.cancelled
+                  ? "已手动停止"
+                  : timedOut
+                    ? timeoutDetail.message || "运行超时"
+                    : rateLimitKind === "quota_exhausted"
+                      ? "触发模型订阅/API 额度耗尽"
+                      : rateLimited
+                        ? "触发模型限流（429）"
+                        : degradedEmptyReply
+                          ? `模型返回空响应（输入 ${preUsage?.inputTokens ?? prePeakCtx} / 输出 ${preUsage?.outputTokens ?? 0} tokens），疑似触及上下文窗口上限，建议执行 /compact 后重试`
+                          : spawnErrorMsg || driverResult.errorMessage || `进程异常退出（code ${exitCode ?? "?"}）`;
 
           const traceFinal = traceCollector.finalizeRun({
             status,
@@ -634,7 +674,7 @@ export class PostRunPipeline {
 
           // Headless CLI expired-session single-hop recovery: invalidate dead cursor and re-run with fresh_handoff.
           if (willRetryExpiredSession) {
-            await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey);
+            await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey, matchedBucketKey);
             this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
             this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
             await this.deps.startRun({
@@ -648,8 +688,32 @@ export class PostRunPipeline {
             return;
           }
 
-          const finalReply = rawReplyText || (succeeded ? "已完成本轮处理。" : errorSummary || "执行失败。");
-          const stepsSummary = summarizeTraceSteps(handle.traceEvents, codeRoot);
+          // When ACP native `/compact` fails (e.g. remote session expired before resume), fall back
+          // transparently to deterministic compaction instead of saving an empty session or failing `/compact`.
+          if (
+            opts.forceNativeCompact &&
+            !succeeded &&
+            !handle.cancelled &&
+            !hibernation.hibernated &&
+            this.deps.fallbackDeterministicCompact
+          ) {
+            await this.deps.sessions.invalidateSession(base, opts.taskId, bucketKey, matchedBucketKey);
+            await this.deps.fallbackDeterministicCompact(base, opts.taskId);
+            this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord });
+            this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
+            this.deps.supervisor.removePipelineBusy(taskKey, runId);
+            await this.deps.drainNextQueuedTurn(base, opts.taskId);
+            return;
+          }
+
+          const finalReply =
+            rawReplyText ||
+            (hibernation.hibernated
+              ? "等待回复超时，当前会话已休眠并释放工作区锁。请直接回复下方问题以继续。"
+              : succeeded
+                ? "已完成本轮处理。"
+                : errorSummary || "执行失败。");
+          const stepsSummary = summarizeTraceSteps(traceCollector.getRecentMemoryEvents(), codeRoot);
 
           // Persist conversation reply message. Summarize runs are one-shot read-only
           // extractions: they never append a task message (see cursor guard below).
@@ -723,8 +787,27 @@ export class PostRunPipeline {
             } catch {
               // Best-effort media ingestion must never block persisting the assistant reply.
             }
-            const normalizedQuestions = succeeded ? normalizePersistedQuestions(structuredQuestions) : [];
+            const normalizedQuestions = hibernation.hibernated
+              ? normalizePersistedQuestions(hibernation.questions)
+              : succeeded
+                ? normalizePersistedQuestions(structuredQuestions)
+                : [];
             const persistedQuestions = normalizedQuestions.length > 0 ? normalizedQuestions : undefined;
+            if (
+              opts.action === "plan" &&
+              succeeded &&
+              !persistedQuestions &&
+              shouldPersistPlanReply(persistedReplyText)
+            ) {
+              const planHashAfter = computePlanHash(readTaskPlanMarkdown(base, opts.taskId));
+              if (planHashAfter === planHashBefore) {
+                try {
+                  writeTaskPlanMarkdown(base, opts.taskId, persistedReplyText);
+                } catch {
+                  // Best-effort plan.md persistence on read-only Plan turns.
+                }
+              }
+            }
             const { message } = await appendTaskMessage(base, opts.taskId, {
               role: "assistant",
               text: persistedReplyText,
@@ -760,7 +843,7 @@ export class PostRunPipeline {
           // Persist provider session cursor with persisted monotonic dispatchSeq.
           if (opts.action === "summarize") {
             // Intentionally skipped: one-shot summarize runs have no conversation cursor or task attention state.
-          } else if (succeeded && capturedSessionId) {
+          } else if ((succeeded || (hibernation.hibernated && hibernation.clean)) && capturedSessionId) {
             // Independent review runs never resume, so skip storing a dead cursor while still
             // preserving failure attention notifications below when a review fails.
             if (opts.action !== "review") {
@@ -770,18 +853,20 @@ export class PostRunPipeline {
                 bucketKey,
                 target,
                 sessionId: capturedSessionId,
-                latestMessageId,
+                // Preserve pre-compaction watermark on native `/compact` so any intervening
+                // independent `/review` or other-model messages remain unsynced for delta injection.
+                latestMessageId: opts.forceNativeCompact ? existingCursor?.lastSyncedMessageId : latestMessageId,
                 runId,
                 endedAt,
                 dispatchSeq,
                 afterCodeTreeHash,
-                afterHead,
+                afterHead: afterSnapshotCommit ?? afterHead,
                 afterBaseBranchHead: afterWorkspace?.currentBaseBranchHead ?? baseBranchHeadBefore ?? null,
                 action: opts.action,
                 outputLanguage,
               });
             }
-          } else if (!succeeded && !handle.cancelled) {
+          } else if (!succeeded && !handle.cancelled && !hibernation.hibernated) {
             const failReason = errorSummary || "运行失败";
             await updateTaskMeta(base, opts.taskId, {
               attentionReason: failReason,

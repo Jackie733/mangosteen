@@ -1,17 +1,19 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { execGit } from "../core/git/commands.ts";
+import { EXCLUDE_PATHSPECS, execGit } from "../core/git/commands.ts";
+import { captureWorkingTreeTreeOid } from "../core/git/snapshot.ts";
 import { readTaskPlanMarkdown, taskChecksDir, taskHandoffPath, taskPlanPath, taskRunsDir } from "../core/task_store.ts";
 import type { TaskWorktreeInspection } from "../core/task_worktree.ts";
-import type {
-  AgentRunRecord,
-  ProviderSessionCursor,
-  RunTraceEvent,
-  TaskCompactedFileSet,
-  TaskDiffStats,
-  TaskMessage,
-  TaskState,
+import {
+  LIVING_HANDOFF_MAX_BYTES,
+  type AgentRunRecord,
+  type ProviderSessionCursor,
+  type RunTraceEvent,
+  type TaskCompactedFileSet,
+  type TaskDiffStats,
+  type TaskMessage,
+  type TaskState,
 } from "../core/types.ts";
 import { clipHeadTailUtf8 } from "../core/validate.ts";
 import type { RecentCommandOutcome } from "./trace_collector.ts";
@@ -21,7 +23,7 @@ export const PLAN_INLINE_MAX_LINES = 120;
 export const PLAN_INLINE_MAX_CHARS = 4_000;
 export const PLAN_OUTLINE_MAX_CHARS = 600;
 
-export const LIVING_HANDOFF_MAX_BYTES = 48 * 1024;
+export { LIVING_HANDOFF_MAX_BYTES };
 export const LIVING_HANDOFF_DIGEST_BUDGET_CHARS = 24_000;
 export const HOT_BRIEF_RECENT_MESSAGES = 4;
 export const HOT_BRIEF_RECENT_BUDGET_CHARS = 16_000;
@@ -501,10 +503,18 @@ export async function detectExternalCodeChanges(
     if (validCommit.code !== 0) {
       return { changed: true, files: fallbackFiles };
     }
-    const [diffRes, untrackedRes] = await Promise.all([
-      execGit(codeRoot, ["diff", "--name-status", cursor.lastSyncedHead, "--"]),
-      execGit(codeRoot, ["ls-files", "--others", "--exclude-standard"]),
-    ]);
+    // Compare last synced snapshot commit against current ephemeral working-tree snapshot so
+    // a single manual edit in a dirty worktree reports ONLY that file rather than every file
+    // modified in prior turns.
+    const currentSnapshot = await captureWorkingTreeTreeOid(codeRoot, "HEAD").catch(() => null);
+    const useSnapshotDiff = Boolean(currentSnapshot && /^[0-9a-f]{7,64}$/i.test(currentSnapshot));
+    const excludes = [...EXCLUDE_PATHSPECS, ":(exclude)node_modules"];
+    const diffRes = useSnapshotDiff
+      ? await execGit(codeRoot, ["diff", "--name-status", cursor.lastSyncedHead, currentSnapshot!, "--", ".", ...excludes])
+      : await execGit(codeRoot, ["diff", "--name-status", cursor.lastSyncedHead, "--", ".", ...excludes]);
+    const untrackedRes = useSnapshotDiff
+      ? null
+      : await execGit(codeRoot, ["ls-files", "--others", "--exclude-standard"]);
     const items: string[] = [];
     const seen = new Set<string>();
     if (diffRes.code === 0) {
@@ -520,7 +530,7 @@ export async function detectExternalCodeChanges(
         if (items.length >= MAX_MODIFIED_FILES_LISTED) break;
       }
     }
-    if (untrackedRes.code === 0 && items.length < MAX_MODIFIED_FILES_LISTED) {
+    if (untrackedRes && untrackedRes.code === 0 && items.length < MAX_MODIFIED_FILES_LISTED) {
       for (const rawLine of untrackedRes.stdout.toString("utf8").split(/\r?\n/)) {
         const filePath = rawLine.trim();
         if (!filePath || seen.has(filePath)) continue;
@@ -533,6 +543,32 @@ export async function detectExternalCodeChanges(
   } catch {
     return { changed: true, files: fallbackFiles };
   }
+}
+
+export function buildPromotionBrief(input: {
+  projectRoot: string;
+  task: TaskState;
+}): string {
+  const { task } = input;
+  const nonCompact = task.messages.filter((m) => m.slashCommand !== "compact");
+  const { filtered } = foldNoisyInfraFailuresForDigest(nonCompact, task.runs);
+  const sections: string[] = [];
+  if (task.compactedSummary?.trim()) {
+    sections.push(`#### Prior Summary\n${clipHeadTailUtf8(task.compactedSummary.trim(), 2400, 600).text}`);
+  }
+  const orig = filtered.find(isOriginalUserRequest);
+  if (orig) {
+    sections.push(`#### Original Discussion Topic\n${clipHeadTailUtf8(orig.text.trim(), 1200, 400).text}`);
+  }
+  const recent = (orig ? filtered.filter((m) => m.id !== orig.id) : filtered).slice(-8);
+  if (recent.length > 0) {
+    const digested = digestMessagesFairlyWithMetrics(recent, 4800, { recencyPriority: true });
+    if (digested.text.trim()) {
+      sections.push(`#### Key Discussion Highlights\n${digested.text}`);
+    }
+  }
+  const combined = sections.join("\n\n").trim();
+  return clipHeadTailUtf8(combined || "（前期讨论已归档至 handoff.md）", 5200, 800).text;
 }
 
 export interface CompactBuildResult {
@@ -762,7 +798,7 @@ export function formatWorkspaceStatusSection(
 }
 
 /**
- * Deterministically builds the living `.mangosteen/tasks/<id>/handoff.md` archive (<= 16KB),
+ * Deterministically builds the living `.mangosteen/tasks/<id>/handoff.md` archive (<= 48KB),
  * readable on demand by any newly launched agent session.
  */
 export function buildLivingHandoffMarkdown(input: {
@@ -936,7 +972,7 @@ export function buildHotBriefEntries(input: {
     if (task.compactedSummary?.trim()) {
       const rawCompact = task.compactedSummary.trim();
       rawQuasiBytes += Buffer.byteLength(rawCompact, "utf8");
-      const clipped = clipHeadTailUtf8(rawCompact, 900, 300);
+      const clipped = clipHeadTailUtf8(rawCompact, 4800, 1200);
       if (clipped.truncated) quasiTruncated = true;
       quasiParts.push(`#### Compacted Context\n${clipped.text}`);
     }
