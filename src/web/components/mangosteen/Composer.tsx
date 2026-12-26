@@ -1106,7 +1106,7 @@ export function Composer({
                           ? "输入消息…"
                           : "描述需求…"
             }
-            className="text-base leading-6"
+            className="text-(length:--fs-reading) leading-[1.6]"
             onPaste={(e) => {
               const files = Array.from(e.clipboardData?.files ?? []);
               if (files.length > 0) {

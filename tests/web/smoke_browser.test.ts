@@ -20,7 +20,16 @@ describe("Mangosteen v7 Browser Smoke", () => {
     const wt = await createTaskWorktree(repoRoot, task.id);
     fs.writeFileSync(path.join(wt.path!, "hello.ts"), "export const greeting = 'smoke-v7';\n", "utf8");
     await appendTaskMessage(repoRoot, task.id, { role: "user", text: "验证前端打包与三栏渲染" });
-    await appendTaskMessage(repoRoot, task.id, { role: "assistant", text: "Smoke 响应内容已就绪。" });
+    const longPath = `src/${"module".repeat(32)}.ts`;
+    await appendTaskMessage(repoRoot, task.id, {
+      role: "assistant",
+      text: [
+        "Smoke 响应内容已就绪。",
+        "#### 验证结果",
+        `检查Agent输出的路径 \`${longPath}\``,
+        "```ts\nconst ready = true;\n```",
+      ].join("\n\n"),
+    });
 
     const executor = new HubExecutor({ initialHarnesses: [] });
     const server = await startMangosteenServer({
@@ -64,6 +73,19 @@ describe("Mangosteen v7 Browser Smoke", () => {
         { timeout: 10_000 },
       );
 
+      // Prose has its own measure. Code can use the rest of the conversation pane.
+      const layout = await page.$eval('[data-testid="message-feed"] .console-msg-rich', (root) => {
+        const [intro, heading, paragraph, code] = Array.from(root.children, (el) => el.getBoundingClientRect());
+        return {
+          before: heading.top - intro.bottom,
+          after: paragraph.top - heading.bottom,
+          proseWidth: paragraph.width,
+          codeWidth: code.width,
+        };
+      });
+      expect(layout.before).toBeGreaterThan(layout.after);
+      expect(layout.proseWidth).toBeLessThan(layout.codeWidth);
+
       // Expand right panel and confirm Diff view renders worktree change.
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForFunction(
@@ -78,6 +100,9 @@ describe("Mangosteen v7 Browser Smoke", () => {
         { timeout: 10_000 },
       );
 
+      const pathElement = '[data-testid="message-feed"] p > code';
+      expect(await page.$eval(pathElement, (el) => el.textContent)).toBe(longPath);
+      expect(await page.$eval(pathElement, (el) => el.parentElement!.scrollWidth <= el.parentElement!.clientWidth)).toBe(true);
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {

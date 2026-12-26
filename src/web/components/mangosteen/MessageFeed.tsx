@@ -276,7 +276,7 @@ function UserMessageContent({ text, pasteBlocks }: { text: string; pasteBlocks?:
     [text, pasteBlocks],
   );
   if (!pasteBlocks || pasteBlocks.length === 0) {
-    return <div className="whitespace-pre-wrap break-words">{text}</div>;
+    return <div className="console-msg-reading whitespace-pre-wrap wrap-anywhere">{text}</div>;
   }
   return (
     <div className="flex flex-col gap-1">
@@ -284,7 +284,7 @@ function UserMessageContent({ text, pasteBlocks }: { text: string; pasteBlocks?:
         seg.type === "paste" ? (
           <FoldedPasteChip key={`${seg.block.start}-${seg.block.end}`} block={seg.block} text={seg.text} />
         ) : (
-          <div key={`txt-${idx}`} className="whitespace-pre-wrap break-words">
+          <div key={`txt-${idx}`} className="console-msg-reading whitespace-pre-wrap wrap-anywhere">
             {seg.text}
           </div>
         ),
@@ -621,6 +621,7 @@ function AssistantMessageItem({
                     className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                   >
                     <MarkdownContent
+                      reading
                       content={block.text}
                       streaming={false}
                       scopeKey={markdownScopeKey}
@@ -638,6 +639,7 @@ function AssistantMessageItem({
                   className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                 >
                   <MarkdownContent
+                    reading
                     content={proseText}
                     streaming={false}
                     scopeKey={markdownScopeKey}
@@ -717,6 +719,7 @@ function AssistantMessageItem({
                   className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                 >
                   <MarkdownContent
+                    reading
                     content={block.text}
                     streaming={false}
                     scopeKey={markdownScopeKey}
@@ -836,7 +839,12 @@ function AssistantMessageItem({
           )}
 
           {contentText ? (
-            <MarkdownContent content={contentText} streaming={streaming} scopeKey={markdownScopeKey} />
+            <MarkdownContent
+              reading
+              content={contentText}
+              streaming={streaming}
+              scopeKey={markdownScopeKey}
+            />
           ) : null}
 
           {inlineScratchHtmlFiles.length > 0 && (
@@ -1092,7 +1100,7 @@ function UserMessageBubbleBody({
       {hasBubbleContent && (
         <div
           className={cn(
-            "rounded-2xl border border-border bg-surface px-4 py-3 text-base leading-6 text-foreground",
+            "rounded-2xl border border-border bg-surface px-4 py-3 text-foreground",
             highlighted && "turn-jump-target",
           )}
         >
