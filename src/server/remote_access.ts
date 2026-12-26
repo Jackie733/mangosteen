@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { ServerWebSocket } from "bun";
 import { verifyScryptSecret } from "../core/scrypt.ts";
+import { readRemoteSnapshot, remoteEvent, remoteProjects, type RemoteDependencies } from "./remote_reader.ts";
 import { parseCookieValue } from "./auth.ts";
 import { readRemoteConfig, type RemoteConfig } from "./remote_config.ts";
 
@@ -26,7 +27,7 @@ function reply(status: number, body: unknown = {}, token?: string) {
 }
 
 // A separate server, never the LAN router. Its sockets never join the desktop broadcast set.
-export function listenRemote(config: RemoteConfig, now = Date.now) {
+export function listenRemote(config: RemoteConfig, now = Date.now, deps?: RemoteDependencies) {
   const sessions = new Map<string, { created: number; used: number }>();
   const sockets = new Set<Socket>();
   let failures = 0;
@@ -62,7 +63,19 @@ export function listenRemote(config: RemoteConfig, now = Date.now) {
     return true;
   }
 
+  function checkProjects() {
+    if (!deps) return true;
+    try {
+      remoteProjects(config);
+      return true;
+    } catch {
+      for (const key of sessions.keys()) revoke(key);
+      return false;
+    }
+  }
+
   const server = Bun.serve<Client>({
+    development: false,
     hostname: config.bind,
     port: config.port,
     maxRequestBodySize: 4096,
@@ -78,6 +91,7 @@ export function listenRemote(config: RemoteConfig, now = Date.now) {
           req.headers.has("authorization")) return reply(403);
 
       const key = digest(parseCookieValue(req.headers.get("cookie"), COOKIE) ?? "");
+      if (!checkProjects()) return reply(403);
       if (upgrade) {
         if (req.method !== "GET" || url.pathname !== "/ws" || url.search) return reply(403);
         if (!valid(key)) return reply(401);
@@ -85,6 +99,10 @@ export function listenRemote(config: RemoteConfig, now = Date.now) {
         const data = { key, deadline: now() + 300_000 - Math.floor(Math.random() * 15_000) };
         if (srv.upgrade(req, { data })) return;
         return reply(400);
+      }
+      if (req.method === "GET" && deps?.webAssets.hasRemoteAsset(url.pathname)) {
+        // The gated login shell and its known build artifacts only, never SPA fallback for arbitrary URLs.
+        return deps.webAssets.fetch(req, url);
       }
       if (req.method === "GET" && url.pathname === "/api/auth/status") {
         return reply(200, { required: true, authenticated: valid(key), remote: true, mode: config.mode });
@@ -116,7 +134,11 @@ export function listenRemote(config: RemoteConfig, now = Date.now) {
         return reply(200, { authenticated: false }, "");
       }
       if (!valid(key)) return reply(401);
-      return reply(403);
+      if (!deps || req.method !== "GET" || req.headers.has("x-mangosteen-project")) return reply(403);
+      const snapshot = await readRemoteSnapshot(config, deps, url).catch(() => null);
+      if (!snapshot || stopped || !valid(key) || !checkProjects()) return reply(403);
+      sessions.get(key)!.used = now();
+      return reply(200, snapshot);
     },
     websocket: {
       maxPayloadLength: 1024,
@@ -130,7 +152,28 @@ export function listenRemote(config: RemoteConfig, now = Date.now) {
   });
 
   return {
+    notify(event: Record<string, unknown>) {
+      if (!sockets.size || !deps) return;
+      let payload;
+      try {
+        payload = remoteEvent(config, event);
+      } catch {
+        for (const key of sessions.keys()) revoke(key);
+        return;
+      }
+      if (!payload) return;
+      const message = JSON.stringify(payload);
+      for (const ws of sockets) {
+        if (!accept(ws)) continue;
+        try {
+          if (ws.send(message) < 1) ws.close(1013, "Resync");
+        } catch {
+          sockets.delete(ws);
+        }
+      }
+    },
     sweep() {
+      if (sessions.size && !checkProjects()) return;
       for (const key of sessions.keys()) valid(key);
       for (const ws of sockets) accept(ws);
     },
@@ -146,7 +189,7 @@ export function listenRemote(config: RemoteConfig, now = Date.now) {
 
 // Close the previous generation before attempting a new bind. A missing tunnel must
 // never change the primary listener, fall back to a wildcard, or take down the Hub.
-export function watchRemoteAccess(dir: string, primaryPort: number) {
+export function watchRemoteAccess(dir: string, primaryPort: number, deps?: RemoteDependencies) {
   let current: ReturnType<typeof listenRemote> | undefined;
   let signature = "";
   let warned = false;
@@ -167,7 +210,7 @@ export function watchRemoteAccess(dir: string, primaryPort: number) {
       if (signature !== next) {
         close();
         if (cfg.port === primaryPort) throw new Error("Conflicting port");
-        current = listenRemote(cfg);
+        current = listenRemote(cfg, Date.now, deps);
         signature = next;
         console.info("[remote] 只读入口已启动");
       }
@@ -182,5 +225,8 @@ export function watchRemoteAccess(dir: string, primaryPort: number) {
   refresh();
   const timer = setInterval(refresh, 1000);
   timer.unref();
-  return { stop() { clearInterval(timer); close(); } };
+  return {
+    notify(event: Record<string, unknown>) { current?.notify(event); },
+    stop() { clearInterval(timer); close(); },
+  };
 }
