@@ -285,3 +285,35 @@ curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/i
   - Hub / CLI 运行时与协议握手统一读取根目录 `package.json` 的 `version`（编译二进制时内嵌至 `embedded_web_assets`）。
   - Desktop 版本需同步更新 `apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json` 与 `apps/desktop/src-tauri/Cargo.lock`。
 
+
+## 可选的远程只读入口（独立于 LAN 登录）
+
+默认关闭。仅主控 Hub 会加载 `<hubDir>/remote.json`（0600），不启动第二个 Hub。
+主控原有端口、CLI、节点隧道及本地免登录规则不变。此阶段只提供认证与只接收的 WS 连接，业务路由默认拒绝。
+
+**先完成网络与认证网关配置。** 仅在获准的私网或专用 WireGuard 链路内使用。新端口提供明文 HTTP，
+不直接对公网监听。防火墙限定隧道接口与网关源 IP，同时阻断隧道访问普通 Hub、终端和预览端口。
+公网 HTTPS 网关必须对全部路径（含 WS 握手）做单用户双因素认证和限流，校验证书并固定 Host，
+覆盖 X-Forwarded-Proto 为 https，保留浏览器 Origin。只转发应用 Cookie，清除 Authorization。
+网关可以看到解密后的数据。仅授权可交给该网关处理的项目。
+
+在 Hub 所属用户的本地终端执行，项目 ID 从已注册的本地项目 URL 获取。以下值仅为示例。
+
+```sh
+mgs remote enable --bind 10.66.0.2 --peer 10.66.0.1 --port 14318 \
+  --origin https://mgs.example.com --projects myapp-0123abcd
+mgs remote status    # 只显示配置，不代表网络已就绪
+mgs remote revoke    # 撤销所有远程会话，保留口令
+mgs remote password  # 轮换口令并撤销所有远程会话
+mgs remote disable   # 紧急关闭入口，移除远程配置
+```
+
+- enable 及 password 会生成并显示一次新口令（包括 JSON 输出），请保存在密码管理器，避免写入日志。
+  多个项目 ID 用逗号分隔。只允许明确的私有 IPv4 或单机反代地址 127.0.0.1。禁止通配监听和通用工作区。
+- 首次升级二进制需重启 Hub，之后每秒检查配置。配置或口令变化会关闭所有旧连接。
+  配置损坏、地址未就绪或端口冲突时保留主控，仅远程入口关闭并自动重试。重启后会话失效。
+- POST /api/auth/login 接受 JSON password，使用独立的 __Host-mgs_remote 安全 Cookie。
+  GET /api/auth/status 返回 required、authenticated、remote 和 mode。POST /api/auth/logout 吊销当前会话。
+  POST 和 /ws 升级必须携带精确的 HTTPS Origin。空闲 30 分钟、最长 8 小时。
+  WS 必须在 5 分钟内重新握手，心跳和状态探测不会续期。网关单独退出不会立即断开已升级的连接，
+  设备丢失时同时吊销网关会话并在本机执行 mgs remote disable，检查旧连接已断开。
