@@ -1,0 +1,186 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { ServerWebSocket } from "bun";
+import { verifyScryptSecret } from "../core/scrypt.ts";
+import { parseCookieValue } from "./auth.ts";
+import { readRemoteConfig, type RemoteConfig } from "./remote_config.ts";
+
+const COOKIE = "__Host-mgs_remote";
+const IDLE = 30 * 60_000;
+const LIFETIME = 8 * 60 * 60_000;
+type Client = { key: string; deadline: number };
+type Socket = ServerWebSocket<Client>;
+
+function cookie(token: string) {
+  return `${COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${token ? LIFETIME / 1000 : 0}`;
+}
+
+function digest(token: string) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+function reply(status: number, body: unknown = {}, token?: string) {
+  return Response.json(body, {
+    status,
+    headers: { "Cache-Control": "no-store", ...(token !== undefined ? { "Set-Cookie": cookie(token) } : {}) },
+  });
+}
+
+// A separate server, never the LAN router. Its sockets never join the desktop broadcast set.
+export function listenRemote(config: RemoteConfig, now = Date.now) {
+  const sessions = new Map<string, { created: number; used: number }>();
+  const sockets = new Set<Socket>();
+  let failures = 0;
+  let resetAt = 0;
+  let stopped = false;
+
+  function revoke(key: string) {
+    sessions.delete(key);
+    for (const ws of sockets) {
+      if (ws.data.key === key) {
+        sockets.delete(ws);
+        ws.close(1008, "Session ended");
+      }
+    }
+  }
+
+  function valid(key: string) {
+    const session = sessions.get(key);
+    if (!session) return false;
+    if (now() - session.created >= LIFETIME || now() - session.used >= IDLE) {
+      revoke(key);
+      return false;
+    }
+    return true;
+  }
+
+  function accept(ws: Socket) {
+    if (!valid(ws.data.key) || now() >= ws.data.deadline || stopped) {
+      sockets.delete(ws);
+      ws.close(1008, "Reconnect");
+      return false;
+    }
+    return true;
+  }
+
+  const server = Bun.serve<Client>({
+    hostname: config.bind,
+    port: config.port,
+    maxRequestBodySize: 4096,
+    error: () => reply(503),
+    async fetch(req, srv) {
+      const url = new URL(req.url);
+      const origin = req.headers.get("origin");
+      const upgrade = req.headers.has("upgrade");
+      if (stopped || srv.requestIP(req)?.address !== config.peer ||
+          req.headers.get("host") !== config.origin.slice("https://".length) ||
+          req.headers.get("x-forwarded-proto") !== "https" ||
+          ((origin !== null || req.method !== "GET" || upgrade) && origin !== config.origin) ||
+          req.headers.has("authorization")) return reply(403);
+
+      const key = digest(parseCookieValue(req.headers.get("cookie"), COOKIE) ?? "");
+      if (upgrade) {
+        if (req.method !== "GET" || url.pathname !== "/ws" || url.search) return reply(403);
+        if (!valid(key)) return reply(401);
+        if (sockets.size >= 32) return reply(429);
+        const data = { key, deadline: now() + 300_000 - Math.floor(Math.random() * 15_000) };
+        if (srv.upgrade(req, { data })) return;
+        return reply(400);
+      }
+      if (req.method === "GET" && url.pathname === "/api/auth/status") {
+        return reply(200, { required: true, authenticated: valid(key), remote: true, mode: config.mode });
+      }
+      if (req.method === "POST" && url.pathname === "/api/auth/login") {
+        if (req.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") return reply(415);
+        const body = await req.json().catch(() => null) as { password?: unknown } | null;
+        if (stopped) return reply(503);
+        // One user behind one gateway. Never key the throttle by client-supplied IP headers.
+        if (now() >= resetAt) {
+          resetAt = now() + 60_000;
+          failures = 0;
+        }
+        if (failures >= 5) return reply(429);
+        if (typeof body?.password !== "string" || body.password.length !== 43 ||
+            !verifyScryptSecret(body.password, config.passwordHash)) {
+          failures++;
+          return reply(401, { error: { message: "远程口令错误" } });
+        }
+        failures = 0;
+        revoke(key);
+        if (sessions.size >= 16) revoke(sessions.keys().next().value!);
+        const token = randomBytes(32).toString("base64url");
+        sessions.set(digest(token), { created: now(), used: now() });
+        return reply(200, { authenticated: true }, token);
+      }
+      if (req.method === "POST" && url.pathname === "/api/auth/logout") {
+        revoke(key);
+        return reply(200, { authenticated: false }, "");
+      }
+      if (!valid(key)) return reply(401);
+      return reply(403);
+    },
+    websocket: {
+      maxPayloadLength: 1024,
+      idleTimeout: 90,
+      open(ws) {
+        if (accept(ws)) sockets.add(ws);
+      },
+      message(ws) { ws.close(1008, "Receive only"); },
+      close(ws) { sockets.delete(ws); },
+    },
+  });
+
+  return {
+    sweep() {
+      for (const key of sessions.keys()) valid(key);
+      for (const ws of sockets) accept(ws);
+    },
+    stop() {
+      stopped = true;
+      sessions.clear();
+      for (const ws of sockets) ws.close(1001, "Remote access stopped");
+      sockets.clear();
+      void server.stop(true);
+    },
+  };
+}
+
+// Close the previous generation before attempting a new bind. A missing tunnel must
+// never change the primary listener, fall back to a wildcard, or take down the Hub.
+export function watchRemoteAccess(dir: string, primaryPort: number) {
+  let current: ReturnType<typeof listenRemote> | undefined;
+  let signature = "";
+  let warned = false;
+  function close() {
+    current?.stop();
+    current = undefined;
+    signature = "";
+  }
+  function refresh() {
+    try {
+      const cfg = readRemoteConfig(dir);
+      if (!cfg) {
+        if (current) close();
+        warned = false;
+        return;
+      }
+      const next = JSON.stringify(cfg);
+      if (signature !== next) {
+        close();
+        if (cfg.port === primaryPort) throw new Error("Conflicting port");
+        current = listenRemote(cfg);
+        signature = next;
+        console.info("[remote] 只读入口已启动");
+      }
+      current?.sweep();
+      warned = false;
+    } catch {
+      close();
+      if (!warned) console.warn("[remote] 入口关闭，请检查 remote.json、隧道地址与端口，将自动重试");
+      warned = true;
+    }
+  }
+  refresh();
+  const timer = setInterval(refresh, 1000);
+  timer.unref();
+  return { stop() { clearInterval(timer); close(); } };
+}
