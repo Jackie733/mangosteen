@@ -106,6 +106,7 @@ bun run test               # full isolated regression
 | :--- | :--- |
 | [简体中文 README](README.zh-CN.md) | Chinese overview and quick start |
 | [docs/DESIGN.md](docs/DESIGN.md) | Authoritative architecture, UI layout, design principles, and permission boundaries |
+| [docs/design/README.md](docs/design/README.md) | Web UI design guide, component patterns and visual review checklist (Chinese) |
 | [docs/FLOW.md](docs/FLOW.md) | L1 execution loop, Check layering/queue, and 4-level Worktree lifecycle |
 | [docs/DOMAIN_CONTRACT.md](docs/DOMAIN_CONTRACT.md) | On-disk layout, invariants, and storage contracts |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | macOS/Linux/WSL2 user services, LAN auth, upgrades, and recovery |

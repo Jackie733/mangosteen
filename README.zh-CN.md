@@ -131,6 +131,7 @@ bun run test               # 完整隔离回归
 | :--- | :--- |
 | [English README](README.md) | 英文说明与快速上手 |
 | [docs/DESIGN.md](docs/DESIGN.md) | 权威产品定位、三栏架构、核心设计规范与权限边界说明 |
+| [docs/design/README.md](docs/design/README.md) | Web 工作台设计指南、组件用法和可复现的界面验收清单 |
 | [docs/FLOW.md](docs/FLOW.md) | L1 执行闭环、Checks 分层/全局队列与 Worktree 4 级回收 |
 | [docs/DOMAIN_CONTRACT.md](docs/DOMAIN_CONTRACT.md) | 磁盘目录结构与核心领域不变量 |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | macOS/Linux/WSL2 服务托管、局域网访问、升级与恢复指南 |
