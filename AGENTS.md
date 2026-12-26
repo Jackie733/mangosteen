@@ -46,6 +46,14 @@ There is no standalone build or lint script. The server bundles the browser entr
 - `src/core/types.ts`, `src/core/validate.ts`, `src/core/task_store.ts`, `src/core/task_engine.ts`: check these together when changing persisted task/project shapes.
 - `docs/DESIGN.md`, `docs/FLOW.md`, `docs/DOMAIN_CONTRACT.md`: authoritative architecture and workflow specifications.
 
+## UI Design & Review
+
+- For Web UI changes, start with the [design guide](docs/design/README.md) and follow the links for the affected surface. Check the current branch's `src/web/styles.css` and shared components before using a proposed token or variant.
+- Keep task lists and tool summaries compact. Give conversation and plan prose a separate reading measure. Preserve code, path and copied text, keyboard focus, and scroll position during streaming.
+- Reuse semantic colors and spacing. Prefer grouping by proximity. Keep status meaning clear in both themes and with reduced motion.
+- Use the [UI review checklist](docs/design/review-checklist.md) to select checks and report what ran. For reading layout changes, run `bun test tests/web/reading_layout_browser.test.ts`. Set `MANGOSTEEN_CAPTURE_UI=1` for local comparison screenshots.
+- Update the relevant guide page alongside reusable design decisions. Keep task-specific exceptions close to the component.
+
 ## Testing & QA
 
 Use `bun:test`. Verification is agent-driven (Mangosteen does not run heavy post-turn auto-checks; any configured check command that passes on the final working tree is passively claimed without re-running). Scale verification proportionally to the change size:
