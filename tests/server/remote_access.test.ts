@@ -68,9 +68,10 @@ test("loopback cannot skip remote login; strict host, origin, protocol and sessi
   listener = listenRemote(readRemoteConfig(dir)!, () => now);
   const status = "/api/auth/status";
   expect(await (await call(status)).json()).toMatchObject({ required: true, authenticated: false });
-  for (const extra of [{ origin: "null" }, { origin: "https://another.test" }, { host: "localhost" },
-    { authorization: "Bearer " + password }, { "x-forwarded-proto": "http" }]) {
-    expect((await call("/api/auth/login", "", { password }, extra as Record<string, string>)).status).toBe(403);
+  const invalid: Record<string, string>[] = [{ origin: "null" }, { origin: "https://another.test" }, { host: "localhost" },
+    { authorization: "Bearer " + password }, { "x-forwarded-proto": "http" }];
+  for (const extra of invalid) {
+    expect((await call("/api/auth/login", "", { password }, extra)).status).toBe(403);
   }
   expect((await fetch(base + "/api/auth/login", { method: "POST", headers: { "x-forwarded-proto": "https" } })).status).toBe(403);
   expect((await call("/api/tasks", "mgs_session=old")).status).toBe(401);
@@ -96,7 +97,7 @@ test("revocation closes active sockets; rotation invalidates credentials and dis
   const token = await login();
   const ws = new WebSocket(base.replace("http:", "ws:") + "/ws", {
     headers: { cookie: token, origin, "x-forwarded-proto": "https" },
-  });
+  } as unknown as string[]);
   await new Promise<void>((resolve, reject) => {
     ws.onopen = () => resolve();
     ws.onerror = () => reject(new Error("Handshake failed"));
