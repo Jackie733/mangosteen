@@ -563,7 +563,7 @@ export async function readTaskRepoFilePreview(
   };
 }
 
-export async function getTaskDiff(projectRoot: string, taskId: string): Promise<TaskDiffResponse> {
+export async function getTaskDiff(projectRoot: string, taskId: string, opts: { syncIndex?: boolean } = {}): Promise<TaskDiffResponse> {
   const base = canonicalRoot(projectRoot);
   const projectMeta = readProjectMeta(base);
   const state = readTaskState(base, taskId);
@@ -597,7 +597,7 @@ export async function getTaskDiff(projectRoot: string, taskId: string): Promise<
       suggestedPrTitle: suggestedCommitMessage,
     };
   }
-  const revSource = await resolveTaskRevisionSource(base, taskId, { syncIndex: true });
+  const revSource = await resolveTaskRevisionSource(base, taskId, { syncIndex: opts.syncIndex ?? true });
   const { inspection, hasActiveWorktree } = revSource;
   const usesLiveWorkingTree = revSource.kind === "live";
 

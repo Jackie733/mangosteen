@@ -22,7 +22,7 @@ beforeEach(async () => {
   await probe.stop(true);
   base = `http://${host}:${port}`;
   origin = `https://${host}:${port}`;
-  password = setRemotePassword(dir, { bind: host, peer: host, origin, port, projects: ["project-a"] });
+  password = setRemotePassword(dir, { bind: host, peer: host, origin, port, projects: ["project-a"], roots: [dir] });
 });
 
 afterEach(() => {
