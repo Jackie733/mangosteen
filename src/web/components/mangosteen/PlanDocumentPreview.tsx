@@ -285,7 +285,7 @@ export function PlanDocumentPreview({
         onPointerUp={() => scheduleCapture()}
       >
         {content.trim() ? (
-          <MarkdownContent content={content} className="text-sm leading-6" />
+          <MarkdownContent content={content} reading />
         ) : (
           <div className="flex flex-col items-center gap-3 py-8 text-center">
             <p className="text-xs text-muted-foreground">plan.md 为空</p>

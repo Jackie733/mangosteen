@@ -945,12 +945,14 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
 
 export const MarkdownContent = memo(function MarkdownContent({
   content,
+  reading = false,
   className,
   onOpenFileLink,
   streaming = false,
   scopeKey = null,
 }: {
   content: string;
+  reading?: boolean;
   className?: string;
   onOpenFileLink?: FileLinkHandler;
   streaming?: boolean;
@@ -999,7 +1001,14 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   return (
     <MarkdownRenderContext.Provider value={renderContextValue}>
-      <div className={cn("console-msg-rich text-base leading-6", streaming && "is-streaming", className)}>
+      <div
+        className={cn(
+          "console-msg-rich",
+          reading ? "console-msg-reading" : "text-base leading-6",
+          streaming && "is-streaming",
+          className,
+        )}
+      >
         {blockSlices ? (
           blockSlices.map((slice, idx) => {
             const isTrailing = idx === blockSlices.length - 1;
