@@ -113,7 +113,9 @@ runTest("keeps reading groups and technical content intact across workspace layo
 
     await page.setViewport({ width: 1540, height: 1000 });
     await theme("dark");
-    await page.click('[data-testid="header-plan-pill"]');
+    await page.click('[data-testid="toggle-right-panel-btn"]');
+    await page.waitForSelector('[data-testid="right-tab-plan"]', { visible: true });
+    await page.click('[data-testid="right-tab-plan"]');
     await page.waitForSelector(plan, { visible: true });
     await checkLayout(page, "plan-dark", [feed, plan]);
 

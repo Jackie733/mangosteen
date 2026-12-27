@@ -8,6 +8,7 @@ import {
   ClipboardType,
   Copy,
   FileCode2,
+  FileText,
   RotateCcw,
   Square,
   Undo2,
@@ -327,6 +328,7 @@ function AssistantMessageItem({
   isBusy,
   msg,
   runRecord,
+  showPlanLink,
   liveRun,
   settledDelta,
   streaming,
@@ -346,6 +348,7 @@ function AssistantMessageItem({
   isBusy: boolean;
   msg?: TaskMessage;
   runRecord?: AgentRunRecord;
+  showPlanLink?: boolean;
   liveRun?: LiveRunInfo;
   settledDelta?: LiveDeltaState;
   streaming: boolean;
@@ -863,6 +866,21 @@ function AssistantMessageItem({
         </div>
       </MarkdownMediaProvider>
 
+      {showPlanLink && (
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          className="mt-2"
+          data-testid="view-current-plan"
+          title="打开当前任务的最新方案"
+          onClick={() => showRightPanelTab("plan")}
+        >
+          <FileText aria-hidden="true" className="size-3.5" />
+          查看方案
+        </Button>
+      )}
+
       {unreferencedAttachments.length > 0 && (
         <AttachmentPreview
           attachments={unreferencedAttachments}
@@ -1153,6 +1171,7 @@ export function MessageFeed({
   projectId,
   taskId,
   messages,
+  planMarkdown,
   optimisticMessages = EMPTY_OPTIMISTIC_MESSAGES,
   runs = [],
   activeRun,
@@ -1169,6 +1188,7 @@ export function MessageFeed({
   projectId: string | null;
   taskId: string | null;
   messages: TaskMessage[];
+  planMarkdown?: string | null;
   optimisticMessages?: OptimisticUserMessage[];
   runs?: AgentRunRecord[];
   activeRun: LiveRunInfo | null;
@@ -1202,6 +1222,20 @@ export function MessageFeed({
     for (const r of runs) map.set(r.id, r);
     return map;
   }, [runs]);
+
+  // There is one mutable document per task. Never attach it to every historical Plan reply.
+  const planLinkId = useMemo(() => {
+    const document = planMarkdown?.trim();
+    if (!document) return null;
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const run = runs[i]!;
+      if (run.action !== "plan" || run.rewound) continue;
+      if (run.status !== "succeeded") return null;
+      const reply = messages.find(m => m.runId === run.id && m.role === "assistant");
+      return reply && !reply.questions?.length && !reply.text.includes(document) ? reply.id : null;
+    }
+    return null;
+  }, [messages, runs, planMarkdown]);
 
   const handleReuseAttachment = useCallback(
     async (meta: AttachmentMeta) => {
@@ -1914,6 +1948,7 @@ export function MessageFeed({
               isBusy={isBusy}
               msg={msg}
               runRecord={runRecord}
+              showPlanLink={msg.id === planLinkId}
               streaming={false}
               defaultExpandedSteps={false}
               isLastAssistant={msg.id === lastAssistantMsgId}

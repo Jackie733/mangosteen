@@ -3,7 +3,6 @@ import {
   ArrowUpRight,
   CheckCircle2,
   FileDiff,
-  FileText,
   FolderInput,
   FolderOpen,
   GitBranch,
@@ -27,7 +26,6 @@ import {
 } from "../../../core/types.ts";
 import { api, taskAttachmentUrl, type TaskDetailResponse } from "../../api.ts";
 import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
-import { adoptPlanFallbackRun, evaluatePlanAutoOpen, type PendingPlanRun } from "../../lib/planAutoOpen.ts";
 import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
@@ -57,7 +55,6 @@ import {
   optimisticTaskKey,
   useOptimisticStore,
 } from "../../stores/optimisticStore.ts";
-import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
 import { pipelinePhaseKey, useStreamStore, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
@@ -153,7 +150,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const openRightPanelTab = useUiStore((s) => s.openRightPanelTab);
-  const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
 
@@ -174,7 +170,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     data: taskData,
     dataUpdatedAt,
     isLoading: taskLoading,
-    isFetching: taskFetching,
     isError: taskError,
     error: taskFetchError,
     refetch: refetchTask,
@@ -250,89 +245,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   }, [phaseKey]);
 
   const taskElicitations = selectedTaskId ? pendingElicitations.filter((e) => e.taskId === selectedTaskId) : [];
-
-  const pendingPlanRunRef = useRef<PendingPlanRun | null>(null);
-  const planBaselineRef = useRef<{ taskKey: string; markdown: string | null } | null>(null);
-  const autoOpenedPlanRef = useRef<{ taskKey: string; markdown: string } | null>(null);
-  const registeredPlanRun = usePlanAutoOpenStore((s) =>
-    phaseKey ? (s.runsByTask[phaseKey] ?? null) : null,
-  );
-  const consumedPlanRunIds = usePlanAutoOpenStore((s) =>
-    phaseKey ? (s.consumedRunIdsByTask[phaseKey] ?? null) : null,
-  );
-  const takePlanRun = usePlanAutoOpenStore((s) => s.takePlanRun);
-  const markPlanRunConsumed = usePlanAutoOpenStore((s) => s.markPlanRunConsumed);
-  useEffect(() => {
-    const abandoned = pendingPlanRunRef.current;
-    if (abandoned && abandoned.taskKey !== phaseKey) {
-      markPlanRunConsumed(abandoned.taskKey, abandoned.runId);
-      pendingPlanRunRef.current = null;
-    }
-    if (!phaseKey) return;
-    const registration = takePlanRun(phaseKey);
-    const taskRuns = detail?.state.runs ?? [];
-    const pending = adoptPlanFallbackRun(pendingPlanRunRef.current, taskRuns);
-    const registered = adoptPlanFallbackRun(registration, taskRuns);
-    const pendingRecord =
-      pending?.taskKey === phaseKey && detail
-        ? taskRuns.find((r) => r.id === pending.runId)
-        : undefined;
-    const pendingHandshakeRetryInFlight = Boolean(
-      pendingRecord &&
-      pendingRecord.status === "failed" &&
-      pendingRecord.handshakeFailed === true &&
-      taskFetching,
-    );
-    const recordFinished = Boolean(
-      pendingRecord &&
-      pendingRecord.status !== "running" &&
-      pendingRecord.endedAt !== null &&
-      dataUpdatedAt >= pendingRecord.endedAt &&
-      !pendingHandshakeRetryInFlight,
-    );
-    const runningPlanRunId = liveRun?.action === "plan" ? liveRun.id : null;
-    const baseline = planBaselineRef.current;
-    const autoOpened = autoOpenedPlanRef.current;
-    const runFinished =
-      recordFinished || (pending ? endedRuns.some((e) => e.runId === pending.runId) : false);
-    const result = evaluatePlanAutoOpen({
-      pending,
-      taskKey: phaseKey,
-      runningPlanRunId,
-      registeredPlanRun: registered,
-      planMarkdown: detail?.planMarkdown ?? null,
-      preRunPlanMarkdown: baseline?.taskKey === phaseKey ? baseline.markdown : undefined,
-      alreadyOpenedPlanMarkdown: autoOpened?.taskKey === phaseKey ? autoOpened.markdown : null,
-      runFinished,
-      runStatus: recordFinished ? pendingRecord!.status : null,
-      consumedRunIds: new Set(consumedPlanRunIds ?? []),
-    });
-    pendingPlanRunRef.current = result.pending;
-    if (pending && pending.taskKey === phaseKey && result.pending?.runId !== pending.runId) {
-      markPlanRunConsumed(phaseKey, pending.runId);
-    }
-    if (result.open && detail?.planMarkdown) {
-      autoOpenedPlanRef.current = { taskKey: phaseKey, markdown: detail.planMarkdown };
-      showRightPanelTab("plan");
-    }
-    if (!result.pending && !runningPlanRunId && detail) {
-      planBaselineRef.current = { taskKey: phaseKey, markdown: detail.planMarkdown };
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    phaseKey,
-    detail,
-    liveRun?.id,
-    liveRun?.action,
-    endedRuns,
-    dataUpdatedAt,
-    taskFetching,
-    registeredPlanRun,
-    consumedPlanRunIds,
-    takePlanRun,
-    markPlanRunConsumed,
-    showRightPanelTab,
-  ]);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -740,7 +652,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const diffStats = detail?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 };
   const hasDiff = !isGeneral && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0);
   const latestChecks = isGeneral ? null : (detail?.state.latestChecks ?? null);
-  const hasPlan = Boolean(detail?.planMarkdown);
   const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
   const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
   const showWindowControlsHere = isDesktop && !isMac && !rightPanelShowing;
@@ -954,20 +865,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       </span>
                     </Button>
                   )}
-
-                  {hasPlan && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-testid="header-plan-pill"
-                      className="hidden sm:inline-flex"
-                      onClick={() => openRightPanelTab("plan")}
-                    >
-                      <FileText aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                      <span>方案</span>
-                    </Button>
-                  )}
                 </>
               )}
 
@@ -1116,6 +1013,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             projectId={activeProjectId}
             taskId={selectedTaskId}
             messages={taskMessages}
+            planMarkdown={detail?.planMarkdown}
             optimisticMessages={optimisticMessages}
             runs={detail?.state.runs ?? []}
             activeRun={liveRun}
@@ -1137,7 +1035,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             projectId={activeProjectId}
             taskId={selectedTaskId}
             worktreePath={detail?.state.worktree.path ?? null}
-            planMarkdown={detail ? detail.planMarkdown : undefined}
             taskRuns={detail?.state.runs ?? []}
             taskMessages={detail?.state.messages ?? []}
             taskClosed={detail?.state.status === "closed"}
