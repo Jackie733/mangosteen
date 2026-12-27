@@ -1,4 +1,4 @@
-import { expect } from "bun:test";
+import { expect, setSystemTime } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -45,6 +45,9 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
   execFileSync("openssl", ["req", "-new", "-x509", "-nodes", "-days", "1", "-subj", "/CN=localhost",
     "-newkey", "rsa:2048", "-keyout", key, "-out", cert], { stdio: "ignore" });
   const requests: string[] = [];
+  const activityPath = "/api/auth/activity";
+  const reports = () => requests.filter(path => path === activityPath).length;
+  let shortDeadline = false;
   let expire = false;
   let temporaryFailure = false;
   let closeStream: (() => void) | undefined;
@@ -64,6 +67,8 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
       const response = await fetch(upstream + url.pathname + url.search, {
         method: req.method, headers, body: req.method === "POST" ? await req.text() : undefined,
       });
+      // Simulate a short remaining lifetime on the phone without changing the Hub clock.
+      if (url.pathname === activityPath && shortDeadline && response.ok) return Response.json({ expiresInMs: 1500 });
       if (url.pathname.endsWith("/turns") && response.ok) return Response.json({}, { status: 502 });
       return response;
     },
@@ -184,11 +189,18 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     await checkLayout();
     expect(await page.$eval(messages, el => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(requests.some(p => p.endsWith("/diff"))).toBe(false);
-    await page.click('[aria-label="查看变更"]');
+    await page.evaluate(() => {
+      document.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+      document.dispatchEvent(new Event("scroll"));
+    });
+    await page.waitForNetworkIdle();
+    expect(reports()).toBe(0);
+    await page.tap('[aria-label="查看变更"]');
     await page.waitForSelector('[data-testid="remote-files"] button');
     await page.click('[data-testid="remote-files"] button');
     await page.waitForFunction(() => document.querySelector("pre") && document.body.innerText.includes("restored"));
     await page.waitForNetworkIdle();
+    expect(reports()).toBe(1); // Pointer + click and consecutive taps are coalesced.
     await screenshot(page, "diff");
     await page.click('[aria-label="关闭变更"]');
     await page.waitForSelector('[role="dialog"]', { hidden: true });
@@ -230,6 +242,7 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     expect(await page.$eval(messages, el => el.textContent?.match(/同步完成/g)?.length)).toBe(1);
     expect(handshakes).toBeGreaterThan(1);
     const beforeClose = handshakes;
+    const beforeReports = reports();
     closeStream!();
     await page.waitForFunction(() => document.body.innerText.includes("重连中"));
     await page.waitForFunction(() => document.body.innerText.includes("已连接"));
@@ -243,6 +256,7 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     await page.waitForSelector(messages, { visible: true });
     await page.waitForFunction(() => document.body.innerText.includes("已连接"));
     expect(checks()).toBeGreaterThan(previousChecks);
+    expect(reports()).toBe(beforeReports);
     expire = true;
     await page.click('[aria-label="刷新"]');
     await page.waitForSelector("#login-password");
@@ -371,8 +385,55 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     await clickAction("停止运行");
     await page.waitForFunction(() => document.querySelector('section[aria-label="任务操作"] textarea:enabled'));
     expect(executor.listActiveRuns(root)).toHaveLength(0);
+
+    // A visible disconnected page must not keep showing cached content past its
+    // deadline. A fresh server check (e.g. another tab stayed active) may unlock it.
+    await page.reload();
+    await page.waitForSelector(actions + " textarea:enabled");
+    await page.waitForNetworkIdle();
+    const beforeInput = reports();
+    shortDeadline = true;
+    await page.focus(actions + " textarea");
+    const reported = page.waitForResponse(res => res.url().endsWith(activityPath) && res.status() === 200);
+    await page.keyboard.type("hello");
+    await reported;
+    expect(reports()).toBe(beforeInput + 1);
+    await page.setOfflineMode(true);
+    await page.waitForFunction(() => document.body.innerText.includes("离线"));
+    await page.waitForSelector(messages, { hidden: true });
+    expect(await page.evaluate(() => document.body.innerText)).not.toContain(other.title);
+    const beforeResume = checks();
+    shortDeadline = false;
+    await page.setOfflineMode(false);
+    await page.waitForSelector(messages, { visible: true });
+    await page.waitForFunction(() => document.body.innerText.includes("已连接"));
+    expect(checks()).toBeGreaterThan(beforeResume);
+    expect(reports()).toBe(beforeInput + 1);
+    // Keep the page in the foreground through five actual WS reconnects.
+    // Advance both clocks so retry backoff sees a full socket lifetime each time.
+    const start = Date.now();
+    for (let minute = 5; minute <= 30; minute += 5) {
+      const time = start + minute * 60_000;
+      const previous = handshakes;
+      const reads = () => requests.filter(path => path === "/api/tasks/" + other.id).length;
+      const before = reads();
+      await page.evaluate(at => { Date.now = () => at; }, time);
+      setSystemTime(new Date(time));
+      if (minute === 30) {
+        await page.waitForSelector("#login-password");
+        expect(await page.$(messages)).toBeNull();
+      } else {
+        await page.waitForFunction(() => document.body.innerText.includes("重连中"));
+        await page.waitForFunction(() => document.body.innerText.includes("已连接"));
+        await page.waitForNetworkIdle({ idleTime: 200 });
+        expect(handshakes).toBeGreaterThan(previous);
+        expect(reads()).toBeGreaterThan(before);
+      }
+      expect(reports()).toBe(beforeInput + 1);
+    }
     expect(errors).toEqual([]);
   } finally {
+    setSystemTime();
     await browser.close();
     await gateway.stop(true);
   }

@@ -53,7 +53,7 @@ try {
 | 计划、引用、独立滚动 | [tests/web/plan_browser.test.ts](../../tests/web/plan_browser.test.ts) |
 | 消息、代码高亮、图表 | [tests/web/message_features_browser.test.ts](../../tests/web/message_features_browser.test.ts) |
 | Diff、文件定位、审查 | [tests/web/diff_review_browser.test.ts](../../tests/web/diff_review_browser.test.ts) |
-| 远程授权、飞书直达、断线重连与写入回执 | [tests/web/remote_workspace_browser.test.ts](../../tests/web/remote_workspace_browser.test.ts) |
+| 远程授权、飞书直达、断线重连、空闲锁定与写入回执 | [tests/web/remote_workspace_browser.test.ts](../../tests/web/remote_workspace_browser.test.ts) |
 
 远程场景使用本地 `openssl` 生成一次性测试证书，通过 HTTPS 和 WSS 运行。覆盖 390 × 844、320 × 568、844 × 390 和模拟键盘收起前后的可见视口。设置 `MANGOSTEEN_CAPTURE_UI=1` 后，在 390 × 844 视口输出 `remote-home.png`、`remote-home-dark.png`、`remote-list.png`、`remote-task.png`、`remote-diff.png`、`remote-send.png` 和 `remote-answer.png`。
 

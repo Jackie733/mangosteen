@@ -149,6 +149,20 @@ test("mobile requests bind project, run, question and revision, survive restart 
     expect((await send({ ...payload, requestId: crypto.randomUUID(), revision: readTaskState(root, task.id).revision })).status).toBe(200);
     expect((await post(endpoint + "/stop", { runId })).status).toBe(409);
     expect(cancellations).toBe(1);
+    // Reproduce a foreground phone reconnecting and refetching every five minutes.
+    await boot();
+    for (let i = 1; i <= 5; i++) {
+      now += 5 * 60_000;
+      listener!.sweep();
+      expect((await lookup(payload.requestId)).status).toBe(202);
+      for (const route of ["/api/auth/status", "/api/hub/state", "/api/hub/attention", endpoint + scope]) {
+        expect((await fetch(base + route, { headers })).status).toBe(200);
+      }
+    }
+    now += 5 * 60_000;
+    listener!.sweep();
+    expect((await fetch(base + endpoint + scope, { headers })).status).toBe(401);
+    await boot();
     expect(cli("readonly").exitCode).toBe(0);
     expect((await post(endpoint + "/stop", { runId: executor.listActiveRuns(root)[0]!.id })).status).toBe(403);
     expect(cancellations).toBe(1);

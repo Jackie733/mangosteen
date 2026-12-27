@@ -313,9 +313,13 @@ mgs remote disable   # 紧急关闭入口，移除远程配置
 - 首次升级二进制需重启 Hub，之后每秒检查配置。配置或口令变化会关闭所有旧连接。
   配置损坏、地址未就绪或端口冲突时保留主控，仅远程入口关闭并自动重试。重启后会话失效。
 - POST /api/auth/login 接受 JSON password，使用独立的 __Host-mgs_remote 安全 Cookie。
-  GET /api/auth/status 返回 required、authenticated、remote 和 mode。POST /api/auth/logout 吊销当前会话。
-  POST 和 /ws 升级必须携带精确的 HTTPS Origin。空闲 30 分钟、最长 8 小时。
-  WS 必须在 5 分钟内重新握手，心跳和状态探测不会续期。网关单独退出不会立即断开已升级的连接，
+  GET /api/auth/status 返回 required、authenticated、remote、mode 和剩余有效期 expiresInMs。POST /api/auth/logout 吊销当前会话。
+  POST 和 /ws 升级必须携带精确的 HTTPS Origin。
+- 应用会话从登录或最近一次服务端确认交互起空闲 30 分钟过期，登录后最多保留 8 小时。
+  网关需允许同样受保护的 `POST /api/auth/activity`，无查询参数和请求体。页面在前台点击、触摸、按键、输入或滚轮操作时发送，
+  每个标签页每 15 秒最多一次。只发送活动信号，不上传输入内容或客户端时间。多个标签页共用同一应用会话。
+  自动同步、回执查询、页面恢复、状态探测和 WS 重连均不续期。离线时到期会遮住工作区，联网后重新核验身份。
+- WS 必须在 5 分钟内重新握手。网关单独退出不会立即断开已升级的连接，
   设备丢失时同时吊销网关会话并在本机执行 mgs remote disable，检查旧连接已断开。
 
 ### 手机查看任务
@@ -331,7 +335,8 @@ mgs remote disable   # 紧急关闭入口，移除远程配置
 `publicBaseUrl`，无需新增事件订阅。
 
 返回前台或网络恢复时，页面会重新确认身份、连接 WebSocket 并刷新当前视图。
-连接状态和最后同步时间显示在底部，可手动刷新。会话失效后需重新登录。使用完毕请退出应用和网关。
+顶部导航显示连接状态和手动刷新按钮。屏宽不足 380px 时，最后同步时间收进「更多选项」。
+会话失效后需重新登录。使用完毕请从「更多选项」退出应用，再退出网关。
 
 ### 只读接口和项目边界
 
@@ -389,7 +394,7 @@ mgs remote allow --project myapp-0123abcd --actions stop,answer,turn --model MOD
 
 #### 请求与回执
 
-所有操作要求精确的 HTTPS Origin 和独立应用会话。请求只接受 `application/json`，查询参数 `project` 必填。
+以下任务操作要求精确的 HTTPS Origin 和独立应用会话。提交时只接受 `application/json`，查询参数 `project` 必填。
 每个请求体都含 `taskId` 和新生成的 UUID v4 `requestId`。下表列出额外字段。
 
 | 路径 | 额外字段 |

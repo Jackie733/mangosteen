@@ -73,12 +73,14 @@ function Preferences({ logout, lastSync }: { logout: () => void; lastSync: strin
   );
 }
 
-function Workspace({ onExpired, synced }: { onExpired: () => void; synced: number }) {
+type SessionProps = { onExpired: () => void; expiresAt: number };
+
+function Workspace({ onExpired, expiresAt, synced }: SessionProps & { synced: number }) {
   const root = usePhoneViewport();
   const client = useQueryClient();
   const [route, setRoute] = useState(() => parseRemoteRoute(location.search));
   const [logoutFailed, setLogoutFailed] = useState(false);
-  const { status, locked, onDelta } = useRemoteSync(onExpired);
+  const { status, locked, onDelta } = useRemoteSync(onExpired, expiresAt);
   const { data, error, stale } = useSnapshot<{ projects: Project[] }>("/api/hub/state");
   const project = data?.projects.find(p => p.id === route?.projectId);
   const task = route?.taskId;
@@ -150,7 +152,7 @@ function Workspace({ onExpired, synced }: { onExpired: () => void; synced: numbe
   );
 }
 
-export default function RemoteWorkspace({ onExpired }: { onExpired: () => void }) {
+export default function RemoteWorkspace({ onExpired, expiresAt }: SessionProps) {
   const [synced, setSynced] = useState(0);
   const [client] = useState(() => new QueryClient({
     queryCache: new QueryCache({
@@ -168,7 +170,7 @@ export default function RemoteWorkspace({ onExpired }: { onExpired: () => void }
   useEffect(() => () => client.clear(), [client]);
   return (
     <QueryClientProvider client={client}>
-      <Workspace synced={synced} onExpired={onExpired} />
+      <Workspace synced={synced} onExpired={onExpired} expiresAt={expiresAt} />
     </QueryClientProvider>
   );
 }
