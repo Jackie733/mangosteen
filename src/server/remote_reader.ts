@@ -55,7 +55,8 @@ function recentMessages(state: ReturnType<typeof readTaskState>) {
     if (remaining <= 0) break;
     const text = message.text.slice(-remaining);
     remaining -= text.length;
-    messages.push({ id: message.id, role: message.role, text, at: message.at, truncated: text.length < message.text.length });
+    const runId = typeof message.runId === "string" && TOKEN_ID_RE.test(message.runId) ? message.runId : undefined;
+    messages.push({ id: message.id, runId, role: message.role, text, at: message.at, truncated: text.length < message.text.length });
   }
   return messages.reverse();
 }
@@ -77,15 +78,20 @@ export async function readRemoteSnapshot(config: RemoteConfig, deps: RemoteDepen
     };
   }
   if (route === "/api/hub/attention" && !url.search) {
-    const tasks = [];
+    type Item = ReturnType<typeof summary> & { projectId: string };
+    const tasks: Item[] = [];
+    const running: Item[] = [];
+    let truncated = false;
     for (const project of projects) {
       for (const task of summaries(project.root, deps)) {
-        if (task.status !== "open" || !attention.has(task.derivedStatus)) continue;
-        if (tasks.length === 100) return { tasks, truncated: true };
-        tasks.push({ projectId: project.id, ...summary(task) });
+        if (task.status !== "open") continue;
+        const group = attention.has(task.derivedStatus) ? tasks : task.isRunning ? running : null;
+        if (!group) continue;
+        if (group.length === 100) truncated = true;
+        else group.push({ projectId: project.id, ...summary(task) });
       }
     }
-    return { tasks, truncated: false };
+    return { tasks, running, truncated };
   }
   const project = projects.find(p => p.id === url.searchParams.get("project"));
   if (!project) return null;

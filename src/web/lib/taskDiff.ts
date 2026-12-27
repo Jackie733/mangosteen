@@ -1,5 +1,3 @@
-import type { GitObservation } from "../../core/types.ts";
-
 export const DIFF_LINE_WINDOW = 600;
 
 export interface FilePatch {
@@ -60,7 +58,12 @@ function headerPath(header: string, paths: ReadonlySet<string>): string | undefi
   return fallback;
 }
 
-export function indexFilePatches(observation: GitObservation | undefined): Map<string, FilePatch> {
+export function indexFilePatches(observation: {
+  diff?: string;
+  files: Array<{ path: string }>;
+  binaryFiles?: string[];
+  omittedFiles?: string[];
+} | undefined): Map<string, FilePatch> {
   const patches = new Map<string, FilePatch>();
   if (!observation?.diff) return patches;
   const { diff, files, binaryFiles, omittedFiles } = observation;

@@ -63,7 +63,12 @@ export const qk = {
 };
 
 export function useAuthQuery() {
-  return useQuery({ queryKey: qk.auth, queryFn: () => api.authStatus() });
+  return useQuery({
+    queryKey: qk.auth,
+    queryFn: ({ signal }) => api.authStatus(signal),
+    retry: false,
+    refetchOnReconnect: false,
+  });
 }
 
 export function useFeishuSettingsQuery(enabled = true) {

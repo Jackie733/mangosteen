@@ -33,7 +33,7 @@ async function fixture(name: string) {
   git("-c", "user.name=MGS", "-c", "user.email=mgs@example.test", "commit", "-m", "base");
   await initProject(root, { name });
   const task = await createTask(root, { title: name, worktree: { enabled: false } });
-  await appendTaskMessage(root, task.id, { role: "assistant", text: name + " response" });
+  await appendTaskMessage(root, task.id, { role: "assistant", runId: "run-" + name, text: name + " response" });
   fs.writeFileSync(path.join(root, "example.txt"), name + " change\n");
   return { ...registerHubProject(root).project, task: task.id };
 }
@@ -63,9 +63,14 @@ beforeAll(async () => {
     { env: { ...process.env, MANGOSTEEN_HUB_DIR: dir } });
   expect(cli.exitCode, cli.stderr.toString()).toBe(0);
   password = JSON.parse(cli.stdout.toString()).password;
+  const executor = new HubExecutor({ harnessProbe: async () => [], driverRegistry: new RunDriverRegistry([]) });
+  executor.getRuntimeSignalsForRoot = () => new Map([
+    [a.task, { isRunning: true, waitingElicitationCount: 0 }],
+    [b.task, { isRunning: true, waitingElicitationCount: 0 }],
+  ]);
   primary = await startMangosteenServer({
     hubMode: true, root: a.root, port: 0,
-    executor: new HubExecutor({ harnessProbe: async () => [], driverRegistry: new RunDriverRegistry([]) }),
+    executor,
   });
   await login();
 }, 30_000);
@@ -100,6 +105,9 @@ test("remote API returns only the granted project and bounded views without chan
     expect(data).not.toContain("providerSessions");
     if (!route.includes("text=1")) expect(data).not.toContain("VISIBLE change");
   }
+  const inbox = await (await get("/api/hub/attention")).json() as { running: { id: string }[] };
+  expect(inbox.running.map(item => item.id)).toEqual([a.task]);
+  expect(await (await get(task + "?project=" + a.id)).text()).toContain('"runId":"run-VISIBLE"');
   expect(readHubConfig().activeProjectId).toBe(active);
   expect(fs.readFileSync(tasksIndexPath(a.root), "utf8")).toBe(before);
   const local = await fetch(primary.url + "/api/auth/status");
