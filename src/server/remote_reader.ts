@@ -6,13 +6,14 @@ import { canonicalRoot, readJsonStrict } from "../core/fs.ts";
 import { projectWorktreeDir } from "../core/task_worktree.ts";
 import type { TaskSummary } from "../core/types.ts";
 import { TASK_ID_RE, TOKEN_ID_RE, validateTaskIndex } from "../core/validate.ts";
+import { remoteControls } from "../hub/remote_actions.ts";
 import type { HubExecutor } from "../hub/executor.ts";
 import { findHubProjectByRoot, readHubConfig } from "../hub/registry.ts";
 import type { RemoteConfig } from "./remote_config.ts";
 import type { WebAssets } from "./web_assets.ts";
 
 export interface RemoteDependencies {
-  executor: Pick<HubExecutor, "getRuntimeSignalsForRoot">;
+  executor: HubExecutor;
   webAssets: WebAssets;
 }
 
@@ -74,7 +75,7 @@ export async function readRemoteSnapshot(config: RemoteConfig, deps: RemoteDepen
   if (route === "/api/hub/state" && !url.search) {
     return {
       hubMode: true, remote: true, mode: config.mode, activeProjectId: null,
-      projects: projects.map(({ id, name }) => ({ id, name })),
+      projects: projects.map(({ id, name }) => ({ id, name, controlled: config.grants?.some(g => g.project === id) })),
     };
   }
   if (route === "/api/hub/attention" && !url.search) {
@@ -111,8 +112,10 @@ export async function readRemoteSnapshot(config: RemoteConfig, deps: RemoteDepen
   if (state.id !== taskId) return null;
   if (!match?.[2]) {
     const messages = recentMessages(state);
+    const grant = config.grants?.find(g => g.project === project.id);
     return {
       detail: {
+        ...(grant ? { controls: remoteControls(deps.executor, root, state, grant) } : {}),
         state: { id: state.id, title: state.title, status: state.status, updatedAt: state.updatedAt, messages },
         isRunning: !!deps.executor.getRuntimeSignalsForRoot(root).get(taskId)?.isRunning,
         truncated: messages.length < state.messages.length || messages.some(m => m.truncated),
@@ -160,7 +163,7 @@ export function remoteEvent(config: RemoteConfig, event: Record<string, unknown>
     if (event.text.length > 16 * 1024) return { type: "task.updated", projectId, taskId, at };
     return { type, projectId, taskId, runId: event.runId, kind: "text", text: event.text, at };
   }
-  if (type === "task.updated" || type === "task.attention" || type === "run.started" || type === "run.ended") {
+  if (type === "task.updated" || type === "task.attention" || type === "elicitation.resolved" || type === "run.started" || type === "run.ended") {
     return { type: "task.updated", projectId, taskId, at };
   }
   return null;

@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { ServerWebSocket } from "bun";
 import { verifyScryptSecret } from "../core/scrypt.ts";
 import { readRemoteSnapshot, remoteEvent, remoteProjects, type RemoteDependencies } from "./remote_reader.ts";
+import { remoteRequest } from "./remote_actions.ts";
 import { parseCookieValue } from "./auth.ts";
 import { readRemoteConfig, type RemoteConfig } from "./remote_config.ts";
 
@@ -27,7 +28,7 @@ function reply(status: number, body: unknown = {}, token?: string) {
 }
 
 // A separate server, never the LAN router. Its sockets never join the desktop broadcast set.
-export function listenRemote(config: RemoteConfig, now = Date.now, deps?: RemoteDependencies) {
+export function listenRemote(config: RemoteConfig, now = Date.now, deps?: RemoteDependencies, dir?: string) {
   const sessions = new Map<string, { created: number; used: number }>();
   const sockets = new Set<Socket>();
   let failures = 0;
@@ -134,7 +135,15 @@ export function listenRemote(config: RemoteConfig, now = Date.now, deps?: Remote
         return reply(200, { authenticated: false }, "");
       }
       if (!valid(key)) return reply(401);
-      if (!deps || req.method !== "GET" || req.headers.has("x-mangosteen-project")) return reply(403);
+      if (!deps || req.headers.has("x-mangosteen-project")) return reply(403);
+      if (dir && (req.method === "POST" || url.pathname.startsWith("/api/remote/requests/"))) {
+        const result = await remoteRequest(req, url, config, deps, dir, key, () => !stopped && valid(key), now)
+          .catch(error => reply(error?.code === "forbidden" ? 403 : 503));
+        if (!valid(key)) return reply(401);
+        if (result.ok) sessions.get(key)!.used = now();
+        return result;
+      }
+      if (req.method !== "GET") return reply(403);
       const snapshot = await readRemoteSnapshot(config, deps, url).catch(() => null);
       if (!snapshot || stopped || !valid(key) || !checkProjects()) return reply(403);
       sessions.get(key)!.used = now();
@@ -210,9 +219,9 @@ export function watchRemoteAccess(dir: string, primaryPort: number, deps?: Remot
       if (signature !== next) {
         close();
         if (cfg.port === primaryPort) throw new Error("Conflicting port");
-        current = listenRemote(cfg, Date.now, deps);
+        current = listenRemote(cfg, Date.now, deps, dir);
         signature = next;
-        console.info("[remote] 只读入口已启动");
+        console.info("[remote] 远程入口已启动", cfg.mode);
       }
       current?.sweep();
       warned = false;

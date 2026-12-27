@@ -129,7 +129,7 @@ function Workspace({ onExpired, synced }: { onExpired: () => void; synced: numbe
           ? <Button aria-label="返回" size="icon-xl" variant="ghost" onClick={() => go(task && project ? { projectId: project.id, taskId: null } : home)}><ArrowLeft /></Button>
           : <BrandMark className="ml-1 size-6" />}
         <span className="min-w-0 truncate font-semibold">{locked ? "Mangosteen" : project?.name ?? "Mangosteen"}</span>
-        <span className="shrink-0 rounded bg-brand-soft px-2 py-1 text-xs text-brand">只读</span>
+        <span className="shrink-0 rounded bg-brand-soft px-2 py-1 text-xs text-brand">{!locked && project?.controlled ? "受限操作" : !locked && !project && data?.projects.some(p => p.controlled) ? "按项目授权" : "只读"}</span>
         <div className="ml-auto flex items-center">
           {!locked && <CopyRoute compact />}
           <Button size="icon-xl" variant="ghost" aria-label="退出登录" onClick={logout}><LogOut /></Button>
@@ -141,7 +141,8 @@ function Workspace({ onExpired, synced }: { onExpired: () => void; synced: numbe
         {!route || error ? <Failure error={error} /> : !data ? <Loading /> :
           !route.projectId ? <Overview projects={data.projects} go={go} /> :
           !project ? <Failure /> : task ?
-            <TaskReader key={project.id + "/" + task} task={task} project={project.id} onDelta={onDelta} locked={locked} /> :
+            <TaskReader key={project.id + "/" + task} task={task} project={project.id} onDelta={onDelta} locked={locked}
+              onExpired={onExpired} connected={!stale && status === "已连接"} /> :
             <ProjectTasks key={project.id} project={project} go={go} />}
       </div>
       <footer className="flex shrink-0 items-center gap-2 border-t px-4 text-xs text-muted-foreground">

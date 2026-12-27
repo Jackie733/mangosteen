@@ -7,6 +7,7 @@ import { Dialog, DialogHeader, DialogPopup, DialogPrimitive, DialogTitle } from 
 import { indexFilePatches } from "../lib/taskDiff.ts";
 import { type Changes, type Conversation, taskPath, useSnapshot } from "./data.ts";
 import { Failure, Loading } from "./Feedback.tsx";
+import { TaskActions } from "./TaskActions.tsx";
 import type { Delta } from "./useRemoteSync.ts";
 
 function DiffFiles({ project, task }: { project: string; task: string }) {
@@ -60,9 +61,11 @@ interface ReaderProps {
   task: string;
   onDelta: RefObject<((delta: Delta) => void) | null>;
   locked: boolean;
+  connected: boolean;
+  onExpired: () => void;
 }
 
-export function TaskReader({ project, task, onDelta, locked }: ReaderProps) {
+export function TaskReader({ project, task, onDelta, locked, connected, onExpired }: ReaderProps) {
   const { data, error, stale, dataUpdatedAt } = useSnapshot<Conversation>(taskPath(project, task));
   const [stream, setStream] = useState<{ id: string; text: string } | null>(null);
   const [diff, setDiff] = useState(false);
@@ -129,5 +132,7 @@ export function TaskReader({ project, task, onDelta, locked }: ReaderProps) {
         <p className="console-msg-reading whitespace-pre-wrap [overflow-wrap:anywhere]">{live}</p>
       </div>}
     </div>
+    {detail.controls && <TaskActions task={task} project={project} controls={detail.controls}
+      disabled={locked || !connected || stale} onExpired={onExpired} />}
   </>;
 }

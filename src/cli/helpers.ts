@@ -28,6 +28,8 @@ export function helpText(): string {
     "  mgs service install [--port 4318] [--host 127.0.0.1] [--no-linger]  安装并启动本机常驻用户级服务",
     "  mgs service status | start | stop | restart | password | uninstall  管理本机常驻用户级服务",
     "  mgs remote enable --bind <IP> --peer <IP> --origin <HTTPS> --projects <id,...> [--port 14318]  配置独立只读入口并生成新口令",
+    "  mgs remote allow --project <id> --actions stop,answer[,turn]  替换项目操作权限，turn 需 --model <id> --confirm-isolated",
+    "  mgs remote readonly [--project <id>]                   撤销指定项目或所有项目的操作权限",
     "  mgs remote status | password | revoke | disable         查看配置、轮换口令、撤销会话或关闭入口",
     "  mgs nodes add <id> [--name <显示名>] [--hub <url>]       在主控 Hub 注册远端执行节点并生成接入命令",
     "  mgs nodes list | rotate-token <id> | remove <id>         管理已注册的远端执行节点",

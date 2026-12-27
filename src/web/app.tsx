@@ -108,7 +108,7 @@ function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boo
               <BrandMark className="size-6" />
               <CardTitle className="text-xl">Mangosteen</CardTitle>
             </div>
-            <p className="text-sm text-muted-foreground">{remote ? "使用远程口令登录只读工作台" : "输入访问密码以继续"}</p>
+            <p className="text-sm text-muted-foreground">{remote ? "使用远程口令登录移动工作台" : "输入访问密码以继续"}</p>
           </CardHeader>
           <CardPanel className="flex flex-col gap-3">
             <Input
@@ -170,7 +170,7 @@ function AccessGate() {
   const waiting = <div className="grid h-dvh place-items-center"><BrandMark className="size-9" /></div>;
   if (isPending) return waiting;
   if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean" ||
-      (auth.remote !== undefined && (auth.remote !== true || auth.mode !== "read-only" || !auth.required))) {
+      (auth.remote !== undefined && (auth.remote !== true || (auth.mode !== "read-only" && auth.mode !== "controlled") || !auth.required))) {
     return (
       <div className="flex h-dvh flex-col items-center justify-center gap-4">
         <p>无法确认访问权限，请重新打开页面。</p>

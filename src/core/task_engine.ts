@@ -692,6 +692,7 @@ export async function appendTaskMessage(
     pasteBlockHints?: TaskPasteBlockHint[];
     preserveUpdatedAt?: boolean;
   },
+  precondition?: { revision: number; check: () => void },
 ): Promise<{ state: TaskState; message: TaskMessage }> {
   let createdMessage!: TaskMessage;
   const resolvedPasteBlocks =
@@ -702,7 +703,8 @@ export async function appendTaskMessage(
         : [];
   const normalizedQuestions =
     input.questions && input.questions.length > 0 ? normalizePersistedQuestions(input.questions) : [];
-  const state = await mutateTask(root, taskId, undefined, (current, now) => {
+  const state = await mutateTask(root, taskId, precondition?.revision, (current, now) => {
+    precondition?.check();
     createdMessage = {
       id: input.id ?? `msg-${randomBytes(5).toString("hex")}`,
       at: input.at ?? now,

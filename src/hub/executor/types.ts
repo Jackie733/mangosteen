@@ -98,6 +98,7 @@ export interface HubExecutorOptions {
 }
 
 export interface StartRunOptions {
+  remotePlan?: { runId: string; tree: string; check: () => void };
   root: string;
   taskId: string;
   action: AgentAction;
