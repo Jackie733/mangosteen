@@ -7,7 +7,7 @@ import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
-import { createBrowserTestHarness, FEED_VIEWPORT, readFeedScrollTop, seedLongConversation, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
+import { createBrowserTestHarness, FEED_VIEWPORT, openPlanFromRightPanel, readFeedScrollTop, seedLongConversation, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
@@ -82,17 +82,11 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
       );
       await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
       await page.click('[data-testid="scroll-to-bottom-btn"]');
-      await page.waitForSelector('[data-testid="toggle-right-panel-btn"]');
-      await page.click('[data-testid="toggle-right-panel-btn"]');
-      await page.waitForSelector('[data-testid="right-tab-plan"]', { visible: true });
-      await page.click('[data-testid="right-tab-plan"]');
+      await openPlanFromRightPanel(page);
       const preview = '[data-testid="plan-document-preview"]';
       const quoteButton = '[data-testid="plan-quote-add-btn"]';
       const planViewport = '#mgs-right-panel [data-slot="scroll-area-viewport"]';
       const codeViewport = `${preview} .console-msg-code-scroll [data-slot="scroll-area-viewport"]`;
-      await page.waitForSelector(preview);
-      // Settle the panel transition before capturing fixed-position button coordinates.
-      await page.waitForFunction(() => document.getElementById("mgs-right-panel")!.getAnimations().length === 0);
       await waitForFeedBottom(page);
 
       const selectText = async (text: string) => {
@@ -278,17 +272,12 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
-      await page.waitForSelector('[data-testid="toggle-right-panel-btn"]');
-      await page.click('[data-testid="toggle-right-panel-btn"]');
-      await page.waitForSelector('[data-testid="right-tab-plan"]', { visible: true });
-      await page.click('[data-testid="right-tab-plan"]');
+      await openPlanFromRightPanel(page);
       await page.waitForFunction(
         (m: string) => (document.querySelector('[data-testid="plan-document-preview"]')?.textContent ?? "").includes(m),
         { timeout: 10_000 },
         marker1,
       );
-      // Wait for the right panel opening animation to settle so drag coordinates stay valid.
-      await new Promise((resolve) => setTimeout(resolve, 900));
 
       const quoteBtn = '[data-testid="plan-quote-add-btn"]';
 
@@ -993,10 +982,7 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
       await page.click('[data-testid="composer-send-btn"]');
 
       await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
-      await page.click('[data-testid="toggle-right-panel-btn"]');
-      await page.waitForSelector('[data-testid="right-tab-plan"]', { visible: true });
-      await page.click('[data-testid="right-tab-plan"]');
-      await page.waitForSelector('[data-testid="plan-document-preview"]', { visible: true });
+      await openPlanFromRightPanel(page);
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForFunction(() => document.getElementById("mgs-right-panel")?.hasAttribute("inert"));
       await page.waitForFunction(() => !document.getElementById("mgs-right-panel")?.getAnimations().length);
