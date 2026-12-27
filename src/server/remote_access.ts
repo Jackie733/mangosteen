@@ -29,7 +29,7 @@ function reply(status: number, body: unknown = {}, token?: string) {
 
 // A separate server, never the LAN router. Its sockets never join the desktop broadcast set.
 export function listenRemote(config: RemoteConfig, now = Date.now, deps?: RemoteDependencies, dir?: string) {
-  const sessions = new Map<string, { created: number; used: number }>();
+  const sessions = new Map<string, { created: number; lastActivity: number }>();
   const sockets = new Set<Socket>();
   let failures = 0;
   let resetAt = 0;
@@ -45,14 +45,17 @@ export function listenRemote(config: RemoteConfig, now = Date.now, deps?: Remote
     }
   }
 
-  function valid(key: string) {
+  function remaining(key: string, at = now()) {
     const session = sessions.get(key);
-    if (!session) return false;
-    if (now() - session.created >= LIFETIME || now() - session.used >= IDLE) {
-      revoke(key);
-      return false;
-    }
-    return true;
+    if (!session) return 0;
+    const ms = Math.min(session.created + LIFETIME, session.lastActivity + IDLE) - at;
+    if (ms > 0) return ms;
+    revoke(key);
+    return 0;
+  }
+
+  function valid(key: string) {
+    return remaining(key) > 0;
   }
 
   function accept(ws: Socket) {
@@ -106,7 +109,8 @@ export function listenRemote(config: RemoteConfig, now = Date.now, deps?: Remote
         return deps.webAssets.fetch(req, url);
       }
       if (req.method === "GET" && url.pathname === "/api/auth/status") {
-        return reply(200, { required: true, authenticated: valid(key), remote: true, mode: config.mode });
+        const expiresInMs = remaining(key);
+        return reply(200, { required: true, authenticated: expiresInMs > 0, remote: true, mode: config.mode, expiresInMs });
       }
       if (req.method === "POST" && url.pathname === "/api/auth/login") {
         if (req.headers.get("content-type")?.split(";")[0]?.trim() !== "application/json") return reply(415);
@@ -127,7 +131,8 @@ export function listenRemote(config: RemoteConfig, now = Date.now, deps?: Remote
         revoke(key);
         if (sessions.size >= 16) revoke(sessions.keys().next().value!);
         const token = randomBytes(32).toString("base64url");
-        sessions.set(digest(token), { created: now(), used: now() });
+        const created = now();
+        sessions.set(digest(token), { created, lastActivity: created });
         return reply(200, { authenticated: true }, token);
       }
       if (req.method === "POST" && url.pathname === "/api/auth/logout") {
@@ -135,18 +140,27 @@ export function listenRemote(config: RemoteConfig, now = Date.now, deps?: Remote
         return reply(200, { authenticated: false }, "");
       }
       if (!valid(key)) return reply(401);
-      if (!deps || req.headers.has("x-mangosteen-project")) return reply(403);
+      if (req.headers.has("x-mangosteen-project")) return reply(403);
+      // Only explicit interaction renews idle time. Snapshot refetches, receipts and
+      // socket reconnects can all occur without a person using the phone.
+      if (req.method === "POST" && url.pathname === "/api/auth/activity" && !url.search) {
+        if (await req.text() !== "") return reply(400);
+        const at = now();
+        if (!remaining(key, at)) return reply(401);
+        sessions.get(key)!.lastActivity = at;
+        return reply(200, { expiresInMs: remaining(key, at) });
+      }
+      if (!deps) return reply(403);
       if (dir && (req.method === "POST" || url.pathname.startsWith("/api/remote/requests/"))) {
         const result = await remoteRequest(req, url, config, deps, dir, key, () => !stopped && valid(key), now)
           .catch(error => reply(error?.code === "forbidden" ? 403 : 503));
         if (!valid(key)) return reply(401);
-        if (result.ok) sessions.get(key)!.used = now();
         return result;
       }
       if (req.method !== "GET") return reply(403);
       const snapshot = await readRemoteSnapshot(config, deps, url).catch(() => null);
-      if (!snapshot || stopped || !valid(key) || !checkProjects()) return reply(403);
-      sessions.get(key)!.used = now();
+      if (!valid(key)) return reply(401);
+      if (!snapshot || stopped || !checkProjects()) return reply(403);
       return reply(200, snapshot);
     },
     websocket: {

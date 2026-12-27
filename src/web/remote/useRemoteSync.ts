@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { api } from "../api.ts";
+import { api, reqJson } from "../api.ts";
 import { ApiError } from "../api_error.ts";
 import { denied, taskPath } from "./data.ts";
 
 export type Delta = { projectId: string; taskId: string; runId: string; text: string };
 
-export function useRemoteSync(onExpired: () => void) {
+const interactions = ["pointerdown", "keydown", "input", "wheel", "click"];
+
+export function useRemoteSync(onExpired: () => void, expiresAt: number) {
   const client = useQueryClient();
   const [status, setStatus] = useState("连接中");
   const [locked, setLocked] = useState(false);
@@ -19,6 +21,10 @@ export function useRemoteSync(onExpired: () => void) {
     let auth: AbortController | undefined;
     let reconnect: number | undefined;
     let refresh: number | undefined;
+    let expiry: number | undefined;
+    let activity: AbortController | undefined;
+    let lastReport = -Infinity;
+    let interactive = !document.hidden && Date.now() < expiresAt;
     const changed = new Set<string>();
     const flush = () => {
       refresh = undefined;
@@ -30,11 +36,44 @@ export function useRemoteSync(onExpired: () => void) {
       } });
     };
 
+    // A disconnected client may still display cached messages. Lock first, then
+    // check whether another tab has kept this same session alive.
+    function armExpiry(ms: number) {
+      window.clearTimeout(expiry);
+      expiry = window.setTimeout(() => {
+        hide();
+        if (navigator.onLine) resume();
+      }, ms);
+    }
+
+    function reportActivity(event: Event) {
+      if (!interactive || !event.isTrusted || document.hidden || !navigator.onLine || activity) return;
+      const at = performance.now();
+      if (at - lastReport < 15_000) return;
+      lastReport = at;
+      const controller = new AbortController();
+      activity = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 10_000);
+      void reqJson<{ expiresInMs: number }>("/api/auth/activity", {
+        method: "POST", signal: controller.signal, cache: "no-store", redirect: "error",
+      }).then(result => {
+        if (activity === controller && result?.expiresInMs > 0) armExpiry(result.expiresInMs);
+      }).catch(error => {
+        // Keep the previous deadline on network failure. Never queue or replay touches.
+        if (activity === controller && (denied(error) || (error instanceof ApiError && error.status === 401))) onExpired();
+      }).finally(() => {
+        window.clearTimeout(timeout);
+        if (activity === controller) activity = undefined;
+      });
+    }
+
     function stop() {
       window.clearTimeout(refresh);
       refresh = undefined;
       changed.clear();
       window.clearTimeout(reconnect);
+      activity?.abort();
+      activity = undefined;
       auth?.abort();
       auth = undefined;
       const old = ws;
@@ -61,6 +100,9 @@ export function useRemoteSync(onExpired: () => void) {
           const state = await api.authStatus(controller.signal);
           if (auth !== controller) return;
           if (!state?.authenticated || !state.remote || (state.mode !== "read-only" && state.mode !== "controlled")) return onExpired();
+          if (!state.expiresInMs || state.expiresInMs <= 0) return onExpired();
+          armExpiry(state.expiresInMs);
+          interactive = true;
           setLocked(false);
         } catch (error) {
           if (auth !== controller) return;
@@ -115,15 +157,23 @@ export function useRemoteSync(onExpired: () => void) {
       void connect(true);
     };
     const hide = () => {
+      interactive = false;
+      window.clearTimeout(expiry);
       stop();
       setLocked(true);
       void client.cancelQueries();
     };
     const visibility = () => document.hidden ? hide() : resume();
-    const offline = () => { stop(); setStatus("离线"); };
+    const offline = () => { interactive = false; stop(); setStatus("离线"); };
     const restore = (event: PageTransitionEvent) => { if (event.persisted) resume(); };
-    if (document.hidden) hide();
-    else void connect(false);
+    if (interactive) {
+      armExpiry(expiresAt - Date.now());
+      void connect(false);
+    } else {
+      hide();
+      resume();
+    }
+    for (const type of interactions) document.addEventListener(type, reportActivity, { capture: true, passive: true });
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", hide);
     window.addEventListener("pageshow", restore);
@@ -131,6 +181,8 @@ export function useRemoteSync(onExpired: () => void) {
     window.addEventListener("offline", offline);
     return () => {
       disposed = true;
+      window.clearTimeout(expiry);
+      for (const type of interactions) document.removeEventListener(type, reportActivity, true);
       stop();
       document.removeEventListener("visibilitychange", visibility);
       window.removeEventListener("pagehide", hide);
@@ -138,7 +190,7 @@ export function useRemoteSync(onExpired: () => void) {
       window.removeEventListener("online", resume);
       window.removeEventListener("offline", offline);
     };
-  }, [client, onExpired]);
+  }, [client, onExpired, expiresAt]);
 
   return { status, locked, onDelta };
 }

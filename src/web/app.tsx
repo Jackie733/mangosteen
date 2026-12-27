@@ -166,7 +166,7 @@ function expireRemoteSession() {
 }
 
 function AccessGate() {
-  const { data: auth, isPending, isError, refetch } = useAuthQuery();
+  const { data: auth, dataUpdatedAt, isPending, isError, refetch } = useAuthQuery();
   const waiting = <div className="grid h-dvh place-items-center"><BrandMark className="size-9" /></div>;
   if (isPending) return waiting;
   if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean" ||
@@ -190,7 +190,7 @@ function AccessGate() {
   }
   return (
     <Suspense fallback={waiting}>
-      {auth.remote ? <RemoteWorkspace onExpired={expireRemoteSession} /> : <MangosteenShell />}
+      {auth.remote ? <RemoteWorkspace onExpired={expireRemoteSession} expiresAt={dataUpdatedAt + (auth.expiresInMs ?? 0)} /> : <MangosteenShell />}
     </Suspense>
   );
 }

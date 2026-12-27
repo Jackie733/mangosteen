@@ -87,6 +87,39 @@ test("loopback cannot skip remote login; strict host, origin, protocol and sessi
   expect((await call("/api/auth/login", "", { password })).status).toBe(429);
 });
 
+test("only authenticated foreground activity renews idle time, never past eight hours", async () => {
+  const minute = 60_000;
+  let now = 0;
+  listener = listenRemote(readRemoteConfig(dir)!, () => now);
+  const token = await login();
+  const activity = "/api/auth/activity";
+  const touch = (cookie: string, extra: Record<string, string> = {}, url = activity) => fetch(base + url, {
+    method: "POST", headers: { cookie, origin, "x-forwarded-proto": "https", ...extra },
+  });
+  now = 29 * minute;
+  expect((await touch("")).status).toBe(401);
+  expect((await touch(token, { origin: "https://another.test" })).status).toBe(403);
+  expect((await touch(token, {}, activity + "?project=other")).status).toBe(403);
+  expect((await call(activity, token, { timestamp: now })).status).toBe(400);
+  expect((await call(activity, token)).status).toBe(403);
+  expect(await (await call("/api/auth/status", token)).json()).toMatchObject({ expiresInMs: minute });
+  now = 30 * minute;
+  expect((await touch(token)).status).toBe(401);
+
+  const active = await login();
+  const start = now;
+  for (let elapsed = 20; elapsed < 480; elapsed += 20) {
+    now = start + elapsed * minute;
+    const res = await touch(active);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toEqual({ expiresInMs: Math.min(30, 480 - elapsed) * minute });
+  }
+  now = start + 480 * minute;
+  expect((await touch(active)).status).toBe(401);
+  expect(await (await call("/api/auth/status", active)).json()).toMatchObject({ authenticated: false });
+});
+
 test("peer check ignores spoofed forwarding headers", async () => {
   listener = listenRemote({ ...readRemoteConfig(dir)!, peer: "10.66.0.1" });
   expect((await call("/api/auth/status", "", undefined, { "x-forwarded-for": "10.66.0.1" })).status).toBe(403);
