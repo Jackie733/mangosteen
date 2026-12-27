@@ -137,7 +137,20 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     page.on("pageerror", e => errors.push(String(e)));
     page.on("request", req => { if (req.url().includes("remote-image.invalid")) errors.push("remote image"); });
     page.setDefaultTimeout(12_000);
-    await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+    const resize = async (width: number, height: number) => {
+      await page.setViewport({ width, height, isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+    };
+    const checkLayout = async () => {
+      await page.waitForFunction(() => {
+        const box = document.querySelector(".remote-workspace")!.getBoundingClientRect();
+        return Math.abs(box.bottom - window.visualViewport!.height - window.visualViewport!.offsetTop) < 1;
+      });
+      expect(await page.$$eval(".remote-workspace, .remote-scroll, .remote-actions, .remote-nav", els =>
+        els.filter(el => el.scrollWidth > el.clientWidth).map(el => el.className))).toEqual([]);
+      expect(await page.$$eval(".remote-workspace button", els =>
+        els.filter(el => el.getBoundingClientRect().height < 44).map(el => el.outerHTML.slice(0, 100)))).toEqual([]);
+    };
+    await resize(390, 844);
     const link = buildTaskDeepLink(origin, project.id, task.id)!;
     const login = async () => {
       await page.waitForSelector("#login-password");
@@ -163,10 +176,15 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     expect(handshakes).toBe(1);
     expect(page.url()).toBe(link);
     expect(await page.$('[data-testid="composer-input"]')).toBeNull();
+    await checkLayout();
     await screenshot(page, "task");
+    await resize(844, 390);
+    await checkLayout();
+    await resize(390, 844);
+    await checkLayout();
     expect(await page.$eval(messages, el => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(requests.some(p => p.endsWith("/diff"))).toBe(false);
-    await page.click('[aria-haspopup="dialog"]');
+    await page.click('[aria-label="查看变更"]');
     await page.waitForSelector('[data-testid="remote-files"] button');
     await page.click('[data-testid="remote-files"] button');
     await page.waitForFunction(() => document.querySelector("pre") && document.body.innerText.includes("restored"));
@@ -188,6 +206,17 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     gateway.publish("fixture", JSON.stringify({ ...delta, text: "继续更新" }));
     await page.waitForFunction(() => document.body.innerText.includes("继续更新"));
     expect(await page.$eval(messages, el => el.scrollTop)).toBe(40);
+    await resize(320, 568);
+    await checkLayout();
+    expect(await page.$eval(messages, el => el.scrollTop)).toBe(40);
+    await page.tap('[aria-label="回到最新消息"]');
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="remote-messages"]')!;
+      return el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+    });
+    await resize(390, 844);
+    await checkLayout();
+    await page.$eval(messages, el => { el.scrollTop = 40; el.dispatchEvent(new Event("scroll")); });
     temporaryFailure = true;
     await page.click('[aria-label="刷新"]');
     await page.waitForFunction(() => document.body.innerText.includes("同步失败"));
@@ -227,14 +256,39 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     await page.waitForSelector(messages);
     await page.click('[aria-label="返回"]');
     await page.waitForSelector(".remote-row");
+    await checkLayout();
     await screenshot(page, "list");
+    const fetched = requests.filter(p => p === "/api/tasks").length;
+    await page.type('[aria-label="筛选任务"]', "主题色");
+    expect(await page.$$eval(".remote-row", els => els.map(el => el.textContent))).toHaveLength(1);
+    expect(await page.$eval(".remote-row", el => el.textContent)).toContain(other.title);
+    await page.tap('[aria-label="清除筛选"]');
+    await page.waitForFunction(() => document.querySelectorAll(".remote-row").length === 2);
+    expect(requests.filter(p => p === "/api/tasks")).toHaveLength(fetched);
+    await page.tap('[aria-label="任务范围"] button:last-child');
+    await page.waitForFunction(() => document.body.innerText.includes("这里还没有任务"));
+    await page.tap('[aria-label="任务范围"] button:first-child');
+    await page.waitForSelector(".remote-row");
     await page.click('[aria-label="返回"]');
     await page.waitForFunction(() => document.body.innerText.includes("任务概览"));
     await page.waitForFunction(() => document.querySelectorAll(".remote-row").length === 3);
     const rows = await page.$$eval(".remote-row", els => els.map(el => el.textContent));
     expect(rows[0]).toContain(task.title);
     expect(rows[1]).toContain(other.title);
+    await checkLayout();
     await screenshot(page, "home");
+    await page.tap('[aria-label="更多选项"]');
+    await page.waitForSelector('[aria-label="外观"]');
+    await page.click('[aria-label="外观"] button:last-child');
+    expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe("dark");
+    await page.click('[aria-label="关闭选项"]');
+    await page.waitForSelector('[role="dialog"]', { hidden: true });
+    await screenshot(page, "home-dark");
+    await page.tap('[aria-label="更多选项"]');
+    await page.waitForSelector('[aria-label="外观"]');
+    await page.click('[aria-label="外观"] button:first-child');
+    await page.click('[aria-label="关闭选项"]');
+    await page.waitForSelector('[role="dialog"]', { hidden: true });
     await page.click(".remote-row");
     await page.waitForSelector(messages);
     expect(page.url()).toBe(link);
@@ -246,6 +300,7 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     expect(requests.some(p => p.includes("/activate") || p.includes("/turns"))).toBe(false);
     expect(requests.some(p => p.includes("/MangosteenShell-"))).toBe(false);
     expect(errors).toEqual([]);
+    await page.click('[aria-label="更多选项"]');
     await page.click('[aria-label="退出登录"]');
     await page.waitForSelector("#login-password");
 
@@ -268,7 +323,30 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     };
     await page.waitForSelector(actions + " textarea:enabled");
     await page.type(actions + " textarea", "检查主题色");
+    await checkLayout();
     await screenshot(page, "send");
+    // Simulate a keyboard that pans the visual viewport but leaves innerHeight unchanged.
+    await page.evaluate(() => {
+      const view = window.visualViewport!;
+      Object.defineProperties(view, {
+        height: { configurable: true, value: 410 }, offsetTop: { configurable: true, value: 48 },
+      });
+      view.dispatchEvent(new Event("resize"));
+    });
+    await checkLayout();
+    expect(await page.$eval(actions + " button[type=submit]", el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(458);
+    await page.evaluate(() => {
+      const view = window.visualViewport!;
+      Reflect.deleteProperty(view, "height");
+      Reflect.deleteProperty(view, "offsetTop");
+      view.dispatchEvent(new Event("scroll"));
+    });
+    await checkLayout();
+    await resize(320, 568);
+    await checkLayout();
+    expect(await page.$eval(actions + " textarea", el => (el as HTMLTextAreaElement).value)).toBe("检查主题色");
+    await resize(390, 844);
+    await checkLayout();
     await clickAction("发送");
     await page.waitForFunction(() => document.body.innerText.includes("结果待确认"));
     await page.reload();
@@ -278,7 +356,14 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     expect(requests.filter(p => p.endsWith("/turns"))).toHaveLength(1);
     await page.waitForSelector(actions + " input:enabled");
     await page.type(actions + " input", "dark");
+    await checkLayout();
     await screenshot(page, "answer");
+    await resize(844, 390);
+    await checkLayout();
+    await page.$eval(actions + " button[type=submit]", el => el.scrollIntoView({ block: "nearest" }));
+    expect(await page.$eval(actions + " button[type=submit]", el => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(390);
+    await resize(390, 844);
+    await checkLayout();
     await clickAction("提交回答");
     await page.waitForFunction(() => !document.body.innerText.includes("提交回答") && document.body.innerText.includes("已接受"));
     expect(answer).toBe("dark");
