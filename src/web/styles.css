@@ -1108,13 +1108,17 @@ body:has(.right-panel-resizer[data-dragging]) {
 }
 }
 
-/* The remote reader has one scroll port. Keep wide code inside the content column. */
+/* Only the authenticated phone workspace follows the visible keyboard viewport. */
 .remote-workspace {
+  position: fixed;
+  inset-inline: 0;
+  top: var(--remote-top, 0px);
+  height: var(--remote-height, 100dvh);
+  max-width: 44rem;
+  margin-inline: auto;
   display: flex;
   flex-direction: column;
-  max-width: 44rem;
-  height: 100dvh;
-  margin-inline: auto;
+  container: phone / size;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   background: var(--background);
 }
@@ -1133,18 +1137,94 @@ body:has(.right-panel-resizer[data-dragging]) {
   font-size: var(--type-lg);
   font-weight: 600;
 }
-.remote-section svg { width: 18px; height: 18px; color: var(--brand); }
-.remote-section span { font-size: var(--type-sm); color: var(--muted-foreground); }
+.remote-section span {
+  font-size: var(--type-sm);
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+}
+.remote-group {
+  background: var(--background);
+  border-radius: var(--space-4);
+}
+[data-theme="dark"] .remote-group { background: var(--surface); }
 .remote-row {
   display: flex;
   width: 100%;
-  min-height: 48px;
   align-items: center;
   gap: var(--space-3);
-  padding-block: var(--space-3);
+  padding: var(--space-4);
   text-align: start;
-  border-top: 1px solid var(--border);
   cursor: pointer;
 }
-.remote-row:active { background: var(--surface); }
+.remote-row:first-child { border-start-start-radius: inherit; border-start-end-radius: inherit; }
+.remote-row:last-child { border-end-start-radius: inherit; border-end-end-radius: inherit; }
+.remote-row + .remote-row { border-top: 1px solid var(--border); }
+.remote-row:active { background: var(--brand-soft); }
 .remote-row:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.remote-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--space-3);
+}
+.remote-icon svg { width: 20px; height: 20px; }
+.remote-segments {
+  display: flex;
+  padding: 3px;
+  border-radius: var(--space-3);
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+}
+.remote-segments button {
+  flex: 1;
+  color: var(--muted-foreground);
+  padding-inline: var(--space-2);
+}
+.remote-segments [aria-pressed="true"] {
+  color: var(--foreground);
+  background: var(--background);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--foreground) 12%, transparent);
+}
+.remote-sheet {
+  max-height: 88dvh;
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.remote-sheet > button[aria-label] {
+  top: 0;
+  inset-inline-end: calc(var(--space-2) + env(safe-area-inset-right));
+  width: 44px;
+  height: 44px;
+}
+.remote-actions { max-height: 48%; scroll-padding-block: var(--space-2); }
+.remote-actions button, .remote-segments button { min-height: 44px; }
+.remote-composer {
+  border: 1px solid var(--border);
+  padding: var(--space-2);
+  border-radius: var(--space-4);
+  background: var(--surface);
+}
+.remote-composer:focus-within { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand-soft); }
+.remote-composer textarea {
+  field-sizing: content;
+  min-height: 48px;
+  max-height: min(144px, 18cqh);
+}
+.remote-primary {
+  color: var(--brand-foreground);
+  background: var(--brand);
+  border-color: transparent;
+  border-radius: var(--space-3);
+  font-size: var(--type-base);
+}
+.remote-primary:is(:hover, :active) { background: color-mix(in srgb, var(--brand) 90%, var(--foreground)); }
+@container phone (height < 520px) {
+  .remote-nav, .remote-heading { padding-block: 0; }
+  .remote-heading h1 { font-size: var(--type-lg); line-height: 20px; -webkit-line-clamp: 1; }
+  .remote-actions { max-height: 55%; }
+  .remote-scroll { padding-block: var(--space-2); }
+}
+@container phone (height < 300px) {
+  .remote-actions { max-height: calc(100% - 48px); }
+  .remote-heading:has(~ .remote-actions:focus-within) { display: none; }
+}

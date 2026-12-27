@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Send, Square } from "lucide-react";
+import { ArrowUp, CircleCheck, MessageCircleQuestion, Radio, ShieldCheck, Square } from "lucide-react";
 import { reqJson } from "../api.ts";
 import { ApiError } from "../api_error.ts";
 import { Button } from "../components/ui/button.tsx";
@@ -89,8 +89,9 @@ export function TaskActions({ project, task, controls, disabled, onExpired }: Pr
 
   if (!controls.stop && !controls.canSend && !question && !pending && !note) return null;
   return (
-    <section aria-label="任务操作" className="max-h-[40dvh] shrink-0 overflow-y-auto border-t px-4 py-2">
-      {(pending || note) && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+    <section aria-label="任务操作" className="remote-actions shrink-0 overflow-y-auto overscroll-contain px-4 py-2">
+      {(pending || note) && <div role="status" className="flex flex-wrap items-center gap-2 py-1 text-sm text-muted-foreground">
+        {note === "已接受" && <CircleCheck aria-hidden className="size-4 text-success" />}
         {busy ? "发送中…" : pending ? "结果待确认" : note}
         {pending && !busy && <>
           <Button variant="outline" disabled={disabled} onClick={() => void request()}>查询结果</Button>
@@ -101,13 +102,16 @@ export function TaskActions({ project, task, controls, disabled, onExpired }: Pr
         </>}
       </div>}
       {!pending && <fieldset disabled={disabled || busy} className="min-w-0 disabled:opacity-60">
-        {controls.stop && <div className="flex items-center justify-between gap-3">
-          <span className="text-sm">{question ? "等待你的回答" : "当前运行"}</span>
-          <Button size="lg" variant="outline" className="text-destructive" onClick={() => {
+        {(controls.stop || question) && <div className="flex items-center justify-between gap-2 border-t pt-2">
+          <span className="flex items-center gap-2 text-sm font-medium">
+            {question ? <><MessageCircleQuestion className="size-5 text-warning" />等待你的回答</> :
+              <><Radio className="size-5 text-success" />当前运行</>}
+          </span>
+          {controls.stop && <Button variant="ghost" className="gap-1 rounded-full text-destructive" onClick={() => {
             if (window.confirm("停止这次运行？已产生的改动将保留。")) {
               void request("/api/tasks/" + task + "/stop", { runId: controls.runId });
             }
-          }}><Square />停止运行</Button>
+          }}><Square />停止运行</Button>}
         </div>}
         {question && <form key={question.id} className="grid gap-3 py-2" onSubmit={event => {
           event.preventDefault();
@@ -116,31 +120,30 @@ export function TaskActions({ project, task, controls, disabled, onExpired }: Pr
             runId: controls.runId, elicitationId: question.id, action: "accept", content,
           });
         }}>
-          <p className="font-medium [overflow-wrap:anywhere]">{question.message}</p>
-          {question.fields.map(f => <label key={f.key} className="grid min-w-0 gap-1 break-words text-sm">
+          <p className="text-lg font-medium [overflow-wrap:anywhere]">{question.message}</p>
+          {question.fields.map(f => <label key={f.key} className="grid min-w-0 gap-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
             {f.title}
             {f.description && <span className="text-muted-foreground">{f.description}</span>}
-            {f.options ? <select className="h-11 w-full rounded border bg-background px-2 text-lg" name={f.key} required={f.required}>
+            {f.options ? <select className="h-11 w-full min-w-0 rounded-xl border bg-surface px-3 text-lg text-foreground focus-visible:outline-brand" name={f.key} required={f.required}>
               <option value="">请选择</option>
               {f.options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
             </select> : <input name={f.key} autoComplete="off" maxLength={500} required={f.required}
-              className="h-11 w-full rounded border bg-background px-2 text-lg" />}
+              className="h-11 w-full min-w-0 rounded-xl border bg-surface px-3 text-lg text-foreground focus-visible:outline-brand" />}
           </label>)}
-          <Button type="submit" size="lg">提交回答</Button>
+          <Button type="submit" size="lg" className="remote-primary">提交回答</Button>
         </form>}
-        {controls.canSend && <form onSubmit={e => {
+        {controls.canSend && <form className="remote-composer" onSubmit={e => {
           e.preventDefault();
           void request("/api/tasks/" + task + "/turns", { revision: controls.revision, text: text.trim() });
         }}>
-          <label className="grid gap-1 text-xs text-muted-foreground">
-            询问 Codex · 只读沙箱
-            <textarea rows={2} className="w-full resize-none rounded-lg border bg-background p-2 text-lg text-foreground"
-              maxLength={1000} value={text} onChange={e => setText(e.target.value)} placeholder="输入问题或规划需求…" />
-          </label>
-          <div className="mt-2 flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            {text.trimStart().startsWith("/") ? "不支持斜杠命令" : text.length + " / 1000"}
-            <Button type="submit" size="lg" disabled={!text.trim() || text.trimStart().startsWith("/")}>
-              <Send />发送
+          <textarea aria-label="询问 Codex · 只读沙箱" rows={2}
+            className="block w-full resize-none bg-transparent px-2 py-1 text-lg outline-none"
+            maxLength={1000} value={text} onChange={e => setText(e.target.value)} placeholder="输入问题或规划需求…" />
+          <div className="mt-1 flex flex-wrap items-center gap-2 pl-2 text-xs text-muted-foreground">
+            <span className="mr-auto flex items-center gap-1"><ShieldCheck className="size-4" />Codex · 只读沙箱</span>
+            <span className="tabular-nums">{text.trimStart().startsWith("/") ? "不支持斜杠命令" : text.length + " / 1000"}</span>
+            <Button type="submit" className="remote-primary gap-1" disabled={!text.trim() || text.trimStart().startsWith("/")}>
+              <ArrowUp />发送
             </Button>
           </div>
         </form>}
