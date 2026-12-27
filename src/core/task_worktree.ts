@@ -82,7 +82,7 @@ export function taskWorktreesRootDir(): string {
   return path.join(resolveHubBaseDir(), "worktrees");
 }
 
-function projectWorktreeDir(projectRoot: string, taskId: string): string {
+export function projectWorktreeDir(projectRoot: string, taskId: string): string {
   const projHash = createHash("sha256").update(canonicalRoot(projectRoot)).digest("hex").slice(0, 12);
   return path.join(taskWorktreesRootDir(), projHash, taskId);
 }

@@ -31,6 +31,7 @@ type WebBundle = {
 };
 
 export interface WebAssets {
+  hasRemoteAsset(pathname: string): boolean;
   reloadWebBundle(opts?: { manual?: boolean; broadcast?: boolean }): Promise<{ reloaded: boolean }>;
   fetch(req: Request, url: URL): Promise<Response>;
 }
@@ -373,6 +374,10 @@ export async function createWebAssets(
 
   return {
     reloadWebBundle,
+    hasRemoteAsset(pathname) {
+      return ["/", "/app.js", "/styles.css", "/xterm.css", "/vendor/mermaid.min.js", "/vendor/chart.umd.min.js"].includes(pathname) ||
+        Object.hasOwn(BRAND_ASSETS, pathname) || (pathname.startsWith("/chunks/") && !!cachedWeb?.chunks.has(pathname));
+    },
     async fetch(req: Request, url: URL): Promise<Response> {
       const brandAsset = BRAND_ASSETS[url.pathname];
       if (brandAsset) {

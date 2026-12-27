@@ -134,6 +134,7 @@ export async function executeCliCommand(
         }
         password = setRemotePassword(dir, {
           bind: value("bind"), peer: value("peer"), origin: value("origin"), projects,
+          roots: projects.map(id => local.find(p => p.id === id)!.root),
           port: flags.has("port") ? Number(value("port")) : 14318,
         });
       } else if (action === "password") password = setRemotePassword(dir);

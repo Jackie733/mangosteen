@@ -189,7 +189,9 @@ export async function startMangosteenServer(options: {
     pendingStreamEvents.clear();
   };
 
-  const broadcastUi = (event: Record<string, unknown>) => {
+  let remoteAccess: ReturnType<typeof watchRemoteAccess> | undefined;
+  const broadcastUi = (event: Record<string, unknown>, source: "local" | "node" = "local") => {
+    if (source === "local") remoteAccess?.notify(event);
     if (uiSockets.size === 0) return;
     const hasProjectId = typeof event.projectId === "string" && event.projectId.length > 0;
     const projectId = hasProjectId
@@ -369,7 +371,7 @@ export async function startMangosteenServer(options: {
           ) {
             remotePreviewProxy?.closeForNodeTask(nodeId, ev.taskId);
           }
-          broadcastUi(ev);
+          broadcastUi(ev, "node");
           emitHubEvent(ev);
           const nodeName = typeof ev.nodeName === "string" ? ev.nodeName : nodeTunnel?.getNodeDisplayName(nodeId);
           dispatchAttentionWebhook(ev, { nodeId, nodeName });
@@ -840,7 +842,7 @@ export async function startMangosteenServer(options: {
 
   void feishu?.start();
 
-  const remoteAccess = hubMode ? watchRemoteAccess(hubDir, actualPort) : undefined;
+  if (hubMode) remoteAccess = watchRemoteAccess(hubDir, actualPort, { executor, webAssets });
   let shutdownPromise: Promise<void> | null = null;
   const serverHandle: MangosteenServerHandle = {
     port: actualPort,
