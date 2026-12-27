@@ -287,6 +287,7 @@ export function detectRateLimitOrQuotaError(output: string, exitCode: number | n
  */
 export function pickRecommendedFailoverTarget(input: {
   current: ModelTarget;
+  allowedTargets?: readonly ModelTarget[];
   harnesses: HarnessInfo[];
   modelVisibility?: HubModelVisibilityConfig | null;
   activeCooldowns?: Array<{ harness: string; model: string; until: number }>;
@@ -320,6 +321,7 @@ export function pickRecommendedFailoverTarget(input: {
       const info = h.models.find((m) => m.id === modelId);
       if (info && !isModelVisible(input.modelVisibility, h.id, info)) continue;
       if (`${h.id}::${modelId}` === currentKey) continue;
+      if (input.allowedTargets && !input.allowedTargets.some(t => t.harness === h.id && t.model === modelId)) continue;
       if (isCooling(h.id, modelId)) continue;
       const pool = resolveQuotaPool(h.id, modelId).quotaPool;
       const tierScore = info?.tier === "sota" ? 2 : info?.tier === "balanced" ? 1 : 0;

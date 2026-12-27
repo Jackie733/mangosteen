@@ -4,6 +4,7 @@ import type { CodeRootLockLease } from "../../core/code_lock.ts";
 import { canonicalRoot } from "../../core/fs.ts";
 import type {
   AgentAction,
+  AgentRunRecord,
   AttachmentMeta,
   DeliverySuggestResponse,
   DriverCapabilities,
@@ -110,6 +111,11 @@ export interface StartRunOptions {
   skillName?: string;
   runnerOverride?: ModelTarget;
   userMessageId?: string;
+  retry?: {
+    input: NonNullable<AgentRunRecord["reviewInput"]>;
+    receipt: NonNullable<AgentRunRecord["reviewRetry"]>;
+    revision: number;
+  };
   forceFreshHandoff?: boolean;
   /** Dispatches a native no-arg `/compact` slash prompt on an active protocol session. */
   forceNativeCompact?: boolean;

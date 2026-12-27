@@ -895,9 +895,9 @@ export async function upsertTaskRun(
   root: string,
   taskId: string,
   run: AgentRunRecord,
-  opts?: { consumeQueuedTurnId?: string; allocateDispatchSeq?: boolean },
+  opts?: { consumeQueuedTurnId?: string; allocateDispatchSeq?: boolean; expectedRevision?: number },
 ): Promise<TaskState> {
-  return mutateTask(root, taskId, undefined, (current) => {
+  return mutateTask(root, taskId, opts?.expectedRevision, (current) => {
     const idx = current.runs.findIndex((r) => r.id === run.id);
     const nextRuns =
       idx === -1
@@ -916,10 +916,14 @@ export async function upsertTaskRun(
       }
       nextDispatchSeq = floor + 1;
     }
+    const retriedId = run.reviewRetry?.retryOfRunId;
+    const resolvedFailure = retriedId && run.status === "succeeded" && current.attentionReason &&
+      current.runs.find(r => r.id === retriedId)?.errorSummary === current.attentionReason;
     return {
       state: {
         ...current,
         runs: nextRuns,
+        ...(resolvedFailure ? { attentionReason: null } : {}),
         queuedTurns: nextQueuedTurns,
         ...(nextDispatchSeq !== undefined ? { nextDispatchSeq } : {}),
       },

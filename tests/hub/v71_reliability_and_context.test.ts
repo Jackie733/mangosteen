@@ -11,6 +11,7 @@ import {
   enqueueTurn,
   initProject,
   readTaskState,
+  rewindTaskToMessage,
   runTaskChecks,
   tasksIndexPath,
   updateProjectConfig,
@@ -589,4 +590,102 @@ describe("v7.1 Area 3: Context Inspector Lite (metrics, snapshot persistence & p
     expect(switchJson.preview.handoffMarkdown).toContain("Context Inspector API");
     expect(switchJson.preview.sections.some((s) => s.key === "role_prefix")).toBe(true);
   });
+});
+
+describe("Review retry API", () => {
+  async function failedReview() {
+    const root = makeTempGitRepo();
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Review retry" });
+    const tree = await createTaskWorktree(root, id);
+    const file = path.join(tree.path!, "src/shared.ts");
+    fs.writeFileSync(file, "original\n");
+    let attempts = 0;
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: ({ target }) => ({
+        steerMode: "none", tokenStreaming: true, nativeResume: false,
+        osSandbox: target.harness === "codex" ? "native" : "none",
+      }),
+      attach: (_child, options) => {
+        attempts++;
+        if (attempts > 1) options.onReplyText("审查完成");
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done: Promise.resolve(attempts === 1 ? { exitCode: 1, errorMessage: "429 rate limit" } : { exitCode: 0 }),
+          cancel() {}, flush() {}, readReplyTail: () => "",
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "first" }, { id: "second" }]), makeHarness("agy", [{ id: "weak" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+    });
+    await executor.dispatchTaskTurn(root, id, { text: "/review focus", runnerOverride: { harness: "codex", model: "first" } });
+    await waitForIdle(executor, root, id);
+    const server = await startMangosteenServer({ root, port: 0, hubMode: false, writeDiscovery: false, executor });
+    serverHandles.push(server);
+    const state = () => readTaskState(root, id);
+    const source = state().runs[0]!;
+    expect(source.status).toBe("failed");
+    expect(executor.nativeReviewTargets().map(t => t.model)).toEqual(["first", "second"]);
+    expect(source.reviewInput?.sourceMessageId).toBe(state().messages[0]!.id);
+    const body = { runId: source.id, revision: state().revision, idempotencyKey: "retry-1" };
+    const post = (payload: object, taskId = id) => fetch(`${server.url}/api/tasks/${taskId}/retry`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
+    });
+    return { root, id, file, executor, source, body, post, state, count: () => attempts };
+  }
+
+  test("coalesces concurrent requests, persists the receipt and leaves queued turns alone", async () => {
+    const { root, id, executor, source, body, post, state, count } = await failedReview();
+    await enqueueTurn(root, id, { text: "保持排队", mode: "auto" });
+    const request = { ...body, revision: state().revision, target: { harness: "codex", model: "second" } };
+    const results = await Promise.all([post(request), post(request)]);
+    expect(results.map(r => r.status)).toEqual([200, 200]);
+    await waitForIdle(executor, root, id);
+    const retry = state().runs.at(-1)!;
+    expect(retry.reviewRetry?.retryOfRunId).toBe(source.id);
+    expect(retry.reviewInput).toEqual(source.reviewInput);
+    expect(retry.model).toBe("second");
+    for (const response of [...results, await post(request)]) expect(await response.json()).toEqual({ runId: retry.id });
+    expect((await post({ ...request, target: undefined })).status).toBe(409);
+    expect((await post({ ...request, revision: state().revision, idempotencyKey: "other" })).status).toBe(409);
+    expect(state().queuedTurns.map(t => t.text)).toEqual(["保持排队"]);
+    expect(count()).toBe(2);
+  }, 20000);
+
+  test("rejects forged fields, wrong task, stale revision, sandbox downgrade and rewind", async () => {
+    const { root, id, source, body, post, state, count } = await failedReview();
+    const other = await createTask(root, { title: "Another task" });
+    expect((await post(body, other.id)).status).toBe(409);
+    expect((await post({ ...body, action: "turn" })).status).toBe(400);
+    expect((await post({ ...body, target: { harness: "codex", model: "first", cwd: "/" } })).status).toBe(400);
+    expect((await post({ ...body, revision: body.revision - 1 })).status).toBe(409);
+    expect((await post({ ...body, target: { harness: "codex", model: "missing" } })).status).toBe(403);
+    expect((await post({ ...body, target: { harness: "agy", model: "weak" } })).status).toBe(403);
+    await rewindTaskToMessage(root, id, { messageId: source.reviewInput!.sourceMessageId, mode: "conversation_only" });
+    expect((await post({ ...body, revision: state().revision })).status).toBe(409);
+    expect(count()).toBe(1);
+  }, 20000);
+
+  test("rejects dirty file drift, changed base, expired snapshots and legacy records", async () => {
+    const { root, file, id, source, body, post, state, count } = await failedReview();
+    fs.writeFileSync(file, "modified\n");
+    expect((await post(body)).status).toBe(409);
+    fs.writeFileSync(file, "original\n");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    git("commit", "--allow-empty", "-m", "advance base");
+    expect((await post(body)).status).toBe(409);
+    git("reset", "--soft", "HEAD~1");
+    git("update-ref", "-d", `refs/mangosteen/reviews/${id}/${source.id}`);
+    expect(git("for-each-ref", `refs/mangosteen/reviews/${id}/`).length).toBe(0);
+    expect((await post(body)).status).toBe(409);
+    await upsertTaskRun(root, id, { ...source, reviewInput: undefined });
+    expect((await post({ ...body, revision: state().revision })).status).toBe(409);
+    expect(count()).toBe(1);
+  }, 20000);
 });

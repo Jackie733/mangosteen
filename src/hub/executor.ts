@@ -4,6 +4,7 @@ import { attachmentFileName, taskAttachmentsDir } from "../core/attachments.ts";
 import {
   appendTaskMessage,
   captureTaskReviewSnapshot,
+  deleteWorktreeSnapshotRef,
   ensureTaskWorktreeMounted,
   getTaskDiff,
   inspectTaskWorktree,
@@ -69,7 +70,8 @@ import { ElicitationBroker } from "./elicitation_broker.ts";
 import { snapshotTrustedRunImages } from "./media_ingest.ts";
 import { DeliverySummarizer } from "./executor/delivery_summarizer.ts";
 import { PostRunPipeline } from "./executor/post_run_pipeline.ts";
-import { RunSupervisor } from "./executor/run_supervisor.ts";
+import { parseReviewRetry, resolveReviewRetry, unavailableReview } from "./executor/review_retry.ts";
+import { RunSupervisor, type LaunchRunInput } from "./executor/run_supervisor.ts";
 import { SessionCoordinator } from "./executor/session_coordinator.ts";
 import { TurnDispatcher } from "./executor/turn_queue.ts";
 import {
@@ -85,7 +87,7 @@ import {
 } from "./executor/types.ts";
 import { HarnessCatalog } from "./harness_catalog.ts";
 import { matchNativeHarnessSlashCommand } from "./harness_slash_commands.ts";
-import { isHarnessDisabled } from "./model_visibility.ts";
+import { isHarnessDisabled, isModelVisible } from "./model_visibility.ts";
 import { resolveEffectiveMcpServers } from "./mcp_config.ts";
 import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
@@ -133,6 +135,7 @@ export type {
 };
 
 export class HubExecutor {
+  private readonly pendingReviewRetries = new Map<string, Promise<string>>();
   private readonly listeners = new Set<(event: Record<string, unknown>) => void>();
   private readonly driverRegistry: RunDriverRegistry;
   private readonly getHubPreferences: NonNullable<HubExecutorOptions["getHubPreferences"]>;
@@ -643,6 +646,41 @@ export class HubExecutor {
     });
   }
 
+  nativeReviewTargets(): ModelTarget[] {
+    const targets: ModelTarget[] = [];
+    for (const h of this.getHarnessesSnapshot()) {
+      if (!h.installed) continue;
+      for (const model of h.models) {
+        const target = { harness: h.id, model: model.id };
+        const caps = this.driverRegistry.capabilitiesFor({ target, action: "review", targetHarnessInfo: h });
+        if (caps?.osSandbox === "native") targets.push(target);
+      }
+    }
+    return targets;
+  }
+
+  async retryReview(root: string, taskId: string, body: unknown): Promise<string> {
+    const base = canonicalRoot(root);
+    const request = parseReviewRetry(body);
+    const { idempotencyKey, requestHash } = request.receipt;
+    const key = JSON.stringify([base, taskId, idempotencyKey, requestHash]);
+    const pending = this.pendingReviewRetries.get(key);
+    if (pending) return pending;
+
+    const state = readTaskState(base, taskId);
+    if (state.id !== taskId) return unavailableReview();
+    const resolved = resolveReviewRetry(base, state, request);
+    if ("runId" in resolved) return resolved.runId;
+    const start = this.withExclusiveTaskLock(base, taskId, "任务正在运行，请稍后重试", () =>
+      this.startRunInternal(resolved.options));
+    this.pendingReviewRetries.set(key, start);
+    try {
+      return await start;
+    } finally {
+      this.pendingReviewRetries.delete(key);
+    }
+  }
+
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
     return this.turns.dispatchTaskTurn(root, taskId, input);
   }
@@ -782,11 +820,13 @@ export class HubExecutor {
     if (isGeneral && (opts.action === "review" || opts.action === "summarize")) {
       throw new MangosteenError("invalid_input", "通用会话未绑定代码仓库，不支持代码审查或交付总结");
     }
-    const { codeRoot } = opts.remotePlan ? { codeRoot: opts.remotePlan.tree } : await ensureTaskWorktreeMounted(base, opts.taskId, {
+    // Retries require the existing checkout. Never remount it or run project setup on a retry.
+    const mounted = opts.remotePlan || opts.retry ? null : await ensureTaskWorktreeMounted(base, opts.taskId, {
       activeTaskIds: this.getActiveTaskIdsForRoot(base),
     });
     opts.summarySignal?.throwIfAborted();
     const task = readTaskState(base, opts.taskId);
+    const codeRoot = opts.remotePlan?.tree ?? mounted?.codeRoot ?? resolveTaskCodeRoot(base, task.worktree, opts.taskId);
 
     if (opts.runnerOverride) {
       validateModelTarget(opts.runnerOverride, "runnerOverride");
@@ -795,6 +835,15 @@ export class HubExecutor {
       opts.runnerOverride ?? resolveConversationTarget(harnesses, task.runs, this.getHubPreferences().modelVisibility);
     const target = resolveTargetVariant(requestedTarget, harnesses);
     const targetHarnessInfo = harnesses.find((h) => h.id === target.harness);
+    if (opts.retry) {
+      if (task.revision !== opts.retry.revision || !task.worktree.path ||
+          codeRoot !== canonicalRoot(task.worktree.path)) return unavailableReview();
+      const model = targetHarnessInfo?.models.find(m => m.id === target.model);
+      if (!targetHarnessInfo?.installed || !model ||
+          !isModelVisible(this.getHubPreferences().modelVisibility, target.harness, model)) {
+        throw new MangosteenError("forbidden", "此节点没有可用的目标审查模型");
+      }
+    }
     if (opts.remotePlan && (isGeneral || opts.action !== "plan" || target.harness !== "codex" ||
         target.model !== opts.runnerOverride?.model || !targetHarnessInfo?.installed)) return forbidden();
     const runId = opts.remotePlan?.runId ?? makeRunId();
@@ -833,6 +882,7 @@ export class HubExecutor {
     let fallbackFreshPrompt: string | (() => string) | undefined;
     let nativeSlashPrompt: NativeSlashPromptPayload | undefined;
     let fallbackNativeSlashPrompt: (() => NativeSlashPromptPayload) | undefined;
+    let reviewInput: LaunchRunInput["reviewInput"];
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
     let baseBranchHeadBefore: string | null = null;
@@ -865,18 +915,35 @@ export class HubExecutor {
       promptSections = builtDelivery.sections;
       truncatedSections = builtDelivery.truncatedSections;
     } else if (opts.action === "review") {
-      const [diffRes, resolvedBaseTip, reviewSnap] = await Promise.all([
-        getTaskDiff(base, opts.taskId),
+      const captureReview = () => captureTaskReviewSnapshot(base, opts.taskId, runId).catch(() => ({
+        commitOid: null, baseHead: null, refName: null,
+      }));
+      const [diffRes, resolvedBaseTip, initialSnapshot] = await Promise.all([
+        getTaskDiff(base, opts.taskId, { syncIndex: !opts.retry }),
         task.worktree.enabled
           ? resolveBaseBranchTipAsync(base, task.worktree.baseBranch, task.worktree.baseRef)
           : Promise.resolve(null),
-        captureTaskReviewSnapshot(base, opts.taskId, runId).catch(() => ({
-          commitOid: null,
-          baseHead: null,
-          refName: null,
-        })),
+        opts.retry ? null : captureReview(),
       ]);
       codeTreeBefore = diffRes.observation.fingerprint;
+      const { baselineHead } = diffRes.observation;
+      if (opts.userMessageId && codeTreeBefore && baselineHead && resolvedBaseTip && task.worktree.enabled) {
+        reviewInput = {
+          sourceMessageId: opts.userMessageId,
+          codeTreeHash: codeTreeBefore,
+          baselineHead,
+          baseBranchHead: resolvedBaseTip,
+        };
+      }
+      if (opts.retry && (!reviewInput || reviewInput.codeTreeHash !== opts.retry.input.codeTreeHash ||
+          baselineHead !== opts.retry.input.baselineHead || resolvedBaseTip !== opts.retry.input.baseBranchHead)) {
+        return unavailableReview();
+      }
+      const reviewSnap = initialSnapshot ?? await captureReview();
+      if (!reviewSnap.refName) {
+        if (opts.retry) return unavailableReview();
+        reviewInput = undefined;
+      }
       // Pin a hidden review snapshot commit (works cleanly for both clean AND dirty worktrees)
       // so follow-up incremental reviews can diff snapshot-to-snapshot accurately.
       headBefore = reviewSnap.commitOid ?? (diffRes.observation.dirty ? null : (diffRes.observation.head ?? null));
@@ -1170,6 +1237,8 @@ export class HubExecutor {
 
     const launched = await this.supervisor.launchRun({
       remoteCheck: opts.remotePlan?.check,
+      reviewInput,
+      retry: opts.retry,
       base,
       taskId: opts.taskId,
       codeRoot,
@@ -1214,6 +1283,13 @@ export class HubExecutor {
       trackedCheckCommands,
       collectSessionTitle:
         (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
+    }).catch(error => {
+      // A rejected request owns no run. Do not leave a pinned copy or prompt behind.
+      if (opts.retry && !readTaskState(base, opts.taskId).runs.some(run => run.id === runId)) {
+        deleteWorktreeSnapshotRef(base, `refs/mangosteen/reviews/${opts.taskId}/${runId}`);
+        fs.rmSync(contextPath, { force: true });
+      }
+      throw error;
     });
 
     this.pipeline.attach({

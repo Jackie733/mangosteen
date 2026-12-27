@@ -322,6 +322,10 @@ export async function handleTaskRoutes(
       currentBaseBranchHead: inspection?.currentBaseBranchHead ?? null,
       runtime,
     });
+    const latest = detail.state.runs.filter(run => run.action !== "summarize").at(-1);
+    if (latest?.status === "failed" && latest.reviewInput?.nativeReadOnly) {
+      detail.nativeReviewTargets = ctx.executor.nativeReviewTargets();
+    }
     const activeRun = ctx.executor.listActiveRuns(base).find((r) => r.taskId === taskId) ?? null;
     const preview = ctx.previewManager.getPreview(base, taskId);
     return jsonResponse({ detail, activeRun, preview });
@@ -383,6 +387,11 @@ export async function handleTaskRoutes(
     const detail = getTask(base, taskId, { runtime });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse({ detail });
+  }
+
+  if (method === "POST" && sub === "retry") {
+    const runId = await ctx.executor.retryReview(base, taskId, await readBody(req));
+    return jsonResponse({ runId });
   }
 
   if (method === "POST" && sub === "turns") {

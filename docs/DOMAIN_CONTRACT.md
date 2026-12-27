@@ -47,3 +47,12 @@
 4. **Worktree 安全保护**：非 `force` 清理绝不静默丢弃含未提交改动或独有提交的 Worktree；合入主干前强制校验主仓无脏改动，遇冲突自动中止。
 5. **跨 Harness 统一指令**：核心指令 `/plan`、`/review`、`/check`、`/compact` 与仓库 `SKILL.md` 均由 Mangosteen 统一解析调度，不依赖单家 CLI 私有斜杠语法。
 6. **无 MCP Server**：Mangosteen 不暴露 MCP Server 边界，统一由 Hub 执行器主动驱动各 Coding Agent CLI。
+
+## 3. 失败审查的恢复契约
+
+本地项目接口 `POST /api/tasks/:id/retry` 仅接受 `runId`、正整数 `revision`、`idempotencyKey` 和可选的 `target`（`harness`、`model`、可选 `reasoningEffort`）。省略目标时沿用原运行模型。禁止提交动作、提示、权限和目录。公网询问入口不开放此接口。
+
+- 仅处理本任务最近一次非总结运行，且须为未回退的失败 `slash_review`。任务须处于打开且空闲状态。成功返回 `{ runId }`，表示本次尝试的运行标识。
+- 任务内同键同参数合并，已受理请求先查回执再校验版本。相同来源换键不得重复启动。非法字段返回 400，目标不可用或隔离降级返回 403，版本过期、来源不明、键冲突或任务忙返回 409。
+- `AgentRunRecord.reviewInput` 保存原消息 ID、内容指纹、Diff 基线、上游 tip 和原生只读能力。`reviewRetry` 保存 `retryOfRunId`、幂等键及规范请求摘要，与已有握手重试的 `parentRunId` 独立。回执随运行记录保留，超出历史窗口后拒绝重放。
+- 两个字段均为可选，沿用现有磁盘格式。旧任务可读，缺证据时重新发起审查。回退版本前等待运行结束，同步回退 Web 与 Hub，避免旧 Web 用普通消息恢复审查。

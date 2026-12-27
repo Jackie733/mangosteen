@@ -73,12 +73,13 @@ export function TaskRecoveryBanner({
     () =>
       pickRecommendedFailoverTarget({
         current: currentTarget,
+        allowedTargets: failedRun?.reviewInput?.nativeReadOnly ? detail.nativeReviewTargets ?? [] : undefined,
         harnesses,
         modelVisibility,
         activeCooldowns: nodeCooldowns.activeCooldowns,
         poolCooldowns: nodeCooldowns.poolCooldowns,
       }),
-    [currentTarget, harnesses, modelVisibility, nodeCooldowns],
+    [currentTarget, harnesses, modelVisibility, nodeCooldowns, failedRun, detail.nativeReviewTargets],
   );
 
   if (!hasAnyAttention && idleQueuedCount === 0) {
@@ -89,7 +90,9 @@ export function TaskRecoveryBanner({
     failedRun?.failureCategory ?? (failedRun?.rateLimited ? "rate_limit" : "execution_error");
   const isRateOrQuota = category === "rate_limit" || category === "quota_exhausted";
   const isInterrupted = category === "hub_interrupted";
-  const isContextOverflow = category === "context_overflow";
+  const isReview = failedRun?.action === "review";
+  const unavailableReview = isReview && (!failedRun.reviewInput || failedRun.rewound);
+  const isContextOverflow = !isReview && category === "context_overflow";
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
   const hasDiff =
     !isGeneral && (detail.diffStats.filesChanged > 0 || detail.diffStats.additions > 0 || detail.diffStats.deletions > 0);
@@ -107,19 +110,22 @@ export function TaskRecoveryBanner({
   const dispatchContinuation = async (target: ModelTarget, text: string, actionKey: string, updateComposerModel: boolean) => {
     setWorking(actionKey);
     try {
-      if (updateComposerModel) {
-        patchDraft(draftKey, { runnerOverride: target });
-      }
-      await api.dispatchTurn(
-        state.id,
-        {
+      if (failedRun?.action === "review") {
+        await api.retryReview(state.id, {
+          runId: failedRun.id,
+          revision: state.revision,
+          idempotencyKey: failedRun.id,
+          ...(updateComposerModel ? { target } : {}),
+        }, projectId);
+      } else {
+        await api.dispatchTurn(state.id, {
           text,
           mode: state.mode,
           runnerOverride: target,
           dispatch: "send",
-        },
-        projectId,
-      );
+        }, projectId);
+        if (updateComposerModel) patchDraft(draftKey, { runnerOverride: target });
+      }
       invalidateProjectTasks(projectId, state.id);
     } catch (err) {
       showToast(err instanceof Error ? err.message : "继续执行失败", "error");
@@ -197,13 +203,14 @@ export function TaskRecoveryBanner({
           {hasAttentionFailure ? (
             <>
               <Badge size="sm" variant={isRateOrQuota || isInterrupted ? "warning" : "error"}>
-                {FAILURE_CATEGORY_LABEL[category]}
+                {isReview && "审查 · "}{FAILURE_CATEGORY_LABEL[category]}
               </Badge>
               {state.attentionReason && state.attentionReason !== FAILURE_CATEGORY_LABEL[category] && (
                 <span className="font-medium text-foreground">
                   {state.attentionReason}
                 </span>
               )}
+              {unavailableReview && <span>原审查版本不可用，请使用 /review 审查当前版本。</span>}
               {isInterrupted && hasDiff && (
                 <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
                   +{detail.diffStats.additions} -{detail.diffStats.deletions} · {detail.diffStats.filesChanged} 文件
@@ -242,7 +249,7 @@ export function TaskRecoveryBanner({
             </Button>
           )}
 
-          {hasAttentionFailure && failoverTarget && failoverLabel && (
+          {hasAttentionFailure && !unavailableReview && failoverTarget && failoverLabel && (
             <Button
               type="button"
               size="xs"
@@ -260,11 +267,11 @@ export function TaskRecoveryBanner({
               }
             >
               <ArrowRightLeft aria-hidden="true" className="size-3.5" />
-              <span>换模型继续 ({failoverLabel})</span>
+              <span>{isReview ? "换模型审查" : "换模型继续"} ({failoverLabel})</span>
             </Button>
           )}
 
-          {hasAttentionFailure && !isContextOverflow && (
+          {hasAttentionFailure && !unavailableReview && !isContextOverflow && (
             <Button
               type="button"
               size="xs"
@@ -284,7 +291,7 @@ export function TaskRecoveryBanner({
               }
             >
               <RefreshCw aria-hidden="true" className="size-3.5" />
-              <span>{isInterrupted ? "基于当前改动继续" : "重试当前模型"}</span>
+              <span>{isReview ? "重试审查" : isInterrupted ? "基于当前改动继续" : "重试当前模型"}</span>
             </Button>
           )}
 

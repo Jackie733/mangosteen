@@ -1,6 +1,8 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect } from "bun:test";
 import type { Page } from "puppeteer-core";
-import { createTask, enqueueTurn, initProject } from "../../src/core/engine.ts";
+import { createTask, createTaskWorktree, enqueueTurn, initProject, readTaskState } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
@@ -228,4 +230,98 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
       await browser.close();
     }
   }, 45_000);
+});
+
+describe("Failed review recovery", () => {
+  for (const queued of [false, true]) {
+    for (const switchModel of [false, true]) {
+      runTest(`${queued ? "queued" : "immediate"} review / ${switchModel ? "switch" : "retry"} keeps focus, permissions and lead`, async () => {
+        const root = makeTempGitRepo();
+        await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+        const { id } = await createTask(root, { title: "Independent review" });
+        const worktree = await createTaskWorktree(root, id);
+        const file = join(worktree.path!, "input.ts");
+        const lead = { harness: "agy", model: "gemini-4-neon" } as const;
+        const agy = makeHarness("agy", "Antigravity", "gemini-3.1-pro-high");
+        agy.models.push({ id: lead.model, label: lead.model, tier: "sota", source: "detected" });
+        const actions: string[] = [];
+        const launches: { policy: string; model: string; resumed?: string; focused: boolean }[] = [];
+        const capabilities = { steerMode: "none", tokenStreaming: true, nativeResume: true, osSandbox: "native" } as const;
+        const driver: HarnessRunDriver = {
+          id: "mock",
+          canHandle: () => true,
+          resolveSpawn: ({ action }) => {
+            actions.push(action);
+            return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
+          },
+          capabilities: () => capabilities,
+          attach: (_child, opts) => {
+            launches.push({ policy: opts.permissionPolicy, model: opts.model, resumed: opts.resumedSessionId,
+              focused: opts.prompt.includes("### Specific Review Request\n只检查空输入") });
+            if (launches.length === 1) {
+              writeFileSync(file, "export const input = '';\n");
+              opts.onSessionId("lead-session");
+            }
+            const failed = launches.length === 2;
+            if (!failed) opts.onReplyText("完成");
+            return {
+              driverId: "mock", capabilities,
+              done: Promise.resolve(failed ? { exitCode: 1, errorMessage: "429 rate limit exceeded" } : { exitCode: 0 }),
+              cancel() {}, flush() {}, readReplyTail: () => "",
+            };
+          },
+        };
+        const executor = new HubExecutor({
+          initialHarnesses: [makeHarness("codex", "Codex", "gpt-5.4"), agy],
+          driverRegistry: new RunDriverRegistry([driver]),
+        });
+        const waitIdle = async (count: number) => {
+          const deadline = Date.now() + 8000;
+          while (launches.length < count || executor.isTaskBusy(root, id)) {
+            if (Date.now() > deadline) throw new Error(`Expected ${count} runs, got ${launches.length}`);
+            await Bun.sleep(25);
+          }
+        };
+        await executor.dispatchTaskTurn(root, id, { text: "实现输入处理", mode: "auto", runnerOverride: lead });
+        await waitIdle(1);
+        const review = { text: "/review 只检查空输入", mode: "auto", runnerOverride: { harness: "codex", model: "gpt-5.4" } } as const;
+        if (queued) {
+          await enqueueTurn(root, id, review);
+          await executor.resumeQueuedTurns(root, id);
+        } else {
+          await executor.dispatchTaskTurn(root, id, review);
+        }
+        await waitIdle(2);
+        const before = readFileSync(file, "utf8");
+        const server = await startMangosteenServer({ root, port: 0, writeDiscovery: false, hubMode: false, executor });
+        handles.push(server);
+        const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+        const browser = await puppeteer.launch({ executablePath: browserEnv!.chromePath, headless: browserEnv!.headless,
+          args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+        try {
+          const page: Page = await browser.newPage();
+          await page.setViewport({ width: 1440, height: 900 });
+          await page.goto(`${server.url}/?task=${id}`, { waitUntil: "networkidle0" });
+          const button = switchModel ? "recovery-switch-model-btn" : "recovery-continue-btn";
+          await page.waitForSelector(`[data-testid="${button}"]`, { timeout: 5000 });
+          await page.click(`[data-testid="${button}"]`);
+          await waitIdle(3);
+          expect({ action: actions[2], ...launches[2] }).toEqual({
+            action: "review", policy: "active_review", resumed: undefined, focused: true,
+            model: switchModel ? agy.defaultModel! : "gpt-5.4",
+          });
+          expect(readFileSync(file, "utf8")).toBe(before);
+          expect(readTaskState(root, id).attentionReason).toBeNull();
+          expect(readTaskState(root, id).messages.filter(m => m.role === "user")).toHaveLength(2);
+          await page.waitForSelector('[data-testid="composer-input"]');
+          await page.type('[data-testid="composer-input"]', "continue");
+          await page.click('[data-testid="composer-send-btn"]');
+          await waitIdle(4);
+          expect(launches[3]?.model).toBe(lead.model);
+        } finally {
+          await browser.close();
+        }
+      }, 35000);
+    }
+  }
 });
