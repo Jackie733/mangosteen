@@ -12,8 +12,9 @@ import {
   writeNodeClientConfig,
 } from "../hub/nodes/node_registry.ts";
 import { startMangosteenNode } from "../hub/nodes/node_runtime.ts";
-import { isAutoRegistrableProjectRoot, readDaemonInfo, registerHubProject, resolveHubDir } from "../hub/registry.ts";
+import { isAutoRegistrableProjectRoot, readDaemonInfo, readHubConfig, registerHubProject, resolveHubDir } from "../hub/registry.ts";
 import { ensureAuthCredentials, isLoopbackBind, resetAuthPassword } from "../server/auth.ts";
+import { disableRemote, readRemoteConfig, revokeRemoteSessions, setRemotePassword } from "../server/remote_config.ts";
 import { startMangosteenServer } from "../server/index.ts";
 import { resolveForegroundServePort, type ParsedArgs } from "./args.ts";
 import { runDeploymentCheck } from "./check.ts";
@@ -108,6 +109,44 @@ export async function executeCliCommand(
               : "";
           process.stdout.write(`[${item.derivedStatus}] ${item.id}  ${item.title}${diff}\n`);
         }
+      }
+      return 0;
+    }
+
+    case "remote": {
+      const action = positionals[0];
+      const dir = resolveHubDir();
+      const allowed = action === "enable" ? ["bind", "peer", "port", "origin", "projects", "json"] : ["json"];
+      if (positionals.length !== 1 || [...flags.keys()].some(k => !allowed.includes(k))) {
+        throw new MangosteenError("invalid_input", "远程入口参数错误，请查看 mgs --help");
+      }
+      let password: string | undefined;
+      if (action === "enable") {
+        const value = (name: string) => {
+          const input = flags.get(name);
+          if (typeof input !== "string" || !input.trim()) throw new MangosteenError("invalid_input", `需要 --${name}`);
+          return input.trim();
+        };
+        const projects = value("projects").split(",").map(id => id.trim());
+        const local = readHubConfig().projects;
+        if (projects.some(id => local.filter(p => p.id === id).length !== 1)) {
+          throw new MangosteenError("invalid_input", "只可启用已注册的本地项目 ID");
+        }
+        password = setRemotePassword(dir, {
+          bind: value("bind"), peer: value("peer"), origin: value("origin"), projects,
+          port: flags.has("port") ? Number(value("port")) : 14318,
+        });
+      } else if (action === "password") password = setRemotePassword(dir);
+      else if (action === "revoke") revokeRemoteSessions(dir);
+      else if (action === "disable") disableRemote(dir);
+      else if (action !== "status") throw new MangosteenError("invalid_input", "请使用 mgs remote enable | status | password | revoke | disable");
+      const cfg = readRemoteConfig(dir);
+      const summary = cfg ? { bind: cfg.bind, peer: cfg.peer, port: cfg.port, origin: cfg.origin, projects: cfg.projects, mode: cfg.mode } : null;
+      if (asJson) printJson({ settings: summary, password });
+      else {
+        process.stdout.write(summary ? `远程入口配置（非在线探测）：${JSON.stringify(summary)}\n` : "远程入口已禁用\n");
+        if (password) process.stdout.write(`远程口令（仅显示一次）：${password}\n`);
+        if (action === "revoke") process.stdout.write("已更新远程会话代次，Hub 将断开所有旧连接。\n");
       }
       return 0;
     }
