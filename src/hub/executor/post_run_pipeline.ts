@@ -739,7 +739,7 @@ export class PostRunPipeline {
                 : [];
             const persistedQuestions = normalizedQuestions.length > 0 ? normalizedQuestions : undefined;
             if (
-              opts.action === "plan" &&
+              !opts.remotePlan && opts.action === "plan" &&
               succeeded &&
               !persistedQuestions &&
               shouldPersistPlanReply(persistedReplyText, planHashBefore !== null)
@@ -798,7 +798,7 @@ export class PostRunPipeline {
           } else if ((succeeded || (hibernation.hibernated && hibernation.clean)) && capturedSessionId) {
             // Independent review runs never resume, so skip storing a dead cursor while still
             // preserving failure attention notifications below when a review fails.
-            if (opts.action !== "review") {
+            if (!opts.remotePlan && opts.action !== "review") {
               // On native `/compact`, only advance past the `/compact` message pair if there were
               // no intervening unsynced messages (e.g. independent `/review` or other-model replies).
               let effectiveSyncedMessageId = latestMessageId;

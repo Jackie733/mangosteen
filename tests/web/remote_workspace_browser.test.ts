@@ -3,12 +3,14 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Page } from "puppeteer-core";
-import { appendTaskMessage, createTask, initProject } from "../../src/core/engine.ts";
+import { appendTaskMessage, createTask, createTaskWorktree, initProject } from "../../src/core/engine.ts";
+import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
+import type { HarnessInfo } from "../../src/hub/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { buildTaskDeepLink } from "../../src/hub/notifications.ts";
 import { registerHubProject, resolveHubDir } from "../../src/hub/registry.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
-import { setRemotePassword } from "../../src/server/remote_config.ts";
+import { configureRemoteGrant, setRemotePassword } from "../../src/server/remote_config.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { runTest, browserEnv, handles, makeTempGitRepo } = createBrowserTestHarness();
@@ -59,9 +61,11 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
       const headers = new Headers(req.headers);
       headers.set("x-forwarded-proto", "https");
       headers.set("accept-encoding", "identity");
-      return fetch(upstream + url.pathname + url.search, {
+      const response = await fetch(upstream + url.pathname + url.search, {
         method: req.method, headers, body: req.method === "POST" ? await req.text() : undefined,
       });
+      if (url.pathname.endsWith("/turns") && response.ok) return Response.json({}, { status: 502 });
+      return response;
     },
     websocket: {
       open(ws) {
@@ -86,7 +90,34 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
   const password = setRemotePassword(dir, {
     bind: host, peer: host, origin, port: Number(new URL(upstream).port), projects: [project.id], roots: [project.root],
   });
-  const executor = new HubExecutor({ harnessProbe: async () => [] });
+  const harness: HarnessInfo = {
+    id: "codex", label: "Codex", installed: true, executable: "/bin/true", subscription: "none",
+    models: [{ id: "test-model", tier: "fast", source: "detected" }], defaultModel: "test-model", detectedAt: Date.now(),
+  };
+  let answer = "";
+  let launches = 0;
+  const executor = new HubExecutor({
+    initialHarnesses: [harness], harnessProbe: async () => [harness],
+    driverRegistry: new RunDriverRegistry([{
+      id: "codex_app_server", canHandle: () => true,
+      resolveSpawn: () => ({ command: "/bin/true", args: [], displayCommand: "test", stdioPipe: false }),
+      capabilities: () => ({ nativeResume: false, steerMode: "none", tokenStreaming: true, osSandbox: "native" }),
+      attach(_, options) {
+        launches++;
+        const { promise, resolve } = Promise.withResolvers<{ exitCode: number }>();
+        void options.onElicitationRequest!({
+          message: "使用哪个主题？", source: "codex_user_input",
+          fields: [{ key: "theme", kind: "text", title: "主题", required: true }],
+        }).then(result => { answer = String(result.content?.theme); });
+        return {
+          driverId: "codex_app_server", done: promise, cancel: () => resolve({ exitCode: 1 }),
+          capabilities: { nativeResume: false, steerMode: "none", tokenStreaming: true },
+          flush() {}, readReplyTail: () => "",
+        };
+      },
+    }]),
+  });
+  const runtime = executor.getRuntimeSignalsForRoot.bind(executor);
   executor.getRuntimeSignalsForRoot = () => new Map([
     [other.id, { isRunning: true, waitingElicitationCount: 0 }],
     [task.id, { isRunning: false, waitingElicitationCount: 1 }],
@@ -217,8 +248,47 @@ runTest("authenticates a phone deep link, scopes live updates, restores after re
     expect(errors).toEqual([]);
     await page.click('[aria-label="退出登录"]');
     await page.waitForSelector("#login-password");
+
+    // Only the isolated test repository receives a grant. Discard the accepted POST
+    // response at the proxy, then reload and recover through the GET receipt.
+    executor.getRuntimeSignalsForRoot = runtime;
+    await createTaskWorktree(root, other.id);
+    configureRemoteGrant(dir, project.id, {
+      project: project.id, stop: true, answer: true, turn: { uid: process.getuid!(), model: "test-model" },
+    });
+    await Bun.sleep(1250);
+    await page.goto(buildTaskDeepLink(origin, project.id, other.id)!);
+    await login();
+    const actions = 'section[aria-label="任务操作"]';
+    const clickAction = async (label: string) => {
+      await page.waitForFunction((sel, text) => [...document.querySelectorAll<HTMLButtonElement>(sel + " button")]
+        .some(b => b.innerText.includes(text) && !b.matches(":disabled")), {}, actions, label);
+      await page.evaluate((sel, text) => [...document.querySelectorAll<HTMLButtonElement>(sel + " button")]
+        .find(b => b.innerText.includes(text))!.click(), actions, label);
+    };
+    await page.waitForSelector(actions + " textarea:enabled");
+    await page.type(actions + " textarea", "检查主题色");
+    await screenshot(page, "send");
+    await clickAction("发送");
+    await page.waitForFunction(() => document.body.innerText.includes("结果待确认"));
+    await page.reload();
+    await clickAction("查询结果");
+    await page.waitForFunction(() => document.body.innerText.includes("已接受"));
+    expect(launches).toBe(1);
+    expect(requests.filter(p => p.endsWith("/turns"))).toHaveLength(1);
+    await page.waitForSelector(actions + " input:enabled");
+    await page.type(actions + " input", "dark");
+    await screenshot(page, "answer");
+    await clickAction("提交回答");
+    await page.waitForFunction(() => !document.body.innerText.includes("提交回答") && document.body.innerText.includes("已接受"));
+    expect(answer).toBe("dark");
+    page.once("dialog", dialog => void dialog.accept());
+    await clickAction("停止运行");
+    await page.waitForFunction(() => document.querySelector('section[aria-label="任务操作"] textarea:enabled'));
+    expect(executor.listActiveRuns(root)).toHaveLength(0);
+    expect(errors).toEqual([]);
   } finally {
     await browser.close();
     await gateway.stop(true);
   }
-}, 45_000);
+}, 75_000);

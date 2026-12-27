@@ -23,6 +23,8 @@ import {
   taskHandoffPath,
   taskRunsDir,
 } from "../core/engine.ts";
+import { validateElicitationResponseContent } from "../core/elicitation.ts";
+import { conflict, forbidden, isolatedTree, remoteControls, type RemoteAction, type RemoteGrant } from "./remote_actions.ts";
 import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
 import {
@@ -551,7 +553,7 @@ export class HubExecutor {
     root: string,
     taskId: string,
     runId?: string,
-    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number },
+    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean },
   ): Promise<boolean> {
     return this.supervisor.cancelTaskRun(root, taskId, runId, opts);
   }
@@ -588,6 +590,57 @@ export class HubExecutor {
     }
     this.supervisor.shutdownAll();
     await this.supervisor.waitForWorkerShutdown(1500);
+  }
+
+  // Remote commands never enter the desktop slash-command, steer or queue paths.
+  async executeRemoteAction(root: string, taskId: string, action: RemoteAction, authorize: () => RemoteGrant, runId: string) {
+    const grant = authorize();
+    const state = readTaskState(root, taskId);
+    if (state.id !== taskId || state.status !== "open") return conflict();
+    const controls = remoteControls(this, root, state, grant);
+    if (action.kind !== "turn") {
+      if (action.runId !== controls.runId) return conflict();
+      if (action.kind === "stop") {
+        if (!controls.stop) return forbidden();
+        if (!await this.cancelTaskRun(root, taskId, action.runId, { exact: true })) return conflict();
+      } else {
+        if (!grant.answer) return forbidden();
+        const question = controls.questions.find(q => q.id === action.elicitationId);
+        if (!question) return conflict();
+        const item = this.listPendingElicitations(root).find(q => q.elicitationId === question.id && q.runId === action.runId);
+        if (!item || Object.keys(action.content).some(k => !question.fields.some(f => f.key === k)) ||
+            !validateElicitationResponseContent(item.fields, action.content).ok) return conflict();
+        this.elicitationBroker.resolve({ root, runId: action.runId, elicitationId: question.id,
+          response: { action: "accept", content: action.content } });
+      }
+      this.emit({ type: "task.updated", root, taskId });
+      return action.runId;
+    }
+    const turn = grant.turn;
+    if (!turn || !action.text.trim() || action.text.trimStart().startsWith("/") ||
+        action.text.length > 1000 || Buffer.byteLength(action.text) > 3000) return forbidden();
+    if (!controls.canSend || state.revision !== action.revision) return conflict();
+    const tree = isolatedTree(root, state);
+    if (!tree) return forbidden();
+    return this.withExclusiveTaskLock(root, taskId, "任务忙", async () => {
+      const check = () => {
+        const current = authorize().turn;
+        if (!current || current.model !== turn.model || current.uid !== process.getuid?.()) forbidden();
+        const latest = readTaskState(root, taskId);
+        if (latest.status !== "open" || isolatedTree(root, latest) !== tree ||
+            [...this.getActiveTaskIdsForRoot(root)].some(id => id !== taskId)) conflict();
+      };
+      const { message } = await appendTaskMessage(root, taskId, {
+        role: "user", mode: "plan", text: action.text, autoTitle: false,
+      }, { revision: action.revision, check });
+      this.emit({ type: "task.updated", root, taskId });
+      check();
+      return this.startRunInternal({
+        root, taskId, action: "plan", mode: "plan", userText: action.text, dispatchReason: "user",
+        userMessageId: message.id, runnerOverride: { harness: "codex", model: turn.model },
+        forceFreshHandoff: true, remotePlan: { runId, tree, check },
+      });
+    });
   }
 
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
@@ -729,7 +782,7 @@ export class HubExecutor {
     if (isGeneral && (opts.action === "review" || opts.action === "summarize")) {
       throw new MangosteenError("invalid_input", "通用会话未绑定代码仓库，不支持代码审查或交付总结");
     }
-    const { codeRoot } = await ensureTaskWorktreeMounted(base, opts.taskId, {
+    const { codeRoot } = opts.remotePlan ? { codeRoot: opts.remotePlan.tree } : await ensureTaskWorktreeMounted(base, opts.taskId, {
       activeTaskIds: this.getActiveTaskIdsForRoot(base),
     });
     opts.summarySignal?.throwIfAborted();
@@ -742,7 +795,9 @@ export class HubExecutor {
       opts.runnerOverride ?? resolveConversationTarget(harnesses, task.runs, this.getHubPreferences().modelVisibility);
     const target = resolveTargetVariant(requestedTarget, harnesses);
     const targetHarnessInfo = harnesses.find((h) => h.id === target.harness);
-    const runId = makeRunId();
+    if (opts.remotePlan && (isGeneral || opts.action !== "plan" || target.harness !== "codex" ||
+        target.model !== opts.runnerOverride?.model || !targetHarnessInfo?.installed)) return forbidden();
+    const runId = opts.remotePlan?.runId ?? makeRunId();
     this.deliverySummarizer.trackSummaryRun(opts.summarizeToken, runId);
 
     const runsDir = taskRunsDir(base, opts.taskId);
@@ -766,7 +821,7 @@ export class HubExecutor {
       hubLanguage: hubPrefs.outputLanguage,
     });
     const isConversationalAction = opts.action === "turn" || opts.action === "plan" || opts.action === "heal";
-    const effectiveMcp = isConversationalAction
+    const effectiveMcp = isConversationalAction && !opts.remotePlan
       ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
       : { servers: [], skipped: [], signature: "" };
 
@@ -1085,7 +1140,7 @@ export class HubExecutor {
       }
       return resolved;
     };
-    const freshInputMetas = isConversationalAction
+    const freshInputMetas = isConversationalAction && !opts.remotePlan
       ? [
           ...(opts.attachments ?? []),
           ...task.attachments.filter((a) => a.source !== "assistant").slice(-6),
@@ -1098,8 +1153,8 @@ export class HubExecutor {
       isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
         ? resolveInputAttachments(freshInputMetas)
         : undefined;
-    const extraDirs = fs.existsSync(attDir) ? [attDir] : [];
-    const preRunImageSnapshot = isConversationalAction
+    const extraDirs = !opts.remotePlan && fs.existsSync(attDir) ? [attDir] : [];
+    const preRunImageSnapshot = isConversationalAction && !opts.remotePlan
       ? snapshotTrustedRunImages({
           harness: target.harness,
           codeRoot,
@@ -1114,6 +1169,7 @@ export class HubExecutor {
     );
 
     const launched = await this.supervisor.launchRun({
+      remoteCheck: opts.remotePlan?.check,
       base,
       taskId: opts.taskId,
       codeRoot,

@@ -60,7 +60,7 @@ export function useRemoteSync(onExpired: () => void) {
         try {
           const state = await api.authStatus(controller.signal);
           if (auth !== controller) return;
-          if (!state?.authenticated || !state.remote || state.mode !== "read-only") return onExpired();
+          if (!state?.authenticated || !state.remote || (state.mode !== "read-only" && state.mode !== "controlled")) return onExpired();
           setLocked(false);
         } catch (error) {
           if (auth !== controller) return;

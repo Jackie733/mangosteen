@@ -84,6 +84,7 @@ import {
 } from "./types.ts";
 
 export interface LaunchRunInput {
+  remoteCheck?: () => void;
   base: string;
   taskId: string;
   codeRoot: string;
@@ -624,13 +625,18 @@ export class RunSupervisor {
     root: string,
     taskId: string,
     runId?: string,
-    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number },
+    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean },
   ): Promise<boolean> {
     const base = canonicalRoot(root);
     const key = makeTaskKey(base, taskId);
+    if (opts?.exact) {
+      const active = this.getActiveHandle(base, taskId);
+      if (!active || active.runId !== runId || active.root !== base || active.taskId !== taskId ||
+          active.status !== "running" || active.cancelled) return false;
+    }
     let cancelledAny = false;
 
-    const pipelineAbort = this.pipelineAbortControllers.get(key);
+    const pipelineAbort = opts?.exact ? undefined : this.pipelineAbortControllers.get(key);
     if (pipelineAbort && !pipelineAbort.signal.aborted) {
       pipelineAbort.abort();
       cancelledAny = true;
@@ -790,7 +796,7 @@ export class RunSupervisor {
   async launchRun(input: LaunchRunInput): Promise<LaunchedRunContext> {
     const isReview = input.action === "review";
     const isSummarize = input.action === "summarize";
-    const isReadOnlyAction = isReview || isSummarize;
+    const isReadOnlyAction = isReview || isSummarize || !!input.remoteCheck;
     const isPlan = input.action === "plan";
     const permissionPolicy: RunPermissionPolicy = isReadOnlyAction ? "active_review" : isPlan ? "plan" : "write";
     const lockMode = isReadOnlyAction || isPlan ? "read" : "write";
@@ -811,7 +817,16 @@ export class RunSupervisor {
 
     input.summarySignal?.throwIfAborted();
 
-    const baseSpawnEnv = buildSanitizedChildEnv({
+    if (input.remoteCheck) {
+      input.remoteCheck();
+      if (!nativeReadOnly || driver.id !== "codex_app_server" || input.target.harness !== "codex" ||
+          input.canResume || input.mcpServers?.length || input.extraDirs?.length || input.inputAttachments?.length) {
+        throw new MangosteenError("forbidden", "远程询问必须使用独立只读沙箱");
+      }
+    }
+    const baseSpawnEnv = input.remoteCheck ? {
+      HOME: process.env.HOME, PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8",
+    } : buildSanitizedChildEnv({
       purpose: "agent",
       harness: input.target.harness,
       overrides: {
@@ -935,7 +950,7 @@ export class RunSupervisor {
       const isCodexAppServer = driver.warmPoolProtocol === "codex";
       const workerScope = isReadOnlyAction ? "readonly" : "lead";
       const useWarmPool = Boolean(
-        spawnSpec.stdioPipe &&
+        !input.remoteCheck && spawnSpec.stdioPipe &&
           this.workerPool.isHarnessEnabled(input.target.harness) &&
           (Boolean(acpProfile) || isCodexAppServer),
       );
@@ -976,6 +991,7 @@ export class RunSupervisor {
         child = leasedWorker.worker.child;
       } else {
         workerMode = "ephemeral";
+        input.remoteCheck?.();
         child = spawn(spawnSpec.command, spawnSpec.args, {
           cwd: input.codeRoot,
           detached: true,
@@ -1254,10 +1270,11 @@ export class RunSupervisor {
         onWarning: (msg) => {
           appendLog(`\n[warning] ${msg}\n`);
         },
-        onApprovalRequest: createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
+        onApprovalRequest: input.remoteCheck ? () => false : createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
           ...(isPlan ? { allowedWritePaths: [taskPlanPath(input.base, input.taskId)] } : {}),
         }),
         onElicitationRequest: async (req) => {
+          if (input.remoteCheck && req.source !== "codex_user_input") return { action: "cancel" };
           return this.deps.elicitationBroker.request(input.runId, req);
         },
         onCancelElicitation: (elicitationId, source) => {

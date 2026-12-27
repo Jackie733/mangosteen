@@ -3,7 +3,7 @@ import type { TaskSummary, TaskMessage, TaskDiffStats, ChangedFile } from "../..
 import { reqJson } from "../api.ts";
 import { ApiError } from "../api_error.ts";
 
-export type Project = { id: string; name: string };
+export type Project = { id: string; name: string; controlled?: boolean };
 export type Task = Pick<TaskSummary, "id" | "title" | "status" | "derivedStatus" | "isRunning" | "updatedAt">;
 export type InboxTask = Task & { projectId: string };
 export interface Inbox { tasks: InboxTask[]; running: InboxTask[]; truncated: boolean }
@@ -11,6 +11,7 @@ export interface TaskList { items: Task[]; truncated: boolean }
 export type Message = Pick<TaskMessage, "id" | "role" | "at" | "text" | "runId"> & { truncated: boolean };
 export interface Conversation {
   detail: {
+    controls?: import("./TaskActions.tsx").Controls;
     state: { id: string; title: string; status: string; messages: Message[] };
     isRunning: boolean;
     truncated: boolean;
