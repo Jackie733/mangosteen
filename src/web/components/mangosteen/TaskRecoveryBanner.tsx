@@ -79,7 +79,7 @@ export function TaskRecoveryBanner({
   const isRateOrQuota = category === "rate_limit" || category === "quota_exhausted";
   const isInterrupted = category === "hub_interrupted";
   const isReview = failedRun?.action === "review";
-  const unavailableReview = isReview && (!failedRun.reviewInput || failedRun.rewound);
+  const unavailableReview = isReview && (!failedRun.reviewInput?.snapshot || failedRun.rewound);
   const isContextOverflow = !isReview && category === "context_overflow";
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
   const hasDiff =
@@ -201,6 +201,7 @@ export function TaskRecoveryBanner({
               {failoverTarget === null && !unavailableReview && (
                 <span>当前节点暂无符合权限、费用和冷却条件的备用模型。</span>
               )}
+              {isReview && !unavailableReview && <span>重试将读取原快照，之后的改动请用 /review 另行审查。</span>}
               {unavailableReview && <span>原审查版本不可用，请使用 /review 审查当前版本。</span>}
               {isInterrupted && hasDiff && (
                 <Badge size="sm" variant="secondary" className="font-mono tabular-nums">

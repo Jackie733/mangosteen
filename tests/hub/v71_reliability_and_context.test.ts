@@ -1,3 +1,4 @@
+import { taskRunsDir } from "../../src/core/task_store.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -624,6 +625,7 @@ describe("Review retry API", () => {
     const tree = await createTaskWorktree(root, id);
     const file = path.join(tree.path!, "src/shared.ts");
     fs.writeFileSync(file, "original\n");
+    const reads: string[] = [];
     let attempts = 0;
     const driver: HarnessRunDriver = {
       id: "mock",
@@ -634,6 +636,7 @@ describe("Review retry API", () => {
         osSandbox: target.harness === "codex" ? "native" : "none",
       }),
       attach: (_child, options) => {
+        reads.push(fs.readFileSync(path.join(options.cwd, "src/shared.ts"), "utf8"));
         attempts++;
         if (attempts > 1) options.onReplyText("审查完成");
         return {
@@ -661,7 +664,7 @@ describe("Review retry API", () => {
     const post = (payload: object, taskId = id) => fetch(`${server.url}/api/tasks/${taskId}/retry`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload),
     });
-    return { root, id, file, executor, source, body, post, state, count: () => attempts };
+    return { reads, root, id, file, executor, source, body, post, state, count: () => attempts };
   }
 
   test("coalesces concurrent requests, persists the receipt and leaves queued turns alone", async () => {
@@ -696,11 +699,26 @@ describe("Review retry API", () => {
     expect(count()).toBe(1);
   }, 20000);
 
-  test("rejects dirty file drift, changed base, expired snapshots and legacy records", async () => {
-    const { root, file, id, source, body, post, state, count } = await failedReview();
+  test("a retained failed review can retry A after the active checkout changed to B", async () => {
+    const { file, root, id, executor, body, post, reads, state } = await failedReview();
     fs.writeFileSync(file, "modified\n");
+    expect((await post(body)).status).toBe(200);
+    await waitForIdle(executor, root, id);
+    expect(reads).toEqual(["original\n", "original\n"]);
+    expect(state().messages.some(m => m.role === "reviewer")).toBeTrue();
+    expect(state().latestReview).toBeNull();
+  }, 20000);
+
+  test("a changed review manifest is rejected before starting a process", async () => {
+    const { root, id, source, body, post, count } = await failedReview();
+    fs.appendFileSync(path.join(taskRunsDir(root, id), `${source.id}.review.json`), " ");
     expect((await post(body)).status).toBe(409);
-    fs.writeFileSync(file, "original\n");
+    expect(count()).toBe(1);
+  }, 20000);
+
+  test("rejects changed base, expired snapshots and legacy records", async () => {
+    const { root, id, source, body, post, state, count } = await failedReview();
+
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
     git("commit", "--allow-empty", "-m", "advance base");
     expect((await post(body)).status).toBe(409);

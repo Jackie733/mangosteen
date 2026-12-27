@@ -83,7 +83,12 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
     typeof input.codeTreeHash !== "string" || !SHA256_RE.test(input.codeTreeHash) ||
     typeof input.baselineHead !== "string" || !GIT_REF_RE.test(input.baselineHead) ||
     typeof input.baseBranchHead !== "string" || !GIT_REF_RE.test(input.baseBranchHead) ||
-    typeof input.nativeReadOnly !== "boolean"
+    typeof input.nativeReadOnly !== "boolean" ||
+    (input.snapshot !== undefined && (!isRecord(input.snapshot) ||
+      typeof input.snapshot.runId !== "string" || !TOKEN_ID_RE.test(input.snapshot.runId) ||
+      typeof input.snapshot.commit !== "string" || !GIT_REF_RE.test(input.snapshot.commit) ||
+      ![input.snapshot.requirements, input.snapshot.scope, input.snapshot.manifestHash].every(v => typeof v === "string" && SHA256_RE.test(v)) ||
+      !["full", "partial"].includes(String(input.snapshot.coverage))))
   )) throw new MangosteenError("corrupt_record", "审查输入记录损坏");
   if (retry !== undefined && (
     !input || !isRecord(retry) ||

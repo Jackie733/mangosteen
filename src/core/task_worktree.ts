@@ -1,3 +1,4 @@
+import { computeCommitContentTreeFingerprint } from "./git.ts";
 import { createHash } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
@@ -405,6 +406,7 @@ export async function createTaskWorktree(
     baseRef?: string;
     remote?: string;
     ignoreSetupFailure?: boolean;
+    skipSetup?: boolean;
   } = {},
 ): Promise<TaskWorktreeState> {
   assertTaskId(taskId);
@@ -623,26 +625,38 @@ export async function createTaskWorktree(
 
     // Project-wide `base` lock is released; continue config copy & setup under the outer `canonicalWtPath` write lock.
     const { baseState } = created;
-    const copiedFiles = await copyGitIgnoredConfigsAsync(base, wtPath, projectMeta);
-
-    let setupStatus: "ok" | "failed" | "skipped" = "skipped";
-    let setupError: string | undefined;
-    const setupScript = projectMeta?.worktree?.setupScript?.trim();
-    if (setupScript) {
-      const res = await runSetupScript(wtPath, base, setupScript);
-      setupStatus = res.status;
-      setupError = res.error;
+    if (opts.skipSetup) {
+      const pending: TaskWorktreeState = { ...baseState, setupStatus: "pending" };
+      await updateTaskMeta(base, taskId, { worktree: pending });
+      return pending;
     }
-
-    const wtState: TaskWorktreeState = {
-      ...baseState,
-      setupStatus,
-      ...(setupError ? { setupError } : {}),
-      ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
-    };
-    await updateTaskMeta(base, taskId, { worktree: wtState });
-    return wtState;
+    return initializeWorktree(base, taskId, baseState, projectMeta);
   });
+}
+
+async function initializeWorktree(
+  base: string, taskId: string, baseState: TaskWorktreeState, projectMeta: ProjectMetadata | null,
+) {
+  const wtPath = baseState.path!;
+  const copiedFiles = await copyGitIgnoredConfigsAsync(base, wtPath, projectMeta);
+
+  let setupStatus: "ok" | "failed" | "skipped" = "skipped";
+  let setupError: string | undefined;
+  const setupScript = projectMeta?.worktree?.setupScript?.trim();
+  if (setupScript) {
+    const res = await runSetupScript(wtPath, base, setupScript);
+    setupStatus = res.status;
+    setupError = res.error;
+  }
+
+  const wtState: TaskWorktreeState = {
+    ...baseState,
+    setupStatus,
+    ...(setupError ? { setupError } : {}),
+    ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
+  };
+  await updateTaskMeta(base, taskId, { worktree: wtState });
+  return wtState;
 }
 
 const inFlightWorktreeMounts = new Map<
@@ -658,7 +672,7 @@ const inFlightWorktreeMounts = new Map<
 export async function ensureTaskWorktreeMounted(
   projectRoot: string,
   taskId: string,
-  opts: { activeTaskIds?: ReadonlySet<string> } = {},
+  opts: { activeTaskIds?: ReadonlySet<string>; skipSetup?: boolean } = {},
 ): Promise<{
   codeRoot: string;
   worktree: TaskWorktreeState;
@@ -698,7 +712,17 @@ export async function ensureTaskWorktreeMounted(
     return { codeRoot: base, worktree: state.worktree, remounted: false };
   }
   if (state.worktree.path && fs.existsSync(state.worktree.path)) {
-    return { codeRoot: canonicalRoot(state.worktree.path), worktree: state.worktree, remounted: false };
+    const codeRoot = canonicalRoot(state.worktree.path);
+    if (!opts.skipSetup && state.worktree.setupStatus === "pending") {
+      return withCodeRootLock(codeRoot, "write", { kind: "worktree:create", taskId }, async () => {
+        const { worktree } = readTaskState(base, taskId);
+        if (worktree.path !== state.worktree.path) throw new MangosteenError("conflict", "任务工作树已变更");
+        const ready = worktree.setupStatus === "pending"
+          ? await initializeWorktree(base, taskId, worktree, readProjectMetaOrNull(base)) : worktree;
+        return { codeRoot, worktree: ready, remounted: false };
+      });
+    }
+    return { codeRoot, worktree: state.worktree, remounted: false };
   }
   if (state.status === "closed") {
     throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再挂载 Worktree");
@@ -706,7 +730,9 @@ export async function ensureTaskWorktreeMounted(
   const mountKey = `${base}::${taskId}`;
   const existingMount = inFlightWorktreeMounts.get(mountKey);
   if (existingMount) {
-    return existingMount;
+    const result = await existingMount;
+    return !opts.skipSetup && result.worktree.setupStatus === "pending"
+      ? ensureTaskWorktreeMounted(base, taskId, opts) : result;
   }
   const mountPromise = (async () => {
     const branchMode = resolveTaskBranchMode(state.worktree);
@@ -722,12 +748,14 @@ export async function ensureTaskWorktreeMounted(
       taskId,
       branchMode === "attach"
         ? {
+            skipSetup: opts.skipSetup,
             branchMode: "attach",
             branch: state.worktree.branch ?? undefined,
             branchSource: attachSource,
             baseBranch: state.worktree.baseBranch ?? undefined,
           }
         : {
+            skipSetup: opts.skipSetup,
             branchMode: "spawn",
             baseBranch: state.worktree.baseBranch ?? undefined,
             baseRef: state.worktree.baseRef ?? undefined,
@@ -863,7 +891,7 @@ function taskComparisonBase(codeRoot: string, worktree: TaskWorktreeState): stri
 }
 
 /** Compare with incorporated upstream, not the task's creation commit. */
-async function taskComparisonBaseAsync(codeRoot: string, worktree: TaskWorktreeState): Promise<string | null> {
+export async function taskComparisonBaseAsync(codeRoot: string, worktree: TaskWorktreeState): Promise<string | null> {
   if (resolveTaskBranchMode(worktree) === "attach") {
     return worktree.baseHead;
   }
@@ -993,9 +1021,7 @@ export async function inspectTaskWorktree(
   }
 
   const branchMode = resolveTaskBranchMode(wt);
-  const trackUpstreamTip =
-    exists &&
-    (branchMode !== "attach" || (Boolean(wt.baseBranch) && wt.baseBranch !== wt.branch));
+  const trackUpstreamTip = hasOwnCodeTree;
   const [snap, currentBaseBranchHead] = await Promise.all([
     observeGitSnapshot(codeRoot, opts.fresh ? { bypassCoalesce: true } : undefined),
     trackUpstreamTip ? resolveBaseBranchTipAsync(base, wt.baseBranch, wt.baseRef) : Promise.resolve(null),
@@ -1025,6 +1051,7 @@ export async function inspectTaskWorktree(
     await updateTaskIndexDiffStats(base, taskId, diffStats, {
       currentCodeTreeHash: snap?.fingerprint ?? null,
       currentBaseBranchHead,
+      currentBaselineHead: baseHead ?? currentBaseBranchHead,
     }).catch(() => {});
   }
 
@@ -1660,6 +1687,7 @@ export async function captureTaskReviewSnapshot(
   projectRoot: string,
   taskId: string,
   runId: string,
+  opts: { deferPin?: boolean } = {},
 ): Promise<{
   commitOid: string | null;
   baseHead: string | null;
@@ -1672,14 +1700,21 @@ export async function captureTaskReviewSnapshot(
   const codeRoot = resolveTaskCodeRoot(base, state.worktree, taskId);
   if (!fs.existsSync(codeRoot) || !(await isGitRepoDirAsync(codeRoot))) return empty;
 
-  const snap = await observeGitSnapshot(codeRoot);
+  const snap = await observeGitSnapshot(codeRoot, { bypassCoalesce: true });
   const baseHead = snap?.head && /^[0-9a-f]{7,64}$/i.test(snap.head) ? snap.head : null;
   if (!baseHead) return empty;
-  const snapshotCommit = await captureWorkingTreeTreeOid(codeRoot, baseHead);
-  const commitOid = /^[0-9a-f]{7,64}$/i.test(snapshotCommit) ? snapshotCommit : baseHead;
+  const commitOid = await captureWorkingTreeTreeOid(codeRoot, baseHead, { strict: true });
+  const [after, fingerprint] = await Promise.all([
+    observeGitSnapshot(codeRoot, { bypassCoalesce: true }),
+    computeCommitContentTreeFingerprint(codeRoot, commitOid),
+  ]);
+  if (!fingerprint || after?.head !== baseHead || after.fingerprint !== fingerprint || snap?.fingerprint !== fingerprint) {
+    throw new MangosteenError("conflict", "捕获期间代码有变化，请等待工作区稳定后重新审查");
+  }
+
   const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
   const refName = `refs/mangosteen/reviews/${taskId}/${safeTag}`;
-  await pinWorktreeSnapshotRefAsync(codeRoot, refName, commitOid);
+  if (!opts.deferPin) await pinWorktreeSnapshotRefAsync(codeRoot, refName, commitOid, true);
   return { commitOid, baseHead, refName };
 }
 

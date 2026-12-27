@@ -84,6 +84,12 @@ export function validateReviewReport(raw: unknown): ReviewReport {
     (raw.reviewedBaseBranchHead !== null &&
       raw.reviewedBaseBranchHead !== undefined &&
       !isSafeText(raw.reviewedBaseBranchHead, 128)) ||
+    (raw.evidence !== undefined && (!isRecord(raw.evidence) ||
+      !isSafeInt(raw.evidence.dispatchSeq, 1) ||
+      typeof raw.evidence.baselineHead !== "string" || !GIT_REF_RE.test(raw.evidence.baselineHead) ||
+      typeof raw.evidence.requirements !== "string" || !SHA256_RE.test(raw.evidence.requirements) ||
+      typeof raw.evidence.scope !== "string" || !SHA256_RE.test(raw.evidence.scope) ||
+      (raw.evidence.coverage !== "full" && raw.evidence.coverage !== "partial"))) ||
     !isSafeInt(raw.reviewedAt, 0)
   ) {
     throw new MangosteenError("corrupt_record", "reviewReport 字段损坏");
@@ -545,6 +551,7 @@ export function validateTaskIndex(raw: unknown): TaskIndexFile {
       (item.observedCodeTreeHash !== undefined &&
         item.observedCodeTreeHash !== null &&
         !isSafeText(item.observedCodeTreeHash, 128)) ||
+      (item.observedBaselineHead != null && !isSafeText(item.observedBaselineHead, 128)) ||
       (item.observedBaseBranchHead !== undefined &&
         item.observedBaseBranchHead !== null &&
         !isSafeText(item.observedBaseBranchHead, 128)) ||

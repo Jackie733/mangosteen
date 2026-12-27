@@ -1,8 +1,5 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { computeCommitContentTreeFingerprint, observeGitSnapshot } from "../../core/git.ts";
-import { revParseCommit } from "../../core/git/commands.ts";
-import { resolveBaseBranchTipAsync } from "../../core/task_worktree.ts";
 import { MangosteenError } from "../../core/errors.ts";
 import type { ModelTarget, TaskState } from "../../core/types.ts";
 import { isRecord, isSafeInt, TOKEN_ID_RE, validateModelTarget } from "../../core/validate.ts";
@@ -38,25 +35,6 @@ export function unavailableReview(): never {
   throw new MangosteenError("conflict", "原审查版本不可用，请使用 /review 重新审查当前版本");
 }
 
-// Check again under the code-root read lock, after prompt construction and before durable acceptance.
-export async function verifyReviewVersion(
-  root: string,
-  codeRoot: string,
-  taskId: string,
-  retry: NonNullable<StartRunOptions["retry"]>,
-  baseBranch?: string | null,
-  baseRef?: string | null,
-): Promise<void> {
-  const ref = `refs/mangosteen/reviews/${taskId}/${retry.receipt.retryOfRunId}`;
-  const [snapshot, tip, original] = await Promise.all([
-    observeGitSnapshot(codeRoot, { bypassCoalesce: true }),
-    resolveBaseBranchTipAsync(root, baseBranch, baseRef),
-    revParseCommit(codeRoot, ref).then(oid => oid && computeCommitContentTreeFingerprint(codeRoot, oid)),
-  ]);
-  if (snapshot?.fingerprint !== retry.input.codeTreeHash || original !== retry.input.codeTreeHash ||
-      tip !== retry.input.baseBranchHead) unavailableReview();
-}
-
 // A retry never appends a user turn or interprets client text as a command.
 export function resolveReviewRetry(root: string, task: TaskState, request: ReturnType<typeof parseReviewRetry>):
   { runId: string } | { options: StartRunOptions } {
@@ -64,7 +42,7 @@ export function resolveReviewRetry(root: string, task: TaskState, request: Retur
   const source = task.runs.find(run => run.id === receipt.retryOfRunId);
   if (task.status !== "open" || !source || source.taskId !== task.id || source.rewound ||
       source.action !== "review" || source.status !== "failed" || source.dispatchReason !== "slash_review" ||
-      !source.reviewInput) return unavailableReview();
+      !source.reviewInput?.snapshot) return unavailableReview();
 
   // Look up a lost response before comparing revisions. Acceptance itself advances the task.
   const accepted = task.runs.find(run => run.reviewRetry?.idempotencyKey === receipt.idempotencyKey);

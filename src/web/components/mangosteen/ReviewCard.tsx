@@ -124,14 +124,15 @@ export function ReviewCard({
   const hasRawMarkdown = useMemo(() => isReviewMarkdownSubstantive(report), [report]);
   const verificationNote = report.verificationNote?.trim() ?? "";
 
-  const toneClass =
+  const partial = report.evidence?.coverage === "partial";
+  const toneClass = partial ? "before:bg-warning" :
     report.verdict === "block"
       ? "before:bg-destructive"
       : report.verdict === "concern"
         ? "before:bg-warning"
         : "before:bg-success";
 
-  const iconClass =
+  const iconClass = partial ? "text-warning-foreground" :
     report.verdict === "block"
       ? "text-destructive-foreground"
       : report.verdict === "concern"
@@ -159,7 +160,7 @@ export function ReviewCard({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          {report.verdict === "pass" ? (
+          {!partial && report.verdict === "pass" ? (
             <ShieldCheck aria-hidden="true" className={cn("size-4 shrink-0", iconClass)} />
           ) : (
             <ShieldAlert aria-hidden="true" className={cn("size-4 shrink-0", iconClass)} />
@@ -178,14 +179,14 @@ export function ReviewCard({
           <Badge
             size="sm"
             variant={
-              report.verdict === "block"
+              partial ? "warning" : report.verdict === "block"
                 ? "error"
                 : report.verdict === "concern"
                   ? "warning"
                   : "success"
             }
           >
-            {reviewVerdictLabel(report.verdict)}
+            {partial ? "部分覆盖" : reviewVerdictLabel(report.verdict)}
           </Badge>
           <CopyReviewReportButton report={report} messageId={msg.id} />
         </div>

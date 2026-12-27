@@ -1,9 +1,10 @@
+import { selectReview } from "../core/review_evidence.ts";
+import { prepareReview } from "./executor/review_workspace.ts";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { attachmentFileName, taskAttachmentsDir } from "../core/attachments.ts";
 import {
   appendTaskMessage,
-  captureTaskReviewSnapshot,
   deleteWorktreeSnapshotRef,
   ensureTaskWorktreeMounted,
   getTaskDiff,
@@ -30,11 +31,6 @@ import { MangosteenError } from "../core/errors.ts";
 import { atomicWriteFile, atomicWriteJson, canonicalRoot, readBoundedText, readJsonStrict } from "../core/fs.ts";
 import {
   captureGitSyncBaseline,
-  hasMergeCommitsBetween,
-  isAncestorCommit,
-  observeIncrementalDiff,
-  observeSnapshotIncrementalDiff,
-  resolveSnapshotParentHead,
   type GitSyncBaseline,
 } from "../core/git.ts";
 import { resolveConfiguredOutputLanguage } from "../core/language.ts";
@@ -93,7 +89,6 @@ import { resolveEffectiveMcpServers } from "./mcp_config.ts";
 import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
-  buildReviewPromptWithMetrics,
   buildTurnPromptWithMetrics,
   promptBudgetBytes,
 } from "./prompt.ts";
@@ -657,7 +652,7 @@ export class HubExecutor {
 
   // Recommendations belong to the executing node. The browser never combines catalogs.
   recoveryTarget(failed: AgentRunRecord, runs: AgentRunRecord[]): ModelTarget | null {
-    if (failed.rewound || (failed.action === "review" && !failed.reviewInput)) return null;
+    if (failed.rewound || (failed.action === "review" && !failed.reviewInput?.snapshot)) return null;
     return this.eligibleTarget(this.getHarnessesSnapshot(), failed.action, failed, runs);
   }
 
@@ -859,6 +854,10 @@ export class HubExecutor {
       throw new MangosteenError("invalid_input", "通用会话未绑定代码仓库，不支持代码审查或交付总结");
     }
     const prior = readTaskState(base, opts.taskId);
+    if (opts.action === "review" && (opts.dispatchReason !== "slash_review" ||
+        !prior.messages.some(m => m.id === opts.userMessageId && m.role === "user" && m.slashCommand === "review"))) {
+      throw new MangosteenError("forbidden", "尚无通过隔离验证的自动审查后端");
+    }
     if (opts.runnerOverride) validateModelTarget(opts.runnerOverride, "runnerOverride");
     const initial = !opts.runnerOverride && !prior.runs.some(r => !r.rewound && (r.action === "turn" || r.action === "plan"));
     const requested = opts.runnerOverride ?? (initial
@@ -893,6 +892,7 @@ export class HubExecutor {
     checkTarget();
     // Retries require the existing checkout. Never remount it or run project setup on a retry.
     const mounted = opts.remotePlan || opts.retry ? null : await ensureTaskWorktreeMounted(base, opts.taskId, {
+      skipSetup: opts.action === "review" || opts.action === "summarize",
       activeTaskIds: this.getActiveTaskIdsForRoot(base),
     });
     opts.summarySignal?.throwIfAborted();
@@ -923,12 +923,12 @@ export class HubExecutor {
     } catch {
       // Best-effort ensure so `--add-dir` remains stable across turns.
     }
-    const extraDirs = !opts.remotePlan && fs.existsSync(attDir) ? [attDir] : [];
+    const extraDirs = opts.action !== "review" && !opts.remotePlan && fs.existsSync(attDir) ? [attDir] : [];
     const currentTools = () => isConversationalAction && !opts.remotePlan
       ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
       : { servers: [], skipped: [], signature: "" };
     const effectiveMcp = currentTools();
-    const boundary = (signature: string, info = targetHarnessInfo) => opts.remotePlan ? undefined : this.supervisor.executionKey({
+    const boundary = (signature: string, info = targetHarnessInfo) => opts.remotePlan || opts.action === "review" ? undefined : this.supervisor.executionKey({
       root: base, taskId: opts.taskId, codeRoot, workspaceKind, action: opts.action, target,
       targetHarnessInfo: info, extraDirs, mcpSignature: signature,
     });
@@ -955,7 +955,7 @@ export class HubExecutor {
     let fallbackFreshPrompt: string | (() => string) | undefined;
     let nativeSlashPrompt: NativeSlashPromptPayload | undefined;
     let fallbackNativeSlashPrompt: (() => NativeSlashPromptPayload) | undefined;
-    let reviewInput: LaunchRunInput["reviewInput"];
+    let review: LaunchRunInput["review"];
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
     let baseBranchHeadBefore: string | null = null;
@@ -974,7 +974,7 @@ export class HubExecutor {
       const builtDelivery = buildDeliverySummaryPromptWithMetrics({
         projectRoot: base,
         codeRoot,
-        task,
+        task: { ...task, latestReview: selectReview(task, codeTreeBefore, diffRes.currentBaseBranchHead, diffRes.baseHead) },
         diffText: diffRes.observation.diff,
         changedFiles: diffRes.observation.files.map((f) => f.path),
         changedFileDetails: diffRes.observation.files,
@@ -988,93 +988,15 @@ export class HubExecutor {
       promptSections = builtDelivery.sections;
       truncatedSections = builtDelivery.truncatedSections;
     } else if (opts.action === "review") {
-      const captureReview = () => captureTaskReviewSnapshot(base, opts.taskId, runId).catch(() => ({
-        commitOid: null, baseHead: null, refName: null,
-      }));
-      const [diffRes, resolvedBaseTip, initialSnapshot] = await Promise.all([
-        getTaskDiff(base, opts.taskId, { syncIndex: !opts.retry }),
-        task.worktree.enabled
-          ? resolveBaseBranchTipAsync(base, task.worktree.baseBranch, task.worktree.baseRef)
-          : Promise.resolve(null),
-        opts.retry ? null : captureReview(),
-      ]);
-      codeTreeBefore = diffRes.observation.fingerprint;
-      const { baselineHead } = diffRes.observation;
-      if (opts.userMessageId && codeTreeBefore && baselineHead && resolvedBaseTip && task.worktree.enabled) {
-        reviewInput = {
-          sourceMessageId: opts.userMessageId,
-          codeTreeHash: codeTreeBefore,
-          baselineHead,
-          baseBranchHead: resolvedBaseTip,
-        };
-      }
-      if (opts.retry && (!reviewInput || reviewInput.codeTreeHash !== opts.retry.input.codeTreeHash ||
-          baselineHead !== opts.retry.input.baselineHead || resolvedBaseTip !== opts.retry.input.baseBranchHead)) {
-        return unavailableReview();
-      }
-      const reviewSnap = initialSnapshot ?? await captureReview();
-      if (!reviewSnap.refName) {
-        if (opts.retry) return unavailableReview();
-        reviewInput = undefined;
-      }
-      // Pin a hidden review snapshot commit (works cleanly for both clean AND dirty worktrees)
-      // so follow-up incremental reviews can diff snapshot-to-snapshot accurately.
-      headBefore = reviewSnap.commitOid ?? (diffRes.observation.dirty ? null : (diffRes.observation.head ?? null));
-      baseBranchHeadBefore = resolvedBaseTip;
-      let incrementalDiffText: string | undefined;
-      let incrementalFiles: string[] | undefined;
-      let incrementalDiffTruncated = false;
-      const previousReviewedCommit = task.latestReview?.reviewedCommit ?? null;
-      if (previousReviewedCommit && diffRes.observation.isGitRepo) {
-        try {
-          const prevBaseHead = await resolveSnapshotParentHead(codeRoot, previousReviewedCommit);
-          const currBaseHead = reviewSnap.baseHead ?? (diffRes.observation.head || "HEAD");
-          const validAncestor = prevBaseHead
-            ? await isAncestorCommit(codeRoot, prevBaseHead, currBaseHead)
-            : false;
-          const mergedUpstream =
-            validAncestor && prevBaseHead
-              ? await hasMergeCommitsBetween(codeRoot, prevBaseHead, currBaseHead)
-              : true;
-          const baselineStillPrecedesReview =
-            !diffRes.observation.baselineHead ||
-            (prevBaseHead
-              ? await isAncestorCommit(codeRoot, diffRes.observation.baselineHead, prevBaseHead)
-              : false);
-          if (validAncestor && !mergedUpstream && baselineStillPrecedesReview) {
-            const inc = reviewSnap.commitOid
-              ? await observeSnapshotIncrementalDiff(codeRoot, previousReviewedCommit, reviewSnap.commitOid, 256 * 1024)
-              : await observeIncrementalDiff(codeRoot, previousReviewedCommit, 256 * 1024);
-            if (inc.ok && inc.diff.trim()) {
-              incrementalDiffText = inc.diff;
-              incrementalFiles = inc.files;
-              incrementalDiffTruncated = inc.truncated;
-            }
-          }
-        } catch {
-          // Best-effort incremental diff; fallback cleanly to cumulative diff.
-        }
-      }
-      const builtReview = buildReviewPromptWithMetrics({
-        budgetBytes,
-        projectRoot: base,
-        codeRoot,
-        task,
-        diffText: diffRes.observation.diff,
-        changedFiles: diffRes.observation.files.map((f) => f.path),
-        changedFileDetails: diffRes.observation.files,
-        baselineHead: diffRes.observation.baselineHead,
-        codeTreeHash: codeTreeBefore,
-        incrementalDiffText,
-        incrementalFiles,
-        incrementalDiffTruncated,
-        previousReviewedCommit,
-        userFocus: opts.userText,
-        outputLanguage,
-      });
-      prompt = builtReview.prompt;
-      promptSections = builtReview.sections;
-      truncatedSections = builtReview.truncatedSections;
+      review = await prepareReview(base, codeRoot, task, runId, opts.userMessageId!, {
+        budgetBytes, outputLanguage, userFocus: opts.userText,
+      }, opts.retry?.input);
+      codeTreeBefore = review.input.codeTreeHash;
+      headBefore = review.input.snapshot!.commit;
+      baseBranchHeadBefore = review.input.baseBranchHead;
+      prompt = review.manifest.prompt.prompt;
+      promptSections = review.manifest.prompt.sections;
+      truncatedSections = review.manifest.prompt.truncatedSections;
     } else {
       const [insp, syncBaseline] = isGeneral
         ? [null, null]
@@ -1317,7 +1239,7 @@ export class HubExecutor {
         }
       },
       remoteCheck: opts.remotePlan?.check,
-      reviewInput,
+      review,
       retry: opts.retry,
       base,
       taskId: opts.taskId,
@@ -1352,7 +1274,7 @@ export class HubExecutor {
       quotaPool: quotaInfo.quotaPool,
       billingMode: quotaInfo.billingMode,
       modelSpec,
-      ...(task.worktree.enabled
+      ...(task.worktree.enabled || review
         ? {
             worktreePath: task.worktree.path,
             worktreeBranch: task.worktree.branch,
@@ -1365,8 +1287,9 @@ export class HubExecutor {
         (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
     }).catch(error => {
       // A rejected request owns no run. Do not leave a pinned copy or prompt behind.
-      if (opts.retry && !readTaskState(base, opts.taskId).runs.some(run => run.id === runId)) {
+      if (review && !readTaskState(base, opts.taskId).runs.some(run => run.id === runId)) {
         deleteWorktreeSnapshotRef(base, `refs/mangosteen/reviews/${opts.taskId}/${runId}`);
+        fs.rmSync(path.join(runsDir, `${runId}.review.json`), { force: true });
         fs.rmSync(contextPath, { force: true });
       }
       throw error;

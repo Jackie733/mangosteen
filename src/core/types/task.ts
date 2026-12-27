@@ -236,7 +236,7 @@ export interface TaskWorktreeState {
   /** Exact baseline ref locked on task creation (e.g. `refs/heads/release/2.x` or `refs/remotes/origin/release/2.x`). */
   baseRef?: string | null;
   baseHead: string | null;
-  setupStatus?: "ok" | "failed" | "skipped";
+  setupStatus?: "pending" | "ok" | "failed" | "skipped";
   setupError?: string;
   copiedFiles?: string[];
   recycledAt?: number;
@@ -325,6 +325,7 @@ export interface TaskIndexEntry {
   observedCodeTreeHash?: string | null;
   /** Last observed base branch head commit hash cached on index for base-drift staleness consistency. */
   observedBaseBranchHead?: string | null;
+  observedBaselineHead?: string | null;
   attentionReason: string | null;
   /** True when the open task's latest assistant message carries unanswered structured questions. */
   hasPendingQuestions?: boolean;

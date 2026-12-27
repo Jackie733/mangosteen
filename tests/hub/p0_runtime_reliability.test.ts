@@ -1,3 +1,8 @@
+import { ensureTaskWorktreeMounted } from "../../src/core/task_worktree.ts";
+import { reviewKeys } from "../../src/core/review_evidence.ts";
+import { readTaskIndex } from "../../src/core/task_store.ts";
+import { buildDeterministicDeliveryDraft } from "../../src/web/lib/taskDelivery.ts";
+import type { ReviewReport } from "../../src/core/types.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -5,6 +10,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { acquireCodeRootLock } from "../../src/core/code_lock.ts";
 import {
+  appendTaskMessage,
+  inspectTaskWorktree,
+  listTasks,
   composePrBody,
   createTask,
   createTaskWorktree,
@@ -651,6 +659,13 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
     const wt = await createTaskWorktree(repo, task.id);
     fs.writeFileSync(path.join(wt.path!, "src", "core", "app.ts"), "export const v = 2;\n", "utf8");
 
+    fs.writeFileSync(path.join(wt.path!, "new.ts"), "UNTRACKED_A");
+    fs.writeFileSync(path.join(wt.path!, "staged.ts"), "STAGED_A");
+    execFileSync("git", ["add", "staged.ts"], { cwd: wt.path! });
+    fs.writeFileSync(path.join(wt.path!, ".env.local"), "PRIVATE_MARKER");
+    fs.symlinkSync(path.join(wt.path!, ".env.local"), path.join(wt.path!, "outside"));
+    let observed: string[] = [];
+    let reviewDir = "";
     const diffBefore = await getTaskDiff(repo, task.id);
     const fingerprintBefore = diffBefore.observation.fingerprint;
     expect(fingerprintBefore).toBeTruthy();
@@ -674,6 +689,14 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
           await new Promise<void>((resolve) => {
             releaseReview = resolve;
           });
+          reviewDir = options.cwd;
+          observed = [
+            ...["src/core/app.ts", "new.ts", "staged.ts"].map(file => fs.readFileSync(path.join(options.cwd, file), "utf8")),
+            ...[".env.local", "outside", ".git", ".mangosteen"].map(file => String(fs.existsSync(path.join(options.cwd, file)))),
+            String(options.prompt.includes("PRIVATE_MARKER")), String(options.extraDirs?.length ?? 0),
+            String(options.mcpServers?.length ?? 0),
+            String(options.onApprovalRequest({ protocol: "codex", kind: "command", command: "bun test" })),
+          ];
           options.onReplyText("```mangosteen-review\n{\"verdict\":\"pass\",\"summary\":\"Looks good on version A\",\"findings\":[]}\n```");
           return { exitCode: 0 };
         })(),
@@ -696,6 +719,8 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
 
     // Simulate user editing the worktree in an external editor while /review is still running!
     fs.writeFileSync(path.join(wt.path!, "src", "core", "app.ts"), "export const v = 999;\n", "utf8");
+    fs.writeFileSync(path.join(wt.path!, "new.ts"), "UNTRACKED_B");
+    fs.writeFileSync(path.join(wt.path!, "staged.ts"), "STAGED_B");
     const diffAfter = await getTaskDiff(repo, task.id);
     expect(diffAfter.observation.fingerprint).not.toBe(fingerprintBefore);
 
@@ -703,9 +728,16 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
     await waitForIdle(executor, repo, task.id);
 
     const detail = getTask(repo, task.id, { currentCodeTreeHash: diffAfter.observation.fingerprint });
-    expect(detail.state.latestReview?.verdict).toBe("pass");
-    // Review report MUST stay bound to Version A, NOT silently stamped with Version B!
-    expect(detail.state.latestReview?.reviewedCodeTreeHash).toBe(fingerprintBefore);
+    expect(observed).toEqual(["export const v = 2;\n", "UNTRACKED_A", "STAGED_A", "false", "false", "false", "false", "false", "0", "0", "false"]);
+    expect(fs.existsSync(reviewDir)).toBe(false);
+    const historical = detail.state.messages.find(m => m.role === "reviewer")?.reviewReport;
+    expect(historical?.reviewedCodeTreeHash).toBe(fingerprintBefore);
+    expect(historical?.evidence?.coverage).toBe("partial");
+    const kept = execFileSync("git", ["ls-tree", "-r", "--name-only", historical!.reviewedCommit!], { cwd: repo, encoding: "utf8" });
+    expect(kept).toContain("staged.ts");
+    expect(kept).not.toContain(".env.local");
+    expect(kept).not.toContain("outside");
+    expect(detail.state.latestReview).toBeNull();
     expect(detail.reviewStale).toBe(true);
   });
 });
@@ -886,5 +918,77 @@ describe("P0-5: Run handle eviction, startup lock safety, and childPid persisten
     expect(orphan?.status).toBe("failed");
     expect(orphan?.errorSummary).toContain("孤儿运行");
     expect(recovered.attentionReason).toContain("重启导致运行中断");
+  });
+});
+
+describe("M4 pinned review evidence", () => {
+  test("review-only mounts defer host setup until the first ordinary turn", async () => {
+    const repo = makeTempGitRepo("mgs-setup-");
+    await initProject(repo, { worktree: { enabled: true, setupScript: "echo setup >> .setup-marker" } });
+    const { id } = await createTask(repo, { title: "Review before setup" });
+    const first = await ensureTaskWorktreeMounted(repo, id, { skipSetup: true });
+    const marker = path.join(first.codeRoot, ".setup-marker");
+    expect(first.worktree.setupStatus).toBe("pending");
+    expect(fs.existsSync(marker)).toBeFalse();
+    await ensureTaskWorktreeMounted(repo, id, { skipSetup: true });
+    expect(fs.existsSync(marker)).toBeFalse();
+    await ensureTaskWorktreeMounted(repo, id);
+    await ensureTaskWorktreeMounted(repo, id);
+    expect(fs.readFileSync(marker, "utf8").trim()).toBe("setup");
+  });
+
+  test("late A, older B and partial passes cannot displace a verified B block in list, detail, summary or PR", async () => {
+    const repo = makeTempGitRepo("mgs-evidence-");
+    await initProject(repo);
+    const { id } = await createTask(repo, { title: "Review order" });
+    const wt = await createTaskWorktree(repo, id);
+    const file = path.join(wt.path!, "src/core/app.ts");
+    fs.writeFileSync(file, "A");
+    const a = await inspectTaskWorktree(repo, id);
+    fs.writeFileSync(file, "B");
+    const b = await inspectTaskWorktree(repo, id);
+    await appendTaskMessage(repo, id, { role: "user", slashCommand: "review", text: "/review" });
+    const keys = reviewKeys(readTaskState(repo, id));
+    const complete = async (seq: number, tree: string, verdict: "pass" | "block", partial = false) => {
+      const report: ReviewReport = {
+        id: "review-" + seq, reviewerHarness: "codex", reviewerModel: "gpt", verdict,
+        summary: "result-" + seq, markdown: "report", reviewedAt: Date.now(),
+        reviewedCodeTreeHash: tree, reviewedBaseBranchHead: b.currentBaseBranchHead,
+        evidence: { ...keys, dispatchSeq: seq, baselineHead: b.baseHead!, coverage: partial ? "partial" : "full" },
+      };
+      await appendTaskMessage(repo, id, {
+        role: "reviewer", text: report.summary, reviewReport: report, reviewObservation: b,
+      });
+    };
+    await complete(3, b.codeTreeHash!, "block");
+    await complete(1, a.codeTreeHash!, "pass");
+    await complete(2, b.codeTreeHash!, "pass");
+    await complete(4, b.codeTreeHash!, "pass", true);
+    const observed = { currentCodeTreeHash: b.codeTreeHash, currentBaseBranchHead: b.currentBaseBranchHead };
+    const detail = getTask(repo, id, observed);
+    expect(detail.state.messages.filter(m => m.reviewReport)).toHaveLength(4);
+    expect(detail.state.latestReview?.id).toBe("review-3");
+    expect(detail.derivedStatus).toBe("review_concern");
+    expect(listTasks(repo)[0]?.reviewVerdict).toBe("block");
+    expect(readTaskIndex(repo).tasks[0]?.observedCodeTreeHash).toBe(b.codeTreeHash);
+    const draft = buildDeterministicDeliveryDraft({
+      title: "test", fingerprint: b.codeTreeHash, latestReview: detail.state.latestReview,
+    });
+    expect(draft.prBody).toContain("result-3");
+    expect(draft.prBody).not.toContain("result-1");
+    const hub = new HubExecutor({ initialHarnesses: [] });
+    const suggestion = await hub.summarizeDelivery(repo, id, {});
+    expect(suggestion.prBody).toContain("result-3");
+    const drifted = getTask(repo, id, { ...observed, currentBaselineHead: "f".repeat(40) });
+    expect(drifted.state.latestReview).toBeNull();
+    expect(drifted.reviewBaseDrifted).toBeTrue();
+    expect(getTask(repo, id, { ...observed, currentBaseBranchHead: null }).reviewStale).toBe(true);
+    expect(getTask(repo, id, { ...observed, currentBaseBranchHead: "f".repeat(40) }).state.latestReview).toBeNull();
+    await appendTaskMessage(repo, id, { role: "user", slashCommand: "review", text: "/review API only" });
+    expect(getTask(repo, id, observed).state.latestReview).toBeNull();
+    await appendTaskMessage(repo, id, { role: "user", slashCommand: "review", text: "/review" });
+    await appendTaskMessage(repo, id, { role: "user", text: "New acceptance criteria" });
+    expect(listTasks(repo)[0]?.reviewVerdict).toBeNull();
+    expect((await hub.summarizeDelivery(repo, id, {})).prBody).not.toContain("result-3");
   });
 });

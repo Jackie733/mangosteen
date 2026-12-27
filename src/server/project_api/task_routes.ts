@@ -320,6 +320,7 @@ export async function handleTaskRoutes(
       currentCodeTreeHash: inspection?.codeTreeHash ?? null,
       behindCommits: inspection?.behindCommits ?? 0,
       currentBaseBranchHead: inspection?.currentBaseBranchHead ?? null,
+      currentBaselineHead: inspection?.baseHead ?? null,
       runtime,
     });
     const latest = detail.state.runs.filter(run => !run.rewound && run.action !== "summarize").at(-1);

@@ -327,7 +327,7 @@ export function ChecksTab({
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">代码审查</h3>
-            {state.latestReview && (
+            {state.latestReview && !detail.reviewStale && (
               <Badge
                 size="sm"
                 variant={
@@ -345,9 +345,9 @@ export function ChecksTab({
                     : "建议修复"}
               </Badge>
             )}
-            {!isClosed && state.latestReview && detail.reviewStale && (
+            {!isClosed && detail.reviewStale && (
               <Badge size="sm" variant="secondary">
-                {detail.reviewBaseDrifted ? "基线已过期" : "已过期"}
+                {!detail.currentCodeTreeHash || !detail.currentBaseBranchHead ? "待核实" : detail.reviewBaseDrifted ? "基线已过期" : "无适用结论"}
               </Badge>
             )}
           </div>

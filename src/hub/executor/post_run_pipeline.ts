@@ -7,7 +7,6 @@ import {
   isGeneralWorkspaceMeta,
   readTaskPlanMarkdown,
   readTaskState,
-  recordTaskReview,
   taskDir,
   taskHandoffPath,
   updateTaskMeta,
@@ -508,7 +507,7 @@ export class PostRunPipeline {
           const costSummary = computeRunCost(effectiveUsage, modelSpec, billingMode, quotaPool);
           atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
 
-          const willRetryTransientHandshake = isTransientAcpHandshakeFailure({
+          const willRetryTransientHandshake = opts.action !== "review" && isTransientAcpHandshakeFailure({
             driverId: driver.id,
             handshakeFailed: driverResult.handshakeFailed,
             cancelled: handle.cancelled,
@@ -671,7 +670,7 @@ export class PostRunPipeline {
           } else if (opts.action === "review" && succeeded) {
             // Sync index stats only; ALWAYS bind the review report to the immutable code snapshot
             // captured before launching the reviewer so mid-review edits accurately mark it stale.
-            await inspectTaskWorktree(base, opts.taskId, { syncIndex: true }).catch(() => null);
+            const current = await inspectTaskWorktree(base, opts.taskId, { fresh: true }).catch(() => null);
             const report = parseReviewReportFromReply({
               replyText: finalReply,
               reviewerHarness: target.harness,
@@ -681,9 +680,20 @@ export class PostRunPipeline {
               reviewedCommit: headBefore ?? undefined,
               reviewerSessionId: capturedSessionId,
             });
-            await recordTaskReview(base, opts.taskId, report);
-            const { message } = await appendTaskMessage(base, opts.taskId, {
+            const pinned = initialRunRecord.reviewInput!;
+            const snapshot = pinned.snapshot!;
+            report.evidence = {
+              dispatchSeq, baselineHead: pinned.baselineHead,
+              requirements: snapshot.requirements, scope: snapshot.scope,
+              coverage: launched.reviewCopy?.intact() ? snapshot.coverage : "partial",
+            };
+            const { message, state: recorded } = await appendTaskMessage(base, opts.taskId, {
               role: "reviewer",
+              reviewObservation: {
+                codeTreeHash: current?.codeTreeHash ?? null,
+                baseHead: current?.baseHead ?? null,
+                currentBaseBranchHead: current?.currentBaseBranchHead ?? null,
+              },
               text: sanitizeOutput(formatReviewReportMarkdown(report), 256 * 1024).text,
               runId,
               harness: target.harness,
@@ -694,7 +704,7 @@ export class PostRunPipeline {
               reviewReport: report,
             });
             latestMessageId = message.id;
-            if (report.verdict === "block") {
+            if (report.verdict === "block" && recorded.latestReview?.id === report.id) {
               const reviewTaskTitle = readTaskState(base, opts.taskId).title || opts.taskId;
               this.deps.emit({
                 type: "task.attention",
@@ -963,6 +973,7 @@ export class PostRunPipeline {
         } finally {
           releaseLockOnce();
           releaseWorkerOnce(false, "pipeline_finally");
+          launched.reviewCopy?.dispose();
           this.deps.supervisor.evictRun(runId, taskKey);
           this.deps.supervisor.removePipelineBusy(taskKey, runId);
           this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
@@ -974,6 +985,7 @@ export class PostRunPipeline {
         this.deps.elicitationBroker.clearRun(runId);
         releaseLockOnce();
         releaseWorkerOnce(false, "pipeline_catch");
+        launched.reviewCopy?.dispose();
         const activeKey = `${base}::${opts.taskId}`;
         handle.status = "failed";
         handle.endedAt = Date.now();

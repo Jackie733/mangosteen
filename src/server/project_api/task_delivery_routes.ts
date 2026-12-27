@@ -68,6 +68,7 @@ export async function handleTaskDeliveryRoutes(
         currentCodeTreeHash: inspection?.codeTreeHash ?? null,
         behindCommits: inspection?.behindCommits ?? 0,
         currentBaseBranchHead: inspection?.currentBaseBranchHead ?? null,
+        currentBaselineHead: inspection?.baseHead ?? null,
       }),
     });
   }

@@ -410,6 +410,14 @@ export interface AgentRunRecord {
     baselineHead: string;
     baseBranchHead: string;
     nativeReadOnly: boolean;
+    snapshot?: {
+      runId: string;
+      commit: string;
+      manifestHash: string;
+      requirements: string;
+      scope: string;
+      coverage: "full" | "partial";
+    };
   };
   reviewRetry?: { retryOfRunId: string; idempotencyKey: string; requestHash: string };
   id: string;

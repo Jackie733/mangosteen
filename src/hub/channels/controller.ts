@@ -1,3 +1,4 @@
+import { selectReview } from "../../core/review_evidence.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { detectRasterImageFormat, type StageUploadInput } from "../../core/attachments.ts";
 import {
@@ -195,7 +196,7 @@ export function createChannelController(deps: ChannelControllerDeps) {
   /** Remember original text intercepted by natural-language delivery guardrail so user can escape to AI chat. */
   const deliveryEscapeTexts = new Map<string, { ref: TaskRef; text: string }>();
   /** Latest AI-generated delivery draft per task so new PRs retain structured PR descriptions. */
-  const latestSuggestedDelivery = new Map<string, { subject: string; prBody: string }>();
+  const latestSuggestedDelivery = new Map<string, { revision: number; fingerprint: string | null; prBody: string }>();
   /** Latest submitted commit message per task when local merge fails so switching to PR preserves user edits. */
   const failedDeliverCommitMessages = new Map<string, string>();
   /** In-flight promotion guard keyed by source general task id to prevent duplicate project tasks on rapid clicks. */
@@ -970,12 +971,14 @@ export function createChannelController(deps: ChannelControllerDeps) {
         : `✗ 存在失败项（${passedOrSkipped}/${total} 通过）${stale ? "（已过期）" : ""}`;
     }
     let reviewSummary: string | undefined;
-    if (state?.latestReview) {
-      const stale = Boolean(fingerprint && state.latestReview.reviewedCodeTreeHash !== fingerprint);
-      const v = state.latestReview.verdict;
+    const review = state && selectReview(state, fingerprint, diff.currentBaseBranchHead, diff.baseHead);
+    if (review) {
+      const stale = Boolean(fingerprint && review.reviewedCodeTreeHash !== fingerprint);
+      const v = review.verdict;
       const label = v === "pass" ? "✓ 通过" : v === "block" ? "⛔ 阻塞项" : "⚠️ 关注项";
       reviewSummary = `${label}${stale ? "（已过期）" : ""}`;
     }
+    if (!review && state?.messages.some(m => m.reviewReport?.evidence)) reviewSummary = "待核实";
     return { checksSummary, reviewSummary };
   }
 
@@ -2667,7 +2670,8 @@ export function createChannelController(deps: ChannelControllerDeps) {
               if (firstKey) latestSuggestedDelivery.delete(firstKey);
             }
             latestSuggestedDelivery.set(taskKey(ref), {
-              subject: suggested.subject,
+              revision: state.revision,
+              fingerprint: suggested.fingerprint,
               prBody: suggested.prBody,
             });
             const view = await buildDeliverView(ref, {
@@ -3174,42 +3178,42 @@ export function createChannelController(deps: ChannelControllerDeps) {
             let newPrBody: string | undefined;
             if (!isExistingOpenPr) {
               const cached = latestSuggestedDelivery.get(taskKey(ref));
-              if (cached?.prBody?.trim()) {
+              const diff = await backend.getTaskDiff?.(ws, ref.taskId).catch(() => null);
+              const review = diff && selectReview(state, diff.observation.fingerprint, diff.currentBaseBranchHead, diff.baseHead);
+              if (cached?.prBody.trim() && cached.revision === state.revision && cached.fingerprint &&
+                  cached.fingerprint === diff?.observation.fingerprint && review?.id === state.latestReview?.id) {
                 newPrBody = cached.prBody.trim();
-              } else if (backend.getTaskDiff) {
-                const diff = await backend.getTaskDiff(ws, ref.taskId).catch(() => null);
-                if (diff) {
-                  const fp = diff.observation.fingerprint;
-                  const checksMatch = Boolean(fp && state.latestChecks?.codeTreeHash === fp);
-                  const reviewMatch = Boolean(fp && state.latestReview?.reviewedCodeTreeHash === fp);
-                  const fallback = buildFallbackDeliveryText({
-                    subject: commitMessage,
-                    files: diff.observation.files,
-                    diffStats: diff.diffStats,
-                    verification: {
-                      ...(checksMatch && state.latestChecks
-                        ? {
-                            checks: state.latestChecks.results.map((r) => ({
-                              name: r.name,
-                              passed: r.passed,
-                              ...(r.skipped ? { skipped: true, ...(r.skipReason ? { skipReason: r.skipReason } : {}) } : {}),
-                              ...(r.cancelled ? { cancelled: true } : {}),
-                              ...(r.timedOut ? { timedOut: true } : {}),
-                            })),
-                          }
-                        : {}),
-                      ...(reviewMatch && state.latestReview
-                        ? {
-                            review: {
-                              verdict: state.latestReview.verdict,
-                              ...(state.latestReview.summary ? { summary: state.latestReview.summary } : {}),
-                            },
-                          }
-                        : {}),
-                    },
-                  });
-                  if (fallback.prBody.trim()) newPrBody = fallback.prBody.trim();
-                }
+              } else if (diff) {
+                const fp = diff.observation.fingerprint;
+                const checksMatch = Boolean(fp && state.latestChecks?.codeTreeHash === fp);
+                const reviewMatch = Boolean(fp && review?.reviewedCodeTreeHash === fp);
+                const fallback = buildFallbackDeliveryText({
+                  subject: commitMessage,
+                  files: diff.observation.files,
+                  diffStats: diff.diffStats,
+                  verification: {
+                    ...(checksMatch && state.latestChecks
+                      ? {
+                          checks: state.latestChecks.results.map((r) => ({
+                            name: r.name,
+                            passed: r.passed,
+                            ...(r.skipped ? { skipped: true, ...(r.skipReason ? { skipReason: r.skipReason } : {}) } : {}),
+                            ...(r.cancelled ? { cancelled: true } : {}),
+                            ...(r.timedOut ? { timedOut: true } : {}),
+                          })),
+                        }
+                      : {}),
+                    ...(reviewMatch && review
+                      ? {
+                          review: {
+                            verdict: review.verdict,
+                            ...(review.summary ? { summary: review.summary } : {}),
+                          },
+                        }
+                      : {}),
+                  },
+                });
+                if (fallback.prBody.trim()) newPrBody = fallback.prBody.trim();
               }
             }
             const res = await backend.createTaskPr!(ws, ref.taskId, {

@@ -54,6 +54,7 @@ export interface TaskDiffResponse {
   branch: string | null;
   baseBranch: string | null;
   baseHead: string | null;
+  currentBaseBranchHead?: string | null;
   behindCommits?: number;
   mainDirty?: boolean;
   mainDirtyFilesCount?: number;
@@ -680,6 +681,7 @@ export async function getTaskDiff(projectRoot: string, taskId: string, opts: { s
   return {
     taskId,
     codeRoot: inspection.codeRoot,
+    currentBaseBranchHead: inspection.currentBaseBranchHead,
     isWorktree: hasActiveWorktree,
     branchMode,
     branchOwned,
