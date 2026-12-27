@@ -2508,14 +2508,15 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           initialized = true;
         }
         let resolvedThreadId = threadId;
-        if (!activeThread || activeThread.threadId !== threadId) {
+        if (!activeThread || activeThread.threadId !== threadId || activeThread.sandboxMode !== "read-only" ||
+            (opts?.cwd && activeThread.cwd !== opts.cwd)) {
           const resumed = await sendRequest<Record<string, unknown>>(
             "thread/resume",
             {
               threadId,
               ...(opts?.cwd ? { cwd: opts.cwd } : {}),
               approvalPolicy: "never",
-              sandbox: "danger-full-access",
+              sandbox: "read-only",
             },
             remainingMs("thread/resume"),
           );
@@ -2523,19 +2524,20 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string"
               ? ((resumed.thread as Record<string, unknown>).id as string)
               : threadId;
+          if (resolvedThreadId !== threadId) return { ok: false, error: "compact thread mismatch" };
           activeThread = {
             threadId: resolvedThreadId,
             cwd: opts?.cwd ?? "",
-            sandboxMode: "danger-full-access",
+            sandboxMode: "read-only",
             mcpSignature: activeThread?.mcpSignature ?? "",
           };
         }
         const compactTurn = createCodexTurnBinding({
           cwd: opts?.cwd ?? activeThread.cwd,
           prompt: "",
-          permissionPolicy: "write",
+          permissionPolicy: "active_review",
           externalSandboxActive: false,
-          onApprovalRequest: () => true,
+          onApprovalRequest: () => false,
         });
         compactTurn.threadId = resolvedThreadId;
         currentTurn = compactTurn;

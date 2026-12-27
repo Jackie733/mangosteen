@@ -15,7 +15,9 @@ import {
   type TaskMessage,
   type TaskState,
 } from "../core/types.ts";
-import { clipHeadTailUtf8 } from "../core/validate.ts";
+import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
+import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
+import { clipHeadTailUtf8, sanitizeOutput } from "../core/validate.ts";
 import type { RecentCommandOutcome } from "./trace_collector.ts";
 
 /** Industry dual-threshold for plan.md inline vs outline+pointer (~1,000 tokens). */
@@ -165,7 +167,7 @@ export function formatPlanBriefSection(planPath: string, planContent: string | n
   return [
     `### Task Plan (\`${planPath}\`, ${lineCount} lines / ${trimmed.length} chars)`,
     outline,
-    `> Read \`${planPath}\` before implementing or verifying detailed plan sections.`,
+    `> Consult \`${planPath}\` for details only where consistent with the latest user instructions.`,
   ].join("\n");
 }
 
@@ -202,6 +204,27 @@ export function isOriginalUserRequest(message: TaskMessage): boolean {
   return message.role === "user" && (!message.slashCommand || message.slashCommand === "plan");
 }
 
+/** Keep human decisions independent of the volume of assistant/tool output. */
+export function recentRequirements(messages: readonly TaskMessage[], compactedUpToMessageId?: string | null, limit = 4, bytes = 1600): string {
+  const boundary = compactedUpToMessageId ? messages.findIndex(m => m.id === compactedUpToMessageId) : -1;
+  const requests = messages.filter(m => isOriginalUserRequest(m) &&
+    !isGeneratedReviewFixPrompt(m.text) && !isGeneratedCheckFixPrompt(m.text)).slice(1);
+  // Keep the decisions at the compaction boundary even after short follow-ups fill the recent window.
+  const before = new Set(messages.slice(0, boundary + 1));
+  const anchors = boundary < 0 ? [] : requests.filter(m => before.has(m)).slice(-2);
+  const recent = [...new Set([...anchors, ...requests.slice(-limit)])];
+  if (!recent.length) return "";
+  const parts = recent.map(m => {
+    const clipped = clipHeadTailUtf8(sanitizeOutput(m.text.trim(), Number.MAX_SAFE_INTEGER).text, Math.floor(bytes / 2), Math.ceil(bytes / 2));
+    return `[${m.id}] ${clipped.text}`;
+  });
+  return [
+    "### Recent User Clarifications and Fix Requests",
+    "Later user instructions supersede earlier requests and draft plans. The current request takes precedence.",
+    ...parts,
+  ].join("\n");
+}
+
 /**
  * Returns messages strictly after `compactedUpToMessageId` (when found).
  * If `compactedUpToMessageId` is absent or no longer in the array (rotated out), returns all messages.
@@ -230,11 +253,7 @@ export function recencyWeightedAllocations(sizes: readonly number[], budget: num
   const allocations = Array.from<number>({ length: n }).fill(0);
   const priorityCount = Math.min(2, n);
   const earlierCount = n - priorityCount;
-  const earlierFloor = earlierCount * MIN_FAIR_MSG_CHARS;
-  const priorityCap = Math.max(
-    priorityCount * MIN_FAIR_MSG_CHARS,
-    Math.min(budget - Math.min(earlierFloor, Math.floor(budget * 0.25)), Math.floor(budget * 0.78)),
-  );
+  const priorityCap = Math.min(budget, Math.max(priorityCount * MIN_FAIR_MSG_CHARS, Math.floor(budget * 0.78)));
 
   // Reserve a guaranteed slice for the second-to-last message (typically the user request
   // corresponding to the final assistant reply) BEFORE letting the newest reply consume the
@@ -243,7 +262,7 @@ export function recencyWeightedAllocations(sizes: readonly number[], budget: num
   const lastIdx = n - 1;
   const secondLastShare = Math.min(
     sizes[secondLastIdx]!,
-    Math.max(MIN_FAIR_MSG_CHARS, Math.floor(priorityCap * 0.3)),
+    Math.min(priorityCap, Math.max(MIN_FAIR_MSG_CHARS, Math.floor(priorityCap * 0.3))),
   );
   const lastShare = Math.min(sizes[lastIdx]!, Math.max(0, priorityCap - secondLastShare));
   const unusedPriority = Math.max(0, priorityCap - secondLastShare - lastShare);
@@ -286,7 +305,7 @@ export function digestMessagesFairlyWithMetrics(
 ): { text: string; truncated: boolean } {
   if (messages.length === 0 || budgetChars <= 0) return { text: "", truncated: false };
   const formatted = messages.map((m) => {
-    const body = m.text.trim();
+    const body = sanitizeOutput(m.text.trim(), Number.MAX_SAFE_INTEGER).text;
     const stepHint =
       m.stepsSummary && (m.stepsSummary.editedFiles.length > 0 || m.stepsSummary.commandsRun > 0)
         ? (() => {
@@ -611,6 +630,8 @@ export function buildDeterministicCompaction(input: {
     sections.push(`### Focus\n${input.focus.trim().slice(0, 600)}`);
   }
 
+  const requirements = recentRequirements(nonCompactMessages, undefined, 2, 750);
+  if (requirements) sections.push(requirements);
   const original = nonCompactMessages.find(isOriginalUserRequest);
   if (original) {
     sections.push(`### Goal Anchor\n${clipHeadTailUtf8(original.text.trim(), 900, 400).text}`);
@@ -661,7 +682,7 @@ export function buildDeterministicCompaction(input: {
   }
 
   sections.push(`_Compacted ${task.messages.length} messages at ${new Date().toISOString()}._`);
-  const summary = clipHeadTailUtf8(sections.join("\n\n"), COMPACT_SUMMARY_BUDGET_CHARS, 800).text;
+  const summary = clipHeadTailUtf8(sanitizeOutput(sections.join("\n\n"), Number.MAX_SAFE_INTEGER).text, COMPACT_SUMMARY_BUDGET_CHARS, 800).text;
   return {
     summary,
     compactedUpToMessageId: latestMsg?.id ?? task.compactedUpToMessageId ?? null,
@@ -816,6 +837,8 @@ export function buildLivingHandoffMarkdown(input: {
   ];
 
   const nonCompactMessages = task.messages.filter((m) => m.slashCommand !== "compact");
+  const requirements = recentRequirements(nonCompactMessages, task.compactedUpToMessageId);
+  if (requirements) sections.push(requirements);
   const original = nonCompactMessages.find(isOriginalUserRequest);
   if (original) {
     sections.push(`## Original Request\n${clipHeadTailUtf8(original.text.trim(), 4_000, 2_000).text}`);
@@ -893,7 +916,7 @@ export function buildLivingHandoffMarkdown(input: {
 
   sections.push(`---\n_Updated: ${new Date().toISOString()} · Mode: ${task.mode} · Messages: ${task.messages.length}_`);
 
-  return clipHeadTailUtf8(sections.join("\n\n"), LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
+  return clipHeadTailUtf8(sanitizeOutput(sections.join("\n\n"), Number.MAX_SAFE_INTEGER).text, LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
 }
 
 export interface BuiltPromptSectionEntry {

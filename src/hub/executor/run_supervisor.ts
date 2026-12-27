@@ -39,7 +39,6 @@ import {
   type WorkspaceKind,
 } from "../../core/types.ts";
 import { createRunApprovalPolicy } from "../approval_policy.ts";
-import { createCodexClientConnection } from "../codex_app_server.ts";
 import { mapAcpAttachOptions, resolveCustomAcpRuntimeTarget } from "../drivers/acp_driver.ts";
 import { isProtocolOnlyHarness } from "../drivers/acp_profiles.ts";
 import { mapCodexAttachOptions } from "../drivers/codex_driver.ts";
@@ -58,12 +57,14 @@ import { resolveElicitationTtlMs, resolveRunTimeouts } from "../harness_cmd.ts";
 import type { CapturedGeneratedMedia } from "../media_ingest.ts";
 import type { ResolvedMcpServer } from "../mcp_config.ts";
 import type { ResolvedModelPriceSpec } from "../pricing.ts";
-import { resolveRuntimeIdentity } from "../routing.ts";
+import { resolveRuntimeIdentity, resolveSessionRuntimeBucket } from "../routing.ts";
 import { RunTraceCollector } from "../trace_collector.ts";
 import type { HarnessInfo, HarnessSlashCommand } from "../types.ts";
 import { AgentVerifiedCheckTracker } from "./check_reuse.ts";
 import {
   ProtocolWorkerPool,
+  computeEnvSignature,
+  computeWorkerLeaseKey,
   resolveAcpProfileForHarness,
   type AcquireWorkerResult,
   type ProtocolWorkerPoolOptions,
@@ -86,6 +87,8 @@ import {
 import { verifyReviewVersion } from "./review_retry.ts";
 
 export interface LaunchRunInput {
+  checkTarget: () => void;
+  reuseKey?: string;
   remoteCheck?: () => void;
   reviewInput?: Omit<NonNullable<AgentRunRecord["reviewInput"]>, "nativeReadOnly">;
   retry?: StartRunOptions["retry"];
@@ -226,21 +229,56 @@ export class RunSupervisor {
     return this.workerPool.evictAll(reason);
   }
 
-  /**
-   * Tier-1 native Codex compaction (`thread/compact/start`) on an existing healthy warm worker,
-   * or an ephemeral short-lived `codex app-server --stdio` connection when no warm worker is idle.
-   */
+  /** One proof for native cursors, warm workers and compaction. Never persist paths or credentials in it. */
+  executionKey(input: {
+    root: string; taskId: string; codeRoot: string; extraDirs: string[]; mcpSignature: string;
+    target: ModelTarget; targetHarnessInfo?: HarnessInfo; action: AgentAction; workspaceKind?: WorkspaceKind;
+  }): string | undefined {
+    const driver = this.deps.driverRegistry.driverFor(input);
+    if (!driver) return;
+    const caps = driver.capabilities(input);
+    const readonly = input.action === "review" || input.action === "summarize";
+    if (!readonly && !caps.nativeResume) return;
+    const dirs = [input.root, input.codeRoot, ...input.extraDirs];
+    const mounts: string[] = [];
+    for (const dir of dirs) {
+      try {
+        const st = fs.statSync(dir, { bigint: true });
+        if (!st.isDirectory()) return;
+        mounts.push(`${fs.realpathSync(dir)}:${st.dev}:${st.ino}:${st.birthtimeNs}`);
+      } catch {
+        return;
+      }
+    }
+    const spawn = driver.warmPoolProtocol ? driver.resolveSpawn(input) : undefined;
+    const env = buildSanitizedChildEnv({ purpose: "agent", harness: input.target.harness, overrides: spawn?.env });
+    const key = (policy: string) => computeWorkerLeaseKey({
+      harness: input.target.harness, runtimeIdentity: resolveSessionRuntimeBucket(input.target),
+      root: input.root, taskId: input.taskId, codeRoot: input.codeRoot,
+      scope: readonly ? "readonly" : "lead",
+      command: spawn?.command ?? input.targetHarnessInfo?.executable ?? driver.id,
+      args: [driver.id, policy, caps.osSandbox ?? "none", input.workspaceKind ?? "project",
+        JSON.stringify(mounts), ...(spawn?.args ?? [])],
+      envSignature: computeEnvSignature(env), mcpSignature: input.mcpSignature,
+    });
+    if (readonly) return key("readonly");
+    const writeKey = key("write");
+    if (input.action !== "plan") return writeKey;
+    // Only the live ACP protocol can prove an explicit, guarded session/set_mode transition.
+    return driver.warmPoolProtocol === "acp" && this.workerPool.canSwitchToPlan(writeKey) ? writeKey : key("plan");
+  }
+
   async compactCodexThread(opts: {
     root: string;
     taskId: string;
     threadId: string;
     cwd?: string;
-    executable?: string | null;
+    reuseKey: string;
     timeoutMs?: number;
   }): Promise<{ ok: boolean; reason?: string }> {
     const base = canonicalRoot(opts.root);
     const timeoutMs = opts.timeoutMs ?? 90_000;
-    const worker = this.workerPool.leaseIdleCodexWorker(base, opts.taskId);
+    const worker = this.workerPool.leaseIdleCodexWorker(base, opts.taskId, opts.reuseKey, opts.threadId);
     if (worker) {
       let healthy = false;
       try {
@@ -260,36 +298,8 @@ export class RunSupervisor {
       }
     }
 
-    // No idle warm worker (e.g. post-restart or after idle TTL): spin up an ephemeral
-    // `codex app-server --stdio` to perform true server-side `thread/compact/start`.
-    const bin = opts.executable?.trim() || "codex";
-    const childEnv = buildSanitizedChildEnv({
-      purpose: "agent",
-      harness: "codex",
-      overrides: buildLocalNoProxyEnv(),
-    });
-    let child: ChildProcess;
-    try {
-      child = spawn(bin, ["app-server", "--stdio"], {
-        cwd: opts.cwd || base,
-        env: childEnv,
-        detached: process.platform !== "win32",
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-    } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
-    const conn = createCodexClientConnection(child);
-    try {
-      return await conn.compactThread(opts.threadId, {
-        ...(opts.cwd ? { cwd: opts.cwd } : {}),
-        timeoutMs,
-      });
-    } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    } finally {
-      conn.disposeAsync(500);
-    }
+    // No matching process after restart, expiry or a policy change. Use local compaction.
+    return { ok: false, reason: "no_compatible_worker" };
   }
 
   getWorkerPoolStats(): WorkerPoolStats {
@@ -898,6 +908,7 @@ export class RunSupervisor {
         await verifyReviewVersion(input.base, input.codeRoot, input.taskId, input.retry,
           input.worktreeBaseBranch, input.worktreeBaseRef);
       }
+      input.checkTarget();
       const persistedTask = await upsertTaskRun(input.base, input.taskId, initialRunRecord, {
         allocateDispatchSeq: input.action !== "summarize",
         expectedRevision: input.retry?.revision,
@@ -965,16 +976,18 @@ export class RunSupervisor {
       const isCodexAppServer = driver.warmPoolProtocol === "codex";
       const workerScope = isReadOnlyAction ? "readonly" : "lead";
       const useWarmPool = Boolean(
-        !input.remoteCheck && spawnSpec.stdioPipe &&
+        input.reuseKey && !input.remoteCheck && spawnSpec.stdioPipe &&
           this.workerPool.isHarnessEnabled(input.target.harness) &&
           (Boolean(acpProfile) || isCodexAppServer),
       );
 
+      input.checkTarget();
       let leasedWorker: AcquireWorkerResult | undefined;
       if (useWarmPool && isCodexAppServer) {
         leasedWorker = this.workerPool.acquire({
           protocol: "codex",
           scope: workerScope,
+          reuseKey: input.reuseKey,
           harness: input.target.harness,
           runtimeIdentity,
           root: input.base,
@@ -991,6 +1004,7 @@ export class RunSupervisor {
         leasedWorker = this.workerPool.acquire({
           protocol: "acp",
           scope: workerScope,
+          reuseKey: input.reuseKey,
           harness: input.target.harness,
           runtimeIdentity,
           profile: acpProfile,

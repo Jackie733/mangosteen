@@ -588,6 +588,7 @@ describe("Hub Security, Executor & Driver Property Tests (Historical Bug Fixes)"
                 harness: "codex",
                 model: "gpt-5",
                 sessionId: "sess-1",
+                reuseKey: "a".repeat(64),
                 lastSyncedAt: 100,
                 lastDispatchId: "d1",
                 healthy,
@@ -595,6 +596,7 @@ describe("Hub Security, Executor & Driver Property Tests (Historical Bug Fixes)"
             },
           });
           const res = coord.resolveSession({
+            reuseKey: "a".repeat(64),
             task,
             action,
             target: { harness: "codex", model: sameModel ? "gpt-5" : "gpt-5-mini" },

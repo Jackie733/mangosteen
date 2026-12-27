@@ -1,10 +1,10 @@
 import { useMemo, useState } from "react";
 import { AlertTriangle, ArrowRightLeft, ExternalLink, FileDiff, Info, Play, RefreshCw, Sparkles, Trash2, X } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type AgentRunRecord, type ModelTarget, type RunFailureCategory, type TaskDetail } from "../../../core/types.ts";
-import { pickRecommendedFailoverTarget, resolveConversationTarget } from "../../../hub/routing.ts";
+import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
 import { formatModelLabel } from "../../lib/models.ts";
-import { resolveNodeCooldowns, resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
+import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { invalidateProjectTasks } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
@@ -25,7 +25,7 @@ const FAILURE_CATEGORY_LABEL: Record<RunFailureCategory, string> = {
 function latestFailedRun(runs: readonly AgentRunRecord[]): AgentRunRecord | null {
   for (let i = runs.length - 1; i >= 0; i--) {
     const r = runs[i]!;
-    if (r.action === "summarize") continue;
+    if (r.rewound || r.action === "summarize") continue;
     return r.status === "failed" ? r : null;
   }
   return null;
@@ -58,7 +58,6 @@ export function TaskRecoveryBanner({
 
   const harnesses = useMemo(() => resolveNodeHarnesses(hub, projectId), [hub, projectId]);
   const modelVisibility = useMemo(() => resolveNodeModelVisibility(hub, projectId), [hub, projectId]);
-  const nodeCooldowns = useMemo(() => resolveNodeCooldowns(hub, projectId), [hub, projectId]);
   const currentTarget = useMemo<ModelTarget>(() => {
     if (failedRun) {
       return {
@@ -69,18 +68,7 @@ export function TaskRecoveryBanner({
     return resolveConversationTarget(harnesses, state.runs, modelVisibility);
   }, [failedRun, harnesses, state.runs, modelVisibility]);
 
-  const failoverTarget = useMemo(
-    () =>
-      pickRecommendedFailoverTarget({
-        current: currentTarget,
-        allowedTargets: failedRun?.reviewInput?.nativeReadOnly ? detail.nativeReviewTargets ?? [] : undefined,
-        harnesses,
-        modelVisibility,
-        activeCooldowns: nodeCooldowns.activeCooldowns,
-        poolCooldowns: nodeCooldowns.poolCooldowns,
-      }),
-    [currentTarget, harnesses, modelVisibility, nodeCooldowns, failedRun, detail.nativeReviewTargets],
-  );
+  const failoverTarget = detail.recoveryTarget;
 
   if (!hasAnyAttention && idleQueuedCount === 0) {
     return null;
@@ -120,7 +108,7 @@ export function TaskRecoveryBanner({
       } else {
         await api.dispatchTurn(state.id, {
           text,
-          mode: state.mode,
+          mode: failedRun?.action === "plan" ? "plan" : state.mode,
           runnerOverride: target,
           dispatch: "send",
         }, projectId);
@@ -209,6 +197,9 @@ export function TaskRecoveryBanner({
                 <span className="font-medium text-foreground">
                   {state.attentionReason}
                 </span>
+              )}
+              {failoverTarget === null && !unavailableReview && (
+                <span>当前节点暂无符合权限、费用和冷却条件的备用模型。</span>
               )}
               {unavailableReview && <span>原审查版本不可用，请使用 /review 审查当前版本。</span>}
               {isInterrupted && hasDiff && (

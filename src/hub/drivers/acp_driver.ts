@@ -127,6 +127,7 @@ export interface AcpClientConnection {
   readonly profile: AcpHarnessProfile;
   readonly initialized: boolean;
   readonly activeSessionId: string | undefined;
+  readonly supportsPlanSwitch: boolean;
   isReusable(): boolean;
   markTainted(): void;
   executeTurn(options: AcpSessionOptions): AcpHandle;
@@ -2348,6 +2349,11 @@ export function createAcpClientConnection(
           updateConfigOptions(freshResult.configOptions);
           await applyTargetModelOnActiveSession();
         }
+        if (modelFallback && targetModel && targetModel !== "default") {
+          tainted = true;
+          options.onEffectiveModel?.({ fallback: true });
+          throw new Error(`${profile.logName} 无法使用指定模型 ${targetModel}，已暂停，请确认后重新选择模型`);
+        }
         void modelSwitchFailedOnResume;
         activeSession.effectiveModel = effectiveModel;
 
@@ -2404,7 +2410,8 @@ export function createAcpClientConnection(
             (typeof latestModeConfig?.currentValue === "string" && latestModeConfig.currentValue.trim()
               ? latestModeConfig.currentValue.trim()
               : undefined) ?? activeSession.currentModeId;
-          if (effectiveMode && ACP_WRITE_AUTO_MODES.has(effectiveMode)) {
+          if ((effectiveMode && ACP_WRITE_AUTO_MODES.has(effectiveMode)) ||
+              (options.resumedSessionId && activeSession.availableModeIds.includes("plan") && effectiveMode !== "plan")) {
             tainted = true;
             throw new Error(
               `${profile.logName} 无法从自动写入模式 (${effectiveMode}) 切换到只读/方案模式，已中止本次只读执行以防意外改动代码`,
@@ -2763,6 +2770,9 @@ export function createAcpClientConnection(
     profile,
     get initialized() {
       return initialized;
+    },
+    get supportsPlanSwitch() {
+      return activeSession?.availableModeIds.includes("plan") === true;
     },
     get activeSessionId() {
       return activeSession?.sessionId;

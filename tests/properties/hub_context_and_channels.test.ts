@@ -62,7 +62,7 @@ import {
   clampEffortToModel,
   classifyRateLimitOrQuotaError,
   detectRateLimitOrQuotaError,
-  pickRecommendedFailoverTarget,
+  pickEligibleTarget,
   resolveAgyVariant,
   resolveTargetVariant,
 } from "../../src/hub/routing.ts";
@@ -689,8 +689,8 @@ describe("Hub Context, Prompt, Pricing, Routing, Channels & Multi-Node Property 
       pbtParams(),
     );
 
-    // 5. pickRecommendedFailoverTarget never picks current target and prefers different quotaPool
-    const failover = pickRecommendedFailoverTarget({
+    // 5. pickEligibleTarget never picks current target and prefers different quotaPool
+    const failover = pickEligibleTarget({
       current: { harness: "agy", model: "gemini-3-pro" },
       harnesses: catalog,
     });

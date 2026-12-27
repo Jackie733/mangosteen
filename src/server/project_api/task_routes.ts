@@ -322,7 +322,8 @@ export async function handleTaskRoutes(
       currentBaseBranchHead: inspection?.currentBaseBranchHead ?? null,
       runtime,
     });
-    const latest = detail.state.runs.filter(run => run.action !== "summarize").at(-1);
+    const latest = detail.state.runs.filter(run => !run.rewound && run.action !== "summarize").at(-1);
+    if (latest?.status === "failed") detail.recoveryTarget = ctx.executor.recoveryTarget(latest, detail.state.runs);
     if (latest?.status === "failed" && latest.reviewInput?.nativeReadOnly) {
       detail.nativeReviewTargets = ctx.executor.nativeReviewTargets();
     }

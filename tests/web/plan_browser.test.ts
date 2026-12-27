@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -55,7 +56,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       port: 0,
       writeDiscovery: false,
       hubMode: false,
-      executor: new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) }),
+      executor: new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) }),
     });
     handles.push(server);
     const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
@@ -244,7 +245,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         };
       },
     };
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
@@ -662,7 +663,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
@@ -790,7 +791,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const unsubscribe = executor.subscribe((event) => {
       const run = event.run as { action?: string } | undefined;
       if (event.type === "run.ended" && run?.action === "plan") resolvePlanEnded();
@@ -957,7 +958,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,
@@ -1111,7 +1112,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,

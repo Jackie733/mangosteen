@@ -21,7 +21,7 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
-import { classifyRateLimitOrQuotaError, pickRecommendedFailoverTarget } from "../../src/hub/routing.ts";
+import { recoveryHint, classifyRateLimitOrQuotaError, pickEligibleTarget } from "../../src/hub/routing.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 import { createTaskInvalidationCoalescer, invalidateProjectTasks, qk, queryClient } from "../../src/web/queries.ts";
@@ -200,32 +200,56 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     expect(classifyRateLimitOrQuotaError("insufficient_quota", 0)).toBeNull();
   });
 
-  test("pickRecommendedFailoverTarget skips cooling models/pools and disabled harnesses, preferring another quota pool", () => {
+  test("pickEligibleTarget skips cooling models/pools and disabled harnesses, preferring another quota pool", () => {
     const now = Date.now();
     const codex = makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }, { id: "gpt-5.4-mini", tier: "balanced" }]);
     const agy = makeHarness("agy", [{ id: "gemini-3.1-pro-high", tier: "sota" }]);
     const acp = makeHarness("acp", [{ id: "deepseek-acp/deepseek-v4-pro", tier: "balanced" }]);
 
+    expect(pickEligibleTarget({ harnesses: [acp, codex, agy], poolCooldowns: { "openai-codex": now + 60_000 }, now }))
+      .toEqual({ harness: "agy", model: "gemini-3.1-pro-high" });
+    // With the lead still eligible, prefer another reviewer even within the same subscription.
+    expect(pickEligibleTarget({
+      current: { harness: "agy", model: "gemini-3.1-pro-high" },
+      reviewLead: { harness: "codex", model: "gpt-5.4" },
+      harnesses: [codex, agy, acp],
+    })).toEqual({ harness: "codex", model: "gpt-5.4-mini" });
+
     // Codex quota pool cooling; agy healthy -> should pick agy (different pool & sota).
-    const picked = pickRecommendedFailoverTarget({
+    const picked = pickEligibleTarget({
       current: { harness: "codex", model: "gpt-5.4" },
       harnesses: [codex, agy, acp],
       activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
-      poolCooldowns: { openai_chatgpt: now + 60_000 },
+      poolCooldowns: { "openai-codex": now + 60_000 },
       now,
     });
     expect(picked).toEqual({ harness: "agy", model: "gemini-3.1-pro-high" });
 
-    // If agy is disabled via modelVisibility, should pick acp instead.
-    const pickedRespectingVisibility = pickRecommendedFailoverTarget({
+    // An unconfirmed API charge cannot be recommended even when the subscription is disabled.
+    const pickedRespectingVisibility = pickEligibleTarget({
       current: { harness: "codex", model: "gpt-5.4" },
       harnesses: [codex, agy, acp],
       modelVisibility: { harnesses: { agy: { disabled: true } } },
       activeCooldowns: [{ harness: "codex", model: "gpt-5.4", until: now + 60_000 }],
-      poolCooldowns: { openai_chatgpt: now + 60_000 },
+      poolCooldowns: { "openai-codex": now + 60_000 },
       now,
     });
-    expect(pickedRespectingVisibility).toEqual({ harness: "acp", model: "deepseek-acp/deepseek-v4-pro" });
+    expect(pickedRespectingVisibility).toBeNull();
+    expect(pickEligibleTarget({
+      current: { harness: "codex", model: "gpt-5.4" }, harnesses: [codex, agy, acp],
+      allowedTargets: [{ harness: "acp", model: "deepseek-acp/deepseek-v4-pro" }],
+      billingOverrides: { "deepseek-acp": "subscription" },
+    })).toEqual({ harness: "acp", model: "deepseek-acp/deepseek-v4-pro" });
+  });
+
+  test("distinguishes reported waits, unknown quota resets and reconnect instructions", () => {
+    const now = Date.parse("2026-12-01T10:00:00Z");
+    expect(recoveryHint("429 Retry-After: 30", "rate_limit", now)?.cooldownMs).toBe(30_000);
+    expect(recoveryHint("429 try again in 2m", "rate_limit", now)?.message).toContain("120 秒");
+    expect(recoveryHint("quota exhausted", "quota_exhausted", now)?.message).toContain("未知");
+    expect(recoveryHint("reset_at: 2026-12-01T11:00:00Z", "quota_exhausted", now)?.cooldownMs).toBe(3600_000);
+    expect(recoveryHint("401 invalid_token", null, now)?.message).toContain("重新登录");
+    expect(recoveryHint("timeout", null, now)).toBeUndefined();
   });
 
   test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {

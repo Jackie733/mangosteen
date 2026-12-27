@@ -531,15 +531,15 @@ describe("HubExecutor.summarizeDelivery", () => {
     // as active. Only one may actually start a run.
     const first = executor.summarizeDelivery(repoRoot, task.id, { target });
     const second = executor.summarizeDelivery(repoRoot, task.id, { target });
-    let secondSettled = false;
-    void second.then(() => {
-      secondSettled = true;
+    // Either request can finish the asynchronous diff lookup first.
+    let oneSettled = false;
+    void Promise.race([first, second]).then(() => {
+      oneSettled = true;
     });
     const startDeadline = Date.now() + 5_000;
-    // Wait until the first run has actually started and the second request
-    // has settled — either rejected as busy (fixed) or started (bug).
+    // Wait for the winner to start and the other request to settle or start a duplicate run.
     while (
-      !(summarizeCalls >= 1 && (secondSettled || summarizeCalls >= 2)) &&
+      !(summarizeCalls >= 1 && (oneSettled || summarizeCalls >= 2)) &&
       Date.now() < startDeadline
     ) {
       await new Promise((r) => setTimeout(r, 10));
@@ -930,7 +930,10 @@ describe("HubExecutor.summarizeDelivery", () => {
       reply: "```mangosteen-delivery\n{\"subject\":\"feat: x\",\"body\":\"- y\"}\n```",
     };
     const executor = new HubExecutor({
-      initialHarnesses: [makeHarness("codex", "gpt")],
+      initialHarnesses: [{
+        ...makeHarness("codex", "gpt"),
+        models: ["gpt", "conv-model", "explicit-model"].map(id => ({ id, label: id, tier: "sota", source: "detected" })),
+      }],
       driverRegistry: new RunDriverRegistry([makeDeliveryDriver(capture)]),
     });
 

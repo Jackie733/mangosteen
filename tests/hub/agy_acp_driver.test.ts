@@ -45,7 +45,7 @@ function writeMockAgyBinary(binPath: string, traceFilePath: string): void {
 import * as fs from "node:fs";
 
 const traceFile = ${JSON.stringify(traceFilePath)};
-const mode = process.env.MOCK_AGY_MODE || "ok";
+const mode = fs.existsSync(traceFile + ".mode") ? fs.readFileSync(traceFile + ".mode", "utf8") : process.env.MOCK_AGY_MODE || "ok";
 const argv = process.argv.slice(2);
 
 function record(entry: Record<string, unknown>) {
@@ -990,7 +990,10 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       source: "user",
     }).meta;
 
-    const executor = new HubExecutor({ initialHarnesses: [makeAgyHarness(mockBin)] });
+    // Exercise protocol resume on a cold process with unchanged launch configuration.
+    const executor = new HubExecutor({
+      initialHarnesses: [makeAgyHarness(mockBin)], workerPoolOptions: { enabledHarnesses: new Set() },
+    });
     try {
       // Prompt intentionally exceeds HUGE_PROMPT_THRESHOLD * 2 to prove zero argv truncation.
       const hugePayload = `${"X".repeat(HUGE_PROMPT_THRESHOLD * 2 + 4096)}\nEND_OF_HUGE_PROMPT_SENTINEL`;
@@ -1052,7 +1055,7 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect(prompt1?.imageBlockCount).toBe(1);
 
       // Turn 2: native session/resume WITHOUT echoed sessionId + permission policy (allow bun test, reject git push).
-      process.env.MOCK_AGY_MODE = "test_permissions";
+      fs.writeFileSync(traceFile + ".mode", "test_permissions");
       await executor.dispatchTaskTurn(repo, task.id, {
         text: "继续执行检查",
         runnerOverride: { harness: "agy", model: "gemini-4-carbon", reasoningEffort: "high" },
@@ -1080,7 +1083,7 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect(permRec?.pushPerm?.outcome?.optionId).toBe("allow_once");
 
       // Turn 3: ACP spec allows empty `{}` response on successful resume — must still preserve native_resume & sessionId!
-      process.env.MOCK_AGY_MODE = "resume_empty_obj";
+      fs.writeFileSync(traceFile + ".mode", "resume_empty_obj");
       await executor.dispatchTaskTurn(repo, task.id, {
         text: "确认空回执续聊",
         runnerOverride: { harness: "agy", model: "gemini-4-carbon", reasoningEffort: "high" },
@@ -1096,7 +1099,7 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect(records3.filter((r) => r.event === "session/prompt").at(-1)?.sessionId).toBe("agy-acp-sess-1");
 
       // Summarize action runs via ACP cleanly in local high-trust mode.
-      process.env.MOCK_AGY_MODE = "ok";
+      fs.writeFileSync(traceFile + ".mode", "ok");
       const worktreePath = getTask(repo, task.id).state.worktree.path!;
       fs.writeFileSync(path.join(worktreePath, "index.ts"), "export const v = 2;\n", "utf8");
       const suggestion = await executor.summarizeDelivery(repo, task.id, {
@@ -1236,20 +1239,26 @@ describe("AGY ACP end-to-end driver (zero legacy fallback)", () => {
       expect(recs1.some((r) => r.event === "set_model" && r.modelId === "gemini-4-carbon-high")).toBe(true);
       expect(recs1.some((r) => r.event === "set_config_option" && r.configId === "model")).toBe(false);
 
-      // Case 2: Models-only session with unsupported target model reports currentModelId from `models.currentModelId` + modelFallback.
+      // A stale catalog entry must also fail closed when the protocol refuses the target.
       const task2 = await createTask(repo, { title: "Models-only fallback" });
       await createTaskWorktree(repo, task2.id);
-      process.env.MOCK_AGY_MODE = "models_only";
-      await executor.dispatchTaskTurn(repo, task2.id, {
-        text: "use unknown model",
-        runnerOverride: { harness: "agy", model: "nonexistent-model" },
-      });
-      await waitForIdle(executor, repo, task2.id);
-
-      const state2 = getTask(repo, task2.id).state;
-      expect(state2.runs[0]?.status).toBe("succeeded");
-      expect(state2.runs[0]?.effectiveModel).toBe("gemini-4-neon-high");
-      expect(state2.runs[0]?.modelFallback).toBe(true);
+      const before = readTraceRecords(traceFile).filter(r => r.event === "session/prompt").length;
+      const stale = makeAgyHarness(mockBin);
+      stale.models.push({ id: "nonexistent-model", tier: "balanced", source: "detected" });
+      const staleExecutor = new HubExecutor({ initialHarnesses: [stale] });
+      try {
+        await staleExecutor.dispatchTaskTurn(repo, task2.id, {
+          text: "use unknown model",
+          runnerOverride: { harness: "agy", model: "nonexistent-model" },
+        });
+        await waitForIdle(staleExecutor, repo, task2.id);
+        const run = getTask(repo, task2.id).state.runs[0]!;
+        expect(run.status).toBe("failed");
+        expect(run.errorSummary).toContain("无法使用指定模型");
+        expect(readTraceRecords(traceFile).filter(r => r.event === "session/prompt")).toHaveLength(before);
+      } finally {
+        await staleExecutor.shutdownAll();
+      }
 
       // Case 3: Images emitted in initial `tool_call` and `in_progress` `tool_call_update` (omitted on `completed`) are both captured!
       const task3 = await createTask(repo, { title: "Early tool images" });

@@ -318,6 +318,7 @@ process.stdin.on("data", (chunk: string) => {
     if (msg.method === "initialize") {
       send({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "mock" } } });
     } else if (msg.method === "thread/resume") {
+      if (msg.params.sandbox !== "read-only") throw new Error("compact must resume read-only");
       send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr-1" } } });
     } else if (msg.method === "thread/compact/start") {
       send({ jsonrpc: "2.0", id: msg.id, result: {} });
@@ -500,6 +501,7 @@ process.stdin.on("data", (chunk: string) => {
       harness: "codex",
       model: "gpt-5.4",
       sessionId: "thr-legacy",
+      reuseKey: "b".repeat(64),
       lastSyncedAt: Date.now(),
       lastDispatchId: "run-legacy",
       healthy: true,
@@ -517,7 +519,14 @@ process.stdin.on("data", (chunk: string) => {
       },
     ];
     const coordinator = new SessionCoordinator();
+    const changed = coordinator.resolveSession({
+      reuseKey: "a".repeat(64), task: readTaskState(repo, task.id), action: "turn",
+      target: { harness: "codex", model: "gpt-5.4" }, harnesses,
+    });
+    expect(changed.canResume).toBe(false);
+    expect(changed.existingCursor).toBeUndefined();
     const resolved = coordinator.resolveSession({
+      reuseKey: "b".repeat(64),
       task: readTaskState(repo, task.id),
       action: "turn",
       target: { harness: "codex", model: "gpt-5.4" },
@@ -527,6 +536,7 @@ process.stdin.on("data", (chunk: string) => {
     expect(resolved.matchedBucketKey).toBe(legacyKey);
     await coordinator.invalidateSession(repo, task.id, resolved.bucketKey, resolved.matchedBucketKey);
     const after = coordinator.resolveSession({
+      reuseKey: "b".repeat(64),
       task: readTaskState(repo, task.id),
       action: "turn",
       target: { harness: "codex", model: "gpt-5.4" },

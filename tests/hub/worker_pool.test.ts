@@ -486,7 +486,7 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     expect(pool.snapshotStats().total).toBe(0);
   });
 
-  test("switching Auto -> Plan via HubExecutor reuses warm worker in local high-trust mode", async () => {
+  test("switching Auto -> Plan replaces an ACP worker with no verified plan mode", async () => {
     const repo = makeTempGitRepo();
     const binDir = makeTempDir("mgs-pool-plan-");
     const tracePath = path.join(binDir, "trace.jsonl");
@@ -503,7 +503,7 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     });
     activeExecutors.push(executor);
 
-    // Auto -> Plan hot-switches on the SAME warm worker!
+    // This mock advertises no mode switch. A write worker cannot serve the restricted turn.
     await executor.dispatchTaskTurn(repo, task.id, {
       text: "Auto turn",
       mode: "auto",
@@ -519,7 +519,8 @@ describe("ProtocolWorkerPool & warm ACP worker reuse", () => {
     await waitForIdle(executor, repo, task.id);
 
     const localSpawns = readTrace(tracePath).filter((e) => e.event === "spawn");
-    expect(localSpawns).toHaveLength(1);
+    expect(localSpawns).toHaveLength(2);
+    expect(readTrace(tracePath).filter(e => e.event === "session/new")).toHaveLength(2);
     expect(executor.getWorkerPoolStats().idle).toBeLessThanOrEqual(1);
   });
 

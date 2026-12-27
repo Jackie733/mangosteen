@@ -43,6 +43,7 @@ export class SessionCoordinator {
     target: ModelTarget;
     harnesses: HarnessInfo[];
     forceFreshHandoff?: boolean;
+    reuseKey?: string;
   }): ResolvedSessionContext {
     const sessionScope = input.action === "review" ? "review" : "lead";
     const bucketKey = `${sessionScope}::${resolveSessionRuntimeBucket(input.target)}`;
@@ -56,7 +57,8 @@ export class SessionCoordinator {
         break;
       }
     }
-    const existingCursor = input.forceFreshHandoff ? undefined : matchedCursor;
+    const compatible = !!input.reuseKey && matchedCursor?.reuseKey === input.reuseKey;
+    const existingCursor = !input.forceFreshHandoff && compatible ? matchedCursor : undefined;
     const canResume = Boolean(
       existingCursor?.healthy &&
         existingCursor.sessionId &&
@@ -83,8 +85,10 @@ export class SessionCoordinator {
       handoffReason = "首次运行：新建会话并注入基础工作区上下文";
     } else if (input.forceFreshHandoff) {
       handoffReason = "新建会话：强制触发 Fresh Handoff（二次自愈或过期降级）";
+    } else if (matchedCursor && !compatible) {
+      handoffReason = "新建会话：运行环境、目录、工具或权限已变化，或旧会话缺少兼容性记录";
     } else if (matchedCursor && !matchedCursor.healthy) {
-      handoffReason = "新建会话：原原生会话已失效，降级为 Hot Brief + handoff.md 交接";
+      handoffReason = "新建会话：原生会话已失效，降级为 Hot Brief + handoff.md 交接";
     } else if (activeRuns.length === 0 && hasPromotedSummary) {
       handoffReason = "新建会话：已继承通用会话讨论摘要，基于 Hot Brief + handoff.md 启动";
     } else if (hasCompactedSummary && Object.keys(input.task.providerSessions).length === 0) {
@@ -129,6 +133,7 @@ export class SessionCoordinator {
     action: AgentAction;
     outputLanguage?: OutputLanguage;
     mcpSignature?: string;
+    reuseKey?: string;
   }): Promise<void> {
     const finalPlanHash = computePlanHash(readTaskPlanMarkdown(input.root, input.taskId));
     await updateTaskProviderSession(input.root, input.taskId, input.bucketKey, {
@@ -149,6 +154,7 @@ export class SessionCoordinator {
         : {}),
       lastSyncedMode: input.action === "plan" ? "plan" : "auto",
       ...(input.outputLanguage ? { lastSyncedOutputLanguage: input.outputLanguage } : {}),
+      reuseKey: input.reuseKey,
       lastSyncedMcpSignature: input.mcpSignature || null,
     });
   }
