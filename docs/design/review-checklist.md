@@ -53,6 +53,9 @@ try {
 | 计划、引用、独立滚动 | [tests/web/plan_browser.test.ts](../../tests/web/plan_browser.test.ts) |
 | 消息、代码高亮、图表 | [tests/web/message_features_browser.test.ts](../../tests/web/message_features_browser.test.ts) |
 | Diff、文件定位、审查 | [tests/web/diff_review_browser.test.ts](../../tests/web/diff_review_browser.test.ts) |
+| 远程只读、飞书直达、断线重连 | [tests/web/remote_workspace_browser.test.ts](../../tests/web/remote_workspace_browser.test.ts) |
+
+远程场景使用本地 `openssl` 生成一次性测试证书，在 390 × 844 视口验证 HTTPS 和 WSS。开启截图时输出 `remote-home.png`、`remote-list.png`、`remote-task.png` 和 `remote-diff.png`。
 
 ## 人工审查
 

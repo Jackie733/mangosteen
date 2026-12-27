@@ -341,7 +341,7 @@ function projectUrl(pathname: string, projectId?: string | null): string {
   return `${pathname}${sep}project=${encodeURIComponent(projectId)}`;
 }
 
-async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
+export async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -454,7 +454,10 @@ function sendJson<T>(method: "POST" | "PUT" | "PATCH" | "DELETE", url: string, b
 
 export const api = {
   // Auth
-  authStatus: () => reqJson<{ required: boolean; authenticated: boolean }>("/api/auth/status"),
+  authStatus: (signal?: AbortSignal) => reqJson<{
+    required: boolean; authenticated: boolean; remote?: boolean; mode?: string;
+  }>("/api/auth/status", { signal, cache: "no-store" }),
+  logout: () => sendJson<{ authenticated: boolean }>("POST", "/api/auth/logout"),
   login: (password: string) => sendJson<{ authenticated: boolean }>("POST", "/api/auth/login", { password }),
 
   // Hub

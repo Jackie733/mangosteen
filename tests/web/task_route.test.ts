@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildTaskRouteUrl, parseTaskRoute } from "../../src/web/lib/taskRoute.ts";
+import { buildTaskRouteUrl, parseRemoteRoute, parseTaskRoute } from "../../src/web/lib/taskRoute.ts";
 
 describe("taskRoute URL helpers", () => {
   test("parses task and project query parameters", () => {
@@ -41,4 +41,14 @@ describe("taskRoute URL helpers", () => {
       }),
     ).toBe("/");
   });
+});
+
+test("remote links never implicitly select another workspace or accept ambiguous IDs", () => {
+  expect(parseRemoteRoute("?project=app-123&task=task-abc123&from=feishu")).toEqual({
+    projectId: "app-123", taskId: "task-abc123",
+  });
+  for (const search of [
+    "?task=task-abc123", "?project=&task=task-abc123", "?project=a&project=b",
+    "?project=a&task=task-abc123&task=task-abc123", "?project=remote%3Arepo", "?project=a&task=..%2Fsecret",
+  ]) expect(parseRemoteRoute(search)).toBeNull();
 });

@@ -1,4 +1,4 @@
-import { Component, useEffect, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
+import { Component, lazy, Suspense, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { AlertTriangle } from "lucide-react";
 import { createRoot } from "react-dom/client";
@@ -10,29 +10,10 @@ import { Card, CardFooter, CardHeader, CardPanel, CardTitle } from "./components
 import { Input } from "./components/ui/input.tsx";
 import { ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
-import { GlobalSearchDialog, isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
-import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
 import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
-import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/Modals.tsx";
-import { Sidebar } from "./components/mangosteen/Sidebar.tsx";
-import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
-import {
-  desktopWindowControl,
-  isDesktopApp,
-  openDesktopLauncher,
-  setDesktopBadgeCount,
-  setDesktopNotificationsEnabled,
-  subscribeDesktopMenuAction,
-  subscribeDesktopNavigate,
-} from "./lib/desktopBridge.ts";
-import {
-  focusComposerInput,
-  isQuickNewTaskShortcut,
-  resolveQuickNewTaskTarget,
-} from "./lib/quickNewTask.ts";
-import { readCurrentTaskRoute } from "./lib/taskRoute.ts";
-import { connectMangosteenWs, queryClient, useAuthQuery, useHubStateQuery } from "./queries.ts";
-import { useUiStore } from "./stores/uiStore.ts";
+import { isDesktopApp, openDesktopLauncher } from "./lib/desktopBridge.ts";
+import { CopyRoute } from "./remote/CopyRoute.tsx";
+import { qk, queryClient, useAuthQuery } from "./queries.ts";
 
 class RootErrorBoundary extends Component<
   { children: ReactNode },
@@ -95,7 +76,7 @@ class RootErrorBoundary extends Component<
   }
 }
 
-function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
+function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boolean }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -127,7 +108,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
               <BrandMark className="size-6" />
               <CardTitle className="text-xl">Mangosteen</CardTitle>
             </div>
-            <p className="text-sm text-muted-foreground">输入访问密码以继续</p>
+            <p className="text-sm text-muted-foreground">{remote ? "使用远程口令登录只读工作台" : "输入访问密码以继续"}</p>
           </CardHeader>
           <CardPanel className="flex flex-col gap-3">
             <Input
@@ -141,7 +122,8 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
               aria-invalid={Boolean(error) || undefined}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="访问密码"
+              placeholder={remote ? "远程口令" : "访问密码"}
+              className={remote ? "h-11 text-lg" : undefined}
             />
             {error && (
               <Alert variant="error" className="text-xs" data-testid="login-error">
@@ -158,7 +140,8 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
             >
               {busy ? "验证中..." : "登录"}
             </Button>
-            {isDesktopApp() && (
+            {remote && <CopyRoute />}
+            {!remote && isDesktopApp() && (
               <Button
                 type="button"
                 variant="outline"
@@ -175,189 +158,40 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
   );
 }
 
-function MangosteenShell() {
-  const activeProjectId = useUiStore((s) => s.activeProjectId);
-  const selectedTaskId = useUiStore((s) => s.selectedTaskId);
-  const desktopNotifications = useUiStore((s) => s.desktopNotifications);
-  const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
-  const selectTask = useUiStore((s) => s.selectTask);
+const MangosteenShell = lazy(() => import("./MangosteenShell.tsx"));
+const RemoteWorkspace = lazy(() => import("./remote/RemoteWorkspace.tsx"));
 
-  const { data: auth, refetch: refetchAuth } = useAuthQuery();
-  const authed = !auth || !auth.required || auth.authenticated;
-  const { data: hub } = useHubStateQuery(authed);
+function expireRemoteSession() {
+  queryClient.setQueryData(qk.auth, { required: true, authenticated: false, remote: true, mode: "read-only" });
+}
 
-  useEffect(() => {
-    if (!authed) return;
-    return connectMangosteenWs();
-  }, [authed]);
-
-  useEffect(() => {
-    const onPopState = () => {
-      const route = readCurrentTaskRoute();
-      useUiStore.getState().selectTask(route.taskId, route.projectId, { history: "none" });
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
-
-  useEffect(() => {
-    if (!isDesktopApp()) return;
-    return subscribeDesktopNavigate((target) => {
-      const ui = useUiStore.getState();
-      ui.selectTask(target.task ?? null, target.project ?? ui.activeProjectId);
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!isDesktopApp()) return;
-    void setDesktopNotificationsEnabled(desktopNotifications);
-  }, [desktopNotifications]);
-
-  useEffect(() => {
-    if (!isDesktopApp() || !hub) return;
-    const projectAttention = hub.projects.reduce((sum, p) => sum + (p.attentionCount ?? 0), 0);
-    const generalAttention = hub.generalWorkspace?.attentionCount ?? 0;
-    void setDesktopBadgeCount(projectAttention + generalAttention);
-  }, [hub]);
-
-  useEffect(() => {
-    if (!isDesktopApp()) return;
-    return subscribeDesktopMenuAction((action) => {
-      const ui = useUiStore.getState();
-      if (action === "close-or-hide") {
-        if (ui.searchDialogOpen) {
-          ui.setSearchDialogOpen(false);
-          return;
-        }
-        if (ui.rightPanelOpen) {
-          ui.setRightPanelOpen(false);
-          return;
-        }
-        void desktopWindowControl("close");
-        return;
-      }
-      if (!authed) return;
-      if (action === "open-settings" || action === "check-update") {
-        ui.setGlobalSettingsOpen(true, "general");
-        return;
-      }
-      if (action === "global-search") {
-        if (ui.searchDialogOpen) {
-          ui.setSearchDialogOpen(false);
-          return;
-        }
-        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
-        ui.setSearchDialogOpen(true);
-        return;
-      }
-      if (action === "new-task") {
-        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
-        const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
-        if (target.disabled) return;
-        if (hub?.hubMode && target.projectId && target.projectId !== hub.activeProjectId) {
-          void api.activateHubProject(target.projectId).catch(() => {});
-        }
-        ui.selectTask(null, target.projectId);
-        focusComposerInput();
-      }
-    });
-  }, [authed, hub]);
-
-  useEffect(() => {
-    if (!authed) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isDesktopApp() && (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
-        const lower = event.key.toLowerCase();
-        if (lower === ",") {
-          event.preventDefault();
-          useUiStore.getState().setGlobalSettingsOpen(true, "general");
-          return;
-        }
-        if (lower === "w") {
-          const ui = useUiStore.getState();
-          if (ui.rightPanelOpen) {
-            event.preventDefault();
-            ui.setRightPanelOpen(false);
-            return;
-          }
-        }
-      }
-      if (isGlobalSearchShortcut(event)) {
-        const ui = useUiStore.getState();
-        if (ui.searchDialogOpen) {
-          event.preventDefault();
-          ui.setSearchDialogOpen(false);
-          return;
-        }
-        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
-        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-        event.preventDefault();
-        ui.setSearchDialogOpen(true);
-        return;
-      }
-      if (!isQuickNewTaskShortcut(event)) return;
-      const ui = useUiStore.getState();
-      if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
-      const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
-      if (target.disabled) return;
-      event.preventDefault();
-      if (hub?.hubMode && target.projectId && target.projectId !== hub.activeProjectId) {
-        void api.activateHubProject(target.projectId).catch(() => {});
-      }
-      ui.selectTask(null, target.projectId);
-      focusComposerInput();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [authed, hub]);
-
-  useEffect(() => {
-    if (!hub) return;
-    if (!hub.hubMode) {
-      if (activeProjectId !== null) {
-        selectTask(null, null, { history: "replace" });
-      }
-      return;
-    }
-    const generalId = hub.generalWorkspace?.id ?? null;
-    const isValidTarget = (id: string | null) =>
-      Boolean(id && ((generalId && id === generalId) || hub.projects.some((p) => p.id === id)));
-    if (isValidTarget(activeProjectId)) return;
-    const fallbackProjectId =
-      (isValidTarget(hub.activeProjectId) ? hub.activeProjectId : null) ??
-      hub.projects[0]?.id ??
-      generalId ??
-      null;
-    if (activeProjectId !== null) {
-      selectTask(null, fallbackProjectId, { history: "replace" });
-    } else if (fallbackProjectId) {
-      setActiveProjectId(fallbackProjectId);
-    } else if (selectedTaskId !== null) {
-      selectTask(null, null, { history: "replace" });
-    }
-  }, [activeProjectId, selectedTaskId, hub, selectTask, setActiveProjectId]);
-
-  if (auth?.required && !auth.authenticated) {
+function AccessGate() {
+  const { data: auth, isPending, isError, refetch } = useAuthQuery();
+  const waiting = <div className="grid h-dvh place-items-center"><BrandMark className="size-9" /></div>;
+  if (isPending) return waiting;
+  if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean" ||
+      (auth.remote !== undefined && (auth.remote !== true || auth.mode !== "read-only" || !auth.required))) {
     return (
-      <div className="flex h-dvh w-full flex-col overflow-hidden bg-background text-foreground">
-        <DesktopTitlebar />
+      <div className="flex h-dvh flex-col items-center justify-center gap-4">
+        <p>无法确认访问权限，请重新打开页面。</p>
+        <Button onClick={() => window.location.reload()}>重新加载</Button>
+      </div>
+    );
+  }
+  if (auth.required && !auth.authenticated) {
+    return (
+      <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+        {!auth.remote && <DesktopTitlebar />}
         <div className="min-h-0 flex-1 overflow-auto">
-          <LoginGate onLoggedIn={() => void refetchAuth()} />
+          <LoginGate remote={!!auth.remote} onLoggedIn={() => void refetch()} />
         </div>
       </div>
     );
   }
-
   return (
-    <div className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground">
-      <Sidebar />
-      <MangosteenWorkspace />
-      <AddProjectModal />
-      <GlobalSearchDialog />
-      <GlobalSettingsModal />
-      <ProjectSettingsModal />
-    </div>
+    <Suspense fallback={waiting}>
+      {auth.remote ? <RemoteWorkspace onExpired={expireRemoteSession} /> : <MangosteenShell />}
+    </Suspense>
   );
 }
 
@@ -367,7 +201,7 @@ function App() {
       <QueryClientProvider client={queryClient}>
         <TooltipProvider delay={300}>
           <ToastProvider position="bottom-right">
-            <MangosteenShell />
+            <AccessGate />
           </ToastProvider>
         </TooltipProvider>
       </QueryClientProvider>

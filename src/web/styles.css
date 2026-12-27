@@ -1107,3 +1107,44 @@ body:has(.right-panel-resizer[data-dragging]) {
   user-select: none;
 }
 }
+
+/* The remote reader has one scroll port. Keep wide code inside the content column. */
+.remote-workspace {
+  display: flex;
+  flex-direction: column;
+  max-width: 44rem;
+  height: 100dvh;
+  margin-inline: auto;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  background: var(--background);
+}
+.remote-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: var(--space-4);
+}
+.remote-section {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-6) 0 var(--space-2);
+  font-size: var(--type-lg);
+  font-weight: 600;
+}
+.remote-section svg { width: 18px; height: 18px; color: var(--brand); }
+.remote-section span { font-size: var(--type-sm); color: var(--muted-foreground); }
+.remote-row {
+  display: flex;
+  width: 100%;
+  min-height: 48px;
+  align-items: center;
+  gap: var(--space-3);
+  padding-block: var(--space-3);
+  text-align: start;
+  border-top: 1px solid var(--border);
+  cursor: pointer;
+}
+.remote-row:active { background: var(--surface); }
+.remote-row:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }

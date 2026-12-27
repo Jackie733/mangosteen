@@ -62,3 +62,18 @@ export function syncTaskRouteToHistory(
     // Ignore History API errors in restricted environments.
   }
 }
+
+// A phone may be opening an untrusted chat link. Never infer a missing project from desktop state.
+export function parseRemoteRoute(search: string): TaskRouteSelection | null {
+  const params = new URLSearchParams(search);
+  const { projectId, taskId } = parseTaskRoute(search);
+  if (params.has(PROJECT_PARAM) && (params.getAll(PROJECT_PARAM).length !== 1 ||
+      !projectId || !/^[a-zA-Z0-9_-]{1,64}$/.test(projectId))) return null;
+  if (params.has(TASK_PARAM) && (params.getAll(TASK_PARAM).length !== 1 ||
+      !projectId || !taskId || !/^task-[a-z0-9]{6,24}$/.test(taskId))) return null;
+  return { projectId, taskId };
+}
+
+export function remoteTaskUrl(selection: TaskRouteSelection): string {
+  return buildTaskRouteUrl(window.location.origin + "/", selection);
+}
