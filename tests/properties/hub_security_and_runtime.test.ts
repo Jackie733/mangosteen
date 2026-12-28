@@ -604,7 +604,7 @@ describe("Hub Security, Executor & Driver Property Tests (Historical Bug Fixes)"
             forceFreshHandoff,
           });
           const expectedResume =
-            action !== "review" && action !== "summarize" && !forceFreshHandoff && healthy && sameModel;
+            action !== "review" && action !== "summarize" && action !== "ask" && !forceFreshHandoff && healthy && sameModel;
           expect(res.canResume).toBe(expectedResume);
           if (expectedResume) {
             expect(res.handoffMode).toBe("native_resume");
