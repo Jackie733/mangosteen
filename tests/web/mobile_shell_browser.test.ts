@@ -14,6 +14,42 @@ import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { runTest, browserEnv, handles, makeTempGitRepo } = createBrowserTestHarness();
 
+async function waitForSnapSheetSettled(page: Page, testId: string, expectedSnap?: string) {
+  await page.waitForFunction(
+    (id: string, snap: string | undefined) => {
+      const sheet = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+      if (!sheet) return false;
+      const activeSnap = sheet.getAttribute("data-snap") ?? "";
+      if (snap !== undefined && activeSnap !== snap) return false;
+      const drawer = sheet.closest<HTMLElement>('[role="dialog"], [vaul-drawer], [data-vaul-drawer]');
+      if (drawer && drawer.getAnimations().some((a) => a.playState === "running")) {
+        return false;
+      }
+      const rect = sheet.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const targetSnap = snap ?? activeSnap;
+      const parsedSnap = Number(targetSnap);
+      if (Number.isFinite(parsedSnap) && parsedSnap > 0 && parsedSnap <= 1) {
+        const expectedTop = window.innerHeight * (1 - parsedSnap);
+        if (Math.abs(rect.top - expectedTop) > 24) return false;
+      } else if (rect.top >= window.innerHeight - 40) {
+        return false;
+      }
+      const state = sheet as unknown as { __mgsSnapSettle?: { key: string; top: number; frames: number } };
+      const curTop = Math.round(rect.top);
+      if (!state.__mgsSnapSettle || state.__mgsSnapSettle.key !== targetSnap || Math.abs(state.__mgsSnapSettle.top - curTop) > 1) {
+        state.__mgsSnapSettle = { key: targetSnap, top: curTop, frames: 1 };
+        return false;
+      }
+      state.__mgsSnapSettle.frames += 1;
+      return state.__mgsSnapSettle.frames >= 2;
+    },
+    { timeout: 5_000, polling: "raf" },
+    testId,
+    expectedSnap,
+  );
+}
+
 function createMockMobileHarnesses(): HarnessInfo[] {
   const now = Date.now();
   return [
@@ -164,17 +200,11 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       expect(await page.$eval('[data-testid="mobile-diff-files"]', (el) => el.textContent ?? "")).toContain("demo.ts");
 
       // Toggle peek <-> full snap point via header toggle button
-      expect(await page.$eval('[data-testid="mobile-artifact-sheet"]', (el) => el.getAttribute("data-snap"))).toBe("0.92");
+      await waitForSnapSheetSettled(page, "mobile-artifact-sheet", "0.92");
       await page.click('[data-testid="mobile-artifact-sheet-snap-toggle"]');
-      await page.waitForFunction(
-        () => document.querySelector('[data-testid="mobile-artifact-sheet"]')?.getAttribute("data-snap") === "0.6",
-        { timeout: 5_000 },
-      );
+      await waitForSnapSheetSettled(page, "mobile-artifact-sheet", "0.6");
       await page.click('[data-testid="mobile-artifact-sheet-snap-toggle"]');
-      await page.waitForFunction(
-        () => document.querySelector('[data-testid="mobile-artifact-sheet"]')?.getAttribute("data-snap") === "0.92",
-        { timeout: 5_000 },
-      );
+      await waitForSnapSheetSettled(page, "mobile-artifact-sheet", "0.92");
 
       // Switch to Plan tab inside sheet
       await page.click('[data-testid="mobile-artifact-tab-plan"]');
@@ -532,6 +562,7 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
         link.click();
       });
       await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
+      await waitForSnapSheetSettled(page, "mobile-artifact-sheet");
       await page.waitForFunction(
         () => {
           const previewPath = document.querySelector('[data-testid="repo-file-preview-path"]')?.textContent ?? "";
@@ -570,8 +601,7 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       );
       await page.click('[data-testid="mobile-artifact-trigger"]');
       await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
-      // Wait for open transition to settle
-      await new Promise((r) => setTimeout(r, 260));
+      await waitForSnapSheetSettled(page, "mobile-artifact-sheet");
       const landscapeSheetMetrics = await page.evaluate(() => {
         const sheet = document.querySelector<HTMLElement>('[data-testid="mobile-artifact-sheet"]');
         if (!sheet) return null;
@@ -736,6 +766,7 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       // 3. Tappable header title -> opens Task Quick Switcher Snap Sheet -> 1-tap switch to Task B
       await page.click('[data-testid="mobile-task-title-btn"]');
       await page.waitForSelector('[data-testid="mobile-quick-switcher"]', { timeout: 10_000 });
+      await waitForSnapSheetSettled(page, "mobile-quick-switcher");
       await page.waitForSelector(`[data-testid="quick-switcher-item-${taskB.id}"]`, { timeout: 10_000 });
       await page.click(`[data-testid="quick-switcher-item-${taskB.id}"]`);
       await page.waitForSelector('[data-testid="mobile-quick-switcher"]', { hidden: true });
@@ -748,6 +779,8 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
 
       // Switch back to Task A via Quick Switcher
       await page.click('[data-testid="mobile-task-title-btn"]');
+      await page.waitForSelector('[data-testid="mobile-quick-switcher"]', { timeout: 10_000 });
+      await waitForSnapSheetSettled(page, "mobile-quick-switcher");
       await page.waitForFunction(
         (id) => {
           const el = document.querySelector<HTMLElement>(`[data-testid="quick-switcher-item-${id}"]`);
@@ -768,6 +801,7 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       // 4. Diff Tap-Line Inline Comment + Syntax Highlighting + data-vaul-no-drag
       await page.click('[data-testid="mobile-artifact-trigger"]');
       await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
+      await waitForSnapSheetSettled(page, "mobile-artifact-sheet");
       await page.waitForSelector('[data-testid="mobile-diff-file-toggle-parity.ts"]', { timeout: 10_000 });
       await page.click('[data-testid="mobile-diff-file-toggle-parity.ts"]');
       await page.waitForSelector('[data-testid="mobile-diff-line"]', { timeout: 10_000 });
@@ -850,6 +884,7 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
 
       await page.click('[data-testid="mobile-approval-open-btn"]');
       await page.waitForSelector('[data-testid="mobile-approval-sheet"]', { timeout: 10_000 });
+      await waitForSnapSheetSettled(page, "mobile-approval-sheet");
       const optionHeight = await page.$eval(
         '[data-testid="mobile-approval-option-strategy-Tailscale HTTPS (推荐)"]',
         (el) => Math.round(el.getBoundingClientRect().height),

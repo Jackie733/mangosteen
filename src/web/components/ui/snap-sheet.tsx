@@ -130,10 +130,10 @@ function SnapSheetInstance({
               )}
 
               {headerContent && (
-                <div className="min-w-0 flex-1">{headerContent}</div>
+                <div data-vaul-no-drag="" className="min-w-0 flex-1">{headerContent}</div>
               )}
 
-              <div className="flex shrink-0 items-center gap-1">
+              <div data-vaul-no-drag="" className="flex shrink-0 items-center gap-1">
                 {headerActions}
                 {canToggleSnap && (
                   <Button
