@@ -1003,4 +1003,132 @@ describe("Task Checkpoints & Rewind Engine", () => {
     });
     expect(readTaskState(repoRoot, created.id).providerSessions).toEqual({});
   });
+
+  test("P1 #2: rewinding past a full review does NOT promote an earlier partial delegated review into task.latestReview", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const created = await createTask(repoRoot, { title: "Rewind Partial Delegation" });
+    await createTaskWorktree(repoRoot, created.id);
+
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-u1");
+    const u1 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-u1",
+        role: "user",
+        text: "Turn 1",
+        checkpoint: cp1,
+      })
+    ).message;
+
+    // Persist a partial delegated review message directly after Turn 1.
+    const { mutateTask } = await import("../../src/core/task_store.ts");
+    const treeHash = cp1.codeTreeHash ?? "a".repeat(64);
+    const commitHash = cp1.gitCommit ?? "0".repeat(40);
+    await mutateTask(repoRoot, created.id, undefined, (cur, now) => ({
+      state: {
+        ...cur,
+        messages: [
+          ...cur.messages,
+          {
+            id: "msg-del-rev",
+            runId: "run-del-1",
+            role: "reviewer",
+            at: now,
+            text: "partial delegated review",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              kind: "review",
+              status: "succeeded",
+              delegatedByRunId: "run-lead-1",
+              sourceMessageId: u1.id,
+              dispatchSeq: 1,
+              commit: commitHash,
+              tree: treeHash,
+              baseline: commitHash,
+              tip: commitHash,
+              files: ["README.md"],
+              objective: "check readme",
+            },
+            reviewReport: {
+              id: "run-del-1",
+              reviewerHarness: "codex",
+              reviewerModel: "reader",
+              verdict: "pass",
+              summary: "partial delegated pass",
+              markdown: "partial delegated pass",
+              reviewedAt: now,
+              reviewedCommit: commitHash,
+              reviewedCodeTreeHash: treeHash,
+              reviewedBaseBranchHead: commitHash,
+              evidence: {
+                dispatchSeq: 1,
+                baselineHead: commitHash,
+                requirements: "b".repeat(64),
+                scope: "c".repeat(64),
+                coverage: "partial",
+              },
+            },
+          },
+        ],
+      },
+    }));
+
+    // Ensure task.latestReview is still null (partial delegated review never promotes).
+    expect(readTaskState(repoRoot, created.id).latestReview).toBeNull();
+
+    // Now add Turn 2 + a full review (which sets task.latestReview).
+    const cp2 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-u2");
+    const u2 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-u2",
+        role: "user",
+        text: "Turn 2",
+        checkpoint: cp2,
+      })
+    ).message;
+    const fullRevAt = u2.at + 50;
+    await mutateTask(repoRoot, created.id, undefined, (cur) => {
+      const fullReport = {
+        id: "run-full-rev",
+        reviewerHarness: "codex",
+        reviewerModel: "gpt-5.4",
+        verdict: "block" as const,
+        summary: "full review block",
+        markdown: "full review block",
+        reviewedAt: fullRevAt,
+        reviewedCommit: commitHash,
+        reviewedCodeTreeHash: treeHash,
+        reviewedBaseBranchHead: commitHash,
+      };
+      return {
+        state: {
+          ...cur,
+          latestReview: fullReport,
+          messages: [
+            ...cur.messages,
+            {
+              id: "msg-full-rev",
+              runId: "run-full-rev",
+              role: "reviewer",
+              at: fullRevAt,
+              text: "full review block",
+              reviewReport: fullReport,
+            },
+          ],
+        },
+      };
+    });
+    expect(readTaskState(repoRoot, created.id).latestReview?.id).toBe("run-full-rev");
+
+    // Rewind to Turn 2: removes full review while keeping Turn 1 & partial delegated review.
+    // latestReview MUST become null, NOT the partial delegated review!
+    await rewindTaskToMessage(repoRoot, created.id, {
+      messageId: u2.id,
+      mode: "conversation_only",
+    });
+    const afterRewind = readTaskState(repoRoot, created.id);
+    expect(afterRewind.messages.some((m) => m.id === "msg-del-rev")).toBeTrue();
+    expect(afterRewind.latestReview).toBeNull();
+  });
 });

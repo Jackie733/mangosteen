@@ -185,6 +185,27 @@ export interface TaskChecksSnapshot {
 }
 
 export interface TaskMessage {
+  /** One durable entry per restricted request. Never a lead turn or a provider session. */
+  delegation?: {
+    kind: "research" | "review";
+    status: "running" | "succeeded" | "failed" | "cancelled";
+    delegatedByRunId: string;
+    sourceMessageId: string;
+    dispatchSeq: number;
+    commit: string;
+    tree: string;
+    baseline: string;
+    tip: string;
+    files: string[];
+    objective: string;
+    evidence?: string;
+    decision?: string;
+    deliveredToRunId?: string;
+    deliveryAttemptRunId?: string;
+    hubPid?: number;
+    hubBootId?: string;
+    needsVerification?: boolean;
+  };
   id: string;
   role: TaskMessageRole;
   at: number;
@@ -350,6 +371,7 @@ export interface TaskSummary extends TaskIndexEntry {
 }
 
 export interface TaskDetail {
+  delegationVersions?: Record<string, "unknown" | "matching" | "stale">;
   recoveryTarget?: ModelTarget | null;
   /** Transient UI hint for failed native-sandbox reviews. The executor rechecks on launch. */
   nativeReviewTargets?: ModelTarget[];

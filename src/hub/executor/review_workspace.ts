@@ -454,6 +454,44 @@ export function pruneSupersededReviewArtifacts(
   }
 }
 
+/** Read only named regular blobs from an existing checkpoint. Never consult the live checkout. */
+export async function checkpointTexts(root: string, commit: string, paths: string[]) {
+  if (!paths.length) return [];
+  const entries = (await git(root, ["ls-tree", "-z", "-l", commit, "--", ...paths])).toString().split("\0");
+  const byName = new Map<string, File>();
+  for (const row of entries) {
+    if (!row) continue;
+    const tab = row.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, kind, oid, bytes] = row.slice(0, tab).split(/\s+/);
+    const name = row.slice(tab + 1);
+    const size = Number(bytes);
+    if (kind !== "blob" || !/^100(644|755)$/.test(mode!) || !visibleReviewPath(name) ||
+        !Number.isSafeInteger(size) || size < 0) {
+      continue;
+    }
+    byName.set(name, { mode: mode!, name, oid: oid!, size });
+  }
+  let remaining = 32 * 1024;
+  const result = [];
+  for (const name of paths) {
+    if (!visibleReviewPath(name)) {
+      throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
+    }
+    const file = byName.get(name);
+    if (!file || file.size > remaining) {
+      throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
+    }
+    const raw = await git(root, ["cat-file", "blob", file.oid]);
+    if (raw.length !== file.size || raw.includes(0) || !Buffer.from(raw.toString("utf8")).equals(raw)) {
+      throw new MangosteenError("invalid_input", "只读委派仅接受 UTF-8 文本");
+    }
+    result.push({ path: name, text: raw.toString("utf8") });
+    remaining -= file.size;
+  }
+  return result;
+}
+
 export async function prepareReview(
   base: string,
   root: string,

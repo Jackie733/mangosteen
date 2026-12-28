@@ -187,3 +187,64 @@ test("a remote-only socket receives local updates and loses access when a projec
   registerHubProject(a.root);
   expect((await get("/api/hub/state")).status).toBe(401);
 }, 8000);
+
+test("P2 #10: remote_reader excludes file-scoped partial delegated reviews from recentMessages", async () => {
+  await login();
+  const { mutateTask } = await import("../../src/core/task_store.ts");
+  const commit = execFileSync("git", ["-C", a.root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const hash = "a".repeat(64);
+  await mutateTask(a.root, a.task, undefined, (cur, now) => ({
+    state: {
+      ...cur,
+      messages: [
+        ...cur.messages,
+        {
+          id: "msg-del-remote",
+          runId: "run-del-remote",
+          role: "reviewer",
+          at: now,
+          text: "DELEGATED_PARTIAL_ONLY_MARKER",
+          harness: "codex",
+          model: "reader",
+          delegation: {
+            kind: "review",
+            status: "succeeded",
+            delegatedByRunId: "run-VISIBLE",
+            sourceMessageId: "msg-src",
+            dispatchSeq: 1,
+            commit,
+            tree: hash,
+            baseline: commit,
+            tip: commit,
+            files: ["example.txt"],
+            objective: "partial check",
+          },
+          reviewReport: {
+            id: "run-del-remote",
+            reviewerHarness: "codex",
+            reviewerModel: "reader",
+            verdict: "pass",
+            summary: "DELEGATED_PARTIAL_ONLY_MARKER",
+            markdown: "DELEGATED_PARTIAL_ONLY_MARKER",
+            reviewedAt: now,
+            reviewedCommit: commit,
+            reviewedCodeTreeHash: hash,
+            reviewedBaseBranchHead: commit,
+            evidence: {
+              dispatchSeq: 1,
+              baselineHead: commit,
+              requirements: hash,
+              scope: hash,
+              coverage: "partial",
+            },
+          },
+        },
+      ],
+    },
+  }));
+  const res = await get(`/api/tasks/${a.task}?project=${a.id}`);
+  expect(res.status).toBe(200);
+  const body = await res.text();
+  expect(body).toContain("VISIBLE response");
+  expect(body).not.toContain("DELEGATED_PARTIAL_ONLY_MARKER");
+});

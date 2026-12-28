@@ -224,6 +224,29 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
       throw new MangosteenError("corrupt_record", "taskMessage.checkpoint 字段损坏");
     }
   }
+  if (raw.delegation !== undefined) {
+    const d = raw.delegation;
+    const token = (value: unknown) => typeof value === "string" && TOKEN_ID_RE.test(value);
+    if (!isRecord(d) || !token(raw.runId) || !token(d.delegatedByRunId) || !token(d.sourceMessageId) ||
+        (d.kind !== "review" && d.kind !== "research") ||
+        (typeof d.status !== "string" || !["running", "succeeded", "failed", "cancelled"].includes(d.status)) ||
+        !isSafeInt(d.dispatchSeq, 1) || typeof d.tree !== "string" || !SHA256_RE.test(d.tree) ||
+        ![d.commit, d.tip, d.baseline].every(v => typeof v === "string" && GIT_REF_RE.test(v)) ||
+        !Array.isArray(d.files) || !d.files.length || d.files.length > 8 || !d.files.every(f => isSafeText(f, 512)) ||
+        !isSafeText(d.objective, 1000) || (d.evidence !== undefined && !isSafeText(d.evidence, 8000)) ||
+        (d.decision !== undefined && !isSafeText(d.decision, 500)) ||
+        (d.deliveredToRunId !== undefined && (!token(d.deliveredToRunId) || d.status !== "succeeded")) ||
+        (d.deliveryAttemptRunId !== undefined && (!token(d.deliveryAttemptRunId) || d.status !== "succeeded")) ||
+        (d.hubPid !== undefined && !isSafeInt(d.hubPid, 1)) ||
+        (d.hubBootId !== undefined && !token(d.hubBootId)) ||
+        (d.needsVerification !== undefined && typeof d.needsVerification !== "boolean") ||
+        (d.kind === "review" && d.status === "succeeded"
+          ? raw.role !== "reviewer" || !isRecord(raw.reviewReport) || !isRecord(raw.reviewReport.evidence) ||
+            raw.reviewReport.evidence.coverage !== "partial" || raw.reviewReport.reviewedCodeTreeHash !== d.tree
+          : raw.role !== "system" || raw.reviewReport !== undefined)) {
+      throw new MangosteenError("corrupt_record", "只读委派记录损坏");
+    }
+  }
   if (raw.reviewReport !== undefined) validateReviewReport(raw.reviewReport);
   if (raw.checksSnapshot !== undefined) validateTaskChecksSnapshot(raw.checksSnapshot);
   if (raw.questions !== undefined) validateMessageQuestions(raw.questions, "taskMessage.questions");

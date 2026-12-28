@@ -11,6 +11,7 @@ const CODEX_CAPABILITIES: DriverCapabilities = {
   tokenStreaming: true,
   nativeResume: true,
   osSandbox: "native",
+  controlledDelegation: true,
 };
 
 export const codexAppServerDriver: HarnessRunDriver = {
@@ -52,6 +53,8 @@ export function mapCodexAttachOptions(options: DriverAttachOptions): CodexAppSer
   const fallbackInputImages = toImagePaths(options.fallbackInputAttachments);
   return {
     cwd: options.cwd,
+    delegationKind: options.delegationKind,
+    requestDelegation: options.requestDelegation,
     prompt: options.prompt,
     ...(options.developerInstructions ? { developerInstructions: options.developerInstructions } : {}),
     ...(options.promptWithoutRolePrefix ? { promptWithoutRolePrefix: options.promptWithoutRolePrefix } : {}),

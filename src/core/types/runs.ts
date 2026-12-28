@@ -17,6 +17,8 @@ export type SteerMode = "native_mid_turn" | "cancel_and_continue" | "none";
 export type DriverOsSandboxMode = "native" | "hub_wrapped" | "none";
 
 export interface DriverCapabilities {
+  /** Only drivers implementing a structured, turn-bound request channel may opt in. */
+  controlledDelegation?: boolean;
   steerMode: SteerMode;
   tokenStreaming: boolean;
   nativeResume: boolean;

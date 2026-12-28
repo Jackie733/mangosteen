@@ -385,4 +385,100 @@ describe("Phase 2: Non-intrusive hidden snapshots, downstream consumers, context
     ).rejects.toThrow();
     expect(manager.isActivePort(victimPort)).toBe(false);
   });
+
+  test("recycleIdleCleanWorktrees skips tasks with live/on-disk running delegation, queuedTurns, or retryable failed review", async () => {
+    const { recycleIdleCleanWorktrees, enqueueTurn, upsertTaskRun } = await import("../../src/core/engine.ts");
+    const { mutateTask } = await import("../../src/core/task_store.ts");
+    const repo = createGitRepo();
+    await initProject(repo);
+
+    // 1. Clean idle task with NO delegation -> should be recycled.
+    const tClean = await createTask(repo, { title: "Clean idle" });
+    await createTaskWorktree(repo, tClean.id);
+
+    // 2. Clean idle task with on-disk `running` delegation -> MUST be skipped.
+    const tDel = await createTask(repo, { title: "Running delegation" });
+    await createTaskWorktree(repo, tDel.id);
+    const head = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const hash = "a".repeat(64);
+    await mutateTask(repo, tDel.id, undefined, (cur, now) => ({
+      state: {
+        ...cur,
+        messages: [
+          ...cur.messages,
+          {
+            id: "msg-del-run",
+            runId: "run-del-run",
+            role: "system",
+            at: now,
+            text: "running",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              kind: "research",
+              status: "running",
+              delegatedByRunId: "run-p",
+              sourceMessageId: "msg-u",
+              dispatchSeq: 1,
+              commit: head,
+              tree: hash,
+              baseline: head,
+              tip: head,
+              files: ["README.md"],
+              objective: "check",
+            },
+          },
+        ],
+      },
+    }));
+
+    // 3. Clean idle task with queued turn -> MUST be skipped.
+    const tQueued = await createTask(repo, { title: "Queued" });
+    await createTaskWorktree(repo, tQueued.id);
+    await enqueueTurn(repo, tQueued.id, { text: "waiting", mode: "auto" });
+
+    // 4. Clean idle task with failed retryable review snapshot -> MUST be skipped.
+    const tRetry = await createTask(repo, { title: "Retryable review" });
+    await createTaskWorktree(repo, tRetry.id);
+    await upsertTaskRun(repo, tRetry.id, {
+      id: "run-rev-fail",
+      taskId: tRetry.id,
+      action: "review",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "failed",
+      startedAt: Date.now() - 10_000,
+      endedAt: Date.now() - 9_000,
+      exitCode: 1,
+      durationMs: 1000,
+      logPath: "runs/run-rev-fail.log",
+      codeChanged: false,
+      reviewInput: {
+        sourceMessageId: "msg-r",
+        baselineHead: head,
+        codeTreeHash: hash,
+        baseBranchHead: head,
+        nativeReadOnly: true,
+        snapshot: {
+          runId: "run-rev-fail",
+          commit: head,
+          coverage: "full",
+          requirements: hash,
+          scope: hash,
+          manifestHash: hash,
+        },
+      },
+    });
+
+    // 5. Clean idle task flagged active dynamically via isTaskActive -> MUST be skipped.
+    const tDynamic = await createTask(repo, { title: "Dynamic active" });
+    await createTaskWorktree(repo, tDynamic.id);
+
+    const recycled = await recycleIdleCleanWorktrees(repo, {
+      overrideIdleHours: 0.000001,
+      now: Date.now() + 60_000,
+      isTaskActive: (id) => id === tDynamic.id,
+    });
+    expect(recycled).toEqual([tClean.id]);
+  });
 });

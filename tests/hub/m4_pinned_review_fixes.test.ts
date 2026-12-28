@@ -477,7 +477,9 @@ process.stdin.on("data", (chunk: string) => {
     expect(reviewManifests).toEqual([]);
 
     // 2. Pruning superseded review artifacts keeps latest retryable failed run + latest full reviewed commit ref.
-    const msg = readTaskState(repo, task.id).messages.find((m) => m.slashCommand === "review")!;
+    const msg =
+      readTaskState(repo, task.id).messages.find((m) => m.slashCommand === "review") ??
+      (await appendTaskMessage(repo, task.id, { role: "user", text: "/review", slashCommand: "review" })).message;
     const prep1 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-old-full", msg.id, {});
     const prep2 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-latest-full", msg.id, {});
     const prep3 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-old-failed", msg.id, {});

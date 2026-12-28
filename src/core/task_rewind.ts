@@ -368,6 +368,10 @@ function collectRetainedCheckpointRefs(base: string, taskId: string, activeState
         keep.add(inferredRef);
         keep.add(`${inferredRef}-idx`);
       }
+      if (m.delegation?.sourceMessageId) {
+        const safeTag = m.delegation.sourceMessageId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+        keep.add(`refs/mangosteen/checkpoints/${taskId}/${safeTag}`);
+      }
     }
   };
 
@@ -781,7 +785,8 @@ export async function rewindTaskToMessage(
         }
 
         const hasEvidenceReports =
-          Boolean(latest.latestReview?.evidence) || keptMessages.some((m) => Boolean(m.reviewReport?.evidence));
+          Boolean(latest.latestReview?.evidence) ||
+          keptMessages.some((m) => !m.delegation && Boolean(m.reviewReport?.evidence));
         let nextReview = latest.latestReview;
         if (hasEvidenceReports) {
           nextReview = selectReview(
@@ -798,7 +803,7 @@ export async function rewindTaskToMessage(
         } else if (nextReview && nextReview.reviewedAt >= targetMsg.at) {
           const prevReviewMsg = [...keptMessages]
             .reverse()
-            .find((m) => m.reviewReport && m.reviewReport.evidence?.coverage !== "partial");
+            .find((m) => !m.delegation && m.reviewReport && m.reviewReport.evidence?.coverage !== "partial");
           nextReview = prevReviewMsg?.reviewReport ?? null;
         }
 

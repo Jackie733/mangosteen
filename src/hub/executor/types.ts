@@ -65,6 +65,7 @@ export interface PipelinePhaseState {
 }
 
 export interface DispatchTurnInput {
+  delegation?: import("./delegation.ts").DelegationGrant;
   text: string;
   mode?: TaskInteractionMode;
   attachments?: AttachmentMeta[];
@@ -85,6 +86,8 @@ export interface DispatchTurnResult {
 }
 
 export interface HubExecutorOptions {
+  delegationBackend?: import("./delegation.ts").TextOnlyBackend;
+  delegationTimeouts?: import("./delegation.ts").DelegationTimeoutOptions;
   getHubPreferences?: () => {
     outputLanguage?: OutputLanguage;
     modelVisibility?: HubModelVisibilityConfig;
@@ -99,6 +102,7 @@ export interface HubExecutorOptions {
 }
 
 export interface StartRunOptions {
+  delegation?: import("./delegation.ts").DelegationGrant;
   remotePlan?: { runId: string; tree: string; check: () => void };
   root: string;
   taskId: string;

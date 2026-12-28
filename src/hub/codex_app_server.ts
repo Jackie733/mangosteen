@@ -21,7 +21,7 @@ import { sanitizeOutput } from "../core/validate.ts";
 import type { RunApprovalHandler } from "./approval_policy.ts";
 import type { ElicitationRequestInput, ElicitationResolveSource } from "./elicitation_broker.ts";
 import { isSessionExpiredRpcError } from "./harness_cmd.ts";
-import type { RunExecutionPhase, RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
+import type { DriverAttachOptions, RunExecutionPhase, RunPermissionPolicy, SteerResult } from "./drivers/types.ts";
 import type { CapturedGeneratedMedia } from "./media_ingest.ts";
 import { computeMcpServersSignature, type ResolvedMcpServer } from "./mcp_config.ts";
 import {
@@ -35,7 +35,7 @@ import {
   type PartialTraceEvent,
 } from "./stream_adapters.ts";
 
-export interface CodexAppServerOptions {
+export interface CodexAppServerOptions extends Pick<DriverAttachOptions, "requestDelegation" | "delegationKind"> {
   cwd: string;
   prompt: string;
   /** Optional developer-role instructions delivered via Codex `thread/start` `developerInstructions`. */
@@ -989,6 +989,32 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       return;
     }
     const { options } = turn;
+
+    if (method === "item/tool/call") {
+      if (params.tool !== "mangosteen_delegate") {
+        writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          result: { success: false, contentItems: [{ type: "inputText", text: "Unsupported tool." }] },
+        });
+        return;
+      }
+      let success = false;
+      let text = "Delegation unavailable or request outside the authorized turn.";
+      if (options.requestDelegation && turn.turnActive && !turn.cancelled && !turn.turnCompleted &&
+          turn.threadId && turn.turnId && params.threadId === turn.threadId && params.turnId === turn.turnId &&
+          params.namespace == null && typeof params.callId === "string" && params.callId) {
+        try {
+          const receipt = await options.requestDelegation(params.arguments);
+          text = JSON.stringify({ runId: receipt.runId, status: "accepted" });
+          success = true;
+        } catch {
+          // Do not pass local paths or backend diagnostics back to the provider.
+        }
+      }
+      writeJsonLine({ jsonrpc: "2.0", id, result: { success, contentItems: [{ type: "inputText", text }] } });
+      return;
+    }
 
     if (COMMAND_APPROVAL_METHODS.has(method) || FILE_CHANGE_APPROVAL_METHODS.has(method)) {
       const isCommand = COMMAND_APPROVAL_METHODS.has(method);
@@ -2169,6 +2195,12 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             }
             const devInstr = options.developerInstructions?.trim();
             threadResult = await sendWithApprovalFallback<Record<string, unknown>>("thread/start", (policy) => ({
+              ...(options.requestDelegation && options.delegationKind ? { dynamicTools: [{
+                type: "function", name: "mangosteen_delegate",
+                description: "Start the user-authorized read-only job once, on the pre-turn snapshot. Continue working without waiting for the result.",
+                inputSchema: { type: "object", additionalProperties: false, required: ["kind"],
+                  properties: { kind: { type: "string", enum: [options.delegationKind] } } },
+              }] } : {}),
               cwd: options.cwd,
               approvalPolicy: policy,
               sandbox: sandboxMode,

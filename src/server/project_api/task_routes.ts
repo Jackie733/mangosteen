@@ -399,6 +399,7 @@ export async function handleTaskRoutes(
   if (method === "POST" && sub === "turns") {
     const body = await readBody<{
       text?: string;
+      delegation?: import("../../hub/executor/delegation.ts").DelegationGrant;
       mode?: TaskInteractionMode;
       stagedAttachmentIds?: string[];
       mentions?: TaskFileMention[];
@@ -415,6 +416,7 @@ export async function handleTaskRoutes(
     const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, taskId, attachmentIds) : [];
     const result = await ctx.executor.dispatchTaskTurn(base, taskId, {
       text,
+      delegation: body.delegation,
       mode: body.mode,
       attachments: claimed,
       mentions: body.mentions,
@@ -613,31 +615,37 @@ export async function handleTaskRoutes(
         );
       }
     }
-    await ctx.executor.cancelTaskRun(base, taskId, undefined, {
-      skipPostRunWorktree: body.discardWorktree === true,
-      waitForSettleMs: 5_000,
-    });
-    ctx.executor.evictTaskWorkers(base, taskId, "task_close");
-    ctx.previewManager.stopPreview(base, taskId, "cleanup");
-    const cleanup = await cleanupTaskWorktree(base, taskId, {
-      force: body.discardWorktree === true,
-      deleteBranch: true,
-    });
-    if (cleanup.cleaned) {
-      ctx.terminalManager?.closeByTask(base, taskId);
-    }
-    if (cleanup.hadUnsavedWork && body.discardWorktree === undefined) {
-      return jsonResponse(
-        {
-          needsWorktreeDecision: true,
-          message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘",
-        },
-        409,
-      );
-    }
-    await closeTask(base, taskId);
-    ctx.broadcastUi({ type: "task.updated", root: base, taskId });
-    return jsonResponse({ detail: getTask(base, taskId), worktreeCleaned: cleanup.cleaned });
+    return ctx.executor.withTaskDrainLock(
+      base,
+      taskId,
+      {
+        skipPostRunWorktree: body.discardWorktree === true,
+        waitForSettleMs: 5_000,
+      },
+      async () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "task_close");
+        ctx.previewManager.stopPreview(base, taskId, "cleanup");
+        const cleanup = await cleanupTaskWorktree(base, taskId, {
+          force: body.discardWorktree === true,
+          deleteBranch: true,
+        });
+        if (cleanup.cleaned) {
+          ctx.terminalManager?.closeByTask(base, taskId);
+        }
+        if (cleanup.hadUnsavedWork && body.discardWorktree === undefined) {
+          return jsonResponse(
+            {
+              needsWorktreeDecision: true,
+              message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘",
+            },
+            409,
+          );
+        }
+        await closeTask(base, taskId);
+        ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+        return jsonResponse({ detail: getTask(base, taskId), worktreeCleaned: cleanup.cleaned });
+      },
+    );
   }
 
   if (method === "POST" && sub === "reopen") {
@@ -648,20 +656,26 @@ export async function handleTaskRoutes(
 
   if (method === "DELETE" && sub === "") {
     const force = url.searchParams.get("force") === "1";
-    await ctx.executor.cancelTaskRun(base, taskId, undefined, {
-      skipPostRunWorktree: force,
-      waitForSettleMs: 5_000,
-    });
-    ctx.executor.evictTaskWorkers(base, taskId, "task_delete");
-    ctx.previewManager.stopPreview(base, taskId, "cleanup");
-    ctx.terminalManager?.closeByTask(base, taskId);
-    const cleanup = await cleanupTaskWorktree(base, taskId, { force, deleteBranch: true });
-    if (cleanup.hadUnsavedWork && !force) {
-      throw new MangosteenError("conflict", "沙箱内存在未合并代码改动，请确认后再强制删除任务");
-    }
-    await deleteTask(base, taskId);
-    ctx.broadcastUi({ type: "task.deleted", root: base, taskId });
-    return jsonResponse({ deleted: true });
+    return ctx.executor.withTaskDrainLock(
+      base,
+      taskId,
+      {
+        skipPostRunWorktree: force,
+        waitForSettleMs: 5_000,
+      },
+      async () => {
+        ctx.executor.evictTaskWorkers(base, taskId, "task_delete");
+        ctx.previewManager.stopPreview(base, taskId, "cleanup");
+        ctx.terminalManager?.closeByTask(base, taskId);
+        const cleanup = await cleanupTaskWorktree(base, taskId, { force, deleteBranch: true });
+        if (cleanup.hadUnsavedWork && !force) {
+          throw new MangosteenError("conflict", "沙箱内存在未合并代码改动，请确认后再强制删除任务");
+        }
+        await deleteTask(base, taskId);
+        ctx.broadcastUi({ type: "task.deleted", root: base, taskId });
+        return jsonResponse({ deleted: true });
+      },
+    );
   }
 
   // Optional plan.md CRUD

@@ -1,3 +1,4 @@
+import { delegationVersions, trimTaskMessages } from "./task_delegation.ts";
 import { selectReview } from "./review_evidence.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -332,6 +333,9 @@ export function computeTaskDetail(
   );
   return {
     state: { ...state, latestReview: selectReview(state, currentCodeTreeHash, currentBaseBranchHead, opts.currentBaselineHead) },
+    ...(state.messages.some(m => m.delegation) ? {
+      delegationVersions: delegationVersions(state.messages, currentCodeTreeHash, currentBaseBranchHead, opts.currentBaselineHead),
+    } : {}),
     derivedStatus,
     planMarkdown,
     diffStats,
@@ -741,13 +745,7 @@ export async function appendTaskMessage(
       ...(input.checksSnapshot ? { checksSnapshot: input.checksSnapshot } : {}),
       ...(normalizedQuestions.length > 0 ? { questions: normalizedQuestions } : {}),
     };
-    const nextMessages = [...current.messages, createdMessage];
-    if (nextMessages.length > MAX_TASK_MESSAGES) {
-      const oldest = nextMessages[0]!;
-      // Keep the original request across long review/fix loops, not just its generated title.
-      const preserve = oldest.role === "user" && (!oldest.slashCommand || oldest.slashCommand === "plan");
-      nextMessages.splice(preserve ? 1 : 0, nextMessages.length - MAX_TASK_MESSAGES);
-    }
+    const nextMessages = trimTaskMessages([...current.messages, createdMessage]);
     const hasTitleSignal =
       input.text.trim().length > 0 ||
       (input.attachments?.length ?? 0) > 0 ||
@@ -927,7 +925,14 @@ export async function upsertTaskRun(
   root: string,
   taskId: string,
   run: AgentRunRecord,
-  opts?: { consumeQueuedTurnId?: string; allocateDispatchSeq?: boolean; expectedRevision?: number },
+  opts?: {
+    consumeQueuedTurnId?: string;
+    allocateDispatchSeq?: boolean;
+    expectedRevision?: number;
+    deliverChildren?: string[];
+    promoteDelivery?: boolean;
+    rollbackDelivery?: boolean;
+  },
 ): Promise<TaskState> {
   return mutateTask(root, taskId, opts?.expectedRevision, (current) => {
     const idx = current.runs.findIndex((r) => r.id === run.id);
@@ -938,6 +943,31 @@ export async function upsertTaskRun(
     const nextQueuedTurns = opts?.consumeQueuedTurnId
       ? current.queuedTurns.filter((item) => item.id !== opts.consumeQueuedTurnId)
       : current.queuedTurns;
+    let nextMessages = current.messages;
+    if (opts?.deliverChildren?.length) {
+      nextMessages = nextMessages.map((m) =>
+        m.runId &&
+        opts.deliverChildren!.includes(m.runId) &&
+        m.delegation?.status === "succeeded" &&
+        !m.delegation.deliveredToRunId &&
+        !m.delegation.deliveryAttemptRunId
+          ? { ...m, delegation: { ...m.delegation, deliveryAttemptRunId: run.id } }
+          : m,
+      );
+    }
+    if (opts?.rollbackDelivery) {
+      nextMessages = nextMessages.map((m) => {
+        if (m.delegation?.deliveryAttemptRunId !== run.id || m.delegation.deliveredToRunId) return m;
+        const { deliveryAttemptRunId: _drop, ...rest } = m.delegation;
+        return { ...m, delegation: rest };
+      });
+    } else if (opts?.promoteDelivery) {
+      nextMessages = nextMessages.map((m) => {
+        if (m.delegation?.deliveryAttemptRunId !== run.id || m.delegation.deliveredToRunId) return m;
+        const { deliveryAttemptRunId: _drop, needsVerification: _dropV, ...rest } = m.delegation;
+        return { ...m, delegation: { ...rest, deliveredToRunId: run.id } };
+      });
+    }
     let nextDispatchSeq = current.nextDispatchSeq;
     if (opts?.allocateDispatchSeq) {
       let floor = current.nextDispatchSeq ?? 0;
@@ -961,6 +991,7 @@ export async function upsertTaskRun(
     return {
       state: {
         ...current,
+        messages: nextMessages,
         runs: nextRuns,
         ...(clearsRetriedAttention ? { attentionReason: null } : {}),
         queuedTurns: nextQueuedTurns,
@@ -974,9 +1005,9 @@ export async function finalizeRunStartCommit(
   root: string,
   taskId: string,
   runId: string,
-  opts: { childPid?: number; childIdentity?: string; consumeQueuedTurnId?: string },
+  opts: { childPid?: number; childIdentity?: string; consumeQueuedTurnId?: string; deliveredChildren?: string[] },
 ): Promise<void> {
-  if (!opts.childPid && !opts.childIdentity && !opts.consumeQueuedTurnId) return;
+  if (!opts.childPid && !opts.childIdentity && !opts.consumeQueuedTurnId && !opts.deliveredChildren?.length) return;
   await mutateTask(root, taskId, undefined, (current) => {
     const nextRuns =
       opts.childPid || opts.childIdentity
@@ -996,6 +1027,17 @@ export async function finalizeRunStartCommit(
     return {
       state: {
         ...current,
+        messages: opts.deliveredChildren?.length ? current.messages.map(m => {
+          const d = m.delegation;
+          if (!m.runId || !opts.deliveredChildren!.includes(m.runId) || d?.status !== "succeeded" || d.deliveredToRunId) {
+            return m;
+          }
+          if (d.deliveryAttemptRunId && d.deliveryAttemptRunId !== runId) {
+            return m;
+          }
+          const { deliveryAttemptRunId: _drop, needsVerification: _dropV, ...rest } = d;
+          return { ...m, delegation: { ...rest, deliveredToRunId: runId } };
+        }) : current.messages,
         runs: nextRuns,
         queuedTurns: nextQueuedTurns,
       },
@@ -1462,12 +1504,7 @@ export async function recordTaskPromotion(
           role: "system",
           text: noticeText,
         };
-        nextMessages = [...current.messages, noticeMessage];
-        if (nextMessages.length > MAX_TASK_MESSAGES) {
-          const oldest = nextMessages[0]!;
-          const preserve = oldest.role === "user" && (!oldest.slashCommand || oldest.slashCommand === "plan");
-          nextMessages.splice(preserve ? 1 : 0, nextMessages.length - MAX_TASK_MESSAGES);
-        }
+        nextMessages = trimTaskMessages([...current.messages, noticeMessage]);
       }
 
       return {
