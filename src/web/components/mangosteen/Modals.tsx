@@ -18,6 +18,7 @@ import {
 } from "../../../core/types.ts";
 import { api, type BrowseDirResponse } from "../../api.ts";
 import { getDesktopInfo, isDesktopApp, isDesktopLocalHub, pickDesktopDirectory } from "../../lib/desktopBridge.ts";
+import { resolveSafeDialogFinalFocus } from "../../lib/focusTrap.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import { queryClient, qk, useHubStateQuery, useProjectQuery } from "../../queries.ts";
 import { useUiStore, type ProjectSettingsSection } from "../../stores/uiStore.ts";
@@ -65,6 +66,15 @@ export function AddProjectModal() {
   const [busy, setBusy] = useState(false);
   const [desktopLocalHub, setDesktopLocalHub] = useState(false);
   const browseSeqRef = useRef(0);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const prevOpenRef = useRef(false);
+  if (open && !prevOpenRef.current) {
+    previousFocusRef.current =
+      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  prevOpenRef.current = open;
 
   useEffect(() => {
     if (!open || !isDesktopApp()) {
@@ -147,7 +157,11 @@ export function AddProjectModal() {
 
   return (
     <Dialog open={open} onOpenChange={(next) => setOpen(next)}>
-      <DialogPopup className="max-w-xl" data-testid="add-project-modal">
+      <DialogPopup
+        className="max-w-xl"
+        data-testid="add-project-modal"
+        finalFocus={() => resolveSafeDialogFinalFocus(previousFocusRef.current)}
+      >
         <DialogHeader>
           <DialogTitle>{targetNodeId !== LOCAL_NODE_ID ? "添加远端项目" : "添加本地项目"}</DialogTitle>
         </DialogHeader>

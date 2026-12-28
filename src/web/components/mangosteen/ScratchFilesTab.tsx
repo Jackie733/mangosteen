@@ -180,8 +180,9 @@ export function ScratchFilesTab({
             >
               <button
                 type="button"
+                aria-current={active ? "true" : undefined}
                 onClick={() => setSelectedPath(file.path)}
-                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left focus-visible:outline-none"
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
               >
                 <FileKindIcon file={file} />
                 <span className="min-w-0 flex-1 truncate font-mono text-xs" title={file.path}>
@@ -257,8 +258,9 @@ export function ScratchFilesTab({
                 <RefreshCw aria-hidden="true" className={cn("size-3.5", (isFetching || previewFetching) && "animate-spin")} />
               </Button>
               {(selectedIsSvg || selectedIsHtml) && (
-                <SegmentedControl size="sm">
+                <SegmentedControl size="sm" role="group" aria-label="文件显示模式">
                   <SegmentedControlItem
+                    aria-pressed={(selectedIsHtml ? htmlViewMode : svgViewMode) === "preview"}
                     data-testid={selectedIsHtml ? "scratch-html-tab-preview" : undefined}
                     data-checked={(selectedIsHtml ? htmlViewMode : svgViewMode) === "preview" ? "" : undefined}
                     onClick={() => (selectedIsHtml ? setHtmlViewMode("preview") : setSvgViewMode("preview"))}
@@ -267,6 +269,7 @@ export function ScratchFilesTab({
                     预览
                   </SegmentedControlItem>
                   <SegmentedControlItem
+                    aria-pressed={(selectedIsHtml ? htmlViewMode : svgViewMode) === "source"}
                     data-testid={selectedIsHtml ? "scratch-html-tab-source" : undefined}
                     data-checked={(selectedIsHtml ? htmlViewMode : svgViewMode) === "source" ? "" : undefined}
                     onClick={() => (selectedIsHtml ? setHtmlViewMode("source") : setSvgViewMode("source"))}
@@ -335,7 +338,7 @@ export function ScratchFilesTab({
                 <span>加载中…</span>
               </div>
             ) : previewError ? (
-              <div className="py-6 text-center text-xs text-destructive-foreground">无法预览</div>
+              <div role="alert" className="py-6 text-center text-xs text-destructive-foreground">无法预览</div>
             ) : selectedIsHtml && htmlViewMode === "preview" ? (
               previewData?.truncated ? (
                 <div className="flex flex-col items-center gap-2 rounded-lg border border-border bg-surface px-4 py-6 text-center text-xs text-muted-foreground">

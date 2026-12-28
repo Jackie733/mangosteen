@@ -272,7 +272,9 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
   useEffect(() => {
     if (sidebarToggleFocus !== "expand") return;
-    expandButtonRef.current?.focus();
+    if (!document.querySelector('[data-slot="dialog-popup"], [data-slot="alert-dialog-popup"]')) {
+      expandButtonRef.current?.focus();
+    }
     consumeSidebarToggleFocus();
   }, [sidebarToggleFocus, consumeSidebarToggleFocus]);
 
@@ -684,7 +686,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const showWindowControlsHere = isDesktop && !isMac && !rightPanelShowing;
 
   return (
-    <main data-testid="mgs-center-stage" className="flex min-w-0 flex-1 flex-col bg-background">
+    <main
+      id="mgs-main-content"
+      tabIndex={-1}
+      data-testid="mgs-center-stage"
+      className="flex min-w-0 flex-1 flex-col bg-background outline-none"
+    >
       {/* Unified Top Header Bar (48px — merges frameless desktop chrome when running in Tauri) */}
       <header
         data-tauri-drag-region={isDesktop ? "" : undefined}
@@ -909,6 +916,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                   size="xs"
                   variant="outline"
                   data-testid="header-promote-btn"
+                  aria-label="转入项目"
                   title="将当前通用会话转入项目任务"
                   onClick={() => setPromoteOpen(true)}
                 >

@@ -238,6 +238,7 @@ export function TaskDeliveryBar({
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div
             ref={receiptRef}
+            role="status"
             tabIndex={-1}
             data-testid="delivery-bar-receipt"
             className="flex min-w-0 flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"
@@ -293,6 +294,7 @@ export function TaskDeliveryBar({
         <div className="flex flex-col gap-2 @[540px]:flex-row @[540px]:items-center @[540px]:justify-between">
           <div
             ref={receiptRef}
+            role="status"
             tabIndex={-1}
             data-testid="delivery-bar-receipt"
             className="flex min-w-0 flex-wrap items-center gap-2 text-xs outline-none focus-visible:rounded focus-visible:ring-2 focus-visible:ring-ring"

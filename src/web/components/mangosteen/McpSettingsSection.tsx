@@ -459,7 +459,7 @@ export function McpSettingsSection({
                                 setEditor({ ...editor, removedEnvKeys: [...editor.removedEnvKeys, k] })
                               }
                             >
-                              <X className="size-3" />
+                              <X aria-hidden="true" className="size-3" />
                             </button>
                           </Badge>
                         ))}
@@ -470,6 +470,7 @@ export function McpSettingsSection({
                   <div key={idx} className="flex items-center gap-2">
                     <Input
                       size="sm"
+                      aria-label={`环境变量名 ${idx + 1}`}
                       placeholder="KEY"
                       value={pair.key}
                       onChange={(e) => {
@@ -483,6 +484,7 @@ export function McpSettingsSection({
                       size="sm"
                       type="password"
                       autoComplete="off"
+                      aria-label={`环境变量值 ${idx + 1}`}
                       placeholder="值"
                       value={pair.value}
                       onChange={(e) => {
@@ -562,7 +564,7 @@ export function McpSettingsSection({
                                 setEditor({ ...editor, removedHeaderKeys: [...editor.removedHeaderKeys, k] })
                               }
                             >
-                              <X className="size-3" />
+                              <X aria-hidden="true" className="size-3" />
                             </button>
                           </Badge>
                         ))}
@@ -573,6 +575,7 @@ export function McpSettingsSection({
                   <div key={idx} className="flex items-center gap-2">
                     <Input
                       size="sm"
+                      aria-label={`请求头名 ${idx + 1}`}
                       placeholder="Authorization"
                       value={pair.key}
                       onChange={(e) => {
@@ -586,6 +589,7 @@ export function McpSettingsSection({
                       size="sm"
                       type="password"
                       autoComplete="off"
+                      aria-label={`请求头值 ${idx + 1}`}
                       placeholder="Bearer ..."
                       value={pair.value}
                       onChange={(e) => {
@@ -725,6 +729,7 @@ export function McpSettingsSection({
                 </div>
                 {tr && (
                   <div
+                    role={tr.ok ? "status" : "alert"}
                     className={`flex flex-wrap items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] ${
                       tr.ok ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300" : "bg-destructive/10 text-destructive-foreground"
                     }`}

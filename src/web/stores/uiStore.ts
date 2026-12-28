@@ -82,7 +82,7 @@ interface UiState {
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setDesktopNotifications: (enabled: boolean) => void;
-  setSidebarOpen: (open: boolean) => void;
+  setSidebarOpen: (open: boolean, options?: { restoreFocus?: boolean }) => void;
   consumeSidebarToggleFocus: () => void;
   setSidebarWidth: (width: number) => void;
   setRightPanelOpen: (open: boolean) => void;
@@ -202,8 +202,11 @@ export const useUiStore = create<UiState>((set, get) => ({
     }
     set({ desktopNotifications });
   },
-  setSidebarOpen: (sidebarOpen) =>
-    set({ sidebarOpen, sidebarToggleFocus: sidebarOpen ? "collapse" : "expand" }),
+  setSidebarOpen: (sidebarOpen, options) =>
+    set({
+      sidebarOpen,
+      sidebarToggleFocus: options?.restoreFocus === false ? null : sidebarOpen ? "collapse" : "expand",
+    }),
   consumeSidebarToggleFocus: () => set({ sidebarToggleFocus: null }),
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth: Math.min(420, Math.max(220, sidebarWidth)) }),
   setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),

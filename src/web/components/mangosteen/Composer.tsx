@@ -1038,6 +1038,7 @@ export function Composer({
           <ComposerInput
             id="mgs-composer-input"
             data-testid="composer-input"
+            aria-label={isGeneral ? "输入会话消息" : "输入任务指令"}
             rows={2}
             placeholder={
               nodeOffline
@@ -1195,7 +1196,7 @@ export function Composer({
                 disabled={uploading || taskClosed || nodeOffline}
                 onClick={() => fileInputRef.current?.click()}
               >
-                {uploading ? <Spinner className="size-3.5" /> : <Paperclip className="size-3.5" />}
+                {uploading ? <Spinner className="size-3.5" /> : <Paperclip aria-hidden="true" className="size-3.5" />}
               </Button>
 
               {/* Current Project / Directory Indicator (and Switcher in multi-project Hub new-task mode) */}
@@ -1212,9 +1213,9 @@ export function Composer({
                           title={projectTooltip}
                           className="max-w-[180px] text-muted-foreground"
                         >
-                          <ProjectIcon className="size-3.5 shrink-0" />
+                          <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0" />
                           <span className="truncate">{projectName}</span>
-                          <ChevronDown className="size-3 shrink-0 opacity-70" />
+                          <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-70" />
                         </Button>
                       }
                     />
@@ -1287,7 +1288,7 @@ export function Composer({
                     title={projectTooltip}
                     className="hidden h-6 max-w-[160px] items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground select-none sm:inline-flex"
                   >
-                    <ProjectIcon className="size-3.5 shrink-0 opacity-80" />
+                    <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
                     <span className="truncate">{projectName}</span>
                   </div>
                 )

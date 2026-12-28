@@ -351,6 +351,7 @@ function PatchLines({
               <div className="task-diff-line-comment-box flex flex-col gap-2" data-testid="task-diff-line-comment-editor">
                 <Textarea
                   autoFocus
+                  aria-label={`第 ${next ?? old ?? index + 1} 行审查批注`}
                   rows={2}
                   value={commentText}
                   onChange={(e) => setCommentText(e.target.value)}
@@ -568,6 +569,7 @@ export function TaskDiffView({
 
   let content: ReactNode;
   let isStatusBlock = false;
+  let isErrorBlock = false;
   if (request.loading) {
     isStatusBlock = true;
     content = (
@@ -578,6 +580,7 @@ export function TaskDiffView({
     );
   } else if (request.failed && !observation) {
     isStatusBlock = true;
+    isErrorBlock = true;
     content = (
       <Empty className="gap-3 py-8 px-4">
         <EmptyHeader className="gap-1">
@@ -722,7 +725,7 @@ export function TaskDiffView({
             <Badge size="sm" variant="warning">{DIFF_COPY.truncatedBadge}</Badge>
           )}
           {request.failed && observation && (
-            <Badge size="sm" variant="error">刷新失败</Badge>
+            <Badge size="sm" variant="error" role="alert">刷新失败</Badge>
           )}
         </div>
       )}
@@ -810,7 +813,13 @@ export function TaskDiffView({
             overscrollContain
             viewportProps={{ "data-testid": "task-diff-patch" }}
           >
-            {isStatusBlock ? <div className="task-diff-message" role="status">{content}</div> : content}
+            {isStatusBlock ? (
+              <div className="task-diff-message" role={isErrorBlock ? "alert" : "status"}>
+                {content}
+              </div>
+            ) : (
+              content
+            )}
           </ScrollArea>
         </section>
       </div>

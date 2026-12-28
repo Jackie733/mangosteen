@@ -175,13 +175,20 @@ export function MangosteenWorkspace() {
   const [prBaseBranchOverride, setPrBaseBranchOverride] = useState("");
   const [releaseAfterCommit, setReleaseAfterCommit] = useState(true);
   const [attentionQueueOpen, setAttentionQueueOpen] = useState(false);
+  const attentionTriggerRef = useRef<HTMLElement | null>(null);
 
   // Global shortcut Mod+Shift+J (via e.code === "KeyJ", avoiding macOS Option+R '®')
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === "KeyJ") {
         e.preventDefault();
-        setAttentionQueueOpen((prev) => !prev);
+        setAttentionQueueOpen((prev) => {
+          if (!prev) {
+            attentionTriggerRef.current =
+              document.activeElement instanceof HTMLElement ? document.activeElement : null;
+          }
+          return !prev;
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -1310,6 +1317,7 @@ export function MangosteenWorkspace() {
         <AttentionQueueDialog
           open={attentionQueueOpen}
           onOpenChange={setAttentionQueueOpen}
+          returnFocusTo={attentionTriggerRef.current}
         />
       </div>
       </WidgetActionProvider>
