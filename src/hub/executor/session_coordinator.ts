@@ -23,6 +23,8 @@ export interface ResolvedSessionContext {
   matchedBucketKey?: string;
   existingCursor: ProviderSessionCursor | undefined;
   canResume: boolean;
+  /** True when `canResume` was authorized solely by a one-shot live ACP Auto -> Plan transition. */
+  warmSwitchResume: boolean;
   handoffMode: RunHandoffMode;
   handoffReason: string;
 }
@@ -44,6 +46,7 @@ export class SessionCoordinator {
     harnesses: HarnessInfo[];
     forceFreshHandoff?: boolean;
     reuseKey?: string;
+    warmSwitchFromReuseKey?: string;
   }): ResolvedSessionContext {
     const sessionScope = input.action === "review" ? "review" : "lead";
     const bucketKey = `${sessionScope}::${resolveSessionRuntimeBucket(input.target)}`;
@@ -57,7 +60,15 @@ export class SessionCoordinator {
         break;
       }
     }
-    const compatible = !!input.reuseKey && matchedCursor?.reuseKey === input.reuseKey;
+    const directCompatible = !!input.reuseKey && matchedCursor?.reuseKey === input.reuseKey;
+    const warmSwitchCompatible = Boolean(
+      !directCompatible &&
+        input.reuseKey &&
+        input.warmSwitchFromReuseKey &&
+        matchedCursor?.reuseKey === input.warmSwitchFromReuseKey &&
+        matchedCursor?.lastSyncedMode === "auto",
+    );
+    const compatible = directCompatible || warmSwitchCompatible;
     const existingCursor = !input.forceFreshHandoff && compatible ? matchedCursor : undefined;
     const canResume = Boolean(
       existingCursor?.healthy &&
@@ -65,6 +76,7 @@ export class SessionCoordinator {
         input.action !== "review" &&
         input.action !== "summarize",
     );
+    const warmSwitchResume = Boolean(canResume && warmSwitchCompatible);
     const hasCompactedSummary = Boolean(input.task.compactedSummary?.trim());
     const hasPromotedSummary = hasCompactedSummary && !input.task.compactedUpToMessageId;
     const activeRuns = input.task.runs.filter((r) => !r.rewound);
@@ -112,6 +124,7 @@ export class SessionCoordinator {
       ...(matchedBucketKey ? { matchedBucketKey } : {}),
       existingCursor,
       canResume,
+      warmSwitchResume,
       handoffMode,
       handoffReason,
     };

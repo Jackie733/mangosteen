@@ -25,7 +25,7 @@ const FAILURE_CATEGORY_LABEL: Record<RunFailureCategory, string> = {
 function latestFailedRun(runs: readonly AgentRunRecord[]): AgentRunRecord | null {
   for (let i = runs.length - 1; i >= 0; i--) {
     const r = runs[i]!;
-    if (r.rewound || r.action === "summarize") continue;
+    if (r.action === "summarize" || (r.rewound && r.action !== "review")) continue;
     return r.status === "failed" ? r : null;
   }
   return null;
@@ -108,7 +108,7 @@ export function TaskRecoveryBanner({
       } else {
         await api.dispatchTurn(state.id, {
           text,
-          mode: failedRun?.action === "plan" ? "plan" : state.mode,
+          mode: failedRun?.action === "plan" ? "plan" : failedRun?.action === "turn" ? "auto" : state.mode,
           runnerOverride: target,
           dispatch: "send",
         }, projectId);

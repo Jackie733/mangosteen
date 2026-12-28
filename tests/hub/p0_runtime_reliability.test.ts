@@ -56,6 +56,7 @@ function makeHarness(id: "codex" | "acp" = "codex", model = "gpt"): HarnessInfo 
     id,
     label: id === "codex" ? "Codex" : "Custom ACP",
     subscription: "test",
+    billingMode: id === "codex" ? "subscription" : "api",
     installed: true,
     executable: process.execPath,
     defaultModel: model,

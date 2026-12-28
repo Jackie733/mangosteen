@@ -37,6 +37,7 @@ function makeTaskDetail(
   opts: {
     attentionReason?: string | null;
     nativeReviewTargets?: TaskDetail["nativeReviewTargets"];
+    recoveryTarget?: TaskDetail["recoveryTarget"];
   } = {},
 ): TaskDetail {
   const state: TaskState = {
@@ -84,6 +85,7 @@ function makeTaskDetail(
     isRunning: false,
     waitingElicitationCount: 0,
     ...(opts.nativeReviewTargets !== undefined ? { nativeReviewTargets: opts.nativeReviewTargets } : {}),
+    ...(opts.recoveryTarget !== undefined ? { recoveryTarget: opts.recoveryTarget } : {}),
   };
 }
 
@@ -188,6 +190,7 @@ describe("TaskRecoveryBanner review recovery UI states", () => {
         { harness: "codex", model: "gpt-5.4" },
         { harness: "codex", model: "gpt-5.4-mini" },
       ],
+      recoveryTarget: { harness: "codex", model: "gpt-5.4-mini" },
     });
     const html = renderToStaticMarkup(
       createElement(TaskRecoveryBanner, {

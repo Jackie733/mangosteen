@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { discoverHarnesses, discoverHarnessesQuick, harnessesSnapshotPath } from "../../src/hub/discovery.ts";
+import { detectAgyBillingMode, detectCodexBillingMode } from "../../src/hub/discovery/catalog.ts";
 import { HarnessCatalog } from "../../src/hub/harness_catalog.ts";
 import type { HarnessId } from "../../src/hub/types.ts";
 
@@ -263,5 +264,94 @@ describe("harness discovery catalog", () => {
     const codex = harnesses.find((h) => h.id === "codex");
     expect(codex?.models.find((m) => m.id === "gpt-5.4")?.supportedEfforts).toEqual(["low", "medium", "high", "xhigh"]);
     expect(codex?.models.find((m) => m.id === "gpt-4o-plain")?.supportedEfforts).toEqual([]);
+  });
+
+  test("detects Codex and AGY auth modes and fails closed to api when unverified or using API keys", () => {
+    const cleanEnv = { HOME: home };
+
+    // Missing auth files -> fail closed to "api"
+    expect(detectCodexBillingMode(home, cleanEnv)).toBe("api");
+    expect(detectAgyBillingMode(home, cleanEnv)).toBe("api");
+
+    // Codex auth.json with chatgpt mode & no API key -> "subscription"
+    const codexDir = path.join(home, ".codex");
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexDir, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null }),
+      "utf8",
+    );
+    expect(detectCodexBillingMode(home, cleanEnv)).toBe("subscription");
+
+    // OPENAI_API_KEY env overrides chatgpt auth.json -> "api"
+    expect(detectCodexBillingMode(home, { ...cleanEnv, OPENAI_API_KEY: "sk-test-key" })).toBe("api");
+
+    // Codex auth.json with apikey mode -> "api"
+    fs.writeFileSync(
+      path.join(codexDir, "auth.json"),
+      JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "sk-stored" }),
+      "utf8",
+    );
+    expect(detectCodexBillingMode(home, cleanEnv)).toBe("api");
+
+    // AGY settings.json with oauth-personal -> "subscription", overridden to "api" by GEMINI_API_KEY
+    const geminiDir = path.join(home, ".gemini");
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, "settings.json"),
+      JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }),
+      "utf8",
+    );
+    expect(detectAgyBillingMode(home, cleanEnv)).toBe("subscription");
+    expect(detectAgyBillingMode(home, { ...cleanEnv, GEMINI_API_KEY: "AIza-test" })).toBe("api");
+
+    // AGY settings.json with gemini-api-key -> "api"
+    fs.writeFileSync(
+      path.join(geminiDir, "settings.json"),
+      JSON.stringify({ security: { auth: { selectedType: "gemini-api-key" } } }),
+      "utf8",
+    );
+    expect(detectAgyBillingMode(home, cleanEnv)).toBe("api");
+
+    // discoverHarnessesQuick propagates detected billingMode onto HarnessInfo
+    const fakeCodex = path.join(bin, "codex");
+    const fakeAgy = path.join(bin, "agy");
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    fs.writeFileSync(fakeAgy, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    fs.writeFileSync(
+      path.join(codexDir, "auth.json"),
+      JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null }),
+      "utf8",
+    );
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    const prevCodexHome = process.env.CODEX_HOME;
+    const prevGemini = process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_HOME;
+    delete process.env.GEMINI_API_KEY;
+    try {
+      const discovered = discoverHarnessesQuick({
+        homeDir: home,
+        hubDir,
+        which: (id) => (id === "codex" ? fakeCodex : id === "agy" ? fakeAgy : null),
+      });
+      expect(discovered.find((h) => h.id === "codex")?.billingMode).toBe("subscription");
+      expect(discovered.find((h) => h.id === "agy")?.billingMode).toBe("api");
+
+      process.env.OPENAI_API_KEY = "sk-env-override";
+      const discoveredApi = discoverHarnessesQuick({
+        homeDir: home,
+        hubDir,
+        which: (id) => (id === "codex" ? fakeCodex : id === "agy" ? fakeAgy : null),
+      });
+      expect(discoveredApi.find((h) => h.id === "codex")?.billingMode).toBe("api");
+    } finally {
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+    }
   });
 });

@@ -90,6 +90,10 @@ import { verifyReviewVersion } from "./review_retry.ts";
 export interface LaunchRunInput {
   checkTarget: () => void;
   reuseKey?: string;
+  /** Optional prior write-mode reuseKey eligible for a one-shot live ACP Auto -> Plan switch. */
+  warmSwitchFromReuseKey?: string;
+  /** True when `canResume` was authorized exclusively via `warmSwitchFromReuseKey`. */
+  warmSwitchResume?: boolean;
   remoteCheck?: () => void;
   reviewInput?: Omit<NonNullable<AgentRunRecord["reviewInput"]>, "nativeReadOnly">;
   retry?: StartRunOptions["retry"];
@@ -230,7 +234,7 @@ export class RunSupervisor {
     return this.workerPool.evictAll(reason);
   }
 
-  /** One proof for native cursors, warm workers and compaction. Never persist paths or credentials in it. */
+  /** One deterministic proof for native cursors, warm workers and compaction. Never persist paths or credentials in it. */
   executionKey(input: {
     root: string; taskId: string; codeRoot: string; extraDirs: string[]; mcpSignature: string;
     target: ModelTarget; targetHarnessInfo?: HarnessInfo; action: AgentAction; workspaceKind?: WorkspaceKind;
@@ -251,9 +255,17 @@ export class RunSupervisor {
         return;
       }
     }
-    const spawn = driver.warmPoolProtocol ? driver.resolveSpawn(input) : undefined;
+    let spawn: ReturnType<HarnessRunDriver["resolveSpawn"]> | undefined;
+    if (driver.warmPoolProtocol) {
+      try {
+        spawn = driver.resolveSpawn(input);
+      } catch {
+        return undefined;
+      }
+    }
     const env = buildSanitizedChildEnv({ purpose: "agent", harness: input.target.harness, overrides: spawn?.env });
-    const key = (policy: string) => computeWorkerLeaseKey({
+    const policy = readonly ? "readonly" : input.action === "plan" ? "plan" : "write";
+    return computeWorkerLeaseKey({
       harness: input.target.harness, runtimeIdentity: resolveSessionRuntimeBucket(input.target),
       root: input.root, taskId: input.taskId, codeRoot: input.codeRoot,
       scope: readonly ? "readonly" : "lead",
@@ -262,11 +274,22 @@ export class RunSupervisor {
         JSON.stringify(mounts), ...(spawn?.args ?? [])],
       envSignature: computeEnvSignature(env), mcpSignature: input.mcpSignature,
     });
-    if (readonly) return key("readonly");
-    const writeKey = key("write");
-    if (input.action !== "plan") return writeKey;
-    // Only the live ACP protocol can prove an explicit, guarded session/set_mode transition.
-    return driver.warmPoolProtocol === "acp" && this.workerPool.canSwitchToPlan(writeKey) ? writeKey : key("plan");
+  }
+
+  /**
+   * Checks whether a live idle ACP write worker is currently eligible for a one-shot
+   * `Auto -> Plan` transition via `session/set_mode("plan")` without aliasing persisted reuseKeys.
+   */
+  resolveWarmPlanSwitchReuseKey(input: {
+    root: string; taskId: string; codeRoot: string; extraDirs: string[]; mcpSignature: string;
+    target: ModelTarget; targetHarnessInfo?: HarnessInfo; action: AgentAction; workspaceKind?: WorkspaceKind;
+  }): string | undefined {
+    if (input.action !== "plan") return undefined;
+    const driver = this.deps.driverRegistry.driverFor(input);
+    if (!driver || driver.warmPoolProtocol !== "acp") return undefined;
+    const writeKey = this.executionKey({ ...input, action: "turn" });
+    if (!writeKey) return undefined;
+    return this.workerPool.canSwitchToPlan(writeKey) ? writeKey : undefined;
   }
 
   async compactCodexThread(opts: {
@@ -1006,6 +1029,7 @@ export class RunSupervisor {
           protocol: "acp",
           scope: workerScope,
           reuseKey: input.reuseKey,
+          ...(input.warmSwitchFromReuseKey ? { transitionFromReuseKey: input.warmSwitchFromReuseKey } : {}),
           harness: input.target.harness,
           runtimeIdentity,
           profile: acpProfile,
@@ -1097,6 +1121,26 @@ export class RunSupervisor {
         });
       }
 
+      // If an ACP Auto -> Plan resume depended on a live warm worker that expired before acquire,
+      // downgrade cleanly to a cold fresh handoff instead of resuming a write session cold or 409ing.
+      const downgradedWarmSwitch = Boolean(input.warmSwitchResume && workerMode !== "warm_reuse");
+      const effectiveCanResume = input.canResume && !downgradedWarmSwitch;
+      const effectiveHandoffMode: RunHandoffMode = downgradedWarmSwitch ? "fresh_handoff" : input.handoffMode;
+      const effectivePrompt =
+        downgradedWarmSwitch && input.fallbackFreshPrompt
+          ? typeof input.fallbackFreshPrompt === "function"
+            ? input.fallbackFreshPrompt()
+            : input.fallbackFreshPrompt
+          : input.prompt;
+      const effectiveNativeSlashPrompt =
+        downgradedWarmSwitch && input.fallbackNativeSlashPrompt
+          ? input.fallbackNativeSlashPrompt()
+          : input.nativeSlashPrompt;
+      const effectiveInputAttachments =
+        downgradedWarmSwitch && input.fallbackInputAttachments
+          ? input.fallbackInputAttachments
+          : input.inputAttachments;
+
       traceCollector.append({
         type: "run.init",
         action: input.action,
@@ -1106,15 +1150,15 @@ export class RunSupervisor {
         quotaPool: input.quotaPool,
         billingMode: input.billingMode,
         dispatchReason: input.dispatchReason,
-        handoffMode: input.handoffMode,
+        handoffMode: effectiveHandoffMode,
         workerMode,
         ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
-        ...(input.canResume && input.existingCursor?.sessionId ? { resumedSessionId: input.existingCursor.sessionId } : {}),
+        ...(effectiveCanResume && input.existingCursor?.sessionId ? { resumedSessionId: input.existingCursor.sessionId } : {}),
         structuredJson: true,
       });
 
       let lastActivityAt = Date.now();
-      let capturedSessionId: string | undefined = input.canResume ? input.existingCursor?.sessionId : undefined;
+      let capturedSessionId: string | undefined = effectiveCanResume ? input.existingCursor?.sessionId : undefined;
       const replyParts: string[] = [];
       const capturedMedia: CapturedGeneratedMedia[] = [];
       let structuredQuestions: ElicitationField[] = [];
@@ -1168,14 +1212,14 @@ export class RunSupervisor {
 
       const attachOptions: DriverAttachOptions = {
         cwd: input.codeRoot,
-        prompt: input.prompt,
-        ...(input.developerInstructions ? { developerInstructions: input.developerInstructions } : {}),
-        ...(input.promptWithoutRolePrefix ? { promptWithoutRolePrefix: input.promptWithoutRolePrefix } : {}),
+        prompt: effectivePrompt,
+        ...(!downgradedWarmSwitch && input.developerInstructions ? { developerInstructions: input.developerInstructions } : {}),
+        ...(!downgradedWarmSwitch && input.promptWithoutRolePrefix ? { promptWithoutRolePrefix: input.promptWithoutRolePrefix } : {}),
         ...(input.fallbackFreshPrompt ? { fallbackFreshPrompt: input.fallbackFreshPrompt } : {}),
-        ...(input.nativeSlashPrompt ? { nativeSlashPrompt: input.nativeSlashPrompt } : {}),
+        ...(effectiveNativeSlashPrompt ? { nativeSlashPrompt: effectiveNativeSlashPrompt } : {}),
         ...(input.fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt: input.fallbackNativeSlashPrompt } : {}),
-        ...(input.inputAttachments && input.inputAttachments.length > 0
-          ? { inputAttachments: input.inputAttachments }
+        ...(effectiveInputAttachments && effectiveInputAttachments.length > 0
+          ? { inputAttachments: effectiveInputAttachments }
           : {}),
         ...(input.fallbackInputAttachments && input.fallbackInputAttachments.length > 0
           ? { fallbackInputAttachments: input.fallbackInputAttachments }
@@ -1191,7 +1235,7 @@ export class RunSupervisor {
           input.targetHarnessInfo?.models.find(
             (m) => m.effortVariants && Object.values(m.effortVariants).includes(input.target.model),
           ),
-        resumedSessionId: input.canResume ? input.existingCursor?.sessionId : undefined,
+        resumedSessionId: effectiveCanResume ? input.existingCursor?.sessionId : undefined,
         permissionPolicy,
         osSandboxActive,
         structuredJsonEnabled: true,
@@ -1342,7 +1386,9 @@ export class RunSupervisor {
               return {
                 driverId: "acp",
                 capabilities,
-                done: acpHandle.done,
+                done: downgradedWarmSwitch
+                  ? acpHandle.done.then((res) => ({ ...res, resumed: false }))
+                  : acpHandle.done,
                 cancel: acpHandle.cancel,
                 gracefulInterrupt: acpHandle.gracefulInterrupt,
                 steer: acpHandle.steer,

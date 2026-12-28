@@ -480,7 +480,19 @@ export class PostRunPipeline {
                         ? "infra_error"
                         : "execution_error";
 
-          const recovery = status === "failed" && !timedOut ? recoveryHint(rateLimitInput, rateLimitKind, endedAt) : undefined;
+          const recovery =
+            status === "failed" && !timedOut
+              ? rateLimitKind
+                ? (() => {
+                    const fromErr = driverResult.errorMessage
+                      ? recoveryHint(driverResult.errorMessage, rateLimitKind, endedAt)
+                      : undefined;
+                    return fromErr?.cooldownMs !== undefined
+                      ? fromErr
+                      : recoveryHint(rateLimitInput, rateLimitKind, endedAt);
+                  })()
+                : recoveryHint(driverResult.errorMessage || handle.rawLog, null, endedAt)
+              : undefined;
           const errorSummary =
             status === "succeeded"
               ? undefined

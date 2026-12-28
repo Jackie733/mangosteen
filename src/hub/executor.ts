@@ -441,7 +441,7 @@ export class HubExecutor {
   async previewNextTurnContext(
     root: string,
     taskId: string,
-    opts: { target?: ModelTarget; mode?: TaskInteractionMode } = {},
+    opts: { target?: ModelTarget; mode?: TaskInteractionMode; userText?: string } = {},
   ): Promise<TaskContextPreview> {
     const base = canonicalRoot(root);
     const harnesses = this.getHarnessesSnapshot();
@@ -456,12 +456,14 @@ export class HubExecutor {
     const target = resolveTargetVariant(requestedTarget, harnesses);
 
     const effectiveMcp = resolveEffectiveMcpServers(isGeneral ? undefined : base);
+    const previewKeyInput = {
+      root: base, taskId, codeRoot, workspaceKind, action: (effectiveMode === "plan" ? "plan" : "turn") as AgentAction,
+      target, targetHarnessInfo: harnesses.find(h => h.id === target.harness),
+      extraDirs: [taskAttachmentsDir(base, taskId)], mcpSignature: effectiveMcp.signature,
+    };
     const { existingCursor, canResume, handoffMode, handoffReason } = this.sessions.resolveSession({
-      reuseKey: this.supervisor.executionKey({
-        root: base, taskId, codeRoot, workspaceKind, action: effectiveMode === "plan" ? "plan" : "turn",
-        target, targetHarnessInfo: harnesses.find(h => h.id === target.harness),
-        extraDirs: [taskAttachmentsDir(base, taskId)], mcpSignature: effectiveMcp.signature,
-      }),
+      reuseKey: this.supervisor.executionKey(previewKeyInput),
+      warmSwitchFromReuseKey: this.supervisor.resolveWarmPlanSwitchReuseKey(previewKeyInput),
       task,
       action: effectiveMode === "plan" ? "plan" : "turn",
       target,
@@ -503,12 +505,16 @@ export class HubExecutor {
       hubLanguage: hubPrefs.outputLanguage,
     });
 
+    const previewUserText = opts.userText ?? "（下一条用户消息占位预览）";
     const built = buildTurnPromptWithMetrics({
-      budgetBytes: promptBudgetBytes(resolveModelSpec(target.harness, target.model, harnesses, hubPrefs.observability).contextWindow),
+      budgetBytes: promptBudgetBytes(
+        resolveModelSpec(target.harness, target.model, harnesses, hubPrefs.observability).contextWindow,
+        previewUserText,
+      ),
       projectRoot: base,
       codeRoot,
       task,
-      userText: "（下一条用户消息占位预览）",
+      userText: previewUserText,
       mode: effectiveMode,
       workspaceKind,
       handoffMode,
@@ -914,7 +920,12 @@ export class HubExecutor {
     const checkTarget = () => {
       const catalog = this.getHarnessesSnapshot();
       const prefs = this.getHubPreferences();
-      const blocked = targetBlockReason(target, catalog, prefs.modelVisibility, !!(initial || opts.retry || opts.remotePlan || targetHarnessInfo));
+      const blocked = targetBlockReason(
+        target,
+        catalog,
+        prefs.modelVisibility,
+        !!(initial || opts.retry || opts.remotePlan || opts.action === "review" || targetHarnessInfo),
+      );
       if (blocked) throw new MangosteenError("forbidden", blocked);
       const info = catalog.find(h => h.id === target.harness);
       const caps = this.driverRegistry.capabilitiesFor({ target, action: opts.action, targetHarnessInfo: info });
@@ -930,8 +941,18 @@ export class HubExecutor {
         const billing = resolveQuotaPool(target.harness, target.model, {
           billingOverrides: prefs.observability?.billingOverrides,
           isFreeHint: info?.models.find(m => m.id === target.model)?.isFree,
+          detectedBillingMode: info?.billingMode,
         });
         if (billing.billingMode === "api") throw new MangosteenError("forbidden", "费用未确认，请明确选择要使用的模型");
+        const now = Date.now();
+        const telemetry = summarizeTelemetry(now);
+        const modelCooling = telemetry.activeCooldowns.some(
+          (c) => c.harness === target.harness && c.model === target.model && c.until > now,
+        );
+        const poolCooling = (telemetry.poolCooldowns[billing.quotaPool] ?? 0) > now;
+        if (modelCooling || poolCooling) {
+          throw new MangosteenError("forbidden", "目标模型正在限流或额度冷却中，请稍后重试或切换其他模型");
+        }
       }
     };
     checkTarget();
@@ -989,18 +1010,24 @@ export class HubExecutor {
       ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
       : { servers: [], skipped: [], signature: "" };
     const effectiveMcp = currentTools();
-    const boundary = (signature: string, info = targetHarnessInfo) => opts.remotePlan ? undefined : this.supervisor.executionKey({
+    const boundaryInput = (signature: string, info = targetHarnessInfo) => ({
       root: base, taskId: opts.taskId, codeRoot, workspaceKind, action: opts.action, target,
       targetHarnessInfo: info, extraDirs, mcpSignature: signature,
     });
+    const boundary = (signature: string, info = targetHarnessInfo) =>
+      opts.remotePlan ? undefined : this.supervisor.executionKey(boundaryInput(signature, info));
     const reuseKey = boundary(effectiveMcp.signature);
-    const { bucketKey, matchedBucketKey, existingCursor, canResume, handoffMode, handoffReason } =
+    const warmSwitchFromReuseKey = opts.remotePlan
+      ? undefined
+      : this.supervisor.resolveWarmPlanSwitchReuseKey(boundaryInput(effectiveMcp.signature));
+    const { bucketKey, matchedBucketKey, existingCursor, canResume, warmSwitchResume, handoffMode, handoffReason } =
       this.sessions.resolveSession({
         task,
         action: opts.action,
         target,
         harnesses,
         reuseKey,
+        warmSwitchFromReuseKey,
         forceFreshHandoff: opts.forceFreshHandoff,
       });
 
@@ -1332,6 +1359,7 @@ export class HubExecutor {
     const quotaInfo = resolveQuotaPool(target.harness, target.model, {
       billingOverrides: hubPrefs.observability?.billingOverrides,
       isFreeHint: targetHarnessInfo?.models.find(m => m.id === target.model)?.isFree,
+      detectedBillingMode: targetHarnessInfo?.billingMode,
     });
     const startedAt = Date.now();
 
@@ -1382,6 +1410,8 @@ export class HubExecutor {
 
     const launched = await this.supervisor.launchRun({
       reuseKey,
+      ...(warmSwitchFromReuseKey ? { warmSwitchFromReuseKey } : {}),
+      ...(warmSwitchResume ? { warmSwitchResume } : {}),
       checkTarget: () => {
         checkTarget();
         const info = this.getHarnessesSnapshot().find(h => h.id === target.harness);

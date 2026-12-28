@@ -63,6 +63,7 @@ function makeHarnesses(): HarnessInfo[] {
       id: "codex",
       label: "Codex",
       subscription: "test",
+      billingMode: "subscription",
       detectedAt: Date.now(),
       installed: true,
       executable: process.execPath,

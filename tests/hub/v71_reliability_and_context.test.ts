@@ -25,7 +25,9 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
+import { resolveQuotaPool } from "../../src/hub/pricing.ts";
 import { recoveryHint, classifyRateLimitOrQuotaError, pickEligibleTarget } from "../../src/hub/routing.ts";
+import { clearModelCooldown } from "../../src/hub/telemetry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 import { createTaskInvalidationCoalescer, invalidateProjectTasks, qk, queryClient } from "../../src/web/queries.ts";
@@ -57,11 +59,13 @@ function makeTempGitRepo(prefix = "mgs-v71-"): string {
 function makeHarness(
   id: "codex" | "agy" | "acp",
   models: Array<{ id: string; tier?: "sota" | "balanced" | "fast" }>,
+  billingMode: "subscription" | "api" | "free" | null = id === "codex" || id === "agy" ? "subscription" : null,
 ): HarnessInfo {
   return {
     id,
     label: id.toUpperCase(),
     subscription: "test",
+    ...(billingMode ? { billingMode } : {}),
     installed: true,
     executable: process.execPath,
     defaultModel: models[0]!.id,
@@ -88,6 +92,7 @@ async function waitForIdle(executor: HubExecutor, root: string, taskId: string, 
 }
 
 afterEach(() => {
+  clearModelCooldown();
   while (serverHandles.length > 0) serverHandles.pop()!.stop();
   queryClient.clear();
   if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
@@ -253,7 +258,128 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     expect(recoveryHint("quota exhausted", "quota_exhausted", now)?.message).toContain("未知");
     expect(recoveryHint("reset_at: 2026-12-01T11:00:00Z", "quota_exhausted", now)?.cooldownMs).toBe(3600_000);
     expect(recoveryHint("401 invalid_token", null, now)?.message).toContain("重新登录");
+    expect(recoveryHint("HTTP 401 Unauthorized", null, now)?.message).toContain("模型认证失败");
+    expect(recoveryHint("status_code: 401", null, now)?.message).toContain("模型认证失败");
     expect(recoveryHint("timeout", null, now)).toBeUndefined();
+
+    // P1 #1: Ordinary numeric 401 mentions must NOT be misclassified as auth failures.
+    expect(recoveryHint("Error on line 401: unexpected token", null, now)).toBeUndefined();
+    expect(recoveryHint("completed in 401ms with exit 1", null, now)).toBeUndefined();
+    expect(recoveryHint("401 tests failed", null, now)).toBeUndefined();
+
+    // P1 #1: Genuine rate_limit / quota_exhausted must evaluate BEFORE auth heuristics
+    // even if an earlier tool log tail mentioned 401 or invalid_token.
+    const rateWithEarlier401 = recoveryHint(
+      "curl output: HTTP 401 invalid_token\nprovider response: 429 Retry-After: 45",
+      "rate_limit",
+      now,
+    );
+    expect(rateWithEarlier401?.message).toContain("429");
+    expect(rateWithEarlier401?.message).toContain("45 秒");
+    expect(rateWithEarlier401?.cooldownMs).toBe(45_000);
+
+    const quotaWithEarlier401 = recoveryHint(
+      "earlier log: HTTP 401 Unauthorized\nquota exceeded reset_at: 2026-12-01T11:00:00Z",
+      "quota_exhausted",
+      now,
+    );
+    expect(quotaWithEarlier401?.message).toContain("额度已耗尽");
+    expect(quotaWithEarlier401?.cooldownMs).toBe(3600_000);
+  });
+
+  test("PostRunPipeline does not misclassify rawLog 401 noise as auth error and preserves 429 cooldown", async () => {
+    const repo = makeTempGitRepo("mgs-v71-recovery-401-");
+    await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repo, { title: "Recovery classification" });
+
+    let mode: "line401" | "rate429With401Log" = "line401";
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false }),
+      attach: (_child, options) => ({
+        driverId: "mock",
+        capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
+        done: (async () => {
+          if (mode === "line401") {
+            options.onDisplayText("Running test suite... failed at src/app.ts line 401 (401ms)\n");
+            return { exitCode: 1, errorMessage: "Build failed at src/app.ts:401" };
+          }
+          options.onDisplayText("Earlier tool output: HTTP 401 invalid_token\n");
+          return { exitCode: 1, errorMessage: "HTTP 429 Too Many Requests, Retry-After: 90" };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }])],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "run build",
+      runnerOverride: { harness: "codex", model: "gpt-5.4" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    const run1 = readTaskState(repo, task.id).runs.at(-1)!;
+    expect(run1.status).toBe("failed");
+    expect(run1.errorSummary).toBe("Build failed at src/app.ts:401");
+    expect(run1.errorSummary).not.toContain("认证失败");
+
+    mode = "rate429With401Log";
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "retry after build",
+      runnerOverride: { harness: "codex", model: "gpt-5.4" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    const run2 = readTaskState(repo, task.id).runs.at(-1)!;
+    expect(run2.status).toBe("failed");
+    expect(run2.failureCategory).toBe("rate_limit");
+    expect(run2.rateLimited).toBe(true);
+    expect(run2.errorSummary).toContain("429");
+    expect(run2.errorSummary).toContain("90 秒");
+    executor.shutdownAll();
+  });
+
+  test("pickEligibleTarget evaluates all custom ACP agents/pools and rejects unverified API-mode Codex/AGY", () => {
+    // P2 #5: Multiple custom ACP agents share one HarnessInfo (`id: "acp"`); do not break after agent-a.
+    const acp = makeHarness("acp", [
+      { id: "agent-a/fast", tier: "fast" },
+      { id: "agent-b/pro", tier: "sota" },
+    ]);
+    const pickedAcp = pickEligibleTarget({
+      current: { harness: "acp", model: "agent-a/main" },
+      harnesses: [acp],
+      billingOverrides: { "agent-a": "subscription", "agent-b": "subscription" },
+    });
+    expect(pickedAcp).toEqual({ harness: "acp", model: "agent-b/pro" });
+
+    // C2 Finding #2: Codex/AGY default fail-closed to "api" unless subscription/free is positively verified.
+    expect(resolveQuotaPool("codex", "gpt-5.4").billingMode).toBe("api");
+    expect(resolveQuotaPool("agy", "gemini-4-hydrogen").billingMode).toBe("api");
+    expect(resolveQuotaPool("codex", "gpt-5.4", { detectedBillingMode: "subscription" }).billingMode).toBe("subscription");
+    expect(resolveQuotaPool("codex", "gpt-5.4", { detectedBillingMode: "api" }).billingMode).toBe("api");
+
+    const apiCodex = makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }], "api");
+    const unverifiedAgy = makeHarness("agy", [{ id: "gemini-4-hydrogen", tier: "sota" }], null);
+    expect(pickEligibleTarget({ harnesses: [apiCodex, unverifiedAgy] })).toBeNull();
+    expect(
+      pickEligibleTarget({
+        current: { harness: "codex", model: "gpt-5.4" },
+        harnesses: [apiCodex, unverifiedAgy],
+      }),
+    ).toBeNull();
+
+    // Explicit billingOverride or verified subscription admits the target cleanly.
+    expect(
+      pickEligibleTarget({
+        harnesses: [apiCodex, makeHarness("agy", [{ id: "gemini-4-hydrogen", tier: "sota" }], "subscription")],
+      }),
+    ).toEqual({ harness: "agy", model: "gemini-4-hydrogen" });
   });
 
   test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {
@@ -861,7 +987,7 @@ describe("Review retry API", () => {
     });
     await waitForIdle(executor, root, id);
     const failed = readTaskState(root, id);
-    expect(failed.attentionReason).toBe("触发模型限流（429）");
+    expect(failed.attentionReason).toContain("触发模型限流（429）");
 
     const retryRunId = await executor.retryReview(root, id, {
       runId: failed.runs[0]!.id,
@@ -937,7 +1063,7 @@ describe("Review retry API", () => {
     const s1 = readTaskState(root, id);
     const run1 = s1.runs[0]!;
     expect(run1.status).toBe("failed");
-    expect(s1.attentionReason).toBe("触发模型限流（429）");
+    expect(s1.attentionReason).toContain("触发模型限流（429）");
 
     // run2 retries run1 and fails with a different error
     const run2Id = await executor.retryReview(root, id, {
@@ -1087,7 +1213,7 @@ describe("Review retry API", () => {
         models: [],
         detectedAt: Date.now(),
       };
-      let hidden = true;
+      let hidden = false;
       const executor = new HubExecutor({
         initialHarnesses: [coldHarness],
         driverRegistry: new RunDriverRegistry([driver]),
@@ -1108,6 +1234,7 @@ describe("Review retry API", () => {
       const payload = { runId: st.runs[0]!.id, revision: st.revision, idempotencyKey: "cold-1" };
 
       // Hidden by allowlist -> 403
+      hidden = true;
       const denied = await fetch(`${server.url}/api/tasks/${id}/retry`, {
         method: "POST",
         headers: { "content-type": "application/json" },

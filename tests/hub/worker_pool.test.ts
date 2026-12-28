@@ -1046,4 +1046,185 @@ process.stdin.on("data", (chunk: string) => {
     expect(rev2Ctx?.workerMode).toBe("warm_reuse");
     expect(lead3Ctx?.workerMode).toBe("warm_reuse");
   });
+
+  test("ACP Auto -> Plan keeps write and plan reuseKeys distinct across idle TTL cold resume and warm-expiry TOCTOU", async () => {
+    const repo = makeTempGitRepo();
+    const binDir = makeTempDir("mgs-pool-plan-isolation-");
+    const tracePath = path.join(binDir, "trace.jsonl");
+    const binPath = path.join(binDir, "mock-agy-modes");
+
+    const script = `#!${process.execPath}
+import * as fs from "node:fs";
+const traceFile = ${JSON.stringify(tracePath)};
+const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const record = (entry: Record<string, unknown>) =>
+  fs.appendFileSync(traceFile, JSON.stringify({ pid: process.pid, ...entry }) + "\\n", "utf8");
+record({ event: "spawn" });
+let buf = "";
+let sessionCounter = 0;
+let currentMode = "auto";
+let currentModel = "gemini-4-neon";
+let currentEffort = "medium";
+const configOptions = () => [
+  {
+    id: "model",
+    name: "Model",
+    category: "model",
+    type: "select",
+    currentValue: currentModel,
+    options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+  },
+  {
+    id: "thought_level",
+    name: "Thinking Level",
+    category: "thought_level",
+    type: "select",
+    currentValue: currentEffort,
+    options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+    ],
+  },
+];
+const modes = {
+  currentModeId: "auto",
+  availableModes: [
+    { id: "auto", name: "Auto" },
+    { id: "plan", name: "Plan" },
+  ],
+};
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  while (true) {
+    const nl = buf.indexOf("\\n");
+    if (nl < 0) break;
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line) as Record<string, unknown>;
+    const id = msg.id;
+    const method = String(msg.method || "");
+    const params = (msg.params || {}) as Record<string, unknown>;
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+    } else if (method === "session/new") {
+      sessionCounter += 1;
+      const sid = "sess-" + process.pid + "-" + sessionCounter;
+      record({ event: "session/new", sessionId: sid });
+      send({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: configOptions(), modes: { ...modes, currentModeId: currentMode } } });
+    } else if (method === "session/resume") {
+      const sid = String(params.sessionId || "");
+      record({ event: "session/resume", sessionId: sid });
+      send({ jsonrpc: "2.0", id, result: { sessionId: sid, configOptions: configOptions(), modes: { ...modes, currentModeId: currentMode } } });
+    } else if (method === "session/set_config_option") {
+      const configId = String(params.configId || "");
+      const value = String(params.value || "");
+      if (configId === "model") currentModel = value;
+      if (configId === "thought_level") currentEffort = value;
+      send({ jsonrpc: "2.0", id, result: { configOptions: configOptions() } });
+    } else if (method === "session/set_mode") {
+      currentMode = String(params.modeId || "auto");
+      record({ event: "session/set_mode", modeId: currentMode });
+      send({ jsonrpc: "2.0", id, result: {} });
+    } else if (method === "session/prompt") {
+      const sid = String(params.sessionId || "");
+      record({ event: "session/prompt", sessionId: sid, mode: currentMode });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + currentMode } } },
+      });
+      send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+`;
+    fs.writeFileSync(binPath, script, { mode: 0o755 });
+
+    await initProject(repo, { privacyMode: "local" });
+    const task = await createTask(repo, { title: "ACP Auto Plan isolation", mode: "auto" });
+    await createTaskWorktree(repo, task.id);
+
+    const executor = new HubExecutor({
+      initialHarnesses: makeAgyHarnesses(binPath).map((h) => ({ ...h, billingMode: "subscription" })),
+      workerPoolOptions: { registryFilePath: null, idleTtlMs: 800 },
+    });
+    activeExecutors.push(executor);
+
+    const waitForPoolEmpty = async (timeoutMs = 3_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline && executor.getWorkerPoolStats().total > 0) {
+        await Bun.sleep(40);
+      }
+      expect(executor.getWorkerPoolStats().total).toBe(0);
+    };
+
+    const target = { harness: "agy" as const, model: "gemini-4-neon", reasoningEffort: "medium" as const };
+
+    // 1. Auto turn -> cold spawn PID1, persists writeKey cursor.
+    await executor.dispatchTaskTurn(repo, task.id, { text: "Auto 1", mode: "auto", runnerOverride: target });
+    await waitForIdle(executor, repo, task.id);
+    const cursorAfterAuto = getTask(repo, task.id).state.providerSessions["lead::agy"]!;
+    expect(cursorAfterAuto.lastSyncedMode).toBe("auto");
+    expect(cursorAfterAuto.reuseKey).toBeTruthy();
+
+    // 2. Plan turn while PID1 is warm -> warm reuses PID1 via session/set_mode("plan"),
+    //    persisting a DISTINCT planKey (never aliasing writeKey).
+    await executor.dispatchTaskTurn(repo, task.id, { text: "/plan Plan 1", mode: "plan", runnerOverride: target });
+    await waitForIdle(executor, repo, task.id);
+    const cursorAfterPlan = getTask(repo, task.id).state.providerSessions["lead::agy"]!;
+    expect(cursorAfterPlan.lastSyncedMode).toBe("plan");
+    expect(cursorAfterPlan.reuseKey).toBeTruthy();
+    expect(cursorAfterPlan.reuseKey).not.toBe(cursorAfterAuto.reuseKey);
+
+    const eventsAfterPlan = readTrace(tracePath);
+    expect(eventsAfterPlan.filter((e) => e.event === "spawn")).toHaveLength(1);
+    expect(eventsAfterPlan.some((e) => e.event === "session/set_mode" && e.modeId === "plan")).toBe(true);
+
+    // 3. Wait for idle TTL to expire PID1 -> cold Plan -> Plan MUST preserve continuity (native_resume).
+    await waitForPoolEmpty();
+
+    await executor.dispatchTaskTurn(repo, task.id, { text: "/plan Plan 2 cold", mode: "plan", runnerOverride: target });
+    await waitForIdle(executor, repo, task.id);
+    const stateAfterColdPlan = getTask(repo, task.id).state;
+    expect(stateAfterColdPlan.runs.at(-1)?.handoffMode).toBe("native_resume");
+    expect(stateAfterColdPlan.providerSessions["lead::agy"]?.reuseKey).toBe(cursorAfterPlan.reuseKey);
+    expect(readTrace(tracePath).some((e) => e.event === "session/resume" && e.sessionId === cursorAfterPlan.sessionId)).toBe(true);
+
+    // 4. Wait for idle TTL again -> cold Plan -> Auto MUST NOT silently resume the plan cursor (fresh_handoff).
+    await waitForPoolEmpty();
+
+    await executor.dispatchTaskTurn(repo, task.id, { text: "Auto 2 cold", mode: "auto", runnerOverride: target });
+    await waitForIdle(executor, repo, task.id);
+    const stateAfterColdAuto = getTask(repo, task.id).state;
+    expect(stateAfterColdAuto.runs.at(-1)?.handoffMode).toBe("fresh_handoff");
+    expect(stateAfterColdAuto.providerSessions["lead::agy"]?.reuseKey).toBe(cursorAfterAuto.reuseKey);
+    expect(stateAfterColdAuto.providerSessions["lead::agy"]?.lastSyncedMode).toBe("auto");
+
+    // 5. TOCTOU: Warm Auto worker expires between startRunInternal and launchRun acquire ->
+    //    MUST NOT throw 409 conflict; cleanly downgrades to cold fresh_handoff Plan turn.
+    const supervisor = (executor as unknown as { supervisor: { launchRun: (...args: unknown[]) => Promise<unknown> } }).supervisor;
+    const origLaunchRun = supervisor.launchRun.bind(supervisor);
+    let evictedOnce = false;
+    supervisor.launchRun = async (...args: unknown[]) => {
+      if (!evictedOnce) {
+        evictedOnce = true;
+        executor.evictTaskWorkers(repo, task.id, "simulated_toctou_ttl");
+      }
+      return origLaunchRun(...args);
+    };
+    try {
+      await executor.dispatchTaskTurn(repo, task.id, { text: "/plan TOCTOU safe", mode: "plan", runnerOverride: target });
+      await waitForIdle(executor, repo, task.id);
+    } finally {
+      supervisor.launchRun = origLaunchRun;
+    }
+    const stateAfterToctou = getTask(repo, task.id).state;
+    expect(stateAfterToctou.runs.at(-1)?.status).toBe("succeeded");
+    expect(stateAfterToctou.runs.at(-1)?.handoffMode).toBe("fresh_handoff");
+    expect(stateAfterToctou.providerSessions["lead::agy"]?.reuseKey).toBe(cursorAfterPlan.reuseKey);
+    expect(stateAfterToctou.providerSessions["lead::agy"]?.lastSyncedMode).toBe("plan");
+  }, 15_000);
 });

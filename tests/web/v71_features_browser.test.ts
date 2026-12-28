@@ -26,6 +26,7 @@ function makeHarness(
     id,
     label,
     subscription: "test",
+    billingMode: "subscription",
     installed: true,
     executable: process.execPath,
     defaultModel: modelId,

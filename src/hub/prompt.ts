@@ -78,22 +78,47 @@ export function promptBudgetBytes(windowTokens?: number, request = ""): number {
 }
 
 const REQUIRED = new Set([
-  "role_prefix", "review_role", "mode_switch", "mode_directive", "task_workspace",
+  "role_prefix", "review_role", "delivery_role", "mode_switch", "mode_directive", "task_workspace",
   "user_message", "user_focus", "output_format",
 ]);
-const BACKGROUND = ["plan", "plan_delta", "prior_context", "conversation_delta", "worktree_diff", "original_request"];
+const RETENTION_RANK: Readonly<Record<string, number>> = {
+  mentions: 95,
+  attachments: 95,
+  recent_requests: 90,
+  previous_findings: 80,
+  waived_findings: 80,
+  workspace_status: 80,
+  external_code_changes: 80,
+  upstream_base_drift: 80,
+  language_reminder: 80,
+  mcp_servers: 80,
+  active_skill: 75,
+  incremental_diff: 70,
+  worktree_diff: 65,
+  changed_files: 60,
+  original_request: 55,
+  checks_snapshot: 50,
+  review_snapshot: 50,
+  compacted_and_working_set: 45,
+  conversation_delta: 30,
+  prior_context: 25,
+  plan_delta: 20,
+  plan: 15,
+  available_skills: 12,
+  task_title: 5,
+  commit_style_samples: 4,
+  background_conversation: 3,
+};
 function retention(key: string): number {
   if (REQUIRED.has(key)) return 100;
-  if (key === "recent_requests") return 90;
-  if (key === "previous_findings" || key === "waived_findings" || key === "workspace_status") return 80;
-  const index = BACKGROUND.indexOf(key);
-  return index === -1 ? 50 : index;
+  return RETENTION_RANK[key] ?? 40;
 }
 
 // Allocate by importance, preserving prefix cache order and the current message at the tail.
 function fitContext(entries: BuiltPromptSectionEntry[], budget: number): void {
-  let remaining = budget - Math.max(0, entries.length - 1) * 2;
+  const available = budget - Math.max(0, entries.length - 1) * 2;
   const omission = "\n[部分背景已截断。按需查阅本任务的 handoff.md、plan.md 或工作区。]";
+  const omissionBytes = Buffer.byteLength(omission, "utf8");
   const ordered = [...entries].sort((a, b) => retention(b.key) - retention(a.key));
   for (const entry of ordered) {
     if (entry.key !== "user_message") entry.text = sanitizeOutput(entry.text, Number.MAX_SAFE_INTEGER).text;
@@ -101,26 +126,46 @@ function fitContext(entries: BuiltPromptSectionEntry[], budget: number): void {
       entry.text = "Draft only. Newer user instructions supersede this plan.\n" + entry.text;
     }
   }
-  const overflow = ordered.reduce((n, entry) => n + Buffer.byteLength(entry.text), 0) > remaining;
-  if (overflow) remaining -= Buffer.byteLength(omission);
+  const totalBytes = ordered.reduce((n, entry) => n + Buffer.byteLength(entry.text, "utf8"), 0);
+  const overflow = totalBytes > available;
+  let requiredBytes = 0;
   for (const entry of ordered) {
-    if (Buffer.byteLength(entry.text) > remaining) {
-      if (REQUIRED.has(entry.key) || (entry.key === "recent_requests" && remaining < 256)) {
-        throw new MangosteenError("invalid_input", "本轮请求与必要指令超过上下文预算，请缩短请求或将长文改为附件");
-      }
-      if (entry.key === "recent_requests") {
-        const clipped = clipHeadTailUtf8(entry.text, 100, remaining - 240);
-        entry.text = clipped.text;
+    if (REQUIRED.has(entry.key)) {
+      requiredBytes += Buffer.byteLength(entry.text, "utf8");
+    }
+  }
+  if (requiredBytes > available) {
+    throw new MangosteenError("invalid_input", "本轮请求与必要指令超过上下文预算，请缩短请求或将长文改为附件");
+  }
+  let remaining = available - requiredBytes;
+  // Reserve omission notice bytes strictly from non-required budget so REQUIRED entries that fit
+  // in `budget` are never falsely rejected when droppable background causes overflow.
+  const canAppendOmission = overflow && remaining >= omissionBytes;
+  if (canAppendOmission) {
+    remaining -= omissionBytes;
+  }
+  for (const entry of ordered) {
+    if (REQUIRED.has(entry.key)) continue;
+    const entryBytes = Buffer.byteLength(entry.text, "utf8");
+    if (entryBytes > remaining) {
+      const allowed = Math.max(0, remaining);
+      if (allowed === 0) {
+        entry.text = "";
+      } else if (entry.key === "recent_requests" && allowed >= 256) {
+        const clipped = clipHeadTailUtf8(entry.text, 100, allowed - 240, { alreadySanitized: true });
+        entry.text = Buffer.byteLength(clipped.text, "utf8") > allowed
+          ? sanitizeOutput(clipped.text, allowed).text
+          : clipped.text;
       } else {
-        entry.text = sanitizeOutput(entry.text, remaining).text;
+        entry.text = sanitizeOutput(entry.text, allowed).text;
       }
       entry.truncated = true;
     }
-    remaining -= Buffer.byteLength(entry.text);
+    remaining = Math.max(0, remaining - Buffer.byteLength(entry.text, "utf8"));
   }
-  if (overflow) {
+  if (canAppendOmission) {
     const truncated = entries.find(e => e.truncated && e.text && !REQUIRED.has(e.key)) ??
-      entries.find(e => e.truncated);
+      entries.find(e => e.truncated && !REQUIRED.has(e.key));
     if (truncated) truncated.text += omission;
   }
 }
@@ -1116,6 +1161,7 @@ export function parseReviewReportFromReply(input: {
 }
 
 export function buildDeliverySummaryPromptWithMetrics(input: {
+  budgetBytes?: number;
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -1258,7 +1304,7 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
     ),
   );
 
-  return finalizePromptSections(entries);
+  return finalizePromptSections(entries, input.budgetBytes);
 }
 
 export function buildDeliverySummaryPrompt(input: Parameters<typeof buildDeliverySummaryPromptWithMetrics>[0]): string {
