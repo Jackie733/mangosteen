@@ -273,7 +273,7 @@ export class RunSupervisor {
     this.delegations = new Delegations(
       deps.emit,
       key => this.notifyTaskIdleWaitersIfIdle(key),
-      key => this.drainingTasks.has(key),
+      key => this.drainingTasks.has(key) || this.exclusiveOps.has(key),
       this.hubBootId,
       deps.delegationTimeouts,
     );
@@ -435,12 +435,10 @@ export class RunSupervisor {
       throw new MangosteenError("already_running", busyMessage);
     }
     this.exclusiveOps.add(key);
-    this.pendingRunStarts.add(key);
     try {
       return await fn();
     } finally {
       this.exclusiveOps.delete(key);
-      this.pendingRunStarts.delete(key);
       this.notifyTaskIdleWaitersIfIdle(key);
     }
   }
@@ -681,6 +679,9 @@ export class RunSupervisor {
     for (const key of this.pendingRunStarts) {
       if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
     }
+    for (const key of this.exclusiveOps) {
+      if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
+    }
     return ids;
   }
 
@@ -706,6 +707,13 @@ export class RunSupervisor {
       }
     }
     for (const key of this.pendingRunStarts) {
+      if (!key.startsWith(prefix)) continue;
+      const tid = key.slice(prefix.length);
+      if (!map.has(tid)) {
+        map.set(tid, { isRunning: true, waitingElicitationCount: 0 });
+      }
+    }
+    for (const key of this.exclusiveOps) {
       if (!key.startsWith(prefix)) continue;
       const tid = key.slice(prefix.length);
       if (!map.has(tid)) {

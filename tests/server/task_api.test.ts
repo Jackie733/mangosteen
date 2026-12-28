@@ -944,10 +944,115 @@ describe("Mangosteen v7 Server Task API", () => {
     expect(((await stopRes.json()) as { cancelled: boolean }).cancelled).toBeTrue();
     expect(readTaskState(repoRoot, t3.id).messages.find((m) => m.runId === child3.runId)?.delegation?.needsVerification).toBeTrue();
 
+    // While hanging child backend promise is still unresponsive, DELETE / and POST /close MUST return 409
+    // instead of falsely deleting/closing the task!
+    const hangingDelRes = await fetch(`${server.url}/api/tasks/${t3.id}`, { method: "DELETE" });
+    expect(hangingDelRes.status).toBe(409);
+    const hangingCloseRes = await fetch(`${server.url}/api/tasks/${t3.id}/close`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(hangingCloseRes.status).toBe(409);
+    expect(readTaskState(repoRoot, t3.id).status).toBe("open");
+
     // Release hanging child and verify DELETE succeeds once settled.
     releaseChild();
     await executor.waitForTaskSettled(repoRoot, t3.id, 3_000);
     const delRes = await fetch(`${server.url}/api/tasks/${t3.id}`, { method: "DELETE" });
     expect(delRes.status).toBe(200);
-  }, 20000);
+
+    // POST /api/worktrees/recycle skips task with live delegation while recycling clean idle sibling.
+    holdChildOnAbort = false;
+    const tLiveDel = await createTask(repoRoot, { title: "Live Del Recycle Skip" });
+    await createTaskWorktree(repoRoot, tLiveDel.id);
+    const tIdleClean = await createTask(repoRoot, { title: "Clean Idle Recycle Me" });
+    await createTaskWorktree(repoRoot, tIdleClean.id);
+    await executor.dispatchTaskTurn(repoRoot, tLiveDel.id, {
+      text: "keep delegation live",
+      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    await lastRequestDelegation!({ kind: "research" });
+    endLead();
+    await new Promise((r) => setTimeout(r, 80));
+    const recycleRes = await fetch(`${server.url}/api/worktrees/recycle`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ idleHours: 0.0000001 }),
+    });
+    expect(recycleRes.status).toBe(200);
+    const recycled = ((await recycleRes.json()) as { recycled: string[] }).recycled;
+    expect(recycled).toContain(tIdleClean.id);
+    expect(recycled).not.toContain(tLiveDel.id);
+    releaseChild();
+    await executor.waitForTaskSettled(repoRoot, tLiveDel.id, 3_000);
+
+    // remote_reader.ts excludes partial delegated review messages so remote snapshots never misrepresent them as full reviews.
+    const { readRemoteSnapshot } = await import("../../src/server/remote_reader.ts");
+    const { settleDelegation } = await import("../../src/core/task_delegation.ts");
+    const { mutateTask } = await import("../../src/core/task_store.ts");
+    const tRemote = await createTask(repoRoot, { title: "Remote Reader Partial Filter" });
+    await createTaskWorktree(repoRoot, tRemote.id);
+    const headSha = execFileSync("git", ["-C", repoRoot, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const fakeHash = "b".repeat(64);
+    await mutateTask(repoRoot, tRemote.id, undefined, (cur, now) => ({
+      state: {
+        ...cur,
+        messages: [
+          ...cur.messages,
+          { id: "msg-u-rem", role: "user", at: now, text: "hello remote" },
+          {
+            id: "msg-del-rem",
+            runId: "run-del-rem",
+            role: "system",
+            at: now + 1,
+            text: "running",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              kind: "review",
+              status: "running",
+              delegatedByRunId: "run-p-rem",
+              sourceMessageId: "msg-u-rem",
+              dispatchSeq: 1,
+              commit: headSha,
+              tree: fakeHash,
+              baseline: headSha,
+              tip: headSha,
+              files: ["app.ts"],
+              objective: "check",
+            },
+          },
+        ],
+      },
+    }));
+    await settleDelegation(
+      repoRoot,
+      tRemote.id,
+      "run-del-rem",
+      { status: "succeeded", verdict: "pass", summary: "PARTIAL_DELEGATED_REVIEW_SHOULD_STAY_HIDDEN" },
+      { scope: fakeHash, requirements: fakeHash },
+    );
+    const { project: projEntry } = registerHubProject(repoRoot, { name: "RemoteTestRepo" });
+    const snap = await readRemoteSnapshot(
+      {
+        schemaVersion: 2,
+        mode: "read-only",
+        bind: "127.0.0.1",
+        peer: "127.0.0.1",
+        port: 4399,
+        origin: "http://127.0.0.1:4399",
+        projects: [projEntry.id],
+        roots: [projEntry.root],
+        passwordHash: "scrypt$16384$8$1$00$00",
+        generation: "gen-1",
+      },
+      { executor, webAssets: {} as never },
+      new URL(`http://127.0.0.1/api/tasks/${tRemote.id}?project=${projEntry.id}`),
+    );
+    const remMessages = (snap as { detail: { state: { messages: Array<{ text: string; role: string }> } } }).detail.state.messages;
+    expect(remMessages.some((m) => m.text === "hello remote")).toBeTrue();
+    expect(remMessages.some((m) => m.text.includes("PARTIAL_DELEGATED_REVIEW_SHOULD_STAY_HIDDEN"))).toBeFalse();
+  }, 30000);
 });

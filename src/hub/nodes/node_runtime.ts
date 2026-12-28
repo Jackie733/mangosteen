@@ -474,7 +474,9 @@ export async function startMangosteenNode(options: StartMangosteenNodeOptions): 
   const prWatcher = new PrWatcher({
     getRoots: getManagedRoots,
     githubDeps: options.githubDeps,
-    isTaskBusy: (root, taskId) => executor.isTaskBusy(root, taskId),
+    isTaskBusy: (root, taskId, opts) => executor.isTaskBusy(root, taskId, opts),
+    withExclusiveTaskLock: (root, taskId, busyMessage, fn) =>
+      executor.withExclusiveTaskLock(root, taskId, busyMessage, fn),
     onTaskUpdated: (root, taskId) => {
       broadcastUi({ type: "task.updated", root, taskId });
     },

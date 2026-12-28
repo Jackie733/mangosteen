@@ -811,4 +811,253 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
       ws.close();
     }
   });
+
+  test("M6 concurrency: POST /turns, requestDelegation, and queued-turn drain racing against rewind, close, delete, and sync-pr", async () => {
+    const repo = makeTempGitRepo();
+    await initProject(repo, { checks: { commands: [] } });
+    const { recordTaskDelivery } = await import("../../src/core/engine.ts");
+
+    let endLead!: () => void;
+    let onLeadCancel: (() => void) | undefined;
+    let holdLeadOnCancel = false;
+    let releaseChild!: () => void;
+    let lastReqDel: ((req: unknown) => Promise<{ runId: string }>) | undefined;
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      attach: (_child, options) => {
+        lastReqDel = options.requestDelegation;
+        const done = new Promise<{ exitCode: number }>((resolve) => {
+          endLead = () => {
+            options.onReplyText("lead done");
+            resolve({ exitCode: 0 });
+          };
+        });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done,
+          cancel: () => {
+            onLeadCancel?.();
+            if (!holdLeadOnCancel) endLead();
+          },
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        {
+          id: "agy",
+          label: "AGY",
+          subscription: "test",
+          billingMode: "subscription",
+          installed: true,
+          executable: process.execPath,
+          defaultModel: "lead",
+          models: [{ id: "lead", label: "lead", tier: "balanced", source: "detected" }],
+          detectedAt: Date.now(),
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          subscription: "test",
+          billingMode: "subscription",
+          installed: true,
+          executable: process.execPath,
+          defaultModel: "reader",
+          models: [{ id: "reader", label: "reader", tier: "balanced", source: "detected" }],
+          detectedAt: Date.now(),
+        },
+      ],
+      driverRegistry: new RunDriverRegistry([driver]),
+      delegationTimeouts: { timeoutMs: 30_000, cancelGraceMs: 200 },
+      delegationBackend: {
+        verifiedTargets: [{ harness: "codex", model: "reader" }],
+        runTextOnly: (_req, signal) =>
+          new Promise((resolve) => {
+            releaseChild = () => resolve({ summary: "ok" });
+            signal.addEventListener("abort", () => setTimeout(() => resolve({ summary: "aborted" }), 60));
+          }),
+      },
+    });
+    const server = await startMangosteenServer({
+      root: repo,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+      githubDeps: {
+        whichGh: () => "/usr/bin/gh",
+        runGh: async () => ({
+          code: 0,
+          stdout: JSON.stringify({
+            number: 42,
+            url: "https://github.com/org/repo/pull/42",
+            state: "MERGED",
+            mergedAt: new Date().toISOString(),
+            mergeCommit: { oid: execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim() },
+            headRefOid: execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim(),
+            statusCheckRollup: [],
+          }),
+          stderr: "",
+        }),
+      },
+    });
+    servers.push(server);
+
+    const task = await createTask(repo, { title: "Concurrency Race Task" });
+    await createTaskWorktree(repo, task.id);
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    await recordTaskDelivery(repo, task.id, {
+      mode: "pr",
+      deliveredAt: Date.now(),
+      commitHash: head,
+      pr: {
+        provider: "github",
+        repo: "org/repo",
+        number: 42,
+        url: "https://github.com/org/repo/pull/42",
+        title: "PR #42",
+        state: "open",
+        headBranch: readTaskState(repo, task.id).worktree.branch!,
+        baseBranch: "main",
+        lastSyncedAt: Date.now(),
+      },
+    });
+
+    // Launch lead + child delegation, then finish lead while child remains live.
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "work with child",
+      delegation: { kind: "research", objective: "check", files: ["shared.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    await lastReqDel!({ kind: "research" });
+    endLead();
+    await Bun.sleep(80);
+    const userMsgId = readTaskState(repo, task.id).messages.find((m) => m.role === "user")!.id;
+
+    // 1. POST /rewind MUST return 409 while child delegation is running!
+    const rewindBusy = await fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messageId: userMsgId, mode: "conversation_only" }),
+    });
+    expect(rewindBusy.status).toBe(409);
+
+    // 2. POST /deliver/sync-pr (non-force) MUST retain worktree with task_busy while child delegation is running!
+    const syncBusyRes = await fetch(`${server.url}/api/tasks/${task.id}/deliver/sync-pr`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(syncBusyRes.status).toBe(200);
+    const syncBusy = (await syncBusyRes.json()) as { cleanedWorktree: boolean; retainedWorktree?: boolean; retainReason?: string };
+    expect(syncBusy.cleanedWorktree).toBe(false);
+    expect(syncBusy.retainedWorktree).toBe(true);
+    expect(syncBusy.retainReason).toBe("task_busy");
+
+    // 3. POST /deliver/sync-pr (forceDiscardWorktree=true) MUST return 409 while child delegation is running!
+    const syncForceBusy = await fetch(`${server.url}/api/tasks/${task.id}/deliver/sync-pr`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ forceDiscardWorktree: true }),
+    });
+    expect(syncForceBusy.status).toBe(409);
+
+    // 4. Settle child -> POST /rewind succeeds cleanly!
+    releaseChild();
+    await executor.waitForTaskSettled(repo, task.id, 3_000);
+    const rewindOk = await fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ messageId: userMsgId, mode: "conversation_only" }),
+    });
+    expect(rewindOk.status).toBe(200);
+
+    // 5. Concurrent requestDelegation & queued-turn drain racing against POST /close are blocked with 409/conflict!
+    const taskDrain = await createTask(repo, { title: "Drain Race Task" });
+    await createTaskWorktree(repo, taskDrain.id);
+    const { enqueueTurn } = await import("../../src/core/engine.ts");
+    await executor.dispatchTaskTurn(repo, taskDrain.id, {
+      text: "active lead before close",
+      delegation: { kind: "research", objective: "check", files: ["shared.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const reqDelWhileLive = lastReqDel!;
+    await enqueueTurn(repo, taskDrain.id, { text: "queued turn must not drain during close", mode: "auto" });
+
+    // Start close with a deterministic barrier inside withTaskDrainLock:
+    // drain lock synchronously blocks requestDelegation, POST /turns, and queued-turn drain!
+    const drainEntered = Promise.withResolvers<void>();
+    holdLeadOnCancel = true;
+    onLeadCancel = () => drainEntered.resolve();
+    const closePromise = fetch(`${server.url}/api/tasks/${taskDrain.id}/close`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ discardWorktree: false }),
+    });
+    await drainEntered.promise;
+    onLeadCancel = undefined;
+    await expect(reqDelWhileLive({ kind: "research" })).rejects.toThrow();
+    const racingTurn = await fetch(`${server.url}/api/tasks/${taskDrain.id}/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "must fail 409 during drain" }),
+    });
+    expect(racingTurn.status).toBe(409);
+    // Now allow the cancelled lead run to settle -> close completes cleanly.
+    holdLeadOnCancel = false;
+    endLead();
+    const closeRes = await closePromise;
+    expect(closeRes.status).toBe(200);
+    const closedState = readTaskState(repo, taskDrain.id);
+    expect(closedState.status).toBe("closed");
+    // Queued turn must NOT have been dispatched during drain.
+    expect(closedState.messages.some((m) => m.text === "queued turn must not drain during close")).toBeFalse();
+
+    // 6. Rejected delegated turn (oversize >32 KiB, symlink, main_dir) leaves ZERO orphaned user messages & ZERO leaked checkpoint refs!
+    const taskReject = await createTask(repo, { title: "Reject Clean Rollback Task" });
+    const wtReject = await createTaskWorktree(repo, taskReject.id);
+    fs.writeFileSync(path.join(wtReject.path!, "huge.txt"), "x".repeat(33 * 1024), "utf8");
+    fs.symlinkSync("/etc/hosts", path.join(wtReject.path!, "sym.txt"));
+
+    await expect(
+      executor.dispatchTaskTurn(repo, taskReject.id, {
+        text: "oversize should rollback",
+        delegation: { kind: "research", objective: "check", files: ["huge.txt"] },
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+    await expect(
+      executor.dispatchTaskTurn(repo, taskReject.id, {
+        text: "symlink should rollback",
+        delegation: { kind: "research", objective: "check", files: ["sym.txt"] },
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+    expect(readTaskState(repo, taskReject.id).messages.filter((m) => m.role === "user")).toHaveLength(0);
+    const leakedCpRefs = execFileSync(
+      "git",
+      ["-C", repo, "for-each-ref", "--format=%(refname)", `refs/mangosteen/checkpoints/${taskReject.id}/`],
+      { encoding: "utf8" },
+    ).trim();
+    expect(leakedCpRefs).toBe("");
+
+    // main_dir task (worktree disabled) rejects upfront with zero orphaned messages/refs!
+    const mainDirRepo = makeTempGitRepo();
+    await initProject(mainDirRepo, { checks: { commands: [] }, worktree: { enabled: false } });
+    const taskMainDir = await createTask(mainDirRepo, { title: "Main Dir Reject" });
+    await expect(
+      executor.dispatchTaskTurn(mainDirRepo, taskMainDir.id, {
+        text: "main_dir should reject",
+        delegation: { kind: "research", objective: "check", files: ["shared.ts"] },
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+    expect(readTaskState(mainDirRepo, taskMainDir.id).messages).toHaveLength(0);
+  }, 20000);
 });

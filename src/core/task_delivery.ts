@@ -1007,6 +1007,10 @@ export async function syncTaskPrStatus(
     forceDiscardWorktree?: boolean;
     /** True when the task currently has an active run/pipeline; blocks destructive cleanup. */
     isTaskBusy?: boolean;
+    /** Live re-check invoked inside cleanup lock (ignoring the cleanup lock itself). */
+    checkTaskBusy?: () => boolean;
+    /** Optional per-task exclusive lock held across merged-PR worktree inspection and cleanup. */
+    withCleanupLock?: <T>(fn: () => Promise<T>) => Promise<T>;
   } = {},
 ): Promise<{
   pr: TaskPrLink;
@@ -1051,13 +1055,23 @@ export async function syncTaskPrStatus(
     const latestState = readTaskState(base, taskId);
     const hasWorktree = Boolean(latestState.worktree.path || latestState.worktree.branch);
     const forceDiscard = opts.forceDiscardWorktree === true;
+    const isBusyNow = () =>
+      Boolean(
+        opts.isTaskBusy ||
+        opts.checkTaskBusy?.() ||
+        readTaskState(base, taskId).messages.some((m) => m.delegation?.status === "running"),
+      );
+    const runWithCleanupLock = async <T>(fn: () => Promise<T>): Promise<T> =>
+      opts.withCleanupLock ? opts.withCleanupLock(fn) : fn();
 
     if (hasWorktree && forceDiscard) {
-      if (opts.isTaskBusy) {
-        throw new MangosteenError("revision_conflict", "当前任务正在运行，无法强制清理 Worktree");
-      }
-      const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
-      cleanedWorktree = cleanup.cleaned;
+      await runWithCleanupLock(async () => {
+        if (isBusyNow()) {
+          throw new MangosteenError("revision_conflict", "当前任务正在运行，无法强制清理 Worktree");
+        }
+        const cleanup = await cleanupTaskWorktree(base, taskId, { force: true, deleteBranch: true });
+        cleanedWorktree = cleanup.cleaned;
+      });
     } else if (hasWorktree) {
       const deliveredSha = latestState.delivery?.commitHash ?? updatedPr.headRefOid ?? null;
 
@@ -1067,7 +1081,7 @@ export async function syncTaskPrStatus(
         cleaned: boolean;
         retainReason?: PrWorktreeRetainReason;
       }> => {
-        if (opts.isTaskBusy) {
+        if (isBusyNow()) {
           return { cleaned: false, retainReason: "task_busy" };
         }
         let insp: Awaited<ReturnType<typeof inspectTaskWorktree>>;
@@ -1146,23 +1160,31 @@ export async function syncTaskPrStatus(
 
       const wtPath = latestState.worktree.path;
       let outcome: { cleaned: boolean; retainReason?: PrWorktreeRetainReason };
-      if (wtPath && fs.existsSync(wtPath)) {
-        try {
-          outcome = await withCodeRootLock(
-            wtPath,
-            "write",
-            { kind: "delivery:sync-pr-cleanup", taskId },
-            (lease) => evaluateAndCleanSafely(lease.id),
-          );
-        } catch (err) {
-          if (err instanceof MangosteenError && err.code === "revision_conflict") {
-            outcome = { cleaned: false, retainReason: "worktree_locked" };
-          } else {
-            throw err;
+      try {
+        outcome = await runWithCleanupLock(async () => {
+          if (wtPath && fs.existsSync(wtPath)) {
+            try {
+              return await withCodeRootLock(
+                wtPath,
+                "write",
+                { kind: "delivery:sync-pr-cleanup", taskId },
+                (lease) => evaluateAndCleanSafely(lease.id),
+              );
+            } catch (err) {
+              if (err instanceof MangosteenError && err.code === "revision_conflict") {
+                return { cleaned: false, retainReason: "worktree_locked" as const };
+              }
+              throw err;
+            }
           }
+          return evaluateAndCleanSafely();
+        });
+      } catch (err) {
+        if (err instanceof MangosteenError && (err.code === "already_running" || err.code === "conflict")) {
+          outcome = { cleaned: false, retainReason: "task_busy" };
+        } else {
+          throw err;
         }
-      } else {
-        outcome = await evaluateAndCleanSafely();
       }
 
       cleanedWorktree = outcome.cleaned;

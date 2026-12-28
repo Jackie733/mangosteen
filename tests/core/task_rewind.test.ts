@@ -1131,4 +1131,64 @@ describe("Task Checkpoints & Rewind Engine", () => {
     expect(afterRewind.messages.some((m) => m.id === "msg-del-rev")).toBeTrue();
     expect(afterRewind.latestReview).toBeNull();
   });
+
+  test("M6: rewindTaskToMessage rejects while an on-disk running delegation exists and succeeds once settled", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const created = await createTask(repoRoot, { title: "Rewind Running Delegation Guard" });
+    await createTaskWorktree(repoRoot, created.id);
+    const cp1 = await captureTaskMessageCheckpoint(repoRoot, created.id, "msg-r1");
+    const u1 = (
+      await appendTaskMessage(repoRoot, created.id, {
+        id: "msg-r1",
+        role: "user",
+        text: "Turn 1",
+        checkpoint: cp1,
+      })
+    ).message;
+    const { mutateTask } = await import("../../src/core/task_store.ts");
+    const { settleDelegation } = await import("../../src/core/task_delegation.ts");
+    const treeHash = cp1.codeTreeHash ?? "a".repeat(64);
+    const commitHash = cp1.gitCommit ?? "0".repeat(40);
+    await mutateTask(repoRoot, created.id, undefined, (cur, now) => ({
+      state: {
+        ...cur,
+        messages: [
+          ...cur.messages,
+          {
+            id: "msg-del-active",
+            runId: "run-del-active",
+            role: "system",
+            at: now,
+            text: "running",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              kind: "research",
+              status: "running",
+              delegatedByRunId: "run-p1",
+              sourceMessageId: u1.id,
+              dispatchSeq: 1,
+              commit: commitHash,
+              tree: treeHash,
+              baseline: commitHash,
+              tip: commitHash,
+              files: ["README.md"],
+              objective: "inspect",
+            },
+          },
+        ],
+      },
+    }));
+
+    // Blocked while delegation is running.
+    await expect(
+      rewindTaskToMessage(repoRoot, created.id, { messageId: u1.id, mode: "conversation_only" }),
+    ).rejects.toThrow("只读委派");
+
+    // Settle delegation -> rewind succeeds cleanly!
+    await settleDelegation(repoRoot, created.id, "run-del-active", { status: "cancelled", summary: "cancelled" });
+    const res = await rewindTaskToMessage(repoRoot, created.id, { messageId: u1.id, mode: "conversation_only" });
+    expect(res.removedMessages).toBe(2);
+  });
 });

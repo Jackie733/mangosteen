@@ -2030,4 +2030,86 @@ describe("M5 one-level delegation", () => {
     endLead();
     await waitForIdle(executor, root, id);
   }, 20000);
+
+  test("M6 T09: settleDelegation persistence failure retains live guard, post-settle restart consumes once, and legacy task.json loads cleanly", async () => {
+    const f = await fixture();
+    const researchGrant = { ...grant, kind: "research" as const };
+    // 1. Crash after settleDelegation (succeeded), before next turn -> restart preserves summary and next normal turn consumes it once.
+    await f.send("work before restart", researchGrant);
+    await f.turns[0]!.requestDelegation!({ kind: "research" });
+    f.finish({ summary: "survived-restart-summary" });
+    await waitUntil(() => f.children()[0]?.delegation?.status === "succeeded");
+    f.end();
+    await waitForIdle(f.executor, f.root, f.id);
+
+    // New HubExecutor instance simulates Hub restart after child settled and before next turn.
+    const promptsAfterRestart: string[] = [];
+    const restartDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      attach: (_, options) => {
+        promptsAfterRestart.push(options.prompt);
+        options.onReplyText("post-restart reply");
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done: Promise.resolve({ exitCode: 0 }),
+          cancel() {},
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+    const executor2 = new HubExecutor({
+      initialHarnesses: [makeHarness("agy", [{ id: "lead" }]), makeHarness("codex", [{ id: "reader" }])],
+      driverRegistry: new RunDriverRegistry([restartDriver]),
+    });
+    await executor2.recoverOrphanedRuns([f.root]);
+    await executor2.dispatchTaskTurn(f.root, f.id, {
+      text: "turn 1 after restart",
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    await waitForIdle(executor2, f.root, f.id);
+    await executor2.dispatchTaskTurn(f.root, f.id, {
+      text: "turn 2 after restart",
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    await waitForIdle(executor2, f.root, f.id);
+    expect(promptsAfterRestart[0]).toContain("survived-restart-summary");
+    expect(promptsAfterRestart[1]).not.toContain("survived-restart-summary");
+
+    // 2. settleDelegation persistence failure (read-only task dir): retries once, does NOT silently drop from live!
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const f2 = await fixture();
+      const { taskDir } = await import("../../src/core/task_store.ts");
+      await f2.send("persist fail test", researchGrant);
+      const child = await f2.turns[0]!.requestDelegation!({ kind: "research" });
+      await waitUntil(() => f2.children()[0]?.delegation?.status === "running");
+      const dir = taskDir(f2.root, f2.id);
+      fs.chmodSync(dir, 0o500);
+      try {
+        f2.finish({ summary: "cannot-write-this" });
+        await Bun.sleep(150);
+        // Must remain busy (retained in live) so new delegations / cleanup fail closed instead of leaking stuck running on disk.
+        expect(f2.executor.isTaskBusy(f2.root, f2.id)).toBeTrue();
+        expect(f2.children().find((m) => m.runId === child.runId)?.delegation?.status).toBe("running");
+      } finally {
+        fs.chmodSync(dir, 0o755);
+      }
+      f2.end();
+    }
+
+    // 3. Legacy M4/pre-M5 task.json without any delegation fields loads cleanly and validates.
+    const { validateTaskState } = await import("../../src/core/validate.ts");
+    const legacy = readTaskState(f.root, f.id);
+    const stripped = {
+      ...legacy,
+      messages: legacy.messages
+        .filter((m) => !m.delegation)
+        .map(({ delegation: _d, ...rest }) => rest),
+    };
+    expect(() => validateTaskState(stripped)).not.toThrow();
+  }, 20000);
 });

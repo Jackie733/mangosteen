@@ -886,4 +886,141 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(executor.getPipelinePhase(repoRoot, task.id)).toBeNull();
     expect(executor.isTaskBusy(repoRoot, task.id)).toBe(false);
   });
+
+  test("Issue #68 rollback drill: revoke new delegation grants, drain in-flight child, preserve history/dirty edits/snapshots, and run serial /review", async () => {
+    const repoRoot = makeTempGitRepo();
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const task = await createTask(repoRoot, { title: "Rollback Drill" });
+    const wt = await createTaskWorktree(repoRoot, task.id);
+
+    let delegationAvailable = true;
+    let endLead!: () => void;
+    let finishChild!: (val: unknown) => void;
+    let requestDelegation: ((req: unknown) => Promise<{ runId: string }>) | undefined;
+    const seenActions: string[] = [];
+
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: ({ action }) => {
+        seenActions.push(action);
+        return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
+      },
+      capabilities: () => ({
+        steerMode: "none",
+        tokenStreaming: true,
+        nativeResume: false,
+        controlledDelegation: true,
+        osSandbox: "native",
+      }),
+      attach: (_child, options) => {
+        if (options.requestDelegation) requestDelegation = options.requestDelegation;
+        const isReview = options.permissionPolicy === "active_review";
+        const done = isReview
+          ? Promise.resolve({ exitCode: 0 }).then((r) => {
+              options.onReplyText(
+                '```mangosteen-review\n{"verdict":"pass","summary":"Serial review ok","findings":[],"verifiedChecks":[]}\n```',
+              );
+              return r;
+            })
+          : new Promise<{ exitCode: number }>((resolve) => {
+              endLead = () => {
+                options.onReplyText("lead edited app.ts");
+                resolve({ exitCode: 0 });
+              };
+            });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+          done,
+          cancel: () => endLead?.(),
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        {
+          ...mockCodexHarness(),
+          id: "agy",
+          label: "AGY",
+          billingMode: "subscription",
+          defaultModel: "lead",
+          models: [{ id: "lead", label: "lead", tier: "balanced", source: "detected" }],
+        },
+        {
+          ...mockCodexHarness(),
+          billingMode: "subscription",
+          defaultModel: "reader",
+          models: [{ id: "reader", label: "reader", tier: "balanced", source: "detected" }],
+        },
+      ],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+      delegationBackend: {
+        verifiedTargets: [{ harness: "codex", model: "reader" }],
+        verifyAvailability: () => delegationAvailable,
+        runTextOnly: (_req, signal) =>
+          new Promise((resolve) => {
+            finishChild = resolve;
+            signal.addEventListener("abort", () => resolve({ summary: "aborted during rollback" }));
+          }),
+      },
+    });
+
+    // 1. Start a delegated turn and launch an in-flight child delegation while making dirty edits in the worktree.
+    await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "initial delegated work",
+      delegation: { kind: "review", objective: "check app.ts", files: ["app.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child = await requestDelegation!({ kind: "review" });
+    fs.writeFileSync(path.join(wt.path!, "app.ts"), "export const x = 42; // dirty edit\n", "utf8");
+    endLead();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // 2. Rollback switch: stop accepting new delegations immediately via verifyAvailability -> false.
+    delegationAvailable = false;
+    await expect(
+      executor.dispatchTaskTurn(repoRoot, task.id, {
+        text: "blocked after rollback",
+        delegation: { kind: "review", objective: "blocked", files: ["app.ts"] },
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+
+    // 3. Drain in-flight child delegation cleanly and measure wait time.
+    const drainStart = Date.now();
+    expect(await executor.cancelTaskRun(repoRoot, task.id, child.runId)).toBeTrue();
+    expect(await executor.waitForTaskSettled(repoRoot, task.id, 3_000)).toBeTrue();
+    const drainMs = Date.now() - drainStart;
+    expect(drainMs).toBeLessThan(3_000);
+    void finishChild;
+
+    // 4. Verify history, dirty edits, pinned checkpoint refs preserved and zero false pass reports!
+    const afterDrain = getTask(repoRoot, task.id).state;
+    expect(afterDrain.messages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(afterDrain.messages.find((m) => m.runId === child.runId)?.delegation?.status).toBe("cancelled");
+    expect(afterDrain.latestReview).toBeNull();
+    expect(fs.readFileSync(path.join(wt.path!, "app.ts"), "utf8")).toContain("export const x = 42;");
+    const cpRefs = execFileSync(
+      "git",
+      ["-C", repoRoot, "for-each-ref", "--format=%(refname)", `refs/mangosteen/checkpoints/${task.id}/`],
+      { encoding: "utf8" },
+    ).trim();
+    expect(cpRefs.length).toBeGreaterThan(0);
+
+    // 5. Serial /review works immediately after rollback without re-explaining context!
+    const revRes = await executor.dispatchTaskTurn(repoRoot, task.id, {
+      text: "/review",
+      runnerOverride: { harness: "codex", model: "reader" },
+    });
+    expect(revRes.kind).toBe("dispatched");
+    await waitForIdle(executor, repoRoot);
+    expect(seenActions).toContain("review");
+    const afterSerialReview = getTask(repoRoot, task.id).state;
+    expect(afterSerialReview.latestReview?.verdict).toBe("pass");
+    expect(afterSerialReview.latestReview?.evidence?.coverage).toBe("full");
+  }, 20000);
 });
