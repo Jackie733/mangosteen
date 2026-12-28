@@ -42,6 +42,7 @@ import {
   collectModelOptions,
   cycleReasoningEffort,
   getModelEffortCapability,
+  pickDefaultOracleTarget,
   resolveNextEffortForModelSwitch,
   resolveRememberedModelTarget,
 } from "../../lib/models.ts";
@@ -53,7 +54,7 @@ import {
   resolveNodeHarnesses,
   resolveNodeModelVisibility,
 } from "../../lib/nodeScope.ts";
-import { hasCoreSlashCommand, togglePlanCommandPrefix } from "../../lib/composerCommands.ts";
+import { hasCoreSlashCommand, parseAskCommand, togglePlanCommandPrefix } from "../../lib/composerCommands.ts";
 import {
   applyAuthoritativeTaskDetail,
   invalidateProjectTasks,
@@ -99,6 +100,8 @@ import {
   ComposerInput,
 } from "../ui/composer.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
+import { ModelPickerMenu } from "../ui/ModelPickerMenu.tsx";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { BranchWorkspacePicker } from "./BranchWorkspacePicker.tsx";
@@ -143,6 +146,7 @@ export interface SlashEntry {
 
 const CORE_SLASH_COMMANDS: SlashEntry[] = [
   { kind: "command", id: "plan", label: "/plan", description: "讨论或完善方案", insertText: "/plan " },
+  { kind: "command", id: "ask", label: "/ask", description: "跨模型只读会诊", insertText: "/ask " },
   { kind: "command", id: "review", label: "/review", description: "审查当前 Diff", insertText: "/review" },
   { kind: "command", id: "check", label: "/check", description: "运行项目 Checks", insertText: "/check" },
   { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
@@ -150,6 +154,7 @@ const CORE_SLASH_COMMANDS: SlashEntry[] = [
 
 const GENERAL_SLASH_COMMANDS: SlashEntry[] = [
   { kind: "command", id: "plan", label: "/plan", description: "讨论或完善方案", insertText: "/plan " },
+  { kind: "command", id: "ask", label: "/ask", description: "跨模型只读会诊", insertText: "/ask " },
   { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
 ];
 
@@ -216,6 +221,7 @@ export function Composer({
   taskMessages = [],
   taskClosed,
   activeRun,
+  activeOracleRun = null,
   taskBusy = false,
   queuedTurns,
   pendingElicitations,
@@ -227,6 +233,7 @@ export function Composer({
   taskMessages?: TaskMessage[];
   taskClosed: boolean;
   activeRun: LiveRunInfo | null;
+  activeOracleRun?: LiveRunInfo | null;
   taskBusy?: boolean;
   queuedTurns: QueuedTurn[];
   pendingElicitations: PendingElicitationItem[];
@@ -252,6 +259,8 @@ export function Composer({
 
   const rememberedTarget = useLastModelStore((s) => s.targetsByProject[projectKey] ?? null);
   const rememberModel = useLastModelStore((s) => s.rememberModel);
+  const rememberedOracleTarget = useLastModelStore((s) => s.oracleTargetsByProject[projectKey] ?? null);
+  const rememberOracleModel = useLastModelStore((s) => s.rememberOracleModel);
   const effortByModelKey = useLastModelStore((s) => s.effortByModelKey);
   const rememberModelEffort = useLastModelStore((s) => s.rememberModelEffort);
   const rememberedBranch = useLastBranchStore((s) => s.selectionsByProject[projectKey] ?? null);
@@ -321,6 +330,7 @@ export function Composer({
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
+  const [oraclePopoverOpen, setOraclePopoverOpen] = useState(false);
   const [dismissedAsyncMsgIds, setDismissedAsyncMsgIds] = useState<ReadonlySet<string>>(new Set());
   const slashMenuViewportRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuViewportRef = useRef<HTMLDivElement | null>(null);
@@ -444,6 +454,23 @@ export function Composer({
     activeTargetCooldownUntil && activeTargetCooldownUntil > Date.now()
       ? `${Math.max(1, Math.ceil((activeTargetCooldownUntil - Date.now()) / 60_000))}m`
       : null;
+  const askCmd = useMemo(() => parseAskCommand(draft.text), [draft.text]);
+  const isOracleRunning = Boolean(activeOracleRun && activeOracleRun.status === "running");
+  const oracleTarget = useMemo(
+    () =>
+      pickDefaultOracleTarget({
+        harnesses,
+        leadTarget: activeTarget,
+        rememberedOracle: rememberedOracleTarget,
+        modelVisibility,
+        cooldownUntilByOptionKey,
+      }),
+    [harnesses, activeTarget, rememberedOracleTarget, modelVisibility, cooldownUntilByOptionKey],
+  );
+  const oracleOptions = useMemo(
+    () => collectModelOptions(harnesses, modelVisibility, `${oracleTarget.harness}::${oracleTarget.model}`),
+    [harnesses, modelVisibility, oracleTarget.harness, oracleTarget.model],
+  );
   const effortCap = getModelEffortCapability(harnesses, activeTarget.harness, activeTarget.model);
   const currentEffort =
     effortCap.mode === "configurable" &&
@@ -538,6 +565,68 @@ export function Composer({
     }
     const { text: assembledText, pasteBlockHints } = assembleTextWithPasteBlocks(userText, pasteBlocks);
     const text = serializePlanQuotes(assembledText, planQuotes);
+    const parsedAsk = parseAskCommand(text);
+    if (parsedAsk.isAsk) {
+      if (!taskId) {
+        showToast("请先创建或打开任务后再使用 /ask 跨模型会诊", "warning");
+        return;
+      }
+      if (!parsedAsk.question) {
+        showToast("请输入会诊问题，例如：/ask 这个设计有没有并发竞态？", "warning");
+        return;
+      }
+      if (isOracleRunning) {
+        showToast("当前任务已有进行中的会诊，请等待完成或先停止", "warning");
+        return;
+      }
+      const stagedAttachments = [...draft.attachments];
+      const sentMentions = [...draft.mentions];
+      const clearSnapshot: ClearAfterSendSnapshot = {
+        text: draft.text,
+        attachmentIds: stagedAttachments.map((a) => a.id),
+        mentions: sentMentions,
+        planQuoteIds: planQuotes.map((q) => q.id),
+        pasteBlockIds: pasteBlocks.map((b) => b.id),
+        skillName: draft.skillName,
+      };
+      const rollbackSnapshot: DraftRollbackSnapshot = {
+        text: draft.text,
+        attachments: stagedAttachments,
+        mentions: sentMentions,
+        planQuotes,
+        pasteBlocks,
+        skillName: draft.skillName,
+      };
+      if (!beginSubmit(draftKey)) return;
+      setSlashQuery(null);
+      setMentionQuery(null);
+      setOraclePopoverOpen(false);
+      clearAfterSend(draftKey, clearSnapshot);
+      try {
+        const res = await api.consultTask(
+          taskId,
+          {
+            question: parsedAsk.question,
+            target: oracleTarget,
+            mentions: sentMentions,
+            stagedAttachmentIds: stagedAttachments.map((a) => a.id),
+          },
+          projectId,
+        );
+        applyAuthoritativeTaskDetail(projectId, res.detail, {
+          preserveWorkspaceDerivedStats: true,
+          upsertTaskList: true,
+        });
+        void queryClient.invalidateQueries({ queryKey: qk.task(projectId, taskId) });
+      } catch (err) {
+        restoreAfterSendFailure(draftKey, rollbackSnapshot);
+        showToast(err instanceof Error ? err.message : "发起跨模型会诊失败", "error");
+      } finally {
+        endSubmit(draftKey);
+      }
+      return;
+    }
+
     const slashMatch = /^\/(plan|review|check|compact)(?:\s|$)/i.exec(text.trim());
     const slashCommand = slashMatch ? (slashMatch[1]!.toLowerCase() as "plan" | "review" | "check" | "compact") : undefined;
     const sentAt = Date.now();
@@ -1293,6 +1382,59 @@ export function Composer({
                 )
               )}
 
+              {/* Inline Oracle Model Chip when drafting /ask (independent from Composer lead model) */}
+              {askCmd.isAsk && taskId && (
+                <Popover open={oraclePopoverOpen} onOpenChange={setOraclePopoverOpen}>
+                  <PopoverTrigger
+                    render={
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="outline"
+                        data-testid="composer-oracle-model-btn"
+                        title={`会诊模型：${oracleTarget.harness}/${oracleTarget.model}（独立于主程模型，仅本次与后续 /ask 会诊使用）`}
+                        className="max-w-[min(240px,50vw)] gap-1 border-brand/40 bg-brand-soft/40 text-foreground hover:bg-brand-soft/70"
+                      >
+                        <Sparkles aria-hidden="true" className="size-3 shrink-0 text-brand" />
+                        <span className="shrink-0 text-muted-foreground">会诊</span>
+                        <span className="min-w-0 truncate font-mono">
+                          {oracleTarget.harness}/{oracleTarget.model}
+                        </span>
+                        <ChevronDown aria-hidden="true" className="size-3 shrink-0 opacity-70" />
+                      </Button>
+                    }
+                  />
+                  <PopoverPopup
+                    align="start"
+                    side="top"
+                    sideOffset={6}
+                    data-testid="composer-oracle-model-popover"
+                    className="w-[min(360px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
+                    viewportClassName="p-0"
+                  >
+                    <ModelPickerMenu
+                      options={oracleOptions}
+                      selectedKey={`${oracleTarget.harness}::${oracleTarget.model}`}
+                      testIdPrefix="composer-oracle-model"
+                      filtered={hasVisibilityFilter}
+                      activeCountByOptionKey={activeCountByOptionKey}
+                      cooldownUntilByOptionKey={cooldownUntilByOptionKey}
+                      onManageModels={() => {
+                        setOraclePopoverOpen(false);
+                        setGlobalSettingsOpen(true, "cli");
+                      }}
+                      onSelect={(option) => {
+                        rememberOracleModel(projectKey, {
+                          harness: option.harnessId as HarnessId,
+                          model: option.modelId,
+                        });
+                        setOraclePopoverOpen(false);
+                      }}
+                    />
+                  </PopoverPopup>
+                </Popover>
+              )}
+
               {/* New-task Branch & Workspace Mode Picker (hidden for general workspace & non-Git directories) */}
               {!taskId && !isGeneral && isGitProject && (
                 <BranchWorkspacePicker
@@ -1398,7 +1540,7 @@ export function Composer({
                   <span>恢复附件…</span>
                 </span>
               )}
-              {isBusy && (draft.text.trim() || (draft.pasteBlocks?.length ?? 0) > 0) ? (
+              {isBusy && !askCmd.isAsk && (draft.text.trim() || (draft.pasteBlocks?.length ?? 0) > 0) ? (
                 <>
                   {canSteer && (
                     <Button
@@ -1432,7 +1574,7 @@ export function Composer({
                     <span>排队</span>
                   </Button>
                 </>
-              ) : isBusy ? (
+              ) : isBusy && !askCmd.isAsk ? (
                 <Button
                   type="button"
                   size="icon-sm"

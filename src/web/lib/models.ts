@@ -437,3 +437,49 @@ export function splitFavoriteRunnerModelOptions(
     groups: groupRunnerModelOptions(rest),
   };
 }
+
+/**
+ * Picks a heterogeneous default Oracle model for `/ask` consultations:
+ * 1. Explicit remembered oracle model (if installed & visible)
+ * 2. Installed, visible, non-cooling model from a DIFFERENT harness than the lead model
+ * 3. Installed, visible, non-cooling DIFFERENT model on the same harness
+ * 4. Fallback to lead model / first available model
+ */
+export function pickDefaultOracleTarget(input: {
+  harnesses: HarnessInfo[];
+  leadTarget: ModelTarget;
+  rememberedOracle?: ModelTarget | null;
+  modelVisibility?: HubModelVisibilityConfig | null;
+  cooldownUntilByOptionKey?: Record<string, number>;
+}): ModelTarget {
+  const remembered = resolveRememberedModelTarget(
+    input.harnesses,
+    input.rememberedOracle,
+    input.modelVisibility,
+  );
+  if (remembered) return remembered;
+
+  const options = collectModelOptions(input.harnesses, input.modelVisibility);
+  const now = Date.now();
+  const isCooling = (opt: RunnerModelOption) =>
+    (input.cooldownUntilByOptionKey?.[opt.key] ?? 0) > now;
+
+  const nonCooling = options.filter((o) => !isCooling(o));
+  const pool = nonCooling.length > 0 ? nonCooling : options;
+
+  const diffHarness = pool.find((o) => o.harnessId !== input.leadTarget.harness);
+  if (diffHarness) {
+    return { harness: diffHarness.harnessId as ModelTarget["harness"], model: diffHarness.modelId };
+  }
+  const diffModel = pool.find(
+    (o) => o.harnessId !== input.leadTarget.harness || o.modelId !== input.leadTarget.model,
+  );
+  if (diffModel) {
+    return { harness: diffModel.harnessId as ModelTarget["harness"], model: diffModel.modelId };
+  }
+  const first = pool[0];
+  if (first) {
+    return { harness: first.harnessId as ModelTarget["harness"], model: first.modelId };
+  }
+  return input.leadTarget;
+}

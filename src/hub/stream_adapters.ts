@@ -84,7 +84,23 @@ export function summarizeToolInput(inp: unknown): string {
               ? rec.url
               : typeof rec.Url === "string"
                 ? rec.Url
-                : "";
+                : typeof rec.prompt === "string"
+                  ? rec.prompt
+                  : typeof rec.Prompt === "string"
+                    ? rec.Prompt
+                    : typeof rec.description === "string"
+                      ? rec.description
+                      : typeof rec.Description === "string"
+                        ? rec.Description
+                        : typeof rec.objective === "string"
+                          ? rec.objective
+                          : typeof rec.Objective === "string"
+                            ? rec.Objective
+                            : typeof rec.task === "string"
+                              ? rec.task
+                              : typeof rec.Task === "string"
+                                ? rec.Task
+                                : "";
   return clipToolSummary(otherRaw, false);
 }
 
@@ -163,7 +179,7 @@ export function classifyToolName(toolName: string, input?: unknown): RunToolCate
     if (/image[_-]?gen|generate_image|image-generator/.test(typeName)) return "media";
   }
   if (/image[_-]?gen|generate_image|image-generator/.test(lower)) return "media";
-  if (/subagent|invoke_subagent|delegate|spawn_agent|task(?:_tool)?$/.test(lower)) return "subagent";
+  if (/(?:collab_agent|collab_tool|wait_agent|send_input|close_agent|subagent|invoke_subagent|delegate|spawn_agent|agent_task|task(?:_tool)?$)/.test(lower)) return "subagent";
   if (/web_search|search_web|fetch|read_url|webfetch|browser/.test(lower)) return "web";
   if (/write|edit|replace|patch|file_change|create_file|delete_file|notebookedit|notebook_edit|sed_file/.test(lower)) return "write";
   if (/grep|glob|search|find|list_dir|ls$/.test(lower)) return "search";

@@ -422,7 +422,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
             nextRunEndedAt[removed.id] = Math.max(nextRunEndedAt[removed.id] ?? 0, snapshotAt);
             // Bridge runs absent from activeRuns into settledRunsByTask rather than erasing
             // their visible delta/trace before run.ended and persisted detail arrive.
-            if (removed.taskId && removed.action !== "summarize") {
+            if (removed.taskId && removed.action !== "summarize" && removed.action !== "ask") {
               const key = pipelinePhaseKey(removed.projectId ?? null, removed.taskId);
               const prevDelta = state.deltasByRun[removed.id];
               const prevSnaps = nextSettled[key] ?? [];
@@ -649,7 +649,7 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         } else {
           const sourceRun = prevRun ?? bridgedSnap?.run;
           const sourceDelta = prevDelta ?? bridgedSnap?.delta;
-          if (sourceRun && sourceRun.action !== "summarize") {
+          if (sourceRun && sourceRun.action !== "summarize" && sourceRun.action !== "ask") {
             const snapshot: SettledRunSnapshot = {
               run: { ...sourceRun, status: meta?.status ?? "succeeded", endedAt: at },
               ...(sourceDelta ? { delta: sourceDelta } : {}),

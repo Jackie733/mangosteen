@@ -36,8 +36,27 @@ export const TASK_DERIVED_STATUSES = [
 ] as const;
 export type TaskDerivedStatus = (typeof TASK_DERIVED_STATUSES)[number];
 
-export const SLASH_COMMANDS = ["plan", "review", "check", "compact"] as const;
+export const SLASH_COMMANDS = ["plan", "review", "check", "compact", "ask"] as const;
 export type SlashCommandKind = (typeof SLASH_COMMANDS)[number];
+
+export interface ConsultationRecommendation {
+  id: string;
+  title: string;
+  detail?: string;
+  files?: string[];
+}
+
+export interface TaskConsultationReport {
+  id: string;
+  oracleHarness: string;
+  oracleModel: string;
+  question: string;
+  summary: string;
+  markdown: string;
+  recommendations?: ConsultationRecommendation[];
+  consultedCodeTreeHash?: string | null;
+  consultedAt: number;
+}
 
 export type TaskMessageRole = "user" | "assistant" | "reviewer" | "system";
 
@@ -226,6 +245,7 @@ export interface TaskMessage {
   blocks?: TaskMessageBlock[];
   checkpoint?: TaskMessageCheckpoint;
   reviewReport?: ReviewReport;
+  consultation?: TaskConsultationReport;
   checksSnapshot?: TaskChecksSnapshot;
   /** Persisted structured follow-up questions emitted by non-blocking turns (e.g. Codex async `agentMessage.questions`). */
   questions?: ElicitationField[];

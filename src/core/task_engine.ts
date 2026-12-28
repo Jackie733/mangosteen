@@ -743,6 +743,7 @@ export async function appendTaskMessage(
       ...(input.blocks && input.blocks.length > 0 ? { blocks: input.blocks } : {}),
       ...(input.checkpoint ? { checkpoint: input.checkpoint } : {}),
       ...(input.reviewReport ? { reviewReport: input.reviewReport } : {}),
+      ...(input.consultation ? { consultation: input.consultation } : {}),
       ...(input.checksSnapshot ? { checksSnapshot: input.checksSnapshot } : {}),
       ...(normalizedQuestions.length > 0 ? { questions: normalizedQuestions } : {}),
     };

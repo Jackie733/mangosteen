@@ -52,6 +52,7 @@ export {
 export {
   validateAttachmentMeta,
   validateReviewReport,
+  validateConsultationReport,
   MAX_MESSAGE_BLOCKS,
   validateTaskChecksSnapshot,
   validateMessageBlocks,

@@ -15,6 +15,7 @@ import { readTaskPlanMarkdown, taskPlanPath } from "../core/task_store.ts";
 import {
   type AttachmentMeta,
   type ChangedFile,
+  type ConsultationRecommendation,
   type HandoffSectionMetric,
   type OutputLanguage,
   type ProjectChecksConfig,
@@ -25,6 +26,7 @@ import {
   type ReviewVerifiedCheck,
   type RunHandoffMode,
   type RunTraceEvent,
+  type TaskConsultationReport,
   type TaskFileMention,
   type TaskMessage,
   type TaskMessageBlock,
@@ -78,7 +80,7 @@ export function promptBudgetBytes(windowTokens?: number, request = ""): number {
 }
 
 const REQUIRED = new Set([
-  "role_prefix", "review_role", "delivery_role", "mode_switch", "mode_directive", "task_workspace",
+  "role_prefix", "review_role", "oracle_role", "delivery_role", "mode_switch", "mode_directive", "task_workspace",
   "user_message", "user_focus", "output_format", "delegated_results",
 ]);
 const RETENTION_RANK: Readonly<Record<string, number>> = {
@@ -290,19 +292,20 @@ function formatRecentHistoryWithMetrics(
   maxChars = 12_000,
   opts: { maxMessages?: number; recencyPriority?: boolean } = {},
 ): { text: string; truncated: boolean; rawBytes: number } {
+  const eligible = messages.filter((m) => !m.consultation && !m.delegation);
   let slice: TaskMessage[];
   let rotatedFallback = false;
   if (afterMessageId) {
-    const idx = messages.findIndex((m) => m.id === afterMessageId);
+    const idx = eligible.findIndex((m) => m.id === afterMessageId);
     // Safe fallback if afterMessageId rotated out of MAX_TASK_MESSAGES: only take the last 6 messages.
     if (idx !== -1) {
-      slice = messages.slice(idx + 1);
+      slice = eligible.slice(idx + 1);
     } else {
-      slice = messages.slice(-6);
+      slice = eligible.slice(-6);
       rotatedFallback = true;
     }
   } else {
-    slice = messages.slice(-(opts.maxMessages ?? 14));
+    slice = eligible.slice(-(opts.maxMessages ?? 14));
   }
   if (slice.length === 0) return { text: "", truncated: false, rawBytes: 0 };
   const budget = rotatedFallback ? Math.min(maxChars, 4_000) : maxChars;
@@ -1170,6 +1173,229 @@ export function parseReviewReportFromReply(input: {
     ...(input.reviewedCommit ? { reviewedCommit: input.reviewedCommit } : {}),
     ...(input.reviewerSessionId ? { reviewerSessionId: input.reviewerSessionId } : {}),
     reviewedAt: Date.now(),
+  };
+}
+
+export function buildOraclePromptWithMetrics(input: {
+  budgetBytes?: number;
+  projectRoot: string;
+  codeRoot: string;
+  task: TaskState;
+  question: string;
+  workspaceKind?: WorkspaceKind;
+  workspace?: WorkspaceSignalSummary;
+  changedFiles?: string[];
+  changedFileDetails?: ChangedFile[];
+  diffStats?: TaskDiffStats;
+  baselineHead?: string | null;
+  mentions?: TaskFileMention[];
+  attachments?: AttachmentMeta[];
+  outputLanguage?: OutputLanguage;
+}): BuiltPromptWithMetrics {
+  const isGeneral = input.workspaceKind === "general";
+  const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
+  const eligibleMessages = input.task.messages.filter((m) => !m.consultation && !m.delegation);
+  const originalRequest = eligibleMessages.find(isOriginalUserRequest);
+  const requirements = recentRequirements(eligibleMessages, input.task.compactedUpToMessageId);
+
+  const entries: BuiltPromptSectionEntry[] = [
+    makeSectionEntry(
+      "oracle_role",
+      "跨模型会诊角色指令",
+      0,
+      [
+        `You are an independent heterogeneous **Read-Only Technical Consultant (Oracle)** assisting on Mangosteen task \`${input.task.id}\` ("${input.task.title}").`,
+        isGeneral
+          ? `- Workspace: general conversation scratch directory (\`${input.codeRoot}\`, read-only: DO NOT modify files or run destructive commands).`
+          : `- Workspace: \`${input.codeRoot}\` (STRICTLY READ-ONLY: DO NOT edit, write, or create files, DO NOT run mutating git/package commands, and DO NOT leave background processes running).`,
+        ...(!isGeneral
+          ? [
+              `- You have full read-only exploration access to the live worktree: inspect files directly, search with \`rg\`, and inspect changes with \`git status --short\` / \`git diff ${input.baselineHead || "HEAD"} -- <path>\` as needed to ground your answer in concrete evidence.`,
+            ]
+          : []),
+        `- Answer the user's consultation question directly, concisely, and objectively with concrete file/symbol references where applicable. Avoid speculative over-engineering.`,
+        `- ${languageDirective(input.outputLanguage)}`,
+      ].join("\n"),
+    ),
+  ];
+
+  if (originalRequest) {
+    entries.push(makeSectionEntry("original_request", "原始需求", 1, formatOriginalRequest(originalRequest)));
+  }
+  if (requirements) {
+    entries.push(makeSectionEntry("recent_requests", "近期澄清与修改要求", 2, requirements));
+  }
+  if (planContent?.trim()) {
+    const planClipped = clipHeadTailUtf8(planContent.trim(), 3200, 1200);
+    entries.push(
+      makeSectionEntry("plan", "技术方案 (plan.md)", 3, `### Task Plan\n${planClipped.text}`, {
+        rawBytes: Buffer.byteLength(planContent.trim(), "utf8"),
+        truncated: planClipped.truncated,
+      }),
+    );
+  }
+  if (!isGeneral && input.workspace) {
+    const wsLines: string[] = [
+      `### Workspace State`,
+      `- Branch: \`${input.workspace.branch ?? "HEAD"}\`${input.workspace.baseBranch ? ` (base \`${input.workspace.baseBranch}\`)` : ""}`,
+      ...(input.baselineHead ? [`- Compare baseline: \`${input.baselineHead.slice(0, 12)}\` (inspect changes on demand via \`git diff ${input.baselineHead} -- <path>\`)`] : []),
+    ];
+    entries.push(makeSectionEntry("workspace_status", "工作区状态", 4, wsLines.join("\n")));
+  }
+  if (!isGeneral && (input.changedFileDetails?.length || input.changedFiles?.length)) {
+    entries.push(
+      formatChangedFilesSection(
+        input.changedFiles ?? [],
+        input.changedFileDetails,
+        input.diffStats ?? input.workspace?.diffStats,
+        5,
+      ),
+    );
+  }
+
+  const recentHist = formatRecentHistoryWithMetrics(eligibleMessages, undefined, 8_000, {
+    maxMessages: 10,
+    recencyPriority: true,
+  });
+  if (recentHist.text.trim()) {
+    entries.push(
+      makeSectionEntry("prior_context", "近期对话摘要", 6, `### Recent Task Context\n${recentHist.text}`, {
+        rawBytes: recentHist.rawBytes,
+        truncated: recentHist.truncated,
+      }),
+    );
+  }
+
+  const mentionsText = formatMentions(input.mentions);
+  if (mentionsText) {
+    entries.push(makeSectionEntry("mentions", "引用文件", 7, mentionsText));
+  }
+  const attachmentsText = formatAttachments(input.projectRoot, input.task.id, input.attachments);
+  if (attachmentsText) {
+    entries.push(makeSectionEntry("attachments", "附件", 7, attachmentsText));
+  }
+
+  entries.push(
+    makeSectionEntry(
+      "output_format",
+      "会诊输出格式",
+      8,
+      [
+        "### Output Format",
+        "Write your analysis and answer in clear Markdown.",
+        "If you have concrete, actionable recommendations that the user may adopt in one click for the lead model to implement, optionally append a fenced `mangosteen-consultation` JSON block at the end:",
+        "```mangosteen-consultation",
+        JSON.stringify(
+          {
+            summary: "One concise sentence summarizing the key answer/takeaway",
+            recommendations: [
+              {
+                id: "C-1",
+                title: "Short actionable recommendation",
+                detail: "Concrete rationale or minimal implementation step",
+                files: ["path/to/file.ts"],
+              },
+            ],
+          },
+          null,
+          2,
+        ),
+        "```",
+        "If no code action is needed (pure Q&A / explanation), plain Markdown without the JSON fence is completely fine.",
+      ].join("\n"),
+    ),
+  );
+
+  entries.push(
+    makeSectionEntry(
+      "user_message",
+      "会诊问题",
+      9,
+      `### Consultation Question\n${input.question.trim()}`,
+    ),
+  );
+
+  return finalizePromptSections(entries, input.budgetBytes);
+}
+
+export function parseConsultationFromReply(input: {
+  replyText: string;
+  oracleHarness: string;
+  oracleModel: string;
+  question: string;
+  consultedCodeTreeHash?: string | null;
+}): TaskConsultationReport {
+  const raw = input.replyText.trim();
+  const blockRe = /```mangosteen-consultation\s*\n([\s\S]*?)```/i;
+  const match = blockRe.exec(raw);
+
+  let summary = "";
+  let recommendations: ConsultationRecommendation[] | undefined;
+
+  if (match?.[1]) {
+    try {
+      const parsed = JSON.parse(match[1]) as Record<string, unknown>;
+      if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+        summary = sanitizeOutput(parsed.summary.trim(), 2000).text;
+      }
+      if (Array.isArray(parsed.recommendations)) {
+        const items = parsed.recommendations
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .slice(0, 32)
+          .map((item, idx) => {
+            const rawId =
+              typeof item.id === "string" ? sanitizeOutput(item.id.trim(), 32).text.trim() : "";
+            const title = sanitizeOutput(String(item.title ?? "").trim(), 360).text.trim();
+            if (!title) return null;
+            const detail =
+              typeof item.detail === "string" && item.detail.trim()
+                ? sanitizeOutput(item.detail.trim(), 3000).text
+                : undefined;
+            const files = Array.isArray(item.files)
+              ? item.files
+                  .filter((f): f is string => typeof f === "string")
+                  .map((f) => sanitizeOutput(f.trim(), 400).text.trim())
+                  .filter(Boolean)
+                  .slice(0, 16)
+              : [];
+            return {
+              id: rawId || `C-${idx + 1}`,
+              title,
+              ...(detail ? { detail } : {}),
+              ...(files.length > 0 ? { files } : {}),
+            };
+          })
+          .filter((item): item is ConsultationRecommendation => item !== null);
+        if (items.length > 0) {
+          recommendations = items;
+        }
+      }
+    } catch {
+      // Malformed optional fence degrades gracefully to pure Markdown.
+    }
+  }
+
+  const strippedMarkdown = raw.replace(blockRe, "").trim();
+  const markdown = sanitizeOutput(strippedMarkdown || summary || raw || "已完成跨模型会诊。", 240 * 1024).text;
+  if (!summary) {
+    const firstLine =
+      markdown
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^#+\s*/, "").trim())
+        .find((l) => l.length > 0) ?? "已完成跨模型会诊";
+    summary = sanitizeOutput(firstLine, 400).text;
+  }
+
+  return {
+    id: `ask-${randomBytes(4).toString("hex")}`,
+    oracleHarness: input.oracleHarness,
+    oracleModel: input.oracleModel,
+    question: sanitizeOutput(input.question.trim(), 32 * 1024).text,
+    summary,
+    markdown,
+    ...(recommendations && recommendations.length > 0 ? { recommendations } : {}),
+    ...(input.consultedCodeTreeHash !== undefined ? { consultedCodeTreeHash: input.consultedCodeTreeHash } : {}),
+    consultedAt: Date.now(),
   };
 }
 

@@ -92,6 +92,7 @@ import {
 import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent.tsx";
 import { HtmlSandboxPreview } from "./HtmlSandboxPreview.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
+import { ConsultationCard, StreamingConsultationCard } from "./ConsultationCard.tsx";
 import { ReviewCard } from "./ReviewCard.tsx";
 import { useWidgetActions } from "./WidgetActionContext.tsx";
 
@@ -1177,6 +1178,7 @@ export function MessageFeed({
   optimisticMessages = EMPTY_OPTIMISTIC_MESSAGES,
   runs = [],
   activeRun,
+  activeOracleRun = null,
   settledRuns = EMPTY_SETTLED_RUNS,
   pipelinePhase = null,
   backgroundBusy = false,
@@ -1184,6 +1186,8 @@ export function MessageFeed({
   delegationVersions,
   onAskFixFindings,
   onAskFixChecks,
+  onAdoptConsultation,
+  onFillConsultation,
   onUpdateFindingDisposition,
   onRequestRewind,
   onRetryAssistant,
@@ -1195,6 +1199,7 @@ export function MessageFeed({
   optimisticMessages?: OptimisticUserMessage[];
   runs?: AgentRunRecord[];
   activeRun: LiveRunInfo | null;
+  activeOracleRun?: LiveRunInfo | null;
   settledRuns?: SettledRunSnapshot[];
   pipelinePhase?: PipelinePhaseInfo | null;
   backgroundBusy?: boolean;
@@ -1202,6 +1207,8 @@ export function MessageFeed({
   delegationVersions?: TaskDetail["delegationVersions"];
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
   onAskFixChecks?: (failedResults: TaskCheckResult[]) => Promise<void> | void;
+  onAdoptConsultation?: (promptText: string) => Promise<void> | void;
+  onFillConsultation?: (promptText: string) => void;
   onUpdateFindingDisposition?: (input: {
     messageId: string;
     reviewId?: string;
@@ -1287,8 +1294,20 @@ export function MessageFeed({
   }, [messages]);
 
   const visibleActiveRun =
-    activeRun && activeRun.status === "running" && activeRun.action !== "summarize" && !persistedRunIds.has(activeRun.id)
+    activeRun &&
+    activeRun.status === "running" &&
+    activeRun.action !== "summarize" &&
+    activeRun.action !== "ask" &&
+    !persistedRunIds.has(activeRun.id)
       ? activeRun
+      : null;
+
+  const visibleActiveOracleRun =
+    activeOracleRun &&
+    activeOracleRun.status === "running" &&
+    activeOracleRun.action === "ask" &&
+    !persistedRunIds.has(activeOracleRun.id)
+      ? activeOracleRun
       : null;
 
   const visibleSettledRuns = useMemo(
@@ -1296,13 +1315,15 @@ export function MessageFeed({
       settledRuns.filter(
         (snap) =>
           snap.run.action !== "summarize" &&
+          snap.run.action !== "ask" &&
           !persistedRunIds.has(snap.run.id) &&
           snap.run.id !== visibleActiveRun?.id,
       ),
     [settledRuns, persistedRunIds, visibleActiveRun?.id],
   );
 
-  const hasVisibleLiveOrSettled = Boolean(visibleActiveRun) || visibleSettledRuns.length > 0;
+  const hasVisibleLiveOrSettled =
+    Boolean(visibleActiveRun) || Boolean(visibleActiveOracleRun) || visibleSettledRuns.length > 0;
 
   const lastAssistantMsgId = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1923,6 +1944,21 @@ export function MessageFeed({
             );
           }
 
+          if (msg.consultation) {
+            return (
+              <ConsultationCard
+                key={msg.id}
+                projectId={projectId}
+                taskId={taskId}
+                msg={msg}
+                report={msg.consultation}
+                taskClosed={taskClosed}
+                onAdoptConsultation={onAdoptConsultation}
+                onFillConsultation={onFillConsultation}
+              />
+            );
+          }
+
           if (msg.role === "system") {
             const snap = msg.checksSnapshot;
             const passedCount = snap ? snap.results.filter((r) => r.passed && !r.skipped).length : 0;
@@ -2037,6 +2073,15 @@ export function MessageFeed({
             />
           );
         })}
+
+        {visibleActiveOracleRun && taskId && (
+          <StreamingConsultationCard
+            key={`oracle-${visibleActiveOracleRun.id}`}
+            projectId={projectId}
+            taskId={taskId}
+            liveRun={visibleActiveOracleRun}
+          />
+        )}
 
         {!visibleActiveRun && (
           pipelinePhase ? (

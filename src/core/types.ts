@@ -148,6 +148,8 @@ export type {
   TaskTier,
   TaskDerivedStatus,
   SlashCommandKind,
+  ConsultationRecommendation,
+  TaskConsultationReport,
   TaskMessageRole,
   TaskFileMention,
   TaskPasteBlock,
