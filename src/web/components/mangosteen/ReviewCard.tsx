@@ -128,17 +128,17 @@ export function ReviewCard({
   const showVerdictBadge = !(partial && report.verdict === "pass");
   const toneClass =
     report.verdict === "block"
-      ? "before:bg-destructive"
+      ? "before:bg-[var(--status-danger-raw)]"
       : report.verdict === "concern" || partial
-        ? "before:bg-warning"
-        : "before:bg-success";
+        ? "before:bg-[var(--status-warning-raw)]"
+        : "before:bg-[var(--status-success-raw)]";
 
   const iconClass =
     report.verdict === "block"
-      ? "text-destructive-foreground"
+      ? "text-[var(--status-danger-text)]"
       : report.verdict === "concern" || partial
-        ? "text-warning-foreground"
-        : "text-success-foreground";
+        ? "text-[var(--status-warning-text)]"
+        : "text-[var(--status-success-text)]";
 
   const rawMarkdown = report.markdown?.trim() ?? "";
   const markdownIncludesSummary = Boolean(cleanedSummary && rawMarkdown && rawMarkdown.includes(cleanedSummary));
@@ -154,12 +154,12 @@ export function ReviewCard({
       data-testid={`msg-reviewer-${msg.id}`}
       data-scroll-item-key={`msg:${msg.id}`}
       className={cn(
-        "group/msg relative flex flex-col overflow-hidden rounded-xl border border-border bg-surface before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px]",
+        "group/msg relative flex flex-col overflow-hidden rounded-xl border border-border/75 bg-[var(--surface-sunken)] before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px]",
         toneClass,
       )}
     >
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           {!partial && report.verdict === "pass" ? (
             <ShieldCheck aria-hidden="true" className={cn("size-4 shrink-0", iconClass)} />
@@ -208,7 +208,7 @@ export function ReviewCard({
       {/* Body */}
       {hasFindings ? (
         <>
-          <div className="flex flex-col gap-2 px-4 pb-3">
+          <div className="flex flex-col gap-2 px-4 py-3">
             {cleanedSummary && (
               <MarkdownContent
                 content={cleanedSummary}
@@ -257,7 +257,7 @@ export function ReviewCard({
                       </span>
                     </CollapsibleTrigger>
                     <CollapsiblePanel>
-                      <div className="mt-1.5 rounded-lg border border-border/80 bg-background/75 px-3.5 py-3">
+                      <div className="mt-1.5 rounded-lg bg-[var(--surface-paper)] px-3.5 py-3 shadow-[var(--elev-0)]">
                         <MarkdownContent
                           content={report.markdown}
                           className="text-xs! leading-relaxed! gap-2!"
@@ -280,7 +280,7 @@ export function ReviewCard({
           />
         </>
       ) : (
-        <div className="flex flex-col gap-2 px-4 pb-3.5">
+        <div className="flex flex-col gap-2 px-4 py-3.5">
           {msg.stepsSummary && (
             <div className="[&>[data-slot=collapsible]]:mb-0">
               <ExecutionSteps
@@ -319,7 +319,7 @@ export function ReviewCard({
       {showVerificationFooter && (
         <div
           data-testid={`review-verification-note-${msg.id}`}
-          className="flex items-start gap-2 border-t border-border/80 bg-background/45 px-4 py-2.5 text-xs text-muted-foreground"
+          className="flex items-start gap-2 border-t border-border/55 bg-[var(--surface-paper)]/45 px-4 py-2.5 text-xs text-muted-foreground"
         >
           <CheckCircle2 aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 opacity-70" />
           <MarkdownContent

@@ -6,6 +6,7 @@ import {
   FileCode2,
   ListPlus,
   Quote,
+  ShieldAlert,
   Sparkles,
   Trash2,
   X,
@@ -34,10 +35,16 @@ import {
   ElicitationCard,
   FOCUS_ELICITATION_EVENT,
   pruneElicitationCardDrafts,
+  type ApprovalRiskTone,
   type FocusElicitationDetail,
 } from "./ElicitationCard.tsx";
 
 export { ElicitationCard };
+
+/** Minimum duration (ms) to keep the queued-turn status indicator visible to prevent abrupt blink on fast drains. */
+export const QUEUED_MIN_VISIBLE_MS = 2500;
+
+export type ComposerDockMorphMode = "none" | "morphed" | "steer_bypass";
 
 function PasteBlockCard({
   block,
@@ -195,6 +202,12 @@ export function ComposerDock({
   onClearSkill,
   onRemovePlanQuote,
   onRemovePasteBlock,
+  morphMode = "none",
+  activeElicitationId: controlledActiveElicitationId,
+  onActiveElicitationIdChange,
+  onSwitchToSteer,
+  onReturnToApproval,
+  approvalRisk = "info",
 }: {
   projectId: string | null;
   taskId: string | null;
@@ -214,13 +227,95 @@ export function ComposerDock({
   onClearSkill: () => void;
   onRemovePlanQuote?: (id: string) => void;
   onRemovePasteBlock?: (id: string) => void;
+  morphMode?: ComposerDockMorphMode;
+  activeElicitationId?: string | null;
+  onActiveElicitationIdChange?: (id: string | null) => void;
+  onSwitchToSteer?: () => void;
+  onReturnToApproval?: () => void;
+  approvalRisk?: ApprovalRiskTone;
 }) {
   const showToast = useUiStore((s) => s.showToast);
   const allStreamElicitations = useStreamStore((s) => s.pendingElicitations);
   const [expandedQuoteIds, setExpandedQuoteIds] = useState<ReadonlySet<string>>(new Set());
   const [expandedPasteIds, setExpandedPasteIds] = useState<ReadonlySet<string>>(new Set());
-  const [activeElicitationId, setActiveElicitationId] = useState<string | null>(null);
+  const [internalActiveElicitationId, setInternalActiveElicitationId] = useState<string | null>(null);
   const pendingFocusCardIdRef = useRef<string | null>(null);
+
+  const isControlledElicitation = controlledActiveElicitationId !== undefined;
+  const activeElicitationId = isControlledElicitation
+    ? controlledActiveElicitationId
+    : internalActiveElicitationId;
+  const setActiveElicitationId = (next: string | null) => {
+    if (isControlledElicitation) {
+      onActiveElicitationIdChange?.(next);
+    } else {
+      setInternalActiveElicitationId(next);
+    }
+  };
+
+  // Anti-flicker floor (QUEUED_MIN_VISIBLE_MS) for queued-turn status indicator when a queued turn drains rapidly.
+  const queuedShownAtRef = useRef<number | null>(null);
+  const lastQueuedTextRef = useRef<string>("");
+  const manualQueuedRemoveRef = useRef(false);
+  const queuedHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [heldQueuedText, setHeldQueuedText] = useState<string | null>(null);
+
+  useEffect(() => {
+    queuedShownAtRef.current = null;
+    lastQueuedTextRef.current = "";
+    manualQueuedRemoveRef.current = false;
+    setHeldQueuedText(null);
+    if (queuedHoldTimerRef.current) {
+      clearTimeout(queuedHoldTimerRef.current);
+      queuedHoldTimerRef.current = null;
+    }
+  }, [taskId]);
+
+  useEffect(() => {
+    if (queuedTurns.length > 0) {
+      if (queuedShownAtRef.current === null) {
+        queuedShownAtRef.current = Date.now();
+      }
+      lastQueuedTextRef.current = queuedTurns[queuedTurns.length - 1]!.text;
+      manualQueuedRemoveRef.current = false;
+      if (queuedHoldTimerRef.current) {
+        clearTimeout(queuedHoldTimerRef.current);
+        queuedHoldTimerRef.current = null;
+      }
+      setHeldQueuedText(null);
+      return;
+    }
+
+    if (queuedShownAtRef.current === null) return;
+    if (manualQueuedRemoveRef.current) {
+      queuedShownAtRef.current = null;
+      manualQueuedRemoveRef.current = false;
+      setHeldQueuedText(null);
+      return;
+    }
+
+    const elapsed = Date.now() - queuedShownAtRef.current;
+    const remaining = QUEUED_MIN_VISIBLE_MS - elapsed;
+    if (remaining <= 0) {
+      queuedShownAtRef.current = null;
+      setHeldQueuedText(null);
+      return;
+    }
+
+    setHeldQueuedText(lastQueuedTextRef.current || "排队消息已发出");
+    if (queuedHoldTimerRef.current) clearTimeout(queuedHoldTimerRef.current);
+    queuedHoldTimerRef.current = setTimeout(() => {
+      queuedHoldTimerRef.current = null;
+      queuedShownAtRef.current = null;
+      setHeldQueuedText(null);
+    }, remaining);
+  }, [queuedTurns]);
+
+  useEffect(() => {
+    return () => {
+      if (queuedHoldTimerRef.current) clearTimeout(queuedHoldTimerRef.current);
+    };
+  }, []);
 
   const resolvedElicitationIdx = (() => {
     if (pendingElicitations.length === 0) return 0;
@@ -285,6 +380,7 @@ export function ComposerDock({
     Boolean(activeElicitation) ||
     Boolean(asyncQuestions && onSubmitAsyncQuestions) ||
     queuedTurns.length > 0 ||
+    Boolean(heldQueuedText) ||
     attachments.length > 0 ||
     mentions.length > 0 ||
     Boolean(skillName) ||
@@ -295,27 +391,35 @@ export function ComposerDock({
 
   const handleSteerQueued = async (qId: string) => {
     if (!taskId) return;
+    manualQueuedRemoveRef.current = true;
     try {
       await api.promoteQueuedTurnToSteer(taskId, qId, projectId);
       invalidateProjectTasks(projectId, taskId);
     } catch (err) {
+      manualQueuedRemoveRef.current = false;
       showToast(err instanceof Error ? err.message : "立即插话失败", "error");
     }
   };
 
   const handleRemoveQueued = async (qId: string) => {
     if (!taskId) return;
+    manualQueuedRemoveRef.current = true;
     try {
       await api.removeQueuedTurn(taskId, qId, projectId);
       invalidateProjectTasks(projectId, taskId);
     } catch (err) {
+      manualQueuedRemoveRef.current = false;
       showToast(err instanceof Error ? err.message : "取消排队失败", "error");
     }
   };
 
   const hasQuestionCard = Boolean(activeElicitation || (asyncQuestions && onSubmitAsyncQuestions));
+  const showEmbeddedCard = hasQuestionCard && morphMode !== "steer_bypass";
+  const showReturnToApprovalBadge = hasQuestionCard && morphMode === "steer_bypass";
+  const pendingApprovalCount = pendingElicitations.length > 0 ? pendingElicitations.length : 1;
   const hasSecondaryItems =
     queuedTurns.length > 0 ||
+    Boolean(heldQueuedText) ||
     attachments.length > 0 ||
     mentions.length > 0 ||
     Boolean(skillName) ||
@@ -324,9 +428,9 @@ export function ComposerDock({
 
   const secondaryItems = hasSecondaryItems ? (
     <>
-      {queuedTurns.length > 0 && (
+      {queuedTurns.length > 0 ? (
         <div
-          className="divide-y divide-border overflow-hidden rounded-lg bg-muted"
+          className="divide-y divide-border overflow-hidden rounded-lg bg-[var(--surface-sunken)]"
           data-testid="queued-turns-bar"
           aria-label="待发队列"
         >
@@ -338,7 +442,10 @@ export function ComposerDock({
                 data-testid={isOptimistic ? "queued-turn-optimistic" : undefined}
                 className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
               >
-                <ListPlus aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-info-text)]">
+                  <ListPlus aria-hidden="true" className="size-3" />
+                  <span>已排队</span>
+                </span>
                 <span className="min-w-0 flex-1 truncate text-foreground">{q.text}</span>
                 {!isOptimistic && (
                   <div className="flex shrink-0 items-center gap-1">
@@ -370,7 +477,19 @@ export function ComposerDock({
             );
           })}
         </div>
-      )}
+      ) : heldQueuedText ? (
+        <div
+          data-testid="queued-turns-hold-notice"
+          aria-live="polite"
+          className="flex items-center gap-2 rounded-lg bg-[var(--surface-sunken)] px-3 py-1.5 text-xs text-muted-foreground"
+        >
+          <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--status-info-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--status-info-text)]">
+            <ListPlus aria-hidden="true" className="size-3" />
+            <span>已排队</span>
+          </span>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">{heldQueuedText}</span>
+        </div>
+      ) : null}
 
       {planQuotes.length > 0 && (
         <div className="flex flex-col gap-2" data-testid="plan-quotes">
@@ -464,14 +583,49 @@ export function ComposerDock({
   return (
     <ComposerHeader
       data-testid="composer-dock"
-      className={hasQuestionCard ? "gap-0 p-0" : "gap-2"}
+      className={cn(
+        showEmbeddedCard ? "gap-0 p-0" : "gap-2",
+        morphMode === "morphed" && "border-b-0",
+      )}
     >
-      {activeElicitation ? (
+      {showReturnToApprovalBadge && (
+        <div
+          data-testid="composer-morph-return-banner"
+          className={cn(
+            "flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs",
+            approvalRisk === "danger"
+              ? "bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]"
+              : "bg-[var(--status-info-soft)] text-[var(--status-info-text)]",
+          )}
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <ShieldAlert aria-hidden="true" className="size-3.5 shrink-0" />
+            <span className="truncate font-medium">
+              {approvalRisk === "danger" ? "高风险待确认" : "待确认"}
+              {pendingApprovalCount > 1 ? ` (${pendingApprovalCount} 项)` : ""} · 审批草稿已保留
+            </span>
+          </div>
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            data-testid="composer-morph-return-btn"
+            onClick={onReturnToApproval}
+            className="h-6 shrink-0 bg-[var(--surface-paper)] px-2 text-[11px] font-medium text-foreground hover:bg-accent"
+          >
+            返回审批
+          </Button>
+        </div>
+      )}
+
+      {showEmbeddedCard && activeElicitation ? (
         <ElicitationCard
           key={activeElicitation.elicitationId}
           item={activeElicitation}
           projectId={projectId}
-          variant="embedded"
+          variant={morphMode === "morphed" ? "morphed" : "embedded"}
+          riskTone={approvalRisk}
+          onSwitchToSteer={morphMode === "morphed" ? onSwitchToSteer : undefined}
           pager={
             pendingElicitations.length > 1
               ? {
@@ -489,18 +643,19 @@ export function ComposerDock({
               : undefined
           }
         />
-      ) : asyncQuestions && onSubmitAsyncQuestions ? (
+      ) : showEmbeddedCard && asyncQuestions && onSubmitAsyncQuestions ? (
         <AsyncQuestionsCard
           key={asyncQuestions.messageId}
           messageId={asyncQuestions.messageId}
           fields={asyncQuestions.fields}
-          variant="embedded"
+          variant={morphMode === "morphed" ? "morphed" : "embedded"}
+          onSwitchToSteer={morphMode === "morphed" ? onSwitchToSteer : undefined}
           onSubmitAnswer={onSubmitAsyncQuestions}
           onDismiss={() => onDismissAsyncQuestions?.()}
         />
       ) : null}
 
-      {hasQuestionCard && secondaryItems ? (
+      {showEmbeddedCard && secondaryItems ? (
         <div className="flex flex-col gap-2 border-t border-border/70 px-3 py-2">
           {secondaryItems}
         </div>

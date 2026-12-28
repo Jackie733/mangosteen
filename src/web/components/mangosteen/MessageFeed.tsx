@@ -93,8 +93,87 @@ import { extractEmbeddedAttachmentIds, MarkdownContent } from "./MarkdownContent
 import { HtmlSandboxPreview } from "./HtmlSandboxPreview.tsx";
 import { MarkdownMediaProvider } from "./MarkdownMediaContext.tsx";
 import { ConsultationCard, StreamingConsultationCard } from "./ConsultationCard.tsx";
+import {
+  COMPOSER_LAYOUT_SYNC_EVENT,
+  type ComposerLayoutSyncDetail,
+} from "./composer/ComposerHintLine.tsx";
 import { ReviewCard } from "./ReviewCard.tsx";
 import { useWidgetActions } from "./WidgetActionContext.tsx";
+
+export const LEADING_STREAM_BUFFER_MS = 260;
+
+export function isStructuredLeadingText(text: string): boolean {
+  const trimmed = text.trimStart();
+  if (!trimmed) return false;
+  if (trimmed.includes("\n\n")) return true;
+  if (/^(#{1,6}\s|```|[-*+]\s|\d+\.\s|>\s|\|)/.test(trimmed)) return true;
+  if (/\n(#{1,6}\s|```|[-*+]\s|\d+\.\s|>\s|\|)/.test(trimmed)) return true;
+  return false;
+}
+
+export function shouldHoldLeadingStreamText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (trimmed.length >= 40) return false;
+  if (isStructuredLeadingText(trimmed)) return false;
+  return true;
+}
+
+function useLeadingStreamTextBuffer(text: string, streaming: boolean): string {
+  const [released, setReleased] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const reducedMotion =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const shouldBuffer = streaming && !reducedMotion && !released && shouldHoldLeadingStreamText(text);
+
+  useEffect(() => {
+    if (!streaming) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setReleased(false);
+      return;
+    }
+
+    if (!text.trim()) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setReleased(false);
+      return;
+    }
+
+    if (reducedMotion || !shouldHoldLeadingStreamText(text)) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setReleased(true);
+      return;
+    }
+
+    if (!released && timerRef.current === null) {
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        setReleased(true);
+      }, LEADING_STREAM_BUFFER_MS);
+    }
+  }, [text, streaming, reducedMotion, released]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  return shouldBuffer ? "" : text;
+}
 
 function ScratchHtmlPreviewCard({
   projectId,
@@ -536,6 +615,8 @@ function AssistantMessageItem({
     usePersistedBlocks,
   ]);
 
+  const displayedContentText = useLeadingStreamTextBuffer(contentText, streaming && !msg);
+
   const turnLiveStepLabel = useMemo(() => {
     if (!streaming || timelineNodes.length === 0) return null;
     return deriveLiveStepLabel(timelineNodes, flattenTimelineSteps(timelineNodes), hasTrailingLiveText);
@@ -844,10 +925,10 @@ function AssistantMessageItem({
             </div>
           )}
 
-          {contentText ? (
+          {displayedContentText ? (
             <MarkdownContent
               reading
-              content={contentText}
+              content={displayedContentText}
               streaming={streaming}
               scopeKey={markdownScopeKey}
             />
@@ -1351,7 +1432,10 @@ export function MessageFeed({
     activeAnchor: null,
   });
 
+  const scrollModeRef = useRef<"bottom" | "turn-top" | "reading">("bottom");
+
   const handleScrollStateChange = useCallback((state: ScrollIntentState) => {
+    scrollModeRef.current = state.mode;
     const key = scrollKeyRef.current;
     if (!key) return;
     const now = Date.now();
@@ -1399,9 +1483,26 @@ export function MessageFeed({
   const [scrollToBottomSignal, setScrollToBottomSignal] = useState(0);
 
   const handleScrollToBottomClick = useCallback(() => {
+    scrollModeRef.current = "bottom";
     setScrollToBottomSignal((n) => n + 1);
     scrollToBottom();
   }, [scrollToBottom]);
+
+  // Keep bottom-anchored conversation pinned across Composer height changes (e.g. desktop Approval Morph).
+  useEffect(() => {
+    const onComposerLayoutSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<ComposerLayoutSyncDetail | undefined>).detail;
+      if (!detail || scrollModeRef.current !== "bottom") return;
+      const el = viewportRef.current;
+      if (!el) return;
+      const bottom = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (bottom - el.scrollTop > 1) {
+        el.scrollTo({ top: bottom, behavior: "instant" });
+      }
+    };
+    window.addEventListener(COMPOSER_LAYOUT_SYNC_EVENT, onComposerLayoutSync);
+    return () => window.removeEventListener(COMPOSER_LAYOUT_SYNC_EVENT, onComposerLayoutSync);
+  }, [viewportRef]);
 
   const turnRailItems = useMemo(
     () => buildTurnRailItems(messages, runs, activeRun),
@@ -1470,6 +1571,7 @@ export function MessageFeed({
         };
         const targetEl = optimisticElementsRef.current.get(latestOpt.tempId);
         if (targetEl) {
+          scrollModeRef.current = "turn-top";
           restoreTurnTop(targetEl);
           return;
         }
@@ -1477,6 +1579,7 @@ export function MessageFeed({
 
       const saved = getChatScrollSnapshot(scrollKey);
       if (!saved || saved.mode === "bottom") {
+        scrollModeRef.current = "bottom";
         restoreBottom();
         return;
       }
@@ -1490,6 +1593,7 @@ export function MessageFeed({
               : optimisticElementsRef.current.get(resolved.tempId);
           if (targetEl) {
             tracker.activeAnchor = resolved;
+            scrollModeRef.current = "turn-top";
             restoreTurnTop(targetEl);
             if (saved.anchor.kind === "optimistic" && resolved.kind === "persisted") {
               setChatScrollSnapshot(scrollKey, {
@@ -1501,6 +1605,7 @@ export function MessageFeed({
             return;
           }
         }
+        scrollModeRef.current = "bottom";
         restoreBottom();
         setChatScrollSnapshot(scrollKey, { mode: "bottom", updatedAt: Date.now() });
         return;
@@ -1531,6 +1636,7 @@ export function MessageFeed({
         }
       }
 
+      scrollModeRef.current = "reading";
       restoreReadingPosition(
         {
           anchorItemKey: saved.anchorItemKey,
@@ -1573,6 +1679,7 @@ export function MessageFeed({
           tracker.activeAnchor = persistedAnchor;
           const targetEl = turnElementsRef.current.get(matched.id);
           if (targetEl) {
+            scrollModeRef.current = "turn-top";
             restoreTurnTop(targetEl);
             setChatScrollSnapshot(scrollKey, {
               mode: "turn-top",
@@ -1705,7 +1812,7 @@ export function MessageFeed({
       >
         <div
           ref={contentRef}
-          className="mx-auto flex w-full max-w-3xl flex-col gap-6 px-4 py-6 sm:px-8"
+          className="mx-auto flex w-full max-w-[768px] flex-col gap-6 px-4 py-6 sm:px-6"
         >
         {feedItems.map((item) => {
           if (item.kind === "active" && taskId) {

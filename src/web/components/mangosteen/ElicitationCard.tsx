@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  CornerDownRight,
   ExternalLink,
   Eye,
   EyeOff,
@@ -214,7 +215,22 @@ export interface ElicitationPagerProps {
   onNext: () => void;
 }
 
-export type ElicitationCardVariant = "embedded" | "standalone";
+export type ElicitationCardVariant = "embedded" | "standalone" | "morphed";
+
+export type ApprovalRiskTone = "info" | "danger";
+
+const DESTRUCTIVE_APPROVAL_RE =
+  /删除|清理|强制|覆盖|销毁|重置|高风险|危险|\b(delete|remove|force|drop|reset|overwrite|destroy|purge|wipe)\b|rm\s+-rf|push\s+--force|--hard/i;
+
+export function detectApprovalRisk(
+  item: PendingElicitationItem | null | undefined,
+): ApprovalRiskTone {
+  if (!item) return "info";
+  if (item.fields.some((f) => f.secret)) return "danger";
+  const text = `${item.serverName ?? ""} ${item.message ?? ""}`;
+  if (DESTRUCTIVE_APPROVAL_RE.test(text)) return "danger";
+  return "info";
+}
 
 interface QuestionCardCoreProps {
   cardId: string;
@@ -223,6 +239,8 @@ interface QuestionCardCoreProps {
   source?: ElicitationSource;
   isAsync?: boolean;
   variant?: ElicitationCardVariant;
+  riskTone?: ApprovalRiskTone;
+  onSwitchToSteer?: () => void;
   message: string;
   url?: string;
   serverName?: string;
@@ -241,6 +259,8 @@ function QuestionCardCore({
   source,
   isAsync = false,
   variant = "standalone",
+  riskTone = "info",
+  onSwitchToSteer,
   message,
   url,
   serverName,
@@ -940,6 +960,8 @@ function QuestionCardCore({
     );
   };
 
+  const isMorphed = variant === "morphed";
+  const isDanger = riskTone === "danger";
   const trimmedMessage = message.trim();
   const eyebrowTag =
     mode === "url"
@@ -948,9 +970,18 @@ function QuestionCardCore({
         : "网页授权"
       : isAsync
         ? "待回复"
-        : serverName
-          ? `${serverName} · 需要确认`
-          : "需要确认";
+        : isDanger
+          ? serverName
+            ? `${serverName} · 高风险确认`
+            : "高风险确认"
+          : serverName
+            ? `${serverName} · 需要确认`
+            : "需要确认";
+  const eyebrowClass = isMorphed
+    ? isDanger
+      ? "inline-flex shrink-0 items-center rounded-md bg-[var(--status-danger-soft)] px-1.5 py-0.5 font-semibold text-[var(--status-danger-text)]"
+      : "inline-flex shrink-0 items-center rounded-md bg-[var(--status-info-soft)] px-1.5 py-0.5 font-semibold text-[var(--status-info-text)]"
+    : "shrink-0 font-semibold text-brand";
   const instructions =
     mode === "form" && !isEmptyConfirmation
       ? resolveElicitationInstructions({
@@ -1005,6 +1036,21 @@ function QuestionCardCore({
         </div>
       )}
 
+      {onSwitchToSteer && (
+        <Button
+          type="button"
+          size="xs"
+          variant="ghost"
+          data-testid="composer-morph-steer-toggle"
+          title="切回自由输入（发送 Steer / 排队消息，保留当前审批草稿）"
+          onClick={onSwitchToSteer}
+          className="h-6 gap-1 px-2 text-[11px] font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <CornerDownRight aria-hidden="true" className="size-3" />
+          <span>切回自由输入</span>
+        </Button>
+      )}
+
       <Button
         type="button"
         size="icon-xs"
@@ -1017,7 +1063,7 @@ function QuestionCardCore({
       >
         <ChevronDown
           aria-hidden="true"
-          className={cn("size-3.5 transition-transform duration-150", !collapsed && "rotate-180")}
+          className={cn("size-3.5 transition-transform duration-150 motion-reduce:transition-none", !collapsed && "rotate-180")}
         />
       </Button>
     </div>
@@ -1028,7 +1074,7 @@ function QuestionCardCore({
       {/* Editorial Eyebrow Row */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-[11.5px] text-muted-foreground">
-          <span className="shrink-0 font-semibold text-brand">{eyebrowTag}</span>
+          <span className={eyebrowClass}>{eyebrowTag}</span>
           {isMultiQuestion && (
             <>
               <span aria-hidden="true" className="text-muted-foreground/50">
@@ -1217,17 +1263,20 @@ function QuestionCardCore({
       data-testid={`elicitation-card-${cardId}`}
       data-elicitation-mode={mode}
       data-elicitation-async={isAsync ? "true" : undefined}
+      data-elicitation-risk={isDanger ? "danger" : "info"}
       className={cn(
-        "min-w-0 overflow-hidden bg-background text-xs outline-none",
-        variant === "embedded"
-          ? "rounded-t-[11px] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-          : "rounded-lg border border-border/75 focus-visible:ring-2 focus-visible:ring-ring",
+        "min-w-0 overflow-hidden text-xs outline-none",
+        variant === "morphed"
+          ? "rounded-2xl bg-[var(--surface-raised)] focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+          : variant === "embedded"
+            ? "rounded-t-[11px] bg-background focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+            : "rounded-lg border border-border/75 bg-background focus-visible:ring-2 focus-visible:ring-ring",
       )}
     >
       {collapsed ? (
         <div className="flex items-center justify-between gap-2 px-4 py-2.5">
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span className="shrink-0 text-xs font-semibold text-brand">{eyebrowTag}</span>
+            <span className={cn("text-xs", eyebrowClass)}>{eyebrowTag}</span>
             <span aria-hidden="true" className="text-muted-foreground/50">
               ·
             </span>
@@ -1242,7 +1291,14 @@ function QuestionCardCore({
           {/* Top 2px Editorial Progress Hairline */}
           <div aria-hidden="true" className="h-[2px] w-full overflow-hidden bg-border/50">
             <div
-              className="h-full bg-brand transition-[width] duration-200 ease-out"
+              className={cn(
+                "h-full transition-[width] duration-200 ease-out motion-reduce:transition-none",
+                isDanger
+                  ? "bg-[var(--status-danger-raw)]"
+                  : isMorphed
+                    ? "bg-[var(--status-info-raw)]"
+                    : "bg-brand",
+              )}
               style={{ width: `${progressPct}%` }}
             />
           </div>
@@ -1274,13 +1330,18 @@ export function ElicitationCard({
   projectId,
   pager,
   variant = "standalone",
+  riskTone,
+  onSwitchToSteer,
 }: {
   item: PendingElicitationItem;
   projectId: string | null;
   pager?: ElicitationPagerProps;
   variant?: ElicitationCardVariant;
+  riskTone?: ApprovalRiskTone;
+  onSwitchToSteer?: () => void;
 }) {
   const showToast = useUiStore((s) => s.showToast);
+  const resolvedRisk = riskTone ?? detectApprovalRisk(item);
 
   const submitPayload = async (payload: ElicitationResponsePayload) => {
     try {
@@ -1302,6 +1363,8 @@ export function ElicitationCard({
       mode={item.mode === "url" ? "url" : "form"}
       source={item.source}
       variant={variant}
+      riskTone={resolvedRisk}
+      onSwitchToSteer={onSwitchToSteer}
       message={item.message ?? ""}
       url={item.url}
       serverName={item.serverName}
@@ -1321,12 +1384,14 @@ export function AsyncQuestionsCard({
   messageId,
   fields,
   variant = "standalone",
+  onSwitchToSteer,
   onSubmitAnswer,
   onDismiss,
 }: {
   messageId: string;
   fields: readonly ElicitationField[];
   variant?: ElicitationCardVariant;
+  onSwitchToSteer?: () => void;
   onSubmitAnswer: (formattedPrompt: string) => Promise<void>;
   onDismiss: () => void;
 }) {
@@ -1338,6 +1403,8 @@ export function AsyncQuestionsCard({
       mode="form"
       isAsync
       variant={variant}
+      riskTone="info"
+      onSwitchToSteer={onSwitchToSteer}
       message=""
       fields={fields}
       primaryLabel="确认并发送"

@@ -117,8 +117,15 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { BranchWorkspacePicker } from "./BranchWorkspacePicker.tsx";
+import { ComposerHintLine, dispatchComposerLayoutSync } from "./composer/ComposerHintLine.tsx";
 import { ComposerDock } from "./ComposerDock.tsx";
 import { ComposerModelEffortPicker } from "./ComposerModelEffortPicker.tsx";
+import {
+  detectApprovalRisk,
+  dispatchFocusElicitationCard,
+  FOCUS_ELICITATION_EVENT,
+  type FocusElicitationDetail,
+} from "./ElicitationCard.tsx";
 
 function revealActiveMenuItem(viewport: HTMLElement | null, item: HTMLElement | null) {
   if (!viewport || !item) return;
@@ -349,6 +356,12 @@ export function Composer({
   const [projectQuery, setProjectQuery] = useState("");
   const [oracleQuery, setOracleQuery] = useState("");
   const [dismissedAsyncMsgIds, setDismissedAsyncMsgIds] = useState<ReadonlySet<string>>(new Set());
+  const [composerFocused, setComposerFocused] = useState(false);
+  const [steerBypass, setSteerBypass] = useState(false);
+  const [activeElicitationId, setActiveElicitationId] = useState<string | null>(null);
+  const pendingMorphFocusRef = useRef<FocusElicitationDetail | null>(null);
+  const composerCardWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastComposerHeightRef = useRef<number | null>(null);
   const slashMenuViewportRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuViewportRef = useRef<HTMLDivElement | null>(null);
 
@@ -384,6 +397,101 @@ export function Composer({
     }
     return { messageId: pendingMsg.id, fields: pendingMsg.questions };
   }, [taskId, taskClosed, isBusy, pendingElicitations.length, taskMessages, dismissedAsyncMsgIds]);
+
+  const hasPendingApproval = pendingElicitations.length > 0 || Boolean(activeAsyncQuestions);
+  const activeElicitation = useMemo(() => {
+    if (pendingElicitations.length === 0) return null;
+    if (activeElicitationId) {
+      const matched = pendingElicitations.find((item) => item.elicitationId === activeElicitationId);
+      if (matched) return matched;
+    }
+    return pendingElicitations[0]!;
+  }, [pendingElicitations, activeElicitationId]);
+  const approvalRisk = useMemo(() => detectApprovalRisk(activeElicitation), [activeElicitation]);
+  const isMorphed = !mobile && hasPendingApproval && !steerBypass;
+  const isSteerBypass = !mobile && hasPendingApproval && steerBypass;
+
+  useEffect(() => {
+    setSteerBypass(false);
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!hasPendingApproval && steerBypass) {
+      setSteerBypass(false);
+    }
+  }, [hasPendingApproval, steerBypass]);
+
+  useEffect(() => {
+    if (pendingElicitations.length === 0) {
+      if (activeElicitationId !== null) setActiveElicitationId(null);
+      return;
+    }
+    if (!activeElicitationId || !pendingElicitations.some((item) => item.elicitationId === activeElicitationId)) {
+      setActiveElicitationId(pendingElicitations[0]!.elicitationId);
+    }
+  }, [activeElicitationId, pendingElicitations]);
+
+  // Ensure mgs:focus-elicitation switches back from free-input bypass into the target approval card.
+  useEffect(() => {
+    if (mobile) return;
+    const onFocusReq = (ev: Event) => {
+      const detail = (ev as CustomEvent<FocusElicitationDetail | undefined>).detail;
+      if (!hasPendingApproval) return;
+      if (detail && pendingElicitations.length > 0) {
+        const matched = detail.targetId
+          ? pendingElicitations.find((item) => item.elicitationId === detail.targetId)
+          : detail.toolCallId
+            ? pendingElicitations.find((item) => item.toolCallId === detail.toolCallId)
+            : undefined;
+        if (matched && matched.elicitationId !== activeElicitationId) {
+          setActiveElicitationId(matched.elicitationId);
+        }
+      }
+      if (steerBypass) {
+        pendingMorphFocusRef.current = detail ?? {};
+        setSteerBypass(false);
+      }
+    };
+    window.addEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);
+    return () => window.removeEventListener(FOCUS_ELICITATION_EVENT, onFocusReq);
+  }, [mobile, hasPendingApproval, pendingElicitations, activeElicitationId, steerBypass]);
+
+  useEffect(() => {
+    if (!isMorphed || !pendingMorphFocusRef.current) return;
+    const pendingDetail = pendingMorphFocusRef.current;
+    pendingMorphFocusRef.current = null;
+    const frame = window.requestAnimationFrame(() => {
+      dispatchFocusElicitationCard(pendingDetail);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isMorphed]);
+
+  // Notify MessageFeed via rAF when Composer height changes (especially during in-place approval morph)
+  // so bottom-anchored feeds never let the morphed card cover the last assistant message.
+  useEffect(() => {
+    const el = composerCardWrapRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    let frameId: number | null = null;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextHeight = entry.contentRect.height;
+      const prevHeight = lastComposerHeightRef.current;
+      lastComposerHeightRef.current = nextHeight;
+      if (prevHeight === null || Math.abs(nextHeight - prevHeight) < 0.5) return;
+      const delta = nextHeight - prevHeight;
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+      frameId = window.requestAnimationFrame(() => {
+        frameId = null;
+        dispatchComposerLayoutSync({ height: nextHeight, delta, morphed: isMorphed });
+      });
+    });
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (frameId !== null) window.cancelAnimationFrame(frameId);
+    };
+  }, [isMorphed]);
   const canSteer = Boolean(
     activeRun && isRunning
     && activeRun.capabilities?.steerMode && activeRun.capabilities.steerMode !== "none"
@@ -1053,8 +1161,21 @@ export function Composer({
     mobile && !taskId && (Boolean(projectName) || (!isGeneral && isGitProject));
 
   return (
-    <div className={mobile ? "shrink-0 px-3 pb-2.5 pt-2" : "shrink-0 px-4 pb-4 pt-1 sm:px-8"}>
-      <div className="relative mx-auto w-full max-w-3xl">
+    <div className={mobile ? "shrink-0 px-3 pb-2.5 pt-2" : "shrink-0 pb-2 pt-1"}>
+      <div
+        ref={composerCardWrapRef}
+        onFocusCapture={() => setComposerFocused(true)}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setComposerFocused(false);
+          }
+        }}
+        className={
+          mobile
+            ? "relative mx-auto w-full max-w-3xl"
+            : "@container/composer relative mx-auto w-full max-w-[768px] px-4 sm:px-6"
+        }
+      >
         {/* Mobile Workspace & Branch Context Bar (New Task) */}
         {showMobileWorkspaceBar && (
           <div
@@ -1219,10 +1340,18 @@ export function Composer({
         {/* coss UI Composer Surface */}
         <UiComposer
           data-testid="mgs-composer"
+          data-approval-morph={isMorphed ? approvalRisk : undefined}
           className={
             mobile
               ? "max-h-[calc(var(--mobile-height,100dvh)*0.52)] overflow-y-auto overscroll-contain"
-              : undefined
+              : cn(
+                  "rounded-2xl bg-[var(--surface-raised)] shadow-[var(--elev-2)] dark:bg-[var(--surface-raised)] dark:shadow-[var(--elev-2)]",
+                  isMorphed
+                    ? approvalRisk === "danger"
+                      ? "cursor-default border-[var(--status-danger-raw)] shadow-[0_0_0_3px_var(--status-danger-soft),var(--elev-2)] focus-within:border-[var(--status-danger-raw)] focus-within:ring-0 dark:shadow-[0_0_0_3px_var(--status-danger-soft),var(--elev-2)]"
+                      : "cursor-default border-[var(--status-info-raw)] shadow-[0_0_0_3px_var(--status-info-soft),var(--elev-2)] focus-within:border-[var(--status-info-raw)] focus-within:ring-0 dark:shadow-[0_0_0_3px_var(--status-info-soft),var(--elev-2)]"
+                    : "border-border focus-within:border-brand focus-within:ring-2 focus-within:ring-[var(--brand-soft)]",
+                )
           }
           value={draft.text}
           onValueChange={onTextChange}
@@ -1230,7 +1359,7 @@ export function Composer({
           submitOnEnter={false}
           onSubmit={() => void submitMessage({ dispatch: isBusy ? "queue" : "send" })}
         >
-          {/* Layer 1: Dynamic Dock (empty when idle) */}
+          {/* Layer 1: Dynamic Dock (also hosts desktop In-Place Approval Morph) */}
           <ComposerDock
             projectId={projectId}
             taskId={taskId}
@@ -1257,8 +1386,22 @@ export function Composer({
             onClearSkill={() => patchDraft(draftKey, { skillName: null })}
             onRemovePlanQuote={(id) => removePlanQuote(draftKey, id)}
             onRemovePasteBlock={(id) => removePasteBlock(draftKey, id)}
+            morphMode={isMorphed ? "morphed" : isSteerBypass ? "steer_bypass" : "none"}
+            activeElicitationId={activeElicitationId}
+            onActiveElicitationIdChange={setActiveElicitationId}
+            approvalRisk={approvalRisk}
+            onSwitchToSteer={() => {
+              setSteerBypass(true);
+              window.requestAnimationFrame(() => focusInput());
+            }}
+            onReturnToApproval={() => {
+              setSteerBypass(false);
+            }}
           />
 
+          {/* Layer 2 & 3: Hidden in-place while Desktop Approval Morph is active */}
+          {!isMorphed && (
+          <>
           {/* Layer 2: coss ScrollArea Auto-growing Textarea */}
           <ComposerInput
             id="mgs-composer-input"
@@ -1958,7 +2101,18 @@ export function Composer({
             </ComposerActionGroup>
           </ComposerActions>
           )}
+          </>
+          )}
         </UiComposer>
+
+        {!mobile && !taskClosed && !nodeOffline && (
+          <ComposerHintLine
+            focused={composerFocused}
+            isMorphed={isMorphed}
+            isBusy={isBusy}
+            canSteer={canSteer}
+          />
+        )}
 
         {/* Mobile Project / Workspace Bottom Sheet */}
         {mobile && canSwitchProject && (

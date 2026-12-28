@@ -192,11 +192,14 @@ export function StreamingConsultationCard({
     <section
       data-testid="live-consultation-card"
       data-scroll-item-key={`oracle:${liveRun.id}`}
-      className="relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-surface before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-brand"
+      className="relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/75 bg-[var(--surface-sunken)] before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-brand"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <Spinner className="size-3.5 shrink-0 text-brand" />
+          <Badge size="sm" variant="brand" className="shrink-0 font-mono text-[11px]">
+            /ask
+          </Badge>
           <span className="shrink-0 text-sm font-semibold text-foreground">跨模型会诊</span>
           <span className="truncate font-mono text-xs text-muted-foreground">
             {liveRun.harness}/{liveRun.effectiveModel || liveRun.model}
@@ -221,11 +224,11 @@ export function StreamingConsultationCard({
         </div>
       </div>
 
-      <div className="flex min-w-0 flex-col gap-2.5 px-4 pb-3.5">
+      <div className="flex min-w-0 flex-col gap-2.5 px-4 py-3.5">
         {liveRun.consultationQuestion && (
           <div
             data-testid="live-consultation-question"
-            className="rounded-lg border border-border/70 bg-background/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+            className="rounded-lg bg-[var(--surface-paper)]/75 px-3 py-2 text-xs leading-relaxed text-muted-foreground shadow-[var(--elev-0)]"
           >
             <span className="font-medium text-foreground/85">问题：</span>
             <span className="break-words">{liveRun.consultationQuestion}</span>
@@ -336,13 +339,16 @@ export function ConsultationCard({
       data-testid={`msg-consultation-${msg.id}`}
       data-scroll-item-key={`msg:${msg.id}`}
       className={cn(
-        "group/msg relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-surface before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-brand",
+        "group/msg relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-border/75 bg-[var(--surface-sunken)] before:pointer-events-none before:absolute before:inset-y-0 before:start-0 before:w-[3px] before:bg-brand",
       )}
     >
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/50 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <Sparkles aria-hidden="true" className="size-4 shrink-0 text-brand" />
+          <Badge size="sm" variant="brand" className="shrink-0 font-mono text-[11px]">
+            /ask
+          </Badge>
           <span className="shrink-0 text-sm font-semibold text-foreground">跨模型会诊</span>
           <span
             data-testid={`consultation-model-${msg.id}`}
@@ -360,10 +366,10 @@ export function ConsultationCard({
       </div>
 
       {/* Body */}
-      <div className="flex min-w-0 flex-col gap-2.5 px-4 pb-3">
+      <div className="flex min-w-0 flex-col gap-2.5 px-4 py-3">
         <div
           data-testid={`consultation-question-${msg.id}`}
-          className="rounded-lg border border-border/70 bg-background/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+          className="rounded-lg bg-[var(--surface-paper)]/75 px-3 py-2 text-xs leading-relaxed text-muted-foreground shadow-[var(--elev-0)]"
         >
           <span className="font-medium text-foreground/85">问题：</span>
           <span className="break-words">{report.question}</span>
@@ -401,7 +407,7 @@ export function ConsultationCard({
       {hasRecommendations && (
         <div
           data-testid={`consultation-recs-${msg.id}`}
-          className="divide-y divide-border/70 border-t border-border/80 bg-background/30"
+          className="divide-y divide-border/55 border-t border-border/60 bg-[var(--surface-paper)]/55"
         >
           {recommendations.map((rec, idx) => (
             <RecommendationItem
@@ -418,7 +424,7 @@ export function ConsultationCard({
 
       {/* Action Bar */}
       {!taskClosed && (onAdoptConsultation || onFillConsultation) && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-background/45 px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 bg-[var(--surface-sunken)] px-4 py-2.5">
           <span className="text-xs text-muted-foreground">
             未采纳前不会注入主程上下文
           </span>
@@ -444,6 +450,7 @@ export function ConsultationCard({
                 loading={adopting}
                 disabled={adopting || (hasRecommendations && selectedRecommendations.length === 0)}
                 data-testid={`consultation-adopt-btn-${msg.id}`}
+                className="border-brand bg-brand text-brand-foreground hover:bg-brand/90"
                 onClick={() => void handleAdopt()}
               >
                 <Send aria-hidden="true" className="size-3" />
