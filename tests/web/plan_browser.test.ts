@@ -372,9 +372,13 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
       await page.mouse.up();
       await page.waitForSelector(quoteBtn, { visible: true, timeout: 5_000 });
 
-      // Pure icon button: no visible text label, accessible name only.
-      expect(await page.$eval(quoteBtn, (el: Element) => (el.textContent ?? "").trim())).toBe("");
-      expect(await page.$eval(quoteBtn, (el: Element) => el.getAttribute("aria-label"))).toBe("引用到 Composer");
+      // Calm morphing SelectionIsland exposes "引用到输入框" and "直接追问此段" actions.
+      await page.waitForSelector('[data-testid="selection-island"]', { visible: true, timeout: 5_000 });
+      expect(await page.$eval(quoteBtn, (el: Element) => (el.textContent ?? "").trim())).toContain("引用到输入框");
+      expect(await page.$eval(quoteBtn, (el: Element) => el.getAttribute("aria-label"))).toBe("引用到输入框");
+      expect(
+        await page.$eval('[data-testid="selection-island-ask-btn"]', (el: Element) => (el.textContent ?? "").trim()),
+      ).toContain("直接追问此段");
       await page.click(quoteBtn);
       await page.waitForFunction(
         (m: string) => (document.querySelector('[data-testid="plan-quotes"]')?.textContent ?? "").includes(m),
@@ -579,6 +583,69 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
       );
       // Keyboard-added quote contains the fully extended marker, not the first Shift+Arrow step.
       expect(await page.$$eval('[data-testid="plan-quote-card"]', (els) => els.length)).toBe(2);
+
+      // Verify SelectionIsland morph ("直接追问此段") and Assistant prose SelectionIsland in MessageFeed,
+      // plus Plan Fullscreen Overlay open + Esc close.
+      await page.evaluate((marker: string) => {
+        const preview = document.querySelector('[data-testid="plan-document-preview"]')!;
+        const walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          const idx = node.textContent!.indexOf(marker);
+          if (idx >= 0) {
+            const range = document.createRange();
+            range.setStart(node, idx);
+            range.setEnd(node, idx + marker.length);
+            const sel = window.getSelection()!;
+            sel.removeAllRanges();
+            sel.addRange(range);
+            return;
+          }
+        }
+        throw new Error("markerNew not found");
+      }, markerNew);
+      await page.waitForSelector('[data-testid="selection-island-ask-btn"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="selection-island-ask-btn"]');
+      await page.waitForSelector('[data-testid="selection-island-ask-input"]', { visible: true, timeout: 5_000 });
+      await page.type('[data-testid="selection-island-ask-input"]', "请补充边界说明");
+      await page.click('[data-testid="selection-island-ask-submit"]');
+      await page.waitForFunction(
+        () => (document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.value ?? "").includes("请补充边界说明"),
+        { timeout: 5_000 },
+      );
+
+      // Select Assistant prose in MessageFeed -> message SelectionIsland sends anchored quote into Composer.
+      await page.evaluate(() => {
+        const prose = document.querySelector('[data-assistant-prose="true"]')!;
+        const walker = document.createTreeWalker(prose, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          const idx = node.textContent!.indexOf("已按引用更新计划");
+          if (idx >= 0) {
+            const range = document.createRange();
+            range.setStart(node, idx);
+            range.setEnd(node, idx + "已按引用更新计划".length);
+            const sel = window.getSelection()!;
+            sel.removeAllRanges();
+            sel.addRange(range);
+            return;
+          }
+        }
+        throw new Error("assistant prose marker not found");
+      });
+      await page.waitForSelector('[data-testid="message-selection-island"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="message-quote-add-btn"]');
+      await page.waitForFunction(
+        () => (document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.value ?? "").includes("> 已按引用更新计划"),
+        { timeout: 5_000 },
+      );
+
+      // Plan Fullscreen Overlay (↗) opens cleanly and Esc returns to split panel.
+      await page.click('[data-testid="right-panel-fullscreen-btn"]');
+      await page.waitForSelector('[data-testid="fullscreen-artifact-overlay"]', { visible: true, timeout: 5_000 });
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="fullscreen-artifact-overlay"]', { hidden: true });
+      expect(await page.$eval("#mgs-right-panel", (el) => el.getAttribute("data-open"))).toBe("true");
 
       expect(dispatchBodies).toHaveLength(1);
       const sent = dispatchBodies[0]!.text ?? "";

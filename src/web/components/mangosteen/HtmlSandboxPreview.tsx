@@ -32,10 +32,10 @@ import { usePersistedBlockState } from "../../lib/markdownBlockState.ts";
 import { cn } from "../../lib/utils.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Button } from "../ui/button.tsx";
-import { Dialog, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
+import { FullscreenArtifactOverlay } from "./inspector/FullscreenArtifactOverlay.tsx";
 import { useWidgetActions } from "./WidgetActionContext.tsx";
 
 const MAX_ACTIVE_SANDBOX_IFRAMES = 4;
@@ -669,70 +669,70 @@ export function HtmlSandboxPreview({
         </div>
       )}
 
-      <Dialog open={fullscreen} onOpenChange={setFullscreen}>
-        <DialogPopup className="max-w-6xl overflow-hidden p-0">
-          <DialogHeader className="border-b border-border px-4 py-3">
-            <DialogTitle className="flex items-center justify-between gap-2 text-base font-semibold">
-              <span className="inline-flex min-w-0 items-center gap-2">
-                <AppWindow aria-hidden="true" className="size-4 shrink-0 text-brand" />
-                <span className="truncate">{displayTitle}</span>
-              </span>
-              <span className="me-8 flex items-center gap-1">
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant={viewport === "auto" ? "secondary" : "ghost"}
-                  title="自适应宽度"
-                  aria-label="自适应宽度"
-                  aria-pressed={viewport === "auto"}
-                  onClick={() => setViewport("auto")}
-                >
-                  <Monitor aria-hidden="true" className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant={viewport === "mobile" ? "secondary" : "ghost"}
-                  title="移动端宽度 (390px)"
-                  aria-label="移动端宽度"
-                  aria-pressed={viewport === "mobile"}
-                  onClick={() => setViewport("mobile")}
-                >
-                  <Smartphone aria-hidden="true" className="size-3.5" />
-                </Button>
-              </span>
-            </DialogTitle>
-          </DialogHeader>
-          <div
-            className={cn(
-              "flex h-[78vh] w-full justify-center bg-background",
-              viewport === "mobile" && "bg-muted/30 p-4",
-            )}
-          >
-            {vendorChartJsLoading ? (
-              <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                正在加载图表运行时…
-              </div>
-            ) : (
-              <iframe
-                key={`${instanceToken}-fs-${reloadSeq}`}
-                ref={fullscreenIframeRef}
-                title={`${displayTitle} (全屏)`}
-                data-testid="html-sandbox-fullscreen-iframe"
-                sandbox="allow-scripts"
-                referrerPolicy="no-referrer"
-                srcDoc={srcDoc}
-                onLoad={(e) => syncThemeToWindow(e.currentTarget.contentWindow)}
-                style={{ width: viewport === "mobile" ? "390px" : "100%" }}
-                className={cn(
-                  "block h-full max-w-full border-0 bg-background",
-                  viewport === "mobile" && "rounded-lg border border-border shadow-sm",
-                )}
-              />
-            )}
-          </div>
-        </DialogPopup>
-      </Dialog>
+      <FullscreenArtifactOverlay
+        open={fullscreen}
+        onClose={() => setFullscreen(false)}
+        title={displayTitle}
+        subtitle={filePath && filePath !== displayTitle ? filePath : undefined}
+        icon={<AppWindow aria-hidden="true" className="size-4 text-brand" />}
+        scrollFade={false}
+        testId="html-sandbox-fullscreen-overlay"
+        actions={
+          <span className="flex items-center gap-1">
+            <Button
+              type="button"
+              size="icon-xs"
+              variant={viewport === "auto" ? "secondary" : "ghost"}
+              title="自适应宽度"
+              aria-label="自适应宽度"
+              aria-pressed={viewport === "auto"}
+              onClick={() => setViewport("auto")}
+            >
+              <Monitor aria-hidden="true" className="size-3.5" />
+            </Button>
+            <Button
+              type="button"
+              size="icon-xs"
+              variant={viewport === "mobile" ? "secondary" : "ghost"}
+              title="移动端宽度 (390px)"
+              aria-label="移动端宽度"
+              aria-pressed={viewport === "mobile"}
+              onClick={() => setViewport("mobile")}
+            >
+              <Smartphone aria-hidden="true" className="size-3.5" />
+            </Button>
+          </span>
+        }
+      >
+        <div
+          className={cn(
+            "flex min-h-0 flex-1 w-full justify-center bg-background",
+            viewport === "mobile" && "bg-muted/30 p-4",
+          )}
+        >
+          {vendorChartJsLoading ? (
+            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
+              正在加载图表运行时…
+            </div>
+          ) : (
+            <iframe
+              key={`${instanceToken}-fs-${reloadSeq}`}
+              ref={fullscreenIframeRef}
+              title={`${displayTitle} (全屏)`}
+              data-testid="html-sandbox-fullscreen-iframe"
+              sandbox="allow-scripts"
+              referrerPolicy="no-referrer"
+              srcDoc={srcDoc}
+              onLoad={(e) => syncThemeToWindow(e.currentTarget.contentWindow)}
+              style={{ width: viewport === "mobile" ? "390px" : "100%" }}
+              className={cn(
+                "block h-full max-w-full border-0 bg-background",
+                viewport === "mobile" && "rounded-lg border border-border shadow-sm",
+              )}
+            />
+          )}
+        </div>
+      </FullscreenArtifactOverlay>
     </div>
   );
 }

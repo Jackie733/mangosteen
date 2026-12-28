@@ -324,18 +324,20 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       const separator = "#mgs-right-panel [role=separator]";
       const grip = await page.waitForSelector(separator, { visible: true });
+      const workspaceWidth2000 = half * 2;
+      const maxCap2000 = Math.floor(Math.min(workspaceWidth2000 * 0.68, workspaceWidth2000 - 420));
       const shrink = half - 720;
       const bounds = (await grip!.boundingBox())!;
       const x = bounds.x + bounds.width / 2;
       const y = bounds.y + bounds.height / 2;
       await page.mouse.move(x, y);
       await page.mouse.down();
-      // Pointer capture keeps resizing after the pointer leaves the handle and reaches either limit.
+      // Pointer capture keeps resizing after the pointer leaves the handle and reaches either limit (360px–68cqw).
       await page.mouse.move(x + shrink, y);
       await waitForPanelWidth(page, "mgs-right-panel", 720);
-      await page.mouse.move(x - 400, y);
-      await waitForPanelWidth(page, "mgs-right-panel", half);
-      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(half);
+      await page.mouse.move(x - 600, y);
+      await waitForPanelWidth(page, "mgs-right-panel", maxCap2000);
+      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBeGreaterThanOrEqual(420);
       await page.mouse.move(x + half - 320, y);
       await waitForPanelWidth(page, "mgs-right-panel", 360);
       await page.waitForSelector(picker, { visible: true });
@@ -406,17 +408,28 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click(refresh);
       await patchContains("Change 0");
       await page.setViewport({ width: 1441, height: 900 });
-      await waitForPanelWidth(page, "mgs-right-panel", 578.5);
-      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(578.5);
+      const wsWidth1441 = await page.$eval(".mangosteen-workspace", (el) => el.getBoundingClientRect().width);
+      const maxCap1441 = Math.max(360, Math.floor(Math.min(wsWidth1441 * 0.68, wsWidth1441 - 420)));
+      await waitForPanelWidth(page, "mgs-right-panel", 720);
+      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBeGreaterThanOrEqual(420);
       await page.focus(separator);
       await page.keyboard.press("Home");
       await waitForPanelWidth(page, "mgs-right-panel", 360);
       await page.keyboard.press("End");
-      await waitForPanelWidth(page, "mgs-right-panel", 578.5);
-      expect(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow"))).toBe("578.5");
+      await waitForPanelWidth(page, "mgs-right-panel", maxCap1441);
+      expect(Number(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow")))).toBeCloseTo(maxCap1441, 0);
+      // Double-click resize handle resets panel width to 48% of workspace.
+      const sepBox1441 = (await (await page.$(separator))!.boundingBox())!;
+      await page.mouse.click(sepBox1441.x + sepBox1441.width / 2, sepBox1441.y + sepBox1441.height / 2, { count: 2 });
+      const target48 = Math.round(wsWidth1441 * 0.48);
+      await waitForPanelWidth(page, "mgs-right-panel", target48);
       await page.click('[data-testid="sidebar-collapse-btn"]');
-      await waitForPanelWidth(page, "mgs-right-panel", 712.5);
-      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(712.5);
+      const wsWidthCollapsed = await page.$eval(".mangosteen-workspace", (el) => el.getBoundingClientRect().width);
+      await page.focus(separator);
+      await page.keyboard.press("End");
+      const maxCapCollapsed = Math.max(360, Math.floor(Math.min(wsWidthCollapsed * 0.68, wsWidthCollapsed - 420)));
+      await waitForPanelWidth(page, "mgs-right-panel", maxCapCollapsed);
+      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBeGreaterThanOrEqual(420);
 
       // Merge to main via the reopened panel.
       await page.click('[data-testid="task-diff-delivery"]');

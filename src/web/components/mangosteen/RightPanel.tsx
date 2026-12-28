@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import {
-  Activity,
+  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
+  ClipboardList,
   ExternalLink,
   FileCode2,
   FileDiff,
@@ -14,7 +15,7 @@ import {
   GitMerge,
   GitPullRequest,
   History,
-  Layers,
+  PanelBottom,
   RefreshCw,
   RotateCcw,
   TerminalSquare,
@@ -63,6 +64,8 @@ import {
   handleDesktopHeaderDoubleClick,
   useDesktopRuntimeInfo,
 } from "./DesktopTitlebar.tsx";
+import { AuditSubTabs, type AuditSubTab } from "./inspector/AuditSubTabs.tsx";
+import { FullscreenArtifactOverlay } from "./inspector/FullscreenArtifactOverlay.tsx";
 import { PlanDocumentPreview } from "./PlanDocumentPreview.tsx";
 import { RepoFilePreview } from "./RepoFilePreview.tsx";
 import { RunsTab } from "./RunsTab.tsx";
@@ -73,8 +76,42 @@ import type { DiffFileTarget, RepoFileTarget, ScratchFileTarget, WorkspaceDelive
 
 const LazyTerminalTab = lazy(() => import("./TerminalTab.tsx"));
 
+const DUAL_TERMINAL_DEFAULT_HEIGHT = 260;
+const DUAL_TERMINAL_MIN_HEIGHT = 160;
+
 function resizeLimit(panel: HTMLElement): number {
-  return Number.parseFloat(getComputedStyle(panel).maxWidth);
+  const computed = Number.parseFloat(getComputedStyle(panel).maxWidth);
+  if (Number.isFinite(computed) && computed > 0) return computed;
+  const workspace = panel.closest(".mangosteen-workspace");
+  if (workspace) {
+    const w = workspace.getBoundingClientRect().width;
+    return Math.max(RIGHT_PANEL_MIN_WIDTH, Math.min(w * 0.68, w - 420));
+  }
+  return RIGHT_PANEL_MIN_WIDTH;
+}
+
+function useIsLargeViewport(): boolean {
+  const [isLarge, setIsLarge] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(min-width: 1440px)").matches : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1440px)");
+    const sync = () => setIsLarge(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  return isLarge;
+}
+
+function findActiveRightPanelScroller(panel: HTMLElement | null): HTMLElement | null {
+  if (!panel) return null;
+  return (
+    panel.querySelector<HTMLElement>('[data-testid="task-diff-patch"]') ??
+    panel.querySelector<HTMLElement>('[data-testid="repo-file-preview"] .overflow-auto') ??
+    panel.querySelector<HTMLElement>('[data-slot="scroll-area-viewport"]')
+  );
 }
 
 function useIsRightPanelOverlay(): boolean {
@@ -107,6 +144,7 @@ function RightPanelFrame({
   const setWidth = useUiStore((s) => s.setRightPanelWidth);
   const handleRef = useRef<HTMLDivElement>(null);
   const [limit, setLimit] = useState<number>();
+  const [workspaceWidth, setWorkspaceWidth] = useState<number>();
   const drag = useRef<{ id: number; x: number; width: number; max: number } | null>(null);
 
   useEffect(() => {
@@ -114,7 +152,10 @@ function RightPanelFrame({
     const handle = handleRef.current!;
     const panel = handle.parentElement!;
     const workspace = handle.closest(".mangosteen-workspace")!;
-    const updateLimit = () => setLimit(resizeLimit(panel));
+    const updateLimit = () => {
+      setLimit(resizeLimit(panel));
+      setWorkspaceWidth(workspace.getBoundingClientRect().width);
+    };
     updateLimit();
     const observer = new ResizeObserver(updateLimit);
     observer.observe(workspace);
@@ -123,7 +164,27 @@ function RightPanelFrame({
   }, [open]);
 
   function resizeTo(nextWidth: number, max: number) {
-    setWidth(nextWidth >= max ? null : nextWidth);
+    const maxPx = Math.max(RIGHT_PANEL_MIN_WIDTH, Math.floor(max));
+    const clamped = Math.min(maxPx, Math.max(RIGHT_PANEL_MIN_WIDTH, Math.round(nextWidth)));
+    setWidth(clamped);
+  }
+
+  function resetToDefaultRatio() {
+    const handle = handleRef.current;
+    if (!handle) {
+      setWidth(null);
+      return;
+    }
+    const panel = handle.parentElement!;
+    const workspace = handle.closest(".mangosteen-workspace");
+    const max = resizeLimit(panel);
+    const w = workspace ? workspace.getBoundingClientRect().width : workspaceWidth;
+    if (!w || !Number.isFinite(w)) {
+      setWidth(null);
+      return;
+    }
+    const target48 = Math.round(w * 0.48);
+    resizeTo(target48, max);
   }
 
   function startResize(event: PointerEvent<HTMLDivElement>) {
@@ -156,17 +217,28 @@ function RightPanelFrame({
 
   function resizeWithKeyboard(event: KeyboardEvent<HTMLDivElement>) {
     const panel = event.currentTarget.parentElement!;
-    const width = panel.getBoundingClientRect().width;
+    const currentWidth = panel.getBoundingClientRect().width;
     const max = resizeLimit(panel);
     switch (event.key) {
-      case "ArrowLeft": resizeTo(width + 16, max); break;
-      case "ArrowRight": resizeTo(width - 16, max); break;
+      case "ArrowLeft": resizeTo(currentWidth + 16, max); break;
+      case "ArrowRight": resizeTo(currentWidth - 16, max); break;
       case "Home": resizeTo(RIGHT_PANEL_MIN_WIDTH, max); break;
-      case "End": setWidth(null); break;
+      case "End": resizeTo(max, max); break;
       default: return;
     }
     event.preventDefault();
   }
+
+  const defaultValueNow =
+    workspaceWidth !== undefined && limit !== undefined
+      ? Math.min(workspaceWidth * 0.5, limit)
+      : limit;
+  const valueNow =
+    limit === undefined
+      ? undefined
+      : width === null
+        ? defaultValueNow
+        : Math.min(width, limit);
 
   return (
     <MangosteenPanel
@@ -182,13 +254,14 @@ function RightPanelFrame({
         className="right-panel-resizer"
         role="separator"
         tabIndex={0}
-        title="拖动调整右侧工程面板宽度"
+        title="拖动调整右侧工程面板宽度（双击重置为 48%）"
         aria-label="调整右侧工程面板宽度"
         aria-controls="mgs-right-panel"
         aria-orientation="vertical"
         aria-valuemin={Math.min(RIGHT_PANEL_MIN_WIDTH, limit ?? RIGHT_PANEL_MIN_WIDTH)}
         aria-valuemax={limit}
-        aria-valuenow={limit === undefined ? undefined : Math.min(width ?? limit, limit)}
+        aria-valuenow={valueNow}
+        onDoubleClick={resetToDefaultRatio}
         onPointerDown={startResize}
         onPointerMove={resize}
         onPointerUp={(event) => {
@@ -262,6 +335,12 @@ export function RightPanel({
   const busyAction = busyState?.key ?? null;
   const [editingPlan, setEditingPlan] = useState(false);
   const [planDraft, setPlanDraft] = useState("");
+  const [fullscreenOpen, setFullscreenOpen] = useState(false);
+  const [dualTerminalOpen, setDualTerminalOpen] = useState(false);
+  const [dualTerminalHeight, setDualTerminalHeight] = useState(DUAL_TERMINAL_DEFAULT_HEIGHT);
+  const dualDragRef = useRef<{ id: number; y: number; height: number; containerHeight: number } | null>(null);
+  const savedScrollTopRef = useRef<number | null>(null);
+  const lastAuditSubTabRef = useRef<AuditSubTab>("context");
   const [rollbackTarget, setRollbackTarget] = useState<{
     hash: string;
     shortHash: string;
@@ -276,9 +355,29 @@ export function RightPanel({
   const panelRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(rightPanelOpen);
   const isOverlayViewport = useIsRightPanelOverlay();
+  const isLargeViewport = useIsLargeViewport();
   const isOverlayRightPanel = isOverlayViewport && rightPanelOpen && Boolean(selectedTaskId && taskData);
   const { isDesktop, isMac } = useDesktopRuntimeInfo();
   const showWindowControlsHere = isDesktop && !isMac && rightPanelOpen;
+
+  const openFullscreen = useCallback(() => {
+    const scroller = findActiveRightPanelScroller(panelRef.current);
+    savedScrollTopRef.current = scroller ? scroller.scrollTop : null;
+    setFullscreenOpen(true);
+  }, []);
+
+  const closeFullscreen = useCallback(() => {
+    setFullscreenOpen(false);
+    const savedScroll = savedScrollTopRef.current;
+    savedScrollTopRef.current = null;
+    window.requestAnimationFrame(() => {
+      if (savedScroll !== null) {
+        const scroller = findActiveRightPanelScroller(panelRef.current);
+        if (scroller) scroller.scrollTop = savedScroll;
+      }
+      document.querySelector<HTMLElement>('[data-testid="right-panel-fullscreen-btn"]')?.focus({ preventScroll: true });
+    });
+  }, []);
 
   // Restore focus to right-panel toggle if panel closes while focus was inside it (preventing inert drop to body).
   useEffect(() => {
@@ -303,7 +402,7 @@ export function RightPanel({
       if (hasOpenModalDialog()) return;
       const panel = panelRef.current;
       if (event.key === "Escape") {
-        if (event.defaultPrevented || hasOpenFloatingPopup() || editingPlan) return;
+        if (event.defaultPrevented || hasOpenFloatingPopup() || editingPlan || fullscreenOpen) return;
         const target = event.target as HTMLElement | null;
         if (
           target &&
@@ -329,7 +428,7 @@ export function RightPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [rightPanelOpen, selectedTaskId, taskData, isOverlayViewport, editingPlan, setRightPanelOpen]);
+  }, [rightPanelOpen, selectedTaskId, taskData, isOverlayViewport, editingPlan, fullscreenOpen, setRightPanelOpen]);
 
   // Reset task-local editing and destructive confirmation state whenever the selected task or project changes
   // so drafts or dialogs from Task A can never leak into or execute against Task B.
@@ -338,9 +437,18 @@ export function RightPanel({
     setBusyState(null);
     setEditingPlan(false);
     setPlanDraft("");
+    setFullscreenOpen(false);
+    setDualTerminalOpen(false);
+    savedScrollTopRef.current = null;
     setRollbackTarget(null);
     setForceCleanupConfirm(null);
   }, [activeProjectId, selectedTaskId]);
+
+  useEffect(() => {
+    if (!rightPanelOpen && fullscreenOpen) {
+      setFullscreenOpen(false);
+    }
+  }, [rightPanelOpen, fullscreenOpen]);
 
   if (!selectedTaskId || !taskData) return <RightPanelFrame open={false} />;
 
@@ -524,156 +632,153 @@ export function RightPanel({
     });
   };
 
+  const isAuditTab = effectiveTab === "context" || effectiveTab === "runs";
+  if (effectiveTab === "context" || effectiveTab === "runs") {
+    lastAuditSubTabRef.current = effectiveTab;
+  }
+  const topTabValue = isAuditTab ? "audit" : effectiveTab;
+  const canShowDualTerminal = isLargeViewport && effectiveTab === "diff" && !isGeneral && !isClosed;
+  const showDualTerminal = canShowDualTerminal && dualTerminalOpen;
+  const canFullscreen =
+    effectiveTab === "diff" ||
+    (effectiveTab === "plan" && !editingPlan) ||
+    (effectiveTab === "file" && Boolean(repoFileTarget)) ||
+    (effectiveTab === "terminal" && !isClosed);
+
   const overlapFileCount = Array.from(new Set(taskOverlaps.flatMap((o) => o.files))).length;
 
-  return (
-    <RightPanelFrame open={rightPanelOpen} modal={isOverlayRightPanel} panelRef={panelRef}>
-      {/* Flat Underline Tabs Header aligned to panel seam */}
-      <div
-        data-tauri-drag-region={isDesktop ? "" : undefined}
-        onDoubleClick={handleDesktopHeaderDoubleClick}
-        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border pl-2 ${
-          showWindowControlsHere ? "pr-0" : "pr-2"
-        }`}
-      >
-        <div
-          data-tauri-drag-region={isDesktop ? "" : undefined}
-          className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]"
-        >
-          <Tabs value={effectiveTab} onValueChange={(v) => setRightTab(v as RightPanelTab)}>
-            <TabsList
-              size="sm"
-              variant="underline"
-              className="h-12 gap-0 py-0 **:data-[slot=tab-indicator]:bg-brand"
-            >
-              {!isGeneral && (
-                <>
-                  <TabsTab
-                    value="diff"
-                    data-testid="right-tab-diff"
-                    title={diffTabTitle}
-                    className="h-9 px-2 text-xs data-active:text-foreground"
-                  >
-                    <FileDiff aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                    <span>变更</span>
-                    {hasChanges && (
-                      <span
-                        data-testid="right-tab-diff-count"
-                        className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
-                      >
-                        {diffScopeStats.totalFiles}
-                      </span>
-                    )}
-                  </TabsTab>
-                  {repoFileTarget && (
-                    <TabsTab
-                      value="file"
-                      data-testid="right-tab-file"
-                      title={repoFileTarget.path}
-                      className="h-9 px-2 text-xs data-active:text-foreground"
-                    >
-                      <FileCode2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                      <span>源码</span>
-                    </TabsTab>
-                  )}
-                  <TabsTab
-                    value="checks"
-                    data-testid="right-tab-checks"
-                    data-checks-status={checksTabStatus}
-                    title={checksTabTitle}
-                    className="h-9 px-2 text-xs data-active:text-foreground"
-                  >
-                    {checksTabStatus === "failed" ? (
-                      <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
-                    ) : checksTabStatus === "stale" ? (
-                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-warning opacity-100 sm:inline-block" />
-                    ) : checksTabStatus === "passed" ? (
-                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-success opacity-100 sm:inline-block" />
-                    ) : (
-                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                    )}
-                    <span>检查</span>
-                  </TabsTab>
-                </>
-              )}
-              {canShowPlan && (
-                <TabsTab
-                  value="plan"
-                  data-testid="right-tab-plan"
-                  className="h-9 px-2 text-xs data-active:text-foreground"
-                >
-                  <FileText aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                  <span>方案</span>
-                </TabsTab>
-              )}
-              {isGeneral && (
-                <TabsTab
-                  value="files"
-                  data-testid="right-tab-files"
-                  className="h-9 px-2 text-xs data-active:text-foreground"
-                >
-                  <FolderOpen aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                  <span>文件</span>
-                  {scratchFileCount > 0 && (
-                    <span
-                      data-testid="right-tab-files-count"
-                      className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
-                    >
-                      {scratchFileCount}
-                    </span>
-                  )}
-                </TabsTab>
-              )}
-              <TabsTab
-                value="context"
-                data-testid="right-tab-context"
-                className="h-9 px-2 text-xs data-active:text-foreground"
-              >
-                <Layers aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                <span>上下文</span>
-              </TabsTab>
-              {!isGeneral && (
-                <TabsTab
-                  value="terminal"
-                  data-testid="right-tab-terminal"
-                  className="h-9 px-2 text-xs data-active:text-foreground"
-                >
-                  <TerminalSquare aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                  <span>终端</span>
-                </TabsTab>
-              )}
-              <TabsTab
-                value="runs"
-                data-testid="right-tab-runs"
-                className="h-9 px-2 text-xs data-active:text-foreground"
-              >
-                <Activity aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
-                <span>运行</span>
-              </TabsTab>
-            </TabsList>
-          </Tabs>
-        </div>
+  const startDualTerminalResize = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || dualDragRef.current) return;
+    const handle = event.currentTarget;
+    const container = handle.parentElement;
+    const containerHeight = container ? container.getBoundingClientRect().height : 700;
+    dualDragRef.current = {
+      id: event.pointerId,
+      y: event.clientY,
+      height: dualTerminalHeight,
+      containerHeight,
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.dataset.dragging = "true";
+    event.preventDefault();
+  };
 
-        <div className="flex h-full shrink-0 items-center gap-1">
-          <Button
-            size="icon-xs"
-            variant="ghost"
-            aria-label="收起面板"
-            title="收起面板"
-            data-testid="close-right-panel-btn"
-            className="shrink-0 text-muted-foreground hover:text-foreground min-[960px]:hidden"
-            onClick={() => {
-              setRightPanelOpen(false);
-              document.getElementById("mgs-right-panel-toggle")?.focus();
-            }}
-          >
-            <X aria-hidden="true" />
-          </Button>
-          {showWindowControlsHere && <DesktopWindowControls className="ms-0" />}
+  const moveDualTerminalResize = (event: PointerEvent<HTMLDivElement>) => {
+    const start = dualDragRef.current;
+    if (start?.id !== event.pointerId) return;
+    const maxH = Math.max(DUAL_TERMINAL_MIN_HEIGHT, Math.round(start.containerHeight * 0.65));
+    const nextH = Math.min(maxH, Math.max(DUAL_TERMINAL_MIN_HEIGHT, Math.round(start.height + (start.y - event.clientY))));
+    setDualTerminalHeight(nextH);
+  };
+
+  const stopDualTerminalResize = (event: PointerEvent<HTMLDivElement>) => {
+    if (dualDragRef.current?.id !== event.pointerId) return;
+    dualDragRef.current = null;
+    delete event.currentTarget.dataset.dragging;
+  };
+
+  const handlePlanAskQuote = (quoteText: string, question: string): boolean => {
+    const res = addPlanQuote(selectedTaskId, quoteText);
+    if (!res.ok) {
+      showToast(res.message, "error");
+      return false;
+    }
+    const followUp = question.trim() || "请进一步解释这段方案：";
+    const prevText = useDraftStore.getState().getDraft(selectedTaskId).text.trim();
+    patchDraft(selectedTaskId, { text: prevText ? `${prevText}\n\n${followUp}` : followUp });
+    return true;
+  };
+
+  const renderTerminalBody = () =>
+    isClosed ? (
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
+        <span>任务已关闭，重新打开后可使用工作区终端。</span>
+      </div>
+    ) : (
+      <Suspense
+        fallback={
+          <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
+            <Spinner className="size-3.5" />
+            <span>加载中…</span>
+          </div>
+        }
+      >
+        <LazyTerminalTab
+          key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
+          projectId={activeProjectId}
+          taskId={selectedTaskId}
+        />
+      </Suspense>
+    );
+
+  const renderPlanBody = (inFullscreen = false) => (
+    <div className={inFullscreen ? "mx-auto flex w-full max-w-[820px] flex-col gap-3" : "flex flex-col gap-3"}>
+      <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
+        <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
+        <div className="flex shrink-0 gap-2">
+          {editingPlan ? (
+            <>
+              <Button
+                size="xs"
+                disabled={busyAction !== null}
+                loading={busyAction === "plan"}
+                onClick={() => void handleSavePlan()}
+              >
+                保存
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setEditingPlan(false)}>
+                取消
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => {
+                setPlanDraft(detail.planMarkdown ?? "");
+                setEditingPlan(true);
+                if (inFullscreen) setFullscreenOpen(false);
+              }}
+            >
+              编辑
+            </Button>
+          )}
         </div>
       </div>
 
-      {effectiveTab === "diff" && (
+      {editingPlan ? (
+        <Textarea
+          aria-label="编辑 plan.md"
+          rows={18}
+          value={planDraft}
+          onChange={(e) => setPlanDraft(e.target.value)}
+          className="font-mono text-xs leading-relaxed"
+        />
+      ) : (
+        <PlanDocumentPreview
+          content={detail.planMarkdown ?? ""}
+          identity={`${activeProjectId}/${selectedTaskId}/${detail.planMarkdown ?? ""}`}
+          disabled={isClosed}
+          onEdit={() => {
+            setPlanDraft(detail.planMarkdown ?? "");
+            setEditingPlan(true);
+            if (inFullscreen) setFullscreenOpen(false);
+          }}
+          onAddQuote={(text) => {
+            const res = addPlanQuote(selectedTaskId, text);
+            if (!res.ok) {
+              showToast(res.message, "error");
+              return false;
+            }
+            return true;
+          }}
+          onAskQuote={handlePlanAskQuote}
+        />
+      )}
+    </div>
+  );
+
+  const diffViewElement = effectiveTab === "diff" ? (
         <TaskDiffView
           key={`${activeProjectId}/${selectedTaskId}`}
           projectId={activeProjectId}
@@ -949,189 +1054,430 @@ export function RightPanel({
             </Menu>
           )}
         />
-      )}
+      ) : null;
 
-      {effectiveTab === "file" && repoFileTarget && (
-        <RepoFilePreview
-          key={`${activeProjectId ?? "__local__"}/${selectedTaskId}/${repoFileTarget.path}`}
-          projectId={activeProjectId}
-          taskId={selectedTaskId}
-          target={repoFileTarget}
-          isClosed={isClosed}
-          onMention={(filePath, startLine, endLine) => {
-            addMention(selectedTaskId, {
-              path: filePath,
-              ...(startLine !== undefined ? { startLine } : {}),
-              ...(endLine !== undefined && endLine !== startLine ? { endLine } : {}),
-            });
-            document.getElementById("mgs-composer-input")?.focus();
-            showToast(`已引用 ${filePath}`, "info");
+  const diffWithOptionalTerminal = effectiveTab === "diff" ? (
+    showDualTerminal ? (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="inspector-dual-view">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{diffViewElement}</div>
+        <div
+          role="separator"
+          tabIndex={0}
+          aria-orientation="horizontal"
+          aria-label="调整底部终端高度"
+          title="拖动调整底部终端高度（双击重置）"
+          data-testid="dual-terminal-resizer"
+          className="dual-terminal-resizer"
+          onDoubleClick={() => setDualTerminalHeight(DUAL_TERMINAL_DEFAULT_HEIGHT)}
+          onPointerDown={startDualTerminalResize}
+          onPointerMove={moveDualTerminalResize}
+          onPointerUp={(ev) => {
+            moveDualTerminalResize(ev);
+            stopDualTerminalResize(ev);
           }}
-          onClose={() => {
-            onCloseRepoFile?.();
-            setRightTab("diff");
+          onPointerCancel={stopDualTerminalResize}
+          onLostPointerCapture={stopDualTerminalResize}
+          onKeyDown={(ev) => {
+            if (ev.key === "ArrowUp") {
+              ev.preventDefault();
+              setDualTerminalHeight((h) => Math.min(540, h + 24));
+            } else if (ev.key === "ArrowDown") {
+              ev.preventDefault();
+              setDualTerminalHeight((h) => Math.max(DUAL_TERMINAL_MIN_HEIGHT, h - 24));
+            }
           }}
         />
-      )}
+        <div
+          data-testid="dual-terminal-pane"
+          className="flex shrink-0 flex-col overflow-hidden"
+          style={{ height: dualTerminalHeight }}
+        >
+          {renderTerminalBody()}
+        </div>
+      </div>
+    ) : (
+      diffViewElement
+    )
+  ) : null;
 
-      {effectiveTab === "terminal" && (
-        isClosed ? (
-          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
-            <span>任务已关闭，重新打开后可使用工作区终端。</span>
-          </div>
-        ) : (
-          <Suspense
-            fallback={
-              <div className="flex flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
-                <Spinner className="size-3.5" />
-                <span>加载中…</span>
-              </div>
+  const repoFileViewElement =
+    effectiveTab === "file" && repoFileTarget ? (
+      <RepoFilePreview
+        key={`${activeProjectId ?? "__local__"}/${selectedTaskId}/${repoFileTarget.path}`}
+        projectId={activeProjectId}
+        taskId={selectedTaskId}
+        target={repoFileTarget}
+        isClosed={isClosed}
+        onMention={(filePath, startLine, endLine) => {
+          addMention(selectedTaskId, {
+            path: filePath,
+            ...(startLine !== undefined ? { startLine } : {}),
+            ...(endLine !== undefined && endLine !== startLine ? { endLine } : {}),
+          });
+          document.getElementById("mgs-composer-input")?.focus();
+          showToast(`已引用 ${filePath}`, "info");
+        }}
+        onClose={() => {
+          onCloseRepoFile?.();
+          if (fullscreenOpen) setFullscreenOpen(false);
+          setRightTab("diff");
+        }}
+      />
+    ) : null;
+
+  const fullscreenMeta: {
+    title: string;
+    subtitle?: string;
+    icon: ReactNode;
+    scrollFade: boolean;
+    body: ReactNode;
+  } | null =
+    fullscreenOpen && canFullscreen
+      ? effectiveTab === "diff"
+        ? {
+            title: "变更审查",
+            subtitle: branchLabel,
+            icon: <FileDiff aria-hidden="true" className="size-4 text-brand" />,
+            scrollFade: true,
+            body: diffWithOptionalTerminal,
+          }
+        : effectiveTab === "plan"
+          ? {
+              title: "方案文档",
+              subtitle: "plan.md",
+              icon: <FileText aria-hidden="true" className="size-4 text-brand" />,
+              scrollFade: true,
+              body: (
+                <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-6" }}>
+                  {renderPlanBody(true)}
+                </ScrollArea>
+              ),
             }
-          >
-            <LazyTerminalTab
-              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
-              projectId={activeProjectId}
-              taskId={selectedTaskId}
-            />
-          </Suspense>
-        )
-      )}
-
-      {effectiveTab !== "diff" && effectiveTab !== "file" && effectiveTab !== "terminal" && (
-        <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-4" }}>
-          {effectiveTab === "checks" && (
-            <ChecksTab
-              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
-              projectId={activeProjectId}
-              taskId={selectedTaskId}
-              detail={detail}
-              preview={preview}
-              checksConfigured={Boolean(projectData?.project?.checks?.commands?.length)}
-              previewCommand={projectData?.project?.worktree?.previewCommand}
-              harnesses={harnesses}
-              modelVisibility={modelVisibility}
-              reviewerTarget={reviewerTarget}
-              isClosed={isClosed}
-              isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
-              busyAction={busyAction}
-              onRunChecks={handleRunChecks}
-              onAskFixChecks={handleAskFixChecks}
-              onRunReview={handleRunReview}
-              onChangeReviewer={(next) => rememberReviewerModel(projectKey, next)}
-              onConfigureChecks={() => setSettingsOpen(true, activeProjectId, "checks")}
-              onConfigurePreview={() => setSettingsOpen(true, activeProjectId, "worktree")}
-              onStartPreview={() =>
-                runAction("start-preview", async () => {
-                  await api.startPreview(selectedTaskId, activeProjectId);
-                  invalidateProjectTasks(activeProjectId, selectedTaskId);
-                })
+          : effectiveTab === "file" && repoFileTarget
+            ? {
+                title: repoFileTarget.path.split("/").pop() ?? repoFileTarget.path,
+                subtitle: repoFileTarget.path,
+                icon: <FileCode2 aria-hidden="true" className="size-4 text-brand" />,
+                scrollFade: true,
+                body: repoFileViewElement,
               }
-              onStopPreview={() =>
-                runAction("stop-preview", async () => {
-                  await api.stopPreview(selectedTaskId, activeProjectId);
-                  invalidateProjectTasks(activeProjectId, selectedTaskId);
-                })
+            : effectiveTab === "terminal"
+              ? {
+                  title: "工作区终端",
+                  subtitle: branchLabel,
+                  icon: <TerminalSquare aria-hidden="true" className="size-4 text-brand" />,
+                  scrollFade: false,
+                  body: renderTerminalBody(),
+                }
+              : null
+      : null;
+
+  const isFullscreenActive = Boolean(fullscreenMeta);
+
+  return (
+    <RightPanelFrame open={rightPanelOpen} modal={isOverlayRightPanel} panelRef={panelRef}>
+      {/* Flat Underline Tabs Header aligned to panel seam */}
+      <div
+        data-tauri-drag-region={isDesktop ? "" : undefined}
+        onDoubleClick={handleDesktopHeaderDoubleClick}
+        className={`flex h-12 shrink-0 items-center justify-between gap-2 border-b border-border pl-2 ${
+          showWindowControlsHere ? "pr-0" : "pr-2"
+        }`}
+      >
+        <div
+          data-tauri-drag-region={isDesktop ? "" : undefined}
+          className="min-w-0 flex-1 overflow-x-auto [scrollbar-width:none]"
+        >
+          <Tabs
+            value={topTabValue}
+            onValueChange={(v) => {
+              if (v === "audit") {
+                setRightTab(lastAuditSubTabRef.current);
+              } else {
+                setRightTab(v as RightPanelTab);
+              }
+            }}
+          >
+            <TabsList
+              size="sm"
+              variant="underline"
+              className="h-12 gap-0 py-0 **:data-[slot=tab-indicator]:bg-brand"
+            >
+              {!isGeneral && (
+                <>
+                  <TabsTab
+                    value="diff"
+                    data-testid="right-tab-diff"
+                    title={diffTabTitle}
+                    className="h-9 px-2 text-xs data-active:text-foreground"
+                  >
+                    <FileDiff aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                    <span>变更</span>
+                    {hasChanges && (
+                      <span
+                        data-testid="right-tab-diff-count"
+                        className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
+                      >
+                        {diffScopeStats.totalFiles}
+                      </span>
+                    )}
+                  </TabsTab>
+                  {repoFileTarget && (
+                    <TabsTab
+                      value="file"
+                      data-testid="right-tab-file"
+                      title={repoFileTarget.path}
+                      className="h-9 px-2 text-xs data-active:text-foreground"
+                    >
+                      <FileCode2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                      <span>源码</span>
+                    </TabsTab>
+                  )}
+                  <TabsTab
+                    value="checks"
+                    data-testid="right-tab-checks"
+                    data-checks-status={checksTabStatus}
+                    title={checksTabTitle}
+                    className="h-9 px-2 text-xs data-active:text-foreground"
+                  >
+                    {checksTabStatus === "failed" ? (
+                      <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
+                    ) : checksTabStatus === "stale" ? (
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-warning opacity-100 sm:inline-block" />
+                    ) : checksTabStatus === "passed" ? (
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 text-success opacity-100 sm:inline-block" />
+                    ) : (
+                      <CheckCircle2 aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                    )}
+                    <span>检查</span>
+                  </TabsTab>
+                </>
+              )}
+              {canShowPlan && (
+                <TabsTab
+                  value="plan"
+                  data-testid="right-tab-plan"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <FileText aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                  <span>方案</span>
+                </TabsTab>
+              )}
+              {isGeneral && (
+                <TabsTab
+                  value="files"
+                  data-testid="right-tab-files"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <FolderOpen aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                  <span>文件</span>
+                  {scratchFileCount > 0 && (
+                    <span
+                      data-testid="right-tab-files-count"
+                      className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
+                    >
+                      {scratchFileCount}
+                    </span>
+                  )}
+                </TabsTab>
+              )}
+              {!isGeneral && (
+                <TabsTab
+                  value="terminal"
+                  data-testid="right-tab-terminal"
+                  className="h-9 px-2 text-xs data-active:text-foreground"
+                >
+                  <TerminalSquare aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                  <span>终端</span>
+                </TabsTab>
+              )}
+              <TabsTab
+                value="audit"
+                data-testid="right-tab-audit"
+                title="审计（上下文 / 运行记录）"
+                className="h-9 px-2 text-xs data-active:text-foreground"
+              >
+                <ClipboardList aria-hidden="true" className="hidden size-3.5 sm:inline-block" />
+                <span>审计</span>
+              </TabsTab>
+            </TabsList>
+          </Tabs>
+        </div>
+
+        <div className="flex h-full shrink-0 items-center gap-1">
+          {canShowDualTerminal && (
+            <Button
+              size="icon-xs"
+              variant={dualTerminalOpen ? "secondary" : "ghost"}
+              aria-label="分屏显示底部终端"
+              aria-pressed={dualTerminalOpen}
+              title={dualTerminalOpen ? "关闭底部终端分屏" : "大屏分屏：Diff + 底部终端"}
+              data-testid="right-panel-dual-terminal-btn"
+              className={dualTerminalOpen ? "shrink-0 bg-brand-soft text-brand" : "shrink-0 text-muted-foreground hover:text-foreground"}
+              onClick={() => setDualTerminalOpen((prev) => !prev)}
+            >
+              <PanelBottom aria-hidden="true" className="size-3.5" />
+            </Button>
+          )}
+          {canFullscreen && (
+            <Button
+              size="icon-xs"
+              variant="ghost"
+              aria-label="全屏查看"
+              title="全屏查看 (↗)"
+              data-testid="right-panel-fullscreen-btn"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
+              onClick={openFullscreen}
+            >
+              <ArrowUpRight aria-hidden="true" className="size-3.5" />
+            </Button>
+          )}
+          <Button
+            size="icon-xs"
+            variant="ghost"
+            aria-label="收起面板"
+            title="收起面板"
+            data-testid="close-right-panel-btn"
+            className="shrink-0 text-muted-foreground hover:text-foreground min-[960px]:hidden"
+            onClick={() => {
+              setRightPanelOpen(false);
+              document.getElementById("mgs-right-panel-toggle")?.focus();
+            }}
+          >
+            <X aria-hidden="true" />
+          </Button>
+          {showWindowControlsHere && <DesktopWindowControls className="ms-0" />}
+        </div>
+      </div>
+
+      {isFullscreenActive ? (
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
+          <span>当前内容正在全屏模式中展示</span>
+          <Button type="button" size="xs" variant="outline" onClick={closeFullscreen}>
+            返回分栏面板 (Esc)
+          </Button>
+        </div>
+      ) : (
+        <>
+          {effectiveTab === "diff" && diffWithOptionalTerminal}
+
+          {effectiveTab === "file" && repoFileViewElement}
+
+          {effectiveTab === "terminal" && renderTerminalBody()}
+
+          {isAuditTab && (
+            <AuditSubTabs
+              activeSubTab={effectiveTab === "context" ? "context" : "runs"}
+              onSubTabChange={(sub) => setRightTab(sub)}
+              runsCount={state.runs.length}
+              contextContent={
+                rightPanelOpen && effectiveTab === "context" ? (
+                  <ContextTab
+                    key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
+                    projectId={activeProjectId}
+                    taskId={selectedTaskId}
+                    state={state}
+                    isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
+                    harnesses={harnesses}
+                    modelVisibility={modelVisibility}
+                    draftTarget={currentDraft.runnerOverride}
+                  />
+                ) : null
+              }
+              runsContent={
+                effectiveTab === "runs" ? (
+                  <RunsTab
+                    key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
+                    projectId={activeProjectId}
+                    taskId={selectedTaskId}
+                    runs={state.runs}
+                  />
+                ) : null
               }
             />
           )}
 
-          {effectiveTab === "plan" && (
-            <div className="flex flex-col gap-3">
-              <div className="flex items-center justify-between gap-2 border-b border-border pb-2">
-                <span className="font-mono text-xs font-semibold text-foreground">plan.md</span>
-                <div className="flex shrink-0 gap-2">
-                  {editingPlan ? (
-                    <>
-                      <Button
-                        size="xs"
-                        disabled={busyAction !== null}
-                        loading={busyAction === "plan"}
-                        onClick={() => void handleSavePlan()}
-                      >
-                        保存
-                      </Button>
-                      <Button size="xs" variant="ghost" onClick={() => setEditingPlan(false)}>
-                        取消
-                      </Button>
-                    </>
-                  ) : (
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      onClick={() => {
-                        setPlanDraft(detail.planMarkdown ?? "");
-                        setEditingPlan(true);
-                      }}
-                    >
-                      编辑
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              {editingPlan ? (
-                <Textarea
-                  aria-label="编辑 plan.md"
-                  rows={18}
-                  value={planDraft}
-                  onChange={(e) => setPlanDraft(e.target.value)}
-                  className="font-mono text-xs leading-relaxed"
-                />
-              ) : (
-                <PlanDocumentPreview
-                  content={detail.planMarkdown ?? ""}
-                  identity={`${activeProjectId}/${selectedTaskId}/${detail.planMarkdown ?? ""}`}
-                  disabled={isClosed}
-                  onEdit={() => {
-                    setPlanDraft(detail.planMarkdown ?? "");
-                    setEditingPlan(true);
-                  }}
-                  onAddQuote={(text) => {
-                    const res = addPlanQuote(selectedTaskId, text);
-                    if (!res.ok) {
-                      showToast(res.message, "error");
-                      return false;
-                    }
-                    return true;
-                  }}
+          {effectiveTab !== "diff" && effectiveTab !== "file" && effectiveTab !== "terminal" && !isAuditTab && (
+            <ScrollArea className="min-h-0 flex-1" contentProps={{ className: "p-4" }}>
+              {effectiveTab === "checks" && (
+                <ChecksTab
+                  key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
+                  projectId={activeProjectId}
+                  taskId={selectedTaskId}
+                  detail={detail}
+                  preview={preview}
+                  checksConfigured={Boolean(projectData?.project?.checks?.commands?.length)}
+                  previewCommand={projectData?.project?.worktree?.previewCommand}
+                  harnesses={harnesses}
+                  modelVisibility={modelVisibility}
+                  reviewerTarget={reviewerTarget}
+                  isClosed={isClosed}
+                  isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
+                  busyAction={busyAction}
+                  onRunChecks={handleRunChecks}
+                  onAskFixChecks={handleAskFixChecks}
+                  onRunReview={handleRunReview}
+                  onChangeReviewer={(next) => rememberReviewerModel(projectKey, next)}
+                  onConfigureChecks={() => setSettingsOpen(true, activeProjectId, "checks")}
+                  onConfigurePreview={() => setSettingsOpen(true, activeProjectId, "worktree")}
+                  onStartPreview={() =>
+                    runAction("start-preview", async () => {
+                      await api.startPreview(selectedTaskId, activeProjectId);
+                      invalidateProjectTasks(activeProjectId, selectedTaskId);
+                    })
+                  }
+                  onStopPreview={() =>
+                    runAction("stop-preview", async () => {
+                      await api.stopPreview(selectedTaskId, activeProjectId);
+                      invalidateProjectTasks(activeProjectId, selectedTaskId);
+                    })
+                  }
                 />
               )}
-            </div>
-          )}
 
-          {effectiveTab === "files" && (
-            <ScratchFilesTab
-              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
-              projectId={activeProjectId}
-              taskId={selectedTaskId}
-              isClosed={isClosed}
-              targetFile={scratchTarget}
-              onTargetConsumed={onConsumeScratchTarget}
-            />
-          )}
+              {effectiveTab === "plan" && renderPlanBody(false)}
 
-          {rightPanelOpen && effectiveTab === "context" && (
-            <ContextTab
-              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
-              projectId={activeProjectId}
-              taskId={selectedTaskId}
-              state={state}
-              isRunning={Boolean(activeRun?.status === "running" || detail.isRunning)}
-              harnesses={harnesses}
-              modelVisibility={modelVisibility}
-              draftTarget={currentDraft.runnerOverride}
-            />
+              {effectiveTab === "files" && (
+                <ScratchFilesTab
+                  key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
+                  projectId={activeProjectId}
+                  taskId={selectedTaskId}
+                  isClosed={isClosed}
+                  targetFile={scratchTarget}
+                  onTargetConsumed={onConsumeScratchTarget}
+                />
+              )}
+            </ScrollArea>
           )}
+        </>
+      )}
 
-          {effectiveTab === "runs" && (
-            <RunsTab
-              key={`${activeProjectId ?? "__local__"}:${selectedTaskId}`}
-              projectId={activeProjectId}
-              taskId={selectedTaskId}
-              runs={state.runs}
-            />
-          )}
-        </ScrollArea>
+      {fullscreenMeta && (
+        <FullscreenArtifactOverlay
+          open={fullscreenOpen}
+          onClose={closeFullscreen}
+          title={fullscreenMeta.title}
+          subtitle={fullscreenMeta.subtitle}
+          icon={fullscreenMeta.icon}
+          scrollFade={fullscreenMeta.scrollFade}
+          actions={
+            canShowDualTerminal ? (
+              <Button
+                type="button"
+                size="xs"
+                variant={dualTerminalOpen ? "secondary" : "ghost"}
+                aria-pressed={dualTerminalOpen}
+                onClick={() => setDualTerminalOpen((prev) => !prev)}
+                className={dualTerminalOpen ? "h-7 bg-brand-soft px-2 text-xs text-brand" : "h-7 px-2 text-xs text-muted-foreground"}
+              >
+                <PanelBottom aria-hidden="true" className="size-3.5" />
+                <span>底部终端</span>
+              </Button>
+            ) : undefined
+          }
+        >
+          {fullscreenMeta.body}
+        </FullscreenArtifactOverlay>
       )}
 
       {/* coss AlertDialog: WIP Checkpoint Rollback */}

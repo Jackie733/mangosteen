@@ -879,15 +879,63 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.click(`[data-testid="sidebar-task-${created.id}"]`);
       await page.waitForSelector('[data-testid="header-diff-pill"]', { timeout: 10_000 });
 
-      // 1. Open Diff panel and verify per-file +650 stat + 600-line truncation button
+      // 1. Open Diff panel and verify per-file +650 stat, Shiki syntax highlighting, collapse toggle,
+      //    600-line truncation button, Fullscreen Overlay (+ Split view + Esc scroll restore), and Dual Terminal toggle
       await page.click('[data-testid="header-diff-pill"]');
       await page.waitForSelector('[data-testid="task-diff-expand-lines"]', { timeout: 10_000 });
       const navText = await page.$eval('[data-testid="task-diff-nav"]', (el) => el.textContent ?? "");
       expect(navText).toContain("+650");
+
+      // Zero-WASM Shiki syntax tokens render with colored spans inside big.ts
+      await page.waitForFunction(
+        () => {
+          const tokens = Array.from(document.querySelectorAll<HTMLElement>('[data-testid="task-diff-patch"] .shiki-token'));
+          const colors = new Set(tokens.map((t) => t.style.color).filter(Boolean));
+          return tokens.length > 10 && colors.size >= 2;
+        },
+        { timeout: 10_000 },
+      );
+
+      // Collapsible file header collapses and restores the file patch cleanly
+      await page.click('[data-testid="task-diff-file-collapse"]');
+      await page.waitForSelector('[data-testid="task-diff-file-collapsed-notice"]', { timeout: 5_000 });
+      await page.click('[data-testid="task-diff-file-collapse"]');
+      await page.waitForSelector('[data-testid="task-diff-expand-lines"]', { timeout: 5_000 });
+
       await page.click('[data-testid="task-diff-expand-lines"]');
       await page.waitForSelector('[data-testid="task-diff-expand-lines"]', { hidden: true });
 
-      // 2. Switch to Runs tab and verify KPI summary + expandable raw log view
+      // Save scrollTop, open Fullscreen Overlay (↗), switch to Split view on wide overlay, then Esc returns & restores scrollTop
+      await page.$eval('[data-testid="task-diff-patch"]', (el) => {
+        (el as HTMLElement).scrollTop = 180;
+      });
+      await page.click('[data-testid="right-panel-fullscreen-btn"]');
+      await page.waitForSelector('[data-testid="fullscreen-artifact-overlay"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="task-diff-mode-split"]');
+      await page.waitForSelector('[data-testid="task-diff-split-lines"]', { visible: true, timeout: 5_000 });
+      expect(
+        await page.$eval('.task-diff-patch', (el) => el.getAttribute("data-diff-layout")),
+      ).toBe("split");
+      await page.click('[data-testid="task-diff-mode-unified"]');
+      await page.waitForSelector('[data-testid="task-diff-split-lines"]', { hidden: true });
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="fullscreen-artifact-overlay"]', { hidden: true });
+      expect(await page.$eval("#mgs-right-panel", (el) => el.getAttribute("data-open"))).toBe("true");
+      await page.waitForFunction(
+        () => (document.querySelector<HTMLElement>('[data-testid="task-diff-patch"]')?.scrollTop ?? 0) >= 150,
+        { timeout: 5_000 },
+      );
+
+      // Large-screen (1440px) Diff + Terminal dual view toggle docks TerminalTab below Diff
+      await page.waitForSelector('[data-testid="right-panel-dual-terminal-btn"]', { visible: true });
+      await page.click('[data-testid="right-panel-dual-terminal-btn"]');
+      await page.waitForSelector('[data-testid="dual-terminal-pane"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="right-panel-dual-terminal-btn"]');
+      await page.waitForSelector('[data-testid="dual-terminal-pane"]', { hidden: true });
+
+      // 2. Switch to Audit -> Runs sub-tab and verify KPI summary + expandable raw log view
+      await page.click('[data-testid="right-tab-audit"]');
+      await page.waitForSelector('[data-testid="audit-subtabs"]', { visible: true, timeout: 5_000 });
       await page.click('[data-testid="right-tab-runs"]');
       await page.waitForSelector('[data-testid="runs-usage-summary"]', { timeout: 10_000 });
       const summaryText = await page.$eval('[data-testid="runs-usage-summary"]', (el) => el.textContent ?? "");

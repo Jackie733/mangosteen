@@ -5,10 +5,12 @@ import {
   ChevronLeft,
   ChevronRight,
   Code2,
+  Columns2,
   Download,
   FileDiff,
   MessageSquarePlus,
   RefreshCw,
+  Rows3,
   Search,
   Send,
   Trash2,
@@ -37,6 +39,7 @@ import {
   resolveFileLineStats,
   type DiffComparisonInput,
 } from "../../lib/diffLabels.ts";
+import type { DiffCodeToken, DiffThemeMode, SplitDiffRow } from "../../lib/shikiDiffHighlighter.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import {
   DIFF_LINE_WINDOW,
@@ -44,6 +47,7 @@ import {
   indexFilePatches,
   readPatchRows,
   type FilePatch,
+  type PatchRow,
 } from "../../lib/taskDiff.ts";
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
@@ -52,6 +56,7 @@ import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
+import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { Textarea } from "../ui/textarea.tsx";
 import { Toggle } from "../ui/toggle.tsx";
@@ -59,6 +64,78 @@ import { ImageLightbox, type LightboxImageItem } from "./AttachmentPreview.tsx";
 import type { DiffFileTarget } from "./MangosteenWorkspace.tsx";
 
 const DIFF_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const SPLIT_VIEW_MIN_WIDTH = 680;
+const LAZY_HIGHLIGHT_THRESHOLD = 400;
+const LAZY_HIGHLIGHT_BATCH = 200;
+
+type ShikiDiffModule = typeof import("../../lib/shikiDiffHighlighter.ts");
+let shikiDiffModulePromise: Promise<ShikiDiffModule> | null = null;
+function loadShikiDiffModule(): Promise<ShikiDiffModule> {
+  if (!shikiDiffModulePromise) {
+    shikiDiffModulePromise = import("../../lib/shikiDiffHighlighter.ts");
+  }
+  return shikiDiffModulePromise;
+}
+
+function buildSplitRows(rows: readonly PatchRow[]): SplitDiffRow[] {
+  const out: SplitDiffRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const row = rows[i]!;
+    if (row.kind === "hunk" || row.kind === "note") {
+      out.push({ kind: "marker", rowIndex: i, row });
+      i += 1;
+      continue;
+    }
+    if (row.kind === "context") {
+      const cell = { rowIndex: i, row };
+      out.push({ kind: "pair", left: cell, right: cell });
+      i += 1;
+      continue;
+    }
+    const deletes: Array<{ rowIndex: number; row: PatchRow }> = [];
+    const adds: Array<{ rowIndex: number; row: PatchRow }> = [];
+    while (i < rows.length && rows[i]!.kind === "delete") {
+      deletes.push({ rowIndex: i, row: rows[i]! });
+      i += 1;
+    }
+    while (i < rows.length && rows[i]!.kind === "add") {
+      adds.push({ rowIndex: i, row: rows[i]! });
+      i += 1;
+    }
+    const count = Math.max(deletes.length, adds.length);
+    for (let k = 0; k < count; k += 1) {
+      out.push({ kind: "pair", left: deletes[k] ?? null, right: adds[k] ?? null });
+    }
+  }
+  return out;
+}
+
+function CodeTokens({ text, tokens }: { text: string; tokens?: DiffCodeToken[] }) {
+  if (!tokens || tokens.length === 0) return <>{text}</>;
+  return (
+    <>
+      {tokens.map((tok, i) => (
+        <span
+          key={i}
+          className="shiki-token"
+          data-shiki-token="true"
+          style={
+            tok.color || tok.fontStyle
+              ? {
+                  ...(tok.color ? { color: tok.color } : {}),
+                  ...(tok.fontStyle && (tok.fontStyle & 1) ? { fontStyle: "italic" } : {}),
+                  ...(tok.fontStyle && (tok.fontStyle & 2) ? { fontWeight: 600 } : {}),
+                }
+              : undefined
+          }
+        >
+          {tok.content}
+        </span>
+      ))}
+    </>
+  );
+}
 
 function DiffBinaryImagePreview({
   projectId,
@@ -232,6 +309,8 @@ function FileList({ files, patches, selected, onSelect, searchRef, scrollable = 
 function PatchLines({
   filePath,
   body,
+  theme,
+  viewMode,
   lineTarget,
   canComment,
   fileComments,
@@ -240,6 +319,8 @@ function PatchLines({
 }: {
   filePath: string;
   body: string;
+  theme: DiffThemeMode;
+  viewMode: "unified" | "split";
   lineTarget?: { id: number; line?: number; endLine?: number } | null;
   canComment?: boolean;
   fileComments: DiffLineComment[];
@@ -249,6 +330,7 @@ function PatchLines({
   const [expandedAll, setExpandedAll] = useState(false);
   const [editingRowIndex, setEditingRowIndex] = useState<number | null>(null);
   const [commentText, setCommentText] = useState("");
+  const [tokensByRow, setTokensByRow] = useState<Map<number, DiffCodeToken[]>>(() => new Map());
   const linesRef = useRef<HTMLDivElement>(null);
   const rows = useMemo(() => readPatchRows(body), [body]);
   const { anchorIndex, targetedIndices } = useMemo(
@@ -261,6 +343,82 @@ function PatchLines({
     () => (truncated ? rows.slice(0, DIFF_LINE_WINDOW) : rows),
     [rows, truncated],
   );
+  const splitRows = useMemo(
+    () => (viewMode === "split" ? buildSplitRows(visibleRows) : []),
+    [viewMode, visibleRows],
+  );
+
+  // Zero-WASM Shiki syntax highlighting with windowed chunking for >400-line files so scrolling stays 60fps.
+  useEffect(() => {
+    let cancelled = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const total = visibleRows.length;
+    if (total === 0) {
+      setTokensByRow(new Map());
+      return;
+    }
+
+    const run = async () => {
+      const mod = await loadShikiDiffModule();
+      if (cancelled) return;
+      if (total <= LAZY_HIGHLIGHT_THRESHOLD) {
+        const map = await mod.highlightPatchRowSlice(visibleRows, filePath, theme, { start: 0, end: total });
+        if (!cancelled) setTokensByRow(map);
+        return;
+      }
+
+      // Highlight the focused window first (centered on anchorIndex if jumping, else top 400 lines).
+      const focusStart =
+        anchorIndex >= 0
+          ? Math.max(0, Math.min(total - LAZY_HIGHLIGHT_THRESHOLD, anchorIndex - Math.floor(LAZY_HIGHLIGHT_THRESHOLD / 2)))
+          : 0;
+      const focusEnd = Math.min(total, focusStart + LAZY_HIGHLIGHT_THRESHOLD);
+      const initialMap = await mod.highlightPatchRowSlice(visibleRows, filePath, theme, {
+        start: focusStart,
+        end: focusEnd,
+      });
+      if (cancelled) return;
+      setTokensByRow(initialMap);
+
+      // Schedule remaining chunks lazily in 200-line slices to avoid blocking main-thread scroll frames.
+      const pendingRanges: Array<{ start: number; end: number }> = [];
+      for (let s = 0; s < focusStart; s += LAZY_HIGHLIGHT_BATCH) {
+        pendingRanges.push({ start: s, end: Math.min(focusStart, s + LAZY_HIGHLIGHT_BATCH) });
+      }
+      for (let s = focusEnd; s < total; s += LAZY_HIGHLIGHT_BATCH) {
+        pendingRanges.push({ start: s, end: Math.min(total, s + LAZY_HIGHLIGHT_BATCH) });
+      }
+
+      let cursor = 0;
+      const processNext = () => {
+        if (cancelled || cursor >= pendingRanges.length) return;
+        const nextRange = pendingRanges[cursor++]!;
+        void mod.highlightPatchRowSlice(visibleRows, filePath, theme, nextRange).then((chunk) => {
+          if (cancelled) return;
+          if (chunk.size > 0) {
+            setTokensByRow((prev) => {
+              const merged = new Map(prev);
+              for (const [k, v] of chunk) merged.set(k, v);
+              return merged;
+            });
+          }
+          if (cursor < pendingRanges.length) {
+            timers.push(setTimeout(processNext, 16));
+          }
+        });
+      };
+
+      if (pendingRanges.length > 0) {
+        timers.push(setTimeout(processNext, 16));
+      }
+    };
+
+    void run();
+    return () => {
+      cancelled = true;
+      for (const timer of timers) clearTimeout(timer);
+    };
+  }, [filePath, theme, visibleRows, anchorIndex]);
 
   useEffect(() => {
     if (!lineTarget || anchorIndex < 0) return;
@@ -269,7 +427,7 @@ function PatchLines({
     const reduced =
       typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     anchor.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
-  }, [lineTarget?.id, anchorIndex]);
+  }, [lineTarget?.id, anchorIndex, viewMode]);
 
   const submitRowComment = (row: { kind: "add" | "delete" | "context"; text: string; old?: number; next?: number }) => {
     const clean = commentText.trim();
@@ -285,6 +443,214 @@ function PatchLines({
     setCommentText("");
     setEditingRowIndex(null);
   };
+
+  const renderCommentCardsAndEditor = (
+    rowIndex: number,
+    row: PatchRow,
+    rowComments: DiffLineComment[],
+  ) => {
+    if (row.kind === "hunk" || row.kind === "note") return null;
+    const rowKind: "add" | "delete" | "context" = row.kind;
+    const isEditing = editingRowIndex === rowIndex;
+    return (
+      <>
+        {rowComments.map((item) => (
+          <div key={item.id} className="task-diff-line-comment-box" data-testid="task-diff-line-comment-card">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{item.comment}</div>
+              {onRemoveComment && (
+                <Button
+                  type="button"
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="删除批注"
+                  title="删除批注"
+                  onClick={() => onRemoveComment(item.id)}
+                >
+                  <X aria-hidden="true" className="size-3" />
+                </Button>
+              )}
+            </div>
+          </div>
+        ))}
+        {isEditing && (
+          <div className="task-diff-line-comment-box flex flex-col gap-2" data-testid="task-diff-line-comment-editor">
+            <Textarea
+              autoFocus
+              aria-label={`第 ${row.next ?? row.old ?? rowIndex + 1} 行审查批注`}
+              rows={2}
+              value={commentText}
+              onChange={(e) => setCommentText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setEditingRowIndex(null);
+                  setCommentText("");
+                } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  submitRowComment({ kind: rowKind, text: row.text, old: row.old, next: row.next });
+                }
+              }}
+              placeholder="输入批注…"
+              className="text-xs"
+            />
+            <div className="flex items-center justify-end gap-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                onClick={() => {
+                  setEditingRowIndex(null);
+                  setCommentText("");
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                data-testid="task-diff-line-comment-save"
+                disabled={!commentText.trim()}
+                onClick={() => submitRowComment({ kind: rowKind, text: row.text, old: row.old, next: row.next })}
+              >
+                添加批注
+              </Button>
+            </div>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  if (viewMode === "split") {
+    return (
+      <div ref={linesRef} className="task-diff-split-lines" data-testid="task-diff-split-lines">
+        {splitRows.map((entry, idx) => {
+          if (entry.kind === "marker") {
+            return (
+              <div key={`m-${entry.rowIndex}`} className="task-diff-marker" data-kind={entry.row.kind}>
+                {entry.row.text}
+              </div>
+            );
+          }
+
+          const { left, right } = entry;
+          const isSameContext = Boolean(left && right && left.rowIndex === right.rowIndex);
+          const leftComments = left
+            ? fileComments.filter(
+                (c) => (c.line ?? null) === (left.row.next ?? null) && (c.oldLine ?? null) === (left.row.old ?? null),
+              )
+            : [];
+          const rightComments =
+            right && !isSameContext
+              ? fileComments.filter(
+                  (c) => (c.line ?? null) === (right.row.next ?? null) && (c.oldLine ?? null) === (right.row.old ?? null),
+                )
+              : [];
+
+          return (
+            <Fragment key={`s-${idx}`}>
+              <div className="task-diff-split-row">
+                {left ? (
+                  <div
+                    className="task-diff-split-cell"
+                    data-kind={left.row.kind}
+                    data-commentable={canComment ? "true" : undefined}
+                    data-targeted={targetedIndices.has(left.rowIndex) ? "true" : undefined}
+                    data-target-anchor={left.rowIndex === anchorIndex ? "true" : undefined}
+                  >
+                    <span className="task-diff-gutter" title="旧行号">
+                      {canComment && (
+                        <button
+                          type="button"
+                          data-testid="task-diff-line-comment-btn"
+                          className="task-diff-comment-trigger touch-visible"
+                          title="给此行添加审查批注"
+                          aria-label={`给第 ${left.row.old ?? left.row.next ?? left.rowIndex + 1} 行添加批注`}
+                          onClick={() => {
+                            setEditingRowIndex(editingRowIndex === left.rowIndex ? null : left.rowIndex);
+                            setCommentText("");
+                          }}
+                        >
+                          <MessageSquarePlus aria-hidden="true" className="size-3" />
+                        </button>
+                      )}
+                      {left.row.old}
+                    </span>
+                    <span className="task-diff-sign">{left.row.kind === "delete" ? "−" : ""}</span>
+                    <code>
+                      <CodeTokens text={left.row.text} tokens={tokensByRow.get(left.rowIndex)} />
+                    </code>
+                  </div>
+                ) : (
+                  <div className="task-diff-split-cell" data-kind="empty" aria-hidden="true">
+                    <span className="task-diff-gutter" />
+                    <span className="task-diff-sign" />
+                    <code />
+                  </div>
+                )}
+
+                {right ? (
+                  <div
+                    className="task-diff-split-cell"
+                    data-kind={right.row.kind}
+                    data-commentable={canComment ? "true" : undefined}
+                    data-targeted={targetedIndices.has(right.rowIndex) ? "true" : undefined}
+                    data-target-anchor={!isSameContext && right.rowIndex === anchorIndex ? "true" : undefined}
+                  >
+                    <span className="task-diff-gutter" title="新行号">
+                      {canComment && !isSameContext && (
+                        <button
+                          type="button"
+                          data-testid="task-diff-line-comment-btn"
+                          className="task-diff-comment-trigger touch-visible"
+                          title="给此行添加审查批注"
+                          aria-label={`给第 ${right.row.next ?? right.row.old ?? right.rowIndex + 1} 行添加批注`}
+                          onClick={() => {
+                            setEditingRowIndex(editingRowIndex === right.rowIndex ? null : right.rowIndex);
+                            setCommentText("");
+                          }}
+                        >
+                          <MessageSquarePlus aria-hidden="true" className="size-3" />
+                        </button>
+                      )}
+                      {right.row.next}
+                    </span>
+                    <span className="task-diff-sign">{right.row.kind === "add" ? "+" : ""}</span>
+                    <code>
+                      <CodeTokens text={right.row.text} tokens={tokensByRow.get(right.rowIndex)} />
+                    </code>
+                  </div>
+                ) : (
+                  <div className="task-diff-split-cell" data-kind="empty" aria-hidden="true">
+                    <span className="task-diff-gutter" />
+                    <span className="task-diff-sign" />
+                    <code />
+                  </div>
+                )}
+              </div>
+              {left && renderCommentCardsAndEditor(left.rowIndex, left.row, leftComments)}
+              {right && !isSameContext && renderCommentCardsAndEditor(right.rowIndex, right.row, rightComments)}
+            </Fragment>
+          );
+        })}
+        {truncated && (
+          <div className="flex items-center justify-center border-t border-border py-3">
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="task-diff-expand-lines"
+              onClick={() => setExpandedAll(true)}
+            >
+              展开剩余 +{rows.length - DIFF_LINE_WINDOW} 行
+            </Button>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div ref={linesRef} className="task-diff-lines">
@@ -311,7 +677,7 @@ function PatchLines({
                   <button
                     type="button"
                     data-testid="task-diff-line-comment-btn"
-                    className="task-diff-comment-trigger"
+                    className="task-diff-comment-trigger touch-visible"
                     title="给此行添加审查批注"
                     aria-label={`给第 ${next ?? old ?? index + 1} 行添加批注`}
                     onClick={() => {
@@ -326,71 +692,11 @@ function PatchLines({
               </span>
               <span className="task-diff-gutter" title="新行号">{next}</span>
               <span className="task-diff-sign">{kind === "add" ? "+" : kind === "delete" ? "−" : ""}</span>
-              <code>{text}</code>
+              <code>
+                <CodeTokens text={text} tokens={tokensByRow.get(index)} />
+              </code>
             </div>
-            {rowComments.map((item) => (
-              <div key={item.id} className="task-diff-line-comment-box" data-testid="task-diff-line-comment-card">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1 whitespace-pre-wrap text-foreground">{item.comment}</div>
-                  {onRemoveComment && (
-                    <Button
-                      type="button"
-                      size="icon-xs"
-                      variant="ghost"
-                      aria-label="删除批注"
-                      title="删除批注"
-                      onClick={() => onRemoveComment(item.id)}
-                    >
-                      <X aria-hidden="true" className="size-3" />
-                    </Button>
-                  )}
-                </div>
-              </div>
-            ))}
-            {isEditing && (
-              <div className="task-diff-line-comment-box flex flex-col gap-2" data-testid="task-diff-line-comment-editor">
-                <Textarea
-                  autoFocus
-                  aria-label={`第 ${next ?? old ?? index + 1} 行审查批注`}
-                  rows={2}
-                  value={commentText}
-                  onChange={(e) => setCommentText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      setEditingRowIndex(null);
-                      setCommentText("");
-                    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                      e.preventDefault();
-                      submitRowComment({ kind, text, old, next });
-                    }
-                  }}
-                  placeholder="输入批注…"
-                  className="text-xs"
-                />
-                <div className="flex items-center justify-end gap-2">
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    onClick={() => {
-                      setEditingRowIndex(null);
-                      setCommentText("");
-                    }}
-                  >
-                    取消
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    data-testid="task-diff-line-comment-save"
-                    disabled={!commentText.trim()}
-                    onClick={() => submitRowComment({ kind, text, old, next })}
-                  >
-                    添加批注
-                  </Button>
-                </div>
-              </div>
-            )}
+            {renderCommentCardsAndEditor(index, row, rowComments)}
           </Fragment>
         );
       })}
@@ -464,7 +770,11 @@ export function TaskDiffView({
   const [activeLineTarget, setActiveLineTarget] = useState<DiffFileTarget | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [wrap, setWrap] = useState(false);
+  const [viewMode, setViewMode] = useState<"unified" | "split">("unified");
+  const [detailWidth, setDetailWidth] = useState(0);
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [canOpenInLocalEditor, setCanOpenInLocalEditor] = useState(false);
+  const resolvedTheme = useUiStore((s) => s.resolvedTheme);
   const showToast = useUiStore((s) => s.showToast);
 
   useEffect(() => {
@@ -493,9 +803,23 @@ export function TaskDiffView({
     };
   }, [worktreePath, nodeId]);
   const layoutRef = useRef<HTMLDivElement>(null);
+  const detailRef = useRef<HTMLElement>(null);
   const navRef = useRef<HTMLElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    const node = detailRef.current;
+    if (!node) return;
+    const sync = () => setDetailWidth(node.getBoundingClientRect().width);
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  const canSplit = detailWidth >= SPLIT_VIEW_MIN_WIDTH;
+  const effectiveViewMode: "unified" | "split" = viewMode === "split" && canSplit ? "split" : "unified";
   const patches = useMemo(() => indexFilePatches(observation), [observation]);
   const comparison = useMemo(
     () =>
@@ -567,6 +891,11 @@ export function TaskDiffView({
     return () => resize.disconnect();
   }, [pickerOpen]);
 
+  const isFileCollapsed = Boolean(file && collapsedFiles[file.path]);
+  const toggleFileCollapsed = (filePath: string) => {
+    setCollapsedFiles((prev) => ({ ...prev, [filePath]: !prev[filePath] }));
+  };
+
   let content: ReactNode;
   let isStatusBlock = false;
   let isErrorBlock = false;
@@ -610,6 +939,23 @@ export function TaskDiffView({
         </EmptyHeader>
       </Empty>
     );
+  } else if (file && isFileCollapsed) {
+    content = (
+      <div className="task-diff-collapsed-notice" data-testid="task-diff-file-collapsed-notice">
+        <span>已折叠 {file.path}</span>
+        {selectedFileStats?.hasStats && (
+          <span className="task-diff-file-head-stats">
+            {selectedFileStats.additions > 0 && <span className="task-diff-stat-add">+{selectedFileStats.additions}</span>}
+            {selectedFileStats.deletions > 0 && (
+              <span className="task-diff-stat-del">{DIFF_MINUS_SIGN}{selectedFileStats.deletions}</span>
+            )}
+          </span>
+        )}
+        <Button type="button" size="xs" variant="outline" onClick={() => toggleFileCollapsed(file.path)}>
+          展开差异
+        </Button>
+      </div>
+    );
   } else if (patch?.kind === "binary" || patch?.kind === "omitted") {
     const fallbackLabel =
       patch.kind === "omitted" ? DIFF_COPY.omittedFile : DIFF_COPY.binaryFile;
@@ -633,6 +979,8 @@ export function TaskDiffView({
       <PatchLines
         filePath={file.path}
         body={patch.body}
+        theme={resolvedTheme}
+        viewMode={effectiveViewMode}
         lineTarget={currentLineTarget}
         canComment={canComment}
         fileComments={fileComments}
@@ -711,6 +1059,30 @@ export function TaskDiffView({
           </span>
         )}
         <div className="ms-auto flex shrink-0 items-center gap-1">
+          <SegmentedControl size="sm" role="group" aria-label="Diff 布局模式" className="p-0.5">
+            <SegmentedControlItem
+              data-testid="task-diff-mode-unified"
+              aria-pressed={effectiveViewMode === "unified"}
+              data-checked={effectiveViewMode === "unified" ? "" : undefined}
+              title="统一视图 (Unified)"
+              className="h-5 px-1.5 text-[11px]"
+              onClick={() => setViewMode("unified")}
+            >
+              <Rows3 aria-hidden="true" className="size-3" />
+              <span className="hidden sm:inline">统一</span>
+            </SegmentedControlItem>
+            <SegmentedControlItem
+              data-testid="task-diff-mode-split"
+              aria-pressed={effectiveViewMode === "split"}
+              data-checked={effectiveViewMode === "split" ? "" : undefined}
+              title={canSplit ? "分栏视图 (Split)" : "分栏视图（面板宽度 ≥ 680px 时自动启用）"}
+              className="h-5 px-1.5 text-[11px]"
+              onClick={() => setViewMode("split")}
+            >
+              <Columns2 aria-hidden="true" className="size-3" />
+              <span className="hidden sm:inline">分栏</span>
+            </SegmentedControlItem>
+          </SegmentedControl>
           <Button size="icon-xs" variant="ghost" aria-label="刷新 Diff" title="刷新 Diff" disabled={request.fetching}
             onClick={request.refresh}>
             {request.fetching ? <Spinner className="size-3.5" /> : <RefreshCw aria-hidden="true" className="size-3.5" />}
@@ -735,9 +1107,26 @@ export function TaskDiffView({
             <FileList files={files} patches={patches} selected={file?.path} onSelect={selectFileManually} scrollable />
           </nav>
         )}
-        <section className="task-diff-detail" aria-label="文件差异">
+        <section ref={detailRef} className="task-diff-detail" aria-label="文件差异">
           {file && (
             <div className="task-diff-file-head">
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                data-testid="task-diff-file-collapse"
+                aria-expanded={!isFileCollapsed}
+                aria-label={isFileCollapsed ? "展开文件差异" : "折叠文件差异"}
+                title={isFileCollapsed ? "展开文件差异" : "折叠文件差异"}
+                className="size-5 shrink-0 text-muted-foreground"
+                onClick={() => toggleFileCollapsed(file.path)}
+              >
+                {isFileCollapsed ? (
+                  <ChevronRight aria-hidden="true" className="size-3.5" />
+                ) : (
+                  <ChevronDown aria-hidden="true" className="size-3.5" />
+                )}
+              </Button>
               <span
                 className="task-diff-file-status"
                 data-status={file.status}
@@ -810,6 +1199,8 @@ export function TaskDiffView({
             key={file?.path}
             className="task-diff-patch"
             data-wrap={wrap}
+            data-diff-layout={effectiveViewMode}
+            data-split-available={canSplit ? "true" : "false"}
             overscrollContain
             viewportProps={{ "data-testid": "task-diff-patch" }}
           >

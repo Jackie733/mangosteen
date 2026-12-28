@@ -97,6 +97,7 @@ import {
   COMPOSER_LAYOUT_SYNC_EVENT,
   type ComposerLayoutSyncDetail,
 } from "./composer/ComposerHintLine.tsx";
+import { SelectionIsland } from "./conversation/SelectionIsland.tsx";
 import { ReviewCard } from "./ReviewCard.tsx";
 import { useWidgetActions } from "./WidgetActionContext.tsx";
 
@@ -705,6 +706,7 @@ function AssistantMessageItem({
                   <div
                     key={block.id}
                     data-testid={`msg-prose-block-${block.id}`}
+                    data-assistant-prose="true"
                     className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                   >
                     <MarkdownContent
@@ -723,6 +725,7 @@ function AssistantMessageItem({
                 <div
                   key={block.id}
                   data-testid={`msg-prose-block-${block.id}`}
+                  data-assistant-prose="true"
                   className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                 >
                   <MarkdownContent
@@ -803,6 +806,7 @@ function AssistantMessageItem({
                 <div
                   key={`persisted-prose-${blockIdx}`}
                   data-testid={`msg-prose-block-persisted-${blockIdx}`}
+                  data-assistant-prose="true"
                   className={blockIdx === 0 ? "mb-2 min-w-0" : "my-2 min-w-0"}
                 >
                   <MarkdownContent
@@ -926,12 +930,14 @@ function AssistantMessageItem({
           )}
 
           {displayedContentText ? (
-            <MarkdownContent
-              reading
-              content={displayedContentText}
-              streaming={streaming}
-              scopeKey={markdownScopeKey}
-            />
+            <div data-assistant-prose={streaming ? undefined : "true"} className="min-w-0">
+              <MarkdownContent
+                reading
+                content={displayedContentText}
+                streaming={streaming}
+                scopeKey={markdownScopeKey}
+              />
+            </div>
           ) : null}
 
           {inlineScratchHtmlFiles.length > 0 && (
@@ -1303,8 +1309,45 @@ export function MessageFeed({
   ) => Promise<void> | void;
 }) {
   const addAttachments = useDraftStore((s) => s.addAttachments);
+  const patchDraft = useDraftStore((s) => s.patchDraft);
   const showToast = useUiStore((s) => s.showToast);
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
+
+  const formatAnchoredProseQuote = useCallback((quoteText: string, followUp?: string) => {
+    const quotedLines = quoteText
+      .trim()
+      .split("\n")
+      .map((line) => (line ? `> ${line}` : ">"))
+      .join("\n");
+    return followUp ? `${quotedLines}\n\n${followUp}` : `${quotedLines}\n\n`;
+  }, []);
+
+  const handleQuoteAssistantProse = useCallback(
+    (text: string): boolean => {
+      if (!taskId || taskClosed) return false;
+      const snippet = formatAnchoredProseQuote(text);
+      const prev = useDraftStore.getState().getDraft(taskId).text;
+      const trimmedPrev = prev.trimEnd();
+      patchDraft(taskId, { text: trimmedPrev ? `${trimmedPrev}\n\n${snippet}` : snippet });
+      showToast("已引用选中片段到输入框", "info");
+      return true;
+    },
+    [formatAnchoredProseQuote, patchDraft, showToast, taskClosed, taskId],
+  );
+
+  const handleAskAssistantProse = useCallback(
+    (quoteText: string, question: string): boolean => {
+      if (!taskId || taskClosed) return false;
+      const followUp = question.trim() || "请进一步解释这段内容：";
+      const snippet = formatAnchoredProseQuote(quoteText, followUp);
+      const prev = useDraftStore.getState().getDraft(taskId).text;
+      const trimmedPrev = prev.trimEnd();
+      patchDraft(taskId, { text: trimmedPrev ? `${trimmedPrev}\n\n${snippet}` : snippet });
+      showToast("已将追问内容放入输入框", "info");
+      return true;
+    },
+    [formatAnchoredProseQuote, patchDraft, showToast, taskClosed, taskId],
+  );
   const { data: scratchFilesData } = useScratchFilesQuery(projectId, taskId, isGeneral);
 
   const runsById = useMemo(() => {
@@ -2170,6 +2213,17 @@ export function MessageFeed({
         turnElementsRef={turnElementsRef}
         scrollToBottomSignal={scrollToBottomSignal}
         onSelectTurn={handleSelectTurn}
+      />
+
+      <SelectionIsland
+        containerRef={contentRef}
+        identity={`${projectId ?? "__local__"}/${taskId ?? ""}`}
+        disabled={!taskId || taskClosed}
+        scopeSelector='[data-assistant-prose="true"]'
+        testId="message-selection-island"
+        quoteButtonTestId="message-quote-add-btn"
+        onQuote={handleQuoteAssistantProse}
+        onAsk={handleAskAssistantProse}
       />
 
       {showScrollToBottom && (

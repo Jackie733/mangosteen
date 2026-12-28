@@ -277,6 +277,60 @@
   [data-kind="delete"] > .task-diff-sign { color: var(--status-danger-text); }
   .task-diff-line > code { padding-inline-end: var(--space-3); white-space: pre; tab-size: 4; }
 
+  .shiki-token {
+    font-style: normal;
+  }
+
+  /* Side-by-side Split Diff Layout (active when container >= 680px and split mode is selected) */
+  .task-diff-split-lines {
+    min-width: 100%;
+    padding-bottom: var(--space-3);
+    font: var(--type-xs) / 20px var(--mono);
+  }
+
+  .task-diff-split-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    min-height: 20px;
+  }
+
+  .task-diff-split-cell {
+    position: relative;
+    display: grid;
+    grid-template-columns: 5ch 2ch minmax(0, 1fr);
+    min-width: 0;
+    min-height: 20px;
+  }
+
+  .task-diff-split-cell:first-child {
+    border-right: 1px solid var(--border);
+  }
+
+  .task-diff-split-cell[data-kind="add"] { background: var(--status-success-soft); }
+  .task-diff-split-cell[data-kind="delete"] { background: var(--status-danger-soft); }
+  .task-diff-split-cell[data-kind="empty"] {
+    background: color-mix(in srgb, var(--surface-sunken) 70%, transparent);
+  }
+  .task-diff-split-cell[data-targeted="true"] {
+    box-shadow: inset 3px 0 0 var(--brand);
+    background: color-mix(in srgb, var(--brand) 18%, var(--surface-paper));
+  }
+
+  .task-diff-split-cell[data-commentable="true"]:hover .task-diff-comment-trigger,
+  .task-diff-split-cell[data-commentable="true"]:focus-within .task-diff-comment-trigger {
+    opacity: 1;
+  }
+
+  .task-diff-split-cell > code {
+    min-width: 0;
+    overflow-x: auto;
+    padding-inline-end: var(--space-2);
+    white-space: pre;
+    tab-size: 4;
+    scrollbar-width: none;
+  }
+  .task-diff-split-cell > code::-webkit-scrollbar { display: none; }
+
   .task-diff-marker {
     padding: 0 var(--space-3);
     white-space: pre;
@@ -289,10 +343,21 @@
     color: var(--muted-foreground);
   }
 
-  .task-diff-patch[data-wrap="true"] .task-diff-lines { min-width: 0; }
-  .task-diff-patch[data-wrap="true"] :is(.task-diff-line > code, .task-diff-marker) {
+  .task-diff-patch[data-wrap="true"] .task-diff-lines,
+  .task-diff-patch[data-wrap="true"] .task-diff-split-lines { min-width: 0; }
+  .task-diff-patch[data-wrap="true"] :is(.task-diff-line > code, .task-diff-split-cell > code, .task-diff-marker) {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .task-diff-collapsed-notice {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    padding: var(--space-6) var(--space-4);
+    color: var(--muted-foreground);
+    font-size: var(--type-xs);
   }
 
   .task-diff-metadata { padding: var(--space-3); font: var(--type-xs) / 20px var(--mono); }
@@ -319,5 +384,84 @@
     .task-diff-wide-count { display: inline; color: var(--muted-foreground); font-size: var(--type-xs); font-variant-numeric: tabular-nums; }
     .task-diff-workspace[data-has-files="true"] { grid-template-columns: 192px minmax(0, 1fr); }
     .task-diff-nav { display: flex; }
+  }
+
+  /* Expanded Desktop Inspector: widen resize cap from 50cqw to 68cqw while guaranteeing CenterStage >= 420px. */
+  @media (min-width: 960px) {
+    [data-shell-tier="expanded"] .mangosteen-panel[data-side="right"] {
+      --mangosteen-panel-limit: max(360px, min(68cqw, calc(100cqw - 420px)));
+      --mangosteen-panel-size: 50cqw;
+    }
+  }
+
+  /* Subtle iOS-style top scroll-fade mask below the 48px fullscreen header. */
+  .inspector-fullscreen-fade {
+    pointer-events: none;
+    position: absolute;
+    inset-inline: 0;
+    top: 0;
+    z-index: var(--z-sticky);
+    height: 14px;
+    background: linear-gradient(to bottom, var(--surface-paper) 0%, transparent 100%);
+  }
+
+  /* Horizontal split resizer between Diff and docked Terminal inside Inspector. */
+  .dual-terminal-resizer {
+    position: relative;
+    height: 6px;
+    flex: none;
+    cursor: row-resize;
+    border-top: 1px solid var(--border);
+    background: var(--surface-sunken);
+    touch-action: none;
+  }
+
+  .dual-terminal-resizer::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 36px;
+    height: 2px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    transition: background-color 120ms ease, width 120ms ease;
+  }
+
+  .dual-terminal-resizer:is(:hover, :focus-visible, [data-dragging])::after {
+    width: 52px;
+    background: var(--brand);
+  }
+
+  .dual-terminal-resizer:focus-visible {
+    outline: none;
+  }
+
+  body:has(.dual-terminal-resizer[data-dragging]) {
+    cursor: row-resize;
+    user-select: none;
+  }
+
+  /* SelectionIsland calm morph transition (opacity-only appear so getBoundingClientRect never shifts). */
+  .selection-island {
+    animation: selection-island-in 120ms ease-out both;
+    transition: border-radius 160ms cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  @keyframes selection-island-in {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .selection-island {
+      animation: none;
+      transition: none;
+    }
   }
 }
