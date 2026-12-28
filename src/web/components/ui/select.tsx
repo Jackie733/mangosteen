@@ -100,7 +100,7 @@ export function SelectPopup({
         alignItemWithTrigger={alignItemWithTrigger}
         alignOffset={alignOffset}
         anchor={anchor}
-        className={cn("z-[70] select-none", positionerClassName)}
+        className={cn("z-[var(--z-fullscreen)] select-none", positionerClassName)}
         data-slot="select-positioner"
         side={side}
         sideOffset={sideOffset}

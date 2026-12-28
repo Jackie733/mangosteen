@@ -172,9 +172,6 @@
   --token-surface-subtle: var(--surface-sunken);
   --token-ink: var(--text-primary);
   --token-accent: var(--brand);
-  --token-success: var(--status-success-raw);
-  --token-warning: var(--status-warning-raw);
-  --token-danger: var(--status-danger-raw);
 
   --background: var(--surface-paper);
   --foreground: var(--text-primary);
@@ -212,24 +209,11 @@
   --ring: var(--brand);
   --backdrop: color-mix(in srgb, var(--text-primary) 32%, transparent);
 
-  /* Legacy compatibility aliases */
-  --bg: var(--surface-paper);
-  --surface-subtle: var(--surface-sunken);
-  --surface-2: var(--surface);
-  --text: var(--text-primary);
-  --muted: var(--muted-foreground);
-  --accent: var(--brand);
-  --accent-contrast: var(--brand-foreground);
-  --accent-soft: var(--brand-soft);
-
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   /* Long-form text is a separate role from the compact five-step UI scale. */
   --fs-reading: 0.9375rem;
-  --fs-meta: var(--type-xs);
-  --fs-micro: var(--type-xs);
   --ease-drawer-enter: cubic-bezier(0.23, 1, 0.32, 1);
-  --ease-drawer-exit: cubic-bezier(0.215, 0.61, 0.355, 1);
 }
 
 [data-theme="dark"] {

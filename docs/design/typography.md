@@ -1,47 +1,38 @@
 # 排版：让任务易扫读，让回复可长读
 
-[导航](README.md) · [设计变量](tokens.md) · [阅读场景测试](../../tests/web/reading_layout_browser.test.ts)
+[导航](README.md) · [设计变量](tokens.md) · [markdown.css](../../src/web/styles/markdown.css) · [阅读场景测试](../../tests/web/reading_layout_browser.test.ts)
 
-## 先选文字角色
+## 五档界面字号标尺
 
-下表是工作台的基础字号。数值按浏览器根字号 16px 换算，行高指工具类的默认值。组件显式指定的行高会覆盖默认值。
+以下五档用于控件、列表与面板框架（按浏览器根字号 16px 换算，定义于 [tokens.css](../../src/web/styles/tokens.css)）：
 
-| 工具类 | 字号 / 行高 | 使用建议 |
+| 工具类 / 变量 | 字号 / 行高 | 使用建议 |
 | --- | --- | --- |
-| `text-xs` | 12 / 16px | 时间、计数、快捷键、次要标签 |
-| `text-sm` | 13 / 20px | 任务名、工具摘要、设置导航 |
-| `text-base` | 14 / 24px | 常规界面文字、面板标题 |
-| `text-lg` | 16 / 24px | 对话框标题和重要分组 |
-| `text-xl` | 20 / 28px | 页面主标题、空状态标题 |
+| `text-xs` / `--type-xs` | 12 / 16px | 时间、计数、快捷键、Diff 统计、次要标签 |
+| `text-sm` / `--type-sm` | 13 / 20px | 任务名、`WorkLog` 摘要、设置导航 |
+| `text-base` / `--type-base` | 14 / 24px | 常规界面文字、顶栏标题、面板标题 |
+| `text-lg` / `--type-lg` | 16 / 24px | 对话框标题、分组主标题 |
+| `text-xl` / `--type-xl` | 20 / 28px | 页面主标题、空状态标题 |
 
-阅读内容与普通控件分别设置。基础样式中的 `--fs-meta` 与 `--fs-micro` 都是 12px。11px 微型标注、28px 展示标题仅在有明确空间或品牌需求时单独评估，不属于现有五档工具类。
+## 阅读测度（对话与计划）
 
-## 对话和计划
+[MarkdownContent](../../src/web/components/mangosteen/MarkdownContent.tsx) 的 `reading` 变体（`.console-msg-reading`）将长文阅读与紧凑控件分离，主阅读柱宽度上限 `max-w-[768px]`（`720px` 正文与 Composer 对齐同一轴线）：
 
-[PR #53](https://github.com/Jackie733/mangosteen/pull/53) 的阅读样式可由 [MarkdownContent](../../src/web/components/mangosteen/MarkdownContent.tsx) 的 `reading` 属性启用。检查当前分支是否已包含这个属性。改动前的默认对话为 14/24px，计划预览为 13/24px。
-
-| 阅读场景 | 目标 | 检查方式 |
+| 阅读元素 | 规范 | 说明 |
 | --- | --- | --- |
-| 回复、用户消息、计划和输入框 | `--fs-reading` 取 0.9375rem，行高 1.6 | 默认 15/24px，改变根字号后检查降部与输入框高度 |
-| Markdown H1 至 H4 | 默认约 20、18、16、15px，字重 600 | 小标题可与正文同大，靠上下距离分组 |
-| 中文及混排段落 | 最大 40ic，回退 40em | 默认约 600px，窄栏由容器决定 |
-| 代码、表格、图片、图表 | 使用可用栏宽 | 宽内容在自己的区域滚动或按用户设置换行 |
-| 行内代码 | 相对宿主字号约 0.875em，至少 12px | 短命令尽量同行，长路径可折行 |
+| 对话回复、用户消息与 Plan 正文 | `--fs-reading: 0.9375rem`（15px），行高 `1.6` | 独立于 5 档控件字号 |
+| Markdown H1–H4 | 约 20 / 18 / 16 / 15px，字重 600，`text-wrap: balance` | H1–H3 配合微负字距，章节前留白 24px |
+| 中英文混排段落 | `max-inline-size: 40ic`（回退 `40em`） | 仅作用于纯文本段落、列表与引用 |
+| 代码块、表格、图片、Mermaid | 占满可用阅读栏宽 | 在自身容器内滚动或换行，不受 `40ic` 挤压 |
+| 行内代码（`.console-file-ref`） | `max(12px, 0.875em)`，`--surface-sunken` 底色 | 短命令尽量同行，长路径允许折行 |
 
-英文占主导且语言已知的长文可单独试验 55–65ch。`ch` 衡量数字 0 的宽度，实际字符数会随字体变化。当前工作台不自动识别英文段落。避免给整个消息容器加 `max-width`，否则表格也会被收窄。
+## 混排、数字与移动端防缩放
 
-## 混排和断行
+- **中西文留白**：阅读流启用 `text-autospace: normal`；代码块、行内代码、`<kbd>` 与文件引用徽章显式设置 `text-autospace: no-autospace`，保证复制原文不失真。
+- **断行策略**：流式结束后段落启用 `text-wrap: pretty`，流式进行中保持普通换行防止行尾回跳；长路径与 URL 使用 `overflow-wrap: anywhere`；Diff 与终端保持等宽字符网格。
+- **等宽数字**：`TaskRow` 时间戳、`+add −del`、`WorkLog` 步骤数与耗时、费用计数一律使用 `tabular-nums`，避免位数变化引起水平抖动。
+- **移动端输入防缩放**：[shell.css](../../src/web/styles/shell.css) 在 `< 768px` 或粗指针设备上强制文本输入类控件（`input`、`textarea`、`select`）为 `font-size: 16px`，彻底阻止 iOS Safari / WebKit 聚焦自动放大页面。
 
-- 固定文案可按语义分组。数值与单位需要同行时用不换行空格，例如 `128&nbsp;GB`。动态回复保留原文。
-- 在支持的浏览器中使用 `text-autospace: normal` 增加中西文视觉间距。代码、键帽、文件引用需保持原始间距。复制与引用要验证实际字符串。
-- 多行标题用 `text-wrap: balance`。正文在输出结束后尝试 `pretty`，流式期间保持普通换行。切换时检查用户正在读的段落位置。
-- 对无法预测的路径和 URL 使用 `overflow-wrap: anywhere`。代码块、Diff、终端保留各自的空白和横向滚动策略。
-- 计数、费用和耗时用 `tabular-nums`。从 99 到 100 会增加一位，必要时预留宽度并让数字靠末端对齐。
+## 字体与验收
 
-## 字体评估
-
-延续 [系统字体栈](../../src/web/styles.css)。比较候选字体时在相同视口下同时看 `Il1 O0 rn m`、`gypq`、`修复API第2次重试` 和真实长段落。特别检查字形基线、英文小写字高、12px 的辨识度、Windows 与 macOS 的回退差异。引入字体文件前评估离线可用性、体积和首次加载重排。
-
-## 验收示例
-
-让 Agent 流式输出两个段落、一行命令和一个表格。上滚到第一段，等输出完成，再打开右栏。确认阅读位置可追踪，表格保留完整可用宽度，复制的命令与原字符串一致。用 [验收清单](review-checklist.md) 记录视口、测量值与未覆盖平台。
+沿用系统无衬线与等宽字体栈（`--sans` / `--mono`），优先保障零网络字体重排与离线可用性。修改排版样式后运行 `bun test tests/web/reading_layout_browser.test.ts` 验证正文溢出、标题间距与原文保真。

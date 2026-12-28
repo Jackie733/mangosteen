@@ -105,7 +105,7 @@ function Toasts({
         aria-live="polite"
         aria-relevant="additions text"
         className={cn(
-          "pointer-events-none fixed z-60 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-inset:--spacing(4)]",
+          "pointer-events-none fixed z-[var(--z-toast)] mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-inset:--spacing(4)]",
           // Vertical positioning (safe-area aware on mobile top-center)
           "data-[position*=top]:top-[calc(var(--toast-inset)+env(safe-area-inset-top,0px))]",
           "data-[position*=bottom]:bottom-[calc(var(--toast-inset)+env(safe-area-inset-bottom,0px))]",
@@ -127,7 +127,7 @@ function Toasts({
             <Toast.Root
               key={toast.id}
               className={cn(
-                "pointer-events-auto absolute z-[calc(9999-var(--toast-index))] h-(--toast-calc-height) w-full select-none rounded-lg border border-border bg-popover text-popover-foreground [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s,background-color_.5s] data-expanded:bg-popover",
+                "pointer-events-auto absolute z-[calc(var(--z-toast)-var(--toast-index))] h-(--toast-calc-height) w-full select-none rounded-lg border border-border bg-popover text-popover-foreground [transition:transform_.5s_cubic-bezier(.22,1,.36,1),opacity_.5s,height_.15s,background-color_.5s] data-expanded:bg-popover",
                 "data-[type=error]:border-destructive/40 data-[type=error]:bg-destructive/10 data-[type=error]:data-expanded:bg-destructive/10",
                 // Base positioning using data-position
                 "data-[position*=right]:right-0 data-[position*=right]:left-auto",
@@ -256,7 +256,7 @@ function AnchoredToasts({
           return (
             <Toast.Positioner
               key={toast.id}
-              className="z-60 max-w-[min(--spacing(64),var(--available-width))]"
+              className="z-[var(--z-toast)] max-w-[min(--spacing(64),var(--available-width))]"
               data-slot="toast-positioner"
               sideOffset={positionerProps.sideOffset ?? 4}
               toast={toast}

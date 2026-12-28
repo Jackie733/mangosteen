@@ -189,7 +189,7 @@ export function ModelTargetSettings({
           anchor={anchorRef}
           className="w-[min(380px,calc(100vw-2rem))] overflow-hidden rounded-xl p-0"
           finalFocus={(closeType) => (closeType === "keyboard" ? triggerRef.current : false)}
-          positionerClassName="z-[80]"
+          positionerClassName="z-[var(--z-toast)]"
           sideOffset={6}
           viewportClassName="p-0"
         >
