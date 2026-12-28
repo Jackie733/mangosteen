@@ -1,3 +1,7 @@
+import { THEME_COLOR_META } from "./themeRoles.ts";
+
+export { THEME_COLOR_META };
+
 export type ThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
@@ -78,6 +82,22 @@ export function applyResolvedThemeToDom(
   document.documentElement.setAttribute("data-theme", resolvedTheme);
   if (themeMode) {
     document.documentElement.setAttribute("data-theme-mode", themeMode);
+  }
+  const color = THEME_COLOR_META[resolvedTheme];
+  const byId =
+    typeof document.getElementById === "function"
+      ? document.getElementById("mgs-theme-color")
+      : null;
+  if (byId && byId.tagName.toLowerCase() === "meta") {
+    byId.setAttribute("content", color);
+    return;
+  }
+  const fallback =
+    typeof document.querySelector === "function"
+      ? document.querySelector('meta[name="theme-color"]')
+      : null;
+  if (fallback) {
+    fallback.setAttribute("content", color);
   }
 }
 
