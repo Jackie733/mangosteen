@@ -223,7 +223,9 @@ export async function handleTaskDeliveryRoutes(
     const res = await syncTaskPrStatus(base, taskId, {
       githubDeps: ctx.githubDeps,
       forceDiscardWorktree: body.forceDiscardWorktree === true,
-      isTaskBusy: ctx.executor.isTaskBusy(base, taskId),
+      checkTaskBusy: () => ctx.executor.isTaskBusy(base, taskId, { ignoreExclusive: true }),
+      withCleanupLock: (fn) =>
+        ctx.executor.withExclusiveTaskLock(base, taskId, "当前任务正在运行，无法清理 Worktree", fn),
     });
     if (res.cleanedWorktree) {
       ctx.executor.evictTaskWorkers(base, taskId, "sync_pr_cleanup");

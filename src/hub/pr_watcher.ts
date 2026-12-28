@@ -14,7 +14,8 @@ export interface PrWatcherOptions {
   getRoots: () => string[];
   intervalMs?: number;
   githubDeps?: GitHubCommandDeps;
-  isTaskBusy?: (root: string, taskId: string) => boolean;
+  isTaskBusy?: (root: string, taskId: string, opts?: { ignoreExclusive?: boolean }) => boolean;
+  withExclusiveTaskLock?: <T>(root: string, taskId: string, busyMessage: string, fn: () => Promise<T>) => Promise<T>;
   onTaskUpdated?: (root: string, taskId: string) => void;
   onWorktreeCleaned?: (root: string, taskId: string) => void;
   onAttention?: (event: {
@@ -109,7 +110,13 @@ export class PrWatcher {
           try {
             const res = await syncTaskPrStatus(target.root, target.taskId, {
               safeAutoCleanup: true,
-              isTaskBusy: this.opts.isTaskBusy?.(target.root, target.taskId) ?? false,
+              checkTaskBusy: () => this.opts.isTaskBusy?.(target.root, target.taskId, { ignoreExclusive: true }) ?? false,
+              ...(this.opts.withExclusiveTaskLock
+                ? {
+                    withCleanupLock: <T>(fn: () => Promise<T>) =>
+                      this.opts.withExclusiveTaskLock!(target.root, target.taskId, "任务正在运行中", fn),
+                  }
+                : {}),
               githubDeps: this.opts.githubDeps,
             });
             if (res.merged) {

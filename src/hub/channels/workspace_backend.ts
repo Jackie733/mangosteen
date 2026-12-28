@@ -685,7 +685,13 @@ export function createHubChannelBackend(options: {
     async syncTaskPr(ws, taskId) {
       if (!isRemote(ws)) {
         const res = await syncTaskPrStatusCore(ws.root, taskId, {
-          isTaskBusy: executor.isTaskBusy?.(ws.root, taskId),
+          checkTaskBusy: () => executor.isTaskBusy?.(ws.root, taskId, { ignoreExclusive: true }) ?? false,
+          ...(executor.withExclusiveTaskLock
+            ? {
+                withCleanupLock: <T>(fn: () => Promise<T>) =>
+                  executor.withExclusiveTaskLock!(ws.root, taskId, "当前任务正在运行，无法清理 Worktree", fn),
+              }
+            : {}),
         });
         if (res.cleanedWorktree) {
           releaseLocalTaskRuntime(ws.root, taskId);

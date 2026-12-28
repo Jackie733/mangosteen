@@ -1897,6 +1897,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
             id: "codex",
             label: "Codex",
             subscription: "none",
+            billingMode: "subscription",
             installed: true,
             executable: "codex",
             defaultModel: "gpt-6.2-sol",

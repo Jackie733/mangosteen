@@ -550,6 +550,9 @@ export async function rewindTaskToMessage(
   if (current.status === "closed") {
     throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再执行回退");
   }
+  if (current.messages.some((m) => m.delegation?.status === "running")) {
+    throw new MangosteenError("conflict", "任务仍有运行中的只读委派，请先停止或等待结束后再回退");
+  }
   const targetIdx = current.messages.findIndex((m) => m.id === input.messageId);
   if (targetIdx === -1) {
     throw new MangosteenError("not_found", "未找到目标消息");
@@ -701,6 +704,9 @@ export async function rewindTaskToMessage(
     let updatedState: TaskState;
     try {
       updatedState = await mutateTask(base, taskId, current.revision, (latest, now) => {
+        if (latest.messages.some((m) => m.delegation?.status === "running")) {
+          throw new MangosteenError("conflict", "任务仍有运行中的只读委派，请先停止或等待结束后再回退");
+        }
         const idx = latest.messages.findIndex((m) => m.id === targetMsg.id);
         if (idx === -1) {
           throw new MangosteenError("not_found", "目标消息已变更，请刷新后重试");

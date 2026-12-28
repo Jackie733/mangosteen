@@ -392,14 +392,23 @@ describe("Phase 2: Non-intrusive hidden snapshots, downstream consumers, context
     const repo = createGitRepo();
     await initProject(repo);
 
-    // 1. Clean idle task with NO delegation -> should be recycled.
+    // 1. Clean idle task with NO delegation + pinned checkpoint & review refs -> should be recycled while preserving both refs!
     const tClean = await createTask(repo, { title: "Clean idle" });
     await createTaskWorktree(repo, tClean.id);
+    const head = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    const cpRef = `refs/mangosteen/checkpoints/${tClean.id}/msg-keep-cp`;
+    const revRef = `refs/mangosteen/reviews/${tClean.id}/run-keep-rev`;
+    execFileSync("git", ["-C", repo, "update-ref", cpRef, head]);
+    execFileSync("git", ["-C", repo, "update-ref", revRef, head]);
+
+    // 1b. Dirty idle task -> MUST be skipped and preserve dirty edits!
+    const tDirty = await createTask(repo, { title: "Dirty idle" });
+    const dirtyWt = await createTaskWorktree(repo, tDirty.id);
+    fs.writeFileSync(path.join(dirtyWt.path!, "dirty.txt"), "unsaved-work\n", "utf8");
 
     // 2. Clean idle task with on-disk `running` delegation -> MUST be skipped.
     const tDel = await createTask(repo, { title: "Running delegation" });
     await createTaskWorktree(repo, tDel.id);
-    const head = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     const hash = "a".repeat(64);
     await mutateTask(repo, tDel.id, undefined, (cur, now) => ({
       state: {
@@ -474,11 +483,24 @@ describe("Phase 2: Non-intrusive hidden snapshots, downstream consumers, context
     const tDynamic = await createTask(repo, { title: "Dynamic active" });
     await createTaskWorktree(repo, tDynamic.id);
 
+    // 6. Clean idle task that becomes active right as per-task lock is entered -> re-check inside lock MUST skip it!
+    const tLateActive = await createTask(repo, { title: "Late active inside lock" });
+    await createTaskWorktree(repo, tLateActive.id);
+    const activeSet = new Set<string>([tDynamic.id]);
+
     const recycled = await recycleIdleCleanWorktrees(repo, {
       overrideIdleHours: 0.000001,
       now: Date.now() + 60_000,
-      isTaskActive: (id) => id === tDynamic.id,
+      isTaskActive: (id) => activeSet.has(id),
+      withTaskLock: async (id, fn) => {
+        if (id === tLateActive.id) activeSet.add(tLateActive.id);
+        await fn();
+      },
     });
     expect(recycled).toEqual([tClean.id]);
+    // Preserved dirty changes and pinned checkpoint/review refs on recycled clean task!
+    expect(fs.readFileSync(path.join(dirtyWt.path!, "dirty.txt"), "utf8")).toBe("unsaved-work\n");
+    expect(execFileSync("git", ["-C", repo, "rev-parse", "--verify", cpRef], { encoding: "utf8" }).trim()).toBe(head);
+    expect(execFileSync("git", ["-C", repo, "rev-parse", "--verify", revRef], { encoding: "utf8" }).trim()).toBe(head);
   });
 });
