@@ -368,6 +368,7 @@ export class TurnDispatcher {
           action: "review",
           dispatchReason: "slash_review",
           userText: rest,
+          userMessageId: msgId,
           runnerOverride: input.runnerOverride,
         });
       } else {
@@ -515,6 +516,7 @@ export class TurnDispatcher {
             action: "review",
             dispatchReason: "slash_review",
             userText: rest,
+            userMessageId: message.id,
             runnerOverride: nextTurn.runnerOverride,
             consumeQueuedTurnId: nextTurn.id,
           });

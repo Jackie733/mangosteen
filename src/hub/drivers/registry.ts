@@ -25,6 +25,11 @@ export const DEFAULT_RUN_DRIVERS: readonly HarnessRunDriver[] = [
 export class RunDriverRegistry {
   constructor(private readonly drivers: readonly HarnessRunDriver[]) {}
 
+  // Discovery must not build spawn commands or start a process.
+  capabilitiesFor(ctx: DriverResolveContext): DriverCapabilities | undefined {
+    return this.drivers.find(driver => driver.canHandle(ctx))?.capabilities(ctx);
+  }
+
   resolve(ctx: DriverResolveContext): RunDriverPlan {
     for (const driver of this.drivers) {
       if (driver.canHandle(ctx)) {

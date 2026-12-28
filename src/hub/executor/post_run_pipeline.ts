@@ -952,8 +952,8 @@ export class PostRunPipeline {
             }
           }
 
-          // Finally, automatically drain the next queued turn if present (never over a hibernated elicitation).
-          if (!handle.cancelled && !hibernation.hibernated) {
+          // A review retry must not resume the lead queue or consume pending user messages.
+          if (!opts.retry && !handle.cancelled && !hibernation.hibernated) {
             this.deps.supervisor.evictRun(runId, taskKey);
             this.deps.supervisor.removePipelineBusy(taskKey, runId);
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
@@ -1007,7 +1007,7 @@ export class PostRunPipeline {
           await updateTaskMeta(base, opts.taskId, { attentionReason: msg }).catch(() => {});
         }
         this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-        if (stillExists && !handle.cancelled) {
+        if (!opts.retry && stillExists && !handle.cancelled) {
           await this.deps.drainNextQueuedTurn(base, opts.taskId).catch(() => {});
         }
       });

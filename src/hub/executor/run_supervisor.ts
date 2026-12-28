@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireCodeRootLock } from "../../core/code_lock.ts";
 import {
+  HUB_INTERRUPTED_ATTENTION_REASON,
   applyHarnessTaskTitle,
   finalizeRunStartCommit,
   generalScratchRoot,
@@ -79,12 +80,16 @@ import {
   terminateOrphanedProcessGroup,
   type ExecutorEventEmitter,
   type LiveRunHandle,
+  type StartRunOptions,
   type PipelinePhaseName,
   type PipelinePhaseState,
 } from "./types.ts";
+import { verifyReviewVersion } from "./review_retry.ts";
 
 export interface LaunchRunInput {
   remoteCheck?: () => void;
+  reviewInput?: Omit<NonNullable<AgentRunRecord["reviewInput"]>, "nativeReadOnly">;
+  retry?: StartRunOptions["retry"];
   base: string;
   taskId: string;
   codeRoot: string;
@@ -740,7 +745,7 @@ export class RunSupervisor {
             }
             if (recoveredAny && !state.attentionReason) {
               await updateTaskMeta(base, state.id, {
-                attentionReason: "Hub 重启导致运行中断，请检查工作区后继续",
+                attentionReason: HUB_INTERRUPTED_ATTENTION_REASON,
               }).catch(() => {});
             }
           } catch {
@@ -817,6 +822,10 @@ export class RunSupervisor {
 
     input.summarySignal?.throwIfAborted();
 
+    if (input.retry && (!isReview || !input.reviewInput || input.canResume ||
+        (input.retry.input.nativeReadOnly && !nativeReadOnly))) {
+      throw new MangosteenError("forbidden", "目标模型无法保持原审查的只读隔离，请选择同等隔离的模型");
+    }
     if (input.remoteCheck) {
       input.remoteCheck();
       if (!nativeReadOnly || driver.id !== "codex_app_server" || input.target.harness !== "codex" ||
@@ -856,6 +865,8 @@ export class RunSupervisor {
       id: input.runId,
       taskId: input.taskId,
       action: input.action,
+      ...(input.reviewInput ? { reviewInput: { ...input.reviewInput, nativeReadOnly } } : {}),
+      ...(input.retry ? { reviewRetry: input.retry.receipt } : {}),
       harness: input.target.harness,
       model: input.target.model,
       ...(input.target.reasoningEffort ? { reasoningEffort: input.target.reasoningEffort } : {}),
@@ -884,8 +895,13 @@ export class RunSupervisor {
     let watchdog: ReturnType<typeof setInterval> | undefined;
 
     try {
+      if (input.retry) {
+        await verifyReviewVersion(input.base, input.codeRoot, input.taskId, input.retry,
+          input.worktreeBaseBranch, input.worktreeBaseRef);
+      }
       const persistedTask = await upsertTaskRun(input.base, input.taskId, initialRunRecord, {
         allocateDispatchSeq: input.action !== "summarize",
+        expectedRevision: input.retry?.revision,
       });
       dispatchSeq = input.action === "summarize" ? 0 : (persistedTask.nextDispatchSeq ?? 1);
       runPersisted = true;

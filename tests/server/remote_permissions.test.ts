@@ -130,6 +130,7 @@ test("closed route set rejects cross-project reads, ambiguous selectors, desktop
   }
   expect((await get(tasks + selected, { "x-mangosteen-project": b.id })).status).toBe(403);
   expect((await fetch(base + tasks + "/" + a.task + "/turns" + selected, { method: "POST", headers: headers() })).status).toBe(403);
+  expect((await fetch(base + tasks + "/" + a.task + "/retry" + selected, { method: "POST", headers: headers() })).status).toBe(403);
   expect((await get("/?project=" + a.id + "&task=" + a.task)).headers.get("content-type")).toContain("text/html");
   expect((await get("/app.js")).status).toBe(200);
 });

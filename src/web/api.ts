@@ -698,6 +698,15 @@ export const api = {
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/review-findings`, projectId),
       { method: "PATCH", body: JSON.stringify(input) },
     ),
+  retryReview: (
+    taskId: string,
+    input: { runId: string; revision: number; idempotencyKey: string; target?: ModelTarget },
+    projectId?: string | null,
+  ) =>
+    reqJson<{ runId: string }>(projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/retry`, projectId), {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
   dispatchTurn: (
     taskId: string,
     input: {

@@ -14,7 +14,7 @@ import {
   type RunTokenUsage,
 } from "../types/runs.ts";
 import { GIT_REF_RE } from "./git.ts";
-import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, TASK_ID_RE, TOKEN_ID_RE } from "./primitives.ts";
+import { assertSafeExtensionKeys, isRecord, isSafeInt, isSafeText, SHA256_RE, TASK_ID_RE, TOKEN_ID_RE } from "./primitives.ts";
 
 export const RUN_HANDOFF_MODES: readonly RunHandoffMode[] = ["first_run", "native_resume", "fresh_handoff"];
 
@@ -75,6 +75,41 @@ function validateRunCostSummary(raw: unknown): RunCostSummary {
 export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
   if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "agentRun 记录必须是对象");
   assertSafeExtensionKeys(raw, "agentRun");
+  const input = raw.reviewInput;
+  const retry = raw.reviewRetry;
+  if (input !== undefined) {
+    if (
+      raw.action !== "review" ||
+      !isRecord(input) ||
+      typeof input.sourceMessageId !== "string" ||
+      !TOKEN_ID_RE.test(input.sourceMessageId) ||
+      typeof input.codeTreeHash !== "string" ||
+      !SHA256_RE.test(input.codeTreeHash) ||
+      typeof input.baselineHead !== "string" ||
+      !GIT_REF_RE.test(input.baselineHead) ||
+      typeof input.baseBranchHead !== "string" ||
+      !GIT_REF_RE.test(input.baseBranchHead) ||
+      typeof input.nativeReadOnly !== "boolean"
+    ) {
+      throw new MangosteenError("corrupt_record", "审查输入记录损坏");
+    }
+    assertSafeExtensionKeys(input, "agentRun.reviewInput");
+  }
+  if (retry !== undefined) {
+    if (
+      !input ||
+      !isRecord(retry) ||
+      typeof retry.retryOfRunId !== "string" ||
+      !TOKEN_ID_RE.test(retry.retryOfRunId) ||
+      typeof retry.idempotencyKey !== "string" ||
+      !TOKEN_ID_RE.test(retry.idempotencyKey) ||
+      typeof retry.requestHash !== "string" ||
+      !SHA256_RE.test(retry.requestHash)
+    ) {
+      throw new MangosteenError("corrupt_record", "审查重试记录损坏");
+    }
+    assertSafeExtensionKeys(retry, "agentRun.reviewRetry");
+  }
   if (
     typeof raw.id !== "string" ||
     !TOKEN_ID_RE.test(raw.id) ||

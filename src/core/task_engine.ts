@@ -85,6 +85,8 @@ import {
   sanitizeOutput,
 } from "./validate.ts";
 
+export const HUB_INTERRUPTED_ATTENTION_REASON = "Hub 重启导致运行中断，请检查工作区后继续";
+
 export interface RuntimeTaskSignals {
   isRunning?: boolean;
   waitingElicitationCount?: number;
@@ -895,9 +897,9 @@ export async function upsertTaskRun(
   root: string,
   taskId: string,
   run: AgentRunRecord,
-  opts?: { consumeQueuedTurnId?: string; allocateDispatchSeq?: boolean },
+  opts?: { consumeQueuedTurnId?: string; allocateDispatchSeq?: boolean; expectedRevision?: number },
 ): Promise<TaskState> {
-  return mutateTask(root, taskId, undefined, (current) => {
+  return mutateTask(root, taskId, opts?.expectedRevision, (current) => {
     const idx = current.runs.findIndex((r) => r.id === run.id);
     const nextRuns =
       idx === -1
@@ -916,10 +918,21 @@ export async function upsertTaskRun(
       }
       nextDispatchSeq = floor + 1;
     }
+    const retriedId = run.reviewRetry?.retryOfRunId;
+    const retriedSource = retriedId ? current.runs.find((r) => r.id === retriedId) : undefined;
+    const clearsRetriedAttention = Boolean(
+      retriedSource &&
+        run.status === "running" &&
+        current.attentionReason &&
+        (retriedSource.errorSummary === current.attentionReason ||
+          (retriedSource.failureCategory === "hub_interrupted" &&
+            current.attentionReason === HUB_INTERRUPTED_ATTENTION_REASON)),
+    );
     return {
       state: {
         ...current,
         runs: nextRuns,
+        ...(clearsRetriedAttention ? { attentionReason: null } : {}),
         queuedTurns: nextQueuedTurns,
         ...(nextDispatchSeq !== undefined ? { nextDispatchSeq } : {}),
       },

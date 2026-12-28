@@ -403,6 +403,15 @@ export const RUN_FAILURE_CATEGORIES = [
 export type RunFailureCategory = (typeof RUN_FAILURE_CATEGORIES)[number];
 
 export interface AgentRunRecord {
+  /** Only slash reviews with a verifiable working tree and baseline can be retried. */
+  reviewInput?: {
+    sourceMessageId: string;
+    codeTreeHash: string;
+    baselineHead: string;
+    baseBranchHead: string;
+    nativeReadOnly: boolean;
+  };
+  reviewRetry?: { retryOfRunId: string; idempotencyKey: string; requestHash: string };
   id: string;
   taskId: string;
   action: AgentAction;
