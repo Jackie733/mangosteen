@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { ChevronLeft, Search } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../core/types.ts";
 import { BrandMark } from "../components/BrandMark.tsx";
-import { GlobalSearchDialog } from "../components/mangosteen/GlobalSearchDialog.tsx";
 import { MangosteenWorkspace } from "../components/mangosteen/MangosteenWorkspace.tsx";
 import { Button } from "../components/ui/button.tsx";
+import type { ShellTier } from "../hooks/useActiveShell.ts";
 import { readCurrentTaskRoute } from "../lib/taskRoute.ts";
 import { connectMangosteenWs, useHubStateQuery } from "../queries.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
@@ -12,7 +12,6 @@ import { useUiStore } from "../stores/uiStore.ts";
 import { MobileOverview } from "./MobileOverview.tsx";
 import { MobilePreferencesSheet } from "./MobilePreferencesSheet.tsx";
 import { MobileProjectTasks } from "./MobileProjectTasks.tsx";
-import { usePhoneViewport } from "./usePhoneViewport.ts";
 
 type MobileScreen = "home" | "project" | "compose" | "task";
 
@@ -23,8 +22,7 @@ function initialMobileScreen(): MobileScreen {
   return "home";
 }
 
-export default function MobileShell() {
-  const rootRef = usePhoneViewport();
+export default function MobileShell({ shellTier = "compact" }: { shellTier?: ShellTier } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const selectTask = useUiStore((s) => s.selectTask);
@@ -106,8 +104,8 @@ export default function MobileShell() {
 
   return (
     <main
-      ref={rootRef}
       data-testid="mobile-shell"
+      data-shell-tier={shellTier}
       className="mobile-workspace"
     >
       {!showWorkspace && (
@@ -192,8 +190,6 @@ export default function MobileShell() {
           }}
         />
       ) : null}
-
-      <GlobalSearchDialog />
     </main>
   );
 }

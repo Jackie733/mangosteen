@@ -42,7 +42,7 @@ export function MobileComposeView({ onBack }: { onBack: () => void }) {
         </p>
       </div>
 
-      <div className="mobile-composer-dock shrink-0 border-t border-border/80 bg-background">
+      <div className="mobile-composer-dock relative z-20 max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-background">
         <Composer
           mobile
           projectId={activeProjectId}

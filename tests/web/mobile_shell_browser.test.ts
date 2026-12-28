@@ -282,10 +282,13 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
         const composerEl = document.querySelector<HTMLElement>("#mgs-composer-input");
         const shellEl = document.querySelector<HTMLElement>('[data-testid="mobile-shell"]');
         const metaViewport = document.querySelector<HTMLMetaElement>('meta[name="viewport"]')?.content ?? "";
+        const rootMobileHeight = document.documentElement.style.getPropertyValue("--mobile-height").trim();
         return {
           overflow: document.documentElement.scrollWidth - window.innerWidth,
           mobileLocked: document.documentElement.classList.contains("mgs-mobile-lock"),
           shellTop: shellEl ? window.getComputedStyle(shellEl).top : null,
+          shellTier: document.documentElement.getAttribute("data-shell-tier"),
+          rootMobileHeight,
           metaViewport,
           composerFontPx: composerEl ? parseFloat(window.getComputedStyle(composerEl).fontSize) : 0,
           projectBtn: measure('[data-testid="composer-project-btn"]'),
@@ -297,7 +300,10 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       expect(layoutMetrics.overflow).toBeLessThanOrEqual(1);
       expect(layoutMetrics.mobileLocked).toBe(true);
       expect(layoutMetrics.shellTop).toBe("0px");
-      expect(layoutMetrics.metaViewport).toContain("maximum-scale=1");
+      expect(layoutMetrics.shellTier).toBe("compact");
+      expect(layoutMetrics.rootMobileHeight).toMatch(/^\d+px$/);
+      expect(layoutMetrics.metaViewport).toContain("viewport-fit=cover");
+      expect(layoutMetrics.metaViewport).not.toContain("maximum-scale=1");
       expect(layoutMetrics.metaViewport).toContain("interactive-widget=resizes-content");
       expect(layoutMetrics.composerFontPx).toBeGreaterThanOrEqual(16);
       expect(layoutMetrics.projectBtn?.height).toBeGreaterThanOrEqual(40);
@@ -385,6 +391,202 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       }));
       expect(modelSummary.text).toContain("gpt-5.4-mini");
       expect(modelSummary.effort).toBe("high");
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  runTest("fixes mobile P0 behaviors: unclipped slash menu, landscape bottom-sheet alignment, shared dialog host, non-diff RepoFilePreview, top-center toast, and shell tiers", async () => {
+    if (!browserEnv) throw new Error("Chromium browser required");
+    const root = makeTempGitRepo();
+    fs.writeFileSync(
+      path.join(root, "unchanged.ts"),
+      "export const first = 1;\nexport const stableTarget = true;\nexport const third = 3;\n",
+      "utf8",
+    );
+    execFileSync("git", ["add", "unchanged.ts"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add unchanged fixture"], { cwd: root, stdio: "ignore" });
+
+    await initProject(root, { name: "MobileFixRepo" });
+    const project = registerHubProject(root).project;
+    const task = await createTask(root, { title: "移动端 P0 修复验证" });
+    const wt = await createTaskWorktree(root, task.id);
+    const unchangedFileUrl = `file://${path.join(wt.path!, "unchanged.ts")}#L2`;
+    await appendTaskMessage(root, task.id, { role: "user", text: "请指出未改动文件的第二行" });
+    await appendTaskMessage(root, task.id, {
+      role: "assistant",
+      text: `未变更源码位置：[unchanged.ts](${unchangedFileUrl})`,
+    });
+
+    const hub = await startMangosteenServer({
+      root,
+      hubMode: true,
+      port: 0,
+      writeDiscovery: false,
+      executor: new HubExecutor({
+        initialHarnesses: createMockMobileHarnesses(),
+        driverRegistry: new RunDriverRegistry([]),
+      }),
+    });
+    handles.push(hub);
+
+    const puppeteer = (await import(browserEnv.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv.chromePath,
+      headless: browserEnv.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+      // 1. Open home on mobile -> GlobalSearchDialog opens GlobalSettingsModal & AddProjectModal
+      await page.goto(hub.url, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
+      expect(await page.evaluate(() => document.documentElement.getAttribute("data-shell-tier"))).toBe("compact");
+      expect(await page.evaluate(() => document.documentElement.style.getPropertyValue("--mobile-height").trim())).toBe("844px");
+
+      await page.click('[aria-label="搜索任务"]');
+      await page.waitForSelector('[data-testid="global-search-action-global-settings"]', { timeout: 10_000 });
+      await page.click('[data-testid="global-search-action-global-settings"]');
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { timeout: 10_000 });
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="global-settings-modal"]', { hidden: true });
+
+      await page.click('[aria-label="搜索任务"]');
+      await page.waitForSelector('[data-testid="global-search-action-add-project"]', { timeout: 10_000 });
+      await page.click('[data-testid="global-search-action-add-project"]');
+      await page.waitForSelector('[data-testid="add-project-modal"]', { timeout: 10_000 });
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="add-project-modal"]', { hidden: true });
+
+      // 2. Navigate directly to task on 390x844 -> verify unclipped "/" slash menu above mobile Composer
+      await page.goto(
+        `${hub.url}/?project=${encodeURIComponent(project.id)}&task=${encodeURIComponent(task.id)}`,
+        { waitUntil: "domcontentloaded" },
+      );
+      await page.waitForSelector('[data-testid="mobile-task-view"]', { timeout: 10_000 });
+      await page.waitForSelector("#mgs-composer-input", { timeout: 10_000 });
+
+      await page.focus("#mgs-composer-input");
+      await page.type("#mgs-composer-input", "/");
+      await page.waitForSelector('[data-testid="composer-slash-menu"]', { timeout: 10_000 });
+
+      const slashMenuMetrics = await page.evaluate(() => {
+        const menu = document.querySelector<HTMLElement>('[data-testid="composer-slash-menu"]');
+        const composer = document.querySelector<HTMLElement>('[data-testid="mgs-composer"]');
+        const dock = document.querySelector<HTMLElement>(".mobile-composer-dock");
+        if (!menu || !composer || !dock) return null;
+        const menuRect = menu.getBoundingClientRect();
+        const composerRect = composer.getBoundingClientRect();
+        const dockStyle = window.getComputedStyle(dock);
+        return {
+          menuTop: menuRect.top,
+          menuBottom: menuRect.bottom,
+          menuWidth: menuRect.width,
+          menuHeight: menuRect.height,
+          composerTop: composerRect.top,
+          dockOverflowY: dockStyle.overflowY,
+          dockOverflowX: dockStyle.overflowX,
+        };
+      });
+      expect(slashMenuMetrics).not.toBeNull();
+      expect(slashMenuMetrics!.dockOverflowY).toBe("visible");
+      expect(slashMenuMetrics!.menuHeight).toBeGreaterThan(40);
+      expect(slashMenuMetrics!.menuWidth).toBeGreaterThan(150);
+      expect(slashMenuMetrics!.menuTop).toBeGreaterThanOrEqual(0);
+      expect(slashMenuMetrics!.menuBottom).toBeLessThanOrEqual(slashMenuMetrics!.composerTop + 4);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="composer-slash-menu"]', { hidden: true });
+
+      // 3. Click non-diff repo file link -> opens mobile sheet rendering RepoFilePreview with line 2 highlighted
+      await page.evaluate(() => {
+        const link = document.querySelector<HTMLElement>(
+          '[data-testid="message-feed"] a[data-file-link$="/unchanged.ts"]',
+        );
+        if (!link) throw new Error("unchanged file link not found");
+        link.click();
+      });
+      await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
+      await page.waitForFunction(
+        () => {
+          const previewPath = document.querySelector('[data-testid="repo-file-preview-path"]')?.textContent ?? "";
+          const targeted = document.querySelector('.repo-file-line[data-line="2"][data-targeted="true"]')?.textContent ?? "";
+          return previewPath.includes("unchanged.ts") && targeted.includes("stableTarget = true");
+        },
+        { timeout: 10_000 },
+      );
+
+      // 4. Trigger mobile toast via RepoFilePreview mention button -> verify top-center position on <768px
+      await page.click('[data-testid="repo-file-preview"] button[aria-label*="引用"]');
+      await page.waitForSelector('[data-slot="toast-root"]', { timeout: 10_000 });
+      const mobileToastMetrics = await page.evaluate(() => {
+        const viewport = document.querySelector<HTMLElement>('[data-slot="toast-viewport"]');
+        const rootEl = document.querySelector<HTMLElement>('[data-slot="toast-root"]');
+        if (!viewport || !rootEl) return null;
+        const rect = rootEl.getBoundingClientRect();
+        return {
+          viewportPos: viewport.getAttribute("data-position"),
+          rootPos: rootEl.getAttribute("data-position"),
+          top: rect.top,
+          bottom: rect.bottom,
+          innerHeight: window.innerHeight,
+        };
+      });
+      expect(mobileToastMetrics).not.toBeNull();
+      expect(mobileToastMetrics!.viewportPos).toBe("top-center");
+      expect(mobileToastMetrics!.rootPos).toBe("top-center");
+      expect(mobileToastMetrics!.top).toBeLessThan(mobileToastMetrics!.innerHeight / 3);
+
+      // 5. Landscape phone (667x375) -> DialogPopup still attaches cleanly to the bottom (max-md:)
+      await page.setViewport({ width: 667, height: 375, isMobile: true, hasTouch: true });
+      await page.waitForFunction(
+        () => document.documentElement.style.getPropertyValue("--mobile-height").trim() === "375px",
+        { timeout: 5_000 },
+      );
+      await page.click('[data-testid="mobile-artifact-trigger"]');
+      await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
+      // Wait for open transition to settle
+      await new Promise((r) => setTimeout(r, 260));
+      const landscapeSheetMetrics = await page.evaluate(() => {
+        const sheet = document.querySelector<HTMLElement>('[data-testid="mobile-artifact-sheet"]');
+        if (!sheet) return null;
+        const r = sheet.getBoundingClientRect();
+        return {
+          top: r.top,
+          bottom: r.bottom,
+          width: r.width,
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+        };
+      });
+      expect(landscapeSheetMetrics).not.toBeNull();
+      expect(Math.abs(landscapeSheetMetrics!.bottom - landscapeSheetMetrics!.innerHeight)).toBeLessThanOrEqual(2);
+      expect(Math.abs(landscapeSheetMetrics!.width - landscapeSheetMetrics!.innerWidth)).toBeLessThanOrEqual(2);
+      expect(landscapeSheetMetrics!.top).toBeGreaterThanOrEqual(0);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { hidden: true });
+
+      // 6. Verify responsive data-shell-tier transitions (medium 768-1199px, expanded >=1200px) & desktop toast position
+      await page.setViewport({ width: 900, height: 800, isMobile: false, hasTouch: false });
+      await page.waitForFunction(
+        () => document.documentElement.getAttribute("data-shell-tier") === "medium",
+        { timeout: 5_000 },
+      );
+
+      await page.setViewport({ width: 1280, height: 800, isMobile: false, hasTouch: false });
+      await page.waitForFunction(
+        () => document.documentElement.getAttribute("data-shell-tier") === "expanded",
+        { timeout: 5_000 },
+      );
+      expect(
+        await page.$eval('[data-slot="toast-viewport"]', (el) => el.getAttribute("data-position")),
+      ).toBe("bottom-right");
 
       expect(pageErrors).toEqual([]);
     } finally {

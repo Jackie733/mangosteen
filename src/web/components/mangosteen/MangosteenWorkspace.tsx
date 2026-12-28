@@ -129,7 +129,7 @@ export function MangosteenWorkspace({
   const openSurfaceTab = useCallback(
     (tab: "diff" | "file" | "checks" | "plan" | "files" | "context" | "terminal" | "runs") => {
       if (mobileMode) {
-        if (tab === "plan" || tab === "checks" || tab === "files") {
+        if (tab === "plan" || tab === "checks" || tab === "files" || tab === "file") {
           setMobileArtifactTab(tab);
         } else {
           setMobileArtifactTab("diff");
@@ -1298,6 +1298,8 @@ export function MangosteenWorkspace({
               diffQuery={diffQueryState}
               artifactSheetTab={mobileArtifactTab}
               artifactFilePath={diffTarget?.path ?? null}
+              repoFileTarget={repoFileTarget}
+              onCloseRepoFile={handleCloseRepoFile}
               onOpenArtifactTab={setMobileArtifactTab}
               onCloseArtifactSheet={() => setMobileArtifactTab(null)}
               onBack={onMobileBack ?? (() => {})}

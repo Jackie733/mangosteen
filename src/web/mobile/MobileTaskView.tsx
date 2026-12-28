@@ -28,11 +28,13 @@ import { api } from "../api.ts";
 import { ChecksTab } from "../components/mangosteen/ChecksTab.tsx";
 import { Composer } from "../components/mangosteen/Composer.tsx";
 import type {
+  RepoFileTarget,
   WorkspaceDeliveryController,
   WorkspaceDiffQueryState,
 } from "../components/mangosteen/MangosteenWorkspace.tsx";
 import { MessageFeed } from "../components/mangosteen/MessageFeed.tsx";
 import { PlanDocumentPreview } from "../components/mangosteen/PlanDocumentPreview.tsx";
+import { RepoFilePreview } from "../components/mangosteen/RepoFilePreview.tsx";
 import { ScratchFilesTab } from "../components/mangosteen/ScratchFilesTab.tsx";
 import { Button } from "../components/ui/button.tsx";
 import {
@@ -68,13 +70,15 @@ import { MobilePreferencesSheet } from "./MobilePreferencesSheet.tsx";
 
 const EMPTY_SETTLED_RUNS: SettledRunSnapshot[] = [];
 
-export type MobileArtifactTab = "diff" | "plan" | "checks" | "files";
+export type MobileArtifactTab = "diff" | "file" | "plan" | "checks" | "files";
 
 export function MobileTaskView({
   delivery,
   diffQuery,
   artifactSheetTab,
   artifactFilePath,
+  repoFileTarget,
+  onCloseRepoFile,
   onOpenArtifactTab,
   onCloseArtifactSheet,
   onBack,
@@ -83,6 +87,8 @@ export function MobileTaskView({
   diffQuery: WorkspaceDiffQueryState;
   artifactSheetTab: MobileArtifactTab | null;
   artifactFilePath?: string | null;
+  repoFileTarget?: RepoFileTarget | null;
+  onCloseRepoFile?: () => void;
   onOpenArtifactTab: (tab: MobileArtifactTab) => void;
   onCloseArtifactSheet: () => void;
   onBack: () => void;
@@ -91,6 +97,7 @@ export function MobileTaskView({
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const setShellPreference = useUiStore((s) => s.setShellPreference);
   const showToast = useUiStore((s) => s.showToast);
+  const addMention = useDraftStore((s) => s.addMention);
   const addPlanQuote = useDraftStore((s) => s.addPlanQuote);
 
   const { data: hubData } = useHubStateQuery();
@@ -332,6 +339,7 @@ export function MobileTaskView({
           id: "diff",
           label: diffStats && diffStats.filesChanged > 0 ? `变更 ${diffStats.filesChanged}` : "变更",
         },
+        ...(repoFileTarget ? [{ id: "file" as const, label: "源码" }] : []),
         ...(hasPlan ? [{ id: "plan" as const, label: "计划" }] : []),
         { id: "checks", label: checksFailed ? "检查 !" : "检查" },
       ];
@@ -454,7 +462,7 @@ export function MobileTaskView({
 
       {/* Full-capability Composer */}
       {detail && (
-        <div className="mobile-composer-dock shrink-0 border-t border-border/80 bg-background">
+        <div className="mobile-composer-dock relative z-20 max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-background">
           <Composer
             mobile
             projectId={activeProjectId}
@@ -514,6 +522,31 @@ export function MobileTaskView({
                   delivery.openForm(mode, null);
                 }}
               />
+            )}
+
+            {effectiveSheetTab === "file" && repoFileTarget && !isGeneral && (
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="mobile-repo-file-view">
+                <RepoFilePreview
+                  key={`${activeProjectId ?? "__local__"}/${selectedTaskId}/${repoFileTarget.path}`}
+                  projectId={activeProjectId}
+                  taskId={selectedTaskId}
+                  target={repoFileTarget}
+                  isClosed={isClosed}
+                  onMention={(filePath, startLine, endLine) => {
+                    addMention(selectedTaskId, {
+                      path: filePath,
+                      ...(startLine !== undefined ? { startLine } : {}),
+                      ...(endLine !== undefined && endLine !== startLine ? { endLine } : {}),
+                    });
+                    onCloseArtifactSheet();
+                    showToast(`已引用 ${filePath}`, "info");
+                  }}
+                  onClose={() => {
+                    onCloseRepoFile?.();
+                    onCloseArtifactSheet();
+                  }}
+                />
+              </div>
             )}
 
             {effectiveSheetTab === "plan" && detail && (

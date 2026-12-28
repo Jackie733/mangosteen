@@ -1,10 +1,9 @@
 import { useEffect } from "react";
 import { api } from "./api.ts";
-import { GlobalSearchDialog, isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
-import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
-import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/Modals.tsx";
+import { isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { resolveHubSidebarStatus, Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
+import type { ShellTier } from "./hooks/useActiveShell.ts";
 import {
   desktopWindowControl,
   isDesktopApp,
@@ -22,7 +21,7 @@ import { readCurrentTaskRoute } from "./lib/taskRoute.ts";
 import { connectMangosteenWs, useHubStateQuery } from "./queries.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 
-export default function MangosteenShell() {
+export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?: ShellTier } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
@@ -200,6 +199,7 @@ export default function MangosteenShell() {
   return (
     <div
       data-hub-status={hubStatus}
+      data-shell-tier={shellTier}
       className="isolate relative flex h-dvh w-full overflow-hidden bg-[var(--token-chrome)] text-foreground md:pl-2"
     >
       <a
@@ -215,10 +215,6 @@ export default function MangosteenShell() {
       </a>
       <Sidebar />
       <MangosteenWorkspace />
-      <AddProjectModal />
-      <GlobalSearchDialog />
-      <GlobalSettingsModal />
-      <ProjectSettingsModal />
     </div>
   );
 }

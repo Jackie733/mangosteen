@@ -1120,11 +1120,16 @@ export function Composer({
             role="listbox"
             aria-label="命令与技能"
             data-testid="composer-slash-menu"
-            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
+            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg"
           >
             <ScrollArea
               className="h-auto"
-              viewportProps={{ ref: slashMenuViewportRef, className: "max-h-60 p-1" }}
+              viewportProps={{
+                ref: slashMenuViewportRef,
+                className: mobile
+                  ? "max-h-[min(15rem,calc(var(--mobile-height,100dvh)-12rem))] p-1"
+                  : "max-h-60 p-1",
+              }}
               overscrollContain
             >
               {slashItems.map((item, idx) => {
@@ -1170,11 +1175,16 @@ export function Composer({
             role="listbox"
             aria-label="引用文件"
             data-testid="composer-mention-menu"
-            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground"
+            className="absolute right-1 bottom-full left-1 z-30 mb-2 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-lg"
           >
             <ScrollArea
               className="h-auto"
-              viewportProps={{ ref: mentionMenuViewportRef, className: "max-h-56 p-1" }}
+              viewportProps={{
+                ref: mentionMenuViewportRef,
+                className: mobile
+                  ? "max-h-[min(14rem,calc(var(--mobile-height,100dvh)-12rem))] p-1"
+                  : "max-h-56 p-1",
+              }}
               overscrollContain
             >
               {mentionFiles.length === 0 ? (
@@ -1209,6 +1219,11 @@ export function Composer({
         {/* coss UI Composer Surface */}
         <UiComposer
           data-testid="mgs-composer"
+          className={
+            mobile
+              ? "max-h-[calc(var(--mobile-height,100dvh)*0.52)] overflow-y-auto overscroll-contain"
+              : undefined
+          }
           value={draft.text}
           onValueChange={onTextChange}
           disabled={taskClosed || nodeOffline}

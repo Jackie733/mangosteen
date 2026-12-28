@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
+import { Component, lazy, Suspense, useLayoutEffect, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { AlertTriangle } from "lucide-react";
 import { createRoot } from "react-dom/client";
@@ -11,10 +11,11 @@ import { Input } from "./components/ui/input.tsx";
 import { ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
-import { useActiveShell } from "./hooks/useActiveShell.ts";
+import { useActiveShell, type ActiveShell, type ShellTier } from "./hooks/useActiveShell.ts";
 import { isDesktopApp, openDesktopLauncher } from "./lib/desktopBridge.ts";
 import { gatewayAuthRequired, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
 import { CopyTaskLink } from "./mobile/CopyTaskLink.tsx";
+import { usePhoneViewport } from "./mobile/usePhoneViewport.ts";
 import { queryClient, useAuthQuery } from "./queries.ts";
 
 class RootErrorBoundary extends Component<
@@ -38,7 +39,7 @@ class RootErrorBoundary extends Component<
     if (!this.state.hasError) return this.props.children;
     return (
       <div
-        className="isolate flex min-h-dvh w-full items-center justify-center bg-surface p-4"
+        className="isolate flex min-h-[var(--mobile-height,100dvh)] w-full items-center justify-center bg-surface pt-[max(1rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]"
         data-testid="root-error-fallback"
       >
         <Card className="w-full max-w-lg">
@@ -104,7 +105,7 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
 
   return (
     <div
-      className="isolate flex min-h-dvh w-full items-center justify-center bg-surface p-4"
+      className="isolate flex min-h-full w-full items-center justify-center bg-surface pt-[max(1rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]"
       data-testid="login-view"
     >
       <Card className="w-full max-w-sm gap-4 py-6">
@@ -166,16 +167,20 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
 
 const MangosteenShell = lazy(() => import("./MangosteenShell.tsx"));
 const MobileShell = lazy(() => import("./mobile/MobileShell.tsx"));
+const WorkspaceDialogsHost = lazy(() => import("./components/mangosteen/WorkspaceDialogsHost.tsx"));
 
-function AccessGate() {
+function AccessGate({ activeShell, shellTier }: { activeShell: ActiveShell; shellTier: ShellTier }) {
   const { data: auth, error, isPending, isError, refetch } = useAuthQuery();
-  const { activeShell } = useActiveShell();
-  const waiting = <div className="grid h-dvh place-items-center"><BrandMark className="size-9" /></div>;
+  const waiting = (
+    <div className="grid h-[var(--mobile-height,100dvh)] place-items-center pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
+      <BrandMark className="size-9" />
+    </div>
+  );
   if (isPending) return waiting;
   if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean") {
     const gatewayExpired = gatewayAuthRequired(error);
     return (
-      <div className="flex h-dvh flex-col items-center justify-center gap-4">
+      <div className="flex h-[var(--mobile-height,100dvh)] flex-col items-center justify-center gap-4 pt-[max(1rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]">
         <p>{gatewayExpired ? "网关身份验证已过期，请重新登录。" : "无法确认访问权限，请重新打开页面。"}</p>
         <Button onClick={() => window.location.reload()}>{gatewayExpired ? "重新验证" : "重新加载"}</Button>
       </div>
@@ -183,7 +188,7 @@ function AccessGate() {
   }
   if (auth.required && !auth.authenticated) {
     return (
-      <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
+      <div className="flex h-[var(--mobile-height,100dvh)] flex-col overflow-hidden bg-background text-foreground">
         <DesktopTitlebar />
         <div className="min-h-0 flex-1 overflow-auto">
           <LoginGate onLoggedIn={() => void refetch()} />
@@ -193,22 +198,36 @@ function AccessGate() {
   }
   return (
     <Suspense fallback={waiting}>
-      {activeShell === "mobile" ? <MobileShell /> : <MangosteenShell />}
+      {activeShell === "mobile" ? (
+        <MobileShell shellTier={shellTier} />
+      ) : (
+        <MangosteenShell shellTier={shellTier} />
+      )}
+      <WorkspaceDialogsHost />
     </Suspense>
   );
 }
 
 function App() {
+  const { activeShell, shellTier } = useActiveShell();
+  usePhoneViewport({ lockDocument: activeShell === "mobile" });
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.shellTier = shellTier;
+  }, [shellTier]);
+
   return (
-    <RootErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <TooltipProvider delay={300}>
-          <ToastProvider position="bottom-right">
-            <AccessGate />
-          </ToastProvider>
-        </TooltipProvider>
-      </QueryClientProvider>
-    </RootErrorBoundary>
+    <div data-shell-tier={shellTier} className="contents">
+      <RootErrorBoundary>
+        <QueryClientProvider client={queryClient}>
+          <TooltipProvider delay={300}>
+            <ToastProvider position={activeShell === "mobile" ? "top-center" : "bottom-right"}>
+              <AccessGate activeShell={activeShell} shellTier={shellTier} />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>
+      </RootErrorBoundary>
+    </div>
   );
 }
 

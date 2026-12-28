@@ -9,9 +9,28 @@ import {
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
-import type React from "react";
+import { useEffect, useState, type ComponentProps, type ReactElement } from "react";
 import { cn } from "../../lib/utils.ts";
 import { buttonVariants } from "./button.tsx";
+
+const MOBILE_TOAST_MEDIA_QUERY = "(max-width: 767px)";
+
+function useIsMobileToastViewport(): boolean {
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia(MOBILE_TOAST_MEDIA_QUERY).matches : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia(MOBILE_TOAST_MEDIA_QUERY);
+    const sync = () => setIsMobile(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  return isMobile;
+}
 
 const TOAST_ICONS = {
   error: CircleAlertIcon,
@@ -25,7 +44,7 @@ type SwipeDirection = "up" | "down" | "left" | "right";
 
 type ToastData = {
   rootProps?: Omit<
-    React.ComponentProps<typeof Toast.Root>,
+    ComponentProps<typeof Toast.Root>,
     "children" | "className" | "swipeDirection" | "toast"
   >;
   tooltipStyle?: boolean;
@@ -71,10 +90,13 @@ function Toasts({
 }: {
   position: ToastPosition;
   showCloseButton?: boolean;
-  portalProps?: React.ComponentProps<typeof Toast.Portal>;
-}): React.ReactElement {
+  portalProps?: ComponentProps<typeof Toast.Portal>;
+}): ReactElement {
   const { toasts } = Toast.useToastManager();
-  const swipeDirection = getSwipeDirection(position);
+  const isMobileViewport = useIsMobileToastViewport();
+  const effectivePosition: ToastPosition =
+    isMobileViewport && position.startsWith("bottom") ? "top-center" : position;
+  const swipeDirection = getSwipeDirection(effectivePosition);
 
   return (
     <Toast.Portal data-slot="toast-portal" {...portalProps}>
@@ -84,15 +106,15 @@ function Toasts({
         aria-relevant="additions text"
         className={cn(
           "pointer-events-none fixed z-60 mx-auto flex w-[calc(100%-var(--toast-inset)*2)] max-w-90 [--toast-inset:--spacing(4)]",
-          // Vertical positioning
-          "data-[position*=top]:top-(--toast-inset)",
-          "data-[position*=bottom]:bottom-(--toast-inset)",
+          // Vertical positioning (safe-area aware on mobile top-center)
+          "data-[position*=top]:top-[calc(var(--toast-inset)+env(safe-area-inset-top,0px))]",
+          "data-[position*=bottom]:bottom-[calc(var(--toast-inset)+env(safe-area-inset-bottom,0px))]",
           // Horizontal positioning
           "data-[position*=left]:left-(--toast-inset)",
           "data-[position*=right]:right-(--toast-inset)",
           "data-[position*=center]:left-1/2 data-[position*=center]:-translate-x-1/2",
         )}
-        data-position={position}
+        data-position={effectivePosition}
         data-slot="toast-viewport"
       >
         {toasts.map((toast) => {
@@ -151,7 +173,7 @@ function Toasts({
                 upsertReplayClassName(toast),
               )}
               {...toastData?.rootProps}
-              data-position={position}
+              data-position={effectivePosition}
               data-slot="toast-root"
               swipeDirection={swipeDirection}
               toast={toast}
@@ -209,8 +231,8 @@ function Toasts({
 function AnchoredToasts({
   portalProps,
 }: {
-  portalProps?: React.ComponentProps<typeof Toast.Portal>;
-}): React.ReactElement {
+  portalProps?: ComponentProps<typeof Toast.Portal>;
+}): ReactElement {
   const { toasts } = Toast.useToastManager();
 
   return (
@@ -312,7 +334,7 @@ export type ToastPosition =
 export interface ToastProviderProps extends Toast.Provider.Props {
   position?: ToastPosition;
   showCloseButton?: boolean;
-  portalProps?: React.ComponentProps<typeof Toast.Portal>;
+  portalProps?: ComponentProps<typeof Toast.Portal>;
 }
 
 export function ToastProvider({
@@ -321,7 +343,7 @@ export function ToastProvider({
   showCloseButton = true,
   portalProps,
   ...props
-}: ToastProviderProps): React.ReactElement {
+}: ToastProviderProps): ReactElement {
   return (
     <Toast.Provider toastManager={toastManager} {...props}>
       {children}
@@ -335,14 +357,14 @@ export function ToastProvider({
 }
 
 export interface AnchoredToastProviderProps extends Toast.Provider.Props {
-  portalProps?: React.ComponentProps<typeof Toast.Portal>;
+  portalProps?: ComponentProps<typeof Toast.Portal>;
 }
 
 export function AnchoredToastProvider({
   children,
   portalProps,
   ...props
-}: AnchoredToastProviderProps): React.ReactElement {
+}: AnchoredToastProviderProps): ReactElement {
   return (
     <Toast.Provider toastManager={anchoredToastManager} {...props}>
       {children}
