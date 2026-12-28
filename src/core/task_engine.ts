@@ -54,6 +54,7 @@ import {
   type TaskMessage,
   type TaskPasteBlock,
   type TaskPasteBlockHint,
+  type TaskHandoffTarget,
   type TaskPromotionRecord,
   type TaskState,
   type TaskStatus,
@@ -1543,6 +1544,117 @@ export async function recordTaskPromotion(
     return {
       state: current,
       record: createdRecord ?? { projectId, projectName, taskId: input.targetTaskId, taskTitle, promotedAt: now },
+      closedNow: false,
+      closeSkippedReason: "size_limit",
+    };
+  }
+}
+
+export async function recordTaskHandoffLink(
+  root: string,
+  sourceTaskId: string,
+  target: {
+    taskId: string;
+    taskTitle: string;
+    handedOffAt?: number;
+    closeSource?: boolean;
+  },
+): Promise<{
+  state: TaskState;
+  record: TaskHandoffTarget;
+  closedNow: boolean;
+  closeSkippedReason?: Exclude<TaskPromotionCloseSkippedReason, "running">;
+}> {
+  assertTaskId(sourceTaskId);
+  assertTaskId(target.taskId);
+  const taskTitle = sanitizePromotionField(target.taskTitle, "交接任务", 200);
+
+  let createdRecord!: TaskHandoffTarget;
+  let closedNow = false;
+  let closeSkippedReason: Exclude<TaskPromotionCloseSkippedReason, "running"> | undefined;
+
+  const attemptWrite = async (includeNotice: boolean): Promise<TaskState> =>
+    mutateTask(root, sourceTaskId, undefined, (current, now) => {
+      const existing = current.handedOffTo ?? [];
+      const existingMatch = existing.find((item) => item.taskId === target.taskId);
+      createdRecord = {
+        taskId: target.taskId,
+        taskTitle,
+        handedOffAt: existingMatch?.handedOffAt ?? target.handedOffAt ?? now,
+      };
+      const handedOffTo = [
+        ...existing.filter((item) => item.taskId !== target.taskId),
+        createdRecord,
+      ]
+        .sort((a, b) => a.handedOffAt - b.handedOffAt)
+        .slice(-50);
+
+      const canClose = target.closeSource === true && current.status !== "closed";
+      const hasQueuedTurns = canClose && current.queuedTurns.length > 0;
+      const shouldClose = canClose && !hasQueuedTurns;
+      closedNow = shouldClose;
+      closeSkippedReason = hasQueuedTurns ? "queued_turns" : undefined;
+
+      let nextMessages = current.messages;
+      if (includeNotice) {
+        const noticeText = shouldClose
+          ? `已交接至新任务「${taskTitle}」，当前任务已关闭归档。`
+          : hasQueuedTurns
+            ? `已交接至新任务「${taskTitle}」（当前存在待执行指令，原任务保持打开）。`
+            : `已交接至新任务「${taskTitle}」。`;
+        const noticeMessage: TaskMessage = {
+          id: `msg-${randomBytes(5).toString("hex")}`,
+          at: now,
+          role: "system",
+          text: noticeText,
+        };
+        nextMessages = trimTaskMessages([...current.messages, noticeMessage]);
+      }
+
+      return {
+        state: {
+          ...current,
+          handedOffTo,
+          messages: nextMessages,
+          ...(shouldClose
+            ? {
+                status: "closed" as const,
+                closedAt: now,
+                attentionReason: null,
+                queuedTurns: [],
+              }
+            : {}),
+        },
+      };
+    });
+
+  const cleanupIfClosed = () => {
+    if (closedNow && !isGeneralWorkspace(canonicalRoot(root))) {
+      const base = canonicalRoot(root);
+      deleteGitRefsWithPrefixSync(base, `refs/mangosteen/run-checkpoints/${sourceTaskId}/`);
+      deleteGitRefsWithPrefixSync(base, `refs/mangosteen/reviews/${sourceTaskId}/`);
+    }
+  };
+
+  try {
+    const state = await attemptWrite(true);
+    cleanupIfClosed();
+    return { state, record: createdRecord, closedNow, ...(closeSkippedReason ? { closeSkippedReason } : {}) };
+  } catch (err) {
+    if (!(err instanceof MangosteenError) || err.code !== "payload_too_large") throw err;
+  }
+
+  try {
+    const state = await attemptWrite(false);
+    cleanupIfClosed();
+    return { state, record: createdRecord, closedNow, ...(closeSkippedReason ? { closeSkippedReason } : {}) };
+  } catch (err) {
+    if (!(err instanceof MangosteenError) || err.code !== "payload_too_large") throw err;
+    const current = readTaskState(root, sourceTaskId);
+    const now = Date.now();
+    return {
+      state: current,
+      record: createdRecord ?? { taskId: target.taskId, taskTitle, handedOffAt: target.handedOffAt ?? now },
       closedNow: false,
       closeSkippedReason: "size_limit",
     };
