@@ -14,6 +14,7 @@ import {
   GitCompareArrows,
   GitMerge,
   GitPullRequest,
+  Inbox,
   Laptop,
   Loader2,
   MessageSquare,
@@ -41,6 +42,7 @@ import { ApiError } from "../../api_error.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
 import { hasOpenFloatingPopup, hasOpenModalDialog, trapTabKey } from "../../lib/focusTrap.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
+import { collectInboxTasks } from "../../lib/inbox.ts";
 import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
@@ -64,6 +66,7 @@ import {
   useTasksQuery,
   useWorktreeOverlapsQuery,
 } from "../../queries.ts";
+import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore, type TaskListFilter } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
 import {
@@ -1260,6 +1263,10 @@ export function Sidebar() {
   const theme = useUiStore((s) => s.theme);
   const setTheme = useUiStore((s) => s.setTheme);
   const setShellPreference = useUiStore((s) => s.setShellPreference);
+  const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
+  const setDesktopInboxOpen = useUiStore((s) => s.setDesktopInboxOpen);
+  const activeRuns = useStreamStore((s) => s.activeRuns);
+  const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setDesktopNotifications = useUiStore((s) => s.setDesktopNotifications);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
@@ -1343,7 +1350,12 @@ export function Sidebar() {
   const searchShortcutHint = getGlobalSearchShortcutHint();
   const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, quickShortcutHint);
   const quickNewTaskDisabled = quickTarget.disabled || hubStatus !== "ready";
-  const isNewTaskCanvasActive = selectedTaskId === null && !quickNewTaskDisabled;
+  const isNewTaskCanvasActive = !desktopInboxOpen && selectedTaskId === null && !quickNewTaskDisabled;
+  const inboxSummary = useMemo(
+    () => collectInboxTasks(hub, activeRuns, pendingElicitations),
+    [hub, activeRuns, pendingElicitations],
+  );
+  const inboxTotalCount = inboxSummary.attentionCount + inboxSummary.runningCount;
   const isQuickTargetGeneral = quickTarget.projectId === GENERAL_WORKSPACE_ID;
   const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
 
@@ -1497,7 +1509,7 @@ export function Sidebar() {
           data-tauri-drag-region={isDesktop ? "" : undefined}
           onDoubleClick={handleDesktopHeaderDoubleClick}
           className={cn(
-            "flex h-12 shrink-0 select-none items-center justify-between gap-1 border-b border-border pr-3",
+            "flex h-12 shrink-0 select-none items-center justify-between gap-1 pr-3",
             showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
           )}
         >
@@ -1536,8 +1548,8 @@ export function Sidebar() {
           </Button>
         </div>
 
-        {/* Quick New Task (+ Closed Archive Banner when active) */}
-        <div className="flex flex-col gap-2 px-3 py-3">
+        {/* Primary Navigation: New Task & Global Inbox (+ Closed Archive Banner) */}
+        <div className="flex flex-col gap-1.5 px-3 pb-3 pt-1">
           <Button
             size="sm"
             variant={isNewTaskCanvasActive ? "secondary" : "outline"}
@@ -1553,13 +1565,52 @@ export function Sidebar() {
             data-testid="sidebar-new-task-btn"
             onClick={handleQuickNewTask}
             className={cn(
-              "h-8 w-full justify-start gap-2 px-3 text-sm font-medium",
+              "h-8 w-full justify-start gap-2 rounded-lg border-border/80 bg-background/85 px-2.5 text-sm font-medium shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:bg-background",
               isNewTaskCanvasActive && "border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft",
             )}
           >
             <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
             <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
           </Button>
+
+          {hub?.hubMode && (
+            <button
+              type="button"
+              data-testid="sidebar-inbox-btn"
+              aria-pressed={desktopInboxOpen}
+              title="收件箱：查看所有项目的待处理与运行中任务 (⌘⇧I)"
+              onClick={() => {
+                setDesktopInboxOpen(!desktopInboxOpen);
+                if (typeof window !== "undefined" && window.innerWidth < 640) {
+                  setSidebarOpen(false, { restoreFocus: false });
+                }
+              }}
+              className={cn(
+                "flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                desktopInboxOpen
+                  ? "bg-brand-soft text-brand"
+                  : "text-foreground/80 hover:bg-background/70 hover:text-foreground",
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Inbox aria-hidden="true" className="size-3.5 shrink-0" />
+                <span className="truncate">收件箱</span>
+              </span>
+              {inboxTotalCount > 0 && (
+                <span
+                  data-testid="sidebar-inbox-count"
+                  className={cn(
+                    "inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums",
+                    inboxSummary.attentionCount > 0
+                      ? "bg-brand-soft text-brand"
+                      : "bg-[var(--success-soft)] text-success-foreground",
+                  )}
+                >
+                  {inboxTotalCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {taskFilter === "closed" && (
             <div
@@ -1690,7 +1741,7 @@ export function Sidebar() {
         </ScrollArea>
 
         {/* Bottom Bar: Global Settings, Search, Closed Archive, Notifications & Theme */}
-        <div className="flex shrink-0 items-center justify-between border-t border-border px-3 py-2">
+        <div className="flex shrink-0 items-center justify-between border-t border-border/60 px-3 py-2">
           <div className="flex items-center gap-1">
             <Button
               size="icon-xs"

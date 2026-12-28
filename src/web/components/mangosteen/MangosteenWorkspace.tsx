@@ -36,6 +36,7 @@ import { TaskDeliveryDialog } from "./TaskDeliveryDialog.tsx";
 import { WidgetActionProvider, type WidgetActionHandlers } from "./WidgetActionContext.tsx";
 import { MobileComposeView } from "../../mobile/MobileComposeView.tsx";
 import { MobileTaskView, type MobileArtifactTab } from "../../mobile/MobileTaskView.tsx";
+import { isDesktopApp } from "../../lib/desktopBridge.ts";
 
 export interface DiffFileTarget {
   id: number;
@@ -118,6 +119,7 @@ export function MangosteenWorkspace({
 } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const markTaskRead = useUiStore((s) => s.markTaskRead);
@@ -1278,7 +1280,15 @@ export function MangosteenWorkspace({
   return (
     <FileLinkProvider value={handleOpenFileLink}>
       <WidgetActionProvider value={widgetActions}>
-      <div className={mobileMode ? "mangosteen-workspace flex min-h-0 min-w-0 flex-1 flex-col" : "mangosteen-workspace flex min-w-0 flex-1"}>
+      <div
+        data-sidebar-open={sidebarOpen ? "true" : "false"}
+        data-tauri={isDesktopApp() ? "true" : "false"}
+        className={
+          mobileMode
+            ? "mangosteen-workspace flex min-h-0 min-w-0 flex-1 flex-col"
+            : "mangosteen-workspace mangosteen-workspace-desktop flex min-w-0 flex-1"
+        }
+      >
         {mobileMode ? (
           mobileCompose || !selectedTaskId ? (
             <MobileComposeView onBack={onMobileBack ?? (() => {})} />

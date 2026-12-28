@@ -134,7 +134,7 @@ export function Composer({
         data-disabled={disabled ? "" : undefined}
         data-readonly={readOnly ? "" : undefined}
         className={cn(
-          "relative flex min-h-0 min-w-0 cursor-text flex-col rounded-xl border border-input bg-background text-foreground transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20 data-disabled:cursor-default data-disabled:opacity-50",
+          "relative flex min-h-0 min-w-0 cursor-text flex-col rounded-2xl border border-input bg-background text-foreground shadow-[0_2px_12px_-2px_rgba(0,0,0,0.06),0_1px_2px_rgba(0,0,0,0.04)] transition-[border-color,box-shadow] focus-within:border-brand/55 focus-within:ring-2 focus-within:ring-brand/15 dark:bg-surface/55 dark:shadow-[0_4px_18px_-4px_rgba(0,0,0,0.45)] data-disabled:cursor-default data-disabled:opacity-50",
           className,
         )}
         onSubmit={handleFormSubmit}

@@ -360,6 +360,9 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     const pageErrors: string[] = [];
     try {
       const page: Page = await browser.newPage();
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1280, height: 840 });
       page.on("pageerror", (err) => {
         pageErrors.push(err instanceof Error ? err.message : String(err));

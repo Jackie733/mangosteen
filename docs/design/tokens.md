@@ -6,6 +6,8 @@
 
 | 用途 | 基础值 | 语义或主题入口 | 组件用法 |
 | --- | --- | --- | --- |
+| 外框底色 | `--token-chrome` | 侧栏与外层工作台底色 | `bg-[var(--token-chrome)]`（悬浮主画布外框） |
+| 主画布 | `--token-canvas` | `--background` | `bg-background`（桌面悬浮主画布、卡片） |
 | 主要文字 | `--token-ink` | `--foreground` | `text-foreground` |
 | 辅助文字 | 墨色与画布的混色 | `--muted-foreground` | `text-muted-foreground` |
 | 品牌强调 | `--token-accent` | `--brand` | `text-brand` |

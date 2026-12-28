@@ -57,6 +57,7 @@ interface UiState {
   desktopNotifications: boolean;
   sidebarOpen: boolean;
   sidebarWidth: number;
+  desktopInboxOpen: boolean;
   /** Sidebar toggle button that should receive focus after the current open/close transition. */
   sidebarToggleFocus: "collapse" | "expand" | null;
   /** Right engineering/delivery drawer is CLOSED by default for immersive centered chat. */
@@ -86,6 +87,7 @@ interface UiState {
   setShellPreference: (pref: ShellPreference) => void;
   setDesktopNotifications: (enabled: boolean) => void;
   setSidebarOpen: (open: boolean, options?: { restoreFocus?: boolean }) => void;
+  setDesktopInboxOpen: (open: boolean) => void;
   consumeSidebarToggleFocus: () => void;
   setSidebarWidth: (width: number) => void;
   setRightPanelOpen: (open: boolean) => void;
@@ -188,6 +190,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   desktopNotifications: readStoredDesktopNotifications(),
   sidebarOpen: initialSidebarOpen,
   sidebarWidth: 276,
+  desktopInboxOpen: false,
   sidebarToggleFocus: null,
   rightPanelOpen: false,
   rightPanelWidth: null,
@@ -236,6 +239,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       sidebarOpen,
       sidebarToggleFocus: options?.restoreFocus === false ? null : sidebarOpen ? "collapse" : "expand",
     }),
+  setDesktopInboxOpen: (desktopInboxOpen) => set({ desktopInboxOpen }),
   consumeSidebarToggleFocus: () => set({ sidebarToggleFocus: null }),
   setSidebarWidth: (sidebarWidth) => set({ sidebarWidth: Math.min(420, Math.max(220, sidebarWidth)) }),
   setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),
@@ -283,6 +287,7 @@ export const useUiStore = create<UiState>((set, get) => ({
     set({
       selectedTaskId,
       activeProjectId,
+      desktopInboxOpen: false,
       taskSelectionVersion: prev.taskSelectionVersion + (selectionChanged ? 1 : 0),
       ...(nextUnread !== prev.taskUnread ? { taskUnread: nextUnread } : {}),
       // A manual document selection belongs to its task, not the next task's future plan.

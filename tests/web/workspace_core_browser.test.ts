@@ -99,6 +99,9 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     const pageErrors: string[] = [];
     try {
       const page: Page = await browser.newPage();
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1440, height: 900 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
 
@@ -402,17 +405,17 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click(refresh);
       await patchContains("Change 0");
       await page.setViewport({ width: 1441, height: 900 });
-      await waitForPanelWidth(page, "mgs-right-panel", 582.5);
-      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(582.5);
+      await waitForPanelWidth(page, "mgs-right-panel", 574.5);
+      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(574.5);
       await page.focus(separator);
       await page.keyboard.press("Home");
       await waitForPanelWidth(page, "mgs-right-panel", 360);
       await page.keyboard.press("End");
-      await waitForPanelWidth(page, "mgs-right-panel", 582.5);
-      expect(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow"))).toBe("582.5");
+      await waitForPanelWidth(page, "mgs-right-panel", 574.5);
+      expect(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow"))).toBe("574.5");
       await page.click('[data-testid="sidebar-collapse-btn"]');
-      await waitForPanelWidth(page, "mgs-right-panel", 720.5);
-      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(720.5);
+      await waitForPanelWidth(page, "mgs-right-panel", 712.5);
+      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(712.5);
 
       // Merge to main via the reopened panel.
       await page.click('[data-testid="task-diff-delivery"]');

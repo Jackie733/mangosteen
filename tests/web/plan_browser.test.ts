@@ -816,6 +816,9 @@ describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
     });
     try {
       const page: Page = await browser.newPage();
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 390, height: 844 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
       await page.setRequestInterception(true);

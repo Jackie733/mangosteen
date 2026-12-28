@@ -82,6 +82,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
     const deliveryPosts: string[] = [];
     const page: Page = await browser.newPage();
     try {
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1360, height: 860 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
       page.on("request", (req: HTTPRequest) => {
@@ -315,6 +318,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
     const pageErrors: string[] = [];
     const page: Page = await browser.newPage();
     try {
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1360, height: 860 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
 
@@ -589,6 +595,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
     const pageErrors: string[] = [];
     const page: Page = await browser.newPage();
     try {
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1360, height: 860 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
 
@@ -830,6 +839,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
     const pageErrors: string[] = [];
     const page: Page = await browser.newPage();
     try {
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1360, height: 860 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
 
@@ -946,6 +958,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
     const pageErrors: string[] = [];
     const page: Page = await browser.newPage();
     try {
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 1360, height: 860 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
 

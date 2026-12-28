@@ -6,8 +6,9 @@
 
 | 用途 | 推荐入口 | 组合示例 |
 | --- | --- | --- |
-| 画布与正文 | `bg-background`、`text-foreground` | 文档流、主内容 |
-| 相邻区域 | `bg-surface`、`border-border` | 侧栏、代码区、分栏边界 |
+| 外框与侧栏 | `bg-[var(--token-chrome)]` | 桌面外层框架、侧栏底色（衬托悬浮主画布） |
+| 画布与正文 | `bg-background`、`text-foreground` | 悬浮主画布、文档流、主内容 |
+| 相邻区域 | `bg-surface`、`border-border` | 代码区、次级卡片、分栏细线 |
 | 辅助信息 | `text-muted-foreground` | 时间、说明、非核心元数据 |
 | 当前选项和品牌链接 | `text-brand`、`bg-brand-soft` | 选中标识、链接 |
 | 普通悬停 | `bg-accent` | 菜单项、工具按钮 |

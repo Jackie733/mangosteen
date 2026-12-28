@@ -94,6 +94,9 @@ runTest("keeps reading groups and technical content intact across workspace layo
   });
   try {
     const page: Page = await browser.newPage();
+    await page.evaluateOnNewDocument(() => {
+      window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+    });
     const theme = async (value: "light" | "dark") => {
       await page.emulateMediaFeatures([
         { name: "prefers-color-scheme", value },

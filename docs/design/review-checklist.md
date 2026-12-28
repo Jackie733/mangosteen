@@ -56,9 +56,10 @@ try {
 | 消息、代码高亮、图表 | [tests/web/message_features_browser.test.ts](../../tests/web/message_features_browser.test.ts) |
 | Diff、文件定位、审查 | [tests/web/diff_review_browser.test.ts](../../tests/web/diff_review_browser.test.ts) |
 | 额度提示、换模型确认、独立审查重试与上下文预览 | [tests/web/v71_features_browser.test.ts](../../tests/web/v71_features_browser.test.ts) |
-| 远程授权、飞书直达、断线重连、空闲锁定与写入回执 | [tests/web/remote_workspace_browser.test.ts](../../tests/web/remote_workspace_browser.test.ts) |
+| 统一移动工作台、底部 Sheet、新建任务与桌面/移动切换 | [tests/web/mobile_shell_browser.test.ts](../../tests/web/mobile_shell_browser.test.ts) |
+| 桌面端收件箱总览与 Linear 悬浮画布 | [tests/web/desktop_inbox_browser.test.ts](../../tests/web/desktop_inbox_browser.test.ts) |
 
-远程场景使用本地 `openssl` 生成一次性测试证书，通过 HTTPS 和 WSS 运行。覆盖 390 × 844、320 × 568、844 × 390 和模拟键盘收起前后的可见视口。设置 `MANGOSTEEN_CAPTURE_UI=1` 后，在 390 × 844 视口输出 `remote-home.png`、`remote-home-dark.png`、`remote-list.png`、`remote-task.png`、`remote-diff.png`、`remote-send.png` 和 `remote-answer.png`。
+移动端场景覆盖 390 × 844 视口下的收件箱、项目钻取、计划/变更/检查底部 Sheet、新建任务与手动切换桌面壳。
 
 ## 人工审查
 

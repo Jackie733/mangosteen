@@ -78,6 +78,7 @@ import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Composer } from "./Composer.tsx";
+import { DesktopInboxView } from "./DesktopInboxView.tsx";
 import { HubStateErrorState, TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.tsx";
 import { MessageFeed } from "./MessageFeed.tsx";
 import { HandoffTaskDialog } from "./HandoffTaskDialog.tsx";
@@ -151,6 +152,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
+  const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
   const sidebarToggleFocus = useUiStore((s) => s.sidebarToggleFocus);
   const consumeSidebarToggleFocus = useUiStore((s) => s.consumeSidebarToggleFocus);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
@@ -748,7 +750,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       <header
         data-tauri-drag-region={isDesktop ? "" : undefined}
         onDoubleClick={handleDesktopHeaderDoubleClick}
-        className={`flex h-12 shrink-0 select-none items-center justify-between gap-3 border-b border-border ${
+        className={`flex h-12 shrink-0 select-none items-center justify-between gap-3 border-b border-border/70 ${
           showMacTrafficLightInset && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4"
         } ${showWindowControlsHere ? "pr-0" : "pr-3 sm:pr-4"}`}
       >
@@ -770,7 +772,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               </Button>
               <Button
                 size="icon-xs"
-                variant={selectedTaskId === null && !quickTarget.disabled && Boolean(hub) ? "secondary" : "ghost"}
+                variant={!desktopInboxOpen && selectedTaskId === null && !quickTarget.disabled && Boolean(hub) ? "secondary" : "ghost"}
                 disabled={quickTarget.disabled || !hub}
                 title={quickNewTaskTooltip}
                 aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
@@ -782,49 +784,63 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               {isDesktop && <DesktopHubSwitcher compact />}
             </div>
           )}
-          {detail ? (
-            editingTitle ? (
-              <Input
-                size="sm"
-                autoFocus
-                aria-label="编辑任务标题"
-                value={titleDraft}
-                onChange={(e) => setTitleDraft(e.target.value)}
-                onBlur={() => void commitTitle()}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitTitle();
-                  if (e.key === "Escape") setEditingTitle(false);
-                }}
-                className="w-64 text-sm font-semibold"
-              />
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setTitleDraft(detail.state.title);
-                  setEditingTitle(true);
-                }}
-                className="min-w-0 truncate rounded-md px-1 py-1 -mx-1 text-base font-semibold text-foreground transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                title="点击重命名"
-              >
-                {detail.state.title}
-              </button>
-            )
+          {desktopInboxOpen ? (
+            <span className="truncate text-sm font-semibold text-foreground">收件箱</span>
+          ) : detail ? (
+            <div className="flex min-w-0 items-center gap-1.5">
+              {hub?.hubMode && !isGeneral && activeHubProject?.name && (
+                <>
+                  <span className="hidden max-w-36 shrink-0 truncate text-xs font-medium text-muted-foreground lg:inline">
+                    {activeHubProject.name}
+                  </span>
+                  <span aria-hidden="true" className="hidden text-xs text-muted-foreground/50 lg:inline">
+                    /
+                  </span>
+                </>
+              )}
+              {editingTitle ? (
+                <Input
+                  size="sm"
+                  autoFocus
+                  aria-label="编辑任务标题"
+                  value={titleDraft}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => void commitTitle()}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void commitTitle();
+                    if (e.key === "Escape") setEditingTitle(false);
+                  }}
+                  className="w-64 text-sm font-semibold"
+                />
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTitleDraft(detail.state.title);
+                    setEditingTitle(true);
+                  }}
+                  className="min-w-0 truncate rounded-md px-1.5 py-1 -mx-1 text-base font-semibold text-foreground transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                  title="点击重命名"
+                >
+                  {detail.state.title}
+                </button>
+              )}
+            </div>
           ) : selectedTaskId && taskLoading ? (
             <Skeleton className="h-4 w-36 rounded-md" data-testid="task-title-skeleton" />
           ) : selectedTaskId && taskError ? (
             <span className="text-sm font-medium text-destructive">{isGeneral ? "会话加载失败" : "任务加载失败"}</span>
           ) : null}
 
-          {detail && isGeneral ? (
+          {!desktopInboxOpen && detail && isGeneral ? (
             <span
               data-testid="header-general-badge"
-              className="hidden shrink-0 items-center gap-1 text-xs text-muted-foreground sm:inline-flex"
+              className="hidden shrink-0 items-center gap-1 rounded-md bg-surface/80 px-1.5 py-0.5 text-xs text-muted-foreground sm:inline-flex"
             >
               <MessageSquare aria-hidden="true" className="size-3" />
               <span>{GENERAL_WORKSPACE_NAME}</span>
             </span>
-          ) : detail && (detail.state.worktree.branch || detail.state.worktree.branchMode === "main_dir") ? (() => {
+          ) : !desktopInboxOpen && detail && (detail.state.worktree.branch || detail.state.worktree.branchMode === "main_dir") ? (() => {
             const wt = detail.state.worktree;
             const mode = wt.branchMode ?? (wt.enabled ? "spawn" : "main_dir");
             const headerBranchText =
@@ -845,7 +861,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       ? `主目录直跑${wt.branch ? `（分支 ${wt.branch}）` : ""}`
                       : `独立 Worktree ${wt.branch}${wt.baseBranch ? ` → ${wt.baseBranch}` : ""}`
                 }
-                className="hidden shrink-0 items-center gap-1 font-mono text-xs text-muted-foreground md:inline-flex"
+                className="hidden shrink-0 items-center gap-1 rounded-md bg-surface/75 px-1.5 py-0.5 font-mono text-xs text-muted-foreground md:inline-flex"
               >
                 <GitBranch aria-hidden="true" className="size-3" />
                 <span>{headerBranchText}</span>
@@ -855,18 +871,18 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         </div>
 
         {/* Right Header Controls: restrained desktop signal toggles + right panel button + desktop window controls */}
-        <div className="flex h-full shrink-0 items-center gap-1">
-          {detail && !isGeneral && detail.state.worktree.path && (
+        <div className="flex h-full shrink-0 items-center gap-1.5">
+          {!desktopInboxOpen && detail && !isGeneral && detail.state.worktree.path && (
             <DesktopOpenInMenu
               path={detail.state.worktree.path}
               nodeId={activeHubProject?.nodeId ?? null}
             />
           )}
           <DesktopQuickBarButton />
-          {detail && (
+          {!desktopInboxOpen && detail && (
             <>
-              {!rightPanelOpen && (
-                <>
+              {!rightPanelOpen && (hasDiff || Boolean(latestChecks) || (isGeneral && scratchFileCount > 0)) && (
+                <div className="hidden items-center gap-0.5 rounded-lg border border-border/60 bg-surface/65 p-0.5 sm:inline-flex">
                   {hasDiff && (
                     <Button
                       type="button"
@@ -875,7 +891,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       data-testid="header-diff-pill"
                       title={diffPillTitle}
                       aria-label={diffPillTitle}
-                      className="hidden sm:inline-flex"
+                      className="h-6 rounded-md px-2 hover:bg-background"
                       onClick={() => openRightPanelTab("diff")}
                     >
                       <FileDiff aria-hidden="true" className="size-3.5 text-muted-foreground" />
@@ -909,7 +925,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                         size="xs"
                         variant="ghost"
                         data-testid="header-checks-pill"
-                        className="hidden sm:inline-flex"
+                        className="h-6 rounded-md px-2 hover:bg-background"
                         onClick={() => openRightPanelTab("checks")}
                       >
                         {latestChecks.allPassed ? (
@@ -949,7 +965,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       size="xs"
                       variant="ghost"
                       data-testid="header-files-pill"
-                      className="hidden sm:inline-flex"
+                      className="h-6 rounded-md px-2 hover:bg-background"
                       onClick={() => openRightPanelTab("files")}
                     >
                       <FolderOpen aria-hidden="true" className="size-3.5 text-muted-foreground" />
@@ -959,7 +975,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       </span>
                     </Button>
                   )}
-                </>
+                </div>
               )}
 
               {isGeneral && hub?.hubMode && (
@@ -981,10 +997,11 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 <Button
                   type="button"
                   size="xs"
-                  variant="outline"
+                  variant="ghost"
                   data-testid="header-handoff-btn"
                   aria-label="交接新任务"
                   title="提炼交接简报并创建全新 0% 上下文新任务"
+                  className="text-muted-foreground hover:text-foreground"
                   onClick={() => setHandoffOpen(true)}
                 >
                   <GitFork aria-hidden="true" className="size-3.5" />
@@ -1027,6 +1044,10 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         </div>
       </header>
 
+      {desktopInboxOpen ? (
+        <DesktopInboxView onNewTask={handleQuickNewTask} />
+      ) : (
+      <>
       {detail && !isGeneral && (
         <TaskDeliveryBar
           view={delivery.view}
@@ -1204,6 +1225,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
         {isNewCanvas && <div aria-hidden="true" className="flex-1 basis-0" />}
       </div>
+      </>
+      )}
 
       {detail && isGeneral && (
         <PromoteTaskDialog

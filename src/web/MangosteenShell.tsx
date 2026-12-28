@@ -143,6 +143,13 @@ export default function MangosteenShell() {
         ui.setSearchDialogOpen(true);
         return;
       }
+      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.code === "KeyI") {
+        const ui = useUiStore.getState();
+        if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
+        event.preventDefault();
+        ui.setDesktopInboxOpen(!ui.desktopInboxOpen);
+        return;
+      }
       if (!isQuickNewTaskShortcut(event)) return;
       if (!hub) return;
       const ui = useUiStore.getState();
@@ -193,7 +200,7 @@ export default function MangosteenShell() {
   return (
     <div
       data-hub-status={hubStatus}
-      className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground"
+      className="isolate relative flex h-dvh w-full overflow-hidden bg-[var(--token-chrome)] text-foreground md:pl-2"
     >
       <a
         href="#mgs-main-content"

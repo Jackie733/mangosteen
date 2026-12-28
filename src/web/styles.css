@@ -65,6 +65,7 @@
    * Chrome:   canvas, surface, ink, brand accent (Mangosteen plum)
    * Semantic: success (green), warning (amber), danger (crimson)
    * ================================================================ */
+  --token-chrome: #f5f5f7;
   --token-canvas: #ffffff;
   --token-surface: #f4f4f5;
   --token-ink: #18181b;
@@ -129,8 +130,8 @@
   --info: var(--token-ink);
   --info-foreground: color-mix(in srgb, var(--token-ink) 74%, var(--token-canvas));
 
-  --border: color-mix(in srgb, var(--token-ink) 12%, var(--token-canvas));
-  --coss-input: color-mix(in srgb, var(--token-ink) 18%, var(--token-canvas));
+  --border: color-mix(in srgb, var(--token-ink) 9%, var(--token-canvas));
+  --coss-input: color-mix(in srgb, var(--token-ink) 15%, var(--token-canvas));
   --ring: var(--token-accent);
   --backdrop: color-mix(in srgb, var(--token-ink) 32%, transparent);
 
@@ -158,8 +159,9 @@
   color-scheme: dark;
 
   /* CORE PALETTE (Dark) */
-  --token-canvas: #111113;
-  --token-surface: #1b1b1f;
+  --token-chrome: #0b0b0d;
+  --token-canvas: #131316;
+  --token-surface: #1b1b20;
   --token-ink: #f4f4f5;
   --token-accent: #d87cc4;
   --token-success: #34d399;
@@ -174,8 +176,8 @@
   --success-soft: color-mix(in srgb, var(--token-success) 15%, var(--token-canvas));
   --warning-foreground: #fbbf24;
   --warning-soft: color-mix(in srgb, var(--token-warning) 15%, var(--token-canvas));
-  --border: color-mix(in srgb, var(--token-ink) 14%, var(--token-canvas));
-  --coss-input: color-mix(in srgb, var(--token-ink) 22%, var(--token-canvas));
+  --border: color-mix(in srgb, var(--token-ink) 11%, var(--token-canvas));
+  --coss-input: color-mix(in srgb, var(--token-ink) 19%, var(--token-canvas));
   --backdrop: color-mix(in srgb, var(--token-canvas) 72%, transparent);
 }
 
@@ -250,14 +252,38 @@
 }
 
 [data-side="left"] > .mangosteen-panel-inner {
-  border-right: 1px solid var(--border);
-  background: var(--token-surface);
+  background: var(--token-chrome);
   user-select: none;
+}
+
+@media (max-width: 767px) {
+  [data-side="left"] > .mangosteen-panel-inner {
+    border-right: 1px solid var(--border);
+  }
 }
 
 [data-side="right"] > .mangosteen-panel-inner {
   border-left: 1px solid var(--border);
   background: var(--token-canvas);
+}
+
+/* Linear-inspired floating main workspace canvas on desktop viewports (>= 768px) */
+.mangosteen-workspace-desktop {
+  background: var(--token-canvas);
+}
+
+@media (min-width: 768px) {
+  .mangosteen-workspace-desktop {
+    margin: var(--space-2) var(--space-2) var(--space-2) 0;
+    border-radius: 12px;
+    box-shadow: 0 0 0 1px var(--border), 0 1px 3px color-mix(in srgb, var(--token-ink) 4%, transparent);
+    overflow: hidden;
+  }
+  .mangosteen-workspace-desktop[data-tauri="true"] {
+    margin-top: 0;
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
 }
 
 .right-panel-resizer {

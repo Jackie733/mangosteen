@@ -144,6 +144,9 @@ describe("Issue #16 Browser E2E — Hub, ContextTab History, and ChecksTab Log S
 
         // --- Mobile collapsed-sidebar flow: error recovery banner still visible & recoverable ---
         const mobilePage: Page = await browser.newPage();
+        await mobilePage.evaluateOnNewDocument(() => {
+          window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+        });
         await mobilePage.setViewport({ width: 390, height: 844 });
         mobilePage.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
         await mobilePage.setRequestInterception(true);

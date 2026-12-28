@@ -766,7 +766,7 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
           const lastUser = users[users.length - 1];
           if (!lastUser) return false;
           const offsetFromTop = lastUser.getBoundingClientRect().top - vp.getBoundingClientRect().top;
-          return Math.abs(offsetFromTop - 24) <= 2 && vp.scrollHeight - vp.scrollTop - vp.clientHeight > 250;
+          return Math.abs(offsetFromTop - 24) <= 0.5 && vp.scrollHeight - vp.scrollTop - vp.clientHeight > 250;
         },
         { timeout: 5000 },
         FEED_VIEWPORT,
@@ -2015,6 +2015,8 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.waitForSelector('[data-testid="live-run-stream"]', { hidden: true });
 
       // --- F-3: 40-turn conversation opened in narrow viewport then expanded keeps dot #40 visible in rail ---
+      await page.evaluate(() => window.localStorage.setItem("mgs.shellPreference.v1", "desktop"));
+      await page.reload({ waitUntil: "networkidle0" });
       await page.setViewport({ width: 480, height: 860 });
       await page.click('[data-testid="sidebar-expand-btn"]').catch(() => {});
       await page.waitForSelector(`[data-testid="sidebar-task-${fortyTurnTask.id}"]`);
@@ -2551,6 +2553,9 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       const page = await browser.newPage();
       page.on("pageerror", (err: unknown) => pageErrors.push(err instanceof Error ? err.message : String(err)));
       // Start narrow (with sidebar open) so the long reply wraps very tall.
+      await page.evaluateOnNewDocument(() => {
+        window.localStorage.setItem("mgs.shellPreference.v1", "desktop");
+      });
       await page.setViewport({ width: 760, height: 700 });
       await page.goto(server.url, { waitUntil: "networkidle0" });
 
