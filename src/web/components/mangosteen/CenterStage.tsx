@@ -1,19 +1,5 @@
 import { Component, createRef, useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight,
-  CheckCircle2,
-  FileDiff,
-  FolderInput,
-  FolderOpen,
-  GitBranch,
-  GitFork,
-  MessageSquare,
-  PanelLeft,
-  PanelRight,
-  SquarePen,
-  XCircle,
-} from "lucide-react";
-import {
   GENERAL_WORKSPACE_ID,
   GENERAL_WORKSPACE_NAME,
   type AgentRunRecord,
@@ -27,11 +13,6 @@ import {
 } from "../../../core/types.ts";
 import { api, taskAttachmentUrl, type TaskDetailResponse } from "../../api.ts";
 import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
-import {
-  formatDiffPillTitle,
-  resolveDiffComparison,
-  resolveDiffScopeStats,
-} from "../../lib/diffLabels.ts";
 import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
@@ -63,30 +44,18 @@ import {
 } from "../../stores/optimisticStore.ts";
 import { pipelinePhaseKey, useStreamStore, type SettledRunSnapshot } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
-import { BrandMark } from "../BrandMark.tsx";
-import { DesktopOpenInMenu } from "./DesktopOpenInMenu.tsx";
-import {
-  DesktopHubSwitcher,
-  DesktopQuickBarButton,
-  DesktopWindowControls,
-  handleDesktopHeaderDoubleClick,
-  useDesktopRuntimeInfo,
-} from "./DesktopTitlebar.tsx";
-import { Alert, AlertDescription } from "../ui/alert.tsx";
-import { Badge } from "../ui/badge.tsx";
-import { Button } from "../ui/button.tsx";
-import { Input } from "../ui/input.tsx";
-import { Skeleton } from "../ui/skeleton.tsx";
 import { Composer } from "./Composer.tsx";
 import { DesktopInboxView } from "./DesktopInboxView.tsx";
 import { HubStateErrorState, TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.tsx";
 import { MessageFeed } from "./MessageFeed.tsx";
 import { HandoffTaskDialog } from "./HandoffTaskDialog.tsx";
 import { PromoteTaskDialog } from "./PromoteTaskDialog.tsx";
-import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
+import { QueryRefreshNotice, useQueryRefreshNoticeState } from "./QueryRefreshNotice.tsx";
 import { RewindDialog } from "./RewindDialog.tsx";
-import { TaskDeliveryBar } from "./TaskDeliveryBar.tsx";
-import { TaskRecoveryBanner } from "./TaskRecoveryBanner.tsx";
+import { DeliveryPushFailedBar, isLocalPushFailed } from "./TaskDeliveryBar.tsx";
+import { TaskRecoveryBanner, shouldShowTaskRecoveryBanner } from "./TaskRecoveryBanner.tsx";
+import { BlankTaskCanvasHeader, BlankTaskSkillCapsules } from "./stage/BlankTaskCanvas.tsx";
+import { TaskHeader } from "./stage/TaskHeader.tsx";
 import type { WorkspaceDeliveryController } from "./MangosteenWorkspace.tsx";
 
 // Read the old visual position before React mutates the layout, including any in-flight transform.
@@ -278,8 +247,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
   const taskElicitations = selectedTaskId ? pendingElicitations.filter((e) => e.taskId === selectedTaskId) : [];
 
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState("");
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [rewindMessage, setRewindMessage] = useState<TaskMessage | null>(null);
@@ -301,9 +268,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     consumeSidebarToggleFocus();
   }, [sidebarToggleFocus, consumeSidebarToggleFocus]);
 
-  const commitTitle = async () => {
-    setEditingTitle(false);
-    const clean = titleDraft.trim();
+  const commitTitle = async (clean: string) => {
     if (!selectedTaskId || !clean || clean === detail?.state.title) return;
     try {
       await api.updateTask(selectedTaskId, { title: clean }, activeProjectId);
@@ -715,517 +680,158 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       localProjectData?.root?.split(/[\\/]/).filter(Boolean).pop() ||
       "Mangosteen");
 
-  const diffStats = detail?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 };
-  const diffComparison = resolveDiffComparison(
-    detail
-      ? {
-          baseBranch: detail.state.worktree.baseBranch,
-          baseHead: detail.state.worktree.baseHead,
-          branch: detail.state.worktree.branch,
-          branchMode: detail.state.worktree.branchMode ?? (detail.state.worktree.enabled ? "spawn" : "main_dir"),
-          isWorktree: Boolean(detail.state.worktree.enabled && detail.state.worktree.path),
-          taskStatus: detail.state.status,
-          deliveryCommitShortHash:
-            detail.state.delivery?.shortHash ?? detail.state.delivery?.commitHash?.slice(0, 8) ?? null,
-          deliveryMode: detail.state.delivery?.mode ?? null,
-        }
-      : null,
+  const isTaskBusy = Boolean(liveRun || pipelinePhase || backgroundBusy);
+  const refreshNoticeState = useQueryRefreshNoticeState(activeProjectId, selectedTaskId);
+
+  // Enforce strict "1 Quiet 48px Header + AT MOST 1 Mutually-Exclusive Conditional Bar" budget:
+  // Priority 1: Exposed local merge push-failed receipt (delivered_local + pushedToRemote === false)
+  // Priority 2: TaskRecoveryBanner (429/quota/hub_interrupted/context_overflow/model failover/queued idle)
+  // Priority 3: Hub state fetch error when sidebar is collapsed
+  // Priority 4: Severe offline (>= 3s) or online query refresh failure notice
+  const showPushFailedBar = Boolean(detail && !isGeneral && isLocalPushFailed(delivery.view));
+  const showRecoveryBar = Boolean(!showPushFailedBar && detail && shouldShowTaskRecoveryBanner(detail, isTaskBusy));
+  const showHubErrorBar = Boolean(!showPushFailedBar && !showRecoveryBar && !hub && hubError && !sidebarOpen);
+  const showRefreshNoticeBar = Boolean(
+    !showPushFailedBar && !showRecoveryBar && !showHubErrorBar && refreshNoticeState.visible,
   );
-  const diffScopeStats = resolveDiffScopeStats({ stats: diffStats });
-  const hasDiff = !isGeneral && diffScopeStats.hasChanges;
-  const diffPillTitle = formatDiffPillTitle(diffScopeStats, diffComparison);
-  const latestChecks = isGeneral ? null : (detail?.state.latestChecks ?? null);
-  const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
-  const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
-  const showWindowControlsHere = isDesktop && !isMac && !rightPanelShowing;
 
   return (
     <main
       id="mgs-main-content"
       tabIndex={-1}
       data-testid="mgs-center-stage"
-      className="flex min-w-0 flex-1 flex-col bg-background outline-none"
+      className="flex min-w-0 flex-1 flex-col bg-[var(--surface-paper)] outline-none"
     >
-      {/* Unified Top Header Bar (48px — merges frameless desktop chrome when running in Tauri) */}
-      <header
-        data-tauri-drag-region={isDesktop ? "" : undefined}
-        onDoubleClick={handleDesktopHeaderDoubleClick}
-        className={`flex h-12 shrink-0 select-none items-center justify-between gap-3 border-b border-border/70 ${
-          showMacTrafficLightInset && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4"
-        } ${showWindowControlsHere ? "pr-0" : "pr-3 sm:pr-4"}`}
-      >
-        <div data-tauri-drag-region={isDesktop ? "" : undefined} className="flex min-w-0 flex-1 items-center gap-2">
-          {!sidebarOpen && (
-            <div className="flex shrink-0 items-center gap-1">
-              <Button
-                ref={expandButtonRef}
-                size="icon-xs"
-                variant="ghost"
-                title="展开侧边栏"
-                aria-label="展开侧边栏"
-                aria-controls="mgs-sidebar"
-                aria-expanded={sidebarOpen}
-                data-testid="sidebar-expand-btn"
-                onClick={() => setSidebarOpen(true)}
-              >
-                <PanelLeft aria-hidden="true" className="size-4" />
-              </Button>
-              <Button
-                size="icon-xs"
-                variant={!desktopInboxOpen && selectedTaskId === null && !quickTarget.disabled && Boolean(hub) ? "secondary" : "ghost"}
-                disabled={quickTarget.disabled || !hub}
-                title={quickNewTaskTooltip}
-                aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
-                data-testid="header-new-task-btn"
-                onClick={handleQuickNewTask}
-              >
-                <SquarePen aria-hidden="true" className="size-4" />
-              </Button>
-              {isDesktop && <DesktopHubSwitcher compact />}
-            </div>
-          )}
-          {desktopInboxOpen ? (
-            <span className="truncate text-sm font-semibold text-foreground">收件箱</span>
-          ) : detail ? (
-            <div className="flex min-w-0 items-center gap-1.5">
-              {hub?.hubMode && !isGeneral && activeHubProject?.name && (
-                <>
-                  <span className="hidden max-w-36 shrink-0 truncate text-xs font-medium text-muted-foreground lg:inline">
-                    {activeHubProject.name}
-                  </span>
-                  <span aria-hidden="true" className="hidden text-xs text-muted-foreground/50 lg:inline">
-                    /
-                  </span>
-                </>
-              )}
-              {editingTitle ? (
-                <Input
-                  size="sm"
-                  autoFocus
-                  aria-label="编辑任务标题"
-                  value={titleDraft}
-                  onChange={(e) => setTitleDraft(e.target.value)}
-                  onBlur={() => void commitTitle()}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void commitTitle();
-                    if (e.key === "Escape") setEditingTitle(false);
-                  }}
-                  className="w-64 text-sm font-semibold"
-                />
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTitleDraft(detail.state.title);
-                    setEditingTitle(true);
-                  }}
-                  className="min-w-0 truncate rounded-md px-1.5 py-1 -mx-1 text-base font-semibold text-foreground transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-                  title="点击重命名"
-                >
-                  {detail.state.title}
-                </button>
-              )}
-            </div>
-          ) : selectedTaskId && taskLoading ? (
-            <Skeleton className="h-4 w-36 rounded-md" data-testid="task-title-skeleton" />
-          ) : selectedTaskId && taskError ? (
-            <span className="text-sm font-medium text-destructive">{isGeneral ? "会话加载失败" : "任务加载失败"}</span>
-          ) : null}
-
-          {!desktopInboxOpen && detail && isGeneral ? (
-            <span
-              data-testid="header-general-badge"
-              className="hidden shrink-0 items-center gap-1 rounded-md bg-surface/80 px-1.5 py-0.5 text-xs text-muted-foreground sm:inline-flex"
-            >
-              <MessageSquare aria-hidden="true" className="size-3" />
-              <span>{GENERAL_WORKSPACE_NAME}</span>
-            </span>
-          ) : !desktopInboxOpen && detail && (detail.state.worktree.branch || detail.state.worktree.branchMode === "main_dir") ? (() => {
-            const wt = detail.state.worktree;
-            const mode = wt.branchMode ?? (wt.enabled ? "spawn" : "main_dir");
-            const headerBranchText =
-              mode === "attach"
-                ? `${wt.branch}（续写）`
-                : mode === "main_dir"
-                  ? `主目录${wt.branch ? ` · ${wt.branch}` : ""}`
-                  : wt.baseBranch
-                    ? `${wt.branch} → ${wt.baseBranch}`
-                    : wt.branch;
-            return (
-              <span
-                data-testid="header-branch-badge"
-                title={
-                  mode === "attach"
-                    ? `独立 Worktree 续写分支 ${wt.branch}${wt.baseBranch ? `（目标基线 ${wt.baseBranch}）` : ""}`
-                    : mode === "main_dir"
-                      ? `主目录直跑${wt.branch ? `（分支 ${wt.branch}）` : ""}`
-                      : `独立 Worktree ${wt.branch}${wt.baseBranch ? ` → ${wt.baseBranch}` : ""}`
-                }
-                className="hidden shrink-0 items-center gap-1 rounded-md bg-surface/75 px-1.5 py-0.5 font-mono text-xs text-muted-foreground md:inline-flex"
-              >
-                <GitBranch aria-hidden="true" className="size-3" />
-                <span>{headerBranchText}</span>
-              </span>
-            );
-          })() : null}
-        </div>
-
-        {/* Right Header Controls: restrained desktop signal toggles + right panel button + desktop window controls */}
-        <div className="flex h-full shrink-0 items-center gap-1.5">
-          {!desktopInboxOpen && detail && !isGeneral && detail.state.worktree.path && (
-            <DesktopOpenInMenu
-              path={detail.state.worktree.path}
-              nodeId={activeHubProject?.nodeId ?? null}
-            />
-          )}
-          <DesktopQuickBarButton />
-          {!desktopInboxOpen && detail && (
-            <>
-              {!rightPanelOpen && (hasDiff || Boolean(latestChecks) || (isGeneral && scratchFileCount > 0)) && (
-                <div className="hidden items-center gap-0.5 rounded-lg border border-border/60 bg-surface/65 p-0.5 sm:inline-flex">
-                  {hasDiff && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-testid="header-diff-pill"
-                      title={diffPillTitle}
-                      aria-label={diffPillTitle}
-                      className="h-6 rounded-md px-2 hover:bg-background"
-                      onClick={() => openRightPanelTab("diff")}
-                    >
-                      <FileDiff aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                      <span className="font-mono text-xs tabular-nums">
-                        {diffScopeStats.additions > 0 || diffScopeStats.deletions > 0 ? (
-                          <>
-                            <span className="text-success-foreground">{diffScopeStats.additionsLabel}</span>
-                            {diffScopeStats.deletions > 0 && (
-                              <span className="ms-1 text-destructive">{diffScopeStats.deletionsLabel}</span>
-                            )}
-                          </>
-                        ) : (
-                          <span className="text-muted-foreground">{diffScopeStats.shortFileCountLabel}</span>
-                        )}
-                      </span>
-                    </Button>
-                  )}
-
-                  {latestChecks && (() => {
-                    const isPartial = Boolean(latestChecks.allPassed && latestChecks.partial && !detail.checksStale);
-                    const verifiedCount = latestChecks.results.filter(
-                      (r) => r.passed && !r.skipped && !r.cancelled && r.outcome !== "cancelled",
-                    ).length;
-                    const totalApplicable =
-                      isPartial && typeof latestChecks.applicableCount === "number"
-                        ? latestChecks.applicableCount
-                        : latestChecks.results.filter((r) => !r.skipped).length;
-                    return (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        data-testid="header-checks-pill"
-                        className="h-6 rounded-md px-2 hover:bg-background"
-                        onClick={() => openRightPanelTab("checks")}
-                      >
-                        {latestChecks.allPassed ? (
-                          <CheckCircle2
-                            aria-hidden="true"
-                            className={`size-3.5 opacity-100 ${
-                              detail.checksStale
-                                ? "text-warning"
-                                : isPartial
-                                  ? "text-muted-foreground"
-                                  : "text-success"
-                            }`}
-                          />
-                        ) : (
-                          <XCircle aria-hidden="true" className="size-3.5 text-destructive opacity-100" />
-                        )}
-                        <span
-                          className={
-                            !latestChecks.allPassed
-                              ? "text-destructive"
-                              : detail.checksStale
-                                ? "text-warning-foreground"
-                                : "text-muted-foreground"
-                          }
-                        >
-                          {isPartial
-                            ? `检查 ${verifiedCount}/${totalApplicable}`
-                            : `检查${detail.checksStale ? " · 已过期" : ""}`}
-                        </span>
-                      </Button>
-                    );
-                  })()}
-
-                  {isGeneral && scratchFileCount > 0 && (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      data-testid="header-files-pill"
-                      className="h-6 rounded-md px-2 hover:bg-background"
-                      onClick={() => openRightPanelTab("files")}
-                    >
-                      <FolderOpen aria-hidden="true" className="size-3.5 text-muted-foreground" />
-                      <span>文件</span>
-                      <span className="font-mono text-xs tabular-nums text-muted-foreground">
-                        {scratchFileCount}
-                      </span>
-                    </Button>
-                  )}
-                </div>
-              )}
-
-              {isGeneral && hub?.hubMode && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="outline"
-                  data-testid="header-promote-btn"
-                  aria-label="转入项目"
-                  title="将当前通用会话转入项目任务"
-                  onClick={() => setPromoteOpen(true)}
-                >
-                  <FolderInput aria-hidden="true" className="size-3.5" />
-                  <span className="hidden sm:inline">转入项目</span>
-                </Button>
-              )}
-
-              {detail.state.status === "open" && (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  data-testid="header-handoff-btn"
-                  aria-label="交接新任务"
-                  title="提炼交接简报并创建全新 0% 上下文新任务"
-                  className="text-muted-foreground hover:text-foreground"
-                  onClick={() => setHandoffOpen(true)}
-                >
-                  <GitFork aria-hidden="true" className="size-3.5" />
-                  <span className="hidden sm:inline">交接新任务</span>
-                </Button>
-              )}
-
-              <Button
-                size="icon-xs"
-                variant={rightPanelOpen ? "secondary" : "ghost"}
-                id="mgs-right-panel-toggle"
-                data-testid="toggle-right-panel-btn"
-                aria-label={
-                  isGeneral
-                    ? rightPanelOpen
-                      ? "收起右侧会话详情面板"
-                      : "展开右侧会话详情面板"
-                    : rightPanelOpen
-                      ? "收起右侧工程面板"
-                      : "展开右侧工程面板"
-                }
-                title={
-                  isGeneral
-                    ? rightPanelOpen
-                      ? "收起右侧会话详情面板"
-                      : "展开右侧会话详情面板"
-                    : rightPanelOpen
-                      ? "收起右侧工程面板"
-                      : "展开右侧工程面板"
-                }
-                aria-controls="mgs-right-panel"
-                aria-expanded={rightPanelOpen}
-                onClick={() => setRightPanelOpen(!rightPanelOpen)}
-              >
-                <PanelRight aria-hidden="true" className="size-4" />
-              </Button>
-            </>
-          )}
-          {showWindowControlsHere && <DesktopWindowControls />}
-        </div>
-      </header>
+      <TaskHeader
+        projectId={activeProjectId}
+        selectedTaskId={selectedTaskId}
+        detail={detail}
+        taskLoading={taskLoading}
+        taskError={taskError}
+        hub={hub}
+        activeHubProject={activeHubProject}
+        isGeneral={isGeneral}
+        isBusy={isTaskBusy}
+        scratchFileCount={scratchFileCount}
+        sidebarOpen={sidebarOpen}
+        desktopInboxOpen={desktopInboxOpen}
+        rightPanelOpen={rightPanelOpen}
+        expandButtonRef={expandButtonRef}
+        quickTarget={quickTarget}
+        quickNewTaskTooltip={quickNewTaskTooltip}
+        delivery={delivery}
+        onExpandSidebar={() => setSidebarOpen(true)}
+        onQuickNewTask={handleQuickNewTask}
+        onCommitTitle={commitTitle}
+        onToggleRightPanel={() => setRightPanelOpen(!rightPanelOpen)}
+        onOpenRightPanelTab={openRightPanelTab}
+        onOpenPromote={() => setPromoteOpen(true)}
+        onOpenHandoff={() => setHandoffOpen(true)}
+        onSelectTask={(nextTaskId, nextProjectId) => selectTask(nextTaskId, nextProjectId ?? activeProjectId)}
+      />
 
       {desktopInboxOpen ? (
         <DesktopInboxView onNewTask={handleQuickNewTask} />
       ) : (
-      <>
-      {detail && !isGeneral && (
-        <TaskDeliveryBar
-          view={delivery.view}
-          busyAction={delivery.busyAction}
-          checksRunning={delivery.checksRunning}
-          checksRunningDetail={delivery.checksRunningDetail}
-          diffFetching={delivery.diffFetching}
-          onOpenForm={delivery.openForm}
-          onRunChecks={delivery.runChecks}
-          onSyncPr={delivery.syncPr}
-          onPushDelivery={delivery.pushDelivery}
-          onRetryDiff={delivery.retryDiff}
-          receiptRef={delivery.receiptRef}
-          prLinkRef={delivery.prLinkRef}
-        />
-      )}
+        <>
+          {/* Single Mutually-Exclusive Conditional Bar Slot (MAX 1 bar above MessageFeed) */}
+          {showPushFailedBar ? (
+            <DeliveryPushFailedBar
+              view={delivery.view}
+              busyAction={delivery.busyAction}
+              onPushDelivery={delivery.pushDelivery}
+              receiptRef={delivery.receiptRef}
+            />
+          ) : showRecoveryBar && detail ? (
+            <TaskRecoveryBanner
+              projectId={activeProjectId}
+              detail={detail}
+              hub={hub}
+              isBusy={isTaskBusy}
+              onViewDiff={() => openRightPanelTab("diff")}
+            />
+          ) : showHubErrorBar ? (
+            <HubStateErrorState
+              className="shrink-0 px-3 py-2 sm:px-4"
+              message={hubFetchError instanceof Error ? hubFetchError.message : undefined}
+              onRetry={() => refetchHub()}
+            />
+          ) : showRefreshNoticeBar ? (
+            <QueryRefreshNotice
+              projectId={activeProjectId}
+              taskId={selectedTaskId}
+              state={refreshNoticeState}
+            />
+          ) : null}
 
-      {!hub && hubError && !sidebarOpen && (
-        <HubStateErrorState
-          className="shrink-0 px-3 pt-2 pb-0 sm:px-4"
-          message={hubFetchError instanceof Error ? hubFetchError.message : undefined}
-          onRetry={() => refetchHub()}
-        />
-      )}
+          <div className="flex min-h-0 flex-1 flex-col">
+            {selectedTaskId && !detail && taskLoading ? (
+              <TaskDetailLoadingState />
+            ) : selectedTaskId && !detail && taskError ? (
+              <TaskDetailErrorState
+                message={taskFetchError instanceof Error ? taskFetchError.message : undefined}
+                onRetry={() => refetchTask()}
+                onReset={() => selectTask(null, activeProjectId, { history: "replace" })}
+              />
+            ) : isNewCanvas ? (
+              <BlankTaskCanvasHeader
+                title={canvasTitle}
+                projectId={activeProjectId}
+                taskId={selectedTaskId}
+                isGeneral={isGeneral}
+                hubReady={Boolean(hub)}
+              />
+            ) : (
+              <MessageFeed
+                projectId={activeProjectId}
+                taskId={selectedTaskId}
+                messages={taskMessages}
+                planMarkdown={detail?.planMarkdown}
+                optimisticMessages={optimisticMessages}
+                runs={detail?.state.runs ?? []}
+                activeRun={liveRun}
+                activeOracleRun={liveOracleRun}
+                settledRuns={settledRuns}
+                pipelinePhase={liveRun ? null : pipelinePhase}
+                backgroundBusy={backgroundBusy}
+                taskClosed={detail?.state.status === "closed"}
+                onAskFixFindings={handleAskFixFindings}
+                onAskFixChecks={handleAskFixChecks}
+                onAdoptConsultation={handleAdoptConsultation}
+                onFillConsultation={handleFillConsultation}
+                onUpdateFindingDisposition={handleUpdateFindingDisposition}
+                onRequestRewind={(msg) => setRewindMessage(msg)}
+                onRetryAssistant={handleRetryAssistant}
+              />
+            )}
 
-      <QueryRefreshNotice projectId={activeProjectId} taskId={selectedTaskId} />
+            {/* Unified 3-Layer Minimal coss Composer — ComposerAnchor preserved in stable tree slot for FLIP */}
+            <ComposerAnchor centered={isNewCanvas}>
+              <Composer
+                projectId={activeProjectId}
+                taskId={selectedTaskId}
+                worktreePath={detail?.state.worktree.path ?? null}
+                taskRuns={detail?.state.runs ?? []}
+                taskMessages={detail?.state.messages ?? []}
+                taskClosed={detail?.state.status === "closed"}
+                activeRun={liveRun}
+                activeOracleRun={liveOracleRun}
+                taskBusy={Boolean(pipelinePhase || detail?.isRunning)}
+                queuedTurns={detail?.state.queuedTurns ?? []}
+                pendingElicitations={taskElicitations}
+              />
+            </ComposerAnchor>
 
-      {detail && (detail.state.handedOffFrom || (detail.state.handedOffTo?.length ?? 0) > 0) && (
-        <div
-          data-testid="task-provenance-bar"
-          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 bg-surface/40 px-3 py-1.5 text-xs sm:px-4"
-        >
-          {detail.state.handedOffFrom && (
-            <button
-              type="button"
-              data-testid="provenance-handed-off-from"
-              title={`跳转到源任务「${detail.state.handedOffFrom.taskTitle}」`}
-              onClick={() => selectTask(detail.state.handedOffFrom!.taskId, activeProjectId)}
-              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
-            >
-              <GitFork aria-hidden="true" className="size-3 shrink-0" />
-              <span className="max-w-56 truncate">交接自 {detail.state.handedOffFrom.taskTitle}</span>
-              <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 opacity-70" />
-            </button>
-          )}
-          {detail.state.handedOffTo?.map((target) => (
-            <button
-              key={target.taskId}
-              type="button"
-              data-testid={`provenance-handed-off-to-${target.taskId}`}
-              title={`跳转到交接后的任务「${target.taskTitle}」`}
-              onClick={() => selectTask(target.taskId, activeProjectId)}
-              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
-            >
-              <GitFork aria-hidden="true" className="size-3 shrink-0" />
-              <span className="max-w-56 truncate">已交接至 {target.taskTitle}</span>
-              <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 opacity-70" />
-            </button>
-          ))}
-        </div>
-      )}
-
-      {detail && isGeneral && (detail.state.promotedTo?.length ?? 0) > 0 && (
-        <div className="shrink-0 px-3 pt-2 sm:px-4">
-          <Alert variant="info" data-testid="general-promoted-banner" className="text-xs">
-            <FolderInput aria-hidden="true" />
-            <AlertDescription className="flex flex-row flex-wrap items-center gap-2 text-foreground">
-              <span className="text-muted-foreground">
-                {detail.state.promotedTo!.length > 1
-                  ? `已转入 ${detail.state.promotedTo!.length} 个项目任务`
-                  : "已转入项目任务"}
-              </span>
-              {detail.state.promotedTo!.map((record) => {
-                const targetProj = hub?.projects?.find((p) => p.id === record.projectId) ?? null;
-                const targetOffline = targetProj?.nodeOnline === false;
-                const targetMissing = Boolean(hub?.hubMode && !targetProj);
-                const disabled = targetMissing || targetOffline;
-                const tooltip = targetMissing
-                  ? `项目「${record.projectName}」已从工作台移除`
-                  : targetOffline
-                    ? `项目「${record.projectName}」所在设备当前离线`
-                    : `跳转到「${record.projectName}」的任务「${record.taskTitle}」`;
-                return (
-                  <Button
-                    key={`${record.projectId}:${record.taskId}`}
-                    type="button"
-                    size="xs"
-                    variant="outline"
-                    disabled={disabled}
-                    title={tooltip}
-                    data-testid={`promoted-target-${record.taskId}`}
-                    className="max-w-full"
-                    onClick={() => selectTask(record.taskId, record.projectId)}
-                  >
-                    <span className="max-w-60 truncate">
-                      {record.projectName} · {record.taskTitle}
-                    </span>
-                    <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
-                  </Button>
-                );
-              })}
-            </AlertDescription>
-          </Alert>
-        </div>
-      )}
-
-      {detail && (
-        <TaskRecoveryBanner
-          projectId={activeProjectId}
-          detail={detail}
-          hub={hub}
-          isBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
-          onViewDiff={() => openRightPanelTab("diff")}
-        />
-      )}
-
-      <div className="flex min-h-0 flex-1 flex-col">
-        {selectedTaskId && !detail && taskLoading ? (
-          <TaskDetailLoadingState />
-        ) : selectedTaskId && !detail && taskError ? (
-          <TaskDetailErrorState
-            message={taskFetchError instanceof Error ? taskFetchError.message : undefined}
-            onRetry={() => refetchTask()}
-            onReset={() => selectTask(null, activeProjectId, { history: "replace" })}
-          />
-        ) : isNewCanvas ? (
-          <div className="flex flex-1 basis-0 flex-col justify-end">
-            <div data-testid="new-task-canvas" className="new-task-heading mb-6 flex flex-col items-center gap-3 px-4 text-center">
-              <BrandMark className="size-8" />
-              <h2 className="text-xl font-semibold tracking-tight text-foreground">
-                {canvasTitle}
-              </h2>
-            </div>
+            {isNewCanvas && (
+              <BlankTaskSkillCapsules
+                projectId={activeProjectId}
+                taskId={selectedTaskId}
+                isGeneral={isGeneral}
+                hubReady={Boolean(hub)}
+              />
+            )}
           </div>
-        ) : (
-          <MessageFeed
-            projectId={activeProjectId}
-            taskId={selectedTaskId}
-            messages={taskMessages}
-            planMarkdown={detail?.planMarkdown}
-            optimisticMessages={optimisticMessages}
-            runs={detail?.state.runs ?? []}
-            activeRun={liveRun}
-            activeOracleRun={liveOracleRun}
-            settledRuns={settledRuns}
-            pipelinePhase={liveRun ? null : pipelinePhase}
-            backgroundBusy={backgroundBusy}
-            taskClosed={detail?.state.status === "closed"}
-            onAskFixFindings={handleAskFixFindings}
-            onAskFixChecks={handleAskFixChecks}
-            onAdoptConsultation={handleAdoptConsultation}
-            onFillConsultation={handleFillConsultation}
-            onUpdateFindingDisposition={handleUpdateFindingDisposition}
-            onRequestRewind={(msg) => setRewindMessage(msg)}
-            onRetryAssistant={handleRetryAssistant}
-          />
-        )}
-
-        {/* Unified 3-Layer Minimal coss Composer */}
-        <ComposerAnchor centered={isNewCanvas}>
-          <Composer
-            projectId={activeProjectId}
-            taskId={selectedTaskId}
-            worktreePath={detail?.state.worktree.path ?? null}
-            taskRuns={detail?.state.runs ?? []}
-            taskMessages={detail?.state.messages ?? []}
-            taskClosed={detail?.state.status === "closed"}
-            activeRun={liveRun}
-            activeOracleRun={liveOracleRun}
-            taskBusy={Boolean(pipelinePhase || detail?.isRunning)}
-            queuedTurns={detail?.state.queuedTurns ?? []}
-            pendingElicitations={taskElicitations}
-          />
-        </ComposerAnchor>
-
-        {isNewCanvas && <div aria-hidden="true" className="flex-1 basis-0" />}
-      </div>
-      </>
+        </>
       )}
 
       {detail && isGeneral && (

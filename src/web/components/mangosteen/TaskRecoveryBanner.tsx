@@ -32,6 +32,13 @@ function latestFailedRun(runs: readonly AgentRunRecord[]): AgentRunRecord | null
   return null;
 }
 
+export function shouldShowTaskRecoveryBanner(detail: TaskDetail | null, isBusy: boolean): boolean {
+  if (!detail) return false;
+  const state = detail.state;
+  if (state.status === "closed" || isBusy) return false;
+  return Boolean(state.attentionReason || state.queuedTurns.length > 0);
+}
+
 export function TaskRecoveryBanner({
   projectId,
   detail,
@@ -175,13 +182,22 @@ export function TaskRecoveryBanner({
 
   const failoverLabel = failoverTarget ? formatModelLabel(harnesses, failoverTarget.harness, failoverTarget.model) : null;
 
+  const stripToneClass =
+    alertVariant === "error"
+      ? "bg-[var(--status-danger-soft)]"
+      : alertVariant === "warning"
+        ? "bg-[var(--status-warning-soft)]"
+        : "bg-[var(--status-info-soft)]";
+
   return (
-    <div className="shrink-0 px-3 pt-2 sm:px-4">
+    <div
+      className={`shrink-0 border-b border-border/70 px-3 py-1.5 sm:px-4 ${stripToneClass}`}
+    >
       <Alert
         variant={alertVariant}
         data-testid="task-recovery-banner"
         data-failure-category={hasAttentionFailure ? category : hasGeneralAttention ? "attention" : "queued_idle"}
-        className="text-xs"
+        className="border-0 bg-transparent p-0 text-xs shadow-none"
       >
         {alertVariant === "info" ? (
           <Info aria-hidden="true" />

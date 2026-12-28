@@ -452,18 +452,26 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
         { timeout: 10_000 },
       );
       expect(fs.readFileSync(path.join(repoRoot, "hello.ts"), "utf8")).toContain("greeting = 'v7'");
-      // Persisted local delivery receipt appears in the CenterStage delivery bar with target branch + short hash.
+      // Persisted local delivery receipt appears in the quiet 48px Header (no stacked TaskDeliveryBar when push did not fail)
+      // and expands with full branch + short hash inside TaskControlPopover.
       const landedShortHash = execFileSync("git", ["-C", repoRoot, "rev-parse", "--short=8", "HEAD"], {
         encoding: "utf8",
       }).trim();
-      await page.waitForSelector('[data-testid="task-delivery-bar"][data-delivery-kind="delivered_local"]', {
+      await page.waitForSelector('[data-testid="delivery-bar-receipt"][data-delivery-kind="delivered_local"]', {
         visible: true,
         timeout: 10_000,
       });
+      expect(await page.$('[data-testid="task-delivery-bar"]')).toBeNull();
       const receiptText = await page.$eval('[data-testid="delivery-bar-receipt"]', (el) => el.textContent ?? "");
       expect(receiptText).toContain("已合入本地主干");
       expect(receiptText).toContain("main");
       expect(receiptText).toContain(landedShortHash);
+      await page.click('[data-testid="header-delivery-trigger"]');
+      await page.waitForSelector('[data-testid="popover-delivery-receipt"]', { visible: true, timeout: 5_000 });
+      const popoverReceiptText = await page.$eval('[data-testid="popover-delivery-receipt"]', (el) => el.textContent ?? "");
+      expect(popoverReceiptText).toContain("已合入本地主干");
+      expect(popoverReceiptText).toContain("main");
+      expect(popoverReceiptText).toContain(landedShortHash);
       expect(pageErrors).toEqual([]);
     } finally {
       await browser.close();
