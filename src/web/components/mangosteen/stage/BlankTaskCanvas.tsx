@@ -144,11 +144,11 @@ export function BlankTaskSkillCapsules({
   };
 
   return (
-    <div className="flex flex-1 basis-0 flex-col items-center justify-start px-4 pt-3.5">
+    <div className="flex flex-1 basis-0 flex-col items-center justify-start">
       {repoSkills.length > 0 && (
         <div
           data-testid="blank-canvas-skills"
-          className="flex max-w-[680px] flex-wrap items-center justify-center gap-1.5"
+          className="flex max-w-[680px] flex-wrap items-center justify-center gap-1.5 px-4 pt-3.5"
         >
           <span className="text-xs text-[var(--text-tertiary)]">仓库 SKILL.md：</span>
           {repoSkills.map((skill) => (

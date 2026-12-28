@@ -42,7 +42,7 @@ export function ComposerHintLine({
       data-focused={focused ? "true" : "false"}
       aria-hidden={!focused}
       className={cn(
-        "flex h-6 items-center justify-between gap-2 overflow-hidden px-1.5 text-[11px] whitespace-nowrap text-[var(--text-tertiary)] select-none transition-opacity duration-150 motion-reduce:transition-none",
+        "flex h-5 items-center justify-between gap-2 overflow-hidden px-1.5 text-[11px] whitespace-nowrap text-[var(--text-tertiary)] select-none transition-opacity duration-150 motion-reduce:transition-none",
         focused ? "opacity-100" : "pointer-events-none opacity-0",
         className,
       )}

@@ -1161,7 +1161,7 @@ export function Composer({
     mobile && !taskId && (Boolean(projectName) || (!isGeneral && isGitProject));
 
   return (
-    <div className={mobile ? "shrink-0 px-3 pb-2.5 pt-2" : "shrink-0 pb-2 pt-1"}>
+    <div className={mobile ? "shrink-0 px-3 pb-2.5 pt-2" : "shrink-0 pb-1.5 pt-2"}>
       <div
         ref={composerCardWrapRef}
         onFocusCapture={() => setComposerFocused(true)}

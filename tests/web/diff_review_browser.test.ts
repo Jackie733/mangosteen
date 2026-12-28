@@ -174,7 +174,18 @@ describe("Mangosteen v7 Browser E2E — Diff & Review", () => {
       await page.waitForSelector('[data-testid="composer-input"]');
       await page.waitForSelector("#mgs-right-panel-toggle");
       await page.click("#mgs-right-panel-toggle");
-      await page.waitForSelector('[data-testid="right-tab-checks"]');
+      await page.waitForFunction(
+        () => {
+          const panel = document.getElementById("mgs-right-panel");
+          return Boolean(
+            panel?.dataset.open === "true" &&
+              panel.getBoundingClientRect().width > 300 &&
+              panel.getAnimations().length === 0,
+          );
+        },
+        { timeout: 10_000 },
+      );
+      await page.waitForSelector('[data-testid="right-tab-checks"]', { visible: true });
       await page.click('[data-testid="right-tab-checks"]');
       await page.waitForSelector('[data-testid="manual-review-select-trigger"]');
 

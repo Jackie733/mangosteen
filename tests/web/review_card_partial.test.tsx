@@ -52,7 +52,7 @@ describe("ReviewCard & ChecksTab partial + block rendering", () => {
     expect(html).toContain("部分覆盖");
     expect(html).toContain('data-testid="review-verdict-badge-msg-rev-1"');
     expect(html).toContain("建议修复");
-    expect(html).toContain("before:bg-destructive");
+    expect(html).toContain("before:bg-[var(--status-danger-raw)]");
     expect(html).toContain("text-destructive-foreground");
   });
 
@@ -69,7 +69,7 @@ describe("ReviewCard & ChecksTab partial + block rendering", () => {
     );
     expect(html).toContain("部分覆盖");
     expect(html).toContain("关注点");
-    expect(html).toContain("before:bg-warning");
+    expect(html).toContain("before:bg-[var(--status-warning-raw)]");
   });
 
   test("ReviewCard suppresses green 通过 badge for partial + pass while showing 部分覆盖", () => {
@@ -87,7 +87,7 @@ describe("ReviewCard & ChecksTab partial + block rendering", () => {
     expect(html).toContain("部分覆盖");
     expect(html).not.toContain('data-testid="review-verdict-badge-msg-rev-1"');
     expect(html).not.toContain(">通过<");
-    expect(html).toContain("before:bg-warning");
+    expect(html).toContain("before:bg-[var(--status-warning-raw)]");
   });
 
   test("ReviewCard renders standard full pass and full block without 部分覆盖", () => {
@@ -112,7 +112,7 @@ describe("ReviewCard & ChecksTab partial + block rendering", () => {
     );
     expect(passHtml).not.toContain("部分覆盖");
     expect(passHtml).toContain("通过");
-    expect(passHtml).toContain("before:bg-success");
+    expect(passHtml).toContain("before:bg-[var(--status-success-raw)]");
   });
 
   test("ChecksTab surfaces 部分覆盖 + 建议修复 instead of 无适用结论 when current version has a partial blocking review", () => {

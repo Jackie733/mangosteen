@@ -318,35 +318,23 @@ export function ExecutionSteps({
         )}
       />
 
-      {/* Step count + latest tool intent preview */}
+      {/* Live phase label (no jittering step-count prefix while running) vs settled step count + intent preview */}
       {live ? (
-        <>
-          {stepCount > 0 && (
-            <>
-              <span className="shrink-0 font-semibold text-foreground tabular-nums">
-                {stepCount} 步
-              </span>
-              <span aria-hidden="true" className="shrink-0 text-muted-foreground/50">
-                ·
-              </span>
-            </>
-          )}
-          {liveStepLabel ? (
-            <span
-              data-testid="live-run-phase"
-              className="min-w-0 flex-1 truncate text-foreground/85"
-            >
-              {liveStepLabel}
-            </span>
-          ) : (
-            <span
-              data-testid="live-run-phase"
-              className="min-w-0 flex-1 truncate font-medium text-muted-foreground group-hover/steps:text-foreground"
-            >
-              执行过程
-            </span>
-          )}
-        </>
+        liveStepLabel ? (
+          <span
+            data-testid="live-run-phase"
+            className="min-w-0 flex-1 truncate text-foreground/85"
+          >
+            {liveStepLabel}
+          </span>
+        ) : (
+          <span
+            data-testid="live-run-phase"
+            className="min-w-0 flex-1 truncate font-medium text-muted-foreground group-hover/steps:text-foreground"
+          >
+            执行过程
+          </span>
+        )
       ) : stepCount > 0 && latestIntentPreview ? (
         <>
           <span className="shrink-0 font-semibold text-foreground tabular-nums">

@@ -184,12 +184,13 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
 
       // Wait for assistant message to appear in borderless document feed
       await page.waitForSelector('[data-testid="message-feed"]', { timeout: 10_000 });
-      // 发送首条消息后 composer 已从中央平滑落到底部（FLIP 过渡结束后贴底）。
+      // 发送首条消息后 composer 已从中央平滑落到底部（FLIP 过渡结束后贴底于舞台纸面卡片）。
       await page.waitForFunction(
         () => {
+          const stage = document.querySelector('[data-testid="mgs-center-stage"]');
           const composer = document.querySelector('[data-testid="mgs-composer"]');
-          if (!composer) return false;
-          return Math.abs(composer.getBoundingClientRect().bottom - window.innerHeight) < 30;
+          if (!stage || !composer) return false;
+          return Math.abs(stage.getBoundingClientRect().bottom - composer.getBoundingClientRect().bottom) < 32;
         },
         { timeout: 10_000 },
       );

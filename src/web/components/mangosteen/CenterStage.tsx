@@ -685,14 +685,16 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
 
   // Enforce strict "1 Quiet 48px Header + AT MOST 1 Mutually-Exclusive Conditional Bar" budget:
   // Priority 1: Exposed local merge push-failed receipt (delivered_local + pushedToRemote === false)
-  // Priority 2: TaskRecoveryBanner (429/quota/hub_interrupted/context_overflow/model failover/queued idle)
-  // Priority 3: Hub state fetch error when sidebar is collapsed
-  // Priority 4: Severe offline (>= 3s) or online query refresh failure notice
+  // Priority 2: Severe offline (>= 3s) or active online query refresh failure notice (transient, retryable)
+  // Priority 3: TaskRecoveryBanner (429/quota/hub_interrupted/context_overflow/model failover/queued idle)
+  // Priority 4: Hub state fetch error when sidebar is collapsed
   const showPushFailedBar = Boolean(detail && !isGeneral && isLocalPushFailed(delivery.view));
-  const showRecoveryBar = Boolean(!showPushFailedBar && detail && shouldShowTaskRecoveryBanner(detail, isTaskBusy));
-  const showHubErrorBar = Boolean(!showPushFailedBar && !showRecoveryBar && !hub && hubError && !sidebarOpen);
-  const showRefreshNoticeBar = Boolean(
-    !showPushFailedBar && !showRecoveryBar && !showHubErrorBar && refreshNoticeState.visible,
+  const showRefreshNoticeBar = Boolean(!showPushFailedBar && refreshNoticeState.visible);
+  const showRecoveryBar = Boolean(
+    !showPushFailedBar && !showRefreshNoticeBar && detail && shouldShowTaskRecoveryBanner(detail, isTaskBusy),
+  );
+  const showHubErrorBar = Boolean(
+    !showPushFailedBar && !showRefreshNoticeBar && !showRecoveryBar && !hub && hubError && !sidebarOpen,
   );
 
   return (
@@ -742,6 +744,12 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               onPushDelivery={delivery.pushDelivery}
               receiptRef={delivery.receiptRef}
             />
+          ) : showRefreshNoticeBar ? (
+            <QueryRefreshNotice
+              projectId={activeProjectId}
+              taskId={selectedTaskId}
+              state={refreshNoticeState}
+            />
           ) : showRecoveryBar && detail ? (
             <TaskRecoveryBanner
               projectId={activeProjectId}
@@ -755,12 +763,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               className="shrink-0 px-3 py-2 sm:px-4"
               message={hubFetchError instanceof Error ? hubFetchError.message : undefined}
               onRetry={() => refetchHub()}
-            />
-          ) : showRefreshNoticeBar ? (
-            <QueryRefreshNotice
-              projectId={activeProjectId}
-              taskId={selectedTaskId}
-              state={refreshNoticeState}
             />
           ) : null}
 
