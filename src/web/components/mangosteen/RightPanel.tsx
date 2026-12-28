@@ -30,6 +30,12 @@ import { formatCheckFixPrompt } from "../../../core/check_fix_prompt.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";
+import {
+  formatDiffTabTitle,
+  resolveDiffComparison,
+  resolveDiffScopeStats,
+  type DiffComparisonInput,
+} from "../../lib/diffLabels.ts";
 import { EMPTY_DRAFT, useDraftStore } from "../../stores/draftStore.ts";
 import { useLastModelStore } from "../../stores/lastModelStore.ts";
 import { RIGHT_PANEL_MIN_WIDTH, useUiStore, type RightPanelTab } from "../../stores/uiStore.ts";
@@ -270,8 +276,27 @@ export function RightPanel({
       ? "diff"
       : rightTab;
   const diffStats = diffData?.diffStats ?? detail.diffStats;
-  const hasChanges = diffStats.filesChanged > 0;
-  const hasDiff = hasChanges || diffStats.additions > 0 || diffStats.deletions > 0;
+  const branchMode = state.worktree.branchMode ?? (state.worktree.enabled ? "spawn" : "main_dir");
+  const diffComparisonInput: DiffComparisonInput = {
+    baseBranch: diffData?.baseBranch ?? state.worktree.baseBranch,
+    baseHead: diffData?.baseHead ?? null,
+    branch: diffData?.branch ?? state.worktree.branch,
+    branchMode: diffData?.branchMode ?? branchMode,
+    isWorktree: diffData?.isWorktree ?? Boolean(state.worktree.enabled && state.worktree.path),
+    taskStatus: state.status,
+    deliveryCommitShortHash: state.delivery?.shortHash ?? state.delivery?.commitHash?.slice(0, 8) ?? null,
+    deliveryMode: state.delivery?.mode ?? null,
+    filesScope: diffData?.observation.filesScope ?? null,
+    baselineAvailable: diffData?.observation.baselineAvailable ?? true,
+  };
+  const diffComparison = resolveDiffComparison(diffComparisonInput);
+  const diffScopeStats = resolveDiffScopeStats({
+    stats: diffStats,
+    displayedFilesCount: diffData?.observation ? diffData.observation.files.length : null,
+    diffTruncated: diffData?.observation.diffTruncated,
+  });
+  const hasChanges = diffScopeStats.totalFiles > 0;
+  const hasDiff = diffScopeStats.hasChanges;
   const latestChecks = state.latestChecks ?? null;
   const checksPartial = Boolean(latestChecks?.allPassed && latestChecks?.partial && !detail.checksStale);
   const checksVerifiedCount = latestChecks
@@ -302,15 +327,12 @@ export function RightPanel({
         : checksPartial
           ? `检查 · 已验证 ${checksVerifiedCount}/${checksApplicableCount}`
           : "检查 · 已通过";
-  const diffTabTitle = hasDiff
-    ? `变更（${diffStats.filesChanged} 个文件，+${diffStats.additions}${diffStats.deletions > 0 ? ` -${diffStats.deletions}` : ""}）`
-    : "变更";
+  const diffTabTitle = formatDiffTabTitle(diffScopeStats, diffComparison);
   const isClosed = state.status === "closed";
   const canDeliver = !isClosed && Boolean(state.worktree.path);
   const pr = state.delivery?.pr;
   const checkpoints = !isClosed ? diffData?.wipCheckpoints : undefined;
   const targetBaseLabel = diffData?.baseBranch || state.worktree.baseBranch || "主干";
-  const branchMode = state.worktree.branchMode ?? (state.worktree.enabled ? "spawn" : "main_dir");
   const branchLabel =
     branchMode === "attach" && state.worktree.branch
       ? `${state.worktree.branch}（续写${diffData?.baseBranch ? ` · 目标 ${diffData.baseBranch}` : ""}）`
@@ -451,7 +473,7 @@ export function RightPanel({
                         data-testid="right-tab-diff-count"
                         className="rounded bg-surface px-1 font-mono text-xs tabular-nums text-muted-foreground"
                       >
-                        {diffStats.filesChanged}
+                        {diffScopeStats.totalFiles}
                       </span>
                     )}
                   </TabsTab>
@@ -570,6 +592,7 @@ export function RightPanel({
           taskId={selectedTaskId}
           worktreePath={detail.state.worktree.path ?? null}
           nodeId={hubData?.projects.find((p) => p.id === activeProjectId)?.nodeId ?? null}
+          comparison={diffComparisonInput}
           observation={diffData?.observation}
           stats={diffData?.diffStats ?? detail.diffStats}
           request={{ loading: diffLoading, fetching: diffFetching, failed: diffFailed, refresh: () => void refetchDiff() }}

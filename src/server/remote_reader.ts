@@ -129,15 +129,27 @@ export async function readRemoteSnapshot(config: RemoteConfig, deps: RemoteDepen
   // Do not follow an arbitrary worktree path stored in project metadata.
   const worktree = state.worktree.path;
   if (worktree && fs.existsSync(worktree) && canonicalRoot(worktree) !== projectWorktreeDir(root, taskId)) return null;
-  const { observation, diffStats } = await getTaskDiff(root, taskId, { syncIndex: false });
+  const { observation, diffStats, branch, baseBranch, baseHead, branchMode, isWorktree } =
+    await getTaskDiff(root, taskId, { syncIndex: false });
   const includeText = url.searchParams.get("text") === "1";
   return {
     taskId,
     diffStats: { additions: diffStats.additions, deletions: diffStats.deletions, filesChanged: diffStats.filesChanged },
+    comparison: {
+      branch,
+      baseBranch,
+      baseHead: baseHead ? baseHead.slice(0, 12) : null,
+      branchMode,
+      isWorktree,
+      taskStatus: state.status,
+      deliveryCommitShortHash: state.delivery?.shortHash ?? state.delivery?.commitHash?.slice(0, 8) ?? null,
+      filesScope: observation.filesScope,
+    },
     observation: {
       files: observation.files.slice(0, 100).map(({ path, status, additions, deletions }) => ({ path, status, additions, deletions })),
       filesTruncated: observation.files.length > 100,
       diffStatus: observation.diffStatus,
+      diffReason: observation.diffReason,
       ...(includeText ? {
         diff: observation.diff.slice(0, 64 * 1024),
         diffTruncated: observation.diffTruncated || observation.diff.length > 64 * 1024,

@@ -31,6 +31,7 @@ import {
 } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import { formatDiffStatsDelta, TOOL_PATCH_COMPARISON } from "../../lib/diffLabels.ts";
 import { findLastTimelineStepSeq, inferToolShape, type LiveReplyDeltaInput } from "../../lib/toolShape.ts";
 import { cn } from "../../lib/utils.ts";
 import { MAX_STREAM_TRACE_EVENTS, useStreamStore } from "../../stores/streamStore.ts";
@@ -1921,24 +1922,41 @@ function StepRow({
                     </div>
                   )}
                 </div>
-              ) : shape.kind === "patch" ? (
+              ) : shape.kind === "patch" ? (() => {
+                const patchDelta = formatDiffStatsDelta(shape.additions, shape.deletions);
+                return (
                 <div className="divide-y divide-border/80">
-                  <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                    {shape.filePath ? (
-                      <button
-                        type="button"
-                        onClick={() => openFileInPanel(shape.filePath)}
-                        className="console-link min-w-0 truncate font-mono"
-                        title={filePanelTitle}
+                  <div
+                    data-testid="tool-patch-diff-header"
+                    className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {shape.filePath ? (
+                        <button
+                          type="button"
+                          onClick={() => openFileInPanel(shape.filePath)}
+                          className="console-link min-w-0 truncate font-mono"
+                          title={`${shape.filePath} · ${filePanelTitle}`}
+                        >
+                          {shape.filePath}
+                        </button>
+                      ) : (
+                        <span className="font-mono text-muted-foreground">补丁改动</span>
+                      )}
+                      <span
+                        data-testid="tool-patch-diff-direction"
+                        title={TOOL_PATCH_COMPARISON.ariaLabel}
+                        className="shrink-0 rounded bg-surface px-1.5 py-0.5 font-sans text-xs text-muted-foreground"
                       >
-                        {shape.filePath}
-                      </button>
-                    ) : (
-                      <span className="font-mono text-muted-foreground">补丁改动</span>
-                    )}
-                    <span className="shrink-0 font-mono text-xs tabular-nums">
-                      <span className="text-success-foreground">+{shape.additions}</span>{" "}
-                      <span className="text-destructive-foreground">-{shape.deletions}</span>
+                        {TOOL_PATCH_COMPARISON.compactLabel}
+                      </span>
+                    </div>
+                    <span
+                      className="shrink-0 font-mono text-xs tabular-nums"
+                      aria-label={patchDelta.ariaLabel}
+                    >
+                      <span className="text-success-foreground">{patchDelta.additionsLabel}</span>{" "}
+                      <span className="text-destructive-foreground">{patchDelta.deletionsLabel}</span>
                     </span>
                   </div>
                   {shape.diffLines.length > 0 && (
@@ -1947,7 +1965,7 @@ function StepRow({
                         <div
                           key={i}
                           className={cn(
-                            "px-3 whitespace-pre-wrap break-all",
+                            "px-3 whitespace-pre-wrap [overflow-wrap:anywhere]",
                             line.kind === "add"
                               ? "bg-success/10 text-success-foreground"
                               : line.kind === "del"
@@ -1974,7 +1992,8 @@ function StepRow({
                     </div>
                   )}
                 </div>
-              ) : shape.kind === "write" ? (
+                );
+              })() : shape.kind === "write" ? (
                 <div className="divide-y divide-border/80">
                   <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
                     {shape.filePath ? (

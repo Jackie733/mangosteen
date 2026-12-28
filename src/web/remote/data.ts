@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import type { TaskSummary, TaskMessage, TaskDiffStats, ChangedFile } from "../../core/types.ts";
+import type { DiffComparisonInput } from "../lib/diffLabels.ts";
 import { reqJson } from "../api.ts";
 import { ApiError } from "../api_error.ts";
 
@@ -19,12 +20,14 @@ export interface Conversation {
 }
 export interface Changes {
   diffStats: TaskDiffStats;
+  comparison?: DiffComparisonInput;
   observation: {
     files: Pick<ChangedFile, "path" | "status" | "additions" | "deletions">[];
     filesTruncated: boolean;
     diff?: string;
     diffTruncated?: boolean;
     diffStatus: string;
+    diffReason?: string | null;
   };
 }
 

@@ -27,6 +27,11 @@ import {
 import { api, taskAttachmentUrl, type TaskDetailResponse } from "../../api.ts";
 import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import {
+  formatDiffPillTitle,
+  resolveDiffComparison,
+  resolveDiffScopeStats,
+} from "../../lib/diffLabels.ts";
+import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
   getQuickNewTaskShortcutHint,
@@ -650,7 +655,24 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       "Mangosteen");
 
   const diffStats = detail?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 };
-  const hasDiff = !isGeneral && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0);
+  const diffComparison = resolveDiffComparison(
+    detail
+      ? {
+          baseBranch: detail.state.worktree.baseBranch,
+          baseHead: detail.state.worktree.baseHead,
+          branch: detail.state.worktree.branch,
+          branchMode: detail.state.worktree.branchMode ?? (detail.state.worktree.enabled ? "spawn" : "main_dir"),
+          isWorktree: Boolean(detail.state.worktree.enabled && detail.state.worktree.path),
+          taskStatus: detail.state.status,
+          deliveryCommitShortHash:
+            detail.state.delivery?.shortHash ?? detail.state.delivery?.commitHash?.slice(0, 8) ?? null,
+          deliveryMode: detail.state.delivery?.mode ?? null,
+        }
+      : null,
+  );
+  const diffScopeStats = resolveDiffScopeStats({ stats: diffStats });
+  const hasDiff = !isGeneral && diffScopeStats.hasChanges;
+  const diffPillTitle = formatDiffPillTitle(diffScopeStats, diffComparison);
   const latestChecks = isGeneral ? null : (detail?.state.latestChecks ?? null);
   const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
   const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
@@ -787,14 +809,22 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                       size="xs"
                       variant="ghost"
                       data-testid="header-diff-pill"
+                      title={diffPillTitle}
+                      aria-label={diffPillTitle}
                       className="hidden sm:inline-flex"
                       onClick={() => openRightPanelTab("diff")}
                     >
                       <FileDiff aria-hidden="true" className="size-3.5 text-muted-foreground" />
                       <span className="font-mono text-xs tabular-nums">
-                        <span className="text-success-foreground">+{diffStats.additions}</span>
-                        {diffStats.deletions > 0 && (
-                          <span className="ms-1 text-destructive">-{diffStats.deletions}</span>
+                        {diffScopeStats.additions > 0 || diffScopeStats.deletions > 0 ? (
+                          <>
+                            <span className="text-success-foreground">{diffScopeStats.additionsLabel}</span>
+                            {diffScopeStats.deletions > 0 && (
+                              <span className="ms-1 text-destructive">{diffScopeStats.deletionsLabel}</span>
+                            )}
+                          </>
+                        ) : (
+                          <span className="text-muted-foreground">{diffScopeStats.shortFileCountLabel}</span>
                         )}
                       </span>
                     </Button>
