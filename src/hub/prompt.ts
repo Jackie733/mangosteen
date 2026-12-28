@@ -761,6 +761,8 @@ export function buildReviewPromptWithMetrics(input: {
   diffText: string;
   changedFiles: string[];
   changedFileDetails?: ChangedFile[];
+  diffStats?: TaskDiffStats;
+  previousReview?: ReviewReport | null;
   baselineHead: string | null;
   codeTreeHash: string | null;
   incrementalDiffText?: string;
@@ -792,7 +794,7 @@ export function buildReviewPromptWithMetrics(input: {
   const originalRequest = input.task.messages.find(isOriginalUserRequest);
   const requirements = recentRequirements(input.task.messages, input.task.compactedUpToMessageId);
   const checks = input.task.latestChecks;
-  const previousOpenFindings = (input.task.latestReview?.findings ?? []).filter((f) => f.disposition !== "waived");
+  const previousOpenFindings = ((input.previousReview ?? input.task.latestReview)?.findings ?? []).filter((f) => f.disposition !== "waived");
   const waivedFindings = collectWaivedReviewFindings(input.task);
 
   const entries: BuiltPromptSectionEntry[] = [
@@ -878,7 +880,7 @@ export function buildReviewPromptWithMetrics(input: {
       ),
     );
   }
-  entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, undefined, 7));
+  entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, input.diffStats, 7));
   if (hasIncrementalDiff) {
     const sinceLabel = input.previousReviewedCommit ? ` (since \`${input.previousReviewedCommit.slice(0, 9)}\`)` : "";
     const incFiles = input.incrementalFiles ?? [];

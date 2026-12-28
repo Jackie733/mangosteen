@@ -87,6 +87,60 @@ import {
 import { materializeReview, type prepareReview } from "./review_workspace.ts";
 import { unavailableReview } from "./review_retry.ts";
 
+const REVIEW_ENV_ALLOWLIST = [
+  "HOME",
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "CODEX_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+] as const;
+
+const REVIEW_ENV_WIN32_ALLOWLIST = ["SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ComSpec"] as const;
+
+export function buildReviewSpawnEnv(
+  hostEnv: NodeJS.ProcessEnv = process.env,
+  driverEnv?: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string | undefined> {
+  const base: Record<string, string | undefined> = {};
+  for (const key of REVIEW_ENV_ALLOWLIST) {
+    if (hostEnv[key] !== undefined) base[key] = hostEnv[key];
+  }
+  if (platform === "win32") {
+    for (const key of REVIEW_ENV_WIN32_ALLOWLIST) {
+      if (hostEnv[key] !== undefined) base[key] = hostEnv[key];
+    }
+  }
+  if (!base.LANG) base.LANG = "C.UTF-8";
+  return buildSanitizedChildEnv({
+    purpose: "agent",
+    baseEnv: base,
+    overrides: {
+      ...buildLocalNoProxyEnv(hostEnv),
+      ...(driverEnv ?? {}),
+    },
+  });
+}
+
 export interface LaunchRunInput {
   checkTarget: () => void;
   reuseKey?: string;
@@ -848,22 +902,25 @@ export class RunSupervisor {
         throw new MangosteenError("forbidden", "远程询问必须使用独立只读沙箱");
       }
     }
-    const baseSpawnEnv = isReview ? {
-      HOME: process.env.HOME, PATH: process.env.PATH, LANG: "C.UTF-8",
-      ...(process.platform === "win32" ? { SystemRoot: process.env.SystemRoot, USERPROFILE: process.env.USERPROFILE } : {}),
-    } : input.remoteCheck ? {
-      HOME: process.env.HOME, PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8",
-    } : buildSanitizedChildEnv({
-      purpose: "agent",
-      harness: input.target.harness,
-      overrides: {
-        ...(driverPlan.spawn.env ?? {}),
-        ...buildLocalNoProxyEnv(process.env),
-        ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
-        MANGOSTEEN_TASK_ID: input.taskId,
-        MANGOSTEEN_ROOT: input.base,
-      },
-    });
+    const baseSpawnEnv = isReview
+      ? buildReviewSpawnEnv(process.env, driverPlan.spawn.env)
+      : input.remoteCheck
+        ? {
+            HOME: process.env.HOME,
+            PATH: "/usr/local/bin:/usr/bin:/bin",
+            LANG: "C.UTF-8",
+          }
+        : buildSanitizedChildEnv({
+            purpose: "agent",
+            harness: input.target.harness,
+            overrides: {
+              ...(driverPlan.spawn.env ?? {}),
+              ...buildLocalNoProxyEnv(process.env),
+              ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
+              MANGOSTEEN_TASK_ID: input.taskId,
+              MANGOSTEEN_ROOT: input.base,
+            },
+          });
     const spawnSpec = driverPlan.spawn;
     const osSandboxActive = nativeReadOnly;
     const capabilities: DriverCapabilities = {

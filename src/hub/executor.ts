@@ -21,6 +21,7 @@ import {
   resolveBaseBranchTipAsync,
   resolveTaskCodeRoot,
   resolveWorkspaceKind,
+  reviewRefName,
   runTaskChecks,
   taskHandoffPath,
   taskRunsDir,
@@ -1142,158 +1143,173 @@ export class HubExecutor {
       }
     }
 
-    opts.summarySignal?.throwIfAborted();
+    let launched: Awaited<ReturnType<RunSupervisor["launchRun"]>>;
+    let quotaInfo!: ReturnType<typeof resolveQuotaPool>;
+    let preRunImageSnapshot: ReturnType<typeof snapshotTrustedRunImages> | undefined;
+    try {
+      opts.summarySignal?.throwIfAborted();
 
-    const handoffFile = taskHandoffPath(base, opts.taskId);
-    const handoffMarkdown = fs.existsSync(handoffFile) ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES) : "";
-    const promptBytes = Buffer.byteLength(prompt, "utf8");
-    const promptEstTokens = estimateTokens(prompt);
+      const handoffFile = taskHandoffPath(base, opts.taskId);
+      const handoffMarkdown = fs.existsSync(handoffFile) ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES) : "";
+      const promptBytes = Buffer.byteLength(prompt, "utf8");
+      const promptEstTokens = estimateTokens(prompt);
 
-    atomicWriteJson(
-      contextPath,
-      {
-        schemaVersion: 1,
-        runId,
-        taskId: opts.taskId,
-        action: opts.action,
-        capturedAt: Date.now(),
-        handoffMode,
-        handoffReason,
-        ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
-        ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
-        dispatchReason: opts.dispatchReason,
-        selectedTarget: target,
-        routeCandidates: [target],
-        codeTreeHashBefore: codeTreeBefore,
-        handoffTotalBytes: promptBytes,
-        handoffBudgetBytes: opts.action === "summarize" ? 64 * 1024 : budgetBytes,
-        handoffEstTokens: promptEstTokens,
-        promptBytes,
-        promptEstTokens,
-        sections: promptSections,
-        truncatedSections,
-        handoffMarkdown,
-        promptText: prompt,
-      } satisfies RunContextSnapshot,
-      { durable: false },
-    );
+      atomicWriteJson(
+        contextPath,
+        {
+          schemaVersion: 1,
+          runId,
+          taskId: opts.taskId,
+          action: opts.action,
+          capturedAt: Date.now(),
+          handoffMode,
+          handoffReason,
+          ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
+          ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
+          dispatchReason: opts.dispatchReason,
+          selectedTarget: target,
+          routeCandidates: [target],
+          codeTreeHashBefore: codeTreeBefore,
+          handoffTotalBytes: promptBytes,
+          handoffBudgetBytes: opts.action === "summarize" ? 64 * 1024 : budgetBytes,
+          handoffEstTokens: promptEstTokens,
+          promptBytes,
+          promptEstTokens,
+          sections: promptSections,
+          truncatedSections,
+          handoffMarkdown,
+          promptText: prompt,
+        } satisfies RunContextSnapshot,
+        { durable: false },
+      );
 
-    const quotaInfo = resolveQuotaPool(target.harness, target.model, {
-      billingOverrides: hubPrefs.observability?.billingOverrides,
-      isFreeHint: targetHarnessInfo?.models.find(m => m.id === target.model)?.isFree,
-    });
-    const startedAt = Date.now();
+      quotaInfo = resolveQuotaPool(target.harness, target.model, {
+        billingOverrides: hubPrefs.observability?.billingOverrides,
+        isFreeHint: targetHarnessInfo?.models.find(m => m.id === target.model)?.isFree,
+      });
+      const startedAt = Date.now();
 
-    const resolveInputAttachments = (metas: AttachmentMeta[]): DriverInputAttachment[] => {
-      const resolved: DriverInputAttachment[] = [];
-      const seen = new Set<string>();
-      for (const att of metas) {
-        if (seen.has(att.id)) continue;
-        seen.add(att.id);
-        const absPath = path.join(attDir, attachmentFileName(att));
-        if (fs.existsSync(absPath)) {
-          resolved.push({
-            id: att.id,
-            name: att.name,
-            mimeType: att.mimeType,
-            path: absPath,
-          });
-        }
-      }
-      return resolved;
-    };
-    const freshInputMetas = isConversationalAction && !opts.remotePlan
-      ? [
-          ...(opts.attachments ?? []),
-          ...task.attachments.filter((a) => a.source !== "assistant").slice(-6),
-        ]
-      : [];
-    const inputAttachments = isConversationalAction
-      ? resolveInputAttachments(handoffMode === "native_resume" ? [...(opts.attachments ?? [])] : freshInputMetas)
-      : [];
-    const fallbackInputAttachments =
-      isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
-        ? resolveInputAttachments(freshInputMetas)
-        : undefined;
-    const preRunImageSnapshot = isConversationalAction && !opts.remotePlan
-      ? snapshotTrustedRunImages({
-          harness: target.harness,
-          codeRoot,
-          isGeneral,
-          existingSessionId: canResume ? existingCursor?.sessionId : undefined,
-        })
-      : undefined;
-
-    const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
-    const mcpSkippedWarnings = effectiveMcp.skipped.map(
-      (item) => `MCP「${item.name}」(${item.id}) 未启用：${item.reason}`,
-    );
-
-    const launched = await this.supervisor.launchRun({
-      reuseKey,
-      checkTarget: () => {
-        checkTarget();
-        const info = this.getHarnessesSnapshot().find(h => h.id === target.harness);
-        if (boundary(currentTools().signature, info) !== reuseKey) {
-          throw new MangosteenError("conflict", "启动前工作区、运行时或工具已变化，请重新发送");
-        }
-      },
-      remoteCheck: opts.remotePlan?.check,
-      review,
-      retry: opts.retry,
-      base,
-      taskId: opts.taskId,
-      codeRoot,
-      workspaceKind,
-      runId,
-      action: opts.action,
-      dispatchReason: opts.dispatchReason,
-      target,
-      targetHarnessInfo,
-      harnesses,
-      prompt,
-      ...(developerInstructions ? { developerInstructions } : {}),
-      ...(promptWithoutRolePrefix ? { promptWithoutRolePrefix } : {}),
-      fallbackFreshPrompt,
-      ...(nativeSlashPrompt ? { nativeSlashPrompt } : {}),
-      ...(fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt } : {}),
-      inputAttachments,
-      fallbackInputAttachments,
-      extraDirs,
-      ...(effectiveMcp.servers.length > 0 ? { mcpServers: effectiveMcp.servers } : {}),
-      ...(effectiveMcp.signature ? { mcpSignature: effectiveMcp.signature } : {}),
-      ...(mcpSkippedWarnings.length > 0 ? { mcpSkippedWarnings } : {}),
-      canResume,
-      existingCursor,
-      handoffMode,
-      parentRunId: opts.parentRunId,
-      summarySignal: opts.summarySignal,
-      consumeQueuedTurnId: opts.consumeQueuedTurnId,
-      tracePath,
-      startedAt,
-      quotaPool: quotaInfo.quotaPool,
-      billingMode: quotaInfo.billingMode,
-      modelSpec,
-      ...(task.worktree.enabled || review
-        ? {
-            worktreePath: task.worktree.path,
-            worktreeBranch: task.worktree.branch,
-            worktreeBaseBranch: task.worktree.baseBranch,
-            worktreeBaseRef: task.worktree.baseRef,
+      const resolveInputAttachments = (metas: AttachmentMeta[]): DriverInputAttachment[] => {
+        const resolved: DriverInputAttachment[] = [];
+        const seen = new Set<string>();
+        for (const att of metas) {
+          if (seen.has(att.id)) continue;
+          seen.add(att.id);
+          const absPath = path.join(attDir, attachmentFileName(att));
+          if (fs.existsSync(absPath)) {
+            resolved.push({
+              id: att.id,
+              name: att.name,
+              mimeType: att.mimeType,
+              path: absPath,
+            });
           }
-        : {}),
-      trackedCheckCommands,
-      collectSessionTitle:
-        (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
-    }).catch(error => {
-      // A rejected request owns no run. Do not leave a pinned copy or prompt behind.
-      if (review && !readTaskState(base, opts.taskId).runs.some(run => run.id === runId)) {
-        deleteWorktreeSnapshotRef(base, `refs/mangosteen/reviews/${opts.taskId}/${runId}`);
-        fs.rmSync(path.join(runsDir, `${runId}.review.json`), { force: true });
-        fs.rmSync(contextPath, { force: true });
+        }
+        return resolved;
+      };
+      const freshInputMetas = isConversationalAction && !opts.remotePlan
+        ? [
+            ...(opts.attachments ?? []),
+            ...task.attachments.filter((a) => a.source !== "assistant").slice(-6),
+          ]
+        : [];
+      const inputAttachments = isConversationalAction
+        ? resolveInputAttachments(handoffMode === "native_resume" ? [...(opts.attachments ?? [])] : freshInputMetas)
+        : [];
+      const fallbackInputAttachments =
+        isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
+          ? resolveInputAttachments(freshInputMetas)
+          : undefined;
+      preRunImageSnapshot = isConversationalAction && !opts.remotePlan
+        ? snapshotTrustedRunImages({
+            harness: target.harness,
+            codeRoot,
+            isGeneral,
+            existingSessionId: canResume ? existingCursor?.sessionId : undefined,
+          })
+        : undefined;
+
+      const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
+      const mcpSkippedWarnings = effectiveMcp.skipped.map(
+        (item) => `MCP「${item.name}」(${item.id}) 未启用：${item.reason}`,
+      );
+
+      launched = await this.supervisor.launchRun({
+        reuseKey,
+        checkTarget: () => {
+          checkTarget();
+          const info = this.getHarnessesSnapshot().find(h => h.id === target.harness);
+          if (boundary(currentTools().signature, info) !== reuseKey) {
+            throw new MangosteenError("conflict", "启动前工作区、运行时或工具已变化，请重新发送");
+          }
+        },
+        remoteCheck: opts.remotePlan?.check,
+        review,
+        retry: opts.retry,
+        base,
+        taskId: opts.taskId,
+        codeRoot,
+        workspaceKind,
+        runId,
+        action: opts.action,
+        dispatchReason: opts.dispatchReason,
+        target,
+        targetHarnessInfo,
+        harnesses,
+        prompt,
+        ...(developerInstructions ? { developerInstructions } : {}),
+        ...(promptWithoutRolePrefix ? { promptWithoutRolePrefix } : {}),
+        fallbackFreshPrompt,
+        ...(nativeSlashPrompt ? { nativeSlashPrompt } : {}),
+        ...(fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt } : {}),
+        inputAttachments,
+        fallbackInputAttachments,
+        extraDirs,
+        ...(effectiveMcp.servers.length > 0 ? { mcpServers: effectiveMcp.servers } : {}),
+        ...(effectiveMcp.signature ? { mcpSignature: effectiveMcp.signature } : {}),
+        ...(mcpSkippedWarnings.length > 0 ? { mcpSkippedWarnings } : {}),
+        canResume,
+        existingCursor,
+        handoffMode,
+        parentRunId: opts.parentRunId,
+        summarySignal: opts.summarySignal,
+        consumeQueuedTurnId: opts.consumeQueuedTurnId,
+        tracePath,
+        startedAt,
+        quotaPool: quotaInfo.quotaPool,
+        billingMode: quotaInfo.billingMode,
+        modelSpec,
+        ...(task.worktree.enabled || review
+          ? {
+              worktreePath: task.worktree.path,
+              worktreeBranch: task.worktree.branch,
+              worktreeBaseBranch: task.worktree.baseBranch,
+              worktreeBaseRef: task.worktree.baseRef,
+            }
+          : {}),
+        trackedCheckCommands,
+        collectSessionTitle:
+          (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
+      });
+    } catch (error) {
+      // A rejected or aborted pre-launch request owns no run. Do not leave a pinned copy, manifest, or context behind.
+      if (review) {
+        let persisted = false;
+        try {
+          persisted = readTaskState(base, opts.taskId).runs.some((run) => run.id === runId);
+        } catch {
+          persisted = false;
+        }
+        if (!persisted) {
+          if (!opts.retry) {
+            deleteWorktreeSnapshotRef(base, reviewRefName(opts.taskId, runId));
+            fs.rmSync(path.join(runsDir, `${runId}.review.json`), { force: true });
+          }
+          fs.rmSync(contextPath, { force: true });
+        }
       }
       throw error;
-    });
+    }
 
     this.pipeline.attach({
       base,

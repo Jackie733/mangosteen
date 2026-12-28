@@ -47,6 +47,7 @@ import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
 import { buildMessageTimelineBlocks, parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
 import { classifyRateLimitOrQuotaError, recoveryHint } from "../routing.ts";
 import { recordModelRunOutcome } from "../telemetry.ts";
+import { pruneSupersededReviewArtifacts } from "./review_workspace.ts";
 import type { LaunchedRunContext, RunSupervisor } from "./run_supervisor.ts";
 import type { SessionCoordinator } from "./session_coordinator.ts";
 import {
@@ -689,11 +690,15 @@ export class PostRunPipeline {
             };
             const { message, state: recorded } = await appendTaskMessage(base, opts.taskId, {
               role: "reviewer",
-              reviewObservation: {
-                codeTreeHash: current?.codeTreeHash ?? null,
-                baseHead: current?.baseHead ?? null,
-                currentBaseBranchHead: current?.currentBaseBranchHead ?? null,
-              },
+              ...(current
+                ? {
+                    reviewObservation: {
+                      codeTreeHash: current.codeTreeHash ?? null,
+                      baseHead: current.baseHead ?? null,
+                      currentBaseBranchHead: current.currentBaseBranchHead ?? null,
+                    },
+                  }
+                : {}),
               text: sanitizeOutput(formatReviewReportMarkdown(report), 256 * 1024).text,
               runId,
               harness: target.harness,
@@ -863,6 +868,16 @@ export class PostRunPipeline {
             });
           }
           settledPostRun = true;
+
+          // Prune superseded review snapshot refs & multi-MB manifests on open tasks
+          // (retaining active runs, latest retryable failed run, and latest full reviewed commit).
+          if (opts.action !== "summarize" && !isGeneral) {
+            try {
+              pruneSupersededReviewArtifacts(base, opts.taskId);
+            } catch {
+              // Best-effort review artifact pruning.
+            }
+          }
 
           // Incrementally merge touched working-set files into task.compactedFiles in O(1)
           // and refresh deterministic living handoff archive (non-durable mirror, no fsync stall).
