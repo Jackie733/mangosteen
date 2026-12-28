@@ -45,7 +45,7 @@ export interface TaskRowSubtitle {
 }
 
 /**
- * Strict single-line subtitle priority for Sidebar TaskRow:
+ * Strict priority summary for Sidebar TaskRow tooltip & metadata:
  * 等待确认 > 运行中 > 失败/阻断 > 待交付 (+add -del) > 分支/预览
  */
 export function resolveTaskRowSubtitle(input: {
@@ -181,6 +181,61 @@ export function resolveTaskRowSubtitle(input: {
     label: isGeneral ? "通用会话" : "就绪",
     branchBadge,
   };
+}
+
+/**
+ * Composes the rich native tooltip (`title`) for a strictly single-line Sidebar TaskRow,
+ * surfacing full title, status summary (incl. diff stats), PR, branch, and relative time on demand.
+ */
+export function resolveTaskRowTooltip(input: {
+  task: TaskSummary;
+  isGeneral: boolean;
+  liveRunning: boolean;
+  liveElicitationCount: number;
+}): string {
+  const { task, isGeneral, liveRunning, liveElicitationCount } = input;
+  const parts: string[] = [task.title];
+
+  if (task.pinned) {
+    parts.push("已置顶");
+  }
+
+  const summary = resolveTaskRowSubtitle({
+    task,
+    isGeneral,
+    liveRunning,
+    liveElicitationCount,
+  });
+
+  const pr = !isGeneral ? (task.pr ?? null) : null;
+
+  if (summary.priority === "ready") {
+    const adds = summary.diffAdditions ?? 0;
+    const dels = summary.diffDeletions ?? 0;
+    const diffText = adds > 0 || dels > 0 ? ` +${adds} -${dels}` : "";
+    parts.push(`${summary.label ?? "待交付"}${diffText}`);
+  } else if (summary.label && summary.priority !== "preview") {
+    parts.push(summary.label);
+  } else if (summary.priority === "preview" && summary.label && summary.label !== task.branch) {
+    if (!pr || !summary.label.startsWith("PR #")) {
+      parts.push(summary.label);
+    }
+  }
+
+  if (pr) {
+    parts.push(`PR #${pr.number}（${formatPrStateLabel(pr)}）`);
+  }
+
+  if (!isGeneral) {
+    if (task.branchMode === "attach" && task.branch) {
+      parts.push(`续写 ${task.branch}`);
+    } else if (task.branch) {
+      parts.push(`${task.branch}${task.baseBranch ? ` → ${task.baseBranch}` : ""}`);
+    }
+  }
+
+  parts.push(formatRelativeTime(task.updatedAt));
+  return parts.join(" · ");
 }
 
 /**

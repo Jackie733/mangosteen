@@ -1,7 +1,10 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { PendingElicitationItem, TaskSummary } from "../../src/core/types.ts";
 import type { LiveRunInfo } from "../../src/web/api.ts";
-import { resolveTaskRowSubtitle } from "../../src/web/components/mangosteen/navigation/taskRowModel.ts";
+import {
+  resolveTaskRowSubtitle,
+  resolveTaskRowTooltip,
+} from "../../src/web/components/mangosteen/navigation/taskRowModel.ts";
 import { streamTaskKey, useStreamStore } from "../../src/web/stores/streamStore.ts";
 import {
   SIDEBAR_DEFAULT_WIDTH,
@@ -235,8 +238,8 @@ describe("streamStore task-key derived map isolation", () => {
   });
 });
 
-describe("TaskRow single-line subtitle priority & uiStore sidebarWidth", () => {
-  test("enforces strict subtitle priority: 等待确认 > 运行中 > 失败/阻断 > 待交付 (+add -del) > 分支/预览", () => {
+describe("TaskRow summary/tooltip model & uiStore sidebarWidth", () => {
+  test("enforces strict status summary priority: 等待确认 > 运行中 > 失败/阻断 > 待交付 (+add -del) > 分支/预览", () => {
     const waitingAndRunning = resolveTaskRowSubtitle({
       task: makeTaskSummary({
         derivedStatus: "checks_failed",
@@ -293,6 +296,65 @@ describe("TaskRow single-line subtitle priority & uiStore sidebarWidth", () => {
     });
     expect(idleBranchPreview.priority).toBe("preview");
     expect(idleBranchPreview.label).toBe("task/ws-resume");
+  });
+
+  test("composes rich native tooltip for single-line TaskRow on hover", () => {
+    const readyTooltip = resolveTaskRowTooltip({
+      task: makeTaskSummary({
+        title: "优化桌面侧边栏",
+        pinned: true,
+        derivedStatus: "ready_to_deliver",
+        diffStats: { additions: 42, deletions: 8, filesChanged: 3 },
+        branch: "task/sidebar-v2",
+        baseBranch: "main",
+        updatedAt: Date.now() - 180_000,
+      }),
+      isGeneral: false,
+      liveRunning: false,
+      liveElicitationCount: 0,
+    });
+    expect(readyTooltip).toContain("优化桌面侧边栏");
+    expect(readyTooltip).toContain("已置顶");
+    expect(readyTooltip).toContain("待交付 +42 -8");
+    expect(readyTooltip).toContain("task/sidebar-v2 → main");
+    expect(readyTooltip).toContain("3m");
+
+    const waitingTooltip = resolveTaskRowTooltip({
+      task: makeTaskSummary({
+        title: "审批测试",
+        derivedStatus: "running",
+        branchMode: "attach",
+        branch: "feat/pay",
+        updatedAt: Date.now(),
+      }),
+      isGeneral: false,
+      liveRunning: true,
+      liveElicitationCount: 1,
+    });
+    expect(waitingTooltip).toContain("等待确认 · 1项");
+    expect(waitingTooltip).toContain("续写 feat/pay");
+    expect(waitingTooltip).toContain("刚刚");
+
+    const prTooltip = resolveTaskRowTooltip({
+      task: makeTaskSummary({
+        title: "PR 链接任务",
+        derivedStatus: "idle",
+        branch: "task/pr-88",
+        baseBranch: "main",
+        pr: {
+          provider: "github",
+          number: 88,
+          url: "https://github.com/acme/demo/pull/88",
+          state: "open",
+        },
+        updatedAt: Date.now(),
+      }),
+      isGeneral: false,
+      liveRunning: false,
+      liveElicitationCount: 0,
+    });
+    expect(prTooltip).toContain("PR #88（开放中）");
+    expect(prTooltip).not.toContain("PR #88 · 开放中 · PR #88");
   });
 
   test("uiStore sidebarWidth defaults to 268, clamps 220..420, and resetSidebarWidth restores 268", () => {

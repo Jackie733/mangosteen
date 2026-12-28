@@ -17,7 +17,6 @@ import {
 import type { TaskSummary } from "../../../../core/types.ts";
 import { api } from "../../../api.ts";
 import { ApiError } from "../../../api_error.ts";
-import { DIFF_MINUS_SIGN } from "../../../lib/diffLabels.ts";
 import {
   makeTaskUnreadKey,
   resolveTaskIndicator,
@@ -33,7 +32,8 @@ import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../../ui/
 import {
   formatPrStateLabel,
   formatRelativeTime,
-  resolveTaskRowSubtitle,
+  resolveNonDefaultBranchBadge,
+  resolveTaskRowTooltip,
 } from "./taskRowModel.ts";
 
 export interface TaskOverlapInfo {
@@ -54,33 +54,17 @@ export interface TaskRowProps {
 function glyphDotClass(tone: Exclude<TaskIndicatorTone, "running">): string {
   switch (tone) {
     case "decision":
-      return "bg-[var(--status-warning-raw)] shadow-[0_0_0_3px_var(--status-warning-soft)]";
+      return "size-[6.5px] bg-[var(--status-warning-raw)] shadow-[0_0_0_2.5px_var(--status-warning-soft)]";
     case "error":
-      return "bg-[var(--status-danger-raw)] shadow-[0_0_0_3px_var(--status-danger-soft)]";
+      return "size-[6.5px] bg-[var(--status-danger-raw)] shadow-[0_0_0_2.5px_var(--status-danger-soft)]";
     case "ready":
-      return "bg-[var(--status-success-raw)]";
+      return "size-[6.5px] bg-[var(--status-success-raw)]";
     case "unread":
-      return "bg-brand";
+      return "size-[6.5px] bg-brand";
     case "closed":
     case "idle":
     default:
-      return "bg-muted-foreground/40";
-  }
-}
-
-function subtitlePriorityClass(priority: "needs" | "running" | "failed" | "ready" | "preview"): string {
-  switch (priority) {
-    case "needs":
-      return "font-medium text-[var(--status-warning-text)]";
-    case "running":
-      return "font-medium text-[var(--status-info-text)]";
-    case "failed":
-      return "font-medium text-[var(--status-danger-text)]";
-    case "ready":
-      return "font-medium text-[var(--status-success-text)]";
-    case "preview":
-    default:
-      return "text-[var(--text-tertiary)]";
+      return "size-1.5 bg-muted-foreground/30";
   }
 }
 
@@ -200,7 +184,7 @@ export const TaskRow = memo(function TaskRow({
 
   if (renaming) {
     return (
-      <div className="flex items-center gap-1 px-2 py-1" data-testid={`sidebar-task-${task.id}`}>
+      <div className="flex h-8 items-center gap-1 px-2" data-testid={`sidebar-task-${task.id}`}>
         <Input
           size="sm"
           autoFocus
@@ -215,7 +199,7 @@ export const TaskRow = memo(function TaskRow({
             }
           }}
           onBlur={() => void commitRename()}
-          className="flex-1 text-xs"
+          className="h-6 flex-1 text-xs"
         />
         <Button
           size="icon-xs"
@@ -255,14 +239,14 @@ export const TaskRow = memo(function TaskRow({
 
   const pr = !isGeneral ? (task.pr ?? null) : null;
   const prStateText = pr ? formatPrStateLabel(pr) : "";
-  const prTitlePart = pr ? ` · PR #${pr.number}（${prStateText}）` : "";
-  const branchTitlePart = !isGeneral
+  const branchBadge = resolveNonDefaultBranchBadge(task, isGeneral);
+  const branchTooltip = !isGeneral
     ? task.branchMode === "attach" && task.branch
-      ? ` · 续写 ${task.branch}`
+      ? `续写 ${task.branch}`
       : task.branch
-        ? ` · ${task.branch}${task.baseBranch ? ` → ${task.baseBranch}` : ""}`
-        : ""
-    : "";
+        ? `${task.branch}${task.baseBranch ? ` → ${task.baseBranch}` : ""}`
+        : undefined
+    : undefined;
 
   const overlapCount = isGeneral ? 0 : (overlaps?.length ?? 0);
   const overlapTooltip = overlapCount
@@ -274,28 +258,24 @@ export const TaskRow = memo(function TaskRow({
         .join("\n")}`
     : undefined;
 
-  const subtitle = resolveTaskRowSubtitle({
+  const rowTooltip = resolveTaskRowTooltip({
     task,
     isGeneral,
     liveRunning,
     liveElicitationCount,
   });
 
-  const hasDiffStats =
-    subtitle.priority === "ready" &&
-    ((subtitle.diffAdditions ?? 0) > 0 || (subtitle.diffDeletions ?? 0) > 0);
-
   return (
     <div
       data-testid={`sidebar-task-${task.id}`}
       data-selected={isSelected ? "true" : undefined}
       data-unread={isUnread ? "true" : undefined}
-      title={`${task.title}${task.pinned ? " · 已置顶" : ""}${prTitlePart}${branchTitlePart} · ${formatRelativeTime(task.updatedAt)}`}
+      title={rowTooltip}
       className={cn(
-        "group relative flex items-stretch rounded-lg transition-colors",
+        "group relative flex h-8 items-center rounded-lg transition-colors",
         isSelected
-          ? "bg-accent text-foreground before:absolute before:inset-y-2 before:start-0 before:w-[2.5px] before:rounded-full before:bg-brand"
-          : "text-foreground/90 hover:bg-accent/70 hover:text-foreground",
+          ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
+          : "text-foreground/85 hover:bg-accent/70 hover:text-foreground",
       )}
     >
       <button
@@ -313,13 +293,13 @@ export const TaskRow = memo(function TaskRow({
             ui.setSidebarOpen(false);
           }
         }}
-        className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5 rounded-lg px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg px-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
-        {/* Leading workflow status glyph */}
+        {/* Leading 14px centered status indicator */}
         <span
           data-testid={`task-status-indicator-${task.id}`}
           data-status-tone={indicator.tone}
-          className="flex h-[18px] w-3.5 shrink-0 items-center justify-center"
+          className="flex size-3.5 shrink-0 items-center justify-center"
           title={indicator.label}
         >
           {indicator.tone === "running" ? (
@@ -328,130 +308,81 @@ export const TaskRow = memo(function TaskRow({
               className="size-3 animate-spin text-[var(--status-info-text)] motion-reduce:animate-none"
             />
           ) : (
-            <span className={cn("size-[7px] rounded-full", glyphDotClass(indicator.tone))} />
+            <span className={cn("rounded-full", glyphDotClass(indicator.tone))} />
           )}
         </span>
 
-        {/* 2-line single-slot body */}
-        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-          {/* Line 1: Title (bold ONLY when unread; active uses fill without bolding) + top-right meta */}
-          <span className="flex min-w-0 items-center gap-1.5">
+        {/* Middle slot: strictly single-line task title (font-medium ONLY when unread) */}
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-[13px] leading-5",
+            isUnread ? "font-medium text-foreground" : "font-normal",
+            isSelected && "text-foreground",
+          )}
+        >
+          {task.title}
+        </span>
+
+        {/* Minimal trailing slot: exceptional compact markers + quiet relative time */}
+        {branchBadge && (
+          <span
+            data-testid={`sidebar-task-branch-${task.id}`}
+            title={branchTooltip}
+            className="max-w-[64px] shrink-0 truncate font-mono text-[10px] text-muted-foreground/75"
+          >
+            {branchBadge}
+          </span>
+        )}
+        {task.pinned && (
+          <span
+            className="shrink-0 text-muted-foreground/65"
+            title="已置顶"
+            data-testid={`task-pinned-icon-${task.id}`}
+          >
+            <Pin aria-hidden="true" className="size-2.5 rotate-45" />
+          </span>
+        )}
+        {overlapCount > 0 && (
+          <span
+            className="shrink-0 text-warning"
+            title={overlapTooltip}
+            data-testid={`sidebar-overlap-${task.id}`}
+          >
+            <GitCompareArrows aria-hidden="true" className="size-3" />
+          </span>
+        )}
+        <span className="inline-flex min-w-[20px] shrink-0 items-center justify-end gap-1 text-[11px] leading-none tabular-nums text-[var(--text-tertiary)] group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
+          {pr && (
             <span
+              data-testid={`sidebar-task-pr-${task.id}`}
+              data-pr-state={pr.state}
+              data-pr-ci={pr.ciStatus ?? ""}
+              title={`PR #${pr.number} · ${prStateText}`}
               className={cn(
-                "min-w-0 flex-1 truncate text-[13px] leading-[18px] text-foreground",
-                isUnread ? "font-semibold" : "font-normal",
+                "inline-flex items-center justify-center",
+                pr.state === "merged"
+                  ? "text-brand/80"
+                  : pr.state === "closed"
+                    ? "text-muted-foreground/60"
+                    : pr.ciStatus === "failure"
+                      ? "text-destructive"
+                      : "text-success-foreground/80",
               )}
             >
-              {task.title}
-            </span>
-            {task.pinned && (
-              <span
-                className="shrink-0 text-brand/75"
-                title="已置顶"
-                data-testid={`task-pinned-icon-${task.id}`}
-              >
-                <Pin aria-hidden="true" className="size-3 rotate-45" />
-              </span>
-            )}
-            {overlapCount > 0 && (
-              <span
-                className="shrink-0 text-warning"
-                title={overlapTooltip}
-                data-testid={`sidebar-overlap-${task.id}`}
-              >
-                <GitCompareArrows aria-hidden="true" className="size-3" />
-              </span>
-            )}
-            <span className="inline-flex shrink-0 items-center gap-1 text-[11px] leading-[18px] tabular-nums text-[var(--text-tertiary)] group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible">
-              {pr && (
-                <span
-                  data-testid={`sidebar-task-pr-${task.id}`}
-                  data-pr-state={pr.state}
-                  data-pr-ci={pr.ciStatus ?? ""}
-                  title={`PR #${pr.number} · ${prStateText}`}
-                  className={cn(
-                    "inline-flex items-center justify-center",
-                    pr.state === "merged"
-                      ? "text-brand/80"
-                      : pr.state === "closed"
-                        ? "text-muted-foreground/60"
-                        : pr.ciStatus === "failure"
-                          ? "text-destructive"
-                          : "text-success-foreground/80",
-                  )}
-                >
-                  {pr.state === "merged" ? (
-                    <GitMerge aria-hidden="true" className="size-3" />
-                  ) : (
-                    <GitPullRequest aria-hidden="true" className="size-3" />
-                  )}
-                </span>
+              {pr.state === "merged" ? (
+                <GitMerge aria-hidden="true" className="size-3" />
+              ) : (
+                <GitPullRequest aria-hidden="true" className="size-3" />
               )}
-              {isUnread && (
-                <span aria-label="未读" className="size-1.5 shrink-0 rounded-full bg-brand" />
-              )}
-              <span>{formatRelativeTime(task.updatedAt)}</span>
             </span>
-          </span>
-
-          {/* Line 2: Strict single-line priority subtitle */}
-          <span
-            data-testid={`task-row-subtitle-${task.id}`}
-            data-subtitle-priority={subtitle.priority}
-            className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap text-[11.5px] leading-4 text-[var(--text-tertiary)]"
-          >
-            {subtitle.label && (
-              <span
-                className={cn(
-                  "truncate",
-                  subtitlePriorityClass(subtitle.priority),
-                  subtitle.isMono && "font-mono text-[11px]",
-                )}
-              >
-                {subtitle.label}
-              </span>
-            )}
-            {hasDiffStats && (
-              <>
-                <span aria-hidden="true" className="shrink-0 opacity-60">
-                  ·
-                </span>
-                <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
-                  {(subtitle.diffAdditions ?? 0) > 0 && (
-                    <span className="text-[var(--status-success-text)]">+{subtitle.diffAdditions}</span>
-                  )}
-                  {(subtitle.diffDeletions ?? 0) > 0 && (
-                    <span className="text-[var(--status-danger-text)]">
-                      {DIFF_MINUS_SIGN}
-                      {subtitle.diffDeletions}
-                    </span>
-                  )}
-                </span>
-              </>
-            )}
-            {subtitle.branchBadge && (
-              <>
-                {(subtitle.label || hasDiffStats) && (
-                  <span aria-hidden="true" className="shrink-0 opacity-60">
-                    ·
-                  </span>
-                )}
-                <span
-                  data-testid={`sidebar-task-branch-${task.id}`}
-                  title={branchTitlePart.replace(/^ · /, "")}
-                  className="max-w-[96px] shrink-0 truncate font-mono text-[10.5px] text-muted-foreground"
-                >
-                  {subtitle.branchBadge}
-                </span>
-              </>
-            )}
-          </span>
+          )}
+          <span>{formatRelativeTime(task.updatedAt)}</span>
         </span>
       </button>
 
-      {/* Sibling overflow menu button — NEVER nested inside <button>; touch-visible on coarse pointers */}
+      {/* Sibling overflow menu button — vertically centered, swapped in-place, never nested inside <button> */}
       <div
-        className="touch-visible pointer-events-none absolute top-1.5 right-1.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[data-popup-open]]:pointer-events-auto has-[[data-popup-open]]:opacity-100"
+        className="touch-visible pointer-events-none absolute top-1/2 right-1 -translate-y-1/2 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[data-popup-open]]:pointer-events-auto has-[[data-popup-open]]:opacity-100"
         onClick={(e) => e.stopPropagation()}
       >
         <Menu>
@@ -462,7 +393,7 @@ export const TaskRow = memo(function TaskRow({
                 variant="ghost"
                 aria-label="任务操作"
                 data-testid={`task-menu-btn-${task.id}`}
-                className="size-5 rounded-md bg-[var(--surface-navigator)]/90 text-muted-foreground hover:bg-accent hover:text-foreground"
+                className="size-6 rounded-md bg-[var(--surface-navigator)]/90 text-muted-foreground group-hover:bg-transparent group-focus-within:bg-transparent hover:bg-accent hover:text-foreground"
               >
                 <MoreHorizontal aria-hidden="true" className="size-3.5" />
               </Button>

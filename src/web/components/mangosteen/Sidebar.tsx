@@ -207,7 +207,7 @@ function TaskRowsList({
   return (
     <div
       className={cn(
-        "flex flex-col gap-0.5",
+        "space-y-0.5",
         isGeneral ? "px-2" : nested ? "ml-3 mr-2 border-l border-border/60 pl-1.5" : "px-2",
       )}
     >
@@ -338,21 +338,24 @@ function SidebarInboxButton({
         }
       }}
       className={cn(
-        "flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+        "relative flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
         desktopInboxOpen
-          ? "bg-brand-soft text-brand"
-          : "text-foreground/80 hover:bg-accent hover:text-foreground",
+          ? "bg-accent text-foreground before:absolute before:inset-y-1.5 before:start-0 before:w-[2px] before:rounded-full before:bg-brand"
+          : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
       )}
     >
       <span className="flex min-w-0 items-center gap-2">
-        <Inbox aria-hidden="true" className="size-3.5 shrink-0" />
+        <Inbox
+          aria-hidden="true"
+          className={cn("size-3.5 shrink-0", desktopInboxOpen ? "text-brand" : "text-muted-foreground")}
+        />
         <span className="truncate">收件箱</span>
       </span>
       {inboxSummary.totalCount > 0 && (
         <span
           data-testid="sidebar-inbox-count"
           className={cn(
-            "inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums",
+            "inline-flex h-[18px] min-w-[18px] items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums",
             inboxSummary.attentionCount > 0
               ? "bg-brand-soft text-brand"
               : "bg-[var(--success-soft)] text-success-foreground",
@@ -436,7 +439,7 @@ function SidebarGeneralSection({
       onOpenChange={(open) => setSidebarSectionCollapsed(GENERAL_WORKSPACE_ID, !open)}
       data-testid="sidebar-general-section"
       data-closed-visible={filter === "closed" ? "true" : undefined}
-      className="mb-2 border-b border-border pb-2"
+      className="mb-1.5 border-b border-border/60 pb-1.5"
     >
       <div className="group flex items-center justify-between gap-1 px-4 py-1">
         <CollapsibleTrigger
@@ -661,7 +664,7 @@ function SidebarProjectItem({
   };
 
   const projectHeaderButtonClass = cn(
-    "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-1 py-1 text-left text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+    "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0 py-1 text-left text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
     !proj.nodeOnline
       ? "text-muted-foreground/60"
       : isActiveProject
@@ -731,7 +734,7 @@ function SidebarProjectItem({
       open={!isCollapsed}
       onOpenChange={(open) => setSidebarSectionCollapsed(collapseStorageKey, !open)}
       data-closed-visible={filter === "closed" ? "true" : undefined}
-      className="mb-0.5"
+      className="mb-1"
     >
       <div
         className={cn(
@@ -860,7 +863,7 @@ function SidebarProjectItem({
                 </div>
               )}
               {items.length > 0 && (
-                <div className="mt-0.5 mb-1">
+                <div className="mt-0.5 mb-0.5">
                   <TaskRowsList
                     items={items}
                     projectId={proj.id}
@@ -935,7 +938,7 @@ function SidebarNodeGroup({
       onOpenChange={(open) => setSidebarSectionCollapsed(storageKey, !open)}
       data-testid={`sidebar-node-group-${node.id}`}
       data-closed-visible={filter === "closed" ? "true" : undefined}
-      className="mb-2"
+      className="mb-1.5"
     >
       <div className="group flex items-center justify-between gap-1 px-4 py-1">
         <CollapsibleTrigger
@@ -1339,11 +1342,10 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
           </Button>
         </div>
 
-        {/* Primary Navigation — One Content Edge (8px outer inset + 8px inner padding = 16px gutter) */}
-        <div className="flex flex-col gap-1 px-2 pb-2.5 pt-0.5">
-          <Button
-            size="sm"
-            variant={isNewTaskCanvasActive ? "secondary" : "outline"}
+        {/* Primary Navigation — Flush on --surface-navigator, aligned on 16px One Content Edge */}
+        <div className="flex flex-col gap-0.5 px-2 pb-2 pt-0.5">
+          <button
+            type="button"
             disabled={quickNewTaskDisabled}
             title={quickNewTaskTooltip}
             aria-label={
@@ -1356,13 +1358,18 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
             data-testid="sidebar-new-task-btn"
             onClick={handleQuickNewTask}
             className={cn(
-              "h-8 w-full justify-start gap-2 rounded-lg border-border/80 bg-[var(--surface-paper)]/85 px-2 text-sm font-medium shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:bg-[var(--surface-paper)]",
-              isNewTaskCanvasActive && "border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft",
+              "flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-[13px] font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50",
+              isNewTaskCanvasActive
+                ? "bg-accent text-foreground"
+                : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
             )}
           >
-            <SquarePen aria-hidden="true" className="size-3.5 shrink-0" />
-            <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
-          </Button>
+            <SquarePen
+              aria-hidden="true"
+              className={cn("size-3.5 shrink-0", isNewTaskCanvasActive ? "text-brand" : "text-muted-foreground")}
+            />
+            <span className="truncate">{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
+          </button>
 
           <SidebarInboxButton hub={hub} isDrawerOverlay={isDrawerOverlay} />
 

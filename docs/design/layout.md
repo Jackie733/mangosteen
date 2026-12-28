@@ -15,7 +15,7 @@
 ## 桌面端（`expanded >= 1200px`）
 
 - **Canvas + Joined Paper Card**：外层窗口画布与左栏使用 `--surface-navigator`（无多余卡片边框与阴影）；右侧主工作台（`.mangosteen-workspace-desktop`）在 `>= 768px` 以 `12px` 圆角、`--surface-paper` 与 `--elev-2` 构成一整张连续纸卡（Tauri 无边框模式 `data-tauri="true"` 顶部齐平并保留交通灯与窗口按钮拖动区）。
-- **可缩放左栏（`220–420px`）**：支持拖拽 `.left-panel-resizer` 持久化 `uiStore.sidebarWidth`；包含统一收件箱（`⌘⇧I`，合并待处理分诊与卡片内联审批，同时保留 `⌘⇧J` 键盘快审浮层）、全局搜索（`⌘K`）、通用工作区与多节点项目树。
+- **可缩放左栏（`220–420px`）**：支持拖拽 `.left-panel-resizer` 持久化 `uiStore.sidebarWidth`；顶部「新建任务 / 收件箱」直接平铺于 `--surface-navigator`（无多余卡片边框）并与项目头、任务行共享 `16px` One Content Edge；列表采用 `32px` 严格单行高密度 [TaskRow](../../src/web/components/mangosteen/navigation/TaskRow.tsx)（零第二行副标题，完整状态/Diff/分支信息收拢进原生 `title` 提示）；包含统一收件箱（`⌘⇧I`，合并待处理分诊与卡片内联审批，同时保留 `⌘⇧J` 键盘快审浮层）、全局搜索（`⌘K`）、通用工作区与多节点项目树。
 - **`48px` Quiet Header + MAX-1 条件栏**：中栏顶部固定 `48px` [TaskHeader](../../src/web/components/mangosteen/stage/TaskHeader.tsx)，通过 [TaskControlPopover](../../src/web/components/mangosteen/stage/TaskControlPopover.tsx) 收纳 Checks/Review/Delivery/Worktree 元信息；顶栏下方最多只出现 **1 条**互斥条件恢复条（429 冷却、配额耗尽、Hub 离线或本地合并后 `git push` 失败外显重试）。
 - **`68cqw` Inspector + 全屏审查 + Diff+Terminal 双视图**：右侧检查器宽度上限放宽至 `max(360px, min(68cqw, calc(100cqw - 420px)))`，可一键进入 [FullscreenArtifactOverlay](../../src/web/components/mangosteen/inspector/FullscreenArtifactOverlay.tsx)（`z-[var(--z-fullscreen)]`，含 `14px` 顶缘渐隐遮罩 `.inspector-fullscreen-fade`），并支持 Diff 与底部停靠 PTY 终端通过 `.dual-terminal-resizer` 上下双视图并行调试。
 - **全幅画布设置与审计子页签**：全局/项目设置扩展为全幅画布布局（保留脏状态离开拦截与焦点恢复）；Inspector 中 `Context + Runs` 收敛为「审计」子分段（[AuditSubTabs](../../src/web/components/mangosteen/inspector/AuditSubTabs.tsx)）。

@@ -697,7 +697,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     }
   }, 30_000);
 
-  runTest("shows priority subtitle diff stats for ready tasks, PR icon with stable hover height, and dismisses non-run attention banner", async () => {
+  runTest("renders compact single-line task rows with tooltip diff stats, PR icon with stable hover height, and dismisses non-run attention banner", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     const clean = await createTask(repoRoot, { title: "Clean task" });
@@ -802,22 +802,39 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
             const prEl = el.querySelector<HTMLElement>(`[data-testid="sidebar-task-pr-${tid}"]`);
             const prVisible = Boolean(prEl && window.getComputedStyle(prEl).visibility !== "hidden");
             return {
-              height: el.getBoundingClientRect().height,
-              showsDiff: /\+\d+/.test(el.innerText),
+              height: Math.round(el.getBoundingClientRect().height),
+              showsInlineDiff: /\+\d+/.test(el.innerText),
+              tooltip: el.getAttribute("title") ?? "",
               prVisible,
             };
           }, task.id);
         const idle = await readRow();
-        expect(idle.showsDiff).toBe(task === changed);
+        expect(idle.height).toBeLessThanOrEqual(34);
+        expect(idle.showsInlineDiff).toBe(false);
         expect(idle.prVisible).toBe(task === prTask);
+        if (task === changed) {
+          expect(idle.tooltip).toContain("待交付");
+          expect(idle.tooltip).toContain("+1");
+        }
 
         await row.hover();
         await page.waitForFunction((sel: string) => document.querySelector(sel)?.matches(":hover"), {}, selector);
-        expect(await readRow()).toEqual({ height: idle.height, showsDiff: task === changed, prVisible: false });
+        expect(await readRow()).toEqual({
+          height: idle.height,
+          showsInlineDiff: false,
+          tooltip: idle.tooltip,
+          prVisible: false,
+        });
         await page.mouse.move(0, 0);
         await page.waitForFunction((sel: string) => !document.querySelector(sel)?.matches(":hover"), {}, selector);
         expect(await readRow()).toEqual(idle);
       }
+
+      const changedTone = await page.$eval(
+        `[data-testid="task-status-indicator-${changed.id}"]`,
+        (el: Element) => el.getAttribute("data-status-tone"),
+      );
+      expect(changedTone).toBe("ready");
 
       // Pre-delivery failed checks on prTask must not light a red dot in the sidebar
       const prTone = await page.$eval(
