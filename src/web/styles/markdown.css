@@ -236,6 +236,11 @@
     0%, 100% { opacity: 0.25; }
     50% { opacity: 0.85; }
   }
+  @media (prefers-reduced-motion: reduce) {
+    .mgs-stream-cursor {
+      animation: none;
+    }
+  }
 
   .console-msg-table-wrap {
     min-width: 0;

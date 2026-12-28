@@ -266,6 +266,27 @@ describe("Modular CSS token contract & Tailwind v4 build verification", () => {
     expect(optimized).toContain(".touch-visible");
     expect(optimized).toContain(".task-diff");
     expect(optimized).toContain(".console-msg-rich");
+
+    // Reduced-motion overrides must follow their base rules in the compiled cascade.
+    const panelBaseIdx = built.indexOf("--mangosteen-panel-duration: 220ms");
+    const panelReducedIdx = built.indexOf("--mangosteen-panel-duration: 0ms");
+    expect(panelBaseIdx).toBeGreaterThan(-1);
+    expect(panelReducedIdx).toBeGreaterThan(panelBaseIdx);
+
+    const railBaseIdx = built.indexOf(".turn-rail-preview {");
+    const railReducedIdx = built.lastIndexOf(".turn-rail-preview {");
+    expect(railBaseIdx).toBeGreaterThan(-1);
+    expect(railReducedIdx).toBeGreaterThan(railBaseIdx);
+
+    const jumpBaseIdx = built.indexOf(".turn-jump-target {");
+    const jumpReducedIdx = built.lastIndexOf(".turn-jump-target {");
+    expect(jumpBaseIdx).toBeGreaterThan(-1);
+    expect(jumpReducedIdx).toBeGreaterThan(jumpBaseIdx);
+
+    const cursorBaseIdx = built.indexOf(".mgs-stream-cursor {");
+    const cursorReducedIdx = built.lastIndexOf(".mgs-stream-cursor {");
+    expect(cursorBaseIdx).toBeGreaterThan(-1);
+    expect(cursorReducedIdx).toBeGreaterThan(cursorBaseIdx);
   });
 });
 

@@ -286,6 +286,18 @@
   .turn-jump-target {
     animation: turn-jump-highlight 1100ms ease-out both;
   }
+
+  @media (prefers-reduced-motion: reduce) {
+    .mangosteen-panel {
+      --mangosteen-panel-duration: 0ms;
+    }
+    .turn-jump-target {
+      animation: none;
+    }
+    .turn-rail-preview {
+      transition: none;
+    }
+  }
 }
 
 /* Unified MobileShell layout: locks outer document scroll so inner scrollers never fight visualViewport rubber-band. */
