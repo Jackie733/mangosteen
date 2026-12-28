@@ -70,7 +70,7 @@ export function hasOpenFloatingPopup(): boolean {
   if (typeof document === "undefined") return false;
   return Boolean(
     document.querySelector(
-      '[data-popup-open], [role="menu"], [role="listbox"], [data-slot="popover-popup"]',
+      '[data-popup-open], [role="menu"], [role="listbox"], [data-slot="popover-popup"], [data-testid="plan-quote-add-btn"]',
     ),
   );
 }
