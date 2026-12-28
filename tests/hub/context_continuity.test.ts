@@ -17,18 +17,31 @@ import {
 import type { AgentRunRecord, HarnessId, TaskMessage } from "../../src/core/types.ts";
 import {
   buildDeterministicCompaction,
+  buildLivingHandoffMarkdown,
   computePlanHash,
   extractPlanOutline,
+  LIVING_HANDOFF_CAP_BYTES,
+  LIVING_HANDOFF_MAX_BYTES,
   maxMinFairAllocations,
   PLAN_INLINE_MAX_CHARS,
   PLAN_INLINE_MAX_LINES,
   shouldInlinePlan,
 } from "../../src/hub/context_brief.ts";
+import { MAX_HANDOFF_BYTES } from "../../src/core/types.ts";
+import { readBoundedText } from "../../src/core/fs.ts";
+import { validateMarkdownContent } from "../../src/core/validate.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { DriverAttachOptions, HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { upsertProjectMcpServer, deleteProjectMcpServer } from "../../src/hub/mcp_config.ts";
-import { buildDeliverySummaryPromptWithMetrics, buildTurnPrompt, buildTurnPromptWithMetrics, promptBudgetBytes } from "../../src/hub/prompt.ts";
+import {
+  buildDeliverySummaryPromptWithMetrics,
+  buildReviewPromptWithMetrics,
+  buildTurnPrompt,
+  buildTurnPromptWithMetrics,
+  promptBudgetBytes,
+  WORKTREE_DIFF_INLINE_MAX_BYTES,
+} from "../../src/hub/prompt.ts";
 import { clearModelCooldown, recordModelRunOutcome } from "../../src/hub/telemetry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { computeLatestContextUsage } from "../../src/web/lib/runUsage.ts";
@@ -773,7 +786,12 @@ describe("M3 execution boundaries and requirements", () => {
     expect(built.prompt).toContain("已截断");
     expect(built.prompt).toContain("PostgreSQL");
     expect(built.prompt.endsWith(request.userText)).toBe(true);
-    expect(() => buildTurnPromptWithMetrics({ ...request, userText: "过长".repeat(3000) })).toThrow("预算");
+    // Never hard-reject the user's current turn even when userText alone exceeds a tiny window budget.
+    const longUserText = "过长".repeat(3000);
+    const oversizedBuilt = buildTurnPromptWithMetrics({ ...request, userText: longUserText });
+    expect(oversizedBuilt.prompt.endsWith(longUserText)).toBe(true);
+    expect(oversizedBuilt.truncatedSections).toContain("plan");
+    expect(oversizedBuilt.truncatedSections).toContain("prior_context");
   });
 
   test("a recreated attachment mount and unverified Auto → Plan switch invalidate resume", async () => {
@@ -988,5 +1006,266 @@ describe("M3 execution boundaries and requirements", () => {
       supervisor.launchRun = origLaunch;
       await coolExec.shutdownAll();
     }
+  });
+});
+
+describe("Stage 3.1 context simplification, diff pointerization & 4-section living handoff", () => {
+  test("fitContext never rejects current turn + @mentions/attachments under huge history/diff overflow or tiny budget", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Never reject turn" });
+    for (let i = 0; i < 10; i++) {
+      await appendTaskMessage(root, task.id, { role: "user", text: `History user ${i} ` + "h".repeat(1500) });
+      await appendTaskMessage(root, task.id, { role: "assistant", text: `History assistant ${i} ` + "a".repeat(3000) });
+    }
+    await saveTaskPlan(root, task.id, "# Huge Draft Plan\n" + "draft-line\n".repeat(1000));
+    const state = getTask(root, task.id).state;
+
+    // 1. Massive history + plan + tight budget -> drops background, preserves user turn + @mentions + attachments + core directives.
+    const userText = "请修复认证中间件边界条件并保留所有测试";
+    const built = buildTurnPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      userText,
+      mode: "auto",
+      handoffMode: "fresh_handoff",
+      mentions: [{ path: "src/auth/middleware.ts", startLine: 12, endLine: 48 }],
+      attachments: [
+        {
+          id: "att-keep",
+          name: "requirements.md",
+          mimeType: "text/markdown",
+          size: 512,
+          sha256: "b".repeat(64),
+          addedAt: Date.now(),
+        },
+      ],
+      budgetBytes: 2_400,
+    });
+    expect(built.prompt).toContain(userText);
+    expect(built.prompt).toContain("src/auth/middleware.ts:12-48");
+    expect(built.prompt).toContain("requirements.md");
+    expect(built.sections.find((s) => s.key === "user_message")?.truncated).toBe(false);
+    expect(built.sections.find((s) => s.key === "mentions")?.truncated).toBe(false);
+    expect(built.sections.find((s) => s.key === "attachments")?.truncated).toBe(false);
+    expect(built.sections.find((s) => s.key === "role_prefix")?.finalBytes).toBeGreaterThan(0);
+    expect(built.truncatedSections).toContain("plan");
+
+    // 2. Single-turn userText alone exceeds budgetBytes -> still never throws, keeps full userText + mentions + compact core directives.
+    const massiveTurn = "关键需求内容：".repeat(600);
+    const extreme = buildTurnPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      userText: massiveTurn,
+      mode: "plan",
+      handoffMode: "fresh_handoff",
+      mentions: [{ path: "src/core/engine.ts" }],
+      budgetBytes: 1_500,
+    });
+    expect(extreme.prompt.endsWith(massiveTurn)).toBe(true);
+    expect(extreme.prompt).toContain("src/core/engine.ts");
+    expect(extreme.sections.find((s) => s.key === "user_message")?.truncated).toBe(false);
+    expect(extreme.sections.find((s) => s.key === "mentions")?.truncated).toBe(false);
+    expect(extreme.sections.find((s) => s.key === "mode_directive")?.finalBytes).toBeGreaterThan(0);
+    expect(extreme.sections.find((s) => s.key === "task_workspace")?.finalBytes).toBeGreaterThan(0);
+    expect(extreme.truncatedSections).toContain("plan");
+  });
+
+  test("worktree_diff > 8 KiB pointerizes with file stats, hunk headers, and git diff hint in review & delivery prompts", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Large diff pointer test" });
+    const state = getTask(root, task.id).state;
+
+    const smallDiff = [
+      "diff --git a/src/small.ts b/src/small.ts",
+      "@@ -1,2 +1,3 @@ export function ok()",
+      "+export const small = true;",
+    ].join("\n");
+    const smallReview = buildReviewPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      diffText: smallDiff,
+      changedFiles: ["src/small.ts"],
+      baselineHead: "base1234",
+      codeTreeHash: "hash-s",
+    });
+    expect(smallReview.sections.find((s) => s.key === "worktree_diff")?.truncated).toBe(false);
+    expect(smallReview.prompt).toContain("export const small = true;");
+
+    const smallDelivery = buildDeliverySummaryPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      diffText: smallDiff,
+      changedFiles: ["src/small.ts"],
+      baselineHead: "base1234",
+      codeTreeHash: "hash-s",
+    });
+    expect(smallDelivery.sections.find((s) => s.key === "worktree_diff")?.truncated).toBe(false);
+    expect(smallDelivery.prompt).toContain("export const small = true;");
+
+    const bigDiff = [
+      "diff --git a/src/alpha.ts b/src/alpha.ts",
+      "--- a/src/alpha.ts",
+      "+++ b/src/alpha.ts",
+      "@@ -10,4 +10,160 @@ export function processAlpha()",
+      "-const oldAlpha = 1;",
+      ...Array.from({ length: 160 }, (_, i) => `+export const alpha_${i} = "${"a".repeat(45)}";`),
+      "diff --git a/src/beta.ts b/src/beta.ts",
+      "--- a/src/beta.ts",
+      "+++ b/src/beta.ts",
+      "@@ -1,3 +1,80 @@ export function processBeta()",
+      "-const oldBeta = 1;",
+      ...Array.from({ length: 80 }, (_, i) => `+export const beta_${i} = "${"b".repeat(45)}";`),
+    ].join("\n");
+    expect(Buffer.byteLength(bigDiff, "utf8")).toBeGreaterThan(WORKTREE_DIFF_INLINE_MAX_BYTES);
+
+    const reviewBuilt = buildReviewPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      diffText: bigDiff,
+      changedFiles: ["src/alpha.ts", "src/beta.ts"],
+      diffStats: { filesChanged: 2, additions: 240, deletions: 2 },
+      baselineHead: "deadbeef",
+      codeTreeHash: "hash-b",
+    });
+    const reviewDiffSec = reviewBuilt.sections.find((s) => s.key === "worktree_diff")!;
+    expect(reviewDiffSec.truncated).toBe(true);
+    expect(reviewDiffSec.finalBytes).toBeLessThanOrEqual(WORKTREE_DIFF_INLINE_MAX_BYTES);
+    expect(reviewBuilt.prompt).toContain(">8KB");
+    expect(reviewBuilt.prompt).toContain("`src/alpha.ts` (+160/-1)");
+    expect(reviewBuilt.prompt).toContain("@@ -10,4 +10,160 @@ export function processAlpha()");
+    expect(reviewBuilt.prompt).toContain("git diff deadbeef -- <path>");
+
+    const deliveryBuilt = buildDeliverySummaryPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      diffText: bigDiff,
+      changedFiles: ["src/alpha.ts", "src/beta.ts"],
+      diffStats: { filesChanged: 2, additions: 240, deletions: 2 },
+      baselineHead: null,
+      codeTreeHash: "hash-b",
+    });
+    const deliveryDiffSec = deliveryBuilt.sections.find((s) => s.key === "worktree_diff")!;
+    expect(deliveryDiffSec.truncated).toBe(true);
+    expect(deliveryDiffSec.finalBytes).toBeLessThanOrEqual(WORKTREE_DIFF_INLINE_MAX_BYTES);
+    expect(deliveryBuilt.prompt).toContain(">8KB");
+    expect(deliveryBuilt.prompt).toContain("`src/alpha.ts` (+160/-1)");
+    expect(deliveryBuilt.prompt).toContain("@@ -1,3 +1,80 @@ export function processBeta()");
+    expect(deliveryBuilt.prompt).toContain("git diff -- <path>");
+  });
+
+  test("buildLivingHandoffMarkdown produces 4 crisp sections <= 16KB and legacy oversized handoff.md remains readable", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "4-section living handoff" });
+    await saveTaskPlan(root, task.id, "# Auth Overhaul Plan\n\n## Phase 1\nMigrate tokens.\n## Phase 2\nRotate keys.\n");
+    await appendTaskMessage(root, task.id, { role: "user", text: "Build OAuth2 PKCE login flow" });
+    await appendTaskMessage(root, task.id, { role: "user", text: "Constraint: do not break legacy session cookies" });
+    await appendTaskMessage(root, task.id, { role: "assistant", text: "Implemented PKCE verifier and callback route." });
+    await clearTaskProviderSessions(root, task.id, "### Focus\nFinish token refresh retry logic\n\n### Goal Anchor\nPKCE");
+
+    const baseState = getTask(root, task.id).state;
+    const richState = {
+      ...baseState,
+      latestChecks: {
+        id: "chk-fail",
+        ranAt: Date.now(),
+        codeTreeHash: "tree-1",
+        allPassed: false,
+        results: [
+          {
+            id: "chk-fail-unit",
+            checkId: "unit",
+            name: "Unit Tests",
+            command: "bun test",
+            passed: false,
+            outcome: "failed" as const,
+            exitCode: 1,
+            timedOut: false,
+            durationMs: 320,
+            outputPreview: "1 fail",
+            logPath: "checks/chk-fail-unit.log",
+            ranAt: Date.now(),
+          },
+        ],
+      },
+      latestReview: {
+        id: "rev-open",
+        reviewerHarness: "agy",
+        reviewerModel: "gemini-4-hydrogen",
+        verdict: "concern" as const,
+        summary: "Missing state param check",
+        markdown: "Missing state param check",
+        findings: [
+          { id: "F-1", severity: "high" as const, title: "Validate OAuth state parameter", files: ["src/auth.ts"] },
+          { id: "F-2", severity: "low" as const, title: "Waived naming nit", disposition: "waived" as const },
+        ],
+        reviewedCodeTreeHash: "tree-1",
+        reviewedAt: Date.now(),
+      },
+    };
+
+    const md = buildLivingHandoffMarkdown({
+      projectRoot: root,
+      task: richState,
+      workspace: {
+        branch: "task/oauth",
+        baseBranch: "main",
+        diffStats: { filesChanged: 3, additions: 120, deletions: 18 },
+        changedFiles: ["src/auth.ts", "src/callback.ts", "tests/auth.test.ts"],
+        codeTreeHash: "tree-1",
+      },
+      recentCommitSubjects: ["feat(auth): add PKCE verifier", "test(auth): add callback specs"],
+      recentCommands: [{ command: "bun test tests/auth.test.ts", exitCode: 1, failed: true, errorTail: "Expected 200" }],
+    });
+
+    // Exact 4 top-level numbered sections in order.
+    const h2s = md.split("\n").filter((l) => l.startsWith("## "));
+    expect(h2s).toEqual([
+      "## 1. 目标与关键决策",
+      "## 2. 工作区状态",
+      "## 3. 近期进展",
+      "## 4. 待处理事项与下一步",
+    ]);
+    expect(Buffer.byteLength(md, "utf8")).toBeLessThanOrEqual(LIVING_HANDOFF_CAP_BYTES);
+    expect(md).toContain("Build OAuth2 PKCE login flow");
+    expect(md).toContain("do not break legacy session cookies");
+    expect(md).toContain("Auth Overhaul Plan");
+    expect(md).toContain("task/oauth");
+    expect(md).toContain("feat(auth): add PKCE verifier");
+    expect(md).toContain("[FAIL exit=1] `bun test tests/auth.test.ts` — Expected 200");
+    expect(md).toContain("chk-fail-unit.log");
+    expect(md).toContain("Validate OAuth state parameter");
+    expect(md).not.toContain("Waived naming nit");
+    expect(md).toContain("Finish token refresh retry logic");
+
+    // Hard 16KB cap holds even when task contains huge multi-turn payloads.
+    const massiveMessages = Array.from({ length: 30 }, (_, i) => ({
+      id: `m-huge-${i}`,
+      role: (i % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      at: Date.now() + i,
+      text: `Turn ${i}: ` + "数据块内容".repeat(400),
+    }));
+    const cappedMd = buildLivingHandoffMarkdown({
+      projectRoot: root,
+      task: { ...richState, messages: massiveMessages, compactedUpToMessageId: null },
+    });
+    expect(Buffer.byteLength(cappedMd, "utf8")).toBeLessThanOrEqual(LIVING_HANDOFF_CAP_BYTES);
+
+    // Backward compatibility: legacy 64KB handoff.md files on disk remain valid and readable.
+    expect(LIVING_HANDOFF_MAX_BYTES).toBe(48 * 1024);
+    expect(MAX_HANDOFF_BYTES).toBe(128 * 1024);
+    const legacyContent = `# Task Handoff Archive: Legacy\n\n${"L".repeat(64 * 1024)}\n`;
+    const handoffFile = taskHandoffPath(root, task.id);
+    fs.writeFileSync(handoffFile, legacyContent, "utf8");
+    expect(validateMarkdownContent(legacyContent, "handoff", true)).toBe(legacyContent);
+    expect(readBoundedText(handoffFile, MAX_HANDOFF_BYTES)).toBe(legacyContent);
   });
 });

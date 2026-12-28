@@ -26,7 +26,9 @@ export const PLAN_INLINE_MAX_CHARS = 4_000;
 export const PLAN_OUTLINE_MAX_CHARS = 600;
 
 export { LIVING_HANDOFF_MAX_BYTES };
-export const LIVING_HANDOFF_DIGEST_BUDGET_CHARS = 24_000;
+export const LIVING_HANDOFF_TARGET_BYTES = 12 * 1024;
+export const LIVING_HANDOFF_CAP_BYTES = 16 * 1024;
+export const LIVING_HANDOFF_DIGEST_BUDGET_CHARS = 7_500;
 export const HOT_BRIEF_RECENT_MESSAGES = 4;
 export const HOT_BRIEF_RECENT_BUDGET_CHARS = 16_000;
 export const COMPACT_SUMMARY_BUDGET_CHARS = 4_000;
@@ -971,9 +973,19 @@ export function formatWorkspaceStatusSection(
   return `### Workspace & Verification Status\n${lines.join("\n")}`;
 }
 
+function extractCompactionFocus(compactedSummary: string | null | undefined): string | null {
+  if (!compactedSummary?.trim()) return null;
+  const match = /(?:^|\n)### Focus\s*\n([\s\S]*?)(?=\n\n### |\n\n_Compacted |$)/.exec(compactedSummary);
+  const focus = match?.[1]?.trim();
+  return focus ? focus.slice(0, 600) : null;
+}
+
 /**
- * Deterministically builds the living `.mangosteen/tasks/<id>/handoff.md` archive (<= 48KB),
+ * Deterministically builds the living `.mangosteen/tasks/<id>/handoff.md` archive
+ * in 4 concise, human-readable sections (target <= 12KB, hard cap <= 16KB),
  * readable on demand by any newly launched agent session.
+ * Note: `LIVING_HANDOFF_MAX_BYTES` (48KB) and `MAX_HANDOFF_BYTES` (128KB) remain unchanged
+ * so legacy oversized `handoff.md` files on disk continue loading without validation errors.
  */
 export function buildLivingHandoffMarkdown(input: {
   projectRoot: string;
@@ -985,47 +997,72 @@ export function buildLivingHandoffMarkdown(input: {
   const { projectRoot, task } = input;
   const planFile = taskPlanPath(projectRoot, task.id);
   const planContent = readTaskPlanMarkdown(projectRoot, task.id);
-  const sections: string[] = [
-    `# Task Handoff Archive: ${task.title} (\`${task.id}\`)`,
-  ];
-
-  const nonCompactMessages = task.messages.filter((m) => !m.delegation && !m.consultation && m.slashCommand !== "compact");
-  const requirements = recentRequirements(nonCompactMessages, task.compactedUpToMessageId);
-  if (requirements) sections.push(requirements);
+  const nonCompactMessages = task.messages.filter(
+    (m) => !m.delegation && !m.consultation && m.slashCommand !== "compact",
+  );
   const original = nonCompactMessages.find(isOriginalUserRequest);
+
+  // 1. 目标与关键决策 (original request + latest user clarifications/constraints + plan.md outline/pointer)
+  const goalParts: string[] = [];
   if (original) {
-    sections.push(`## Original Request\n${clipHeadTailUtf8(original.text.trim(), 4_000, 2_000).text}`);
+    goalParts.push(`### 原始需求\n${clipHeadTailUtf8(original.text.trim(), 1_600, 600).text}`);
   }
-
+  const requirements = recentRequirements(nonCompactMessages, task.compactedUpToMessageId, 4, 900);
+  if (requirements) {
+    const reqBody = requirements.replace(/^### [^\n]+\n/, "").trim();
+    if (reqBody) {
+      goalParts.push(`### 近期澄清与约束\n${reqBody}`);
+    }
+  }
   if (planContent?.trim()) {
-    sections.push(`## Task Plan Pointer\n- File: \`${planFile}\`\n${extractPlanOutline(planContent, 800)}`);
+    goalParts.push(`### 技术方案指针\n- File: \`${planFile}\`\n${extractPlanOutline(planContent, 600)}`);
   }
+  const section1 = `## 1. 目标与关键决策\n${goalParts.length > 0 ? goalParts.join("\n\n") : "_暂无任务目标记录。_"}`;
 
-  if (task.compactedSummary?.trim()) {
-    sections.push(`## Compacted Milestones & Focus\n${task.compactedSummary.trim()}`);
-  }
-
+  // 2. 工作区状态 (branch, diff stats, modified files, recent commits, check/review summary)
+  const workspaceParts: string[] = [];
   const wsSection = formatWorkspaceStatusSection(projectRoot, task, input.workspace);
   if (wsSection) {
-    sections.push(wsSection.replace(/^### /, "## "));
+    const wsBody = wsSection.replace(/^### [^\n]+\n/, "").trim();
+    if (wsBody) workspaceParts.push(wsBody);
   }
-
-  if (input.recentCommands && input.recentCommands.length > 0) {
-    const cmdLines = input.recentCommands.slice(-6).map((c) => {
-      const badge = c.failed ? `FAIL exit=${c.exitCode ?? "?"}` : "OK";
-      const tail = c.failed && c.errorTail ? ` — ${c.errorTail}` : "";
-      return `- [${badge}] \`${c.command}\`${tail}`;
-    });
-    sections.push(`## Recent Command Outcomes\n${cmdLines.join("\n")}`);
-  }
-
   if (input.recentCommitSubjects && input.recentCommitSubjects.length > 0) {
-    sections.push(
-      `## Recent Commits\n${input.recentCommitSubjects
+    workspaceParts.push(
+      `### 近期提交\n${input.recentCommitSubjects
         .slice(0, 8)
         .map((s) => `- ${s}`)
         .join("\n")}`,
     );
+  }
+  const section2 = `## 2. 工作区状态\n${workspaceParts.length > 0 ? workspaceParts.join("\n\n") : "_当前无工作区变更记录。_"}`;
+
+  // 4. 待处理事项与下一步 (failing checks with log paths, open review findings, compaction focus)
+  // Computed before Section 3 so the dynamic digest budget respects the 12KB target accurately.
+  const openItems: string[] = [];
+  const checks = task.latestChecks;
+  if (checks && checks.results.length > 0) {
+    const failed = checks.results.filter((r) => !r.passed && !r.skipped);
+    if (failed.length > 0) {
+      const checksTreeStale = Boolean(
+        input.workspace?.codeTreeHash && checks.codeTreeHash !== input.workspace.codeTreeHash,
+      );
+      const checksBaseDrifted = Boolean(
+        input.workspace?.currentBaseBranchHead &&
+          checks.baseBranchHead &&
+          input.workspace.currentBaseBranchHead !== checks.baseBranchHead,
+      );
+      const staleTag = checksTreeStale
+        ? " (stale)"
+        : checksBaseDrifted
+          ? " (stale: base branch advanced)"
+          : "";
+      const checksDir = taskChecksDir(projectRoot, task.id);
+      for (const r of failed.slice(0, 6)) {
+        openItems.push(
+          `- 失败检查${staleTag}：\`${r.name}\`（日志：\`${path.join(checksDir, path.basename(r.logPath))}\`）`,
+        );
+      }
+    }
   }
 
   const review = task.latestReview;
@@ -1040,15 +1077,49 @@ export function buildLivingHandoffMarkdown(input: {
   );
   const activeReviewFindings = (review?.findings ?? []).filter((f) => f.disposition !== "waived");
   if (review && !reviewStale && activeReviewFindings.length > 0) {
-    const details = activeReviewFindings
-      .slice(0, 10)
-      .map(
-        (f) =>
-          `- **[${f.severity}] ${f.title}**${f.files?.length ? ` (${f.files.join(", ")})` : ""}${f.detail ? `: ${f.detail.slice(0, 300)}` : ""}`,
-      )
-      .join("\n");
-    sections.push(`## Latest Review Findings (${review.verdict})\n${details}`);
+    openItems.push(`- 审查待处理（${review.verdict}）：`);
+    for (const f of activeReviewFindings.slice(0, 10)) {
+      openItems.push(
+        `  - **[${f.severity}] ${f.title}**${f.files?.length ? ` (${f.files.join(", ")})` : ""}${f.detail ? `: ${f.detail.slice(0, 240)}` : ""}`,
+      );
+    }
   }
+
+  const compactionFocus = extractCompactionFocus(task.compactedSummary);
+  if (compactionFocus) {
+    openItems.push(`- 压缩聚焦重点：${compactionFocus}`);
+  }
+  if (task.attentionReason?.trim()) {
+    openItems.push(`- 当前待关注：${task.attentionReason.trim().slice(0, 240)}`);
+  }
+  const section4 = `## 4. 待处理事项与下一步\n${openItems.length > 0 ? openItems.join("\n") : "_当前无阻塞或待处理事项。_"}`;
+
+  // 3. 近期进展 (concise post-compaction digest, infra failures folded, notable command outcomes)
+  const progressParts: string[] = [];
+  if (task.compactedSummary?.trim()) {
+    progressParts.push(
+      `### 已压缩阶段摘要\n${clipHeadTailUtf8(task.compactedSummary.trim(), 1_400, 400).text}`,
+    );
+  }
+  if (input.recentCommands && input.recentCommands.length > 0) {
+    const cmdLines = input.recentCommands.slice(-6).map((c) => {
+      const badge = c.failed ? `FAIL exit=${c.exitCode ?? "?"}` : "OK";
+      const tail = c.failed && c.errorTail ? ` — ${c.errorTail}` : "";
+      return `- [${badge}] \`${c.command}\`${tail}`;
+    });
+    progressParts.push(`### 近期命令结果\n${cmdLines.join("\n")}`);
+  }
+
+  const header = `# Task Handoff Archive: ${task.title} (\`${task.id}\`)`;
+  const footer = `---\n_Updated: ${new Date().toISOString()} · Mode: ${task.mode} · Messages: ${task.messages.length}_`;
+  const fixedBytes = Buffer.byteLength(
+    [header, section1, section2, `## 3. 近期进展\n${progressParts.join("\n\n")}`, section4, footer].join("\n\n"),
+    "utf8",
+  );
+  const digestBudget = Math.max(
+    1_600,
+    Math.min(LIVING_HANDOFF_DIGEST_BUDGET_CHARS, LIVING_HANDOFF_TARGET_BYTES - fixedBytes),
+  );
 
   const postCompaction = sliceMessagesAfterCompaction(nonCompactMessages, task.compactedUpToMessageId);
   const rawDigestList = original ? postCompaction.filter((m) => m.id !== original.id) : postCompaction;
@@ -1057,19 +1128,28 @@ export function buildLivingHandoffMarkdown(input: {
     task.runs,
   );
   if (digestList.length > 0 || foldedInfraCount > 0) {
-    const digest = digestMessagesFairlyWithMetrics(digestList, LIVING_HANDOFF_DIGEST_BUDGET_CHARS, {
+    const digest = digestMessagesFairlyWithMetrics(digestList, digestBudget, {
       recencyPriority: true,
     });
     const note =
       foldedInfraCount > 0
         ? `\n\n_Note: ${foldedInfraCount} transient infra/rate-limit failure turn(s) omitted._`
         : "";
-    sections.push(`## Conversation Digest (Post-Compaction)\n${digest.text}${note}`);
+    progressParts.push(`### 近期对话摘要\n${digest.text}${note}`);
   }
+  const section3 = `## 3. 近期进展\n${progressParts.length > 0 ? progressParts.join("\n\n") : "_暂无近期进展记录。_"}`;
 
-  sections.push(`---\n_Updated: ${new Date().toISOString()} · Mode: ${task.mode} · Messages: ${task.messages.length}_`);
-
-  return clipHeadTailUtf8(sanitizeOutput(sections.join("\n\n"), Number.MAX_SAFE_INTEGER).text, LIVING_HANDOFF_MAX_BYTES - 512, 512).text;
+  const assembled = [header, section1, section2, section3, section4, footer].join("\n\n");
+  const sanitized = sanitizeOutput(assembled, Number.MAX_SAFE_INTEGER).text;
+  if (Buffer.byteLength(sanitized, "utf8") <= LIVING_HANDOFF_CAP_BYTES) {
+    return sanitized;
+  }
+  const clipped = clipHeadTailUtf8(sanitized, LIVING_HANDOFF_CAP_BYTES - 1_200, 1_000, {
+    alreadySanitized: true,
+  }).text;
+  return Buffer.byteLength(clipped, "utf8") <= LIVING_HANDOFF_CAP_BYTES
+    ? clipped
+    : sanitizeOutput(clipped, LIVING_HANDOFF_CAP_BYTES).text;
 }
 
 export interface BuiltPromptSectionEntry {

@@ -195,7 +195,7 @@ describe("delivery summary prompt", () => {
     expect(matching).toContain("Typecheck");
   });
 
-  test("clips an oversized diff with a truncation marker", () => {
+  test("pointerizes an oversized diff (>8KB) with file list, compact preview, and git diff hint", () => {
     const huge = "x".repeat(80_000);
     const prompt = buildDeliverySummaryPrompt({
       projectRoot: "/tmp",
@@ -206,7 +206,9 @@ describe("delivery summary prompt", () => {
       baselineHead: null,
       codeTreeHash: null,
     });
-    expect(prompt).toContain("已截断中间");
+    expect(prompt).toContain(">8KB");
+    expect(prompt).toContain("git diff -- <path>");
+    expect(prompt).toContain("Compact diff preview");
     expect(prompt.length).toBeLessThan(huge.length);
   });
 });
