@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
-import { MangosteenError } from "../core/errors.ts";
 import {
   findNextToolNameAfter,
   isBriefPreToolCommentary,
@@ -79,96 +78,144 @@ export function promptBudgetBytes(windowTokens?: number, request = ""): number {
   return Math.min(envelope, Math.floor((windowTokens - output) * 3));
 }
 
-const REQUIRED = new Set([
-  "role_prefix", "review_role", "oracle_role", "delivery_role", "mode_switch", "mode_directive", "task_workspace",
-  "user_message", "user_focus", "output_format", "delegated_results",
+export const WORKTREE_DIFF_INLINE_MAX_BYTES = 8 * 1024;
+const CORE_DIRECTIVE_FALLBACK_MAX_BYTES = 512;
+
+/** Never dropped, truncated, or rejected regardless of background/history size. */
+const SACROSANCT = new Set(["user_message", "user_focus", "mentions", "attachments"]);
+
+/** Essential system/mode/workspace/output directives; kept in full when budget allows, clipped only if SACROSANCT alone saturates budget. */
+const CORE_DIRECTIVES = new Set([
+  "role_prefix", "review_role", "oracle_role", "delivery_role", "mode_switch", "mode_directive",
+  "task_workspace", "output_format", "delegated_results",
 ]);
-const RETENTION_RANK: Readonly<Record<string, number>> = {
-  mentions: 95,
-  attachments: 95,
-  recent_requests: 90,
-  previous_findings: 80,
-  waived_findings: 80,
-  workspace_status: 80,
-  external_code_changes: 80,
-  upstream_base_drift: 80,
-  language_reminder: 80,
-  mcp_servers: 80,
-  active_skill: 75,
-  incremental_diff: 70,
-  worktree_diff: 65,
-  changed_files: 60,
-  original_request: 55,
-  checks_snapshot: 50,
-  review_snapshot: 50,
-  compacted_and_working_set: 45,
-  conversation_delta: 30,
-  prior_context: 25,
-  plan_delta: 20,
-  plan: 15,
-  available_skills: 12,
-  task_title: 5,
-  commit_style_samples: 4,
-  background_conversation: 3,
+
+/** Simple 4-tier priority for droppable/truncatable background sections (higher kept first). */
+const OPTIONAL_TIER: Readonly<Record<string, number>> = {
+  // Tier 3: High-signal turn directives & workspace alerts
+  recent_requests: 3,
+  previous_findings: 3,
+  waived_findings: 3,
+  external_code_changes: 3,
+  upstream_base_drift: 3,
+  language_reminder: 3,
+  mcp_servers: 3,
+  active_skill: 3,
+  workspace_status: 3,
+  // Tier 2: Code, diff & verification snapshots
+  incremental_diff: 2,
+  worktree_diff: 2,
+  changed_files: 2,
+  original_request: 2,
+  checks_snapshot: 2,
+  review_snapshot: 2,
+  compacted_and_working_set: 2,
+  // Tier 1: Conversation history
+  conversation_delta: 1,
+  prior_context: 1,
+  // Tier 0: Draft plans & weak hints (dropped first)
+  plan_delta: 0,
+  plan: 0,
+  available_skills: 0,
+  task_title: 0,
+  commit_style_samples: 0,
+  background_conversation: 0,
 };
-function retention(key: string): number {
-  if (REQUIRED.has(key)) return 100;
-  return RETENTION_RANK[key] ?? 40;
+
+function optionalTier(key: string): number {
+  return OPTIONAL_TIER[key] ?? 1;
 }
 
-// Allocate by importance, preserving prefix cache order and the current message at the tail.
+// Allocate by tier while preserving prefix cache order and keeping current user input intact at the tail.
 function fitContext(entries: BuiltPromptSectionEntry[], budget: number): void {
-  const available = budget - Math.max(0, entries.length - 1) * 2;
+  const available = Math.max(0, budget - Math.max(0, entries.length - 1) * 2);
   const omission = "\n[部分背景已截断。按需查阅本任务的 handoff.md、plan.md 或工作区。]";
   const omissionBytes = Buffer.byteLength(omission, "utf8");
-  const ordered = [...entries].sort((a, b) => retention(b.key) - retention(a.key));
-  for (const entry of ordered) {
-    if (entry.key !== "user_message") entry.text = sanitizeOutput(entry.text, Number.MAX_SAFE_INTEGER).text;
+
+  for (const entry of entries) {
+    if (entry.key !== "user_message") {
+      entry.text = sanitizeOutput(entry.text, Number.MAX_SAFE_INTEGER).text;
+    }
     if (entry.key === "plan" || entry.key === "plan_delta") {
       entry.text = "Draft only. Newer user instructions supersede this plan.\n" + entry.text;
     }
   }
-  const totalBytes = ordered.reduce((n, entry) => n + Buffer.byteLength(entry.text, "utf8"), 0);
-  const overflow = totalBytes > available;
-  let requiredBytes = 0;
-  for (const entry of ordered) {
-    if (REQUIRED.has(entry.key)) {
-      requiredBytes += Buffer.byteLength(entry.text, "utf8");
+
+  const sacrosanctEntries: BuiltPromptSectionEntry[] = [];
+  const coreEntries: BuiltPromptSectionEntry[] = [];
+  const optionalEntries: BuiltPromptSectionEntry[] = [];
+  for (const entry of entries) {
+    if (SACROSANCT.has(entry.key)) {
+      sacrosanctEntries.push(entry);
+    } else if (CORE_DIRECTIVES.has(entry.key)) {
+      coreEntries.push(entry);
+    } else {
+      optionalEntries.push(entry);
     }
   }
-  if (requiredBytes > available) {
-    throw new MangosteenError("invalid_input", "本轮请求与必要指令超过上下文预算，请缩短请求或将长文改为附件");
+
+  const totalBytes = entries.reduce((n, entry) => n + Buffer.byteLength(entry.text, "utf8"), 0);
+  const overflow = totalBytes > available;
+  const sacrosanctBytes = sacrosanctEntries.reduce((n, entry) => n + Buffer.byteLength(entry.text, "utf8"), 0);
+  const coreSizes = coreEntries.map((entry) => Buffer.byteLength(entry.text, "utf8"));
+  const coreBytes = coreSizes.reduce((n, size) => n + size, 0);
+
+  // Never reject the current turn: if SACROSANCT + CORE_DIRECTIVES exceed budget, drop all optional
+  // background first and gracefully clip verbose core directives while keeping user input intact.
+  if (sacrosanctBytes + coreBytes > available) {
+    for (const entry of optionalEntries) {
+      if (entry.text) {
+        entry.text = "";
+        entry.truncated = true;
+      }
+    }
+    const coreBudget = Math.max(0, available - sacrosanctBytes);
+    if (coreBudget > 0 && coreEntries.length > 0) {
+      const allocs = maxMinFairAllocations(coreSizes, coreBudget);
+      for (let i = 0; i < coreEntries.length; i++) {
+        const entry = coreEntries[i]!;
+        const allowed = allocs[i] ?? 0;
+        if (coreSizes[i]! > allowed) {
+          entry.text = allowed > 0 ? sanitizeOutput(entry.text, allowed).text : "";
+          entry.truncated = true;
+        }
+      }
+    } else {
+      for (const entry of coreEntries) {
+        if (Buffer.byteLength(entry.text, "utf8") > CORE_DIRECTIVE_FALLBACK_MAX_BYTES) {
+          entry.text = sanitizeOutput(entry.text, CORE_DIRECTIVE_FALLBACK_MAX_BYTES).text;
+          entry.truncated = true;
+        }
+      }
+    }
+    return;
   }
-  let remaining = available - requiredBytes;
-  // Reserve omission notice bytes strictly from non-required budget so REQUIRED entries that fit
-  // in `budget` are never falsely rejected when droppable background causes overflow.
+
+  let remaining = available - sacrosanctBytes - coreBytes;
+  // Reserve omission notice strictly from optional budget so core directives are never squeezed.
   const canAppendOmission = overflow && remaining >= omissionBytes;
   if (canAppendOmission) {
     remaining -= omissionBytes;
   }
-  for (const entry of ordered) {
-    if (REQUIRED.has(entry.key)) continue;
+
+  const orderedOptional = [...optionalEntries].sort((a, b) => optionalTier(b.key) - optionalTier(a.key));
+  for (const entry of orderedOptional) {
     const entryBytes = Buffer.byteLength(entry.text, "utf8");
     if (entryBytes > remaining) {
       const allowed = Math.max(0, remaining);
-      if (allowed === 0) {
-        entry.text = "";
-      } else if (entry.key === "recent_requests" && allowed >= 256) {
-        const clipped = clipHeadTailUtf8(entry.text, 100, allowed - 240, { alreadySanitized: true });
-        entry.text = Buffer.byteLength(clipped.text, "utf8") > allowed
-          ? sanitizeOutput(clipped.text, allowed).text
-          : clipped.text;
-      } else {
-        entry.text = sanitizeOutput(entry.text, allowed).text;
-      }
+      entry.text = allowed === 0 ? "" : sanitizeOutput(entry.text, allowed).text;
       entry.truncated = true;
     }
     remaining = Math.max(0, remaining - Buffer.byteLength(entry.text, "utf8"));
   }
+
   if (canAppendOmission) {
-    const truncated = entries.find(e => e.truncated && e.text && !REQUIRED.has(e.key)) ??
-      entries.find(e => e.truncated && !REQUIRED.has(e.key));
-    if (truncated) truncated.text += omission;
+    const truncated =
+      optionalEntries.find((e) => e.truncated && e.text) ??
+      optionalEntries.find((e) => e.truncated);
+    if (truncated) {
+      truncated.text = truncated.text ? `${truncated.text}${omission}` : omission.trimStart();
+    }
   }
 }
 
@@ -196,12 +243,16 @@ function finalizePromptSections(entries: BuiltPromptSectionEntry[], budget = 64 
     }
     if (entry.key === "role_prefix" && entry.text) {
       rolePrefix = entry.text;
-    } else {
+    } else if (entry.text) {
       nonRoleEntries.push(entry);
     }
   }
+  const renderedPrompt = entries
+    .filter((e) => e.text.length > 0)
+    .map((e) => e.text)
+    .join("\n\n");
   return {
-    prompt: entries.map((e) => e.text).join("\n\n"),
+    prompt: renderedPrompt,
     contextPrefix: contextParts.join("\n\n"),
     ...(rolePrefix
       ? {
@@ -782,6 +833,129 @@ function formatChangedFilesSection(
   );
 }
 
+interface ParsedDiffFileSummary {
+  path: string;
+  additions: number;
+  deletions: number;
+  hunks: string[];
+}
+
+function parseUnifiedDiffSummary(diffText: string): ParsedDiffFileSummary[] {
+  const summaries: ParsedDiffFileSummary[] = [];
+  let current: ParsedDiffFileSummary | null = null;
+  for (const rawLine of diffText.split(/\r?\n/)) {
+    if (rawLine.startsWith("diff --git ")) {
+      const match = /^diff --git a\/(.+?) b\/(.+)$/.exec(rawLine);
+      const filePath = (match?.[2] ?? match?.[1] ?? rawLine.slice("diff --git ".length)).trim();
+      current = { path: filePath, additions: 0, deletions: 0, hunks: [] };
+      summaries.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (rawLine.startsWith("@@ ")) {
+      if (current.hunks.length < 6) {
+        current.hunks.push(rawLine.length > 120 ? `${rawLine.slice(0, 119)}…` : rawLine);
+      }
+    } else if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+      current.additions += 1;
+    } else if (rawLine.startsWith("-") && !rawLine.startsWith("---")) {
+      current.deletions += 1;
+    }
+  }
+  return summaries;
+}
+
+/**
+ * Formats a compact pointerized index for diffs exceeding `WORKTREE_DIFF_INLINE_MAX_BYTES` (8 KiB):
+ * per-file `+/-` stats + `@@` hunk headers (plus optional compact preview) and an on-demand
+ * `git diff -- <path>` instruction.
+ */
+function buildLargeDiffPointerBody(input: {
+  diffText: string;
+  rawBytes: number;
+  codeRoot: string;
+  inspectCmd: string;
+  changedFiles?: readonly string[];
+  changedFileDetails?: readonly ChangedFile[];
+  diffStats?: TaskDiffStats;
+  pinnedPatchPath?: string;
+  maxSummaryBytes?: number;
+  previewBytes?: number;
+  label?: string;
+}): string {
+  const sizeKb = Math.ceil(input.rawBytes / 1024);
+  const maxSummaryBytes = input.maxSummaryBytes ?? 3_200;
+  const parsed = parseUnifiedDiffSummary(input.diffText);
+  const parts: string[] = [];
+
+  if (input.pinnedPatchPath) {
+    parts.push(
+      `> ${input.label ?? "Full diff"} is ${sizeKb}KB (>8KB). Read the available patch in \`${input.pinnedPatchPath}\` and inspect files in this copy.`,
+    );
+  } else {
+    parts.push(
+      `> ${input.label ?? "Full diff"} is ${sizeKb}KB (>8KB). Inspect full hunks on demand in \`${input.codeRoot}\` via \`git status --short\`, \`${input.inspectCmd}\`, and direct file reads.`,
+    );
+  }
+
+  const indexLines: string[] = [];
+  if (parsed.length > 0) {
+    const totalAdds = parsed.reduce((s, f) => s + f.additions, 0);
+    const totalDels = parsed.reduce((s, f) => s + f.deletions, 0);
+    const stats = input.diffStats ?? {
+      filesChanged: parsed.length,
+      additions: totalAdds,
+      deletions: totalDels,
+    };
+    indexLines.push(
+      `Diff summary: ${stats.filesChanged} file(s), +${stats.additions}/-${stats.deletions}`,
+    );
+    const listed = parsed.slice(0, 40);
+    for (const file of listed) {
+      const hunkSuffix =
+        file.hunks.length > 0 ? ` — ${file.hunks.map((h) => `\`${h}\``).join(" | ")}` : "";
+      indexLines.push(`- \`${file.path}\` (+${file.additions}/-${file.deletions})${hunkSuffix}`);
+    }
+    if (parsed.length > listed.length) {
+      indexLines.push(`- … (+${parsed.length - listed.length} more file(s))`);
+    }
+  } else if (input.changedFileDetails?.length || input.changedFiles?.length) {
+    const count = input.changedFileDetails ? input.changedFileDetails.length : (input.changedFiles?.length ?? 0);
+    if (input.diffStats) {
+      indexLines.push(
+        `Diff summary: ${input.diffStats.filesChanged} file(s), +${input.diffStats.additions}/-${input.diffStats.deletions}`,
+      );
+    } else {
+      indexLines.push(`Diff summary: ${count} file(s)`);
+    }
+    const items = input.changedFileDetails
+      ? input.changedFileDetails.slice(0, 40).map((f) => {
+          const hasCounts = typeof f.additions === "number" || typeof f.deletions === "number";
+          const meta = hasCounts ? `${f.status}, +${f.additions ?? 0}/-${f.deletions ?? 0}` : f.status;
+          return `- \`${f.path}\` (${meta})`;
+        })
+      : (input.changedFiles ?? []).slice(0, 40).map((f) => `- \`${f}\``);
+    indexLines.push(...items);
+  }
+
+  if (indexLines.length > 0) {
+    const clippedIndex = sanitizeOutput(indexLines.join("\n"), maxSummaryBytes).text;
+    parts.push(clippedIndex);
+  }
+
+  if (input.previewBytes && input.previewBytes > 0 && input.diffText.trim()) {
+    const previewBudget = Math.min(input.previewBytes, 2_800);
+    const preview = sanitizeOutput(input.diffText, previewBudget);
+    if (preview.text.trim()) {
+      parts.push(
+        `Compact diff preview (first ${Math.min(previewBudget, input.rawBytes)}B of ${input.rawBytes}B):\n\`\`\`diff\n${preview.text.trimEnd()}\n\`\`\``,
+      );
+    }
+  }
+
+  return parts.join("\n\n");
+}
+
 function collectWaivedReviewFindings(task: TaskState): ReviewFinding[] {
   const effective = new Map<string, ReviewFinding | null>();
   const applyFindings = (findings: readonly ReviewFinding[] | undefined) => {
@@ -828,12 +1002,11 @@ export function buildReviewPromptWithMetrics(input: {
   const priorReviewCount = input.task.messages.filter((m) => m.role === "reviewer").length;
   const reviewRound = Math.max(priorReviewCount, input.task.latestReview ? 1 : 0) + 1;
   const isReReview = reviewRound > 1;
-  const REVIEW_INLINE_DIFF_MAX_BYTES = 16_000;
   const hasIncrementalDiff = Boolean(isReReview && input.incrementalDiffText?.trim());
   const rawIncrementalBytes = Buffer.byteLength(input.incrementalDiffText || "", "utf8");
   const rawDiffBytes = Buffer.byteLength(input.diffText || "", "utf8");
-  const inlineIncrementalDiff = hasIncrementalDiff && rawIncrementalBytes <= REVIEW_INLINE_DIFF_MAX_BYTES;
-  const inlineFullDiff = rawDiffBytes > 0 && rawDiffBytes <= REVIEW_INLINE_DIFF_MAX_BYTES;
+  const inlineIncrementalDiff = hasIncrementalDiff && rawIncrementalBytes <= WORKTREE_DIFF_INLINE_MAX_BYTES;
+  const inlineFullDiff = rawDiffBytes > 0 && rawDiffBytes <= WORKTREE_DIFF_INLINE_MAX_BYTES;
   const incrementalDiffResult = hasIncrementalDiff
     ? inlineIncrementalDiff
       ? { text: input.incrementalDiffText ?? "", truncated: false, totalFilesCount: (input.incrementalFiles ?? []).length }
@@ -960,12 +1133,22 @@ export function buildReviewPromptWithMetrics(input: {
         ),
       );
     } else {
+      const incPointerBody = buildLargeDiffPointerBody({
+        diffText: input.incrementalDiffText ?? "",
+        rawBytes: rawIncrementalBytes,
+        codeRoot: input.codeRoot,
+        inspectCmd: inspectIncCmd,
+        changedFiles: incFiles,
+        pinnedPatchPath: input.pinnedCoverage ? ".mgs-review/incremental.patch" : undefined,
+        maxSummaryBytes: 2_400,
+        label: "Incremental diff",
+      });
       entries.push(
         makeSectionEntry(
           "incremental_diff",
           "自上次审查后的增量 Diff（按需检查）",
           7,
-          `### Incremental Changes Since Last Review${sinceLabel}${incFilesHeader}\n> Incremental diff is ${Math.ceil(rawIncrementalBytes / 1024)}KB (>16KB). Inspect changes on demand in \`${input.codeRoot}\` via \`${inspectIncCmd}\` and direct file reads to trace full call chains.`,
+          `### Incremental Changes Since Last Review${sinceLabel}${incFilesHeader}\n${incPointerBody}`,
           {
             rawBytes: rawIncrementalBytes,
             truncated: true,
@@ -975,7 +1158,7 @@ export function buildReviewPromptWithMetrics(input: {
     }
   }
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
-  const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff HEAD -- <path>";
+  const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff -- <path>";
   const diffHeading = hasIncrementalDiff
     ? `### Cumulative Worktree Diff (Background Context)${baseline}`
     : `### Worktree Diff${baseline}`;
@@ -993,14 +1176,27 @@ export function buildReviewPromptWithMetrics(input: {
       ),
     );
   } else if (rawDiffBytes > 0) {
+    const pointerBody = buildLargeDiffPointerBody({
+      diffText: input.diffText || "",
+      rawBytes: rawDiffBytes,
+      codeRoot: input.codeRoot,
+      inspectCmd: inspectDiffCmd,
+      changedFiles: input.changedFiles,
+      changedFileDetails: input.changedFileDetails,
+      diffStats: input.diffStats,
+      pinnedPatchPath: input.pinnedCoverage ? ".mgs-review/changes.patch" : undefined,
+      maxSummaryBytes: 3_000,
+      label: hasIncrementalDiff ? "Cumulative diff" : "Full diff",
+    });
+    const pointerHeading = input.pinnedCoverage
+      ? diffHeading
+      : `### ${hasIncrementalDiff ? "Cumulative Worktree Changes (On-Demand Inspection)" : "Worktree Diff Inspection Guide"}${baseline}`;
     entries.push(
       makeSectionEntry(
         "worktree_diff",
         hasIncrementalDiff ? "累计 Worktree Diff（按需检查）" : "Worktree Diff（按需检查）",
         8,
-        input.pinnedCoverage
-          ? `${diffHeading}\n> Read the available patch in .mgs-review/changes.patch and inspect files in this copy.`
-          : `### ${hasIncrementalDiff ? "Cumulative Worktree Changes (On-Demand Inspection)" : "Worktree Diff Inspection Guide"}${baseline}\n> Full diff is ${Math.ceil(rawDiffBytes / 1024)}KB (>16KB). Rather than reading fragmented diff snippets, inspect relevant files directly in \`${input.codeRoot}\` via \`git status --short\` (including untracked files), \`${inspectDiffCmd}\`, and file reads before finalizing your verdict.`,
+        `${pointerHeading}\n${pointerBody}`,
         {
           rawBytes: rawDiffBytes,
           truncated: true,
@@ -1415,8 +1611,8 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
 }): BuiltPromptWithMetrics {
   const planContent = readTaskPlanMarkdown(input.projectRoot, input.task.id);
   const diffRaw = input.diffText || "";
-  const diffClipped = clipHeadTailUtf8(diffRaw, 15_000, 5_000);
-  const diffResult = { text: diffClipped.text, truncated: diffClipped.truncated };
+  const rawDiffBytes = Buffer.byteLength(diffRaw, "utf8");
+  const inlineDiff = rawDiffBytes <= WORKTREE_DIFF_INLINE_MAX_BYTES;
   const entries: BuiltPromptSectionEntry[] = [
     makeSectionEntry(
       "delivery_role",
@@ -1506,21 +1702,46 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
   }
 
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
-  const truncationNote = diffResult.truncated
-    ? "\n> Note: some diff hunks were omitted due to prompt size budget (tiered per-file compaction preserved file headers and `@@` hunk signatures); use Changed Files and visible hunks accurately without inventing unseen details.\n"
-    : "";
-  entries.push(
-    makeSectionEntry(
-      "worktree_diff",
-      "Worktree Diff",
-      8,
-      `### Worktree Diff${baseline}${truncationNote}\n\`\`\`diff\n${diffResult.text}\n\`\`\``,
-      {
-        rawBytes: Buffer.byteLength(input.diffText || "", "utf8"),
-        truncated: diffResult.truncated,
-      },
-    ),
-  );
+  const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff -- <path>";
+  if (inlineDiff) {
+    entries.push(
+      makeSectionEntry(
+        "worktree_diff",
+        "Worktree Diff",
+        8,
+        `### Worktree Diff${baseline}\n\`\`\`diff\n${diffRaw}\n\`\`\``,
+        {
+          rawBytes: rawDiffBytes,
+          truncated: false,
+        },
+      ),
+    );
+  } else {
+    const pointerBody = buildLargeDiffPointerBody({
+      diffText: diffRaw,
+      rawBytes: rawDiffBytes,
+      codeRoot: input.codeRoot,
+      inspectCmd: inspectDiffCmd,
+      changedFiles: input.changedFiles,
+      changedFileDetails: input.changedFileDetails,
+      diffStats: input.diffStats,
+      maxSummaryBytes: 3_000,
+      previewBytes: 2_400,
+      label: "Worktree diff",
+    });
+    entries.push(
+      makeSectionEntry(
+        "worktree_diff",
+        "Worktree Diff（大补丁指针）",
+        8,
+        `### Worktree Diff${baseline}\n${pointerBody}`,
+        {
+          rawBytes: rawDiffBytes,
+          truncated: true,
+        },
+      ),
+    );
+  }
   entries.push(
     makeSectionEntry(
       "output_format",
