@@ -27,6 +27,14 @@ function makeReviewRun(overrides: Partial<AgentRunRecord> = {}): AgentRunRecord 
       baselineHead: "b".repeat(40),
       baseBranchHead: "c".repeat(40),
       nativeReadOnly: true,
+      snapshot: {
+        runId: "run-rev-1",
+        commit: "d".repeat(40),
+        manifestHash: "e".repeat(64),
+        requirements: "f".repeat(64),
+        scope: "1".repeat(64),
+        coverage: "full",
+      },
     },
     ...overrides,
   };

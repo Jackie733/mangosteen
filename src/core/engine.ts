@@ -115,6 +115,8 @@ export {
   restoreTaskWorktreeToCheckpoint,
   deleteWorktreeSnapshotRef,
   pruneTaskCheckpointRefs,
+  reviewRefName,
+  pruneTaskReviewRefs,
   deleteEphemeralTaskSnapshotRefs,
   cleanupTaskWorktree,
   recycleIdleCleanWorktrees,

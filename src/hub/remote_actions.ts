@@ -48,7 +48,7 @@ export function ordinaryQuestion(item: PendingElicitationItem) {
 
 export function isolatedTree(root: string, state: TaskState): string | null {
   const tree = state.worktree;
-  if (!tree.enabled || !tree.path || tree.setupStatus === "failed" ||
+  if (!tree.enabled || !tree.path || tree.setupStatus === "failed" || tree.setupStatus === "pending" ||
       tree.path !== projectWorktreeDir(root, state.id) || !fs.existsSync(tree.path) ||
       canonicalRoot(tree.path) !== tree.path || !fs.lstatSync(path.join(tree.path, ".git"), { throwIfNoEntry: false })?.isFile()) return null;
   // A stale path or a worktree re-linked to another repository is not an execution grant.

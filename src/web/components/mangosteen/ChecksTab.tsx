@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -117,6 +117,30 @@ export function ChecksTab({
     isPartial && typeof latestChecks?.applicableCount === "number" ? latestChecks.applicableCount : results.length;
   const isAlreadyFullGreen = Boolean(latestChecks && latestChecks.allPassed && !latestChecks.partial && !detail.checksStale);
   const runButtonLabel = isPartial ? "补全运行" : isAlreadyFullGreen ? "重新运行" : "运行";
+
+  const currentPartialBlockingReview = useMemo(() => {
+    if (isClosed || state.latestReview || !detail.currentCodeTreeHash || !detail.currentBaseBranchHead) return null;
+    for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+      const report = state.messages[i]?.reviewReport;
+      if (
+        !report ||
+        report.evidence?.coverage !== "partial" ||
+        report.reviewedCodeTreeHash !== detail.currentCodeTreeHash ||
+        report.reviewedBaseBranchHead !== detail.currentBaseBranchHead
+      ) {
+        continue;
+      }
+      const allWaived =
+        Array.isArray(report.findings) &&
+        report.findings.length > 0 &&
+        report.findings.every((f) => f.disposition === "waived");
+      if (!allWaived && report.verdict === "block") {
+        return report;
+      }
+    }
+    return null;
+  }, [isClosed, state.latestReview, state.messages, detail.currentCodeTreeHash, detail.currentBaseBranchHead]);
+  const reviewSummaryText = state.latestReview?.summary ?? currentPartialBlockingReview?.summary ?? null;
 
   return (
     <div className="flex flex-col gap-6 text-xs">
@@ -327,7 +351,7 @@ export function ChecksTab({
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <h3 className="text-sm font-semibold text-foreground">代码审查</h3>
-            {state.latestReview && (
+            {state.latestReview && !detail.reviewStale && (
               <Badge
                 size="sm"
                 variant={
@@ -345,9 +369,19 @@ export function ChecksTab({
                     : "建议修复"}
               </Badge>
             )}
-            {!isClosed && state.latestReview && detail.reviewStale && (
+            {!isClosed && currentPartialBlockingReview && (
+              <>
+                <Badge size="sm" variant="warning" data-testid="checks-tab-partial-review-badge">
+                  部分覆盖
+                </Badge>
+                <Badge size="sm" variant="error" data-testid="checks-tab-partial-block-badge">
+                  建议修复
+                </Badge>
+              </>
+            )}
+            {!isClosed && detail.reviewStale && !currentPartialBlockingReview && (
               <Badge size="sm" variant="secondary">
-                {detail.reviewBaseDrifted ? "基线已过期" : "已过期"}
+                {!detail.currentCodeTreeHash || !detail.currentBaseBranchHead ? "待核实" : detail.reviewBaseDrifted ? "基线已过期" : "无适用结论"}
               </Badge>
             )}
           </div>
@@ -381,9 +415,9 @@ export function ChecksTab({
           <Skeleton className="h-7 w-full rounded-lg" />
         )}
 
-        {state.latestReview?.summary && (
+        {reviewSummaryText && (
           <p className="line-clamp-2 border-s-2 border-border ps-3 text-xs leading-relaxed text-muted-foreground">
-            {state.latestReview.summary}
+            {reviewSummaryText}
           </p>
         )}
       </section>

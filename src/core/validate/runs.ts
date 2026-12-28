@@ -89,11 +89,24 @@ export function validateAgentRunRecord(raw: unknown): AgentRunRecord {
       !GIT_REF_RE.test(input.baselineHead) ||
       typeof input.baseBranchHead !== "string" ||
       !GIT_REF_RE.test(input.baseBranchHead) ||
-      typeof input.nativeReadOnly !== "boolean"
+      typeof input.nativeReadOnly !== "boolean" ||
+      (input.snapshot !== undefined &&
+        (!isRecord(input.snapshot) ||
+          typeof input.snapshot.runId !== "string" ||
+          !TOKEN_ID_RE.test(input.snapshot.runId) ||
+          typeof input.snapshot.commit !== "string" ||
+          !GIT_REF_RE.test(input.snapshot.commit) ||
+          ![input.snapshot.requirements, input.snapshot.scope, input.snapshot.manifestHash].every(
+            (v) => typeof v === "string" && SHA256_RE.test(v),
+          ) ||
+          !["full", "partial"].includes(String(input.snapshot.coverage))))
     ) {
       throw new MangosteenError("corrupt_record", "审查输入记录损坏");
     }
     assertSafeExtensionKeys(input, "agentRun.reviewInput");
+    if (input.snapshot !== undefined && isRecord(input.snapshot)) {
+      assertSafeExtensionKeys(input.snapshot, "agentRun.reviewInput.snapshot");
+    }
   }
   if (retry !== undefined) {
     if (

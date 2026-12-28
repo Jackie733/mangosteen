@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { createLineFramer } from "./drivers/jsonrpc_process.ts";
@@ -539,33 +540,105 @@ export function collectCodexMcpForwardEnvVars(hostEnv: NodeJS.ProcessEnv = proce
   return vars;
 }
 
+const MAX_CODEX_CONFIG_TOML_BYTES = 512 * 1024;
+const UNSAFE_MCP_SERVER_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function extractMcpServerNamesFromToml(raw: string): string[] {
+  const names = new Set<string>();
+  const bunToml = (globalThis as { Bun?: { TOML?: { parse?: (input: string) => unknown } } }).Bun?.TOML?.parse;
+  if (typeof bunToml === "function") {
+    try {
+      const parsed = bunToml(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const mcpServers = (parsed as Record<string, unknown>).mcp_servers;
+        if (mcpServers && typeof mcpServers === "object" && !Array.isArray(mcpServers)) {
+          for (const key of Object.keys(mcpServers as Record<string, unknown>)) {
+            if (key && !UNSAFE_MCP_SERVER_KEYS.has(key)) names.add(key);
+          }
+          return Array.from(names).sort();
+        }
+      }
+    } catch {
+      // Fall back to line-based header extraction on malformed TOML.
+    }
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const match = /^\s*\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))(?:\.|\s*\])/.exec(line);
+    const key = match?.[1] ?? match?.[2] ?? match?.[3];
+    if (key && !UNSAFE_MCP_SERVER_KEYS.has(key)) names.add(key);
+  }
+  return Array.from(names).sort();
+}
+
+/**
+ * Enumerates user-configured `[mcp_servers.<name>]` entries from `$CODEX_HOME/config.toml`
+ * and `$HOME/.codex/config.toml` so isolated Codex runs (`active_review` / `remoteCheck`) can
+ * explicitly override each server with `{ enabled: false }` (Codex merges `config.mcp_servers` maps,
+ * so `{}` alone does not suppress servers declared in `config.toml`).
+ */
+export function readUserCodexMcpServerNames(hostEnv: NodeJS.ProcessEnv = process.env): string[] {
+  const configPaths = new Set<string>();
+  const codexHome = hostEnv.CODEX_HOME?.trim();
+  if (codexHome) configPaths.add(path.join(codexHome, "config.toml"));
+  const home = hostEnv.HOME?.trim();
+  if (home) configPaths.add(path.join(home, ".codex", "config.toml"));
+  const userProfile = hostEnv.USERPROFILE?.trim();
+  if (userProfile) configPaths.add(path.join(userProfile, ".codex", "config.toml"));
+  if (configPaths.size === 0) return [];
+
+  const names = new Set<string>();
+  for (const cfgPath of configPaths) {
+    try {
+      const stat = fs.statSync(cfgPath, { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size > MAX_CODEX_CONFIG_TOML_BYTES) continue;
+      const raw = fs.readFileSync(cfgPath, "utf8");
+      for (const name of extractMcpServerNamesFromToml(raw)) {
+        names.add(name);
+      }
+    } catch {
+      // Best-effort config read.
+    }
+  }
+  return Array.from(names).sort();
+}
+
 export function buildCodexMcpServersConfig(
   servers?: readonly ResolvedMcpServer[],
   hostEnv: NodeJS.ProcessEnv = process.env,
+  opts: { disableUserMcpServers?: boolean } = {},
 ): Record<string, Record<string, unknown>> | undefined {
-  if (!servers || servers.length === 0) return undefined;
-  const forwardEnvVars = collectCodexMcpForwardEnvVars(hostEnv);
   const map: Record<string, Record<string, unknown>> = {};
-  for (const s of servers) {
-    if (s.transport === "stdio" && s.command) {
-      const explicitEnvKeys = new Set(Object.keys(s.env ?? {}));
-      const envVars = forwardEnvVars.filter((k) => !explicitEnvKeys.has(k));
-      map[s.id] = {
-        command: s.command,
-        ...(s.args && s.args.length > 0 ? { args: s.args } : {}),
-        ...(s.cwd ? { cwd: s.cwd } : {}),
-        ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
-        ...(envVars.length > 0 ? { env_vars: envVars } : {}),
-        startup_timeout_sec: 30,
-        enabled: true,
-      };
-    } else if (s.transport === "http" && s.url) {
-      map[s.id] = {
-        url: s.url,
-        ...(s.headers && Object.keys(s.headers).length > 0 ? { http_headers: s.headers } : {}),
-        enabled: true,
-      };
+  if (opts.disableUserMcpServers) {
+    for (const name of readUserCodexMcpServerNames(hostEnv)) {
+      map[name] = { enabled: false };
     }
+  }
+  if (servers && servers.length > 0) {
+    const forwardEnvVars = collectCodexMcpForwardEnvVars(hostEnv);
+    for (const s of servers) {
+      if (s.transport === "stdio" && s.command) {
+        const explicitEnvKeys = new Set(Object.keys(s.env ?? {}));
+        const envVars = forwardEnvVars.filter((k) => !explicitEnvKeys.has(k));
+        map[s.id] = {
+          command: s.command,
+          ...(s.args && s.args.length > 0 ? { args: s.args } : {}),
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          ...(s.env && Object.keys(s.env).length > 0 ? { env: s.env } : {}),
+          ...(envVars.length > 0 ? { env_vars: envVars } : {}),
+          startup_timeout_sec: 30,
+          enabled: true,
+        };
+      } else if (s.transport === "http" && s.url) {
+        map[s.id] = {
+          url: s.url,
+          ...(s.headers && Object.keys(s.headers).length > 0 ? { http_headers: s.headers } : {}),
+          enabled: true,
+        };
+      }
+    }
+  }
+  if (opts.disableUserMcpServers) {
+    return map;
   }
   return Object.keys(map).length > 0 ? map : undefined;
 }
@@ -2033,7 +2106,12 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           }
         };
 
-        const mcpServersConfig = buildCodexMcpServersConfig(options.mcpServers);
+        const isIsolatedReadOnly = options.permissionPolicy === "active_review";
+        const mcpServersConfig = buildCodexMcpServersConfig(
+          isIsolatedReadOnly ? [] : options.mcpServers,
+          process.env,
+          { disableUserMcpServers: isIsolatedReadOnly },
+        );
         const currentMcpSignature = options.mcpSignature ?? computeMcpServersSignature(options.mcpServers ?? []);
 
         // Acquire-Time Thread Fencing:
@@ -2069,7 +2147,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
                 approvalPolicy: policy,
                 sandbox: sandboxMode,
                 ...(resolvedModel ? { model: resolvedModel } : {}),
-                ...(mcpServersConfig ? { config: { mcp_servers: mcpServersConfig } } : {}),
+                ...(mcpServersConfig !== undefined ? { config: { mcp_servers: mcpServersConfig } } : {}),
               }));
               if (resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string") {
                 threadResult = resumed;
@@ -2096,7 +2174,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
               sandbox: sandboxMode,
               ...(resolvedModel ? { model: resolvedModel } : {}),
               ...(devInstr ? { developerInstructions: devInstr } : {}),
-              ...(mcpServersConfig ? { config: { mcp_servers: mcpServersConfig } } : {}),
+              ...(mcpServersConfig !== undefined ? { config: { mcp_servers: mcpServersConfig } } : {}),
             }));
             if (devInstr) developerInstructionsInjected = true;
           }
@@ -2520,6 +2598,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         if (!activeThread || activeThread.threadId !== threadId || activeThread.sandboxMode !== "read-only" ||
             (opts?.cwd && activeThread.cwd !== opts.cwd)) {
           const prevThread = activeThread?.threadId === threadId ? activeThread : null;
+          const compactMcpConfig = buildCodexMcpServersConfig([], process.env, { disableUserMcpServers: true });
           const resumed = await sendRequest<Record<string, unknown>>(
             "thread/resume",
             {
@@ -2527,6 +2606,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
               ...(opts?.cwd ? { cwd: opts.cwd } : {}),
               approvalPolicy: "never",
               sandbox: "read-only",
+              ...(compactMcpConfig !== undefined ? { config: { mcp_servers: compactMcpConfig } } : {}),
             },
             remainingMs("thread/resume"),
           );

@@ -849,7 +849,7 @@ process.stdin.on("data", (chunk: string) => {
     expect(fallbackSentPrompt).toContain("Third turn resume fails");
   });
 
-  test("Slice 2.1-2.2: defaults to 20min TTL with env override, pools codex app-server (lead + isolated readonly review/summarize), and records protocolSetupMs", async () => {
+  test("Slice 2.1-2.2: defaults to 20min TTL with env override, pools lead and summary separately and isolates each pinned review, and records protocolSetupMs", async () => {
     expect(DEFAULT_IDLE_TTL_MS).toBe(20 * 60_000);
     expect(DEFAULT_WARM_WORKER_HARNESSES.has("agy")).toBe(true);
     expect(DEFAULT_WARM_WORKER_HARNESSES.has("codex")).toBe(true);
@@ -867,7 +867,9 @@ const traceFile = ${JSON.stringify(tracePath)};
 function record(entry: Record<string, unknown>) {
   fs.appendFileSync(traceFile, JSON.stringify({ pid: process.pid, ...entry }) + "\\n", "utf8");
 }
-record({ event: "spawn", argv: process.argv.slice(2) });
+record({ event: "spawn", argv: process.argv.slice(2), cwd: process.cwd(),
+  marker: process.env.MGS_TEST_PRIVATE_MARKER ?? null, hubRoot: process.env.MANGOSTEEN_ROOT ?? null,
+  hidden: fs.existsSync(".env.local") || fs.existsSync(".git") });
 
 const send = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
 let buf = "";
@@ -994,20 +996,28 @@ process.stdin.on("data", (chunk: string) => {
     expect(ctx2?.workerMode).toBe("warm_reuse");
     expect(typeof ctx2?.protocolSetupMs).toBe("number");
 
-    // 2. Read-only Review #1 -> Read-only Review #2 -> Summarize reuse a single readonly worker
-    //    with fresh `thread/start` every time (zero context bleed) AND without evicting the warm lead worker!
+    // Each pinned review owns its files and process. The lead remains warm.
     fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 2;\n", "utf8");
-    await executor.dispatchTaskTurn(repo, task.id, {
-      text: "/review",
-      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
-    });
-    await waitForIdle(executor, repo, task.id);
+    const previous = process.env.MGS_TEST_PRIVATE_MARKER;
+    process.env.MGS_TEST_PRIVATE_MARKER = "never-forward";
+    fs.writeFileSync(path.join(wtPath, ".env.local"), "private");
+    try {
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/review",
+        runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+      });
+      await waitForIdle(executor, repo, task.id);
 
-    await executor.dispatchTaskTurn(repo, task.id, {
-      text: "/review check again",
-      runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
-    });
-    await waitForIdle(executor, repo, task.id);
+      await executor.dispatchTaskTurn(repo, task.id, {
+        text: "/review check again",
+        runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+      });
+      await waitForIdle(executor, repo, task.id);
+
+    } finally {
+      if (previous === undefined) delete process.env.MGS_TEST_PRIVATE_MARKER;
+      else process.env.MGS_TEST_PRIVATE_MARKER = previous;
+    }
 
     const summary = await executor.summarizeDelivery(repo, task.id, {
       target: { harness: "codex", model: "gpt-6.2-sol" },
@@ -1029,9 +1039,16 @@ process.stdin.on("data", (chunk: string) => {
     const threadStarts = events.filter((e) => e.event === "thread/start");
     const threadResumes = events.filter((e) => e.event === "thread/resume");
 
-    // Only 2 Codex processes total: 1 lead worker + 1 readonly worker!
-    expect(spawns).toHaveLength(2);
-    expect(inits).toHaveLength(2);
+    // Lead, two pinned reviews and a summary.
+    expect(spawns).toHaveLength(4);
+    expect(spawns[1]!.pid).not.toBe(spawns[2]!.pid);
+    expect(spawns[1]!.cwd).not.toBe(spawns[2]!.cwd);
+    for (const child of spawns.slice(1, 3)) {
+      expect(child).toMatchObject({ marker: null, hubRoot: null, hidden: false });
+      expect(child.cwd).not.toBe(wtPath);
+      expect(fs.existsSync(String(child.cwd))).toBeFalse();
+    }
+    expect(inits).toHaveLength(4);
     expect(threadResumes).toHaveLength(0);
     // 1 thread/start for lead + 3 separate fresh thread/starts for review #1, review #2, summarize!
     expect(threadStarts).toHaveLength(4);
@@ -1042,8 +1059,8 @@ process.stdin.on("data", (chunk: string) => {
     const rev1Ctx = executor.readRunContext(repo, task.id, finalState.runs[2]!.id);
     const rev2Ctx = executor.readRunContext(repo, task.id, finalState.runs[3]!.id);
     const lead3Ctx = executor.readRunContext(repo, task.id, finalState.runs[5]!.id);
-    expect(rev1Ctx?.workerMode).toBe("cold_spawn");
-    expect(rev2Ctx?.workerMode).toBe("warm_reuse");
+    expect(rev1Ctx?.workerMode).toBe("ephemeral");
+    expect(rev2Ctx?.workerMode).toBe("ephemeral");
     expect(lead3Ctx?.workerMode).toBe("warm_reuse");
   });
 

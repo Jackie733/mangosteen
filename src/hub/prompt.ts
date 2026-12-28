@@ -798,6 +798,7 @@ function collectWaivedReviewFindings(task: TaskState): ReviewFinding[] {
 }
 
 export function buildReviewPromptWithMetrics(input: {
+  pinnedCoverage?: "full" | "partial";
   budgetBytes?: number;
   projectRoot: string;
   codeRoot: string;
@@ -805,6 +806,8 @@ export function buildReviewPromptWithMetrics(input: {
   diffText: string;
   changedFiles: string[];
   changedFileDetails?: ChangedFile[];
+  diffStats?: TaskDiffStats;
+  previousReview?: ReviewReport | null;
   baselineHead: string | null;
   codeTreeHash: string | null;
   incrementalDiffText?: string;
@@ -836,7 +839,7 @@ export function buildReviewPromptWithMetrics(input: {
   const originalRequest = input.task.messages.find(isOriginalUserRequest);
   const requirements = recentRequirements(input.task.messages, input.task.compactedUpToMessageId);
   const checks = input.task.latestChecks;
-  const previousOpenFindings = (input.task.latestReview?.findings ?? []).filter((f) => f.disposition !== "waived");
+  const previousOpenFindings = ((input.previousReview ?? input.task.latestReview)?.findings ?? []).filter((f) => f.disposition !== "waived");
   const waivedFindings = collectWaivedReviewFindings(input.task);
 
   const entries: BuiltPromptSectionEntry[] = [
@@ -847,6 +850,10 @@ export function buildReviewPromptWithMetrics(input: {
       [
         `You are an independent heterogeneous **Code Reviewer** inspecting Mangosteen task \`${input.task.id}\` ("${input.task.title}")${isReReview ? ` — **Re-review Round #${reviewRound}**` : ""}.`,
         `- Workspace: \`${input.codeRoot}\` (read-only: DO NOT modify repository files or leave background processes running).`,
+        ...(input.pinnedCoverage ? [
+          "- This is a pinned file-only copy. Read only relative paths here. No project scripts, external tools, network, delegation or live checkout. Git metadata is not mounted.",
+          input.pinnedCoverage === "partial" ? "- Partial coverage: some changed inputs were withheld. Explicitly report limitations. Do not claim a full pass." : "- The cumulative diff is in .mgs-review/changes.patch.",
+        ] : []),
         `- Focus on real bugs, regressions, security issues, and test validity with a concrete failure path. Avoid nitpicks and speculative micro-edge-cases.`,
         `- Severity & verdict calibration: \`block\` ONLY for \`high\` issues (data loss/corruption, security vulnerability, broken core flow, or definite regression); \`concern\` for actionable \`medium\` defects; \`pass\` when no \`high\` or material \`medium\` defect remains.`,
         `- Engineering proportionality: judge risks against the project's actual scope and threat model (do not escalate local single-user/reversible UX edge cases into distributed-transaction or adversarial threat models unless the task explicitly targets them).`,
@@ -918,7 +925,7 @@ export function buildReviewPromptWithMetrics(input: {
       ),
     );
   }
-  entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, undefined, 7));
+  entries.push(formatChangedFilesSection(input.changedFiles, input.changedFileDetails, input.diffStats, 7));
   if (hasIncrementalDiff) {
     const sinceLabel = input.previousReviewedCommit ? ` (since \`${input.previousReviewedCommit.slice(0, 9)}\`)` : "";
     const incFiles = input.incrementalFiles ?? [];
@@ -926,7 +933,7 @@ export function buildReviewPromptWithMetrics(input: {
       incFiles.length > 0
         ? `\nChanged since last review (${incFiles.length}): ${incFiles.slice(0, 30).map((f) => `\`${f}\``).join(", ")}${incFiles.length > 30 ? ` (+${incFiles.length - 30} more)` : ""}\n`
         : "";
-    const inspectIncCmd = input.previousReviewedCommit
+    const inspectIncCmd = input.pinnedCoverage ? ".mgs-review/incremental.patch" : input.previousReviewedCommit
       ? `git diff ${input.previousReviewedCommit} -- <path>`
       : "git diff HEAD -- <path>";
     if (incrementalDiffResult) {
@@ -962,10 +969,10 @@ export function buildReviewPromptWithMetrics(input: {
   }
   const baseline = input.baselineHead ? ` (relative to \`${input.baselineHead}\`)` : "";
   const inspectDiffCmd = input.baselineHead ? `git diff ${input.baselineHead} -- <path>` : "git diff HEAD -- <path>";
+  const diffHeading = hasIncrementalDiff
+    ? `### Cumulative Worktree Diff (Background Context)${baseline}`
+    : `### Worktree Diff${baseline}`;
   if (diffResult) {
-    const diffHeading = hasIncrementalDiff
-      ? `### Cumulative Worktree Diff (Background Context)${baseline}`
-      : `### Worktree Diff${baseline}`;
     entries.push(
       makeSectionEntry(
         "worktree_diff",
@@ -984,7 +991,9 @@ export function buildReviewPromptWithMetrics(input: {
         "worktree_diff",
         hasIncrementalDiff ? "累计 Worktree Diff（按需检查）" : "Worktree Diff（按需检查）",
         8,
-        `### ${hasIncrementalDiff ? "Cumulative Worktree Changes (On-Demand Inspection)" : "Worktree Diff Inspection Guide"}${baseline}\n> Full diff is ${Math.ceil(rawDiffBytes / 1024)}KB (>16KB). Rather than reading fragmented diff snippets, inspect relevant files directly in \`${input.codeRoot}\` via \`git status --short\` (including untracked files), \`${inspectDiffCmd}\`, and file reads before finalizing your verdict.`,
+        input.pinnedCoverage
+          ? `${diffHeading}\n> Read the available patch in .mgs-review/changes.patch and inspect files in this copy.`
+          : `### ${hasIncrementalDiff ? "Cumulative Worktree Changes (On-Demand Inspection)" : "Worktree Diff Inspection Guide"}${baseline}\n> Full diff is ${Math.ceil(rawDiffBytes / 1024)}KB (>16KB). Rather than reading fragmented diff snippets, inspect relevant files directly in \`${input.codeRoot}\` via \`git status --short\` (including untracked files), \`${inspectDiffCmd}\`, and file reads before finalizing your verdict.`,
         {
           rawBytes: rawDiffBytes,
           truncated: true,

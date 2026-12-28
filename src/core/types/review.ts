@@ -35,6 +35,13 @@ export interface ReviewFinding {
 }
 
 export interface ReviewReport {
+  evidence?: {
+    dispatchSeq: number;
+    baselineHead: string;
+    requirements: string;
+    scope: string;
+    coverage: "full" | "partial";
+  };
   id: string;
   reviewerHarness: string;
   reviewerModel: string;

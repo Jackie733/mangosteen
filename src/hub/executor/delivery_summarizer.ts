@@ -1,3 +1,4 @@
+import { selectReview } from "../../core/review_evidence.ts";
 import {
   buildFallbackDeliveryText,
   composePrBody,
@@ -63,18 +64,17 @@ export class DeliverySummarizer {
     const diffRes = await getTaskDiff(base, taskId);
     const fingerprint = diffRes.observation.fingerprint;
     const state = readTaskState(base, taskId);
-    const currentBaseBranchHead = state.worktree.enabled
-      ? await resolveBaseBranchTipAsync(base, state.worktree.baseBranch, state.worktree.baseRef).catch(() => null)
-      : null;
+    const currentBaseBranchHead = diffRes.currentBaseBranchHead;
     const checksBaseDrifted = Boolean(
       currentBaseBranchHead &&
         state.latestChecks?.baseBranchHead &&
         state.latestChecks.baseBranchHead !== currentBaseBranchHead,
     );
+    const review = selectReview(state, fingerprint, currentBaseBranchHead, diffRes.baseHead);
     const reviewBaseDrifted = Boolean(
       currentBaseBranchHead &&
-        state.latestReview?.reviewedBaseBranchHead &&
-        state.latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
+        review?.reviewedBaseBranchHead &&
+        review.reviewedBaseBranchHead !== currentBaseBranchHead,
     );
     const verification = {
       ...(fingerprint && state.latestChecks?.codeTreeHash === fingerprint && !checksBaseDrifted
@@ -88,11 +88,11 @@ export class DeliverySummarizer {
             })),
           }
         : {}),
-      ...(fingerprint && state.latestReview?.reviewedCodeTreeHash === fingerprint && !reviewBaseDrifted
+      ...(fingerprint && review?.reviewedCodeTreeHash === fingerprint && !reviewBaseDrifted
         ? {
             review: {
-              verdict: state.latestReview.verdict,
-              ...(state.latestReview.summary ? { summary: state.latestReview.summary } : {}),
+              verdict: review.verdict,
+              ...(review.summary ? { summary: review.summary } : {}),
             },
           }
         : {}),
@@ -116,7 +116,7 @@ export class DeliverySummarizer {
     const harnesses = this.deps.getHarnessesSnapshot();
     const requestedTarget = opts.target ?? resolveConversationTarget(harnesses, state.runs, this.deps.getModelVisibility());
     const resolvedTarget = resolveTargetVariant(requestedTarget, harnesses);
-    const targetKey = `${resolvedTarget.harness}::${resolvedTarget.model}::${resolvedTarget.reasoningEffort ?? ""}`;
+    const targetKey = `${review?.id ?? ""}::${resolvedTarget.harness}::${resolvedTarget.model}::${resolvedTarget.reasoningEffort ?? ""}`;
     const cacheKey = `${base}::${taskId}`;
 
     if (!opts.force && fingerprint) {

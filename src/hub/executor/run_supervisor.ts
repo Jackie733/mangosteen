@@ -85,7 +85,62 @@ import {
   type PipelinePhaseName,
   type PipelinePhaseState,
 } from "./types.ts";
-import { verifyReviewVersion } from "./review_retry.ts";
+import { materializeReview, type prepareReview } from "./review_workspace.ts";
+import { unavailableReview } from "./review_retry.ts";
+
+const REVIEW_ENV_ALLOWLIST = [
+  "HOME",
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TERM",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_RUNTIME_DIR",
+  "CODEX_HOME",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+] as const;
+
+const REVIEW_ENV_WIN32_ALLOWLIST = ["SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ComSpec"] as const;
+
+export function buildReviewSpawnEnv(
+  hostEnv: NodeJS.ProcessEnv = process.env,
+  driverEnv?: Record<string, string | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string | undefined> {
+  const base: Record<string, string | undefined> = {};
+  for (const key of REVIEW_ENV_ALLOWLIST) {
+    if (hostEnv[key] !== undefined) base[key] = hostEnv[key];
+  }
+  if (platform === "win32") {
+    for (const key of REVIEW_ENV_WIN32_ALLOWLIST) {
+      if (hostEnv[key] !== undefined) base[key] = hostEnv[key];
+    }
+  }
+  if (!base.LANG) base.LANG = "C.UTF-8";
+  return buildSanitizedChildEnv({
+    purpose: "agent",
+    baseEnv: base,
+    overrides: {
+      ...buildLocalNoProxyEnv(hostEnv),
+      ...(driverEnv ?? {}),
+    },
+  });
+}
 
 export interface LaunchRunInput {
   checkTarget: () => void;
@@ -95,7 +150,7 @@ export interface LaunchRunInput {
   /** True when `canResume` was authorized exclusively via `warmSwitchFromReuseKey`. */
   warmSwitchResume?: boolean;
   remoteCheck?: () => void;
-  reviewInput?: Omit<NonNullable<AgentRunRecord["reviewInput"]>, "nativeReadOnly">;
+  review?: Awaited<ReturnType<typeof prepareReview>>;
   retry?: StartRunOptions["retry"];
   base: string;
   taskId: string;
@@ -145,6 +200,7 @@ export interface LaunchRunInput {
 }
 
 export interface LaunchedRunContext {
+  reviewCopy?: Awaited<ReturnType<typeof materializeReview>>;
   handle: LiveRunHandle;
   driver: HarnessRunDriver;
   initialRunRecord: AgentRunRecord;
@@ -855,7 +911,11 @@ export class RunSupervisor {
 
     input.summarySignal?.throwIfAborted();
 
-    if (input.retry && (!isReview || !input.reviewInput || input.canResume ||
+    if (isReview && (!input.review || input.canResume || input.reuseKey || input.extraDirs?.length ||
+        input.mcpServers?.length || input.inputAttachments?.length || input.fallbackInputAttachments?.length)) {
+      throw new MangosteenError("forbidden", "审查必须使用独立的固定输入");
+    }
+    if (input.retry && (!isReview || !input.review || input.canResume ||
         (input.retry.input.nativeReadOnly && !nativeReadOnly))) {
       throw new MangosteenError("forbidden", "目标模型无法保持原审查的只读隔离，请选择同等隔离的模型");
     }
@@ -866,19 +926,25 @@ export class RunSupervisor {
         throw new MangosteenError("forbidden", "远程询问必须使用独立只读沙箱");
       }
     }
-    const baseSpawnEnv = input.remoteCheck ? {
-      HOME: process.env.HOME, PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8",
-    } : buildSanitizedChildEnv({
-      purpose: "agent",
-      harness: input.target.harness,
-      overrides: {
-        ...(driverPlan.spawn.env ?? {}),
-        ...buildLocalNoProxyEnv(process.env),
-        ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
-        MANGOSTEEN_TASK_ID: input.taskId,
-        MANGOSTEEN_ROOT: input.base,
-      },
-    });
+    const baseSpawnEnv = isReview
+      ? buildReviewSpawnEnv(process.env, driverPlan.spawn.env)
+      : input.remoteCheck
+        ? {
+            HOME: process.env.HOME,
+            PATH: "/usr/local/bin:/usr/bin:/bin",
+            LANG: "C.UTF-8",
+          }
+        : buildSanitizedChildEnv({
+            purpose: "agent",
+            harness: input.target.harness,
+            overrides: {
+              ...(driverPlan.spawn.env ?? {}),
+              ...buildLocalNoProxyEnv(process.env),
+              ...(isGeneral ? { GIT_CEILING_DIRECTORIES: resolveHubBaseDir() } : {}),
+              MANGOSTEEN_TASK_ID: input.taskId,
+              MANGOSTEEN_ROOT: input.base,
+            },
+          });
     const spawnSpec = driverPlan.spawn;
     const osSandboxActive = nativeReadOnly;
     const capabilities: DriverCapabilities = {
@@ -898,7 +964,7 @@ export class RunSupervisor {
       id: input.runId,
       taskId: input.taskId,
       action: input.action,
-      ...(input.reviewInput ? { reviewInput: { ...input.reviewInput, nativeReadOnly } } : {}),
+      ...(input.review ? { reviewInput: { ...input.review.input, nativeReadOnly } } : {}),
       ...(input.retry ? { reviewRetry: input.retry.receipt } : {}),
       harness: input.target.harness,
       model: input.target.model,
@@ -919,6 +985,7 @@ export class RunSupervisor {
       ...(input.parentRunId ? { parentRunId: input.parentRunId } : {}),
     };
 
+    let reviewCopy: LaunchedRunContext["reviewCopy"];
     let runPersisted = false;
     let markedFailedOnAbort = false;
     let dispatchSeq = 0;
@@ -928,10 +995,12 @@ export class RunSupervisor {
     let watchdog: ReturnType<typeof setInterval> | undefined;
 
     try {
-      if (input.retry) {
-        await verifyReviewVersion(input.base, input.codeRoot, input.taskId, input.retry,
-          input.worktreeBaseBranch, input.worktreeBaseRef);
+      if (input.review) {
+        reviewCopy = await materializeReview(input.codeRoot, input.taskId, input.review);
+        const tip = await resolveBaseBranchTipAsync(input.base, input.worktreeBaseBranch, input.worktreeBaseRef);
+        if (tip !== input.review.input.baseBranchHead) return unavailableReview();
       }
+      const cwd = reviewCopy?.cwd ?? input.codeRoot;
       input.checkTarget();
       const persistedTask = await upsertTaskRun(input.base, input.taskId, initialRunRecord, {
         allocateDispatchSeq: input.action !== "summarize",
@@ -1047,7 +1116,7 @@ export class RunSupervisor {
         workerMode = "ephemeral";
         input.remoteCheck?.();
         child = spawn(spawnSpec.command, spawnSpec.args, {
-          cwd: input.codeRoot,
+          cwd,
           detached: true,
           stdio: spawnSpec.stdioPipe ? ["pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
           env: {
@@ -1211,7 +1280,7 @@ export class RunSupervisor {
       }
 
       const attachOptions: DriverAttachOptions = {
-        cwd: input.codeRoot,
+        cwd,
         prompt: effectivePrompt,
         ...(!downgradedWarmSwitch && input.developerInstructions ? { developerInstructions: input.developerInstructions } : {}),
         ...(!downgradedWarmSwitch && input.promptWithoutRolePrefix ? { promptWithoutRolePrefix: input.promptWithoutRolePrefix } : {}),
@@ -1344,11 +1413,11 @@ export class RunSupervisor {
         onWarning: (msg) => {
           appendLog(`\n[warning] ${msg}\n`);
         },
-        onApprovalRequest: input.remoteCheck ? () => false : createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
+        onApprovalRequest: isReview || input.remoteCheck ? () => false : createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
           ...(isPlan ? { allowedWritePaths: [taskPlanPath(input.base, input.taskId)] } : {}),
         }),
         onElicitationRequest: async (req) => {
-          if (input.remoteCheck && req.source !== "codex_user_input") return { action: "cancel" };
+          if ((isReview || input.remoteCheck) && req.source !== "codex_user_input") return { action: "cancel" };
           return this.deps.elicitationBroker.request(input.runId, req);
         },
         onCancelElicitation: (elicitationId, source) => {
@@ -1526,6 +1595,7 @@ export class RunSupervisor {
       watchdog.unref();
 
       return {
+        reviewCopy,
         handle,
         driver,
         initialRunRecord,
@@ -1559,6 +1629,7 @@ export class RunSupervisor {
         },
       };
     } catch (err) {
+      reviewCopy?.dispose();
       if (watchdog) clearInterval(watchdog);
       if (this.workerByRunId.has(input.runId)) {
         this.releaseWorkerForRun(input.runId, { healthy: false, reason: "launch_error" });

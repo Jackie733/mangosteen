@@ -16,6 +16,9 @@ export type TaskInteractionMode = (typeof TASK_INTERACTION_MODES)[number];
 export const TASK_BRANCH_MODES = ["spawn", "attach", "main_dir"] as const;
 export type TaskBranchMode = (typeof TASK_BRANCH_MODES)[number];
 
+export const TASK_WORKTREE_SETUP_STATUSES = ["pending", "ok", "failed", "skipped"] as const;
+export type TaskWorktreeSetupStatus = (typeof TASK_WORKTREE_SETUP_STATUSES)[number];
+
 export const BRANCH_REF_SOURCES = ["local", "remote"] as const;
 export type BranchRefSource = (typeof BRANCH_REF_SOURCES)[number];
 
@@ -236,7 +239,7 @@ export interface TaskWorktreeState {
   /** Exact baseline ref locked on task creation (e.g. `refs/heads/release/2.x` or `refs/remotes/origin/release/2.x`). */
   baseRef?: string | null;
   baseHead: string | null;
-  setupStatus?: "ok" | "failed" | "skipped";
+  setupStatus?: "pending" | "ok" | "failed" | "skipped";
   setupError?: string;
   copiedFiles?: string[];
   recycledAt?: number;
@@ -325,6 +328,7 @@ export interface TaskIndexEntry {
   observedCodeTreeHash?: string | null;
   /** Last observed base branch head commit hash cached on index for base-drift staleness consistency. */
   observedBaseBranchHead?: string | null;
+  observedBaselineHead?: string | null;
   attentionReason: string | null;
   /** True when the open task's latest assistant message carries unanswered structured questions. */
   hasPendingQuestions?: boolean;

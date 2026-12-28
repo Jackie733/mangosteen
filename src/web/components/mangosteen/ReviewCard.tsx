@@ -124,17 +124,19 @@ export function ReviewCard({
   const hasRawMarkdown = useMemo(() => isReviewMarkdownSubstantive(report), [report]);
   const verificationNote = report.verificationNote?.trim() ?? "";
 
+  const partial = report.evidence?.coverage === "partial";
+  const showVerdictBadge = !(partial && report.verdict === "pass");
   const toneClass =
     report.verdict === "block"
       ? "before:bg-destructive"
-      : report.verdict === "concern"
+      : report.verdict === "concern" || partial
         ? "before:bg-warning"
         : "before:bg-success";
 
   const iconClass =
     report.verdict === "block"
       ? "text-destructive-foreground"
-      : report.verdict === "concern"
+      : report.verdict === "concern" || partial
         ? "text-warning-foreground"
         : "text-success-foreground";
 
@@ -159,7 +161,7 @@ export function ReviewCard({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3.5 pb-2.5">
         <div className="flex min-w-0 items-center gap-2">
-          {report.verdict === "pass" ? (
+          {!partial && report.verdict === "pass" ? (
             <ShieldCheck aria-hidden="true" className={cn("size-4 shrink-0", iconClass)} />
           ) : (
             <ShieldAlert aria-hidden="true" className={cn("size-4 shrink-0", iconClass)} />
@@ -175,18 +177,30 @@ export function ReviewCard({
               {severitySummary}
             </span>
           )}
-          <Badge
-            size="sm"
-            variant={
-              report.verdict === "block"
-                ? "error"
-                : report.verdict === "concern"
-                  ? "warning"
-                  : "success"
-            }
-          >
-            {reviewVerdictLabel(report.verdict)}
-          </Badge>
+          {partial && (
+            <Badge
+              size="sm"
+              variant="warning"
+              data-testid={`review-partial-badge-${msg.id}`}
+            >
+              部分覆盖
+            </Badge>
+          )}
+          {showVerdictBadge && (
+            <Badge
+              size="sm"
+              variant={
+                report.verdict === "block"
+                  ? "error"
+                  : report.verdict === "concern"
+                    ? "warning"
+                    : "success"
+              }
+              data-testid={`review-verdict-badge-${msg.id}`}
+            >
+              {reviewVerdictLabel(report.verdict)}
+            </Badge>
+          )}
           <CopyReviewReportButton report={report} messageId={msg.id} />
         </div>
       </div>

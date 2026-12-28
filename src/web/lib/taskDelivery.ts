@@ -222,7 +222,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
             latestReview.reviewedBaseBranchHead !== currentBaseBranchHead,
         )),
   );
-  let reviewStatus: DeliveryReviewStatus = "none";
+  let reviewStatus: DeliveryReviewStatus = detail.reviewStale ? "unverified" : "none";
   if (latestReview) {
     const closedStale = Boolean(
       isClosed &&
@@ -238,7 +238,7 @@ export function deriveTaskDeliveryView(input: TaskDeliveryViewInput): TaskDelive
       closedStale || (!isClosed && (hashMismatch || reviewBaseDrifted || (detail.reviewStale && !diffConfirmsCurrentMatch)));
     if (stale) {
       reviewStatus = "stale";
-    } else if (!isClosed && (!reviewedHash || !currentCodeTreeHash)) {
+    } else if (latestReview.evidence?.coverage === "partial" || (!isClosed && (!reviewedHash || !currentCodeTreeHash))) {
       reviewStatus = "unverified";
     } else if (latestReview.verdict === "pass") {
       reviewStatus = "passed";
@@ -458,7 +458,7 @@ export function buildDeterministicDeliveryDraft(input: {
       verificationLines.push(`- ${check.name}：${label}`);
     }
   }
-  if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint && !input.reviewBaseDrifted) {
+  if (fingerprint && input.latestReview?.reviewedCodeTreeHash === fingerprint && input.latestReview.evidence?.coverage !== "partial" && !input.reviewBaseDrifted) {
     verificationLines.push(
       `- 代码审查：${input.latestReview.verdict}${input.latestReview.summary ? `（${input.latestReview.summary}）` : ""}`,
     );

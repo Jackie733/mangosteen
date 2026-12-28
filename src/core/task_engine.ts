@@ -1,3 +1,4 @@
+import { selectReview } from "./review_evidence.ts";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
@@ -299,6 +300,7 @@ export function computeTaskDetail(
     currentCodeTreeHash?: string | null;
     behindCommits?: number;
     currentBaseBranchHead?: string | null;
+    currentBaselineHead?: string | null;
     runtime?: RuntimeTaskSignals;
   } = {},
 ): TaskDetail {
@@ -311,6 +313,7 @@ export function computeTaskDetail(
   const signals = computeEffectiveTaskSignals(state, {
     currentCodeTreeHash,
     currentBaseBranchHead,
+    currentBaselineHead: opts.currentBaselineHead,
   });
   const hasCodeChanges = diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0;
   const hasOpenPr = !isClosed && state.delivery?.mode === "pr" && state.delivery.pr?.state === "open";
@@ -328,7 +331,7 @@ export function computeTaskDetail(
     opts.runtime,
   );
   return {
-    state,
+    state: { ...state, latestReview: selectReview(state, currentCodeTreeHash, currentBaseBranchHead, opts.currentBaselineHead) },
     derivedStatus,
     planMarkdown,
     diffStats,
@@ -385,12 +388,19 @@ export function getTask(
     currentCodeTreeHash?: string | null;
     behindCommits?: number;
     currentBaseBranchHead?: string | null;
+    currentBaselineHead?: string | null;
     runtime?: RuntimeTaskSignals;
   } = {},
 ): TaskDetail {
   const base = canonicalRoot(root);
   assertTaskId(taskId);
   const state = readTaskState(base, taskId);
+  if (opts.currentCodeTreeHash === undefined && opts.currentBaseBranchHead === undefined &&
+      (state.latestReview?.evidence || state.messages.some(m => m.reviewReport?.evidence))) {
+    const cached = readTaskIndex(base).tasks.find(t => t.id === state.id);
+    return computeTaskDetail(base, state, { ...opts, currentCodeTreeHash: cached?.observedCodeTreeHash,
+      currentBaseBranchHead: cached?.observedBaseBranchHead, currentBaselineHead: cached?.observedBaselineHead });
+  }
   return computeTaskDetail(base, state, opts);
 }
 
@@ -693,6 +703,7 @@ export async function appendTaskMessage(
     autoTitle?: boolean;
     pasteBlockHints?: TaskPasteBlockHint[];
     preserveUpdatedAt?: boolean;
+    reviewObservation?: { codeTreeHash: string | null; currentBaseBranchHead: string | null; baseHead?: string | null };
   },
   precondition?: { revision: number; check: () => void },
 ): Promise<{ state: TaskState; message: TaskMessage }> {
@@ -763,14 +774,33 @@ export async function appendTaskMessage(
         ? "default"
         : "derived"
       : current.titleSource;
+    // Archive and select in one project-lock transaction. Only an independent workspace
+    // observation may update the index, never a hash supplied by the returning reviewer.
+    const observation = input.reviewObservation;
+    const reviewUpdate: Pick<Partial<TaskState>, "latestReview"> = {};
+    if (input.reviewReport?.evidence) {
+      const cached = observation ? undefined : readTaskIndex(root).tasks.find(t => t.id === taskId);
+      reviewUpdate.latestReview = selectReview(
+        { ...current, messages: nextMessages },
+        observation?.codeTreeHash ?? cached?.observedCodeTreeHash,
+        observation?.currentBaseBranchHead ?? cached?.observedBaseBranchHead,
+        observation?.baseHead ?? cached?.observedBaselineHead,
+      );
+    }
     return {
       state: {
         ...current,
+        ...reviewUpdate,
         title: derivedTitle,
         ...(nextTitleSource ? { titleSource: nextTitleSource } : {}),
         messages: nextMessages,
         attentionReason: input.role === "user" ? null : current.attentionReason,
       },
+      ...(observation ? {
+        observedCodeTreeHash: observation.codeTreeHash,
+        observedBaseBranchHead: observation.currentBaseBranchHead,
+        observedBaselineHead: observation.baseHead ?? observation.currentBaseBranchHead,
+      } : {}),
       ...(input.preserveUpdatedAt ? { preserveUpdatedAt: true } : {}),
     };
   });
@@ -1115,13 +1145,14 @@ export async function recordTaskReview(
   taskId: string,
   report: ReviewReport,
 ): Promise<TaskState> {
+  if (report.evidence) {
+    const { state } = await appendTaskMessage(root, taskId, {
+      role: "reviewer", text: report.markdown || report.summary, reviewReport: report,
+    });
+    return state;
+  }
   return mutateTask(root, taskId, undefined, (current) => ({
-    state: {
-      ...current,
-      latestReview: report,
-    },
-    ...(report.reviewedCodeTreeHash ? { observedCodeTreeHash: report.reviewedCodeTreeHash } : {}),
-    ...(report.reviewedBaseBranchHead ? { observedBaseBranchHead: report.reviewedBaseBranchHead } : {}),
+    state: { ...current, latestReview: current.latestReview?.evidence ? current.latestReview : report },
   }));
 }
 
