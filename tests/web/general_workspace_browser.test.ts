@@ -381,17 +381,20 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       const promotedTaskId = new URL(page.url()).searchParams.get("task")!;
       expect(promotedTaskId).toMatch(/^task-/);
 
-      // Navigate back to the original general conversation: verify it was auto-closed, shows the promotion jump banner,
-      // keeps the Promote button available for multi-project splitting, and clicking the target jumps back to PromoUI.
+      // Navigate back to the original general conversation: verify it was auto-closed, keeps the Promote button
+      // directly in the header for multi-project splitting, surfaces promoted links in TaskControlPopover,
+      // and clicking the target jumps back to PromoUI.
       await page.goto(
         `${server.url}/?project=${encodeURIComponent(GENERAL_WORKSPACE_ID)}&task=${encodeURIComponent(generalTaskId)}`,
         { waitUntil: "networkidle0" },
       );
-      await page.waitForSelector('[data-testid="general-promoted-banner"]', { timeout: 10_000 });
-      await page.waitForSelector('[data-testid="header-promote-btn"]');
-      const bannerText = await page.$eval('[data-testid="general-promoted-banner"]', (el) => el.textContent ?? "");
-      expect(bannerText).toContain("PromoUI");
-      expect(bannerText).toContain("自定义缓存任务标题");
+      await page.waitForSelector('[data-testid="header-promote-btn"]', { visible: true, timeout: 10_000 });
+      await page.waitForSelector('[data-testid="header-delivery-trigger"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="header-delivery-trigger"]');
+      await page.waitForSelector('[data-testid="popover-provenance-section"]', { visible: true, timeout: 10_000 });
+      const provenanceText = await page.$eval('[data-testid="popover-provenance-section"]', (el) => el.textContent ?? "");
+      expect(provenanceText).toContain("PromoUI");
+      expect(provenanceText).toContain("自定义缓存任务标题");
       await page.click(`[data-testid="promoted-target-${promotedTaskId}"]`);
       await page.waitForFunction(
         (targetProjId: string, expectedTaskId: string) => {

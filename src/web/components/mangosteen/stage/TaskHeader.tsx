@@ -1,4 +1,4 @@
-import { useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -231,6 +231,11 @@ export function TaskHeader({
   const [titleDraft, setTitleDraft] = useState("");
   const [controlPopoverOpen, setControlPopoverOpen] = useState(false);
   const deliveryTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setControlPopoverOpen(false);
+    setEditingTitle(false);
+  }, [projectId, selectedTaskId]);
 
   const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
   const rightPanelShowing = rightPanelOpen && Boolean(selectedTaskId && detail);
@@ -624,12 +629,18 @@ export function TaskHeader({
                             {localReceipt.shortLabel}
                           </span>
                           {localReceipt.targetBranch && (
-                            <span className="hidden font-mono text-[11px] text-[var(--text-secondary)] lg:inline">
+                            <span
+                              data-testid="delivery-receipt-branch"
+                              className="hidden font-mono text-[11px] text-[var(--text-secondary)] lg:inline"
+                            >
                               {localReceipt.targetBranch}
                             </span>
                           )}
                           {localReceipt.shortHash && (
-                            <span className="hidden font-mono text-[11px] text-[var(--text-tertiary)] xl:inline">
+                            <span
+                              data-testid="delivery-receipt-hash"
+                              className="hidden font-mono text-[11px] text-[var(--text-tertiary)] xl:inline"
+                            >
                               {localReceipt.shortHash}
                             </span>
                           )}

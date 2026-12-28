@@ -1007,10 +1007,14 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
       await page.waitForSelector(FEED_VIEWPORT);
 
-      // Delivery bar shows "Checks 未运行" and one-click "运行 Checks" without blocking merge.
-      await page.waitForSelector('[data-testid="delivery-bar-checks-not-run"]');
-      await page.waitForSelector('[data-testid="delivery-bar-run-checks-btn"]');
+      // TaskControlPopover shows "Checks 未运行" and one-click "运行 Checks" without blocking merge.
+      await page.waitForSelector('[data-testid="header-delivery-trigger"]', { visible: true, timeout: 10_000 });
+      await page.click('[data-testid="header-delivery-trigger"]');
+      await page.waitForSelector('[data-testid="delivery-bar-checks-not-run"]', { visible: true, timeout: 5_000 });
+      await page.waitForSelector('[data-testid="delivery-bar-run-checks-btn"]', { visible: true, timeout: 5_000 });
       expect(await page.$('[data-testid="delivery-bar-merge-btn"]')).not.toBeNull();
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="task-control-popover"]', { hidden: true, timeout: 5_000 });
 
       // Run /check -> fails (no automatic auto-heal!) and shows one-click "让主程修复" button on the system card.
       await page.type('[data-testid="composer-input"]', "/check");
@@ -1054,8 +1058,10 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         { timeout: 5_000 },
       );
 
-      // Open Delivery Dialog -> run Checks right inside the dialog -> passes without blocking merge!
-      await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]');
+      // Open Delivery Dialog from TaskControlPopover -> run Checks right inside the dialog -> passes without blocking merge!
+      await page.waitForSelector('[data-testid="header-delivery-trigger"]', { visible: true, timeout: 5_000 });
+      await page.click('[data-testid="header-delivery-trigger"]');
+      await page.waitForSelector('[data-testid="delivery-bar-merge-btn"]', { visible: true, timeout: 5_000 });
       await page.click('[data-testid="delivery-bar-merge-btn"]');
       await page.waitForSelector('[data-testid="delivery-dialog-run-checks-btn"]', { timeout: 5_000 });
       await page.click('[data-testid="delivery-dialog-run-checks-btn"]');
@@ -1065,7 +1071,9 @@ describe("Mangosteen v7 Browser E2E — Conversation, Composer & Scroll", () => 
         { timeout: 10_000 },
       );
       await page.keyboard.press("Escape");
-      await page.waitForSelector('[data-testid="delivery-bar-checks-passed"]', { timeout: 5_000 });
+      await page.waitForSelector('[data-testid="delivery-dialog"]', { hidden: true, timeout: 5_000 });
+      await page.click('[data-testid="header-delivery-trigger"]');
+      await page.waitForSelector('[data-testid="delivery-bar-checks-passed"]', { visible: true, timeout: 5_000 });
       expect(getTask(repoRoot, task.id).state.latestChecks?.allPassed).toBe(true);
       expect(pageErrors).toEqual([]);
     } finally {

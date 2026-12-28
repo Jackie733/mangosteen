@@ -214,8 +214,8 @@ export function TaskControlPopover({
     delivery.openForm(mode, returnEl);
   };
 
-  const handleSyncPrFromPopover = () => {
-    delivery.syncPr(triggerRef.current);
+  const handleSyncPrFromPopover = (syncTriggerEl: HTMLElement | null) => {
+    delivery.syncPr(syncTriggerEl);
   };
 
   const latestReviewFindings = state.latestReview?.findings?.filter(
@@ -390,6 +390,14 @@ export function TaskControlPopover({
                         <span data-testid="delivery-bar-checks-failed" className="font-medium text-[var(--status-danger-text)]">
                           Checks 失败
                         </span>
+                        {view.checksStale && (
+                          <span
+                            data-testid="delivery-bar-checks-stale"
+                            className="font-medium text-[var(--status-warning-text)]"
+                          >
+                            · {view.checksBaseDrifted ? "Checks 基线已过期" : "Checks 已过期"}
+                          </span>
+                        )}
                       </>
                     ) : view.checksStatus === "stale" ? (
                       <>
@@ -605,7 +613,7 @@ export function TaskControlPopover({
                           disabled={isDeliverySubmitting}
                           loading={delivery.busyAction === "sync-pr"}
                           data-testid="delivery-bar-sync-pr-btn"
-                          onClick={handleSyncPrFromPopover}
+                          onClick={(e) => handleSyncPrFromPopover(e.currentTarget)}
                         >
                           <RefreshCw aria-hidden="true" className="size-3" />
                           <span>同步 PR 状态</span>

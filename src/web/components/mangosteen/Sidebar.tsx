@@ -503,13 +503,32 @@ function SidebarGeneralSection({
           )}
           {items.length === 0 ? null : (
             <div>
-              <TaskRowsList
-                items={visibleItems}
-                projectId={GENERAL_WORKSPACE_ID}
-                isGeneral
-                onDirtyClosePrompt={onDirtyClosePrompt}
-                onForceDeletePrompt={onForceDeletePrompt}
-              />
+              {hasOverflow && expandedMore ? (
+                <ScrollArea
+                  className="h-auto"
+                  viewportProps={{
+                    className: "max-h-60",
+                    "data-testid": "general-scroll-viewport",
+                  }}
+                  overscrollContain
+                >
+                  <TaskRowsList
+                    items={visibleItems}
+                    projectId={GENERAL_WORKSPACE_ID}
+                    isGeneral
+                    onDirtyClosePrompt={onDirtyClosePrompt}
+                    onForceDeletePrompt={onForceDeletePrompt}
+                  />
+                </ScrollArea>
+              ) : (
+                <TaskRowsList
+                  items={visibleItems}
+                  projectId={GENERAL_WORKSPACE_ID}
+                  isGeneral
+                  onDirtyClosePrompt={onDirtyClosePrompt}
+                  onForceDeletePrompt={onForceDeletePrompt}
+                />
+              )}
 
               {hasOverflow && (
                 <div className="mt-0.5 px-2">

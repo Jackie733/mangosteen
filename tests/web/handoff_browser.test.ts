@@ -44,6 +44,19 @@ function makeMockDriver(): HarnessRunDriver {
   };
 }
 
+async function openHandoffDialog(page: Page) {
+  await page.waitForSelector('[data-testid="header-overflow-menu-btn"]', { visible: true, timeout: 10_000 });
+  await page.click('[data-testid="header-overflow-menu-btn"]');
+  await page.waitForSelector('[data-testid="header-handoff-btn"]', { visible: true, timeout: 10_000 });
+  await page.click('[data-testid="header-handoff-btn"]');
+}
+
+async function openTaskControlPopover(page: Page) {
+  await page.waitForSelector('[data-testid="header-delivery-trigger"]', { visible: true, timeout: 10_000 });
+  await page.click('[data-testid="header-delivery-trigger"]');
+  await page.waitForSelector('[data-testid="task-control-popover"]', { visible: true, timeout: 10_000 });
+}
+
 describe("Mangosteen v7 Browser E2E — Stage 2.1 One-Click Task Handoff", () => {
   runTest("opens handoff dialog, edits goal/brief, forks dirty current_state task, and navigates via provenance chips", async () => {
     const repoRoot = makeTempGitRepo();
@@ -96,10 +109,9 @@ describe("Mangosteen v7 Browser E2E — Stage 2.1 One-Click Task Handoff", () =>
         }
       });
 
-      // 1. Open clean task -> verify `包含未提交改动` option is disabled.
+      // 1. Open clean task -> open Handoff from overflow menu -> verify `包含未提交改动` option is disabled.
       await page.goto(`${server.url}/?task=${cleanTask.id}`, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="header-handoff-btn"]');
-      await page.click('[data-testid="header-handoff-btn"]');
+      await openHandoffDialog(page);
       await page.waitForSelector('[data-testid="handoff-task-dialog"]');
       await page.waitForSelector('[data-testid="handoff-origin-current_state"]');
       const cleanCurrentStateDisabled = await page.$eval(
@@ -112,10 +124,9 @@ describe("Mangosteen v7 Browser E2E — Stage 2.1 One-Click Task Handoff", () =>
         timeout: 5_000,
       });
 
-      // 2. Open dirty task -> open handoff dialog, edit title/goal/brief, choose current_state, submit.
+      // 2. Open dirty task -> open handoff dialog from overflow menu, edit title/goal/brief, choose current_state, submit.
       await page.goto(`${server.url}/?task=${dirtyTask.id}`, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="header-handoff-btn"]');
-      await page.click('[data-testid="header-handoff-btn"]');
+      await openHandoffDialog(page);
       await page.waitForSelector('[data-testid="handoff-task-dialog"]');
       await page.waitForSelector('[data-testid="handoff-brief-textarea"]');
 
@@ -172,7 +183,8 @@ describe("Mangosteen v7 Browser E2E — Stage 2.1 One-Click Task Handoff", () =>
       const newTaskId = new URL(page.url()).searchParams.get("task")!;
       expect(newTaskId).not.toBe(dirtyTask.id);
 
-      await page.waitForSelector('[data-testid="provenance-handed-off-from"]', { timeout: 10_000 });
+      await openTaskControlPopover(page);
+      await page.waitForSelector('[data-testid="provenance-handed-off-from"]', { visible: true, timeout: 10_000 });
       const fromChipText = await page.$eval(
         '[data-testid="provenance-handed-off-from"]',
         (el) => el.textContent?.trim() ?? "",
@@ -188,14 +200,15 @@ describe("Mangosteen v7 Browser E2E — Stage 2.1 One-Click Task Handoff", () =>
       expect(fs.readFileSync(path.join(newState.worktree.path!, "hello.ts"), "utf8")).toContain("dirty-handoff");
       expect(fs.readFileSync(path.join(newState.worktree.path!, "draft-notes.txt"), "utf8")).toContain("carry me over");
 
-      // 4. Click `交接自` provenance chip -> navigates back to source task and shows `已交接至 Forked E2E Task`.
+      // 4. Click `交接自` provenance chip -> navigates back to source task and shows `已交接至 Forked E2E Task` in TaskControlPopover.
       await page.click('[data-testid="provenance-handed-off-from"]');
       await page.waitForFunction(
         (srcId) => new URL(window.location.href).searchParams.get("task") === srcId,
         { timeout: 10_000 },
         dirtyTask.id,
       );
-      await page.waitForSelector(`[data-testid="provenance-handed-off-to-${newTaskId}"]`, { timeout: 10_000 });
+      await openTaskControlPopover(page);
+      await page.waitForSelector(`[data-testid="provenance-handed-off-to-${newTaskId}"]`, { visible: true, timeout: 10_000 });
       const toChipText = await page.$eval(
         `[data-testid="provenance-handed-off-to-${newTaskId}"]`,
         (el) => el.textContent?.trim() ?? "",
