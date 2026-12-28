@@ -81,7 +81,7 @@ export function promptBudgetBytes(windowTokens?: number, request = ""): number {
 
 const REQUIRED = new Set([
   "role_prefix", "review_role", "oracle_role", "delivery_role", "mode_switch", "mode_directive", "task_workspace",
-  "user_message", "user_focus", "output_format", "delegated_results",
+  "user_message", "user_focus", "output_format",
 ]);
 const RETENTION_RANK: Readonly<Record<string, number>> = {
   mentions: 95,
@@ -409,7 +409,6 @@ function buildTaskWorkspaceSection(input: {
 }
 
 export function buildTurnPromptWithMetrics(input: {
-  delegatedResults?: string;
   budgetBytes?: number;
   projectRoot: string;
   codeRoot: string;
@@ -736,9 +735,6 @@ export function buildTurnPromptWithMetrics(input: {
     if (requirements) entries.push(makeSectionEntry("recent_requests", "近期澄清与修改要求", 2, requirements));
   }
 
-  if (input.delegatedResults) {
-    entries.push(makeSectionEntry("delegated_results", "只读委派结果", 7, input.delegatedResults));
-  }
   // Dynamic user message at the tail (0-byte wrapper on unchanged native_resume).
   if (entries.length === 0) {
     return finalizePromptSections([makeSectionEntry("user_message", "当前用户消息", 8, input.userText)], input.budgetBytes ?? promptBudgetBytes(undefined, input.userText));

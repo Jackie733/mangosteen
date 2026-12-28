@@ -812,34 +812,39 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     }
   });
 
-  test("M6 concurrency: POST /turns, requestDelegation, and queued-turn drain racing against rewind, close, delete, and sync-pr", async () => {
+  test("M6 concurrency: active /ask oracle, POST /turns, and queued-turn drain racing against rewind, close, delete, and sync-pr", async () => {
     const repo = makeTempGitRepo();
     await initProject(repo, { checks: { commands: [] } });
     const { recordTaskDelivery } = await import("../../src/core/engine.ts");
 
     let endLead!: () => void;
+    let endOracle!: () => void;
     let onLeadCancel: (() => void) | undefined;
     let holdLeadOnCancel = false;
-    let releaseChild!: () => void;
-    let lastReqDel: ((req: unknown) => Promise<{ runId: string }>) | undefined;
     const driver: HarnessRunDriver = {
       id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false }),
       attach: (_child, options) => {
-        lastReqDel = options.requestDelegation;
+        const isOracle = options.permissionPolicy === "active_review";
         const done = new Promise<{ exitCode: number }>((resolve) => {
-          endLead = () => {
-            options.onReplyText("lead done");
+          const finish = () => {
+            options.onReplyText(isOracle ? "oracle done" : "lead done");
             resolve({ exitCode: 0 });
           };
+          if (isOracle) endOracle = finish;
+          else endLead = finish;
         });
         return {
           driverId: "mock",
           capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
           done,
           cancel: () => {
+            if (isOracle) {
+              endOracle();
+              return;
+            }
             onLeadCancel?.();
             if (!holdLeadOnCancel) endLead();
           },
@@ -874,15 +879,6 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
         },
       ],
       driverRegistry: new RunDriverRegistry([driver]),
-      delegationTimeouts: { timeoutMs: 30_000, cancelGraceMs: 200 },
-      delegationBackend: {
-        verifiedTargets: [{ harness: "codex", model: "reader" }],
-        runTextOnly: (_req, signal) =>
-          new Promise((resolve) => {
-            releaseChild = () => resolve({ summary: "ok" });
-            signal.addEventListener("abort", () => setTimeout(() => resolve({ summary: "aborted" }), 60));
-          }),
-      },
     });
     const server = await startMangosteenServer({
       root: repo,
@@ -929,18 +925,20 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
       },
     });
 
-    // Launch lead + child delegation, then finish lead while child remains live.
+    // Complete a lead turn so there is a rewindable user message, then launch an active /ask oracle.
     await executor.dispatchTaskTurn(repo, task.id, {
-      text: "work with child",
-      delegation: { kind: "research", objective: "check", files: ["shared.ts"] },
+      text: "initial turn",
       runnerOverride: { harness: "agy", model: "lead" },
     });
-    await lastReqDel!({ kind: "research" });
     endLead();
-    await Bun.sleep(80);
+    await executor.waitForTaskSettled(repo, task.id, 3_000);
+    await executor.consultTask(repo, task.id, {
+      question: "inspect architecture",
+      target: { harness: "codex", model: "reader" },
+    });
     const userMsgId = readTaskState(repo, task.id).messages.find((m) => m.role === "user")!.id;
 
-    // 1. POST /rewind MUST return 409 while child delegation is running!
+    // 1. POST /rewind MUST return 409 while /ask oracle is running!
     const rewindBusy = await fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -948,7 +946,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     });
     expect(rewindBusy.status).toBe(409);
 
-    // 2. POST /deliver/sync-pr (non-force) MUST retain worktree with task_busy while child delegation is running!
+    // 2. POST /deliver/sync-pr (non-force) MUST retain worktree with task_busy while /ask oracle is running!
     const syncBusyRes = await fetch(`${server.url}/api/tasks/${task.id}/deliver/sync-pr`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -960,7 +958,7 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     expect(syncBusy.retainedWorktree).toBe(true);
     expect(syncBusy.retainReason).toBe("task_busy");
 
-    // 3. POST /deliver/sync-pr (forceDiscardWorktree=true) MUST return 409 while child delegation is running!
+    // 3. POST /deliver/sync-pr (forceDiscardWorktree=true) MUST return 409 while /ask oracle is running!
     const syncForceBusy = await fetch(`${server.url}/api/tasks/${task.id}/deliver/sync-pr`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -968,8 +966,8 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     });
     expect(syncForceBusy.status).toBe(409);
 
-    // 4. Settle child -> POST /rewind succeeds cleanly!
-    releaseChild();
+    // 4. Settle oracle -> POST /rewind succeeds cleanly!
+    endOracle();
     await executor.waitForTaskSettled(repo, task.id, 3_000);
     const rewindOk = await fetch(`${server.url}/api/tasks/${task.id}/rewind`, {
       method: "POST",
@@ -978,20 +976,18 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     });
     expect(rewindOk.status).toBe(200);
 
-    // 5. Concurrent requestDelegation & queued-turn drain racing against POST /close are blocked with 409/conflict!
+    // 5. Concurrent POST /turns & queued-turn drain racing against POST /close are blocked with 409/conflict!
     const taskDrain = await createTask(repo, { title: "Drain Race Task" });
     await createTaskWorktree(repo, taskDrain.id);
     const { enqueueTurn } = await import("../../src/core/engine.ts");
     await executor.dispatchTaskTurn(repo, taskDrain.id, {
       text: "active lead before close",
-      delegation: { kind: "research", objective: "check", files: ["shared.ts"] },
       runnerOverride: { harness: "agy", model: "lead" },
     });
-    const reqDelWhileLive = lastReqDel!;
     await enqueueTurn(repo, taskDrain.id, { text: "queued turn must not drain during close", mode: "auto" });
 
     // Start close with a deterministic barrier inside withTaskDrainLock:
-    // drain lock synchronously blocks requestDelegation, POST /turns, and queued-turn drain!
+    // drain lock synchronously blocks POST /turns and queued-turn drain!
     const drainEntered = Promise.withResolvers<void>();
     holdLeadOnCancel = true;
     onLeadCancel = () => drainEntered.resolve();
@@ -1002,7 +998,6 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     });
     await drainEntered.promise;
     onLeadCancel = undefined;
-    await expect(reqDelWhileLive({ kind: "research" })).rejects.toThrow();
     const racingTurn = await fetch(`${server.url}/api/tasks/${taskDrain.id}/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1018,46 +1013,5 @@ describe("MAS concurrency hardening: locks, OCC baseline drift, review parsing, 
     expect(closedState.status).toBe("closed");
     // Queued turn must NOT have been dispatched during drain.
     expect(closedState.messages.some((m) => m.text === "queued turn must not drain during close")).toBeFalse();
-
-    // 6. Rejected delegated turn (oversize >32 KiB, symlink, main_dir) leaves ZERO orphaned user messages & ZERO leaked checkpoint refs!
-    const taskReject = await createTask(repo, { title: "Reject Clean Rollback Task" });
-    const wtReject = await createTaskWorktree(repo, taskReject.id);
-    fs.writeFileSync(path.join(wtReject.path!, "huge.txt"), "x".repeat(33 * 1024), "utf8");
-    fs.symlinkSync("/etc/hosts", path.join(wtReject.path!, "sym.txt"));
-
-    await expect(
-      executor.dispatchTaskTurn(repo, taskReject.id, {
-        text: "oversize should rollback",
-        delegation: { kind: "research", objective: "check", files: ["huge.txt"] },
-        runnerOverride: { harness: "agy", model: "lead" },
-      }),
-    ).rejects.toThrow();
-    await expect(
-      executor.dispatchTaskTurn(repo, taskReject.id, {
-        text: "symlink should rollback",
-        delegation: { kind: "research", objective: "check", files: ["sym.txt"] },
-        runnerOverride: { harness: "agy", model: "lead" },
-      }),
-    ).rejects.toThrow();
-    expect(readTaskState(repo, taskReject.id).messages.filter((m) => m.role === "user")).toHaveLength(0);
-    const leakedCpRefs = execFileSync(
-      "git",
-      ["-C", repo, "for-each-ref", "--format=%(refname)", `refs/mangosteen/checkpoints/${taskReject.id}/`],
-      { encoding: "utf8" },
-    ).trim();
-    expect(leakedCpRefs).toBe("");
-
-    // main_dir task (worktree disabled) rejects upfront with zero orphaned messages/refs!
-    const mainDirRepo = makeTempGitRepo();
-    await initProject(mainDirRepo, { checks: { commands: [] }, worktree: { enabled: false } });
-    const taskMainDir = await createTask(mainDirRepo, { title: "Main Dir Reject" });
-    await expect(
-      executor.dispatchTaskTurn(mainDirRepo, taskMainDir.id, {
-        text: "main_dir should reject",
-        delegation: { kind: "research", objective: "check", files: ["shared.ts"] },
-        runnerOverride: { harness: "agy", model: "lead" },
-      }),
-    ).rejects.toThrow();
-    expect(readTaskState(mainDirRepo, taskMainDir.id).messages).toHaveLength(0);
   }, 20000);
 });

@@ -1,4 +1,3 @@
-import { isBackendTargetVerified, parseGrant, pendingBrief } from "./executor/delegation.ts";
 import { selectReview } from "../core/review_evidence.ts";
 import { prepareReview } from "./executor/review_workspace.ts";
 import * as fs from "node:fs";
@@ -140,7 +139,6 @@ export type {
 };
 
 export class HubExecutor {
-  private readonly delegationBackend: HubExecutorOptions["delegationBackend"];
   private readonly pendingReviewRetries = new Map<string, Promise<string>>();
   private readonly listeners = new Set<(event: Record<string, unknown>) => void>();
   private readonly driverRegistry: RunDriverRegistry;
@@ -155,7 +153,6 @@ export class HubExecutor {
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(options: HubExecutorOptions = {}) {
-    this.delegationBackend = options.delegationBackend;
     this.driverRegistry = options.driverRegistry ?? new RunDriverRegistry(DEFAULT_RUN_DRIVERS);
     this.getHubPreferences =
       options.getHubPreferences ??
@@ -216,7 +213,6 @@ export class HubExecutor {
         this.harnessCatalog.updateDiscoveredCustomAcpModels(agentId, models);
       },
       workerPoolOptions: options.workerPoolOptions,
-      delegationTimeouts: options.delegationTimeouts,
     });
 
     this.sessions = new SessionCoordinator();
@@ -590,7 +586,7 @@ export class HubExecutor {
     root: string,
     taskId: string,
     runId?: string,
-    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean; includeDelegations?: boolean },
+    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean; includeAuxiliary?: boolean },
   ): Promise<boolean> {
     return this.supervisor.cancelTaskRun(root, taskId, runId, opts);
   }
@@ -682,7 +678,7 @@ export class HubExecutor {
 
   // Recommendations belong to the executing node. The browser never combines catalogs.
   recoveryTarget(failed: AgentRunRecord, runs: AgentRunRecord[]): ModelTarget | null {
-    if (failed.rewound || (failed.action === "review" && !failed.reviewInput?.snapshot)) return null;
+    if (failed.rewound || (failed.action === "review" && !failed.reviewInput)) return null;
     return this.eligibleTarget(this.getHarnessesSnapshot(), failed.action, failed, runs);
   }
 
@@ -734,19 +730,6 @@ export class HubExecutor {
     } finally {
       this.pendingReviewRetries.delete(key);
     }
-  }
-
-  private delegationTarget(lead: ModelTarget) {
-    const backend = this.delegationBackend;
-    if (!backend?.verifiedTargets.length) return null;
-    const allowedTargets = backend.verifiedTargets.filter(t => isBackendTargetVerified(backend, t));
-    if (!allowedTargets.length) return null;
-    const prefs = this.getHubPreferences();
-    return pickEligibleTarget({
-      current: lead, harnesses: this.getHarnessesSnapshot(), allowedTargets,
-      modelVisibility: prefs.modelVisibility, billingOverrides: prefs.observability?.billingOverrides,
-      ...summarizeTelemetry(),
-    });
   }
 
   /**
@@ -852,29 +835,6 @@ export class HubExecutor {
   }
 
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
-    if (input.delegation !== undefined) {
-      const delegation = parseGrant(input.delegation);
-      if (input.runnerOverride) validateModelTarget(input.runnerOverride, "runnerOverride");
-      if (!this.delegationBackend?.verifiedTargets.length) {
-        throw new MangosteenError("forbidden", "本节点未验证只读委派后端，请手动审查");
-      }
-      if (this.supervisor.delegations.forTask(makeTaskKey(root, taskId))) {
-        throw new MangosteenError("conflict", "任务已有运行中的委派，请继续普通对话");
-      }
-      const state = readTaskState(root, taskId);
-      const catalog = this.getHarnessesSnapshot();
-      const rawLead = input.runnerOverride ?? (state.runs.some(r => !r.rewound && (r.action === "turn" || r.action === "plan"))
-        ? resolveConversationTarget(catalog, state.runs, this.getHubPreferences().modelVisibility)
-        : this.eligibleTarget(catalog, "turn"));
-      const lead = rawLead ? resolveTargetVariant(rawLead, catalog) : null;
-      if (!lead || targetBlockReason(lead, catalog, this.getHubPreferences().modelVisibility, true) ||
-          !this.delegationTarget(lead) ||
-          !this.driverRegistry.capabilitiesFor({ target: lead, action: "turn",
-            targetHarnessInfo: catalog.find(h => h.id === lead.harness) })?.controlledDelegation) {
-        throw new MangosteenError("forbidden", "主程缺少受控委派通道或没有合格的只读模型，请手动审查");
-      }
-      return this.turns.dispatchTaskTurn(root, taskId, { ...input, delegation });
-    }
     return this.turns.dispatchTaskTurn(root, taskId, input);
   }
 
@@ -1194,11 +1154,11 @@ export class HubExecutor {
       targetHarnessInfo: info, extraDirs, mcpSignature: signature,
     });
     const boundary = (signature: string, info = targetHarnessInfo) =>
-      opts.remotePlan || opts.delegation || opts.action === "review" || opts.action === "ask"
+      opts.remotePlan || opts.action === "review" || opts.action === "ask"
         ? undefined
         : this.supervisor.executionKey(boundaryInput(signature, info));
     const reuseKey = boundary(effectiveMcp.signature);
-    const warmSwitchFromReuseKey = opts.remotePlan || opts.delegation || opts.action === "review" || opts.action === "ask"
+    const warmSwitchFromReuseKey = opts.remotePlan || opts.action === "review" || opts.action === "ask"
       ? undefined
       : this.supervisor.resolveWarmPlanSwitchReuseKey(boundaryInput(effectiveMcp.signature));
     const { bucketKey, matchedBucketKey, existingCursor, canResume, warmSwitchResume, handoffMode, handoffReason } =
@@ -1225,8 +1185,6 @@ export class HubExecutor {
     let nativeSlashPrompt: NativeSlashPromptPayload | undefined;
     let fallbackNativeSlashPrompt: (() => NativeSlashPromptPayload) | undefined;
     let review: LaunchRunInput["review"];
-    let requestDelegation: LaunchRunInput["requestDelegation"];
-    let brief: ReturnType<typeof pendingBrief> | undefined;
     let codeTreeBefore: string | null = null;
     let headBefore: string | null = null;
     let baseBranchHeadBefore: string | null = null;
@@ -1296,16 +1254,18 @@ export class HubExecutor {
       review = await prepareReview(base, codeRoot, task, runId, opts.userMessageId!, {
         budgetBytes, outputLanguage, userFocus: opts.userText,
       }, opts.retry?.input);
-      if (!opts.retry) {
+      if (review.mode === "direct" || !opts.retry) {
         cleanup.capturedReviewRef = reviewRefName(opts.taskId, runId);
+      }
+      if (review.mode === "pinned" && !opts.retry) {
         cleanup.reviewManifestPath = path.join(runsDir, `${runId}.review.json`);
       }
       codeTreeBefore = review.input.codeTreeHash;
-      headBefore = review.input.snapshot!.commit;
+      headBefore = review.commit;
       baseBranchHeadBefore = review.input.baseBranchHead;
-      prompt = review.manifest.prompt.prompt;
-      promptSections = review.manifest.prompt.sections;
-      truncatedSections = review.manifest.prompt.truncatedSections;
+      prompt = review.prompt.prompt;
+      promptSections = review.prompt.sections;
+      truncatedSections = review.prompt.truncatedSections;
     } else {
       const [insp, syncBaseline] = isGeneral
         ? [null, null]
@@ -1317,25 +1277,6 @@ export class HubExecutor {
       headBefore = insp?.head ?? null;
       baseBranchHeadBefore = insp?.currentBaseBranchHead ?? null;
       gitSyncBefore = syncBaseline;
-      if (opts.action === "turn" && !opts.remotePlan && !opts.forceNativeCompact && !opts.userText.trimStart().startsWith("/")) {
-        brief = pendingBrief(persisted.messages, codeTreeBefore, baseBranchHeadBefore, insp?.baseHead ?? null);
-      }
-      if (opts.delegation) {
-        const backend = this.delegationBackend;
-        const pick = () => this.delegationTarget(target);
-        if (!backend || opts.action !== "turn" || opts.dispatchReason !== "user" || !opts.userMessageId ||
-            !this.driverRegistry.capabilitiesFor({ target, action: "turn", targetHarnessInfo })?.controlledDelegation || !pick()) {
-          throw new MangosteenError("forbidden", "主程缺少受控委派通道或没有合格的只读模型，请手动审查");
-        }
-        requestDelegation = await this.supervisor.delegations.tool({
-          root: base, task, parentId: runId, messageId: opts.userMessageId, grant: opts.delegation,
-          tree: codeTreeBefore, tip: baseBranchHeadBefore, baseline: insp?.baseHead ?? null, backend, pick,
-          active: () => {
-            const handle = this.supervisor.getActiveHandle(base, opts.taskId);
-            return handle?.runId === runId && handle.status === "running" && !handle.cancelled;
-          },
-        });
-      }
       const [upstreamChangedFiles, externalCodeChanges] = await Promise.all([
         !isGeneral && insp && insp.behindCommits > 0 && insp.baseHead && insp.currentBaseBranchHead
           ? listUpstreamChangedFiles(base, insp.baseHead, insp.currentBaseBranchHead, 15).catch(() => [])
@@ -1372,7 +1313,6 @@ export class HubExecutor {
         codeRoot,
         task,
         userText: opts.userText,
-        delegatedResults: brief?.text,
         mode: effectiveMode,
         workspaceKind,
         handoffMode,
@@ -1454,7 +1394,6 @@ export class HubExecutor {
             codeRoot,
             task,
             userText: opts.userText,
-            delegatedResults: brief?.text,
             mode: effectiveMode,
             workspaceKind,
             handoffMode: "fresh_handoff",
@@ -1564,9 +1503,6 @@ export class HubExecutor {
     );
 
     const launched = await this.supervisor.launchRun({
-      requestDelegation,
-      delegationKind: opts.delegation?.kind,
-      deliveredChildren: brief?.ids,
       reuseKey,
       ...(warmSwitchFromReuseKey ? { warmSwitchFromReuseKey } : {}),
       ...(warmSwitchResume ? { warmSwitchResume } : {}),
@@ -1620,6 +1556,7 @@ export class HubExecutor {
             worktreeBranch: task.worktree.branch,
             worktreeBaseBranch: task.worktree.baseBranch,
             worktreeBaseRef: task.worktree.baseRef,
+            worktreeBaseHead: task.worktree.baseHead,
           }
         : {}),
       trackedCheckCommands,
@@ -1627,8 +1564,6 @@ export class HubExecutor {
         (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
     });
 
-    // Persist the receipt before a fast completion can drain the next queued turn.
-    if (brief?.ids.length) await launched.commitStartMetadata();
     this.pipeline.attach({
       base,
       codeRoot,
@@ -1659,7 +1594,7 @@ export class HubExecutor {
       launched,
     });
 
-    if (!brief?.ids.length) await launched.commitStartMetadata();
+    await launched.commitStartMetadata();
     return runId;
   }
 }

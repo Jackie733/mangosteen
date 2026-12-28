@@ -56,6 +56,7 @@ export {
   resolvePasteBlocksFromHints,
   appendTaskMessage,
   removeTaskMessage,
+  trimTaskMessages,
   enqueueTurn,
   peekQueuedTurn,
   removeQueuedTurn,

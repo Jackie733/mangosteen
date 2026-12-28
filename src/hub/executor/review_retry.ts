@@ -42,7 +42,7 @@ export function resolveReviewRetry(root: string, task: TaskState, request: Retur
   const source = task.runs.find(run => run.id === receipt.retryOfRunId);
   if (task.status !== "open" || !source || source.taskId !== task.id || source.rewound ||
       source.action !== "review" || source.status !== "failed" || source.dispatchReason !== "slash_review" ||
-      !source.reviewInput?.snapshot) return unavailableReview();
+      !source.reviewInput) return unavailableReview();
 
   // Look up a lost response before comparing revisions. Acceptance itself advances the task.
   const accepted = task.runs.find(run => run.reviewRetry?.idempotencyKey === receipt.idempotencyKey);

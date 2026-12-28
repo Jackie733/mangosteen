@@ -412,7 +412,6 @@ export interface TaskSummary extends TaskIndexEntry {
 }
 
 export interface TaskDetail {
-  delegationVersions?: Record<string, "unknown" | "matching" | "stale">;
   recoveryTarget?: ModelTarget | null;
   /** Transient UI hint for failed native-sandbox reviews. The executor rechecks on launch. */
   nativeReviewTargets?: ModelTarget[];

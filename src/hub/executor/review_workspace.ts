@@ -37,6 +37,23 @@ type Manifest = {
   prompt: ReturnType<typeof buildReviewPromptWithMetrics>;
 };
 
+export interface PreparedReview {
+  mode: "direct" | "pinned";
+  input: Omit<ReviewInput, "nativeReadOnly">;
+  commit: string;
+  keys: { requirements: string; scope: string };
+  diff: string;
+  incremental: string;
+  prompt: ReturnType<typeof buildReviewPromptWithMetrics>;
+  /** Populated only in pinned-copy mode (`MANGOSTEEN_REVIEW_PINNED_COPY=1` or retrying a legacy snapshot run). */
+  manifest?: Manifest;
+}
+
+export function isPinnedReviewCopyEnabled(): boolean {
+  const raw = (process.env.MANGOSTEEN_REVIEW_PINNED_COPY ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+}
+
 const digest = (data: string) => createHash("sha256").update(data).digest("hex");
 const MAX_FILE = 8 * 1024 * 1024;
 const MAX_TOTAL = 256 * 1024 * 1024;
@@ -389,20 +406,22 @@ export function pruneSupersededReviewArtifacts(
   }
 
   // 2. Keep the latest retryable failed review run (matches `resolveReviewRetry` rules).
-  const lastNonSummarize = state.runs.filter((r) => r.action !== "summarize").at(-1);
+  const lastNonSummarize = state.runs.filter((r) => r.action !== "summarize" && r.action !== "ask").at(-1);
   if (
     lastNonSummarize &&
     !lastNonSummarize.rewound &&
     lastNonSummarize.action === "review" &&
     lastNonSummarize.status === "failed" &&
     lastNonSummarize.dispatchReason === "slash_review" &&
-    lastNonSummarize.reviewInput?.snapshot &&
+    lastNonSummarize.reviewInput &&
     !state.runs.some((r) => r.reviewRetry?.retryOfRunId === lastNonSummarize.id)
   ) {
     keepRefRunIds.add(lastNonSummarize.id);
-    keepManifestRunIds.add(lastNonSummarize.id);
-    keepRefRunIds.add(lastNonSummarize.reviewInput.snapshot.runId);
-    keepManifestRunIds.add(lastNonSummarize.reviewInput.snapshot.runId);
+    if (lastNonSummarize.reviewInput.snapshot) {
+      keepManifestRunIds.add(lastNonSummarize.id);
+      keepRefRunIds.add(lastNonSummarize.reviewInput.snapshot.runId);
+      keepManifestRunIds.add(lastNonSummarize.reviewInput.snapshot.runId);
+    }
   }
 
   // 3. Keep one Git ref for the latest full reviewed commit per scope so incremental re-review stays GC-safe.
@@ -429,6 +448,8 @@ export function pruneSupersededReviewArtifacts(
       [...state.runs].reverse().find((r) => r.reviewInput?.snapshot?.commit === commit);
     if (matchedRun?.reviewInput?.snapshot) {
       keepRefRunIds.add(matchedRun.reviewInput.snapshot.runId);
+    } else if (msgRunId) {
+      keepRefRunIds.add(msgRunId);
     }
   }
 
@@ -454,53 +475,17 @@ export function pruneSupersededReviewArtifacts(
   }
 }
 
-/** Read only named regular blobs from an existing checkpoint. Never consult the live checkout. */
-export async function checkpointTexts(root: string, commit: string, paths: string[]) {
-  if (!paths.length) return [];
-  const entries = (await git(root, ["ls-tree", "-z", "-l", commit, "--", ...paths])).toString().split("\0");
-  const byName = new Map<string, File>();
-  for (const row of entries) {
-    if (!row) continue;
-    const tab = row.indexOf("\t");
-    if (tab < 0) continue;
-    const [mode, kind, oid, bytes] = row.slice(0, tab).split(/\s+/);
-    const name = row.slice(tab + 1);
-    const size = Number(bytes);
-    if (kind !== "blob" || !/^100(644|755)$/.test(mode!) || !visibleReviewPath(name) ||
-        !Number.isSafeInteger(size) || size < 0) {
-      continue;
-    }
-    byName.set(name, { mode: mode!, name, oid: oid!, size });
-  }
-  let remaining = 32 * 1024;
-  const result = [];
-  for (const name of paths) {
-    if (!visibleReviewPath(name)) {
-      throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
-    }
-    const file = byName.get(name);
-    if (!file || file.size > remaining) {
-      throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
-    }
-    const raw = await git(root, ["cat-file", "blob", file.oid]);
-    if (raw.length !== file.size || raw.includes(0) || !Buffer.from(raw.toString("utf8")).equals(raw)) {
-      throw new MangosteenError("invalid_input", "只读委派仅接受 UTF-8 文本");
-    }
-    result.push({ path: name, text: raw.toString("utf8") });
-    remaining -= file.size;
-  }
-  return result;
-}
-
 export async function prepareReview(
   base: string,
   root: string,
   task: TaskState,
   runId: string,
   messageId: string,
-  options: Pick<Parameters<typeof buildReviewPromptWithMetrics>[0], "budgetBytes" | "outputLanguage" | "userFocus">,
+  options: Pick<Parameters<typeof buildReviewPromptWithMetrics>[0], "budgetBytes" | "outputLanguage" | "userFocus"> & {
+    pinnedCopy?: boolean;
+  },
   retry?: ReviewInput,
-) {
+): Promise<PreparedReview> {
   const { baseBranch, baseRef } = task.worktree;
   const baseHead = await taskComparisonBaseAsync(root, task.worktree);
   const tip = await resolveBaseBranchTipAsync(base, baseBranch, baseRef);
@@ -513,7 +498,10 @@ export async function prepareReview(
     );
   }
   const dir = taskRunsDir(base, task.id);
-  if (retry) {
+  const usePinnedCopy = retry ? Boolean(retry.snapshot) : (options.pinnedCopy ?? isPinnedReviewCopyEnabled());
+
+  // 1. Pinned-copy retry (legacy or MANGOSTEEN_REVIEW_PINNED_COPY=1 runs with .review.json manifest).
+  if (retry && usePinnedCopy) {
     const pin = retry.snapshot;
     if (!pin || retry.baseBranchHead !== tip || retry.baselineHead !== (baseHead ?? tip)) return unavailableReview();
     const file = path.join(dir, `${pin.runId}.review.json`);
@@ -533,8 +521,25 @@ export async function prepareReview(
     if (Buffer.byteLength(manifest.prompt.prompt) > (options.budgetBytes ?? Infinity)) {
       throw new MangosteenError("invalid_input", "原审查输入超过目标模型窗口，请选择更大窗口的模型");
     }
-    return { manifest, input: retry };
+    return {
+      mode: "pinned",
+      manifest,
+      input: retry,
+      commit: pin.commit,
+      keys: { requirements: pin.requirements, scope: pin.scope },
+      diff: manifest.diff,
+      incremental: manifest.incremental,
+      prompt: manifest.prompt,
+    };
   }
+
+  // 2. Direct-mode retry verifies matching baseBranchHead/baselineHead/codeTreeHash before launching.
+  if (retry && !usePinnedCopy) {
+    if (retry.baseBranchHead !== tip || retry.baselineHead !== (baseHead ?? tip)) {
+      return unavailableReview();
+    }
+  }
+
   const capture = await captureTaskReviewSnapshot(base, task.id, runId, { deferPin: true });
   if (!capture.refName || !capture.commitOid) return unavailableReview();
   const commit = capture.commitOid;
@@ -542,10 +547,14 @@ export async function prepareReview(
   try {
     const baselineHead = baseHead ?? tip;
     if ((await taskComparisonBaseAsync(root, task.worktree)) !== baseHead) {
+      if (retry) return unavailableReview();
       throw new MangosteenError("conflict", "捕获期间审查基线已变化，请重试");
     }
     const codeTreeHash = await computeCommitContentTreeFingerprint(root, commit);
     if (!codeTreeHash) return unavailableReview();
+    if (retry && codeTreeHash !== retry.codeTreeHash) {
+      return unavailableReview();
+    }
     const topRes = await execGit(root, ["rev-parse", "--show-toplevel"]).catch(() => null);
     const gitRoot = topRes && topRes.code === 0 && topRes.stdout.toString("utf8").trim()
       ? fs.realpathSync(topRes.stdout.toString("utf8").trim())
@@ -557,10 +566,82 @@ export async function prepareReview(
         : "";
     const extraExcluded =
       relBase && !relBase.startsWith("..") ? [`${relBase}/.mangosteen`, `${relBase}/.omp/mangosteen`] : [];
-    const { files, excluded } = await listFiles(gitRoot, commit);
-    const full = await diff(gitRoot, baselineHead, commit, excluded, extraExcluded);
+
     const keys = reviewKeys(task, options.userFocus ?? "");
     const prevFull = findLatestFullReviewForScope(task, keys.scope, baselineHead, tip);
+
+    // 3. Default lightweight zero-copy direct mode: skip full-repo ls-tree, filteredCommit,
+    //    /tmp/mgs-review-* materialization, and multi-MB .review.json manifest writes.
+    if (!usePinnedCopy) {
+      const excluded = new Set<string>();
+      const full = await diff(gitRoot, baselineHead, commit, excluded, extraExcluded);
+      let previousReviewedCommit: string | undefined;
+      let inc: Awaited<ReturnType<typeof diff>> | undefined;
+      if (prevFull?.reviewedCommit) {
+        try {
+          const prevBaseHead = await resolveReviewSourceHead(gitRoot, prevFull.reviewedCommit);
+          const currBaseHead = capture.baseHead;
+          const validAncestor =
+            prevBaseHead && currBaseHead ? await isAncestorCommit(gitRoot, prevBaseHead, currBaseHead) : false;
+          const mergedUpstream =
+            validAncestor && prevBaseHead && currBaseHead
+              ? await hasMergeCommitsBetween(gitRoot, prevBaseHead, currBaseHead)
+              : true;
+          const baselineStillPrecedesReview =
+            !baselineHead || (prevBaseHead ? await isAncestorCommit(gitRoot, baselineHead, prevBaseHead) : false);
+          if (validAncestor && !mergedUpstream && baselineStillPrecedesReview) {
+            previousReviewedCommit = prevFull.reviewedCommit;
+            inc = await diff(gitRoot, previousReviewedCommit, commit, excluded, extraExcluded).catch(() => undefined);
+          }
+        } catch {
+          // Best-effort incremental diff; fall back cleanly to cumulative diff.
+        }
+      }
+      const prompt = buildReviewPromptWithMetrics({
+        ...options,
+        projectRoot: base,
+        codeRoot: root,
+        task,
+        previousReview: prevFull,
+        baselineHead,
+        codeTreeHash,
+        diffText: full.text,
+        changedFiles: full.names,
+        changedFileDetails: full.files,
+        diffStats: full.diffStats,
+        previousReviewedCommit,
+        incrementalDiffText: inc?.text,
+        incrementalFiles: inc?.names,
+        incrementalDiffTruncated: inc?.partial,
+      });
+      await git(root, ["update-ref", capture.refName, commit]);
+      const input: Omit<ReviewInput, "nativeReadOnly"> = retry
+        ? {
+            sourceMessageId: retry.sourceMessageId,
+            baselineHead: retry.baselineHead,
+            codeTreeHash: retry.codeTreeHash,
+            baseBranchHead: retry.baseBranchHead,
+          }
+        : {
+            sourceMessageId: messageId,
+            baselineHead,
+            codeTreeHash,
+            baseBranchHead: tip,
+          };
+      return {
+        mode: "direct",
+        input,
+        commit,
+        keys,
+        diff: full.text,
+        incremental: inc?.text ?? "",
+        prompt,
+      };
+    }
+
+    // 4. Opt-in pinned-copy mode (`MANGOSTEEN_REVIEW_PINNED_COPY=1`): full-repo blob manifest + temp copy.
+    const { files, excluded } = await listFiles(gitRoot, commit);
+    const full = await diff(gitRoot, baselineHead, commit, excluded, extraExcluded);
     let previousReviewedCommit: string | undefined;
     let inc: Awaited<ReturnType<typeof diff>> | undefined;
     if (prevFull?.reviewedCommit) {
@@ -615,10 +696,21 @@ export async function prepareReview(
       baseBranchHead: tip,
       snapshot: { runId, commit: pinned, coverage, ...keys, manifestHash: digest(raw) },
     };
-    return { manifest, input };
+    return {
+      mode: "pinned",
+      manifest,
+      input,
+      commit: pinned,
+      keys,
+      diff: full.text,
+      incremental: inc?.text ?? "",
+      prompt,
+    };
   } catch (err) {
     deleteWorktreeSnapshotRef(root, capture.refName);
-    fs.rmSync(manifestPath, { force: true });
+    if (usePinnedCopy) {
+      fs.rmSync(manifestPath, { force: true });
+    }
     throw err;
   }
 }
@@ -626,10 +718,11 @@ export async function prepareReview(
 export async function materializeReview(
   root: string,
   taskId: string,
-  review: Awaited<ReturnType<typeof prepareReview>>,
+  review: PreparedReview,
 ) {
   const { manifest, input } = review;
-  const pin = input.snapshot!;
+  const pin = input.snapshot;
+  if (!manifest || !pin) return unavailableReview();
   const topRes = await execGit(root, ["rev-parse", "--show-toplevel"]).catch(() => null);
   const gitRoot =
     topRes && topRes.code === 0 && topRes.stdout.toString("utf8").trim()

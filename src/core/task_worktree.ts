@@ -2311,7 +2311,7 @@ export async function recycleIdleCleanWorktrees(
       latestRun &&
       latestRun.action === "review" &&
       latestRun.status === "failed" &&
-      latestRun.reviewInput?.snapshot,
+      latestRun.reviewInput,
     );
   };
 

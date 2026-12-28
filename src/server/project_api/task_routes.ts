@@ -427,7 +427,6 @@ export async function handleTaskRoutes(
   if (method === "POST" && sub === "turns") {
     const body = await readBody<{
       text?: string;
-      delegation?: import("../../hub/executor/delegation.ts").DelegationGrant;
       mode?: TaskInteractionMode;
       stagedAttachmentIds?: string[];
       mentions?: TaskFileMention[];
@@ -444,7 +443,6 @@ export async function handleTaskRoutes(
     const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, taskId, attachmentIds) : [];
     const result = await ctx.executor.dispatchTaskTurn(base, taskId, {
       text,
-      delegation: body.delegation,
       mode: body.mode,
       attachments: claimed,
       mentions: body.mentions,

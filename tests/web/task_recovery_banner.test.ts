@@ -215,6 +215,37 @@ describe("TaskRecoveryBanner review recovery UI states", () => {
     expect(html).toContain("gpt-5.4-mini");
   });
 
+  test("shows 重试审查 and 换模型审查 for direct-mode failed review without snapshot", () => {
+    const directRun = makeReviewRun({
+      reviewInput: {
+        sourceMessageId: "msg-rev-1",
+        codeTreeHash: "a".repeat(64),
+        baselineHead: "b".repeat(40),
+        baseBranchHead: "c".repeat(40),
+        nativeReadOnly: true,
+      },
+    });
+    const detail = makeTaskDetail([directRun], {
+      nativeReviewTargets: [
+        { harness: "codex", model: "gpt-5.4" },
+        { harness: "codex", model: "gpt-5.4-mini" },
+      ],
+      recoveryTarget: { harness: "codex", model: "gpt-5.4-mini" },
+    });
+    const html = renderToStaticMarkup(
+      createElement(TaskRecoveryBanner, {
+        projectId: "proj-1",
+        detail,
+        hub: makeHubState(),
+        isBusy: false,
+        onViewDiff: () => {},
+      }),
+    );
+    expect(html).toContain('data-testid="recovery-continue-btn"');
+    expect(html).toContain('data-testid="recovery-switch-model-btn"');
+    expect(html).not.toContain("原审查版本不可用");
+  });
+
   test("renders nothing after a cancelled retry when attentionReason is cleared", () => {
     const detail = makeTaskDetail(
       [

@@ -16,6 +16,7 @@ import {
 import { normalizePersistedQuestions } from "../../core/elicitation.ts";
 import { atomicWriteFile, atomicWriteJson, readJsonStrict } from "../../core/fs.ts";
 import { isPureGitSyncAfterTurn, type GitSyncBaseline } from "../../core/git.ts";
+import { reviewKeys } from "../../core/review_evidence.ts";
 import { formatReviewReportMarkdown } from "../../core/review_report.ts";
 import {
   MAX_RUN_LOG_BYTES,
@@ -337,11 +338,28 @@ export class PostRunPipeline {
           let afterHead: string | null = headBefore;
           let afterSnapshotCommit: string | null = headBefore;
           let afterWorkspace: WorkspaceSignalSummary | undefined = workspaceBefore;
+          let reviewPostObservation: {
+            codeTreeHash: string | null;
+            baseHead: string | null;
+            currentBaseBranchHead: string | null;
+          } | null = null;
           const baseSucceeded =
             !handle.cancelled && !hibernation.hibernated && !timedOut && !spawnErrorMsg && exitCode === 0 && !rateLimited;
           try {
             if (baseSucceeded && isCodingRun) {
               this.deps.supervisor.setPipelinePhase(base, opts.taskId, runId, "wip");
+            }
+            if (opts.action === "review" && baseSucceeded && !handle.skipPostRunWorktree && taskStillExists()) {
+              // Re-verify working tree & base branch head BEFORE releasing the `"read"` lock so
+              // external mid-review edits accurately downgrade direct-mode `evidence.coverage` to "partial".
+              const insp = await inspectTaskWorktree(base, opts.taskId, { fresh: true }).catch(() => null);
+              if (insp) {
+                reviewPostObservation = {
+                  codeTreeHash: insp.codeTreeHash ?? null,
+                  baseHead: insp.baseHead ?? null,
+                  currentBaseBranchHead: insp.currentBaseBranchHead ?? null,
+                };
+              }
             }
             if (isCodingRun && !handle.skipPostRunWorktree && taskStillExists()) {
               const insp = await inspectTaskWorktree(base, opts.taskId, { syncIndex: true, fresh: true });
@@ -614,16 +632,7 @@ export class PostRunPipeline {
             codeChanged,
             ...(wipCommitHash ? { wipCommitHash } : {}),
           };
-          const isPreDispatchFailure =
-            status === "failed" &&
-            driverResult.handshakeFailed === true &&
-            !codeChanged &&
-            !effectiveUsage &&
-            !authoritativeTurnsCount;
-          await upsertTaskRun(base, opts.taskId, finalRecord, {
-            rollbackDelivery: isPreDispatchFailure,
-            promoteDelivery: !isPreDispatchFailure,
-          });
+          await upsertTaskRun(base, opts.taskId, finalRecord);
           persistedFinalRun = true;
           persistedFinalRecord = finalRecord;
 
@@ -640,9 +649,8 @@ export class PostRunPipeline {
             if (proceed && !handle.cancelled) {
               this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
               this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
-              const { delegation: _omittedDelegation, ...retryOpts } = opts;
               await this.deps.startRun({
-                ...retryOpts,
+                ...opts,
                 runnerOverride: target,
                 retriedTransientHandshake: true,
                 parentRunId: runId,
@@ -724,9 +732,17 @@ export class PostRunPipeline {
               latestMessageId = message.id;
             }
           } else if (opts.action === "review" && succeeded) {
-            // Sync index stats only; ALWAYS bind the review report to the immutable code snapshot
-            // captured before launching the reviewer so mid-review edits accurately mark it stale.
-            const current = await inspectTaskWorktree(base, opts.taskId, { fresh: true }).catch(() => null);
+            // ALWAYS bind the review report to the code snapshot captured before launching
+            // the reviewer so mid-review edits accurately mark it stale / partial.
+            const current =
+              reviewPostObservation ??
+              (await inspectTaskWorktree(base, opts.taskId, { fresh: true })
+                .then((insp) => ({
+                  codeTreeHash: insp.codeTreeHash ?? null,
+                  baseHead: insp.baseHead ?? null,
+                  currentBaseBranchHead: insp.currentBaseBranchHead ?? null,
+                }))
+                .catch(() => null));
             const report = parseReviewReportFromReply({
               replyText: finalReply,
               reviewerHarness: target.harness,
@@ -737,11 +753,30 @@ export class PostRunPipeline {
               reviewerSessionId: capturedSessionId,
             });
             const pinned = initialRunRecord.reviewInput!;
-            const snapshot = pinned.snapshot!;
+            const snapshot = pinned.snapshot;
+            const keys =
+              launched.reviewMeta?.keys ??
+              (snapshot ? { requirements: snapshot.requirements, scope: snapshot.scope } : reviewKeys(task, opts.userText ?? ""));
+            const coverage: "full" | "partial" =
+              launched.reviewMeta?.mode === "pinned" || snapshot
+                ? launched.reviewCopy?.intact() && snapshot
+                  ? snapshot.coverage
+                  : "partial"
+                : Boolean(
+                      reviewPostObservation &&
+                      codeTreeBefore &&
+                      baseBranchHeadBefore &&
+                      reviewPostObservation.codeTreeHash === codeTreeBefore &&
+                      reviewPostObservation.currentBaseBranchHead === baseBranchHeadBefore,
+                    )
+                  ? "full"
+                  : "partial";
             report.evidence = {
-              dispatchSeq, baselineHead: pinned.baselineHead,
-              requirements: snapshot.requirements, scope: snapshot.scope,
-              coverage: launched.reviewCopy?.intact() ? snapshot.coverage : "partial",
+              dispatchSeq,
+              baselineHead: pinned.baselineHead,
+              requirements: keys.requirements,
+              scope: keys.scope,
+              coverage,
             };
             const { message, state: recorded } = await appendTaskMessage(base, opts.taskId, {
               role: "reviewer",

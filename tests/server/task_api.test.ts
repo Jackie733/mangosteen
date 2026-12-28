@@ -790,22 +790,19 @@ describe("Mangosteen v7 Server Task API", () => {
 
     const { createHubChannelBackend } = await import("../../src/hub/channels/workspace_backend.ts");
     const { readTaskState } = await import("../../src/core/engine.ts");
-    let endLead!: () => void;
-    let releaseChild!: () => void;
-    let holdChildOnAbort = false;
-    let onChildAbort: (() => void) | undefined;
-    let lastRequestDelegation: ((req: unknown) => Promise<{ runId: string }>) | undefined;
+    let endRun!: () => void;
+    let holdOnCancel = false;
+    let onCancel: (() => void) | undefined;
 
     const driver: import("../../src/hub/drivers/types.ts").HarnessRunDriver = {
       id: "mock",
       canHandle: () => true,
       resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-      capabilities: () => ({ steerMode: "none" as const, tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      capabilities: () => ({ steerMode: "none" as const, tokenStreaming: true, nativeResume: false }),
       attach: (_child: unknown, options: import("../../src/hub/drivers/types.ts").DriverAttachOptions) => {
-        lastRequestDelegation = options.requestDelegation;
         const done = new Promise<{ exitCode: number }>((resolve) => {
-          endLead = () => {
-            options.onReplyText("lead ok");
+          endRun = () => {
+            options.onReplyText("run ok");
             resolve({ exitCode: 0 });
           };
         });
@@ -813,7 +810,10 @@ describe("Mangosteen v7 Server Task API", () => {
           driverId: "mock",
           capabilities: { steerMode: "none" as const, tokenStreaming: true, nativeResume: false },
           done,
-          cancel: endLead,
+          cancel: () => {
+            onCancel?.();
+            if (!holdOnCancel) setTimeout(() => endRun(), 80);
+          },
           flush() {},
           readReplyTail: () => "",
         };
@@ -846,20 +846,6 @@ describe("Mangosteen v7 Server Task API", () => {
         },
       ],
       driverRegistry: new RunDriverRegistry([driver]),
-      delegationTimeouts: { timeoutMs: 30_000, cancelGraceMs: 120 },
-      delegationBackend: {
-        verifiedTargets: [{ harness: "codex", model: "reader" }],
-        runTextOnly: (_req, signal) =>
-          new Promise((resolve) => {
-            releaseChild = () => resolve({ summary: "settled" });
-            signal.addEventListener("abort", () => {
-              onChildAbort?.();
-              if (!holdChildOnAbort) {
-                setTimeout(() => resolve({ summary: "aborted" }), 80);
-              }
-            });
-          }),
-      },
     });
     const server = await startMangosteenServer({
       root: repoRoot,
@@ -872,25 +858,21 @@ describe("Mangosteen v7 Server Task API", () => {
 
     const t1 = await createTask(repoRoot, { title: "Close drain task" });
     await createTaskWorktree(repoRoot, t1.id);
-    await executor.dispatchTaskTurn(repoRoot, t1.id, {
-      text: "run with delegation",
-      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
-      runnerOverride: { harness: "agy", model: "lead" },
+    await executor.consultTask(repoRoot, t1.id, {
+      question: "check app.ts",
+      target: { harness: "codex", model: "reader" },
     });
-    const child1 = await lastRequestDelegation!({ kind: "research" });
-    endLead();
-    await new Promise((r) => setTimeout(r, 80));
 
-    // Concurrent POST /turns while POST /close is draining the child delegation MUST return 409!
+    // Concurrent POST /turns while POST /close is draining the active oracle MUST return 409!
     const drainEntered = Promise.withResolvers<void>();
-    onChildAbort = () => drainEntered.resolve();
+    onCancel = () => drainEntered.resolve();
     const closePromise = fetch(`${server.url}/api/tasks/${t1.id}/close`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({}),
     });
     await drainEntered.promise;
-    onChildAbort = undefined;
+    onCancel = undefined;
     const racingTurn = await fetch(`${server.url}/api/tasks/${t1.id}/turns`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -900,82 +882,32 @@ describe("Mangosteen v7 Server Task API", () => {
     const closeRes = await closePromise;
     expect(closeRes.status).toBe(200);
     expect(readTaskState(repoRoot, t1.id).status).toBe("closed");
-    expect(readTaskState(repoRoot, t1.id).messages.find((m) => m.runId === child1.runId)?.delegation?.status).toBe("cancelled");
 
-    // Feishu workspace_backend.closeTask drains & cancels active delegation cleanly!
+    // Feishu workspace_backend.closeTask drains & cancels active oracle cleanly!
     const t2 = await createTask(repoRoot, { title: "Feishu close task" });
     await createTaskWorktree(repoRoot, t2.id);
-    await executor.dispatchTaskTurn(repoRoot, t2.id, {
-      text: "feishu delegation",
-      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
-      runnerOverride: { harness: "agy", model: "lead" },
+    await executor.consultTask(repoRoot, t2.id, {
+      question: "feishu oracle",
+      target: { harness: "codex", model: "reader" },
     });
-    const child2 = await lastRequestDelegation!({ kind: "research" });
-    endLead();
-    await new Promise((r) => setTimeout(r, 80));
     const backend = createHubChannelBackend({ executor });
     const feishuClose = await backend.closeTask!(
       { id: "proj-1", name: "Repo", root: repoRoot, nodeId: "local", nodeName: "Local" },
       t2.id,
     );
     expect(feishuClose.closed).toBeTrue();
-    expect(readTaskState(repoRoot, t2.id).messages.find((m) => m.runId === child2.runId)?.delegation?.status).toBe("cancelled");
+    expect(readTaskState(repoRoot, t2.id).status).toBe("closed");
 
-    // Hanging delegation on DELETE / returns 409 conflict instead of falsely deleting!
-    holdChildOnAbort = true;
-    const t3 = await createTask(repoRoot, { title: "Hanging delete task" });
-    await createTaskWorktree(repoRoot, t3.id);
-    await executor.dispatchTaskTurn(repoRoot, t3.id, {
-      text: "hanging delegation",
-      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
-      runnerOverride: { harness: "agy", model: "lead" },
-    });
-    const child3 = await lastRequestDelegation!({ kind: "research" });
-    endLead();
-    await new Promise((r) => setTimeout(r, 80));
-
-    // POST /stop with childRunId cancels child cleanly (and hits cancelGraceMs -> needsVerification).
-    const stopRes = await fetch(`${server.url}/api/tasks/${t3.id}/stop`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ runId: child3.runId }),
-    });
-    expect(stopRes.status).toBe(200);
-    expect(((await stopRes.json()) as { cancelled: boolean }).cancelled).toBeTrue();
-    expect(readTaskState(repoRoot, t3.id).messages.find((m) => m.runId === child3.runId)?.delegation?.needsVerification).toBeTrue();
-
-    // While hanging child backend promise is still unresponsive, DELETE / and POST /close MUST return 409
-    // instead of falsely deleting/closing the task!
-    const hangingDelRes = await fetch(`${server.url}/api/tasks/${t3.id}`, { method: "DELETE" });
-    expect(hangingDelRes.status).toBe(409);
-    const hangingCloseRes = await fetch(`${server.url}/api/tasks/${t3.id}/close`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    expect(hangingCloseRes.status).toBe(409);
-    expect(readTaskState(repoRoot, t3.id).status).toBe("open");
-
-    // Release hanging child and verify DELETE succeeds once settled.
-    releaseChild();
-    await executor.waitForTaskSettled(repoRoot, t3.id, 3_000);
-    const delRes = await fetch(`${server.url}/api/tasks/${t3.id}`, { method: "DELETE" });
-    expect(delRes.status).toBe(200);
-
-    // POST /api/worktrees/recycle skips task with live delegation while recycling clean idle sibling.
-    holdChildOnAbort = false;
-    const tLiveDel = await createTask(repoRoot, { title: "Live Del Recycle Skip" });
-    await createTaskWorktree(repoRoot, tLiveDel.id);
+    // POST /api/worktrees/recycle skips task with live oracle while recycling clean idle sibling.
+    holdOnCancel = false;
+    const tLiveOracle = await createTask(repoRoot, { title: "Live Oracle Recycle Skip" });
+    await createTaskWorktree(repoRoot, tLiveOracle.id);
     const tIdleClean = await createTask(repoRoot, { title: "Clean Idle Recycle Me" });
     await createTaskWorktree(repoRoot, tIdleClean.id);
-    await executor.dispatchTaskTurn(repoRoot, tLiveDel.id, {
-      text: "keep delegation live",
-      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
-      runnerOverride: { harness: "agy", model: "lead" },
+    await executor.consultTask(repoRoot, tLiveOracle.id, {
+      question: "keep oracle live",
+      target: { harness: "codex", model: "reader" },
     });
-    await lastRequestDelegation!({ kind: "research" });
-    endLead();
-    await new Promise((r) => setTimeout(r, 80));
     const recycleRes = await fetch(`${server.url}/api/worktrees/recycle`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -984,13 +916,12 @@ describe("Mangosteen v7 Server Task API", () => {
     expect(recycleRes.status).toBe(200);
     const recycled = ((await recycleRes.json()) as { recycled: string[] }).recycled;
     expect(recycled).toContain(tIdleClean.id);
-    expect(recycled).not.toContain(tLiveDel.id);
-    releaseChild();
-    await executor.waitForTaskSettled(repoRoot, tLiveDel.id, 3_000);
+    expect(recycled).not.toContain(tLiveOracle.id);
+    endRun();
+    await executor.waitForTaskSettled(repoRoot, tLiveOracle.id, 3_000);
 
-    // remote_reader.ts excludes partial delegated review messages so remote snapshots never misrepresent them as full reviews.
+    // remote_reader.ts excludes historical partial delegated review messages so remote snapshots never misrepresent them as full reviews.
     const { readRemoteSnapshot } = await import("../../src/server/remote_reader.ts");
-    const { settleDelegation } = await import("../../src/core/task_delegation.ts");
     const { mutateTask } = await import("../../src/core/task_store.ts");
     const tRemote = await createTask(repoRoot, { title: "Remote Reader Partial Filter" });
     await createTaskWorktree(repoRoot, tRemote.id);
@@ -1005,14 +936,27 @@ describe("Mangosteen v7 Server Task API", () => {
           {
             id: "msg-del-rem",
             runId: "run-del-rem",
-            role: "system",
+            role: "reviewer",
             at: now + 1,
-            text: "running",
+            text: "PARTIAL_DELEGATED_REVIEW_SHOULD_STAY_HIDDEN",
             harness: "codex",
             model: "reader",
+            reviewReport: {
+              id: "run-del-rem",
+              reviewerHarness: "codex",
+              reviewerModel: "reader",
+              verdict: "pass",
+              summary: "PARTIAL_DELEGATED_REVIEW_SHOULD_STAY_HIDDEN",
+              markdown: "PARTIAL_DELEGATED_REVIEW_SHOULD_STAY_HIDDEN",
+              reviewedAt: now + 1,
+              reviewedCommit: headSha,
+              reviewedCodeTreeHash: fakeHash,
+              reviewedBaseBranchHead: headSha,
+              evidence: { dispatchSeq: 1, baselineHead: headSha, scope: fakeHash, requirements: fakeHash, coverage: "partial" },
+            },
             delegation: {
               kind: "review",
-              status: "running",
+              status: "succeeded",
               delegatedByRunId: "run-p-rem",
               sourceMessageId: "msg-u-rem",
               dispatchSeq: 1,
@@ -1027,13 +971,6 @@ describe("Mangosteen v7 Server Task API", () => {
         ],
       },
     }));
-    await settleDelegation(
-      repoRoot,
-      tRemote.id,
-      "run-del-rem",
-      { status: "succeeded", verdict: "pass", summary: "PARTIAL_DELEGATED_REVIEW_SHOULD_STAY_HIDDEN" },
-      { scope: fakeHash, requirements: fakeHash },
-    );
     const { project: projEntry } = registerHubProject(repoRoot, { name: "RemoteTestRepo" });
     const snap = await readRemoteSnapshot(
       {
