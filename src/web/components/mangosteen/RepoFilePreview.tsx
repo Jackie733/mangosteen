@@ -310,7 +310,7 @@ export function RepoFilePreview({
             <span>正在读取源码…</span>
           </div>
         ) : isError ? (
-          <div className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center text-xs text-muted-foreground">
+          <div role="alert" className="flex flex-col items-center justify-center gap-2 px-6 py-12 text-center text-xs text-muted-foreground">
             <span>{error instanceof Error ? error.message : "无法读取文件内容"}</span>
             <Button type="button" size="xs" variant="outline" onClick={() => void refetch()}>
               重试

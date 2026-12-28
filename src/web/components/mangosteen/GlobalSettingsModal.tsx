@@ -548,7 +548,6 @@ export function GlobalSettingsModal() {
                     key={option.id}
                     role="radio"
                     aria-checked={selected}
-                    aria-pressed={selected}
                     data-testid={`global-theme-${option.id}`}
                     data-checked={selected ? "" : undefined}
                     onClick={() => setTheme(option.id)}

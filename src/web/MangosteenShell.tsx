@@ -135,8 +135,11 @@ export default function MangosteenShell() {
           return;
         }
         if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
-        if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+        if (document.querySelector('[role="dialog"]:not([data-drawer]), [role="alertdialog"]')) return;
         event.preventDefault();
+        if (typeof window !== "undefined" && window.innerWidth < 640 && ui.sidebarOpen) {
+          ui.setSidebarOpen(false, { restoreFocus: false });
+        }
         ui.setSearchDialogOpen(true);
         return;
       }
@@ -144,10 +147,13 @@ export default function MangosteenShell() {
       if (!hub) return;
       const ui = useUiStore.getState();
       if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      if (document.querySelector('[role="dialog"]:not([data-drawer]), [role="alertdialog"]')) return;
       const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
       if (target.disabled) return;
       event.preventDefault();
+      if (typeof window !== "undefined" && window.innerWidth < 640 && ui.sidebarOpen) {
+        ui.setSidebarOpen(false, { restoreFocus: false });
+      }
       if (hub?.hubMode && target.projectId && target.projectId !== hub.activeProjectId) {
         void api.activateHubProject(target.projectId).catch(() => {});
       }
@@ -189,6 +195,17 @@ export default function MangosteenShell() {
       data-hub-status={hubStatus}
       className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground"
     >
+      <a
+        href="#mgs-main-content"
+        data-testid="skip-to-content-link"
+        onClick={(e) => {
+          e.preventDefault();
+          document.getElementById("mgs-main-content")?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[100] focus:rounded-md focus:border focus:border-border focus:bg-background focus:px-3 focus:py-1.5 focus:text-xs focus:font-medium focus:text-foreground focus:shadow-md focus:outline-none focus:ring-2 focus:ring-ring"
+      >
+        跳至主内容
+      </a>
       <Sidebar />
       <MangosteenWorkspace />
       <AddProjectModal />

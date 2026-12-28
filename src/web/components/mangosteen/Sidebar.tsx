@@ -38,6 +38,7 @@ import { GENERAL_WORKSPACE_ID, type TaskDerivedStatus, type TaskSummary } from "
 import { api, type HubGeneralWorkspaceSummary, type HubProjectSummary, type NodeSummary } from "../../api.ts";
 import { ApiError } from "../../api_error.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
+import { hasOpenFloatingPopup, hasOpenModalDialog, trapTabKey } from "../../lib/focusTrap.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
 import {
   focusComposerInput,
@@ -134,6 +135,21 @@ function useDelayedLoading(active: boolean, delayMs = 150): boolean {
     return () => clearTimeout(timer);
   }, [active, delayMs]);
   return visible;
+}
+
+function useIsNarrowViewport(): boolean {
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 639px)").matches : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 639px)");
+    const sync = () => setIsNarrow(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  return isNarrow;
 }
 
 function sortProjectsForSidebar<T extends { pinned?: boolean }>(items: T[]): T[] {
@@ -398,18 +414,8 @@ function TaskRowsList({
             key={task.id}
             data-testid={`sidebar-task-${task.id}`}
             title={`${task.title}${task.pinned ? " · 已置顶" : ""}${prTitlePart}${branchTitlePart} · ${formatRelative(task.updatedAt)}`}
-            onClick={() => {
-              if (projectId && projectId !== activeProjectId) {
-                void api.activateHubProject(projectId).catch(() => {});
-              }
-              markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
-              selectTask(task.id, projectId);
-              if (typeof window !== "undefined" && window.innerWidth < 640) {
-                setSidebarOpen(false);
-              }
-            }}
             className={cn(
-              "group relative flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[13px] transition-colors",
+              "group relative flex items-center gap-1 rounded-md pr-1.5 text-[13px] transition-colors",
               isSelected
                 ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1 before:start-0 before:w-0.5 before:rounded-full before:bg-brand"
                 : indicator.tone === "unread"
@@ -417,49 +423,66 @@ function TaskRowsList({
                   : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
             )}
           >
-            <span
-              data-testid={`task-status-indicator-${task.id}`}
-              data-status-tone={indicator.tone}
-              className="flex size-3 shrink-0 items-center justify-center"
-              title={indicator.label}
+            <button
+              type="button"
+              data-testid={`task-select-btn-${task.id}`}
+              aria-current={isSelected ? "page" : undefined}
+              onClick={() => {
+                if (projectId && projectId !== activeProjectId) {
+                  void api.activateHubProject(projectId).catch(() => {});
+                }
+                markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
+                selectTask(task.id, projectId);
+                if (typeof window !== "undefined" && window.innerWidth < 640) {
+                  setSidebarOpen(false);
+                }
+              }}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1.5 pl-2 pr-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
-              {indicator.tone === "running" ? (
-                <Loader2
-                  aria-hidden="true"
-                  className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none"
-                />
-              ) : (
-                <span className={cn("size-1.5 rounded-full", taskIndicatorDotClass(indicator.tone))} />
+              <span
+                data-testid={`task-status-indicator-${task.id}`}
+                data-status-tone={indicator.tone}
+                className="flex size-3 shrink-0 items-center justify-center"
+                title={indicator.label}
+              >
+                {indicator.tone === "running" ? (
+                  <Loader2
+                    aria-hidden="true"
+                    className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none"
+                  />
+                ) : (
+                  <span className={cn("size-1.5 rounded-full", taskIndicatorDotClass(indicator.tone))} />
+                )}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{task.title}</span>
+              {sidebarBranchLabel && (
+                <span
+                  data-testid={`sidebar-task-branch-${task.id}`}
+                  title={branchTitlePart.replace(/^ · /, "")}
+                  className="max-w-[82px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+                >
+                  {sidebarBranchLabel}
+                </span>
               )}
-            </span>
-            <span className="min-w-0 flex-1 truncate">{task.title}</span>
-            {sidebarBranchLabel && (
-              <span
-                data-testid={`sidebar-task-branch-${task.id}`}
-                title={branchTitlePart.replace(/^ · /, "")}
-                className="max-w-[82px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
-              >
-                {sidebarBranchLabel}
-              </span>
-            )}
-            {task.pinned && (
-              <span
-                className="shrink-0 text-brand/75"
-                title="已置顶"
-                data-testid={`task-pinned-icon-${task.id}`}
-              >
-                <Pin aria-hidden="true" className="size-3 rotate-45" />
-              </span>
-            )}
-            {overlapCount > 0 && (
-              <span
-                className="shrink-0 text-warning"
-                title={overlapTooltip}
-                data-testid={`sidebar-overlap-${task.id}`}
-              >
-                <GitCompareArrows aria-hidden="true" className="size-3.5" />
-              </span>
-            )}
+              {task.pinned && (
+                <span
+                  className="shrink-0 text-brand/75"
+                  title="已置顶"
+                  data-testid={`task-pinned-icon-${task.id}`}
+                >
+                  <Pin aria-hidden="true" className="size-3 rotate-45" />
+                </span>
+              )}
+              {overlapCount > 0 && (
+                <span
+                  className="shrink-0 text-warning"
+                  title={overlapTooltip}
+                  data-testid={`sidebar-overlap-${task.id}`}
+                >
+                  <GitCompareArrows aria-hidden="true" className="size-3.5" />
+                </span>
+              )}
+            </button>
             <div className="grid shrink-0 items-center">
               {pr && (
                 <span
@@ -681,7 +704,7 @@ function SidebarGeneralSection({
                 await api.activateHubProject(GENERAL_WORKSPACE_ID).catch(() => {});
               }
               selectTask(null, GENERAL_WORKSPACE_ID);
-              if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
+              if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false, { restoreFocus: false });
               focusComposerInput();
             }}
           >
@@ -830,7 +853,7 @@ function SidebarProjectItem({
     }
     selectTask(null, proj.id);
     if (typeof window !== "undefined" && window.innerWidth < 640) {
-      setSidebarOpen(false);
+      setSidebarOpen(false, { restoreFocus: false });
     }
     focusComposerInput();
   };
@@ -1271,14 +1294,47 @@ export function Sidebar() {
   const [dirtyCloseTarget, setDirtyCloseTarget] = useState<{ task: TaskSummary; projectId: string | null } | null>(null);
   const [forceDeleteTarget, setForceDeleteTarget] = useState<{ task: TaskSummary; projectId: string | null } | null>(null);
   const [removeProjectTarget, setRemoveProjectTarget] = useState<{ id: string; name: string } | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const collapseButtonRef = useRef<HTMLButtonElement | null>(null);
   const lastRevealedSelectionRef = useRef(0);
+  const isNarrowViewport = useIsNarrowViewport();
+  const isMobileOverlay = isNarrowViewport && sidebarOpen;
 
   useEffect(() => {
     if (sidebarToggleFocus !== "collapse") return;
     collapseButtonRef.current?.focus();
     consumeSidebarToggleFocus();
   }, [sidebarToggleFocus, consumeSidebarToggleFocus]);
+
+  // Narrow-screen mobile drawer: move focus into drawer on open, trap Tab, and dismiss on Escape.
+  useEffect(() => {
+    if (!isMobileOverlay) return;
+    const panel = panelRef.current;
+    if (panel && !hasOpenModalDialog()) {
+      const active = document.activeElement;
+      if (!active || !panel.contains(active)) {
+        collapseButtonRef.current?.focus();
+      }
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (hasOpenModalDialog()) return;
+      if (event.key === "Escape") {
+        if (event.defaultPrevented || hasOpenFloatingPopup()) return;
+        const target = event.target as HTMLElement | null;
+        if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+        event.preventDefault();
+        setSidebarOpen(false);
+        return;
+      }
+      if (event.key === "Tab" && !hasOpenFloatingPopup()) {
+        trapTabKey(event, panelRef.current);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMobileOverlay, setSidebarOpen]);
 
   const quickTarget = resolveQuickNewTaskTarget(hub, activeProjectId);
   const quickShortcutHint = getQuickNewTaskShortcutHint();
@@ -1296,7 +1352,7 @@ export function Sidebar() {
     }
     selectTask(null, quickTarget.projectId);
     if (typeof window !== "undefined" && window.innerWidth < 640) {
-      setSidebarOpen(false);
+      setSidebarOpen(false, { restoreFocus: false });
     }
     focusComposerInput();
   };
@@ -1409,9 +1465,9 @@ export function Sidebar() {
     }
   };
 
-  const closeMobileSidebar = () => {
+  const closeMobileSidebar = (restoreFocus = false) => {
     if (typeof window !== "undefined" && window.innerWidth < 640) {
-      setSidebarOpen(false);
+      setSidebarOpen(false, { restoreFocus });
     }
   };
   const { isDesktop, showMacTrafficLightInset } = useDesktopRuntimeInfo();
@@ -1421,11 +1477,19 @@ export function Sidebar() {
       {sidebarOpen && (
         <div
           aria-hidden="true"
+          data-testid="mobile-sidebar-backdrop"
           className="fixed inset-0 z-30 bg-backdrop sm:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
-      <MangosteenPanel side="left" open={sidebarOpen} width={sidebarWidth}>
+      <MangosteenPanel
+        side="left"
+        open={sidebarOpen}
+        width={sidebarWidth}
+        modal={isMobileOverlay}
+        drawerKind="mobile-sidebar"
+        panelRef={panelRef}
+      >
         {/* Top Bar aligned with CenterStage & RightPanel */}
         <div
           data-tauri-drag-region={isDesktop ? "" : undefined}

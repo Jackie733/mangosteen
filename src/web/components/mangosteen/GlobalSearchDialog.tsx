@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type TaskDerivedStatus, type TaskSummary } from "../../../core/types.ts";
 import { api } from "../../api.ts";
+import { resolveSafeDialogFinalFocus } from "../../lib/focusTrap.ts";
 import {
   focusComposerInput,
   resolveQuickNewTaskTarget,
@@ -117,6 +118,17 @@ export function GlobalSearchDialog() {
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const closedBySelectionRef = useRef(false);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const prevOpenRef = useRef(false);
+  if (open && !prevOpenRef.current) {
+    closedBySelectionRef.current = false;
+    previousFocusRef.current =
+      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  prevOpenRef.current = open;
 
   const { data: hub } = useHubStateQuery(open);
   const { data: localProject } = useProjectQuery(null, open && Boolean(hub && !hub.hubMode));
@@ -191,7 +203,7 @@ export function GlobalSearchDialog() {
 
   const closeMobileSidebar = useCallback(() => {
     if (typeof window !== "undefined" && window.innerWidth < 640) {
-      setSidebarOpen(false);
+      setSidebarOpen(false, { restoreFocus: false });
     }
   }, [setSidebarOpen]);
 
@@ -359,6 +371,7 @@ export function GlobalSearchDialog() {
 
   const handleSelectEntry = useCallback(
     async (entry: SearchResultEntry) => {
+      closedBySelectionRef.current = true;
       if (entry.kind === "action") {
         entry.run();
         return;
@@ -416,6 +429,11 @@ export function GlobalSearchDialog() {
       <DialogPopup
         showCloseButton={false}
         data-testid="global-search-dialog"
+        finalFocus={() =>
+          closedBySelectionRef.current
+            ? false
+            : resolveSafeDialogFinalFocus(previousFocusRef.current)
+        }
         className="max-w-xl gap-0 p-0"
       >
         <DialogTitle className="sr-only">全局搜索与快捷指令</DialogTitle>
