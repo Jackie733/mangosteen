@@ -983,6 +983,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                   size="xs"
                   variant="outline"
                   data-testid="header-handoff-btn"
+                  aria-label="交接新任务"
                   title="提炼交接简报并创建全新 0% 上下文新任务"
                   onClick={() => setHandoffOpen(true)}
                 >
