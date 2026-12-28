@@ -76,6 +76,8 @@ import { TurnDispatcher } from "./executor/turn_queue.ts";
 import {
   IDLE_WORKTREE_SWEEP_MS,
   makeTaskKey,
+  type ConsultTaskInput,
+  type ConsultTaskResult,
   type DispatchTurnInput,
   type DispatchTurnResult,
   type HubExecutorOptions,
@@ -91,6 +93,7 @@ import { resolveEffectiveMcpServers } from "./mcp_config.ts";
 import { estimateTokens, resolveModelSpec, resolveQuotaPool } from "./pricing.ts";
 import {
   buildDeliverySummaryPromptWithMetrics,
+  buildOraclePromptWithMetrics,
   buildTurnPromptWithMetrics,
   promptBudgetBytes,
 } from "./prompt.ts";
@@ -126,6 +129,8 @@ export interface TaskContextPreview {
 }
 
 export type {
+  ConsultTaskInput,
+  ConsultTaskResult,
   DispatchTurnInput,
   DispatchTurnResult,
   HubExecutorOptions,
@@ -220,6 +225,7 @@ export class HubExecutor {
       supervisor: this.supervisor,
       emit: (ev) => this.emit(ev),
       startRun: (opts) => this.startRunInternal(opts),
+      consultTask: (root, taskId, input) => this.consultTask(root, taskId, input),
       tryNativeCompact: (base, taskId, opts) => this.tryNativeCompact(base, taskId, opts),
     });
 
@@ -417,6 +423,7 @@ export class HubExecutor {
     endedAt: number | null;
     exitCode: number | null;
     durationMs: number;
+    consultationQuestion?: string;
     capabilities?: DriverCapabilities;
     waitingElicitationCount: number;
   }> {
@@ -742,6 +749,108 @@ export class HubExecutor {
     });
   }
 
+  /**
+   * Selects a heterogeneous read-only oracle target different from the task's current lead model
+   * (preferring a different harness first, then a different model on the same harness, then any eligible model).
+   */
+  resolveDefaultOracleTarget(
+    harnesses: HarnessInfo[],
+    taskRuns: AgentRunRecord[],
+  ): ModelTarget | null {
+    const { modelVisibility, observability } = this.getHubPreferences();
+    const lead = resolveConversationTarget(harnesses, taskRuns, modelVisibility);
+    const allowedTargets = harnesses.flatMap((h) =>
+      h.models.flatMap((model) => {
+        const target = { harness: h.id, model: model.id };
+        const caps = this.driverRegistry.capabilitiesFor({ target, action: "ask", targetHarnessInfo: h });
+        return caps ? [target] : [];
+      }),
+    );
+    const telemetry = summarizeTelemetry();
+    const differentHarness = allowedTargets.filter((t) => t.harness !== lead.harness);
+    const pickedDiffHarness = differentHarness.length > 0
+      ? pickEligibleTarget({
+          current: lead,
+          reviewLead: lead,
+          harnesses,
+          modelVisibility,
+          allowedTargets: differentHarness,
+          billingOverrides: observability?.billingOverrides,
+          ...telemetry,
+        })
+      : null;
+    if (pickedDiffHarness) return pickedDiffHarness;
+
+    const pickedDiffModel = pickEligibleTarget({
+      current: lead,
+      reviewLead: lead,
+      harnesses,
+      modelVisibility,
+      allowedTargets,
+      billingOverrides: observability?.billingOverrides,
+      ...telemetry,
+    });
+    if (pickedDiffModel) return pickedDiffModel;
+
+    // Fallback: allow the lead model itself if it is the only installed visible non-blocked model.
+    if (allowedTargets.length > 0) {
+      return pickEligibleTarget({
+        harnesses,
+        modelVisibility,
+        allowedTargets,
+        billingOverrides: observability?.billingOverrides,
+        ...telemetry,
+      });
+    }
+    return null;
+  }
+
+  /**
+   * Launches an independent read-only cross-model Oracle consultation (`/ask`) directly against
+   * the task's live Worktree without mutating lead `providerSessions`, Composer default model,
+   * or lead `activeRun` semantics.
+   */
+  async consultTask(root: string, taskId: string, input: ConsultTaskInput): Promise<ConsultTaskResult> {
+    const base = canonicalRoot(root);
+    const question = input.question.trim();
+    if (!question) {
+      throw new MangosteenError("invalid_input", "会诊问题不能为空");
+    }
+    if (Buffer.byteLength(question, "utf8") > 32 * 1024) {
+      throw new MangosteenError("invalid_input", "会诊问题过长，请控制在 32KB 以内");
+    }
+    const state = readTaskState(base, taskId);
+    if (state.status === "closed") {
+      throw new MangosteenError("invalid_transition", "任务已关闭，请先重新打开后再发起会诊");
+    }
+    if (this.supervisor.isExclusiveOpActive(base, taskId) || this.supervisor.isDraining(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在执行清理、回退或恢复操作，请稍后再发起会诊");
+    }
+    if (this.supervisor.hasActiveOracle(base, taskId)) {
+      throw new MangosteenError("already_running", "当前任务已有进行中的会诊，请等待完成或先停止");
+    }
+    const harnesses = this.getHarnessesSnapshot();
+    const explicitTarget = input.target ? validateModelTarget(input.target, "target") : undefined;
+    const chosen = explicitTarget ?? this.resolveDefaultOracleTarget(harnesses, state.runs);
+    if (!chosen) {
+      throw new MangosteenError("forbidden", "当前节点没有可用于会诊的模型，请检查模型配置或明确选择会诊模型");
+    }
+    const target = resolveTargetVariant(chosen, harnesses);
+    const runId = await this.startRunInternal({
+      root: base,
+      taskId,
+      action: "ask",
+      dispatchReason: "slash_ask",
+      userText: question,
+      consultationQuestion: question,
+      runnerOverride: target,
+      mentions: input.mentions,
+      attachments: input.attachments,
+      forceFreshHandoff: true,
+    });
+    return { runId, target };
+  }
+
   async dispatchTaskTurn(root: string, taskId: string, input: DispatchTurnInput): Promise<DispatchTurnResult> {
     if (input.delegation !== undefined) {
       const delegation = parseGrant(input.delegation);
@@ -985,7 +1094,7 @@ export class HubExecutor {
         target,
         catalog,
         prefs.modelVisibility,
-        !!(initial || opts.retry || opts.remotePlan || opts.action === "review" || targetHarnessInfo),
+        !!(initial || opts.retry || opts.remotePlan || opts.action === "review" || opts.action === "ask" || targetHarnessInfo),
       );
       if (blocked) throw new MangosteenError("forbidden", blocked);
       const info = catalog.find(h => h.id === target.harness);
@@ -1019,13 +1128,13 @@ export class HubExecutor {
     checkTarget();
     // Retries require the existing checkout. Never remount it or run project setup on a retry.
     const mounted = opts.remotePlan || opts.retry ? null : await ensureTaskWorktreeMounted(base, opts.taskId, {
-      skipSetup: opts.action === "review" || opts.action === "summarize",
+      skipSetup: opts.action === "review" || opts.action === "ask" || opts.action === "summarize",
       activeTaskIds: this.getActiveTaskIdsForRoot(base),
     });
     opts.summarySignal?.throwIfAborted();
     const persisted = readTaskState(base, opts.taskId);
-    // Scoped results have a separate, single-delivery path. Keep them out of replayed history.
-    const task = { ...persisted, messages: persisted.messages.filter(m => !m.delegation) };
+    // Scoped results and read-only oracle consultations stay out of replayed lead history until explicitly adopted.
+    const task = { ...persisted, messages: persisted.messages.filter(m => !m.delegation && !m.consultation) };
     const codeRoot = opts.remotePlan?.tree ?? mounted?.codeRoot ?? resolveTaskCodeRoot(base, task.worktree, opts.taskId);
     if (opts.retry) {
       let canonicalWorktree: string | null = null;
@@ -1069,7 +1178,13 @@ export class HubExecutor {
     } catch {
       // Best-effort ensure so `--add-dir` remains stable across turns.
     }
-    const extraDirs = opts.action !== "review" && !opts.remotePlan && fs.existsSync(attDir) ? [attDir] : [];
+    const extraDirs =
+      opts.action !== "review" &&
+      !opts.remotePlan &&
+      (opts.action !== "ask" || (opts.attachments && opts.attachments.length > 0)) &&
+      fs.existsSync(attDir)
+        ? [attDir]
+        : [];
     const currentTools = () => isConversationalAction && !opts.remotePlan
       ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
       : { servers: [], skipped: [], signature: "" };
@@ -1079,11 +1194,11 @@ export class HubExecutor {
       targetHarnessInfo: info, extraDirs, mcpSignature: signature,
     });
     const boundary = (signature: string, info = targetHarnessInfo) =>
-      opts.remotePlan || opts.delegation || opts.action === "review"
+      opts.remotePlan || opts.delegation || opts.action === "review" || opts.action === "ask"
         ? undefined
         : this.supervisor.executionKey(boundaryInput(signature, info));
     const reuseKey = boundary(effectiveMcp.signature);
-    const warmSwitchFromReuseKey = opts.remotePlan || opts.delegation || opts.action === "review"
+    const warmSwitchFromReuseKey = opts.remotePlan || opts.delegation || opts.action === "review" || opts.action === "ask"
       ? undefined
       : this.supervisor.resolveWarmPlanSwitchReuseKey(boundaryInput(effectiveMcp.signature));
     const { bucketKey, matchedBucketKey, existingCursor, canResume, warmSwitchResume, handoffMode, handoffReason } =
@@ -1143,6 +1258,40 @@ export class HubExecutor {
       prompt = builtDelivery.prompt;
       promptSections = builtDelivery.sections;
       truncatedSections = builtDelivery.truncatedSections;
+    } else if (opts.action === "ask") {
+      const insp = isGeneral ? null : await inspectTaskWorktree(base, opts.taskId, { syncIndex: false }).catch(() => null);
+      codeTreeBefore = insp?.codeTreeHash ?? null;
+      headBefore = insp?.head ?? null;
+      baseBranchHeadBefore = insp?.currentBaseBranchHead ?? null;
+      workspaceBefore = insp
+        ? {
+            branch: insp.branch,
+            baseBranch: task.worktree.baseBranch,
+            diffStats: insp.diffStats,
+            changedFiles: insp.changedFiles,
+            codeTreeHash: insp.codeTreeHash,
+            behindCommits: insp.behindCommits,
+            currentBaseBranchHead: insp.currentBaseBranchHead,
+          }
+        : undefined;
+      const builtOracle = buildOraclePromptWithMetrics({
+        budgetBytes,
+        projectRoot: base,
+        codeRoot,
+        task,
+        question: opts.consultationQuestion || opts.userText,
+        workspaceKind,
+        workspace: workspaceBefore,
+        changedFiles: insp?.changedFiles,
+        diffStats: insp?.diffStats,
+        baselineHead: insp?.baseHead ?? null,
+        mentions: opts.mentions,
+        attachments: opts.attachments,
+        outputLanguage,
+      });
+      prompt = builtOracle.prompt;
+      promptSections = builtOracle.sections;
+      truncatedSections = builtOracle.truncatedSections;
     } else if (opts.action === "review") {
       review = await prepareReview(base, codeRoot, task, runId, opts.userMessageId!, {
         budgetBytes, outputLanguage, userFocus: opts.userText,
@@ -1393,7 +1542,9 @@ export class HubExecutor {
       : [];
     const inputAttachments = isConversationalAction
       ? resolveInputAttachments(handoffMode === "native_resume" ? [...(opts.attachments ?? [])] : freshInputMetas)
-      : [];
+      : opts.action === "ask" && opts.attachments && opts.attachments.length > 0
+        ? resolveInputAttachments(opts.attachments)
+        : [];
     const fallbackInputAttachments =
       isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
         ? resolveInputAttachments(freshInputMetas)
@@ -1436,6 +1587,7 @@ export class HubExecutor {
       runId,
       action: opts.action,
       dispatchReason: opts.dispatchReason,
+      ...(opts.consultationQuestion ? { consultationQuestion: opts.consultationQuestion } : {}),
       target,
       targetHarnessInfo,
       harnesses,

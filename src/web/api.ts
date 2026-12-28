@@ -101,6 +101,7 @@ export interface LiveRunInfo {
   endedAt: number | null;
   exitCode: number | null;
   durationMs: number;
+  consultationQuestion?: string;
   capabilities?: {
     steerMode: "native_mid_turn" | "cancel_and_continue" | "none";
     tokenStreaming: boolean;
@@ -200,6 +201,7 @@ export interface SandboxPreviewInfo {
 export interface TaskDetailResponse {
   detail: TaskDetail;
   activeRun: LiveRunInfo | null;
+  activeOracleRun?: LiveRunInfo | null;
   preview: SandboxPreviewInfo;
 }
 
@@ -725,6 +727,20 @@ export const api = {
     reqJson<{ detail: TaskDetail }>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/review-findings`, projectId),
       { method: "PATCH", body: JSON.stringify(input) },
+    ),
+  consultTask: (
+    taskId: string,
+    input: {
+      question: string;
+      target?: ModelTarget;
+      mentions?: TaskFileMention[];
+      stagedAttachmentIds?: string[];
+    },
+    projectId?: string | null,
+  ) =>
+    reqJson<{ runId: string; target: ModelTarget; detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/consult`, projectId),
+      { method: "POST", body: JSON.stringify(input) },
     ),
   retryReview: (
     taskId: string,

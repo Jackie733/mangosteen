@@ -54,7 +54,7 @@ function recentMessages(state: ReturnType<typeof readTaskState>) {
   for (const message of state.messages.slice(-40).reverse()) {
     // Exclude system notes and file-scoped partial delegated results so remote readers never
     // mistake a partial delegated review for a full reviewer verdict.
-    if (message.role === "system" || message.delegation) continue;
+    if (message.role === "system" || message.delegation || message.consultation) continue;
     if (remaining <= 0) break;
     const text = message.text.slice(-remaining);
     remaining -= text.length;

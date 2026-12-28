@@ -165,6 +165,7 @@ export interface LaunchRunInput {
   runId: string;
   action: AgentAction;
   dispatchReason: RunDispatchReason;
+  consultationQuestion?: string;
   target: ModelTarget;
   targetHarnessInfo?: HarnessInfo;
   harnesses: HarnessInfo[];
@@ -248,6 +249,7 @@ export class RunSupervisor {
   readonly delegations: Delegations;
   private readonly runs = new Map<string, LiveRunHandle>();
   private readonly activeRunByTask = new Map<string, string>();
+  private readonly activeOracleByTask = new Map<string, string>();
   private readonly pendingRunStarts = new Set<string>();
   private readonly exclusiveOps = new Set<string>();
   private readonly drainingTasks = new Set<string>();
@@ -315,7 +317,7 @@ export class RunSupervisor {
     const driver = this.deps.driverRegistry.driverFor(input);
     if (!driver) return;
     const caps = driver.capabilities(input);
-    const readonly = input.action === "review" || input.action === "summarize";
+    const readonly = input.action === "review" || input.action === "ask" || input.action === "summarize";
     if (!readonly && !caps.nativeResume) return;
     const dirs = [input.root, input.codeRoot, ...input.extraDirs];
     const mounts: string[] = [];
@@ -561,6 +563,15 @@ export class RunSupervisor {
     return activeRunId ? this.runs.get(activeRunId) : undefined;
   }
 
+  getActiveOracleHandle(root: string, taskId: string): LiveRunHandle | undefined {
+    const activeOracleId = this.activeOracleByTask.get(makeTaskKey(root, taskId));
+    return activeOracleId ? this.runs.get(activeOracleId) : undefined;
+  }
+
+  hasActiveOracle(root: string, taskId: string): boolean {
+    return this.activeOracleByTask.has(makeTaskKey(root, taskId));
+  }
+
   getRunHandle(runId: string): LiveRunHandle | undefined {
     return this.runs.get(runId);
   }
@@ -573,6 +584,9 @@ export class RunSupervisor {
     if (this.activeRunByTask.get(taskKey) === runId) {
       this.activeRunByTask.delete(taskKey);
     }
+    if (this.activeOracleByTask.get(taskKey) === runId) {
+      this.activeOracleByTask.delete(taskKey);
+    }
   }
 
   /** Evicts a completed/failed/aborted run handle from memory (logs/traces already on disk). */
@@ -581,6 +595,9 @@ export class RunSupervisor {
     const key = taskKey ?? (handle ? makeTaskKey(handle.root, handle.taskId) : undefined);
     if (key && this.activeRunByTask.get(key) === runId) {
       this.activeRunByTask.delete(key);
+    }
+    if (key && this.activeOracleByTask.get(key) === runId) {
+      this.activeOracleByTask.delete(key);
     }
     this.runs.delete(runId);
     if (key) {
@@ -592,12 +609,12 @@ export class RunSupervisor {
     }
   }
 
-  // The lead queue is independent. Cleanup and settlement must also wait for children.
+  // The lead queue is independent. Cleanup and settlement must also wait for children and active/settling oracles.
   private isTaskKeyBusy(key: string, opts?: { leadOnly?: boolean; ignoreExclusive?: boolean }): boolean {
     const activeId = this.activeRunByTask.get(key);
     const active = activeId ? this.runs.get(activeId) : undefined;
     return Boolean(
-      (!opts?.leadOnly && this.delegations.forTask(key)) ||
+      (!opts?.leadOnly && (this.delegations.forTask(key) || this.activeOracleByTask.has(key))) ||
       (active && active.status === "running") ||
       this.pipelineBusyTasks.has(key) ||
       this.pendingRunStarts.has(key) ||
@@ -693,6 +710,8 @@ export class RunSupervisor {
     const map = new Map<string, { isRunning: boolean; waitingElicitationCount: number }>();
     for (const handle of this.runs.values()) {
       if (handle.root !== base || handle.status !== "running") continue;
+      // Independent read-only /ask oracle consultations never hijack lead `isRunning` / Composer busy semantics.
+      if (handle.action === "ask") continue;
       map.set(handle.taskId, {
         isRunning: true,
         waitingElicitationCount: handle.waitingElicitationCount,
@@ -738,6 +757,7 @@ export class RunSupervisor {
     endedAt: number | null;
     exitCode: number | null;
     durationMs: number;
+    consultationQuestion?: string;
     capabilities?: DriverCapabilities;
     waitingElicitationCount: number;
   }> {
@@ -761,6 +781,7 @@ export class RunSupervisor {
         endedAt: h.endedAt,
         exitCode: h.exitCode,
         durationMs: Date.now() - h.startedAt,
+        ...(h.consultationQuestion ? { consultationQuestion: h.consultationQuestion } : {}),
         ...(h.capabilities ? { capabilities: h.capabilities } : {}),
         waitingElicitationCount: h.waitingElicitationCount,
       });
@@ -867,8 +888,18 @@ export class RunSupervisor {
       }
     }
 
-    const activeId = runId ?? this.activeRunByTask.get(key);
-    if (activeId) {
+    const activeIdsToCancel: string[] = [];
+    if (runId) {
+      activeIdsToCancel.push(runId);
+    } else {
+      const leadId = this.activeRunByTask.get(key);
+      if (leadId) activeIdsToCancel.push(leadId);
+      const oracleId = this.activeOracleByTask.get(key);
+      if (oracleId && (opts?.includeDelegations || opts?.waitForSettleMs || !leadId)) {
+        activeIdsToCancel.push(oracleId);
+      }
+    }
+    for (const activeId of activeIdsToCancel) {
       const handle = this.runs.get(activeId);
       if (handle && handle.status === "running") {
         handle.cancelled = true;
@@ -1079,8 +1110,9 @@ export class RunSupervisor {
    */
   async launchRun(input: LaunchRunInput): Promise<LaunchedRunContext> {
     const isReview = input.action === "review";
+    const isAsk = input.action === "ask";
     const isSummarize = input.action === "summarize";
-    const isReadOnlyAction = isReview || isSummarize || !!input.remoteCheck;
+    const isReadOnlyAction = isReview || isAsk || isSummarize || !!input.remoteCheck;
     const isPlan = input.action === "plan";
     const permissionPolicy: RunPermissionPolicy = isReadOnlyAction ? "active_review" : isPlan ? "plan" : "write";
     const lockMode = isReadOnlyAction || isPlan ? "read" : "write";
@@ -1120,7 +1152,7 @@ export class RunSupervisor {
         throw new MangosteenError("forbidden", "远程询问必须使用独立只读沙箱");
       }
     }
-    const baseSpawnEnv = isReview
+    const baseSpawnEnv = isReview || isAsk
       ? buildReviewSpawnEnv(process.env, driverPlan.spawn.env)
       : input.remoteCheck
         ? {
@@ -1148,11 +1180,22 @@ export class RunSupervisor {
 
     // Phase 2: acquire code-root lock and execute all stateful startup inside RAII rollback.
     const taskKey = makeTaskKey(input.base, input.taskId);
-    const lockLease = acquireCodeRootLock(input.codeRoot, lockMode, {
-      kind: `run:${input.action}`,
-      taskId: input.taskId,
-      runId: input.runId,
-    });
+    if (isAsk && this.activeOracleByTask.has(taskKey)) {
+      throw new MangosteenError("already_running", "当前任务已有进行中的会诊，请等待完成或先停止");
+    }
+    let lockLease: ReturnType<typeof acquireCodeRootLock>;
+    try {
+      lockLease = acquireCodeRootLock(input.codeRoot, lockMode, {
+        kind: `run:${input.action}`,
+        taskId: input.taskId,
+        runId: input.runId,
+      });
+    } catch (err) {
+      if (isAsk && err instanceof MangosteenError && (err.code === "already_running" || err.code === "revision_conflict")) {
+        throw new MangosteenError("already_running", "主程正在修改工作区，请待本轮结束后再会诊");
+      }
+      throw err;
+    }
 
     const initialRunRecord: AgentRunRecord = {
       id: input.runId,
@@ -1197,11 +1240,11 @@ export class RunSupervisor {
       const cwd = reviewCopy?.cwd ?? input.codeRoot;
       input.checkTarget();
       const persistedTask = await upsertTaskRun(input.base, input.taskId, initialRunRecord, {
-        allocateDispatchSeq: input.action !== "summarize",
+        allocateDispatchSeq: input.action !== "summarize" && input.action !== "ask",
         expectedRevision: input.retry?.revision,
         deliverChildren: input.deliveredChildren,
       });
-      dispatchSeq = input.action === "summarize" ? 0 : (persistedTask.nextDispatchSeq ?? 1);
+      dispatchSeq = input.action === "summarize" || input.action === "ask" ? 0 : (persistedTask.nextDispatchSeq ?? 1);
       runPersisted = true;
 
       if (input.summarySignal?.aborted) {
@@ -1229,6 +1272,7 @@ export class RunSupervisor {
         endedAt: null,
         exitCode: null,
         durationMs: 0,
+        ...(input.consultationQuestion ? { consultationQuestion: input.consultationQuestion } : {}),
         capabilities,
         lockLease,
         rawLog: `$ ${spawnSpec.displayCommand}\n`,
@@ -1237,7 +1281,11 @@ export class RunSupervisor {
         waitingElicitationCount: 0,
       };
       this.runs.set(input.runId, handle);
-      this.activeRunByTask.set(taskKey, input.runId);
+      if (isAsk) {
+        this.activeOracleByTask.set(taskKey, input.runId);
+      } else {
+        this.activeRunByTask.set(taskKey, input.runId);
+      }
 
       // Spawn or borrow a warm protocol worker in a detached process group for clean -pgid termination.
       // Keep everything from acquire/spawn through attach/executeTurn synchronous (zero awaits)
@@ -1370,6 +1418,7 @@ export class RunSupervisor {
         ...(input.consumeQueuedTurnId ? { queuedTurnId: input.consumeQueuedTurnId } : {}),
         run: {
           ...initialRunRecord,
+          ...(input.consultationQuestion ? { consultationQuestion: input.consultationQuestion } : {}),
           capabilities,
         },
       });
@@ -1613,6 +1662,7 @@ export class RunSupervisor {
           ...(isPlan ? { allowedWritePaths: [taskPlanPath(input.base, input.taskId)] } : {}),
         }),
         onElicitationRequest: async (req) => {
+          if (isAsk) return { action: "cancel" };
           if ((isReview || input.remoteCheck) && req.source !== "codex_user_input") return { action: "cancel" };
           return this.deps.elicitationBroker.request(input.runId, req);
         },

@@ -5,6 +5,7 @@ export type TimeoutReason = "idle" | "max_duration";
 const ACTION_TIMEOUT_DEFAULTS: Record<AgentAction, { idleTimeoutMs: number; maxDurationMs: number }> = {
   plan: { idleTimeoutMs: 10 * 60_000, maxDurationMs: 60 * 60_000 },
   review: { idleTimeoutMs: 4 * 60_000, maxDurationMs: 15 * 60_000 },
+  ask: { idleTimeoutMs: 4 * 60_000, maxDurationMs: 15 * 60_000 },
   turn: { idleTimeoutMs: 15 * 60_000, maxDurationMs: 2 * 60 * 60_000 },
   heal: { idleTimeoutMs: 15 * 60_000, maxDurationMs: 2 * 60 * 60_000 },
   summarize: { idleTimeoutMs: 60_000, maxDurationMs: 60_000 },

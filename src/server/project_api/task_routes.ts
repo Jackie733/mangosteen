@@ -325,14 +325,16 @@ export async function handleTaskRoutes(
       currentBaselineHead: inspection?.baseHead ?? null,
       runtime,
     });
-    const latest = detail.state.runs.filter(run => !run.rewound && run.action !== "summarize").at(-1);
+    const latest = detail.state.runs.filter(run => !run.rewound && run.action !== "summarize" && run.action !== "ask").at(-1);
     if (latest?.status === "failed") detail.recoveryTarget = ctx.executor.recoveryTarget(latest, detail.state.runs);
     if (latest?.status === "failed" && latest.reviewInput?.nativeReadOnly) {
       detail.nativeReviewTargets = ctx.executor.nativeReviewTargets();
     }
-    const activeRun = ctx.executor.listActiveRuns(base).find((r) => r.taskId === taskId) ?? null;
+    const taskActiveRuns = ctx.executor.listActiveRuns(base).filter((r) => r.taskId === taskId);
+    const activeRun = taskActiveRuns.find((r) => r.action !== "ask") ?? null;
+    const activeOracleRun = taskActiveRuns.find((r) => r.action === "ask") ?? null;
     const preview = ctx.previewManager.getPreview(base, taskId);
-    return jsonResponse({ detail, activeRun, preview });
+    return jsonResponse({ detail, activeRun, activeOracleRun, preview });
   }
 
   if (method === "PATCH" && sub === "") {
@@ -391,6 +393,30 @@ export async function handleTaskRoutes(
     const detail = getTask(base, taskId, { runtime });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse({ detail });
+  }
+
+  if (method === "POST" && sub === "consult") {
+    const body = await readBody<{
+      question?: string;
+      target?: ModelTarget;
+      mentions?: TaskFileMention[];
+      stagedAttachmentIds?: string[];
+    }>(req);
+    const question = (body.question ?? "").trim();
+    if (!question) {
+      throw new MangosteenError("invalid_input", "会诊问题不能为空");
+    }
+    const attachmentIds = readStringArray(body.stagedAttachmentIds, 12);
+    const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, taskId, attachmentIds) : [];
+    const result = await ctx.executor.consultTask(base, taskId, {
+      question,
+      target: body.target,
+      mentions: body.mentions,
+      attachments: claimed,
+    });
+    const runtime = ctx.executor.getRuntimeSignalsForRoot(base).get(taskId);
+    const detail = getTask(base, taskId, { runtime });
+    return jsonResponse({ runId: result.runId, target: result.target, detail });
   }
 
   if (method === "POST" && sub === "retry") {

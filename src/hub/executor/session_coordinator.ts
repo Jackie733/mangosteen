@@ -48,7 +48,7 @@ export class SessionCoordinator {
     reuseKey?: string;
     warmSwitchFromReuseKey?: string;
   }): ResolvedSessionContext {
-    const sessionScope = input.action === "review" ? "review" : "lead";
+    const sessionScope = input.action === "review" || input.action === "ask" ? "review" : "lead";
     const bucketKey = `${sessionScope}::${resolveSessionRuntimeBucket(input.target)}`;
     let matchedBucketKey: string | undefined;
     let matchedCursor: ProviderSessionCursor | undefined;
@@ -74,6 +74,7 @@ export class SessionCoordinator {
       existingCursor?.healthy &&
         existingCursor.sessionId &&
         input.action !== "review" &&
+        input.action !== "ask" &&
         input.action !== "summarize",
     );
     const warmSwitchResume = Boolean(canResume && warmSwitchCompatible);
@@ -89,6 +90,8 @@ export class SessionCoordinator {
     let handoffReason: string;
     if (input.action === "review") {
       handoffReason = "独立代码审查：每次均以干净只读会话执行";
+    } else if (input.action === "ask") {
+      handoffReason = "跨模型只读会诊：独立一次性只读会话";
     } else if (input.action === "summarize") {
       handoffReason = "交付摘要提取：一次性只读会话";
     } else if (canResume) {

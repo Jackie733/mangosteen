@@ -205,14 +205,32 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     (r) =>
       r.taskId === selectedTaskId &&
       r.status === "running" &&
+      r.action !== "ask" &&
+      (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
+  );
+  const streamOracleRun = Object.values(activeRuns).find(
+    (r) =>
+      r.taskId === selectedTaskId &&
+      r.status === "running" &&
+      r.action === "ask" &&
       (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
   );
   const detailActiveRun = taskData?.activeRun;
   const detailRun =
-    detailActiveRun?.status === "running" && !endedRuns.some((e) => e.runId === detailActiveRun.id)
+    detailActiveRun?.status === "running" &&
+    detailActiveRun.action !== "ask" &&
+    !endedRuns.some((e) => e.runId === detailActiveRun.id)
       ? detailActiveRun
       : null;
+  const detailOracleActiveRun = taskData?.activeOracleRun;
+  const detailOracleRun =
+    detailOracleActiveRun?.status === "running" &&
+    detailOracleActiveRun.action === "ask" &&
+    !endedRuns.some((e) => e.runId === detailOracleActiveRun.id)
+      ? detailOracleActiveRun
+      : null;
   const liveRun = streamRun ?? detailRun;
+  const liveOracleRun = streamOracleRun ?? detailOracleRun;
   const backgroundBusy = !liveRun && Boolean(pipelinePhase || detail?.isRunning);
 
   useEffect(() => {
@@ -339,6 +357,36 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
     }
+  };
+
+  const handleAdoptConsultation = async (promptText: string) => {
+    if (!selectedTaskId || !promptText.trim()) return;
+    try {
+      const leadOverride = currentTaskDraft.runnerOverride ?? undefined;
+      const res = await api.dispatchTurn(
+        selectedTaskId,
+        { text: promptText, mode: "auto", runnerOverride: leadOverride, dispatch: "send" },
+        activeProjectId,
+      );
+      dismissRewindToast(selectedTaskId);
+      applyAuthoritativeTaskDetail(activeProjectId, res.detail, {
+        preserveWorkspaceDerivedStats: true,
+        upsertTaskList: true,
+      });
+      void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
+      if (res.result.kind === "queued") {
+        showToast("已采纳会诊建议并加入待发队列，本轮结束后自动执行", "info");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "采纳会诊建议失败", "error");
+    }
+  };
+
+  const handleFillConsultation = (promptText: string) => {
+    if (!selectedTaskId || !promptText.trim()) return;
+    patchDraft(selectedTaskId, { text: promptText });
+    window.setTimeout(() => focusComposerInput(), 40);
   };
 
   const handleUpdateFindingDisposition = async (input: {
@@ -642,6 +690,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           taskMessages.length === 0 &&
           !hasOptimisticMessages &&
           !liveRun &&
+          !liveOracleRun &&
           settledRuns.length === 0 &&
           !pipelinePhase &&
           !backgroundBusy,
@@ -1112,6 +1161,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             optimisticMessages={optimisticMessages}
             runs={detail?.state.runs ?? []}
             activeRun={liveRun}
+            activeOracleRun={liveOracleRun}
             settledRuns={settledRuns}
             pipelinePhase={liveRun ? null : pipelinePhase}
             backgroundBusy={backgroundBusy}
@@ -1119,6 +1169,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             delegationVersions={detail?.delegationVersions}
             onAskFixFindings={handleAskFixFindings}
             onAskFixChecks={handleAskFixChecks}
+            onAdoptConsultation={handleAdoptConsultation}
+            onFillConsultation={handleFillConsultation}
             onUpdateFindingDisposition={handleUpdateFindingDisposition}
             onRequestRewind={(msg) => setRewindMessage(msg)}
             onRetryAssistant={handleRetryAssistant}
@@ -1135,6 +1187,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             taskMessages={detail?.state.messages ?? []}
             taskClosed={detail?.state.status === "closed"}
             activeRun={liveRun}
+            activeOracleRun={liveOracleRun}
             taskBusy={Boolean(pipelinePhase || detail?.isRunning)}
             queuedTurns={detail?.state.queuedTurns ?? []}
             pendingElicitations={taskElicitations}

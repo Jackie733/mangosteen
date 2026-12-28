@@ -27,6 +27,7 @@ const RUN_DISPATCH_REASONS: readonly RunDispatchReason[] = [
   "queued_turn",
   "slash_plan",
   "slash_review",
+  "slash_ask",
   "auto_heal",
   "auto_review",
   "auto_fallback",

@@ -111,6 +111,17 @@ export type ProcessTimelineNode =
       durationMs?: number;
     }
   | {
+      kind: "subagent_group";
+      id: string;
+      entries: Array<{ step: ExecutionStepItem; children: ExecutionStepItem[] }>;
+      spawnedCount: number;
+      completedCount: number;
+      runningCount: number;
+      errorCount: number;
+      status: "running" | "done" | "error";
+      durationMs?: number;
+    }
+  | {
       kind: "notice";
       id: string;
       tone: "info" | "warn";
@@ -384,6 +395,61 @@ export function extractExecutionSteps(
 
 function isExploreCategory(category?: RunToolCategory): boolean {
   return category === "read" || category === "search" || category === "web";
+}
+
+function isSubagentLifecycleHelper(step: ExecutionStepItem): boolean {
+  const shape = inferToolShape(step);
+  return shape.kind === "subagent" && (shape.action === "wait" || shape.action === "close");
+}
+
+function buildNestedChildNodes(children: readonly ExecutionStepItem[]): ProcessTimelineNode[] {
+  const nodes: ProcessTimelineNode[] = [];
+  let exploreRun: ExecutionStepItem[] = [];
+
+  const flushExplore = () => {
+    if (exploreRun.length === 0) return;
+    if (exploreRun.length >= 2) {
+      const steps = [...exploreRun];
+      const totalMs = steps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+      nodes.push({
+        kind: "explore_group",
+        id: `explore-child-${steps[0]!.id}`,
+        steps,
+        items: steps.map((s) => ({ kind: "tool" as const, step: s })),
+        thinkingCount: 0,
+        thinkingMs: 0,
+        status: steps.some((s) => s.status === "running") ? "running" : "done",
+        ...(totalMs > 0 ? { durationMs: totalMs } : {}),
+      });
+    } else {
+      const only = exploreRun[0]!;
+      nodes.push({ kind: "tool", id: only.id, step: only, children: [] });
+    }
+    exploreRun = [];
+  };
+
+  for (const child of children) {
+    if (child.status !== "error" && isExploreCategory(child.category)) {
+      exploreRun.push(child);
+    } else {
+      flushExplore();
+      nodes.push({ kind: "tool", id: child.id, step: child, children: [] });
+    }
+  }
+  flushExplore();
+  return nodes;
+}
+
+function buildSubagentGroupLabel(
+  node: Extract<ProcessTimelineNode, { kind: "subagent_group" }>,
+): string {
+  const count = node.spawnedCount;
+  const parts: string[] = [];
+  if (node.completedCount > 0) parts.push(`${node.completedCount} 完成`);
+  if (node.runningCount > 0) parts.push(`${node.runningCount} 运行中`);
+  if (node.errorCount > 0) parts.push(`${node.errorCount} 失败`);
+  const detail = parts.length > 0 ? `（${parts.join(" / ")}）` : "";
+  return `子代理探索 · ${count} 个子代理${detail}`;
 }
 
 function isQuietExplorationNode(
@@ -917,7 +983,60 @@ export function buildProcessTimeline(
   }
   flushQuietRun();
 
-  return grouped;
+  // Fold >= 2 consecutive top-level subagent lifecycle calls (e.g. parallel spawn_agent + wait + close_agent)
+  // into a single compact expandable `subagent_group` row, deduplicating wait/close from the count badge.
+  const finalNodes: ProcessTimelineNode[] = [];
+  let subagentRun: Array<Extract<ProcessTimelineNode, { kind: "tool" }>> = [];
+
+  const flushSubagentRun = () => {
+    if (subagentRun.length === 0) return;
+    if (subagentRun.length >= 2) {
+      const entries = subagentRun.map((n) => ({ step: n.step, children: n.children }));
+      const primaryEntries = entries.filter((e) => !isSubagentLifecycleHelper(e.step));
+      const counted = primaryEntries.length > 0 ? primaryEntries : entries;
+      let completedCount = 0;
+      let runningCount = 0;
+      let errorCount = 0;
+      for (const e of counted) {
+        if (e.step.status === "error") errorCount += 1;
+        else if (e.step.status === "running") runningCount += 1;
+        else completedCount += 1;
+      }
+      const anyRunning = entries.some(
+        (e) => e.step.status === "running" || e.children.some((c) => c.status === "running"),
+      );
+      const anyError = entries.some(
+        (e) => e.step.status === "error" || e.children.some((c) => c.status === "error"),
+      );
+      const totalMs = entries.reduce((acc, e) => acc + (e.step.durationMs ?? 0), 0);
+      finalNodes.push({
+        kind: "subagent_group",
+        id: `subagent-group-${entries[0]!.step.id}`,
+        entries,
+        spawnedCount: counted.length,
+        completedCount,
+        runningCount,
+        errorCount,
+        status: anyRunning ? "running" : anyError ? "error" : "done",
+        ...(totalMs > 0 ? { durationMs: totalMs } : {}),
+      });
+    } else {
+      finalNodes.push(subagentRun[0]!);
+    }
+    subagentRun = [];
+  };
+
+  for (const node of grouped) {
+    if (node.kind === "tool" && node.step.category === "subagent") {
+      subagentRun.push(node);
+    } else {
+      flushSubagentRun();
+      finalNodes.push(node);
+    }
+  }
+  flushSubagentRun();
+
+  return finalNodes;
 }
 
 export type RenderableTimelineEntry =
@@ -1109,6 +1228,13 @@ export function flattenTimelineSteps(nodes: readonly ProcessTimelineNode[]): Exe
           flat.push(item.step);
         }
       }
+    } else if (node.kind === "subagent_group") {
+      for (const entry of node.entries) {
+        flat.push(entry.step);
+        for (const child of entry.children) {
+          flat.push(child);
+        }
+      }
     }
   }
   return flat;
@@ -1160,6 +1286,13 @@ export function summarizeTimelineNodes(nodes: readonly ProcessTimelineNode[]): T
               : 1500;
         } else {
           accountTool(item.step);
+        }
+      }
+    } else if (node.kind === "subagent_group") {
+      for (const entry of node.entries) {
+        accountTool(entry.step);
+        for (const child of entry.children) {
+          accountTool(child);
         }
       }
     }
@@ -1224,6 +1357,9 @@ export function deriveLiveTimelineActivity(
       const running = node.steps.find((s) => s.status === "running");
       if (running) return formatLiveToolStepLabel(running, true);
       return buildExploreGroupLabel(node);
+    }
+    if (node.kind === "subagent_group" && node.status === "running") {
+      return buildSubagentGroupLabel(node);
     }
   }
 
@@ -1723,13 +1859,31 @@ function StepRow({
   };
 
   const hasChildren = Boolean(nestedChildren && nestedChildren.length > 0);
+  const isSubagentStep = step.category === "subagent" || shape.kind === "subagent";
+  const subagentNestedNodes = useMemo(
+    () => (isSubagentStep && hasChildren ? buildNestedChildNodes(nestedChildren!) : []),
+    [isSubagentStep, hasChildren, nestedChildren],
+  );
+  const activeSubagentChild = useMemo(
+    () =>
+      isSubagentStep && nestedChildren
+        ? [...nestedChildren].reverse().find((c) => c.status === "running") ?? null
+        : null,
+    [isSubagentStep, nestedChildren],
+  );
   const hasDetail = Boolean(
     step.detail?.trim() ||
       step.output?.trim() ||
+      (isSubagentStep && hasChildren) ||
       shape.kind === "patch" ||
       shape.kind === "plan" ||
       (shape.kind === "question" && (shape.questions.length > 0 || Boolean(shape.answerSummary))) ||
-      (shape.kind === "write" && (shape.filePath || shape.preview)),
+      (shape.kind === "write" && (shape.filePath || shape.preview)) ||
+      (shape.kind === "subagent" &&
+        (Boolean(shape.prompt) ||
+          Boolean(shape.resultPreview) ||
+          Boolean(shape.agentStatuses?.length) ||
+          hasChildren)),
   );
   const categoryLabel = getStepCategoryLabel(step);
   const durationLabel = formatDurationMs(step.durationMs);
@@ -1751,7 +1905,15 @@ function StepRow({
           : shape.questions.length > 1
             ? `已确认 ${shape.questions.length} 个问题`
             : step.title
-      : step.title;
+      : shape.kind === "subagent"
+        ? activeSubagentChild
+          ? `${getStepCategoryLabel(activeSubagentChild)} ${collapseOneLine(activeSubagentChild.title, 72)}`
+          : shape.prompt
+            ? collapseOneLine(shape.prompt, 120)
+            : step.title
+        : step.title;
+  const subagentLabel = shape.kind === "subagent" ? shape.agentLabel : undefined;
+  const subagentChildCount = isSubagentStep ? (nestedChildren?.length ?? 0) : 0;
 
   const rowContent = (
     <>
@@ -1759,21 +1921,40 @@ function StepRow({
       <span className={cn("shrink-0 text-xs", isHighSignal ? "font-medium text-foreground/85" : "text-muted-foreground")}>
         {categoryLabel}
       </span>
+      {subagentLabel && (
+        <Badge
+          size="sm"
+          variant="secondary"
+          data-testid={`subagent-label-${step.id}`}
+          className="h-4.5 max-w-28 shrink-0 truncate px-1.5 font-mono text-[11px]"
+          title={subagentLabel}
+        >
+          {subagentLabel}
+        </Badge>
+      )}
       <span
         className={cn(
           "min-w-0 flex-1 truncate text-xs",
-          shape.kind !== "question" && "font-mono",
+          shape.kind !== "question" && shape.kind !== "subagent" && "font-mono",
           step.status === "error"
             ? "text-destructive-foreground"
             : isHighSignal
               ? "text-foreground"
               : "text-muted-foreground",
         )}
-        title={displayTitle}
+        title={shape.kind === "subagent" && shape.prompt ? shape.prompt : displayTitle}
       >
         {displayTitle}
       </span>
       <span className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+        {isSubagentStep && subagentChildCount > 0 && (
+          <span
+            data-testid={`subagent-step-count-${step.id}`}
+            className="shrink-0 font-mono text-xs text-muted-foreground/85 tabular-nums"
+          >
+            {subagentChildCount} 步
+          </span>
+        )}
         {shape.kind === "patch" && (shape.additions > 0 || shape.deletions > 0) && (
           <span className="font-mono text-xs tabular-nums">
             <span className="text-success-foreground">+{shape.additions}</span>{" "}
@@ -1859,7 +2040,8 @@ function StepRow({
                 type="button"
                 data-testid={`execution-step-toggle-${step.id}`}
                 className={cn(
-                  "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 py-1 text-left text-xs transition-colors hover:bg-surface/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 text-left text-xs transition-colors hover:bg-surface/80 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                  isSubagentStep ? "h-7" : "py-1",
                   step.status === "error" && "bg-destructive/8 hover:bg-destructive/12",
                 )}
               />
@@ -2070,6 +2252,82 @@ function StepRow({
                     </div>
                   )}
                 </div>
+              ) : shape.kind === "subagent" ? (
+                <div className="divide-y divide-border/80 text-xs" data-testid={`subagent-panel-${step.id}`}>
+                  {shape.prompt && (
+                    <div className="px-3 py-2">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+                        <span>任务指令</span>
+                        {shape.agentLabel && (
+                          <span className="font-mono text-[11px] text-foreground/80">{shape.agentLabel}</span>
+                        )}
+                      </div>
+                      <p
+                        className="line-clamp-2 break-words leading-relaxed text-foreground"
+                        title={shape.prompt}
+                      >
+                        {shape.prompt}
+                      </p>
+                    </div>
+                  )}
+                  {shape.agentStatuses && shape.agentStatuses.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 px-3 py-2">
+                      {shape.agentStatuses.map((entry) => (
+                        <Badge
+                          key={`${entry.id}:${entry.status}`}
+                          size="sm"
+                          variant={
+                            /fail|error/i.test(entry.status)
+                              ? "error"
+                              : /complete|done|succeed/i.test(entry.status)
+                                ? "success"
+                                : "secondary"
+                          }
+                          className="max-w-full truncate font-mono text-[11px]"
+                        >
+                          {entry.id.slice(0, 12)}: {entry.status}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  {subagentNestedNodes.length > 0 && (
+                    <div
+                      data-testid={`subagent-children-${step.id}`}
+                      className="flex flex-col gap-0.5 px-2 py-2"
+                    >
+                      {subagentNestedNodes.map((childNode) =>
+                        childNode.kind === "explore_group" ? (
+                          <ExploreGroupRow
+                            key={childNode.id}
+                            node={childNode}
+                            open={openStepIds?.has(childNode.id) ?? false}
+                            onToggle={() => onToggleStepId?.(childNode.id)}
+                            openStepIds={openStepIds ?? new Set()}
+                            onToggleStepId={(id) => onToggleStepId?.(id)}
+                          />
+                        ) : childNode.kind === "tool" ? (
+                          <StepRow
+                            key={childNode.step.id}
+                            step={childNode.step}
+                            open={openStepIds?.has(childNode.step.id) ?? false}
+                            onToggle={() => onToggleStepId?.(childNode.step.id)}
+                          />
+                        ) : null,
+                      )}
+                    </div>
+                  )}
+                  {shape.resultPreview && (
+                    <div className="bg-muted/25 px-3 py-2">
+                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-muted-foreground">
+                        <span>返回摘要</span>
+                        <CopyIconButton text={shape.resultPreview} label="复制子代理结果" />
+                      </div>
+                      <pre className="max-h-44 overflow-auto font-mono text-xs leading-relaxed text-foreground whitespace-pre-wrap break-words">
+                        {shape.resultPreview}
+                      </pre>
+                    </div>
+                  )}
+                </div>
               ) : shape.kind === "plan" ? (
                 <div className="flex flex-col gap-1 p-3 text-xs">
                   {shape.items.map((item, idx) => (
@@ -2150,7 +2408,7 @@ function StepRow({
         </Collapsible>
       )}
 
-      {hasChildren && (
+      {hasChildren && !isSubagentStep && (
         <div className="ms-3 mt-0.5 flex flex-col gap-0.5 border-s border-border/70 ps-2.5">
           {nestedChildren!.map((child) => (
             <StepRow
@@ -2163,6 +2421,84 @@ function StepRow({
         </div>
       )}
     </div>
+  );
+}
+
+function SubagentGroupRow({
+  node,
+  open,
+  onToggle,
+  openStepIds,
+  onToggleStepId,
+}: {
+  node: Extract<ProcessTimelineNode, { kind: "subagent_group" }>;
+  open: boolean;
+  onToggle: () => void;
+  openStepIds: ReadonlySet<string>;
+  onToggleStepId: (id: string) => void;
+}) {
+  const summaryLabel = buildSubagentGroupLabel(node);
+  const durationLabel = formatDurationMs(node.durationMs);
+
+  return (
+    <Collapsible
+      open={open}
+      onOpenChange={onToggle}
+      data-testid={`execution-subagent-group-${node.id}`}
+      className="min-w-0"
+    >
+      <CollapsibleTrigger
+        render={
+          <button
+            type="button"
+            data-testid={`execution-subagent-group-toggle-${node.id}`}
+            className={cn(
+              "flex h-7 w-full min-w-0 cursor-pointer items-center gap-2 rounded-md px-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-surface/80 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+              node.status === "error" && "bg-destructive/8 hover:bg-destructive/12",
+            )}
+          />
+        }
+      >
+        {node.status === "running" ? (
+          <Spinner className="size-3 shrink-0 text-brand" />
+        ) : node.status === "error" ? (
+          <XCircle aria-hidden="true" className="size-3.5 shrink-0 text-destructive" />
+        ) : (
+          <Bot aria-hidden="true" className="size-3.5 shrink-0 text-brand/85" />
+        )}
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground/90" title={summaryLabel}>
+          {summaryLabel}
+        </span>
+        <span className="ms-auto flex shrink-0 items-center gap-2 text-xs text-muted-foreground/85">
+          {durationLabel && <span className="font-mono tabular-nums">{durationLabel}</span>}
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              "size-3 text-muted-foreground/70 transition-transform duration-150",
+              open && "rotate-90",
+            )}
+          />
+        </span>
+      </CollapsibleTrigger>
+      <CollapsiblePanel>
+        <div
+          data-testid={`execution-subagent-group-panel-${node.id}`}
+          className="ms-3 mt-1 mb-1 flex flex-col gap-0.5 border-s border-border/70 ps-2.5"
+        >
+          {node.entries.map((entry) => (
+            <StepRow
+              key={entry.step.id}
+              step={entry.step}
+              open={openStepIds.has(entry.step.id)}
+              onToggle={() => onToggleStepId(entry.step.id)}
+              nestedChildren={entry.children}
+              openStepIds={openStepIds}
+              onToggleStepId={onToggleStepId}
+            />
+          ))}
+        </div>
+      </CollapsiblePanel>
+    </Collapsible>
   );
 }
 
@@ -2543,9 +2879,11 @@ export function ExecutionSteps({
       ? "自动修复"
       : live && runAction === "review"
         ? "审查"
-        : live && runAction === "plan"
-          ? "规划"
-          : null;
+        : live && runAction === "ask"
+          ? "会诊"
+          : live && runAction === "plan"
+            ? "规划"
+            : null;
 
   const visibleEditedFiles = showAllEditedFiles ? editedFilesList : editedFilesList.slice(0, 6);
   const hiddenEditedFilesCount = Math.max(0, editedFilesTotal - visibleEditedFiles.length);
@@ -2800,6 +3138,18 @@ export function ExecutionSteps({
                 if (node.kind === "explore_group") {
                   return (
                     <ExploreGroupRow
+                      key={node.id}
+                      node={node}
+                      open={openStepIds.has(node.id)}
+                      onToggle={() => toggleStep(node.id)}
+                      openStepIds={openStepIds}
+                      onToggleStepId={(id) => toggleStep(id)}
+                    />
+                  );
+                }
+                if (node.kind === "subagent_group") {
+                  return (
+                    <SubagentGroupRow
                       key={node.id}
                       node={node}
                       open={openStepIds.has(node.id)}

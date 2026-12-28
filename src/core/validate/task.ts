@@ -32,6 +32,7 @@ import {
   type QueuedTurn,
   type SlashCommandKind,
   type TaskChecksSnapshot,
+  type TaskConsultationReport,
   type TaskHandoffOrigin,
   type TaskHandoffTarget,
   type TaskIndexEntry,
@@ -132,6 +133,47 @@ export function validateReviewReport(raw: unknown): ReviewReport {
     }
   }
   return raw as unknown as ReviewReport;
+}
+
+export function validateConsultationReport(raw: unknown): TaskConsultationReport {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "consultation 必须是对象");
+  assertSafeExtensionKeys(raw, "consultation");
+  if (
+    typeof raw.id !== "string" ||
+    !TOKEN_ID_RE.test(raw.id) ||
+    !isSafeText(raw.oracleHarness, 64) ||
+    !isSafeText(raw.oracleModel, 200) ||
+    !isSafeText(raw.question, 32 * 1024, true) ||
+    !isSafeText(raw.summary, 4000, true) ||
+    !isSafeText(raw.markdown, 256 * 1024, true) ||
+    (raw.consultedCodeTreeHash !== undefined &&
+      raw.consultedCodeTreeHash !== null &&
+      !isSafeText(raw.consultedCodeTreeHash, 128)) ||
+    !isSafeInt(raw.consultedAt, 0)
+  ) {
+    throw new MangosteenError("corrupt_record", "consultation 字段损坏");
+  }
+  if (raw.recommendations !== undefined) {
+    if (!Array.isArray(raw.recommendations) || raw.recommendations.length > 32) {
+      throw new MangosteenError("corrupt_record", "consultation.recommendations 必须是数组");
+    }
+    for (const rec of raw.recommendations) {
+      if (
+        !isRecord(rec) ||
+        !isSafeText(rec.id, 64) ||
+        !isSafeText(rec.title, 400) ||
+        (rec.detail !== undefined && !isSafeText(rec.detail, 4000, true)) ||
+        (rec.files !== undefined &&
+          (!Array.isArray(rec.files) ||
+            rec.files.length > 16 ||
+            !rec.files.every((f) => isSafeText(f, 512))))
+      ) {
+        throw new MangosteenError("corrupt_record", "consultation.recommendations 项损坏");
+      }
+      assertSafeExtensionKeys(rec, "consultation.recommendations");
+    }
+  }
+  return raw as unknown as TaskConsultationReport;
 }
 
 export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
@@ -251,6 +293,7 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
     }
   }
   if (raw.reviewReport !== undefined) validateReviewReport(raw.reviewReport);
+  if (raw.consultation !== undefined) validateConsultationReport(raw.consultation);
   if (raw.checksSnapshot !== undefined) validateTaskChecksSnapshot(raw.checksSnapshot);
   if (raw.questions !== undefined) validateMessageQuestions(raw.questions, "taskMessage.questions");
   if (raw.blocks !== undefined) validateMessageBlocks(raw.blocks, "taskMessage.blocks");
