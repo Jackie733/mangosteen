@@ -26,6 +26,8 @@ import type { RunSupervisor } from "./run_supervisor.ts";
 import {
   makeTaskKey,
   parseSlashCommand,
+  type ConsultTaskInput,
+  type ConsultTaskResult,
   type DispatchTurnInput,
   type DispatchTurnResult,
   type ExecutorEventEmitter,
@@ -63,6 +65,7 @@ export class TurnDispatcher {
       supervisor: RunSupervisor;
       emit: ExecutorEventEmitter;
       startRun: (opts: StartRunOptions) => Promise<string>;
+      consultTask?: (root: string, taskId: string, input: ConsultTaskInput) => Promise<ConsultTaskResult>;
       tryNativeCompact?: (
         base: string,
         taskId: string,
@@ -242,6 +245,18 @@ export class TurnDispatcher {
     }
 
     const { command, rest } = parseSlashCommand(input.text);
+    if (command === "ask") {
+      if (!this.deps.consultTask) {
+        throw new MangosteenError("forbidden", "当前节点不支持 /ask 跨模型会诊");
+      }
+      const res = await this.deps.consultTask(base, taskId, {
+        question: rest,
+        target: input.runnerOverride,
+        mentions: input.mentions,
+        attachments: input.attachments,
+      });
+      return { kind: "dispatched", runId: res.runId };
+    }
     const isGeneral = isGeneralWorkspace(base);
     if (isGeneral && command === "check") {
       throw new MangosteenError("invalid_input", "通用会话未绑定代码项目，不支持 /check 命令");

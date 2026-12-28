@@ -1,6 +1,6 @@
 import type { OutputLanguage } from "./project.ts";
 
-export const AGENT_ACTIONS = ["turn", "plan", "heal", "review", "summarize"] as const;
+export const AGENT_ACTIONS = ["turn", "plan", "heal", "review", "ask", "summarize"] as const;
 
 export type AgentAction = (typeof AGENT_ACTIONS)[number];
 
@@ -117,6 +117,7 @@ export type RunDispatchReason =
   | "queued_turn"
   | "slash_plan"
   | "slash_review"
+  | "slash_ask"
   | "auto_heal"
   | "auto_review"
   | "auto_fallback"

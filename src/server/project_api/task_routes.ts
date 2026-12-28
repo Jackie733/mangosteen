@@ -42,6 +42,7 @@ import { atomicWriteFile } from "../../core/fs.ts";
 import { checkoutMainWorkspaceBranch, readCurrentGitBranch } from "../../core/git.ts";
 import { revParseCommit } from "../../core/git/commands.ts";
 import { buildLivingHandoffMarkdown } from "../../hub/context_brief.ts";
+import { createHandedOffTask, previewTaskHandoff } from "../../hub/handoff.ts";
 import { importPromotedTaskIntoProject } from "../../hub/promote.ts";
 import type {
   BranchRefSource,
@@ -49,6 +50,7 @@ import type {
   ReviewFindingDisposition,
   TaskBranchMode,
   TaskFileMention,
+  TaskHandoffOriginMode,
   TaskInteractionMode,
   TaskPasteBlockHint,
   TaskRewindMode,
@@ -323,14 +325,16 @@ export async function handleTaskRoutes(
       currentBaselineHead: inspection?.baseHead ?? null,
       runtime,
     });
-    const latest = detail.state.runs.filter(run => !run.rewound && run.action !== "summarize").at(-1);
+    const latest = detail.state.runs.filter(run => !run.rewound && run.action !== "summarize" && run.action !== "ask").at(-1);
     if (latest?.status === "failed") detail.recoveryTarget = ctx.executor.recoveryTarget(latest, detail.state.runs);
     if (latest?.status === "failed" && latest.reviewInput?.nativeReadOnly) {
       detail.nativeReviewTargets = ctx.executor.nativeReviewTargets();
     }
-    const activeRun = ctx.executor.listActiveRuns(base).find((r) => r.taskId === taskId) ?? null;
+    const taskActiveRuns = ctx.executor.listActiveRuns(base).filter((r) => r.taskId === taskId);
+    const activeRun = taskActiveRuns.find((r) => r.action !== "ask") ?? null;
+    const activeOracleRun = taskActiveRuns.find((r) => r.action === "ask") ?? null;
     const preview = ctx.previewManager.getPreview(base, taskId);
-    return jsonResponse({ detail, activeRun, preview });
+    return jsonResponse({ detail, activeRun, activeOracleRun, preview });
   }
 
   if (method === "PATCH" && sub === "") {
@@ -389,6 +393,30 @@ export async function handleTaskRoutes(
     const detail = getTask(base, taskId, { runtime });
     ctx.broadcastUi({ type: "task.updated", root: base, taskId });
     return jsonResponse({ detail });
+  }
+
+  if (method === "POST" && sub === "consult") {
+    const body = await readBody<{
+      question?: string;
+      target?: ModelTarget;
+      mentions?: TaskFileMention[];
+      stagedAttachmentIds?: string[];
+    }>(req);
+    const question = (body.question ?? "").trim();
+    if (!question) {
+      throw new MangosteenError("invalid_input", "会诊问题不能为空");
+    }
+    const attachmentIds = readStringArray(body.stagedAttachmentIds, 12);
+    const claimed = attachmentIds.length > 0 ? await claimTaskAttachments(base, taskId, attachmentIds) : [];
+    const result = await ctx.executor.consultTask(base, taskId, {
+      question,
+      target: body.target,
+      mentions: body.mentions,
+      attachments: claimed,
+    });
+    const runtime = ctx.executor.getRuntimeSignalsForRoot(base).get(taskId);
+    const detail = getTask(base, taskId, { runtime });
+    return jsonResponse({ runId: result.runId, target: result.target, detail });
   }
 
   if (method === "POST" && sub === "retry") {
@@ -755,6 +783,51 @@ export async function handleTaskRoutes(
     const mode = modeParam === "plan" || modeParam === "auto" ? modeParam : undefined;
     const preview = await ctx.executor.previewNextTurnContext(base, taskId, { target, mode });
     return jsonResponse({ preview });
+  }
+
+  // One-click task handoff / fork preview & execution
+  if (method === "GET" && sub === "handoff/preview") {
+    const goal = url.searchParams.get("goal") ?? undefined;
+    const preview = await previewTaskHandoff(base, taskId, goal);
+    return jsonResponse({ preview });
+  }
+
+  if (method === "POST" && sub === "handoff") {
+    const body = await readBody<{
+      title?: string;
+      goal?: string;
+      briefMarkdown?: string;
+      originMode?: TaskHandoffOriginMode;
+      copyPlan?: boolean;
+      closeSource?: boolean;
+      initialPrompt?: string;
+      runnerOverride?: ModelTarget;
+    }>(req);
+    const result = await createHandedOffTask(
+      {
+        projectRoot: base,
+        sourceTaskId: taskId,
+        title: typeof body.title === "string" ? body.title : undefined,
+        goal: typeof body.goal === "string" ? body.goal : undefined,
+        briefMarkdown: typeof body.briefMarkdown === "string" ? body.briefMarkdown : undefined,
+        originMode: body.originMode,
+        copyPlan: typeof body.copyPlan === "boolean" ? body.copyPlan : undefined,
+        closeSource: typeof body.closeSource === "boolean" ? body.closeSource : undefined,
+        initialPrompt: typeof body.initialPrompt === "string" ? body.initialPrompt : undefined,
+        runnerOverride: body.runnerOverride,
+      },
+      {
+        executor: ctx.executor,
+        onSourceUpdated: () => {
+          ctx.broadcastUi({ type: "task.updated", root: base, taskId });
+        },
+        onTargetCreated: ({ taskId: newTaskId }) => {
+          ctx.broadcastUi({ type: "task.updated", root: base, taskId: newTaskId });
+          ctx.broadcastUi({ type: "project.updated", root: base });
+        },
+      },
+    );
+    return jsonResponse(result, 201);
   }
 
   // Run logs, traces & context snapshots

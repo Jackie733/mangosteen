@@ -23,6 +23,7 @@ import {
   MAX_PASTE_BLOCKS,
   SLASH_COMMANDS,
   TASK_BRANCH_MODES,
+  TASK_HANDOFF_ORIGIN_MODES,
   TASK_INTERACTION_MODES,
   TASK_STATUSES,
   TASK_TIERS,
@@ -31,6 +32,9 @@ import {
   type QueuedTurn,
   type SlashCommandKind,
   type TaskChecksSnapshot,
+  type TaskConsultationReport,
+  type TaskHandoffOrigin,
+  type TaskHandoffTarget,
   type TaskIndexEntry,
   type TaskIndexFile,
   type TaskInteractionMode,
@@ -129,6 +133,47 @@ export function validateReviewReport(raw: unknown): ReviewReport {
     }
   }
   return raw as unknown as ReviewReport;
+}
+
+export function validateConsultationReport(raw: unknown): TaskConsultationReport {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "consultation 必须是对象");
+  assertSafeExtensionKeys(raw, "consultation");
+  if (
+    typeof raw.id !== "string" ||
+    !TOKEN_ID_RE.test(raw.id) ||
+    !isSafeText(raw.oracleHarness, 64) ||
+    !isSafeText(raw.oracleModel, 200) ||
+    !isSafeText(raw.question, 32 * 1024, true) ||
+    !isSafeText(raw.summary, 4000, true) ||
+    !isSafeText(raw.markdown, 256 * 1024, true) ||
+    (raw.consultedCodeTreeHash !== undefined &&
+      raw.consultedCodeTreeHash !== null &&
+      !isSafeText(raw.consultedCodeTreeHash, 128)) ||
+    !isSafeInt(raw.consultedAt, 0)
+  ) {
+    throw new MangosteenError("corrupt_record", "consultation 字段损坏");
+  }
+  if (raw.recommendations !== undefined) {
+    if (!Array.isArray(raw.recommendations) || raw.recommendations.length > 32) {
+      throw new MangosteenError("corrupt_record", "consultation.recommendations 必须是数组");
+    }
+    for (const rec of raw.recommendations) {
+      if (
+        !isRecord(rec) ||
+        !isSafeText(rec.id, 64) ||
+        !isSafeText(rec.title, 400) ||
+        (rec.detail !== undefined && !isSafeText(rec.detail, 4000, true)) ||
+        (rec.files !== undefined &&
+          (!Array.isArray(rec.files) ||
+            rec.files.length > 16 ||
+            !rec.files.every((f) => isSafeText(f, 512))))
+      ) {
+        throw new MangosteenError("corrupt_record", "consultation.recommendations 项损坏");
+      }
+      assertSafeExtensionKeys(rec, "consultation.recommendations");
+    }
+  }
+  return raw as unknown as TaskConsultationReport;
 }
 
 export function validateTaskChecksSnapshot(raw: unknown): TaskChecksSnapshot {
@@ -248,6 +293,7 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
     }
   }
   if (raw.reviewReport !== undefined) validateReviewReport(raw.reviewReport);
+  if (raw.consultation !== undefined) validateConsultationReport(raw.consultation);
   if (raw.checksSnapshot !== undefined) validateTaskChecksSnapshot(raw.checksSnapshot);
   if (raw.questions !== undefined) validateMessageQuestions(raw.questions, "taskMessage.questions");
   if (raw.blocks !== undefined) validateMessageBlocks(raw.blocks, "taskMessage.blocks");
@@ -429,6 +475,36 @@ export function validateTaskPromotionRecord(raw: unknown): TaskPromotionRecord {
   return raw as unknown as TaskPromotionRecord;
 }
 
+export function validateTaskHandoffOrigin(raw: unknown): TaskHandoffOrigin {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "handedOffFrom 必须是对象");
+  assertSafeExtensionKeys(raw, "handedOffFrom");
+  if (
+    typeof raw.taskId !== "string" ||
+    !TASK_ID_RE.test(raw.taskId) ||
+    !isSafeText(raw.taskTitle, 256) ||
+    (raw.branch !== undefined && raw.branch !== null && !isSafeText(raw.branch, MAX_GIT_BRANCH_BYTES)) ||
+    !isSafeInt(raw.handedOffAt, 0) ||
+    !(TASK_HANDOFF_ORIGIN_MODES as readonly string[]).includes(String(raw.originMode))
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json handedOffFrom 字段损坏");
+  }
+  return raw as unknown as TaskHandoffOrigin;
+}
+
+export function validateTaskHandoffTarget(raw: unknown): TaskHandoffTarget {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "handedOffTo 条目必须是对象");
+  assertSafeExtensionKeys(raw, "handedOffTo");
+  if (
+    typeof raw.taskId !== "string" ||
+    !TASK_ID_RE.test(raw.taskId) ||
+    !isSafeText(raw.taskTitle, 256) ||
+    !isSafeInt(raw.handedOffAt, 0)
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json handedOffTo 条目损坏");
+  }
+  return raw as unknown as TaskHandoffTarget;
+}
+
 export function validateTaskState(raw: unknown): TaskState {
   if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "task.json 必须是对象");
   assertSafeExtensionKeys(raw, "task.json");
@@ -524,6 +600,15 @@ export function validateTaskState(raw: unknown): TaskState {
       throw new MangosteenError("corrupt_record", "task.json promotedTo 字段损坏");
     }
     raw.promotedTo.forEach(validateTaskPromotionRecord);
+  }
+  if (raw.handedOffFrom !== undefined) {
+    validateTaskHandoffOrigin(raw.handedOffFrom);
+  }
+  if (raw.handedOffTo !== undefined) {
+    if (!Array.isArray(raw.handedOffTo) || raw.handedOffTo.length > 50) {
+      throw new MangosteenError("corrupt_record", "task.json handedOffTo 字段损坏");
+    }
+    raw.handedOffTo.forEach(validateTaskHandoffTarget);
   }
   if (raw.latestChecks !== null && raw.latestChecks !== undefined) {
     validateTaskChecksSnapshot(raw.latestChecks);

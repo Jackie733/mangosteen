@@ -43,6 +43,13 @@ export interface QuestionStepItem {
   options?: QuestionStepOption[];
 }
 
+export interface SubagentStatusEntry {
+  id: string;
+  status: string;
+}
+
+export type SubagentActionKind = "spawn" | "wait" | "message" | "close" | "run";
+
 export type ToolShape =
   | {
       kind: "command";
@@ -74,6 +81,14 @@ export type ToolShape =
       kind: "question";
       questions: QuestionStepItem[];
       answerSummary?: string;
+    }
+  | {
+      kind: "subagent";
+      action: SubagentActionKind;
+      agentLabel?: string;
+      prompt?: string;
+      resultPreview?: string;
+      agentStatuses?: SubagentStatusEntry[];
     }
   | {
       kind: "other";
@@ -367,6 +382,57 @@ function parseQuestionStepItems(jsonDetail: Record<string, unknown> | null): Que
   return items;
 }
 
+function inferSubagentAction(toolName: string, jsonDetail: Record<string, unknown> | null): SubagentActionKind {
+  const raw = (jsonDetail ? firstString(jsonDetail, ["tool", "action"]) : undefined) ?? toolName;
+  const lower = raw.trim().toLowerCase();
+  if (/^wait(?:_agent)?$|\bwait_agent\b/.test(lower)) return "wait";
+  if (/^close(?:_agent)?$|\bclose_agent\b/.test(lower)) return "close";
+  if (/^(?:send_input|send_message|message)$/.test(lower)) return "message";
+  if (/^(?:spawn_agent|spawn|invoke_subagent|delegate|collab_agent|collab_tool)$/.test(lower)) return "spawn";
+  return "run";
+}
+
+function parseSubagentOutput(output?: string): {
+  resultPreview?: string;
+  agentStatuses?: SubagentStatusEntry[];
+} {
+  if (!output || !output.trim()) return {};
+  const trimmed = output.trim();
+  const parsed = tryParseJsonObject(trimmed);
+  if (parsed) {
+    const statuses: SubagentStatusEntry[] = [];
+    const previews: string[] = [];
+    for (const [id, rawVal] of Object.entries(parsed)) {
+      if (typeof rawVal === "string" && rawVal.trim()) {
+        statuses.push({ id, status: rawVal.trim() });
+      } else if (rawVal && typeof rawVal === "object" && !Array.isArray(rawVal)) {
+        const rec = rawVal as Record<string, unknown>;
+        const st = firstString(rec, ["status", "state"]);
+        const msg = firstString(rec, ["message", "summary", "result", "output", "error", "completed"]);
+        if (st) statuses.push({ id, status: st });
+        else if (typeof rec.completed === "string" && rec.completed.trim()) {
+          statuses.push({ id, status: "completed" });
+        }
+        if (msg) previews.push(msg);
+      }
+    }
+    if (statuses.length > 0 || previews.length > 0) {
+      const preview = previews.length > 0 ? previews.join("\n\n").slice(0, 2000) : undefined;
+      return {
+        ...(preview ? { resultPreview: preview } : {}),
+        ...(statuses.length > 0 ? { agentStatuses: statuses.slice(0, 16) } : {}),
+      };
+    }
+    const direct = firstString(parsed, ["result", "summary", "output", "message", "text"]);
+    if (direct) return { resultPreview: direct.slice(0, 2000) };
+  }
+  const statusMatch = /^status=(\S+)$/i.exec(trimmed);
+  if (statusMatch) {
+    return { agentStatuses: [{ id: "agent", status: statusMatch[1]! }] };
+  }
+  return { resultPreview: trimmed.slice(0, 2000) };
+}
+
 export function inferToolShape(step: ToolShapeInput): ToolShape {
   if (step.kind !== "tool") return { kind: "other" };
   const toolName = step.toolName ?? "";
@@ -379,6 +445,26 @@ export function inferToolShape(step: ToolShapeInput): ToolShape {
       kind: "question",
       questions,
       ...(step.output?.trim() ? { answerSummary: step.output.trim() } : {}),
+    };
+  }
+
+  // 0.5 Native subagent / collab agent tools
+  if (step.category === "subagent") {
+    const action = inferSubagentAction(toolName, jsonDetail);
+    const agentLabel = jsonDetail
+      ? firstString(jsonDetail, ["nickname", "agentType", "agent_type", "role", "subagent_type", "agent", "name"])
+      : undefined;
+    const prompt = jsonDetail
+      ? firstString(jsonDetail, ["prompt", "message", "objective", "description", "task"])
+      : undefined;
+    const parsedOut = parseSubagentOutput(step.output);
+    return {
+      kind: "subagent",
+      action,
+      ...(agentLabel ? { agentLabel } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(parsedOut.resultPreview ? { resultPreview: parsedOut.resultPreview } : {}),
+      ...(parsedOut.agentStatuses ? { agentStatuses: parsedOut.agentStatuses } : {}),
     };
   }
 

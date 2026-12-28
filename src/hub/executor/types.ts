@@ -42,6 +42,7 @@ export interface LiveRunHandle {
   endedAt: number | null;
   exitCode: number | null;
   durationMs: number;
+  consultationQuestion?: string;
   capabilities?: DriverCapabilities;
   child?: ChildProcess;
   session?: RunDriverSession;
@@ -101,6 +102,18 @@ export interface HubExecutorOptions {
   onBroadcast?: (event: Record<string, unknown>) => void;
 }
 
+export interface ConsultTaskInput {
+  question: string;
+  target?: ModelTarget;
+  mentions?: TaskFileMention[];
+  attachments?: AttachmentMeta[];
+}
+
+export interface ConsultTaskResult {
+  runId: string;
+  target: ModelTarget;
+}
+
 export interface StartRunOptions {
   delegation?: import("./delegation.ts").DelegationGrant;
   remotePlan?: { runId: string; tree: string; check: () => void };
@@ -109,6 +122,7 @@ export interface StartRunOptions {
   action: AgentAction;
   dispatchReason: RunDispatchReason;
   userText: string;
+  consultationQuestion?: string;
   mode?: TaskInteractionMode;
   attachments?: AttachmentMeta[];
   mentions?: TaskFileMention[];
@@ -164,7 +178,7 @@ export function parseSlashCommand(rawText: string): {
   rest: string;
 } {
   const trimmed = rawText.trim();
-  const m = /^\/(plan|review|check|compact)(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  const m = /^\/(plan|review|check|compact|ask)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (!m) return { command: null, rest: trimmed };
   return {
     command: m[1]!.toLowerCase() as SlashCommandKind,

@@ -1191,10 +1191,86 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     });
   };
 
+  const extractParentCallId = (item: Record<string, unknown>): string | undefined => {
+    const meta = item._meta && typeof item._meta === "object" && !Array.isArray(item._meta)
+      ? (item._meta as Record<string, unknown>)
+      : undefined;
+    const raw =
+      item.parentCallId ??
+      item.parent_call_id ??
+      item.parentToolCallId ??
+      item.parent_tool_call_id ??
+      meta?.parentCallId ??
+      meta?.parentToolCallId;
+    return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  };
+
+  const buildCollabAgentMeta = (item: Record<string, unknown>, toolName: string) => {
+    const prompt = typeof item.prompt === "string" && item.prompt.trim() ? item.prompt.trim() : undefined;
+    const message =
+      typeof item.message === "string" && item.message.trim()
+        ? item.message.trim()
+        : typeof item.input === "string" && item.input.trim()
+          ? item.input.trim()
+          : undefined;
+    const agentType =
+      typeof item.agentType === "string" && item.agentType.trim()
+        ? item.agentType.trim()
+        : typeof item.agent_type === "string" && item.agent_type.trim()
+          ? item.agent_type.trim()
+          : undefined;
+    const nickname =
+      typeof item.nickname === "string" && item.nickname.trim()
+        ? item.nickname.trim()
+        : typeof item.agentNickname === "string" && item.agentNickname.trim()
+          ? item.agentNickname.trim()
+          : typeof item.agent_nickname === "string" && item.agent_nickname.trim()
+            ? item.agent_nickname.trim()
+            : undefined;
+    const rawIds = item.receiverThreadIds ?? item.receiver_thread_ids ?? item.ids;
+    const receiverThreadIds = Array.isArray(rawIds)
+      ? rawIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0).slice(0, 32)
+      : undefined;
+
+    const payload: Record<string, unknown> = { tool: toolName };
+    if (prompt) payload.prompt = prompt;
+    if (message) payload.message = message;
+    if (agentType) payload.agentType = agentType;
+    if (nickname) payload.nickname = nickname;
+    if (receiverThreadIds && receiverThreadIds.length > 0) payload.receiverThreadIds = receiverThreadIds;
+
+    const label = nickname || agentType;
+    const promptPreview = (prompt || message || "").replace(/\s+/g, " ").trim().slice(0, 90);
+    const lowerTool = toolName.trim().toLowerCase();
+    let summary: string;
+    if (lowerTool === "wait" || lowerTool === "wait_agent") {
+      summary =
+        receiverThreadIds && receiverThreadIds.length > 0
+          ? `等待 ${receiverThreadIds.length} 个子代理`
+          : label
+            ? `等待 ${label}`
+            : "等待子代理";
+    } else if (lowerTool === "close_agent" || lowerTool === "close") {
+      summary = label
+        ? `关闭 ${label}`
+        : receiverThreadIds && receiverThreadIds.length > 0
+          ? `关闭 ${receiverThreadIds.length} 个子代理`
+          : "关闭子代理";
+    } else if (label && promptPreview) {
+      summary = `${label}: ${promptPreview}`.slice(0, 120);
+    } else {
+      summary = promptPreview || label || toolName;
+    }
+
+    const inp = formatToolInputBounded(payload);
+    return { summary, inp, promptPreview };
+  };
+
   const handleItemStarted = (turn: CodexTurnBinding, item: Record<string, unknown>) => {
     const { options } = turn;
     const itemType = typeof item.type === "string" ? item.type : "";
     const callId = typeof item.id === "string" ? item.id : `codex-item-${turn.turnIndex}-${Date.now()}`;
+    const parentCallId = extractParentCallId(item);
     if (typeof item.id === "string" && item.id) {
       turn.startedItemsById.set(item.id, item);
     }
@@ -1209,6 +1285,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "exec",
         category: "bash",
         summary: command.replace(/\s+/g, " ").trim().slice(0, 90),
@@ -1229,6 +1306,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName,
         category: "mcp",
         summary: summarizeToolInput(argsObj),
@@ -1251,6 +1329,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "file_change",
         category: "write",
         summary,
@@ -1263,14 +1342,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
       const toolName = typeof item.tool === "string" ? item.tool : "collab_agent";
       turn.replyTracker.onToolCall(toolName);
       turn.startedToolItems.set(callId, Date.now());
-      const promptPreview = typeof item.prompt === "string" ? item.prompt.replace(/\s+/g, " ").trim().slice(0, 90) : "";
-      const summary = promptPreview || toolName;
-      const parentCallId =
-        typeof item.parentCallId === "string"
-          ? item.parentCallId
-          : typeof item.parent_call_id === "string"
-            ? item.parent_call_id
-            : undefined;
+      const { summary, inp } = buildCollabAgentMeta(item, toolName);
       options.onTraceEvent?.({
         type: "tool.start",
         turnIndex: turnNum,
@@ -1279,6 +1351,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         toolName,
         category: "subagent",
         summary,
+        ...(inp.text !== undefined ? { inputText: inp.text } : {}),
+        ...(inp.truncated ? { inputTruncated: true } : {}),
       });
       return;
     }
@@ -1291,6 +1365,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "web_search",
         category: "web",
         summary: query.slice(0, 90),
@@ -1311,6 +1386,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "image_gen",
         category: "media",
         summary: prompt.replace(/\s+/g, " ").trim().slice(0, 90) || "生成图片",
@@ -1326,6 +1402,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.start",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "view_image",
         category: "read",
         summary: imgPath.slice(0, 90) || "查看图片",
@@ -1338,6 +1415,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     const { options } = turn;
     const itemType = typeof item.type === "string" ? item.type : "";
     const callId = typeof item.id === "string" ? item.id : `codex-item-${turn.turnIndex}`;
+    const parentCallId = extractParentCallId(item);
     turn.startedItemsById.delete(callId);
     const turnNum = Math.max(1, turn.turnIndex);
     const startedAt = turn.startedToolItems.get(callId);
@@ -1441,6 +1519,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           type: "tool.start",
           turnIndex: turnNum,
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName: "exec",
           category: "bash",
           summary,
@@ -1453,6 +1532,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.end",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "exec",
         category: "bash",
         summary,
@@ -1478,6 +1558,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           type: "tool.start",
           turnIndex: turnNum,
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName,
           category: "mcp",
           summary,
@@ -1492,6 +1573,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.end",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName,
         category: "mcp",
         summary,
@@ -1513,6 +1595,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           type: "tool.start",
           turnIndex: turnNum,
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName: "web_search",
           category: "web",
           summary: query.slice(0, 90),
@@ -1522,6 +1605,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.end",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "web_search",
         category: "web",
         summary: query.slice(0, 90),
@@ -1533,15 +1617,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     if (itemType === "collabAgentToolCall" || itemType === "collabToolCall") {
       const toolName = typeof item.tool === "string" ? item.tool : "collab_agent";
       turn.replyTracker.onToolCall(toolName);
-      const promptPreview = typeof item.prompt === "string" ? item.prompt.replace(/\s+/g, " ").trim().slice(0, 90) : "";
+      const { summary, inp, promptPreview } = buildCollabAgentMeta(item, toolName);
       const statusStr = typeof item.status === "string" ? item.status : "";
-      const summary = promptPreview || toolName;
-      const parentCallId =
-        typeof item.parentCallId === "string"
-          ? item.parentCallId
-          : typeof item.parent_call_id === "string"
-            ? item.parent_call_id
-            : undefined;
       if (startedAt === undefined) {
         options.onTraceEvent?.({
           type: "tool.start",
@@ -1551,6 +1628,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           toolName,
           category: "subagent",
           summary,
+          ...(inp.text !== undefined ? { inputText: inp.text } : {}),
+          ...(inp.truncated ? { inputTruncated: true } : {}),
         });
       }
       const boundedOut = formatToolOutputBounded(
@@ -1565,6 +1644,8 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         category: "subagent",
         summary,
         ...(boundedOut.output !== undefined ? { output: boundedOut.output } : {}),
+        ...(boundedOut.outputBytes !== undefined ? { outputBytes: boundedOut.outputBytes } : {}),
+        ...(boundedOut.outputTruncated ? { outputTruncated: true } : {}),
         ...(statusStr === "failed" ? { isError: true } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
       });
@@ -1594,6 +1675,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           type: "tool.start",
           turnIndex: turnNum,
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName: "file_change",
           category: "write",
           summary,
@@ -1604,6 +1686,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
         type: "tool.end",
         turnIndex: turnNum,
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName: "file_change",
         category: "write",
         summary,

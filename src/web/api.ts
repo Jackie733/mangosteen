@@ -30,6 +30,7 @@ import type {
   TaskDetail,
   TaskDiffStats,
   TaskFileMention,
+  TaskHandoffOriginMode,
   TaskInteractionMode,
   TaskPasteBlockHint,
   TaskPrLink,
@@ -100,6 +101,7 @@ export interface LiveRunInfo {
   endedAt: number | null;
   exitCode: number | null;
   durationMs: number;
+  consultationQuestion?: string;
   capabilities?: {
     steerMode: "native_mid_turn" | "cancel_and_continue" | "none";
     tokenStreaming: boolean;
@@ -199,6 +201,7 @@ export interface SandboxPreviewInfo {
 export interface TaskDetailResponse {
   detail: TaskDetail;
   activeRun: LiveRunInfo | null;
+  activeOracleRun?: LiveRunInfo | null;
   preview: SandboxPreviewInfo;
 }
 
@@ -306,6 +309,33 @@ export interface PromoteTaskResponse {
   sourceCloseSkippedReason?: "running" | "queued_turns" | "size_limit";
   sourceUpdateError?: string | null;
   dispatch: { kind: string; runId?: string; queuedId?: string } | null;
+  dispatchError?: string | null;
+}
+
+export interface TaskHandoffPreview {
+  sourceTaskId: string;
+  sourceTaskTitle: string;
+  suggestedTitle: string;
+  briefMarkdown: string;
+  sourceBranch: string | null;
+  baseBranch: string | null;
+  isGitRepo: boolean;
+  isGeneral: boolean;
+  isDirty: boolean;
+  canCarryCurrentBranch: boolean;
+  canCarryCurrentState: boolean;
+  hasPlan: boolean;
+  diffStats: TaskDiffStats;
+}
+
+export interface HandoffTaskResponse {
+  detail: TaskDetail;
+  copiedPlan: boolean;
+  originMode: TaskHandoffOriginMode;
+  sourceClosed: boolean;
+  sourceCloseSkippedReason?: "running" | "queued_turns" | "size_limit" | "dirty";
+  sourceUpdateError?: string | null;
+  dispatch: DispatchTurnResult | null;
   dispatchError?: string | null;
 }
 
@@ -698,6 +728,20 @@ export const api = {
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/review-findings`, projectId),
       { method: "PATCH", body: JSON.stringify(input) },
     ),
+  consultTask: (
+    taskId: string,
+    input: {
+      question: string;
+      target?: ModelTarget;
+      mentions?: TaskFileMention[];
+      stagedAttachmentIds?: string[];
+    },
+    projectId?: string | null,
+  ) =>
+    reqJson<{ runId: string; target: ModelTarget; detail: TaskDetail }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/consult`, projectId),
+      { method: "POST", body: JSON.stringify(input) },
+    ),
   retryReview: (
     taskId: string,
     input: { runId: string; revision: number; idempotencyKey: string; target?: ModelTarget },
@@ -987,6 +1031,32 @@ export const api = {
   ) =>
     reqJson<PromoteTaskResponse>(
       projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/promote`, projectId),
+      { method: "POST", body: JSON.stringify(input) },
+    ),
+  previewTaskHandoff: (taskId: string, goal?: string, projectId?: string | null) => {
+    const qs = new URLSearchParams();
+    if (goal && goal.trim()) qs.set("goal", goal.trim());
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return reqJson<{ preview: TaskHandoffPreview }>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/handoff/preview${suffix}`, projectId),
+    );
+  },
+  handoffTask: (
+    taskId: string,
+    input: {
+      title?: string;
+      goal?: string;
+      briefMarkdown?: string;
+      originMode?: TaskHandoffOriginMode;
+      copyPlan?: boolean;
+      closeSource?: boolean;
+      initialPrompt?: string;
+      runnerOverride?: ModelTarget;
+    },
+    projectId?: string | null,
+  ) =>
+    reqJson<HandoffTaskResponse>(
+      projectUrl(`/api/tasks/${encodeURIComponent(taskId)}/handoff`, projectId),
       { method: "POST", body: JSON.stringify(input) },
     ),
 

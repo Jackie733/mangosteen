@@ -36,8 +36,27 @@ export const TASK_DERIVED_STATUSES = [
 ] as const;
 export type TaskDerivedStatus = (typeof TASK_DERIVED_STATUSES)[number];
 
-export const SLASH_COMMANDS = ["plan", "review", "check", "compact"] as const;
+export const SLASH_COMMANDS = ["plan", "review", "check", "compact", "ask"] as const;
 export type SlashCommandKind = (typeof SLASH_COMMANDS)[number];
+
+export interface ConsultationRecommendation {
+  id: string;
+  title: string;
+  detail?: string;
+  files?: string[];
+}
+
+export interface TaskConsultationReport {
+  id: string;
+  oracleHarness: string;
+  oracleModel: string;
+  question: string;
+  summary: string;
+  markdown: string;
+  recommendations?: ConsultationRecommendation[];
+  consultedCodeTreeHash?: string | null;
+  consultedAt: number;
+}
 
 export type TaskMessageRole = "user" | "assistant" | "reviewer" | "system";
 
@@ -226,6 +245,7 @@ export interface TaskMessage {
   blocks?: TaskMessageBlock[];
   checkpoint?: TaskMessageCheckpoint;
   reviewReport?: ReviewReport;
+  consultation?: TaskConsultationReport;
   checksSnapshot?: TaskChecksSnapshot;
   /** Persisted structured follow-up questions emitted by non-blocking turns (e.g. Codex async `agentMessage.questions`). */
   questions?: ElicitationField[];
@@ -279,6 +299,23 @@ export interface TaskPromotionRecord {
   promotedAt: number;
 }
 
+export const TASK_HANDOFF_ORIGIN_MODES = ["base", "current_branch", "current_state"] as const;
+export type TaskHandoffOriginMode = (typeof TASK_HANDOFF_ORIGIN_MODES)[number];
+
+export interface TaskHandoffOrigin {
+  taskId: string;
+  taskTitle: string;
+  branch?: string | null;
+  handedOffAt: number;
+  originMode: TaskHandoffOriginMode;
+}
+
+export interface TaskHandoffTarget {
+  taskId: string;
+  taskTitle: string;
+  handedOffAt: number;
+}
+
 export interface TaskState {
   schemaVersion: typeof SCHEMA_VERSION;
   id: string;
@@ -311,6 +348,10 @@ export interface TaskState {
   compactedFiles?: TaskCompactedFileSet | null;
   /** Project tasks created by promoting this general conversation. */
   promotedTo?: TaskPromotionRecord[];
+  /** Source task from which this task was handed off / forked. */
+  handedOffFrom?: TaskHandoffOrigin;
+  /** Downstream tasks created by handing off from this task (capped at 50). */
+  handedOffTo?: TaskHandoffTarget[];
   createdAt: number;
   updatedAt: number;
   closedAt?: number;

@@ -569,7 +569,7 @@ export function buildPromotionBrief(input: {
   task: TaskState;
 }): string {
   const { task } = input;
-  const nonCompact = task.messages.filter((m) => !m.delegation && m.slashCommand !== "compact");
+  const nonCompact = task.messages.filter((m) => !m.delegation && !m.consultation && m.slashCommand !== "compact");
   const { filtered } = foldNoisyInfraFailuresForDigest(nonCompact, task.runs);
   const sections: string[] = [];
   if (task.compactedSummary?.trim()) {
@@ -588,6 +588,159 @@ export function buildPromotionBrief(input: {
   }
   const combined = sections.join("\n\n").trim();
   return clipHeadTailUtf8(combined || "（前期讨论已归档至 handoff.md）", 5200, 800).text;
+}
+
+export const TASK_HANDOFF_BRIEF_MAX_BYTES = 5_800;
+
+/**
+ * Deterministic, zero-LLM 1-page task handoff brief (~4-6KB cap) used to seed a
+ * forked 0%-context task with 4 crisp sections:
+ * 1. Goal & Next Step
+ * 2. Current State & Modified Files
+ * 3. Key Decisions & Recent Turns
+ * 4. Source Provenance & Pointers
+ */
+export function buildTaskHandoffBrief(input: {
+  projectRoot: string;
+  task: TaskState;
+  goal?: string;
+  workspace?: WorkspaceSignalSummary & { dirty?: boolean };
+}): string {
+  const { projectRoot, task } = input;
+  const nonCompact = task.messages.filter((m) => !m.delegation && !m.consultation && m.slashCommand !== "compact");
+  const { filtered, foldedCount } = foldNoisyInfraFailuresForDigest(nonCompact, task.runs);
+  const original = filtered.find(isOriginalUserRequest);
+
+  // 1. Goal & Next Step
+  const goalLines: string[] = [];
+  const trimmedGoal = input.goal?.trim();
+  if (trimmedGoal) {
+    goalLines.push(`- **Next Step / Handoff Goal**: ${clipHeadTailUtf8(sanitizeOutput(trimmedGoal, Number.MAX_SAFE_INTEGER).text, 700, 150).text}`);
+  }
+  if (original) {
+    goalLines.push(`- **Original Task Request**: ${clipHeadTailUtf8(sanitizeOutput(original.text.trim(), Number.MAX_SAFE_INTEGER).text, 650, 150).text}`);
+  }
+  const clarifications = filtered
+    .filter(
+      (m) =>
+        isOriginalUserRequest(m) &&
+        m.id !== original?.id &&
+        !isGeneratedReviewFixPrompt(m.text) &&
+        !isGeneratedCheckFixPrompt(m.text),
+    )
+    .slice(-2);
+  if (clarifications.length > 0) {
+    for (const c of clarifications) {
+      goalLines.push(`- **Recent Clarification**: ${clipHeadTailUtf8(sanitizeOutput(c.text.trim(), Number.MAX_SAFE_INTEGER).text, 320, 80).text}`);
+    }
+  }
+  if (goalLines.length === 0) {
+    goalLines.push(`- Continue work handed off from \`${task.title}\` (\`${task.id}\`).`);
+  }
+
+  // 2. Current State & Modified Files
+  const stateLines: string[] = [];
+  const branch = input.workspace?.branch ?? task.worktree.branch;
+  const baseBranch = input.workspace?.baseBranch ?? task.worktree.baseBranch;
+  const diffStats = input.workspace?.diffStats;
+  const statStr =
+    diffStats && (diffStats.filesChanged > 0 || diffStats.additions > 0 || diffStats.deletions > 0)
+      ? `${diffStats.filesChanged} file(s), +${diffStats.additions} -${diffStats.deletions}`
+      : "no diff against base";
+  if (branch) {
+    stateLines.push(
+      `- **Source Branch**: \`${branch}\`${baseBranch ? ` -> \`${baseBranch}\`` : ""} (${statStr}${input.workspace?.dirty ? ", uncommitted edits present" : ""})`,
+    );
+  } else {
+    stateLines.push(`- **Workspace**: ${task.worktree.enabled ? "worktree" : "non-worktree / general"} (${statStr})`);
+  }
+
+  const workingSet = resolveWorkingSetFileOps(projectRoot, task.id, task.compactedFiles);
+  const modifiedSet = new Set<string>();
+  for (const f of input.workspace?.changedFiles ?? []) {
+    const norm = normalizeTrackedPath(f);
+    if (norm) modifiedSet.add(norm);
+  }
+  for (const f of workingSet.modified) modifiedSet.add(f);
+  const modifiedFiles = Array.from(modifiedSet);
+  if (modifiedFiles.length > 0) {
+    const shown = modifiedFiles.slice(0, MAX_MODIFIED_FILES_LISTED);
+    const suffix = modifiedFiles.length > shown.length ? ` (+${modifiedFiles.length - shown.length} more)` : "";
+    stateLines.push(`- **Modified Files**: ${shown.map((f) => `\`${f}\``).join(", ")}${suffix}`);
+  }
+  const exploredFiles = workingSet.read.filter((f) => !modifiedSet.has(f)).slice(0, 12);
+  if (exploredFiles.length > 0) {
+    stateLines.push(`- **Explored Files**: ${exploredFiles.map((f) => `\`${f}\``).join(", ")}`);
+  }
+
+  if (task.latestChecks && task.latestChecks.results.length > 0) {
+    const failed = task.latestChecks.results.filter((r) => !r.passed && !r.skipped);
+    if (failed.length > 0) {
+      stateLines.push(`- **Checks**: FAILED (${failed.slice(0, 4).map((r) => r.name).join(", ")})`);
+    } else if (task.latestChecks.allPassed) {
+      stateLines.push(`- **Checks**: passed (${task.latestChecks.results.length} command(s))`);
+    }
+  }
+  if (task.latestReview) {
+    const openFindings = (task.latestReview.findings ?? []).filter((f) => f.disposition !== "waived");
+    const findingSummary =
+      openFindings.length > 0
+        ? ` — ${openFindings.slice(0, 4).map((f) => `[${f.severity}] ${f.title}`).join("; ")}`
+        : ` — ${task.latestReview.summary.slice(0, 160)}`;
+    stateLines.push(`- **Latest Review**: ${task.latestReview.verdict}${findingSummary}`);
+  }
+
+  // 3. Key Decisions & Recent Turns
+  const decisionParts: string[] = [];
+  if (task.compactedSummary?.trim()) {
+    decisionParts.push(
+      `### Prior Summary\n${clipHeadTailUtf8(sanitizeOutput(task.compactedSummary.trim(), Number.MAX_SAFE_INTEGER).text, 850, 200).text}`,
+    );
+  }
+  const postCompaction = sliceMessagesAfterCompaction(filtered, task.compactedUpToMessageId);
+  const recentCandidates = (original ? postCompaction.filter((m) => m.id !== original.id) : postCompaction).slice(-6);
+  if (recentCandidates.length > 0) {
+    const digested = digestMessagesFairlyWithMetrics(recentCandidates, 1_800, { recencyPriority: true });
+    if (digested.text.trim()) {
+      decisionParts.push(digested.text.trim());
+    }
+  }
+  if (foldedCount > 0) {
+    decisionParts.push(`_${foldedCount} transient infra/rate-limit failure turn(s) omitted._`);
+  }
+  if (decisionParts.length === 0) {
+    decisionParts.push("_No prior conversation turns recorded yet._");
+  }
+
+  // 4. Source Provenance & Pointers
+  const sourcePlanPath = taskPlanPath(projectRoot, task.id);
+  const sourcePlan = readTaskPlanMarkdown(projectRoot, task.id);
+  const sourceHandoffPath = taskHandoffPath(projectRoot, task.id);
+  const provenanceLines: string[] = [
+    `- **Source Task**: \`${task.title}\` (\`${task.id}\`)`,
+    ...(branch ? [`- **Source Branch**: \`${branch}\``] : []),
+    `- **Source Handoff Archive**: \`${sourceHandoffPath}\``,
+  ];
+  if (sourcePlan?.trim()) {
+    provenanceLines.push(`- **Source Plan**: \`${sourcePlanPath}\``);
+    const outline = extractPlanOutline(sourcePlan, 320);
+    if (outline) {
+      provenanceLines.push(`  - Outline: ${outline.replace(/\n+/g, " / ")}`);
+    }
+  }
+
+  const rawMarkdown = [
+    `## 1. Goal & Next Step\n${goalLines.join("\n")}`,
+    `## 2. Current State & Modified Files\n${stateLines.join("\n")}`,
+    `## 3. Key Decisions & Recent Turns\n${decisionParts.join("\n\n")}`,
+    `## 4. Source Provenance & Pointers\n${provenanceLines.join("\n")}`,
+  ].join("\n\n");
+
+  const sanitized = sanitizeOutput(rawMarkdown, Number.MAX_SAFE_INTEGER).text;
+  if (Buffer.byteLength(sanitized, "utf8") <= TASK_HANDOFF_BRIEF_MAX_BYTES) {
+    return sanitized;
+  }
+  return clipHeadTailUtf8(sanitized, TASK_HANDOFF_BRIEF_MAX_BYTES - 900, 820).text;
 }
 
 export interface CompactBuildResult {
@@ -621,7 +774,7 @@ export function buildDeterministicCompaction(input: {
   };
 
   // Messages eligible to be folded (exclude the trailing /compact command message itself if already appended).
-  const nonCompactMessages = task.messages.filter((m) => !m.delegation && m.slashCommand !== "compact");
+  const nonCompactMessages = task.messages.filter((m) => !m.delegation && !m.consultation && m.slashCommand !== "compact");
   const latestMsg = nonCompactMessages.at(-1) ?? task.messages.at(-1) ?? null;
   const newSincePrev = sliceMessagesAfterCompaction(nonCompactMessages, task.compactedUpToMessageId);
 
@@ -836,7 +989,7 @@ export function buildLivingHandoffMarkdown(input: {
     `# Task Handoff Archive: ${task.title} (\`${task.id}\`)`,
   ];
 
-  const nonCompactMessages = task.messages.filter((m) => !m.delegation && m.slashCommand !== "compact");
+  const nonCompactMessages = task.messages.filter((m) => !m.delegation && !m.consultation && m.slashCommand !== "compact");
   const requirements = recentRequirements(nonCompactMessages, task.compactedUpToMessageId);
   if (requirements) sections.push(requirements);
   const original = nonCompactMessages.find(isOriginalUserRequest);

@@ -144,6 +144,7 @@ interface PendingRpc {
 
 interface ActiveToolState {
   callId: string;
+  parentCallId?: string;
   toolName: string;
   rawName?: string;
   category: ReturnType<typeof classifyToolName>;
@@ -156,6 +157,21 @@ interface ActiveToolState {
   ended: boolean;
   answeredSynthetically?: boolean;
   syntheticAnswerSummary?: string;
+}
+
+function extractAcpParentCallId(update: Record<string, unknown>): string | undefined {
+  const meta =
+    update._meta && typeof update._meta === "object" && !Array.isArray(update._meta)
+      ? (update._meta as Record<string, unknown>)
+      : undefined;
+  const raw =
+    update.parentToolCallId ??
+    update.parent_tool_call_id ??
+    update.parentCallId ??
+    update.parent_call_id ??
+    meta?.parentToolCallId ??
+    meta?.parentCallId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 }
 
 const AGY_ASK_QUESTION_DEBOUNCE_MS = 200;
@@ -1525,9 +1541,11 @@ export function createAcpClientConnection(
         new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
       ).slice(0, 24);
       const inp = formatToolInputBounded(rawInput);
+      const parentCallId = extractAcpParentCallId(update);
 
       turn.activeTools.set(callId, {
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName,
         ...(rawName ? { rawName } : {}),
         category,
@@ -1543,6 +1561,7 @@ export function createAcpClientConnection(
         type: "tool.start",
         turnIndex: Math.max(1, turn.turnIndex),
         callId,
+        ...(parentCallId ? { parentCallId } : {}),
         toolName,
         category,
         summary,
@@ -1578,9 +1597,11 @@ export function createAcpClientConnection(
           new Set([...extractTouchedFiles(toolName, rawInput).all, ...extractLocations(update.locations)]),
         ).slice(0, 24);
         const inp = formatToolInputBounded(rawInput);
+        const parentCallId = extractAcpParentCallId(update);
         ensureTurnStarted(turn);
         const created: ActiveToolState = {
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName,
           ...(rawName ? { rawName } : {}),
           category,
@@ -1596,6 +1617,7 @@ export function createAcpClientConnection(
           type: "tool.start",
           turnIndex: Math.max(1, turn.turnIndex),
           callId,
+          ...(parentCallId ? { parentCallId } : {}),
           toolName,
           category,
           summary,
@@ -1607,6 +1629,10 @@ export function createAcpClientConnection(
 
       const targetTool = callId ? turn.activeTools.get(callId) : undefined;
       if (targetTool && !targetTool.ended) {
+        const updatedParentCallId = extractAcpParentCallId(update);
+        if (updatedParentCallId && !targetTool.parentCallId) {
+          targetTool.parentCallId = updatedParentCallId;
+        }
         const rawName =
           (typeof update.name === "string" && update.name.trim() ? update.name.trim() : undefined) ??
           targetTool.rawName;
@@ -1660,6 +1686,7 @@ export function createAcpClientConnection(
           type: "tool.end",
           turnIndex: Math.max(1, turn.turnIndex),
           callId: targetTool.callId,
+          ...(targetTool.parentCallId ? { parentCallId: targetTool.parentCallId } : {}),
           toolName: targetTool.toolName,
           category: targetTool.category,
           summary: targetTool.summary,

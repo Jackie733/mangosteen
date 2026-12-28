@@ -44,7 +44,12 @@ import {
 import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { collectAndIngestRunMedia, type PreRunImageSnapshot } from "../media_ingest.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
-import { buildMessageTimelineBlocks, parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
+import {
+  buildMessageTimelineBlocks,
+  parseConsultationFromReply,
+  parseReviewReportFromReply,
+  summarizeTraceSteps,
+} from "../prompt.ts";
 import { classifyRateLimitOrQuotaError, recoveryHint } from "../routing.ts";
 import { recordModelRunOutcome } from "../telemetry.ts";
 import { pruneSupersededReviewArtifacts } from "./review_workspace.ts";
@@ -230,7 +235,7 @@ export class PostRunPipeline {
     let lockReleased = false;
     let persistedFinalRun = false;
     let persistedFinalRecord: AgentRunRecord | null = null;
-    let settledPostRun = opts.action === "summarize";
+    let settledPostRun = opts.action === "summarize" || opts.action === "ask";
     const releaseLockOnce = () => {
       if (lockReleased) return;
       lockReleased = true;
@@ -277,10 +282,16 @@ export class PostRunPipeline {
           canResume && driverResult.resumed === false ? "fresh_handoff" : handoffMode;
 
         const taskKey = makeTaskKey(base, opts.taskId);
-        this.deps.supervisor.addPipelineBusy(taskKey, runId);
+        const isAsk = opts.action === "ask";
+        if (!isAsk) {
+          this.deps.supervisor.addPipelineBusy(taskKey, runId);
+        }
         try {
-          // Clear active task lock before potential continuation.
-          this.deps.supervisor.clearActiveTaskRun(taskKey, runId);
+          // Clear active task lock before potential continuation (keep activeOracleByTask set
+          // until evictRun so close/delete/rewind still see the settling oracle as busy).
+          if (!isAsk) {
+            this.deps.supervisor.clearActiveTaskRun(taskKey, runId);
+          }
 
           if (!taskStillExists()) {
             releaseLockOnce();
@@ -520,7 +531,7 @@ export class PostRunPipeline {
           const costSummary = computeRunCost(effectiveUsage, modelSpec, billingMode, quotaPool);
           atomicWriteFile(logPath, sanitizeOutput(handle.rawLog, MAX_RUN_LOG_BYTES).text);
 
-          const willRetryTransientHandshake = opts.action !== "review" && isTransientAcpHandshakeFailure({
+          const willRetryTransientHandshake = opts.action !== "review" && opts.action !== "ask" && isTransientAcpHandshakeFailure({
             driverId: driver.id,
             handshakeFailed: driverResult.handshakeFailed,
             cancelled: handle.cancelled,
@@ -690,6 +701,28 @@ export class PostRunPipeline {
               ...(timedOut ? { timedOut: true, reason: "timeout" } : {}),
               ...(!succeeded && errorSummary ? { reason: errorSummary } : {}),
             });
+          } else if (opts.action === "ask") {
+            if (succeeded) {
+              const report = parseConsultationFromReply({
+                replyText: finalReply,
+                oracleHarness: target.harness,
+                oracleModel: handle.effectiveModel || target.model,
+                question: opts.consultationQuestion || opts.userText,
+                consultedCodeTreeHash: codeTreeBefore,
+              });
+              const { message } = await appendTaskMessage(base, opts.taskId, {
+                role: "system",
+                text: report.summary,
+                runId,
+                harness: target.harness,
+                model: target.model,
+                effectiveModel: handle.effectiveModel,
+                modelFallback: handle.modelFallback,
+                stepsSummary,
+                consultation: report,
+              });
+              latestMessageId = message.id;
+            }
           } else if (opts.action === "review" && succeeded) {
             // Sync index stats only; ALWAYS bind the review report to the immutable code snapshot
             // captured before launching the reviewer so mid-review edits accurately mark it stale.
@@ -830,8 +863,9 @@ export class PostRunPipeline {
           }
 
           // Persist provider session cursor with persisted monotonic dispatchSeq.
-          if (opts.action === "summarize") {
-            // Intentionally skipped: one-shot summarize runs have no conversation cursor or task attention state.
+          if (opts.action === "summarize" || opts.action === "ask") {
+            // Intentionally skipped: one-shot summarize and read-only /ask oracle runs never touch
+            // lead providerSessions or task attention state.
           } else if ((succeeded || (hibernation.hibernated && hibernation.clean)) && capturedSessionId) {
             // Independent review runs never resume, so skip storing a dead cursor while still
             // preserving failure attention notifications below when a review fails.
@@ -893,7 +927,7 @@ export class PostRunPipeline {
 
           // Prune superseded review snapshot refs & multi-MB manifests on open tasks
           // (retaining active runs, latest retryable failed run, and latest full reviewed commit).
-          if (opts.action !== "summarize" && !isGeneral) {
+          if (opts.action !== "summarize" && opts.action !== "ask" && !isGeneral) {
             try {
               pruneSupersededReviewArtifacts(base, opts.taskId);
             } catch {
@@ -903,7 +937,7 @@ export class PostRunPipeline {
 
           // Incrementally merge touched working-set files into task.compactedFiles in O(1)
           // and refresh deterministic living handoff archive (non-durable mirror, no fsync stall).
-          if (opts.action !== "summarize") {
+          if (opts.action !== "summarize" && opts.action !== "ask") {
             try {
               let latestTaskForHandoff = readTaskState(base, opts.taskId);
               const seedFiles =
@@ -1000,8 +1034,8 @@ export class PostRunPipeline {
             }
           }
 
-          // A review retry must not resume the lead queue or consume pending user messages.
-          if (!opts.retry && !handle.cancelled && !hibernation.hibernated) {
+          // A review retry or independent /ask oracle must not resume the lead queue or consume pending user messages.
+          if (!opts.retry && opts.action !== "ask" && !handle.cancelled && !hibernation.hibernated) {
             this.deps.supervisor.evictRun(runId, taskKey);
             this.deps.supervisor.removePipelineBusy(taskKey, runId);
             await this.deps.drainNextQueuedTurn(base, opts.taskId);
@@ -1053,11 +1087,11 @@ export class PostRunPipeline {
             replyText: "",
             reason: msg,
           });
-        } else if (stillExists) {
+        } else if (opts.action !== "ask" && stillExists) {
           await updateTaskMeta(base, opts.taskId, { attentionReason: msg }).catch(() => {});
         }
         this.deps.emit({ type: "task.updated", root: base, taskId: opts.taskId });
-        if (!opts.retry && stillExists && !handle.cancelled) {
+        if (!opts.retry && opts.action !== "ask" && stillExists && !handle.cancelled) {
           await this.deps.drainNextQueuedTurn(base, opts.taskId).catch(() => {});
         }
       });

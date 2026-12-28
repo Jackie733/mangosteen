@@ -6,6 +6,7 @@ import {
   FolderInput,
   FolderOpen,
   GitBranch,
+  GitFork,
   MessageSquare,
   PanelLeft,
   PanelRight,
@@ -79,6 +80,7 @@ import { Skeleton } from "../ui/skeleton.tsx";
 import { Composer } from "./Composer.tsx";
 import { HubStateErrorState, TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.tsx";
 import { MessageFeed } from "./MessageFeed.tsx";
+import { HandoffTaskDialog } from "./HandoffTaskDialog.tsx";
 import { PromoteTaskDialog } from "./PromoteTaskDialog.tsx";
 import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
 import { RewindDialog } from "./RewindDialog.tsx";
@@ -203,14 +205,32 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     (r) =>
       r.taskId === selectedTaskId &&
       r.status === "running" &&
+      r.action !== "ask" &&
+      (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
+  );
+  const streamOracleRun = Object.values(activeRuns).find(
+    (r) =>
+      r.taskId === selectedTaskId &&
+      r.status === "running" &&
+      r.action === "ask" &&
       (!r.projectId || !activeProjectId || r.projectId === activeProjectId),
   );
   const detailActiveRun = taskData?.activeRun;
   const detailRun =
-    detailActiveRun?.status === "running" && !endedRuns.some((e) => e.runId === detailActiveRun.id)
+    detailActiveRun?.status === "running" &&
+    detailActiveRun.action !== "ask" &&
+    !endedRuns.some((e) => e.runId === detailActiveRun.id)
       ? detailActiveRun
       : null;
+  const detailOracleActiveRun = taskData?.activeOracleRun;
+  const detailOracleRun =
+    detailOracleActiveRun?.status === "running" &&
+    detailOracleActiveRun.action === "ask" &&
+    !endedRuns.some((e) => e.runId === detailOracleActiveRun.id)
+      ? detailOracleActiveRun
+      : null;
   const liveRun = streamRun ?? detailRun;
+  const liveOracleRun = streamOracleRun ?? detailOracleRun;
   const backgroundBusy = !liveRun && Boolean(pipelinePhase || detail?.isRunning);
 
   useEffect(() => {
@@ -259,6 +279,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [promoteOpen, setPromoteOpen] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
   const [rewindMessage, setRewindMessage] = useState<TaskMessage | null>(null);
   const retryingRef = useRef(false);
   const expandButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -338,6 +359,36 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     } catch (err) {
       showToast(err instanceof Error ? err.message : "发送修复指令失败", "error");
     }
+  };
+
+  const handleAdoptConsultation = async (promptText: string) => {
+    if (!selectedTaskId || !promptText.trim()) return;
+    try {
+      const leadOverride = currentTaskDraft.runnerOverride ?? undefined;
+      const res = await api.dispatchTurn(
+        selectedTaskId,
+        { text: promptText, mode: "auto", runnerOverride: leadOverride, dispatch: "send" },
+        activeProjectId,
+      );
+      dismissRewindToast(selectedTaskId);
+      applyAuthoritativeTaskDetail(activeProjectId, res.detail, {
+        preserveWorkspaceDerivedStats: true,
+        upsertTaskList: true,
+      });
+      void queryClient.invalidateQueries({ queryKey: activeProjectId ? ["tasks", activeProjectId] : ["tasks"] });
+      void queryClient.invalidateQueries({ queryKey: qk.hub });
+      if (res.result.kind === "queued") {
+        showToast("已采纳会诊建议并加入待发队列，本轮结束后自动执行", "info");
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "采纳会诊建议失败", "error");
+    }
+  };
+
+  const handleFillConsultation = (promptText: string) => {
+    if (!selectedTaskId || !promptText.trim()) return;
+    patchDraft(selectedTaskId, { text: promptText });
+    window.setTimeout(() => focusComposerInput(), 40);
   };
 
   const handleUpdateFindingDisposition = async (input: {
@@ -641,6 +692,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           taskMessages.length === 0 &&
           !hasOptimisticMessages &&
           !liveRun &&
+          !liveOracleRun &&
           settledRuns.length === 0 &&
           !pipelinePhase &&
           !backgroundBusy,
@@ -925,6 +977,20 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
                 </Button>
               )}
 
+              {detail.state.status === "open" && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  data-testid="header-handoff-btn"
+                  title="提炼交接简报并创建全新 0% 上下文新任务"
+                  onClick={() => setHandoffOpen(true)}
+                >
+                  <GitFork aria-hidden="true" className="size-3.5" />
+                  <span className="hidden sm:inline">交接新任务</span>
+                </Button>
+              )}
+
               <Button
                 size="icon-xs"
                 variant={rightPanelOpen ? "secondary" : "ghost"}
@@ -986,6 +1052,41 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       )}
 
       <QueryRefreshNotice projectId={activeProjectId} taskId={selectedTaskId} />
+
+      {detail && (detail.state.handedOffFrom || (detail.state.handedOffTo?.length ?? 0) > 0) && (
+        <div
+          data-testid="task-provenance-bar"
+          className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-border/60 bg-surface/40 px-3 py-1.5 text-xs sm:px-4"
+        >
+          {detail.state.handedOffFrom && (
+            <button
+              type="button"
+              data-testid="provenance-handed-off-from"
+              title={`跳转到源任务「${detail.state.handedOffFrom.taskTitle}」`}
+              onClick={() => selectTask(detail.state.handedOffFrom!.taskId, activeProjectId)}
+              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
+            >
+              <GitFork aria-hidden="true" className="size-3 shrink-0" />
+              <span className="max-w-56 truncate">交接自 {detail.state.handedOffFrom.taskTitle}</span>
+              <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 opacity-70" />
+            </button>
+          )}
+          {detail.state.handedOffTo?.map((target) => (
+            <button
+              key={target.taskId}
+              type="button"
+              data-testid={`provenance-handed-off-to-${target.taskId}`}
+              title={`跳转到交接后的任务「${target.taskTitle}」`}
+              onClick={() => selectTask(target.taskId, activeProjectId)}
+              className="inline-flex max-w-full cursor-pointer items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
+            >
+              <GitFork aria-hidden="true" className="size-3 shrink-0" />
+              <span className="max-w-56 truncate">已交接至 {target.taskTitle}</span>
+              <ArrowUpRight aria-hidden="true" className="size-3 shrink-0 opacity-70" />
+            </button>
+          ))}
+        </div>
+      )}
 
       {detail && isGeneral && (detail.state.promotedTo?.length ?? 0) > 0 && (
         <div className="shrink-0 px-3 pt-2 sm:px-4">
@@ -1068,6 +1169,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             optimisticMessages={optimisticMessages}
             runs={detail?.state.runs ?? []}
             activeRun={liveRun}
+            activeOracleRun={liveOracleRun}
             settledRuns={settledRuns}
             pipelinePhase={liveRun ? null : pipelinePhase}
             backgroundBusy={backgroundBusy}
@@ -1075,6 +1177,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             delegationVersions={detail?.delegationVersions}
             onAskFixFindings={handleAskFixFindings}
             onAskFixChecks={handleAskFixChecks}
+            onAdoptConsultation={handleAdoptConsultation}
+            onFillConsultation={handleFillConsultation}
             onUpdateFindingDisposition={handleUpdateFindingDisposition}
             onRequestRewind={(msg) => setRewindMessage(msg)}
             onRetryAssistant={handleRetryAssistant}
@@ -1091,6 +1195,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             taskMessages={detail?.state.messages ?? []}
             taskClosed={detail?.state.status === "closed"}
             activeRun={liveRun}
+            activeOracleRun={liveOracleRun}
             taskBusy={Boolean(pipelinePhase || detail?.isRunning)}
             queuedTurns={detail?.state.queuedTurns ?? []}
             pendingElicitations={taskElicitations}
@@ -1107,6 +1212,15 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           projectId={activeProjectId}
           detail={detail}
           sourceBusy={Boolean(liveRun || pipelinePhase || backgroundBusy)}
+        />
+      )}
+
+      {detail && (
+        <HandoffTaskDialog
+          open={handoffOpen}
+          onOpenChange={setHandoffOpen}
+          projectId={activeProjectId}
+          detail={detail}
         />
       )}
 

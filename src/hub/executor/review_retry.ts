@@ -52,7 +52,7 @@ export function resolveReviewRetry(root: string, task: TaskState, request: Retur
     }
     return { runId: accepted.id };
   }
-  if (task.revision !== revision || task.runs.filter(run => run.action !== "summarize").at(-1) !== source ||
+  if (task.revision !== revision || task.runs.filter(run => run.action !== "summarize" && run.action !== "ask").at(-1) !== source ||
       task.runs.some(run => run.reviewRetry?.retryOfRunId === source.id)) {
     throw new MangosteenError("revision_conflict", "任务已更新，请刷新后重试");
   }
