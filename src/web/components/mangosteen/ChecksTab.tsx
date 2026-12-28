@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -20,7 +20,7 @@ import { api, type SandboxPreviewInfo } from "../../api.ts";
 import { isFailedCheckResult } from "../../../core/check_fix_prompt.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { cn } from "../../lib/utils.ts";
-import { Alert, AlertDescription } from "../ui/alert.tsx";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
@@ -30,6 +30,25 @@ import { Separator } from "../ui/separator.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Spinner } from "../ui/spinner.tsx";
 import { ModelTargetSettings } from "./ReviewerModelSettings.tsx";
+
+export type CheckLogEntryState =
+  | { status: "idle" }
+  | { status: "loading" }
+  | { status: "loaded"; log: string }
+  | { status: "error"; message: string };
+
+export const IDLE_CHECK_LOG_ENTRY: CheckLogEntryState = { status: "idle" };
+
+export function shouldFetchCheckLogOnExpand(entry: CheckLogEntryState | undefined): boolean {
+  return !entry || entry.status === "idle" || entry.status === "error";
+}
+
+export function formatCheckLogErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) {
+    return error.message;
+  }
+  return "无法读取日志";
+}
 
 export function ChecksTab({
   projectId,
@@ -75,10 +94,39 @@ export function ChecksTab({
   onStopPreview: () => Promise<void> | void;
 }) {
   const [openCheckLogId, setOpenCheckLogId] = useState<string | null>(null);
-  const [checkLogs, setCheckLogs] = useState<Record<string, string>>({});
-  const [loadingLogId, setLoadingLogId] = useState<string | null>(null);
+  const [checkLogEntries, setCheckLogEntries] = useState<Record<string, CheckLogEntryState>>({});
   const [copiedLogId, setCopiedLogId] = useState<string | null>(null);
+  const requestSeqRef = useRef<Record<string, number>>({});
+  const scopeKeyRef = useRef<string>(`${projectId ?? "__local__"}::${taskId}`);
   const state = detail.state;
+
+  useEffect(() => {
+    const nextScope = `${projectId ?? "__local__"}::${taskId}`;
+    if (scopeKeyRef.current === nextScope) return;
+    scopeKeyRef.current = nextScope;
+    requestSeqRef.current = {};
+    setOpenCheckLogId(null);
+    setCheckLogEntries({});
+    setCopiedLogId(null);
+  }, [projectId, taskId]);
+
+  const fetchCheckLog = async (resultId: string) => {
+    const scopeAtStart = `${projectId ?? "__local__"}::${taskId}`;
+    const nextSeq = (requestSeqRef.current[resultId] ?? 0) + 1;
+    requestSeqRef.current[resultId] = nextSeq;
+    setCheckLogEntries((prev) => ({ ...prev, [resultId]: { status: "loading" } }));
+    try {
+      const res = await api.getCheckLog(taskId, resultId, projectId);
+      if (scopeKeyRef.current !== scopeAtStart || requestSeqRef.current[resultId] !== nextSeq) return;
+      setCheckLogEntries((prev) => ({ ...prev, [resultId]: { status: "loaded", log: res.log } }));
+    } catch (err) {
+      if (scopeKeyRef.current !== scopeAtStart || requestSeqRef.current[resultId] !== nextSeq) return;
+      setCheckLogEntries((prev) => ({
+        ...prev,
+        [resultId]: { status: "error", message: formatCheckLogErrorMessage(err) },
+      }));
+    }
+  };
 
   const handleToggleCheckLog = async (resultId: string, nextOpen: boolean) => {
     if (!nextOpen) {
@@ -86,16 +134,8 @@ export function ChecksTab({
       return;
     }
     setOpenCheckLogId(resultId);
-    if (checkLogs[resultId] === undefined) {
-      setLoadingLogId(resultId);
-      try {
-        const res = await api.getCheckLog(taskId, resultId, projectId);
-        setCheckLogs((prev) => ({ ...prev, [resultId]: res.log }));
-      } catch {
-        setCheckLogs((prev) => ({ ...prev, [resultId]: "(无法读取日志)" }));
-      } finally {
-        setLoadingLogId((prev) => (prev === resultId ? null : prev));
-      }
+    if (shouldFetchCheckLogOnExpand(checkLogEntries[resultId])) {
+      await fetchCheckLog(resultId);
     }
   };
 
@@ -206,7 +246,14 @@ export function ChecksTab({
               {results.map((r) => {
                 const isOpen = openCheckLogId === r.id;
                 const isCancelled = r.cancelled || r.outcome === "cancelled";
-                const logContent = checkLogs[r.id] ?? r.outputPreview ?? "(无输出)";
+                const logEntry = checkLogEntries[r.id] ?? IDLE_CHECK_LOG_ENTRY;
+                const logContent =
+                  logEntry.status === "loaded"
+                    ? (logEntry.log || "(无输出)")
+                    : (r.outputPreview || "(无输出)");
+                const showAskFix = !isClosed && isFailedCheckResult(r) && Boolean(onAskFixChecks);
+                const showCopy = logEntry.status !== "loading" && logEntry.status !== "error";
+                const hasToolbar = showAskFix || showCopy;
                 return (
                   <Collapsible
                     key={r.id}
@@ -218,6 +265,7 @@ export function ChecksTab({
                       render={
                         <button
                           type="button"
+                          data-testid={`check-item-toggle-${r.id}`}
                           className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-2 -mx-2 text-left transition-colors hover:bg-surface focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
                         />
                       }
@@ -272,48 +320,88 @@ export function ChecksTab({
 
                     <CollapsiblePanel>
                       <div className="my-2 overflow-hidden rounded-lg border border-border bg-surface">
-                        <div className="flex items-center justify-end gap-1 px-2 pt-2 pb-1">
-                          {!isClosed && isFailedCheckResult(r) && onAskFixChecks && (
-                            <Button
-                              type="button"
-                              size="xs"
-                              variant="ghost"
-                              disabled={busyAction !== null || isRunning}
-                              data-testid={`checks-item-ask-fix-${r.checkId}`}
-                              onClick={() => void onAskFixChecks([r])}
-                            >
-                              <Wrench aria-hidden="true" className="size-3" />
-                              <span>让主程修复</span>
-                            </Button>
-                          )}
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="ghost"
-                            aria-label={`复制 ${r.name} 日志`}
-                            onClick={() => void handleCopyCheckLog(r.id, logContent)}
-                          >
-                            {copiedLogId === r.id ? (
-                              <>
-                                <Check aria-hidden="true" className="size-3 text-success-foreground" />
-                                <span>已复制</span>
-                              </>
-                            ) : (
-                              <>
-                                <Copy aria-hidden="true" className="size-3" />
-                                <span>复制</span>
-                              </>
+                        {hasToolbar && (
+                          <div className="flex items-center justify-end gap-1 px-2 pt-2 pb-1">
+                            {showAskFix && onAskFixChecks && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                disabled={busyAction !== null || isRunning}
+                                data-testid={`checks-item-ask-fix-${r.checkId}`}
+                                onClick={() => void onAskFixChecks([r])}
+                              >
+                                <Wrench aria-hidden="true" className="size-3" />
+                                <span>让主程修复</span>
+                              </Button>
                             )}
-                          </Button>
-                        </div>
-                        {loadingLogId === r.id ? (
-                          <div className="flex items-center gap-2 px-3 pb-3 text-xs text-muted-foreground">
+                            {showCopy && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="ghost"
+                                aria-label={`复制 ${r.name} 日志`}
+                                onClick={() => void handleCopyCheckLog(r.id, logContent)}
+                              >
+                                {copiedLogId === r.id ? (
+                                  <>
+                                    <Check aria-hidden="true" className="size-3 text-success-foreground" />
+                                    <span>已复制</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy aria-hidden="true" className="size-3" />
+                                    <span>复制</span>
+                                  </>
+                                )}
+                              </Button>
+                            )}
+                          </div>
+                        )}
+                        {logEntry.status === "loading" ? (
+                          <div
+                            data-testid={`check-log-loading-${r.id}`}
+                            className={cn(
+                              "flex items-center gap-2 px-3 pb-3 text-xs text-muted-foreground",
+                              !hasToolbar && "pt-3",
+                            )}
+                          >
                             <Spinner className="size-3" />
                             <span>加载中…</span>
                           </div>
+                        ) : logEntry.status === "error" ? (
+                          <div
+                            data-testid={`check-log-error-${r.id}`}
+                            className={cn("px-3 pb-3", !hasToolbar && "pt-3")}
+                          >
+                            <Alert variant="error" className="py-2 text-xs">
+                              <AlertTriangle aria-hidden="true" />
+                              <AlertTitle>日志读取失败</AlertTitle>
+                              <AlertDescription className="break-words text-foreground">
+                                {logEntry.message}
+                              </AlertDescription>
+                              <AlertAction>
+                                <Button
+                                  type="button"
+                                  size="xs"
+                                  variant="outline"
+                                  data-testid={`check-log-retry-${r.id}`}
+                                  onClick={() => void fetchCheckLog(r.id)}
+                                >
+                                  重试
+                                </Button>
+                              </AlertAction>
+                            </Alert>
+                          </div>
                         ) : (
                           <ScrollArea className="h-auto" viewportProps={{ className: "max-h-60" }} overscrollContain>
-                            <pre className="px-3 pb-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground">
+                            <pre
+                              data-testid={`check-log-content-${r.id}`}
+                              className={cn(
+                                "px-3 pb-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-words text-foreground",
+                                !hasToolbar && "pt-3",
+                              )}
+                            >
                               {logContent}
                             </pre>
                           </ScrollArea>

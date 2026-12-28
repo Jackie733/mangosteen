@@ -1,8 +1,69 @@
 import { AlertTriangle } from "lucide-react";
+import { cn } from "../../lib/utils.ts";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
 import { AsyncButton } from "../ui/async-button.tsx";
 import { Button } from "../ui/button.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
+
+export function HubStateLoadingState() {
+  const widths = ["w-3/4", "w-2/3", "w-5/6", "w-3/5"];
+  return (
+    <div
+      className="flex flex-col gap-3 px-3 py-2"
+      data-testid="hub-state-loading"
+      aria-busy="true"
+      aria-label="正在加载工作台状态"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <Skeleton className="h-3.5 w-24 rounded-md" />
+        <Skeleton className="size-4 rounded-md" />
+      </div>
+      <div className="flex flex-col gap-1">
+        {widths.map((width, index) => (
+          <div key={index} className="flex items-center gap-2 rounded-md px-1.5 py-1.5">
+            <Skeleton className="size-2 shrink-0 rounded-full" />
+            <Skeleton className={`h-3.5 rounded-md ${width}`} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function HubStateErrorState({
+  message,
+  onRetry,
+  className,
+}: {
+  message?: string;
+  onRetry: () => Promise<unknown> | unknown;
+  className?: string;
+}) {
+  return (
+    <div className={cn("px-3 py-2", className)} data-testid="hub-state-error">
+      <Alert variant="error" className="py-2 text-xs">
+        <AlertTriangle aria-hidden="true" />
+        <AlertTitle>工作台状态加载失败</AlertTitle>
+        {message && (
+          <AlertDescription className="break-words text-foreground">
+            {message}
+          </AlertDescription>
+        )}
+        <AlertAction>
+          <AsyncButton
+            size="xs"
+            variant="outline"
+            type="button"
+            data-testid="hub-state-retry-btn"
+            onAction={onRetry}
+          >
+            重试
+          </AsyncButton>
+        </AlertAction>
+      </Alert>
+    </div>
+  );
+}
 
 export function TaskListSkeleton({ rows = 4 }: { rows?: number }) {
   const widths = ["w-3/4", "w-2/3", "w-5/6", "w-3/5", "w-4/5"];

@@ -3,7 +3,7 @@ import { api } from "./api.ts";
 import { GlobalSearchDialog, isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { GlobalSettingsModal } from "./components/mangosteen/GlobalSettingsModal.tsx";
 import { AddProjectModal, ProjectSettingsModal } from "./components/mangosteen/Modals.tsx";
-import { Sidebar } from "./components/mangosteen/Sidebar.tsx";
+import { resolveHubSidebarStatus, Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
 import {
   desktopWindowControl,
@@ -29,7 +29,12 @@ export default function MangosteenShell() {
   const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
   const selectTask = useUiStore((s) => s.selectTask);
 
-  const { data: hub } = useHubStateQuery();
+  const { data: hub, isLoading: hubLoading, isError: hubError } = useHubStateQuery();
+  const hubStatus = resolveHubSidebarStatus({
+    hasData: Boolean(hub),
+    isLoading: hubLoading,
+    isError: hubError,
+  });
   useEffect(() => connectMangosteenWs(), []);
 
   useEffect(() => {
@@ -91,6 +96,7 @@ export default function MangosteenShell() {
         return;
       }
       if (action === "new-task") {
+        if (!hub) return;
         if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
         const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
         if (target.disabled) return;
@@ -135,6 +141,7 @@ export default function MangosteenShell() {
         return;
       }
       if (!isQuickNewTaskShortcut(event)) return;
+      if (!hub) return;
       const ui = useUiStore.getState();
       if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen || ui.searchDialogOpen) return;
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
@@ -178,7 +185,10 @@ export default function MangosteenShell() {
   }, [activeProjectId, selectedTaskId, hub, selectTask, setActiveProjectId]);
 
   return (
-    <div className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground">
+    <div
+      data-hub-status={hubStatus}
+      className="isolate relative flex h-dvh w-full overflow-hidden bg-background text-foreground"
+    >
       <Sidebar />
       <MangosteenWorkspace />
       <AddProjectModal />

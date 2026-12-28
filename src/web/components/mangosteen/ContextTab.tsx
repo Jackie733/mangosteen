@@ -14,7 +14,8 @@ import { copyTextToClipboard } from "../../lib/clipboard.ts";
 import { computeLatestContextUsage, formatCompactTokens } from "../../lib/runUsage.ts";
 import { useRunContextQuery, useTaskContextPreviewQuery } from "../../queries.ts";
 import { cn } from "../../lib/utils.ts";
-import { Alert, AlertDescription } from "../ui/alert.tsx";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "../ui/alert.tsx";
+import { AsyncButton } from "../ui/async-button.tsx";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
@@ -26,6 +27,34 @@ import { SegmentedControl, SegmentedControlItem } from "../ui/segmented-control.
 import { SimpleSelect } from "../ui/select.tsx";
 import { Separator } from "../ui/separator.tsx";
 import { Spinner } from "../ui/spinner.tsx";
+
+export type ContextHistoryViewState =
+  | { kind: "no_runs" }
+  | { kind: "loading" }
+  | { kind: "error"; message: string }
+  | { kind: "empty" }
+  | { kind: "ready" };
+
+export function resolveContextHistoryViewState(input: {
+  hasRuns: boolean;
+  selectedRunId: string;
+  isPending: boolean;
+  isError: boolean;
+  error: unknown;
+  hasContext: boolean;
+}): ContextHistoryViewState {
+  if (!input.hasRuns || !input.selectedRunId) return { kind: "no_runs" };
+  if (input.isPending) return { kind: "loading" };
+  if (input.isError && !input.hasContext) {
+    const message =
+      input.error instanceof Error && input.error.message.trim()
+        ? input.error.message
+        : "加载历史上下文快照失败";
+    return { kind: "error", message };
+  }
+  if (!input.hasContext) return { kind: "empty" };
+  return { kind: "ready" };
+}
 
 function handoffModeBadge(mode: RunHandoffMode): { label: string; variant: "success" | "info" | "warning" } {
   if (mode === "native_resume") return { label: "原生续聊", variant: "success" };
@@ -127,7 +156,14 @@ export function ContextTab({
     viewMode === "history" && Boolean(selectedRunId),
   );
   const runContext = runContextQuery.data?.context ?? null;
-  const runContextLoading = runContextQuery.isPending && Boolean(selectedRunId);
+  const historyViewState = resolveContextHistoryViewState({
+    hasRuns: historyRuns.length > 0,
+    selectedRunId,
+    isPending: runContextQuery.isPending,
+    isError: runContextQuery.isError,
+    error: runContextQuery.error,
+    hasContext: Boolean(runContext),
+  });
 
   const handleRefreshPreview = () => {
     if (effectiveRevision !== state.revision) {
@@ -311,21 +347,64 @@ export function ContextTab({
       )}
 
       {/* Loading / Error / Empty / Main Breakdown */}
-      {(viewMode === "preview" && previewPending) || (viewMode === "history" && runContextLoading) ? (
-        <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
+      {(viewMode === "preview" && previewPending) || (viewMode === "history" && historyViewState.kind === "loading") ? (
+        <div
+          data-testid={viewMode === "history" ? "context-history-loading" : "context-preview-loading"}
+          className="flex items-center justify-center gap-2 py-8 text-muted-foreground"
+        >
           <Spinner className="size-4" />
           <span>加载中…</span>
         </div>
       ) : previewError && viewMode === "preview" ? (
-        <Alert variant="error" className="text-xs">
+        <Alert variant="error" data-testid="context-preview-error" className="text-xs">
           <AlertTriangle aria-hidden="true" />
-          <AlertDescription className="text-foreground">{previewError}</AlertDescription>
+          <AlertTitle>上下文预览加载失败</AlertTitle>
+          <AlertDescription className="break-words text-foreground">{previewError}</AlertDescription>
+          <AlertAction>
+            <AsyncButton
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="context-preview-retry-btn"
+              loading={previewFetching}
+              onAction={() => previewQuery.refetch()}
+            >
+              重试
+            </AsyncButton>
+          </AlertAction>
+        </Alert>
+      ) : viewMode === "history" && historyViewState.kind === "error" ? (
+        <Alert variant="error" data-testid="context-history-error" className="text-xs">
+          <AlertTriangle aria-hidden="true" />
+          <AlertTitle>历史上下文快照加载失败</AlertTitle>
+          <AlertDescription className="break-words text-foreground">
+            {historyViewState.message}
+          </AlertDescription>
+          <AlertAction>
+            <AsyncButton
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid="context-history-retry-btn"
+              loading={runContextQuery.isFetching}
+              onAction={() => runContextQuery.refetch()}
+            >
+              重试
+            </AsyncButton>
+          </AlertAction>
         </Alert>
       ) : !activeData ? (
-        <Empty className="gap-2 py-8 px-2">
+        <Empty
+          data-testid={viewMode === "history" ? "context-history-empty" : "context-preview-empty"}
+          className="gap-2 py-8 px-2"
+        >
           <EmptyHeader className="gap-1">
             <Layers aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
-            <EmptyTitle className="text-xs font-medium">暂无上下文快照</EmptyTitle>
+            <EmptyTitle className="text-xs font-medium">
+              {viewMode === "history" && historyViewState.kind === "empty"
+                ? "该 Run 无上下文快照"
+                : "暂无上下文快照"}
+            </EmptyTitle>
           </EmptyHeader>
         </Empty>
       ) : (
