@@ -1,6 +1,7 @@
-import { keepPreviousData, QueryClient, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, MutationCache, QueryCache, QueryClient, useQuery } from "@tanstack/react-query";
 import { api, type HubAttentionResponse, type HubStateResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
 import { ApiError } from "./api_error.ts";
+import { gatewayAuthRequired, reloadForGatewayAuth } from "./remote/data.ts";
 import {
   buildAttentionNotification,
   buildElicitationNotification,
@@ -23,10 +24,20 @@ import {
 } from "../core/types.ts";
 
 export const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    onError: (error, query) => {
+      if (query.queryKey[0] !== "auth" && gatewayAuthRequired(error)) reloadForGatewayAuth();
+    },
+  }),
+  mutationCache: new MutationCache({
+    onError: (error) => {
+      if (gatewayAuthRequired(error)) reloadForGatewayAuth();
+    },
+  }),
   defaultOptions: {
     queries: {
       staleTime: 10_000,
-      retry: 1,
+      retry: (count, error) => !gatewayAuthRequired(error) && count < 1,
       refetchOnWindowFocus: false,
     },
   },

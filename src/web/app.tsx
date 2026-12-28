@@ -13,6 +13,7 @@ import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
 import { isDesktopApp, openDesktopLauncher } from "./lib/desktopBridge.ts";
 import { CopyRoute } from "./remote/CopyRoute.tsx";
+import { gatewayAuthRequired, reloadForGatewayAuth } from "./remote/data.ts";
 import { qk, queryClient, useAuthQuery } from "./queries.ts";
 
 class RootErrorBoundary extends Component<
@@ -90,6 +91,10 @@ function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boo
       await api.login(password);
       onLoggedIn();
     } catch (err) {
+      if (gatewayAuthRequired(err)) {
+        reloadForGatewayAuth();
+        return;
+      }
       setError(err instanceof Error ? err.message : "登录失败");
     } finally {
       setBusy(false);
@@ -166,15 +171,16 @@ function expireRemoteSession() {
 }
 
 function AccessGate() {
-  const { data: auth, dataUpdatedAt, isPending, isError, refetch } = useAuthQuery();
+  const { data: auth, error, dataUpdatedAt, isPending, isError, refetch } = useAuthQuery();
   const waiting = <div className="grid h-dvh place-items-center"><BrandMark className="size-9" /></div>;
   if (isPending) return waiting;
   if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean" ||
       (auth.remote !== undefined && (auth.remote !== true || (auth.mode !== "read-only" && auth.mode !== "controlled") || !auth.required))) {
+    const gatewayExpired = gatewayAuthRequired(error);
     return (
       <div className="flex h-dvh flex-col items-center justify-center gap-4">
-        <p>无法确认访问权限，请重新打开页面。</p>
-        <Button onClick={() => window.location.reload()}>重新加载</Button>
+        <p>{gatewayExpired ? "网关身份验证已过期，请重新登录。" : "无法确认访问权限，请重新打开页面。"}</p>
+        <Button onClick={() => window.location.reload()}>{gatewayExpired ? "重新验证" : "重新加载"}</Button>
       </div>
     );
   }

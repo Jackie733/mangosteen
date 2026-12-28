@@ -295,6 +295,7 @@ curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/i
 不直接对公网监听。防火墙限定隧道接口与网关源 IP，同时阻断隧道访问普通 Hub、终端和预览端口。
 公网 HTTPS 网关必须对全部路径（含 WS 握手）做单用户双因素认证和限流，校验证书并固定 Host，
 覆盖 X-Forwarded-Proto 为 https，保留浏览器 Origin。只转发应用 Cookie，清除 Authorization。
+网关对页面导航 `/` 保留 302 跳转登录页，对 `/api/` 与 `/ws` 未认证时建议返回 `401` 并附带 `X-Mgs-Gateway-Auth: required` 响应头，以便前端自动刷新回跳网关登录并保留当前任务链接。
 网关可以看到解密后的数据。仅授权可交给该网关处理的项目。
 
 在 Hub 所属用户的本地终端执行，项目 ID 从已注册的本地项目 URL 获取。以下值仅为示例。

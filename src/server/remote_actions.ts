@@ -59,7 +59,8 @@ function openLedger(dir: string) {
     fs.closeSync(fd);
   }
   const db = new Database(file);
-  db.exec(`PRAGMA synchronous=FULL;
+  db.exec(`PRAGMA busy_timeout=5000;
+    PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, owner TEXT, digest TEXT, kind TEXT, result TEXT);
     CREATE TABLE IF NOT EXISTS audit(at INTEGER, actor TEXT, project TEXT, kind TEXT, id TEXT, status TEXT);
     CREATE INDEX IF NOT EXISTS audit_time ON audit(at);`);

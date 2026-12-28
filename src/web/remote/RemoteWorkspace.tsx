@@ -13,7 +13,7 @@ import { CopyRoute } from "./CopyRoute.tsx";
 import { Failure, Loading } from "./Feedback.tsx";
 import { Overview, ProjectTasks } from "./TaskLists.tsx";
 import { TaskReader } from "./TaskReader.tsx";
-import { useSnapshot, type Project } from "./data.ts";
+import { gatewayAuthRequired, reloadForGatewayAuth, useSnapshot, type Project } from "./data.ts";
 import { useRemoteSync } from "./useRemoteSync.ts";
 
 const home = { projectId: null, taskId: null };
@@ -104,6 +104,10 @@ function Workspace({ onExpired, expiresAt, synced }: SessionProps & { synced: nu
       if (result?.authenticated !== false) throw new Error();
       onExpired();
     } catch (err) {
+      if (gatewayAuthRequired(err)) {
+        reloadForGatewayAuth();
+        return;
+      }
       if (err instanceof ApiError && err.status === 401) onExpired();
       else setLogoutFailed(true);
     }
@@ -161,7 +165,13 @@ export default function RemoteWorkspace({ onExpired, expiresAt }: SessionProps) 
         const path = String(query.queryKey[0]);
         if (path !== "/api/hub/state" && !path.includes("/diff?")) setSynced(Date.now());
       },
-      onError: error => { if (error instanceof ApiError && error.status === 401) onExpired(); },
+      onError: error => {
+        if (gatewayAuthRequired(error)) {
+          reloadForGatewayAuth();
+          return;
+        }
+        if (error instanceof ApiError && error.status === 401) onExpired();
+      },
     }),
     defaultOptions: { queries: {
       retry: false, gcTime: 0, refetchOnReconnect: false, refetchOnWindowFocus: false,

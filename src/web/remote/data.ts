@@ -35,6 +35,14 @@ export function denied(error: unknown) {
   return error instanceof ApiError && error.status === 403;
 }
 
+export function gatewayAuthRequired(error: unknown) {
+  return error instanceof ApiError && error.code === "gateway_auth_required";
+}
+
+export function reloadForGatewayAuth() {
+  window.location.reload();
+}
+
 // The key includes the complete, scoped request and is never shared with the desktop client.
 export function useSnapshot<T>(path: string) {
   const { data, error, dataUpdatedAt } = useQuery({

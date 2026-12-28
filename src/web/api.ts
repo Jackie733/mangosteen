@@ -389,10 +389,13 @@ export async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
+    const gatewayAuth = res.status === 401 && res.headers.get("x-mgs-gateway-auth")?.toLowerCase() === "required";
     const errObj = (parsed as { error?: { code?: string; message?: string; details?: Record<string, unknown> } } | null)?.error;
     throw new ApiError(
-      errObj?.message || (parsed as { message?: string } | null)?.message || `HTTP ${res.status}`,
-      errObj?.code || `http_${res.status}`,
+      gatewayAuth
+        ? "网关身份验证已过期，请重新登录"
+        : errObj?.message || (parsed as { message?: string } | null)?.message || `HTTP ${res.status}`,
+      gatewayAuth ? "gateway_auth_required" : errObj?.code || `http_${res.status}`,
       res.status,
       (parsed as Record<string, unknown> | undefined) ?? errObj?.details,
     );
@@ -486,9 +489,18 @@ export const api = {
   // Auth
   authStatus: (signal?: AbortSignal) => reqJson<{
     required: boolean; authenticated: boolean; remote?: boolean; mode?: string; expiresInMs?: number;
-  }>("/api/auth/status", { signal, cache: "no-store" }),
-  logout: () => sendJson<{ authenticated: boolean }>("POST", "/api/auth/logout"),
-  login: (password: string) => sendJson<{ authenticated: boolean }>("POST", "/api/auth/login", { password }),
+  }>("/api/auth/status", { signal, cache: "no-store", redirect: "error" }),
+  logout: () => reqJson<{ authenticated: boolean }>("/api/auth/logout", {
+    method: "POST",
+    cache: "no-store",
+    redirect: "error",
+  }),
+  login: (password: string) => reqJson<{ authenticated: boolean }>("/api/auth/login", {
+    method: "POST",
+    cache: "no-store",
+    redirect: "error",
+    body: JSON.stringify({ password }),
+  }),
 
   // Hub
   hubState: (stats = false) => reqJson<HubStateResponse>(`/api/hub/state${stats ? "?stats=1" : ""}`),

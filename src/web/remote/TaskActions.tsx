@@ -5,6 +5,7 @@ import { reqJson } from "../api.ts";
 import { ApiError } from "../api_error.ts";
 import { Button } from "../components/ui/button.tsx";
 import type { remoteControls } from "../../hub/remote_actions.ts";
+import { gatewayAuthRequired, reloadForGatewayAuth } from "./data.ts";
 
 export type Controls = ReturnType<typeof remoteControls>;
 type Outcome = { status: "pending" | "accepted" };
@@ -70,6 +71,11 @@ export function TaskActions({ project, task, controls, disabled, onExpired }: Pr
         void client.invalidateQueries();
       }
     } catch (error) {
+      if (gatewayAuthRequired(error)) {
+        if (path) clear();
+        reloadForGatewayAuth();
+        return;
+      }
       if (error instanceof ApiError) {
         if (error.status === 401) return onExpired();
         if (error.status === 409 || error.status === 403 || error.status === 429 || error.status === 413) {
@@ -116,6 +122,10 @@ export function TaskActions({ project, task, controls, disabled, onExpired }: Pr
         {question && <form key={question.id} className="grid gap-3 py-2" onSubmit={event => {
           event.preventDefault();
           const content = Object.fromEntries([...new FormData(event.currentTarget)].filter(([, v]) => String(v).trim()));
+          if (!Object.keys(content).length) {
+            setNote("请至少填写一项后再提交。");
+            return;
+          }
           void request("/api/runs/" + controls.runId + "/elicitations/" + question.id, {
             runId: controls.runId, elicitationId: question.id, action: "accept", content,
           });

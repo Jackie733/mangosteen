@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { api, reqJson } from "../api.ts";
 import { ApiError } from "../api_error.ts";
-import { denied, taskPath } from "./data.ts";
+import { denied, gatewayAuthRequired, reloadForGatewayAuth, taskPath } from "./data.ts";
 
 export type Delta = { projectId: string; taskId: string; runId: string; text: string };
 
@@ -60,7 +60,12 @@ export function useRemoteSync(onExpired: () => void, expiresAt: number) {
         if (activity === controller && result?.expiresInMs > 0) armExpiry(result.expiresInMs);
       }).catch(error => {
         // Keep the previous deadline on network failure. Never queue or replay touches.
-        if (activity === controller && (denied(error) || (error instanceof ApiError && error.status === 401))) onExpired();
+        if (activity !== controller) return;
+        if (gatewayAuthRequired(error)) {
+          reloadForGatewayAuth();
+          return;
+        }
+        if (denied(error) || (error instanceof ApiError && error.status === 401)) onExpired();
       }).finally(() => {
         window.clearTimeout(timeout);
         if (activity === controller) activity = undefined;
@@ -106,6 +111,10 @@ export function useRemoteSync(onExpired: () => void, expiresAt: number) {
           setLocked(false);
         } catch (error) {
           if (auth !== controller) return;
+          if (gatewayAuthRequired(error)) {
+            reloadForGatewayAuth();
+            return;
+          }
           if (denied(error) || (error instanceof ApiError && error.status === 401)) return onExpired();
           schedule();
           return;
