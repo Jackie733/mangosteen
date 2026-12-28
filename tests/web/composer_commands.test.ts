@@ -43,23 +43,49 @@ describe("showRightPanelTab", () => {
   });
 
   test("always opens the requested tab instead of toggling it closed", () => {
-    const store = useUiStore.getState();
-    store.setRightPanelOpen(false);
-    store.showRightPanelTab("plan");
-    expect(useUiStore.getState().rightPanelOpen).toBe(true);
-    expect(useUiStore.getState().rightTab).toBe("plan");
+    const initial = useUiStore.getState();
+    try {
+      initial.setRightPanelOpen(false);
+      initial.showRightPanelTab("plan");
+      expect(useUiStore.getState().rightPanelOpen).toBe(true);
+      expect(useUiStore.getState().rightTab).toBe("plan");
 
-    // A second click on the message link keeps the document visible.
-    store.showRightPanelTab("plan");
-    expect(useUiStore.getState().rightPanelOpen).toBe(true);
-    store.openRightPanelTab("plan");
-    expect(useUiStore.getState().rightPanelOpen).toBe(false);
+      // A second click on the message link keeps the document visible.
+      initial.showRightPanelTab("plan");
+      expect(useUiStore.getState().rightPanelOpen).toBe(true);
+      initial.openRightPanelTab("plan");
+      expect(useUiStore.getState().rightPanelOpen).toBe(false);
 
-    // Switching tabs while open reveals the new tab.
-    store.setRightPanelOpen(true);
-    store.setRightTab("diff");
-    store.showRightPanelTab("plan");
-    expect(useUiStore.getState().rightTab).toBe("plan");
-    expect(useUiStore.getState().rightPanelOpen).toBe(true);
+      // Switching tabs while open reveals the new tab.
+      initial.setRightPanelOpen(true);
+      initial.setRightTab("diff");
+      initial.showRightPanelTab("plan");
+      expect(useUiStore.getState().rightTab).toBe("plan");
+      expect(useUiStore.getState().rightPanelOpen).toBe(true);
+    } finally {
+      useUiStore.setState(initial);
+    }
+  });
+
+  test("resets plan tab to diff when switching active project, while preserving other tabs", () => {
+    const initial = useUiStore.getState();
+    try {
+      initial.setActiveProjectId("project-a", { history: "none" });
+      initial.showRightPanelTab("plan");
+      // Re-selecting the same project preserves the open plan tab.
+      initial.setActiveProjectId("project-a", { history: "none" });
+      expect(useUiStore.getState().rightTab).toBe("plan");
+
+      // Switching to another project resets plan to diff.
+      initial.setActiveProjectId("project-b", { history: "none" });
+      expect(useUiStore.getState().rightTab).toBe("diff");
+
+      // Other right tabs are preserved across project changes.
+      initial.setRightTab("checks");
+      initial.setActiveProjectId("project-c", { history: "none" });
+      expect(useUiStore.getState().rightTab).toBe("checks");
+    } finally {
+      useUiStore.setState(initial);
+    }
   });
 });

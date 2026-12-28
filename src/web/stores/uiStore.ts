@@ -228,6 +228,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       set({
         activeProjectId,
         taskSelectionVersion: prev.taskSelectionVersion + 1,
+        ...(prev.rightTab === "plan" ? { rightTab: "diff" as const } : {}),
       });
     }
     const historyMode = options?.history ?? "replace";

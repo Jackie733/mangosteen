@@ -35,6 +35,7 @@ import {
   findMessageScratchHtmlFiles,
   hasInlinePreviewableHtmlBlock,
 } from "../../lib/htmlSandbox.ts";
+import { resolvePlanLinkMessageId } from "../../lib/planLink.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
 import {
   findLastTimelineStepSeq,
@@ -1224,18 +1225,10 @@ export function MessageFeed({
   }, [runs]);
 
   // There is one mutable document per task. Never attach it to every historical Plan reply.
-  const planLinkId = useMemo(() => {
-    const document = planMarkdown?.trim();
-    if (!document) return null;
-    for (let i = runs.length - 1; i >= 0; i--) {
-      const run = runs[i]!;
-      if (run.action !== "plan" || run.rewound) continue;
-      if (run.status !== "succeeded") return null;
-      const reply = messages.find(m => m.runId === run.id && m.role === "assistant");
-      return reply && !reply.questions?.length && !reply.text.includes(document) ? reply.id : null;
-    }
-    return null;
-  }, [messages, runs, planMarkdown]);
+  const planLinkId = useMemo(
+    () => resolvePlanLinkMessageId({ messages, runs, planMarkdown }),
+    [messages, runs, planMarkdown],
+  );
 
   const handleReuseAttachment = useCallback(
     async (meta: AttachmentMeta) => {
