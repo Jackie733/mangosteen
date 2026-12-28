@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { acquireCodeRootLock } from "../../core/code_lock.ts";
 import {
+  HUB_INTERRUPTED_ATTENTION_REASON,
   applyHarnessTaskTitle,
   finalizeRunStartCommit,
   generalScratchRoot,
@@ -744,7 +745,7 @@ export class RunSupervisor {
             }
             if (recoveredAny && !state.attentionReason) {
               await updateTaskMeta(base, state.id, {
-                attentionReason: "Hub 重启导致运行中断，请检查工作区后继续",
+                attentionReason: HUB_INTERRUPTED_ATTENTION_REASON,
               }).catch(() => {});
             }
           } catch {

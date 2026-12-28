@@ -85,6 +85,8 @@ import {
   sanitizeOutput,
 } from "./validate.ts";
 
+export const HUB_INTERRUPTED_ATTENTION_REASON = "Hub 重启导致运行中断，请检查工作区后继续";
+
 export interface RuntimeTaskSignals {
   isRunning?: boolean;
   waitingElicitationCount?: number;
@@ -917,13 +919,20 @@ export async function upsertTaskRun(
       nextDispatchSeq = floor + 1;
     }
     const retriedId = run.reviewRetry?.retryOfRunId;
-    const resolvedFailure = retriedId && run.status === "succeeded" && current.attentionReason &&
-      current.runs.find(r => r.id === retriedId)?.errorSummary === current.attentionReason;
+    const retriedSource = retriedId ? current.runs.find((r) => r.id === retriedId) : undefined;
+    const clearsRetriedAttention = Boolean(
+      retriedSource &&
+        run.status === "running" &&
+        current.attentionReason &&
+        (retriedSource.errorSummary === current.attentionReason ||
+          (retriedSource.failureCategory === "hub_interrupted" &&
+            current.attentionReason === HUB_INTERRUPTED_ATTENTION_REASON)),
+    );
     return {
       state: {
         ...current,
         runs: nextRuns,
-        ...(resolvedFailure ? { attentionReason: null } : {}),
+        ...(clearsRetriedAttention ? { attentionReason: null } : {}),
         queuedTurns: nextQueuedTurns,
         ...(nextDispatchSeq !== undefined ? { nextDispatchSeq } : {}),
       },

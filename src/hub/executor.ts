@@ -812,7 +812,51 @@ export class HubExecutor {
   }
 
   private async startRunInternal(opts: StartRunOptions): Promise<string> {
+    const cleanup = {
+      base: "",
+      runId: "",
+      capturedReviewRef: null as string | null,
+      pendingReviewCapture: null as Promise<unknown> | null,
+      contextPath: null as string | null,
+    };
+    try {
+      return await this.startRunInternalCore(opts, cleanup);
+    } catch (error) {
+      if (cleanup.pendingReviewCapture) {
+        await cleanup.pendingReviewCapture.catch(() => {});
+      }
+      if (cleanup.base && cleanup.runId && (cleanup.capturedReviewRef || cleanup.contextPath)) {
+        let persisted = false;
+        try {
+          persisted = readTaskState(cleanup.base, opts.taskId).runs.some((run) => run.id === cleanup.runId);
+        } catch {
+          persisted = false;
+        }
+        if (!persisted) {
+          if (cleanup.capturedReviewRef) {
+            deleteWorktreeSnapshotRef(cleanup.base, cleanup.capturedReviewRef);
+          }
+          if (cleanup.contextPath) {
+            fs.rmSync(cleanup.contextPath, { force: true });
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async startRunInternalCore(
+    opts: StartRunOptions,
+    cleanup: {
+      base: string;
+      runId: string;
+      capturedReviewRef: string | null;
+      pendingReviewCapture: Promise<unknown> | null;
+      contextPath: string | null;
+    },
+  ): Promise<string> {
     const base = canonicalRoot(opts.root);
+    cleanup.base = base;
     const harnesses = this.getHarnessesSnapshot();
     const projectMeta = readProjectMeta(base);
     const workspaceKind = resolveWorkspaceKind(projectMeta);
@@ -836,17 +880,47 @@ export class HubExecutor {
     const target = resolveTargetVariant(requestedTarget, harnesses);
     const targetHarnessInfo = harnesses.find((h) => h.id === target.harness);
     if (opts.retry) {
-      if (task.revision !== opts.retry.revision || !task.worktree.path ||
-          codeRoot !== canonicalRoot(task.worktree.path)) return unavailableReview();
-      const model = targetHarnessInfo?.models.find(m => m.id === target.model);
-      if (!targetHarnessInfo?.installed || !model ||
-          !isModelVisible(this.getHubPreferences().modelVisibility, target.harness, model)) {
+      let canonicalWorktree: string | null = null;
+      if (task.worktree.enabled && task.worktree.path && fs.existsSync(task.worktree.path)) {
+        try {
+          canonicalWorktree = canonicalRoot(task.worktree.path);
+        } catch {
+          canonicalWorktree = null;
+        }
+      }
+      if (
+        task.revision !== opts.retry.revision ||
+        !canonicalWorktree ||
+        codeRoot === base ||
+        codeRoot !== canonicalWorktree
+      ) {
+        return unavailableReview();
+      }
+      const modelVisibility = this.getHubPreferences().modelVisibility;
+      const model = targetHarnessInfo?.models.find((m) => m.id === target.model);
+      const coldDefaultAllowed = Boolean(
+        targetHarnessInfo &&
+          targetHarnessInfo.models.length === 0 &&
+          targetHarnessInfo.defaultModel === target.model &&
+          isModelVisible(modelVisibility, target.harness, { id: target.model }),
+      );
+      if (
+        !targetHarnessInfo?.installed ||
+        (!coldDefaultAllowed && (!model || !isModelVisible(modelVisibility, target.harness, model)))
+      ) {
         throw new MangosteenError("forbidden", "此节点没有可用的目标审查模型");
+      }
+      if (
+        opts.retry.input.nativeReadOnly &&
+        this.driverRegistry.capabilitiesFor({ target, action: "review", targetHarnessInfo })?.osSandbox !== "native"
+      ) {
+        throw new MangosteenError("forbidden", "目标模型无法保持原审查的只读隔离，请选择同等隔离的模型");
       }
     }
     if (opts.remotePlan && (isGeneral || opts.action !== "plan" || target.harness !== "codex" ||
         target.model !== opts.runnerOverride?.model || !targetHarnessInfo?.installed)) return forbidden();
     const runId = opts.remotePlan?.runId ?? makeRunId();
+    cleanup.runId = runId;
     this.deliverySummarizer.trackSummaryRun(opts.summarizeToken, runId);
 
     const runsDir = taskRunsDir(base, opts.taskId);
@@ -915,9 +989,20 @@ export class HubExecutor {
       promptSections = builtDelivery.sections;
       truncatedSections = builtDelivery.truncatedSections;
     } else if (opts.action === "review") {
-      const captureReview = () => captureTaskReviewSnapshot(base, opts.taskId, runId).catch(() => ({
-        commitOid: null, baseHead: null, refName: null,
-      }));
+      const captureReview = () => {
+        const pending = captureTaskReviewSnapshot(base, opts.taskId, runId)
+          .then((snap) => {
+            if (snap.refName) cleanup.capturedReviewRef = snap.refName;
+            return snap;
+          })
+          .catch(() => ({
+            commitOid: null,
+            baseHead: null,
+            refName: null,
+          }));
+        cleanup.pendingReviewCapture = pending;
+        return pending;
+      };
       const [diffRes, resolvedBaseTip, initialSnapshot] = await Promise.all([
         getTaskDiff(base, opts.taskId, { syncIndex: !opts.retry }),
         task.worktree.enabled
@@ -1178,6 +1263,7 @@ export class HubExecutor {
       } satisfies RunContextSnapshot,
       { durable: false },
     );
+    cleanup.contextPath = contextPath;
 
     const quotaInfo = resolveQuotaPool(target.harness, target.model);
     const modelSpec = resolveModelSpec(target.harness, target.model, harnesses);
@@ -1283,13 +1369,6 @@ export class HubExecutor {
       trackedCheckCommands,
       collectSessionTitle:
         (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
-    }).catch(error => {
-      // A rejected request owns no run. Do not leave a pinned copy or prompt behind.
-      if (opts.retry && !readTaskState(base, opts.taskId).runs.some(run => run.id === runId)) {
-        deleteWorktreeSnapshotRef(base, `refs/mangosteen/reviews/${opts.taskId}/${runId}`);
-        fs.rmSync(contextPath, { force: true });
-      }
-      throw error;
     });
 
     this.pipeline.attach({
