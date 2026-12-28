@@ -23,6 +23,7 @@ import {
   MAX_PASTE_BLOCKS,
   SLASH_COMMANDS,
   TASK_BRANCH_MODES,
+  TASK_HANDOFF_ORIGIN_MODES,
   TASK_INTERACTION_MODES,
   TASK_STATUSES,
   TASK_TIERS,
@@ -31,6 +32,8 @@ import {
   type QueuedTurn,
   type SlashCommandKind,
   type TaskChecksSnapshot,
+  type TaskHandoffOrigin,
+  type TaskHandoffTarget,
   type TaskIndexEntry,
   type TaskIndexFile,
   type TaskInteractionMode,
@@ -429,6 +432,36 @@ export function validateTaskPromotionRecord(raw: unknown): TaskPromotionRecord {
   return raw as unknown as TaskPromotionRecord;
 }
 
+export function validateTaskHandoffOrigin(raw: unknown): TaskHandoffOrigin {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "handedOffFrom 必须是对象");
+  assertSafeExtensionKeys(raw, "handedOffFrom");
+  if (
+    typeof raw.taskId !== "string" ||
+    !TASK_ID_RE.test(raw.taskId) ||
+    !isSafeText(raw.taskTitle, 256) ||
+    (raw.branch !== undefined && raw.branch !== null && !isSafeText(raw.branch, MAX_GIT_BRANCH_BYTES)) ||
+    !isSafeInt(raw.handedOffAt, 0) ||
+    !(TASK_HANDOFF_ORIGIN_MODES as readonly string[]).includes(String(raw.originMode))
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json handedOffFrom 字段损坏");
+  }
+  return raw as unknown as TaskHandoffOrigin;
+}
+
+export function validateTaskHandoffTarget(raw: unknown): TaskHandoffTarget {
+  if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "handedOffTo 条目必须是对象");
+  assertSafeExtensionKeys(raw, "handedOffTo");
+  if (
+    typeof raw.taskId !== "string" ||
+    !TASK_ID_RE.test(raw.taskId) ||
+    !isSafeText(raw.taskTitle, 256) ||
+    !isSafeInt(raw.handedOffAt, 0)
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json handedOffTo 条目损坏");
+  }
+  return raw as unknown as TaskHandoffTarget;
+}
+
 export function validateTaskState(raw: unknown): TaskState {
   if (!isRecord(raw)) throw new MangosteenError("corrupt_record", "task.json 必须是对象");
   assertSafeExtensionKeys(raw, "task.json");
@@ -524,6 +557,15 @@ export function validateTaskState(raw: unknown): TaskState {
       throw new MangosteenError("corrupt_record", "task.json promotedTo 字段损坏");
     }
     raw.promotedTo.forEach(validateTaskPromotionRecord);
+  }
+  if (raw.handedOffFrom !== undefined) {
+    validateTaskHandoffOrigin(raw.handedOffFrom);
+  }
+  if (raw.handedOffTo !== undefined) {
+    if (!Array.isArray(raw.handedOffTo) || raw.handedOffTo.length > 50) {
+      throw new MangosteenError("corrupt_record", "task.json handedOffTo 字段损坏");
+    }
+    raw.handedOffTo.forEach(validateTaskHandoffTarget);
   }
   if (raw.latestChecks !== null && raw.latestChecks !== undefined) {
     validateTaskChecksSnapshot(raw.latestChecks);

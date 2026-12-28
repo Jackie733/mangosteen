@@ -58,6 +58,8 @@ export {
   validateTaskMessage,
   validateQueuedTurn,
   validateTaskPromotionRecord,
+  validateTaskHandoffOrigin,
+  validateTaskHandoffTarget,
   validateTaskState,
   validateTaskIndex,
   isSlashCommand,

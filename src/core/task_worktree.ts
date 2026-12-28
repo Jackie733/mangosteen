@@ -2566,3 +2566,46 @@ export async function syncTaskWorktreeWithMain(
     return { synced: true, conflict: false, head, message: `已将最新 ${targetLabel} 变更合入当前沙箱` };
   });
 }
+
+/**
+ * Applies a captured Git snapshot tree/commit OID into a newly provisioned worktree
+ * as unstaged working-tree edits (`read-tree --reset -u` + `reset --mixed HEAD`),
+ * leaving the source worktree completely untouched and preserving binary files safely.
+ */
+export async function applySnapshotTreeToWorktree(
+  newWtPath: string,
+  snapshotTreeOid: string,
+  opts: { taskId?: string } = {},
+): Promise<void> {
+  if (!snapshotTreeOid || !/^[0-9a-f]{7,64}$/i.test(snapshotTreeOid.trim())) {
+    throw new MangosteenError("invalid_input", "无效的工作区快照 Tree OID");
+  }
+  const oid = snapshotTreeOid.trim();
+  const wt = canonicalRoot(newWtPath);
+  if (!fs.existsSync(wt) || !(await isGitRepoDirAsync(wt))) {
+    throw new MangosteenError("not_found", "目标 Worktree 目录不存在或不是有效的 Git 工作区");
+  }
+  await withCodeRootLock(wt, "write", { kind: "worktree:apply_snapshot", taskId: opts.taskId }, async () => {
+    const verify = await execGit(wt, ["cat-file", "-e", `${oid}^{tree}`]);
+    if (verify.code !== 0) {
+      throw new MangosteenError("not_found", "工作区快照对象不存在，无法应用未提交改动");
+    }
+    const env = await resolveGitCommitEnvAsync(wt);
+    const readTreeRes = await execGit(wt, ["read-tree", "--reset", "-u", oid], 60_000, undefined, env);
+    if (readTreeRes.code !== 0) {
+      const detail =
+        readTreeRes.stderr.toString("utf8").trim() ||
+        readTreeRes.stdout.toString("utf8").trim() ||
+        `git read-tree exited ${readTreeRes.code}`;
+      throw new MangosteenError("execution_failed", `应用未提交改动到新 Worktree 失败: ${sanitizeOutput(detail, 400).text}`);
+    }
+    const resetRes = await execGit(wt, ["reset", "--mixed", "HEAD"], 30_000, undefined, env);
+    if (resetRes.code !== 0) {
+      const detail =
+        resetRes.stderr.toString("utf8").trim() ||
+        resetRes.stdout.toString("utf8").trim() ||
+        `git reset exited ${resetRes.code}`;
+      throw new MangosteenError("execution_failed", `重置新 Worktree 暂存区失败: ${sanitizeOutput(detail, 400).text}`);
+    }
+  });
+}

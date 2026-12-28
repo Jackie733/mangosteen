@@ -75,6 +75,7 @@ export {
   updateReviewFindingDisposition,
   recordTaskDelivery,
   recordTaskPromotion,
+  recordTaskHandoffLink,
   closeTask,
   reopenTask,
   deleteTask,
@@ -122,6 +123,7 @@ export {
   recycleIdleCleanWorktrees,
   cascadeFastForwardCleanWorktrees,
   syncTaskWorktreeWithMain,
+  applySnapshotTreeToWorktree,
   type TaskWorktreeInspection,
   type WorktreeFileOverlap,
 } from "./task_worktree.ts";

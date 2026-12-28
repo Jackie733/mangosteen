@@ -135,6 +135,7 @@ export {
   TASK_DERIVED_STATUSES,
   SLASH_COMMANDS,
   TASK_REWIND_MODES,
+  TASK_HANDOFF_ORIGIN_MODES,
 } from "./types/task.ts";
 
 export type {
@@ -162,6 +163,9 @@ export type {
   TaskChecksSnapshot,
   TaskCompactedFileSet,
   TaskPromotionRecord,
+  TaskHandoffOriginMode,
+  TaskHandoffOrigin,
+  TaskHandoffTarget,
   TaskMessage,
   QueuedTurn,
   TaskWorktreeState,

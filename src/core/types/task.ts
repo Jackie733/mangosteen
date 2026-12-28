@@ -279,6 +279,23 @@ export interface TaskPromotionRecord {
   promotedAt: number;
 }
 
+export const TASK_HANDOFF_ORIGIN_MODES = ["base", "current_branch", "current_state"] as const;
+export type TaskHandoffOriginMode = (typeof TASK_HANDOFF_ORIGIN_MODES)[number];
+
+export interface TaskHandoffOrigin {
+  taskId: string;
+  taskTitle: string;
+  branch?: string | null;
+  handedOffAt: number;
+  originMode: TaskHandoffOriginMode;
+}
+
+export interface TaskHandoffTarget {
+  taskId: string;
+  taskTitle: string;
+  handedOffAt: number;
+}
+
 export interface TaskState {
   schemaVersion: typeof SCHEMA_VERSION;
   id: string;
@@ -311,6 +328,10 @@ export interface TaskState {
   compactedFiles?: TaskCompactedFileSet | null;
   /** Project tasks created by promoting this general conversation. */
   promotedTo?: TaskPromotionRecord[];
+  /** Source task from which this task was handed off / forked. */
+  handedOffFrom?: TaskHandoffOrigin;
+  /** Downstream tasks created by handing off from this task (capped at 50). */
+  handedOffTo?: TaskHandoffTarget[];
   createdAt: number;
   updatedAt: number;
   closedAt?: number;
