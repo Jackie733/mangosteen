@@ -162,7 +162,7 @@ export function FeishuChannelSettings({
         </p>
       )}
       {data.error && data.state !== "disabled" && (
-        <p className="py-3 text-xs text-destructive-foreground" data-testid="feishu-error">{data.error}</p>
+        <p role="alert" className="py-3 text-xs text-destructive-foreground" data-testid="feishu-error">{data.error}</p>
       )}
 
       <section className="grid grid-cols-1 gap-3 py-3 sm:grid-cols-2">

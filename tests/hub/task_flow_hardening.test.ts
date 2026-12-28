@@ -262,7 +262,8 @@ describe("Cross-model handoff & prompt integrity (P0/P1)", () => {
     expect(built.sections.find((s) => s.key === "worktree_diff")?.truncated).toBe(true);
     expect(built.prompt).toContain("- Browser E2E: skipped");
     expect(built.prompt).not.toContain("- Browser E2E: failed");
-    expect(built.prompt).toContain("tiered per-file compaction");
+    expect(built.prompt).toContain(">8KB");
+    expect(built.prompt).toContain("git diff abc123 -- <path>");
   });
 });
 
@@ -793,7 +794,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       codeTreeHash: "hash-1",
     });
     const sumDiffSec = sumBuilt.sections.find((s) => s.key === "worktree_diff")!;
-    expect(sumDiffSec.finalBytes).toBeLessThanOrEqual(21_000);
+    expect(sumDiffSec.finalBytes).toBeLessThanOrEqual(8_192);
     expect(sumDiffSec.truncated).toBe(true);
 
     // Re-review with incrementalDiffText compresses cumulative worktree_diff to <= 15KB.

@@ -482,8 +482,9 @@ export function HtmlSandboxPreview({
           )}
 
           {!embedded && (
-            <SegmentedControl size="sm" className="p-0.5">
+            <SegmentedControl size="sm" role="group" aria-label="原型视图模式" className="p-0.5">
               <SegmentedControlItem
+                aria-pressed={viewMode === "preview"}
                 data-testid="html-sandbox-tab-preview"
                 data-checked={viewMode === "preview" ? "" : undefined}
                 onClick={() => {
@@ -495,6 +496,7 @@ export function HtmlSandboxPreview({
                 预览
               </SegmentedControlItem>
               <SegmentedControlItem
+                aria-pressed={viewMode === "source"}
                 data-testid="html-sandbox-tab-source"
                 data-checked={viewMode === "source" ? "" : undefined}
                 onClick={() => setViewMode("source")}
@@ -549,6 +551,7 @@ export function HtmlSandboxPreview({
 
       {runtimeError && (
         <div
+          role="alert"
           data-testid="html-sandbox-error-bar"
           className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-warning/10 px-3 py-1.5 text-xs text-warning-foreground"
         >
@@ -632,6 +635,7 @@ export function HtmlSandboxPreview({
 
       {suggestedDraft && widgetActions && (
         <div
+          role="status"
           data-testid="html-sandbox-draft-bar"
           className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-surface px-3 py-2 text-xs"
         >
@@ -680,6 +684,7 @@ export function HtmlSandboxPreview({
                   variant={viewport === "auto" ? "secondary" : "ghost"}
                   title="自适应宽度"
                   aria-label="自适应宽度"
+                  aria-pressed={viewport === "auto"}
                   onClick={() => setViewport("auto")}
                 >
                   <Monitor aria-hidden="true" className="size-3.5" />
@@ -690,6 +695,7 @@ export function HtmlSandboxPreview({
                   variant={viewport === "mobile" ? "secondary" : "ghost"}
                   title="移动端宽度 (390px)"
                   aria-label="移动端宽度"
+                  aria-pressed={viewport === "mobile"}
                   onClick={() => setViewport("mobile")}
                 >
                   <Smartphone aria-hidden="true" className="size-3.5" />

@@ -175,6 +175,7 @@ describe("harness_slash_commands (Tier-B policy)", () => {
     });
     expect(agyEntries.map((e) => `${e.kind}:${e.id}`)).toEqual([
       "command:plan",
+      "command:ask",
       "command:review",
       "command:check",
       "command:compact",
@@ -196,6 +197,7 @@ describe("harness_slash_commands (Tier-B policy)", () => {
     });
     expect(codexEntries.map((e) => `${e.kind}:${e.id}`)).toEqual([
       "command:plan",
+      "command:ask",
       "command:review",
       "command:check",
       "command:compact",

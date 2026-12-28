@@ -1,5 +1,6 @@
+import { useRef, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { resolveSafeDialogFinalFocus } from "../../lib/focusTrap.ts";
 import { cn } from "../../lib/utils.ts";
 import {
   Dialog,
@@ -55,11 +56,21 @@ export function SettingsDialogLayout<T extends string>({
 }) {
   const allItems = groups.flatMap((group) => group.items);
   const currentMeta = allItems.find((item) => item.id === activeSection) ?? allItems[0];
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const prevOpenRef = useRef(false);
+  if (open && !prevOpenRef.current) {
+    previousFocusRef.current =
+      typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  prevOpenRef.current = open;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogPopup
         data-testid={testId}
+        finalFocus={() => resolveSafeDialogFinalFocus(previousFocusRef.current)}
         className={cn("max-h-[min(600px,84vh)] min-h-[320px] sm:max-w-2xl", dialogClassName)}
       >
         <DialogHeader className="shrink-0 border-b border-border px-4 py-3">

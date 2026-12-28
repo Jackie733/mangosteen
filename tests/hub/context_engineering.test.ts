@@ -308,7 +308,8 @@ describe("Context Engineering Best Practices (Phase 2)", () => {
         { command: "bun test tests/hub/worker_pool.test.ts", exitCode: 1, failed: true, errorTail: "Expected 2, got 1" },
       ],
     });
-    expect(handoffMd).toContain("## Recent Command Outcomes");
+    expect(handoffMd).toContain("## 3. 近期进展");
+    expect(handoffMd).toContain("### 近期命令结果");
     expect(handoffMd).toContain("[OK] `bun run typecheck`");
     expect(handoffMd).toContain("[FAIL exit=1] `bun test tests/hub/worker_pool.test.ts` — Expected 2, got 1");
     // Timestamp footer moved to bottom for prefix stability.

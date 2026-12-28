@@ -87,12 +87,12 @@ export function DialogPopup({
           {children}
           {showCloseButton && (
             <DialogPrimitive.Close
-              aria-label="Close"
+              aria-label="关闭"
               className="absolute end-3 top-3 text-muted-foreground hover:text-foreground"
               render={<Button size="icon-xs" variant="ghost" />}
               {...closeProps}
             >
-              <XIcon className="size-4" />
+              <XIcon aria-hidden="true" className="size-4" />
             </DialogPrimitive.Close>
           )}
         </DialogPrimitive.Popup>
