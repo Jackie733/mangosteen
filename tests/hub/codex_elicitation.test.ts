@@ -38,6 +38,7 @@ function makeCodexHarness(binPath: string): HarnessInfo {
     id: "codex",
     label: "Codex",
     subscription: "ChatGPT Plus",
+    billingMode: "subscription",
     installed: true,
     executable: binPath,
     defaultModel: "gpt-5.4",

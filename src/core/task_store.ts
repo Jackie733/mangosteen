@@ -541,7 +541,7 @@ function upsertIndexEntryUnlocked(
 ): void {
   const current = readTaskIndex(root);
   const prev = current.tasks.find((item) => item.id === state.id);
-  const canReuseObserved = state.status !== "closed" && Boolean(state.worktree.path);
+  const canReuseObserved = state.status !== "closed" && (!state.worktree.enabled || Boolean(state.worktree.path));
   const currentCodeTreeHash =
     observed && observed.codeTreeHash !== undefined
       ? observed.codeTreeHash
@@ -554,12 +554,17 @@ function upsertIndexEntryUnlocked(
       : canReuseObserved
         ? (prev?.observedBaseBranchHead ?? null)
         : null;
+  const currentBaselineHead =
+    observed && observed.baselineHead !== undefined
+      ? observed.baselineHead
+      : canReuseObserved
+        ? (prev?.observedBaselineHead ?? undefined)
+        : undefined;
   const nextEntry = toTaskIndexEntry(
     root,
     state,
     diffStats ?? prev?.diffStats ?? { additions: 0, deletions: 0, filesChanged: 0 },
-    { currentCodeTreeHash, currentBaseBranchHead,
-      currentBaselineHead: observed?.baselineHead ?? (canReuseObserved ? prev?.observedBaselineHead : undefined) },
+    { currentCodeTreeHash, currentBaseBranchHead, currentBaselineHead },
   );
   if (prev && taskIndexEntryEquals(prev, nextEntry)) {
     return;
@@ -773,13 +778,17 @@ export async function updateTaskIndexDiffStats(
     fastEntry.diffStats.additions === diffStats.additions &&
     fastEntry.diffStats.deletions === diffStats.deletions &&
     fastEntry.diffStats.filesChanged === diffStats.filesChanged;
-  const hasWorkspaceContext = opts.currentCodeTreeHash !== undefined || opts.currentBaseBranchHead !== undefined;
+  const hasWorkspaceContext =
+    opts.currentCodeTreeHash !== undefined ||
+    opts.currentBaseBranchHead !== undefined ||
+    opts.currentBaselineHead !== undefined;
   const observedHashChanged = Boolean(
     hasWorkspaceContext &&
-      Boolean(fastEntry.observedCodeTreeHash || fastEntry.observedBaseBranchHead || fastEntry.observedBaselineHead) &&
+      fastEntry.status !== "closed" &&
       ((opts.currentCodeTreeHash !== undefined &&
         (fastEntry.observedCodeTreeHash ?? null) !== (opts.currentCodeTreeHash ?? null)) ||
-        (opts.currentBaselineHead !== undefined && fastEntry.observedBaselineHead !== opts.currentBaselineHead) ||
+        (opts.currentBaselineHead !== undefined &&
+          (fastEntry.observedBaselineHead ?? null) !== (opts.currentBaselineHead ?? null)) ||
         (opts.currentBaseBranchHead !== undefined &&
           (fastEntry.observedBaseBranchHead ?? null) !== (opts.currentBaseBranchHead ?? null))),
   );

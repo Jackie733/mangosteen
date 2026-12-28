@@ -341,6 +341,85 @@ process.stdin.on("data", (chunk: string) => {
       await conn1.disposeAsync(50);
     }
 
+    // 1b) compactThread read-only thread/resume preserves activeThread.model & inPlanCollaborationMode
+    const preserveCollabScript = path.join(dir, "mock-codex-preserve-collab.ts");
+    const collabTraceFile = path.join(dir, "collab-trace.jsonl");
+    fs.writeFileSync(
+      preserveCollabScript,
+      `import * as fs from "node:fs";
+const trace = ${JSON.stringify(collabTraceFile)};
+const send = (o: unknown) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+let turnNum = 0;
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk: string) => {
+  buf += chunk;
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { serverInfo: { name: "mock" } } });
+    } else if (msg.method === "thread/start") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "thr-collab" }, model: "gpt-6.2-sol" } });
+    } else if (msg.method === "thread/resume") {
+      fs.appendFileSync(trace, JSON.stringify({ method: "thread/resume", sandbox: msg.params?.sandbox }) + "\\n");
+      send({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params?.threadId || "thr-collab" } } });
+    } else if (msg.method === "turn/start") {
+      turnNum += 1;
+      fs.appendFileSync(trace, JSON.stringify({ method: "turn/start", collaborationMode: msg.params?.collaborationMode }) + "\\n");
+      const tid = "turn-" + turnNum;
+      send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: tid } } });
+      send({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: tid, status: "completed" } } });
+    } else if (msg.method === "thread/compact/start") {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+      send({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: "compact-1", status: "completed" } } });
+    }
+  }
+});`,
+    );
+    const cCollab = spawn(process.execPath, [preserveCollabScript], { stdio: ["pipe", "pipe", "pipe"] });
+    const connCollab = createCodexClientConnection(cCollab);
+    try {
+      const planRes = await connCollab.executeTurn({
+        cwd: dir,
+        prompt: "draft plan",
+        model: "gpt-6.2-sol",
+        permissionPolicy: "plan",
+        externalSandboxActive: false,
+        onApprovalRequest: () => false,
+      }).done;
+      expect(planRes.exitCode).toBe(0);
+
+      // Compact switches thread to read-only, then a follow-up write turn must still send collaborationMode: default!
+      const compactOk = await connCollab.compactThread("thr-collab", { cwd: dir, timeoutMs: 2000 });
+      expect(compactOk.ok).toBe(true);
+
+      const writeRes = await connCollab.executeTurn({
+        cwd: dir,
+        prompt: "implement now",
+        resumedSessionId: "thr-collab",
+        permissionPolicy: "write",
+        externalSandboxActive: false,
+        onApprovalRequest: () => true,
+      }).done;
+      expect(writeRes.exitCode).toBe(0);
+
+      const events = fs
+        .readFileSync(collabTraceFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { method: string; collaborationMode?: { mode?: string } });
+      const turns = events.filter((e) => e.method === "turn/start");
+      expect(turns[0]?.collaborationMode?.mode).toBe("plan");
+      expect(turns[1]?.collaborationMode?.mode).toBe("default");
+    } finally {
+      await connCollab.disposeAsync(50);
+    }
+
     // 2) compactThread bounds hanging RPCs (thread/resume never answers)
     const hangCompactScript = path.join(dir, "mock-codex-hang-compact.ts");
     fs.writeFileSync(

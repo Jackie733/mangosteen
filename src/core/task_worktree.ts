@@ -1599,6 +1599,27 @@ export function pruneTaskCheckpointRefs(
  * message checkpoints (`checkpoints/`) and undo backups (`rewind-backups/`) so reopening
  * a closed task retains full Rewind capability across Git GC.
  */
+export function reviewRefName(taskId: string, runId: string): string {
+  assertTaskId(taskId);
+  const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+  return `refs/mangosteen/reviews/${taskId}/${safeTag}`;
+}
+
+export function pruneTaskReviewRefs(
+  projectRoot: string,
+  taskId: string,
+  keepRefNames: ReadonlySet<string>,
+): void {
+  const base = canonicalRoot(projectRoot);
+  if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return;
+  const prefix = `refs/mangosteen/reviews/${taskId}/`;
+  for (const refName of listRefsWithPrefix(base, prefix)) {
+    if (!keepRefNames.has(refName)) {
+      deleteWorktreeSnapshotRef(base, refName);
+    }
+  }
+}
+
 export function deleteEphemeralTaskSnapshotRefs(projectRoot: string, taskId: string): void {
   const base = canonicalRoot(projectRoot);
   if (isGeneralWorkspace(base) || !isGitRepoDir(base)) return;
@@ -1704,7 +1725,7 @@ export async function captureTaskReviewSnapshot(
   const snap = await observeGitSnapshot(codeRoot, { bypassCoalesce: true });
   const baseHead = snap?.head && /^[0-9a-f]{7,64}$/i.test(snap.head) ? snap.head : null;
   if (!baseHead) return empty;
-  const commitOid = await captureWorkingTreeTreeOid(codeRoot, baseHead, { strict: true });
+  const commitOid = await captureWorkingTreeTreeOid(codeRoot, baseHead, { strict: true, stripExcludedDirs: true });
   const [after, fingerprint] = await Promise.all([
     observeGitSnapshot(codeRoot, { bypassCoalesce: true }),
     computeCommitContentTreeFingerprint(codeRoot, commitOid),
@@ -1713,8 +1734,7 @@ export async function captureTaskReviewSnapshot(
     throw new MangosteenError("conflict", "捕获期间代码有变化，请等待工作区稳定后重新审查");
   }
 
-  const safeTag = runId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
-  const refName = `refs/mangosteen/reviews/${taskId}/${safeTag}`;
+  const refName = reviewRefName(taskId, runId);
   if (!opts.deferPin) await pinWorktreeSnapshotRefAsync(codeRoot, refName, commitOid, true);
   return { commitOid, baseHead, refName };
 }

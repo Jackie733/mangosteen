@@ -176,6 +176,17 @@ async function buildTempIndexTreeOid(opts: {
   }
 }
 
+function resolveExcludedGitDirs(base: string, gitRoot: string): {
+  extraExcluded: string[];
+  excludedDirs: string[];
+} {
+  const relBase = base !== gitRoot ? path.relative(gitRoot, base).split(path.sep).join("/") : "";
+  const extraExcluded =
+    relBase && !relBase.startsWith("..") ? [`${relBase}/.mangosteen`, `${relBase}/.omp/mangosteen`] : [];
+  const excludedDirs = [".mangosteen", ".omp/mangosteen", "node_modules", ...extraExcluded];
+  return { extraExcluded, excludedDirs };
+}
+
 /**
  * Computes a deterministic Git content-tree OID for the working tree (HEAD + dirty/untracked edits,
  * excluding .mangosteen, .omp/mangosteen, and node_modules) without mutating the real index.
@@ -188,10 +199,7 @@ async function computeWorkingTreeContentTreeOid(
   headTreeOid: string,
   entries: Array<{ xy: string; path: string; origPath?: string }>,
 ): Promise<string | null> {
-  const relBase = base !== gitRoot ? path.relative(gitRoot, base).split(path.sep).join("/") : "";
-  const extraExcluded =
-    relBase && !relBase.startsWith("..") ? [`${relBase}/.mangosteen`, `${relBase}/.omp/mangosteen`] : [];
-  const excludedDirs = [".mangosteen", ".omp/mangosteen", "node_modules", ...extraExcluded];
+  const { extraExcluded, excludedDirs } = resolveExcludedGitDirs(base, gitRoot);
 
   const dirtyPaths: string[] = [];
   for (const entry of entries) {
@@ -377,10 +385,11 @@ export async function observeGitDirtyStatus(root: string): Promise<{ dirty: bool
 export async function captureWorkingTreeTreeOid(
   wtDir: string,
   headRef = "HEAD",
-  opts: { strict?: boolean } = {},
+  opts: { strict?: boolean; stripExcludedDirs?: boolean } = {},
 ): Promise<string> {
   const wt = canonicalRoot(wtDir);
   const strict = opts.strict === true;
+  const stripExcludedDirs = opts.stripExcludedDirs === true;
   const [statusRes, headOid, gitRoot] = await Promise.all([
     execGit(wt, ["status", "--porcelain=v1", "-z", "-uall", "--", ".", ...EXCLUDE_PATHSPECS]),
     revParseCommit(wt, headRef),
@@ -389,11 +398,12 @@ export async function captureWorkingTreeTreeOid(
   if (strict && statusRes.code !== 0) {
     throw new MangosteenError("execution_failed", "无法读取工作区状态，已中止快照以防数据丢失");
   }
+  const { extraExcluded, excludedDirs } = resolveExcludedGitDirs(wt, gitRoot);
   const entries = statusRes.code === 0 ? parsePorcelainZ(statusRes.stdout) : [];
   const dirtyPaths: string[] = [];
   for (const entry of entries) {
-    if (!isExcludedGitPath(entry.path)) dirtyPaths.push(entry.path);
-    if (entry.origPath && !isExcludedGitPath(entry.origPath)) dirtyPaths.push(entry.origPath);
+    if (!isExcludedGitPath(entry.path, extraExcluded)) dirtyPaths.push(entry.path);
+    if (entry.origPath && !isExcludedGitPath(entry.origPath, extraExcluded)) dirtyPaths.push(entry.origPath);
   }
   const uniquePaths = Array.from(new Set(dirtyPaths)).sort();
   if (uniquePaths.length === 0) {
@@ -401,7 +411,10 @@ export async function captureWorkingTreeTreeOid(
   }
 
   const dirtyContentKey = buildDirtyPathsContentKey(gitRoot, uniquePaths);
-  const wipCacheKey = !strict && dirtyContentKey ? `${gitRoot}\0${headOid ?? headRef}\0${dirtyContentKey}` : null;
+  const wipCacheKey =
+    !strict && dirtyContentKey
+      ? `${gitRoot}\0${headOid ?? headRef}\0${stripExcludedDirs ? excludedDirs.join("\0") : ""}\0${dirtyContentKey}`
+      : null;
   if (wipCacheKey) {
     const cachedCommit = wipCommitOidCache.get(wipCacheKey);
     if (cachedCommit) {
@@ -416,6 +429,7 @@ export async function captureWorkingTreeTreeOid(
     writeTreeCwd: wt,
     baseRef: headOid ?? headRef,
     uniqueDirtyPaths: uniquePaths,
+    ...(stripExcludedDirs ? { stripTrackedExcludedDirs: excludedDirs } : {}),
     strict,
     tmpPrefix: "mgs-git-idx-",
   });

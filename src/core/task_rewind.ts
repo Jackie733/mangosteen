@@ -7,6 +7,7 @@ import { atomicWriteJson, canonicalRoot, listDirSafe, readJsonStrict, resolveSaf
 import { isGeneralWorkspace } from "./general_workspace.ts";
 import { isAncestorCommit, resolveSnapshotParentHead } from "./git.ts";
 import { execGit, revParseCommit } from "./git/commands.ts";
+import { selectReview } from "./review_evidence.ts";
 import {
   computeTaskPlanSha256,
   mutateTask,
@@ -24,8 +25,10 @@ import {
   inspectWorktreeStateFingerprint,
   previewTaskWorktreeDiffAgainstCommit,
   pruneTaskCheckpointRefs,
+  resolveBaseBranchTipAsync,
   resolveTaskBranchMode,
   restoreTaskWorktreeToCheckpoint,
+  taskComparisonBaseAsync,
 } from "./task_worktree.ts";
 import {
   TASK_REWIND_MODES,
@@ -641,8 +644,9 @@ export async function rewindTaskToMessage(
     atomicWriteJson(backupPath, backup);
 
     // Step 3: Execute the destructive worktree restore now that the durable backup is verified on disk.
+    const cachedIndexEntry = readTaskIndex(base).tasks.find((t) => t.id === taskId);
     let nextDiffStats: TaskDiffStats =
-      readTaskIndex(base).tasks.find((t) => t.id === taskId)?.diffStats ?? {
+      cachedIndexEntry?.diffStats ?? {
         additions: 0,
         deletions: 0,
         filesChanged: 0,
@@ -667,6 +671,30 @@ export async function rewindTaskToMessage(
       }).catch(() => null);
       postCodeTreeHash = fp?.codeTreeHash ?? null;
     }
+
+    const effectiveWorktreeForBase =
+      willRestoreCode && resolvedGit.worktreeBaseHead !== undefined
+        ? { ...current.worktree, baseHead: resolvedGit.worktreeBaseHead }
+        : current.worktree;
+    const postBaseBranchHead = !isGeneralWorkspace(base)
+      ? await resolveBaseBranchTipAsync(
+          base,
+          effectiveWorktreeForBase.baseBranch,
+          effectiveWorktreeForBase.baseRef,
+        ).catch(() => cachedIndexEntry?.observedBaseBranchHead ?? null)
+      : null;
+    const postBaselineHead =
+      !isGeneralWorkspace(base) &&
+      effectiveWorktreeForBase.enabled &&
+      effectiveWorktreeForBase.path &&
+      fs.existsSync(effectiveWorktreeForBase.path)
+        ? await taskComparisonBaseAsync(canonicalRoot(effectiveWorktreeForBase.path), effectiveWorktreeForBase).catch(
+            () => effectiveWorktreeForBase.baseHead ?? postBaseBranchHead,
+          )
+        : (effectiveWorktreeForBase.baseHead ?? postBaseBranchHead ?? cachedIndexEntry?.observedBaselineHead ?? null);
+    const effectivePostCodeTreeHash = postCodeTreeHash ?? cachedIndexEntry?.observedCodeTreeHash ?? null;
+    const effectivePostBaseBranchHead = postBaseBranchHead ?? cachedIndexEntry?.observedBaseBranchHead ?? null;
+    const effectivePostBaselineHead = postBaselineHead ?? effectivePostBaseBranchHead ?? undefined;
 
     // Step 4: Atomically mutate task.json (and plan.md when restored).
     let removedMessages = 0;
@@ -693,15 +721,34 @@ export async function rewindTaskToMessage(
                 ? `已将方案文档（plan.md）恢复到「${snippet}」之前的状态。`
                 : `已将 Worktree 代码恢复到发送「${snippet}」前的检查点。`,
           };
+          const nextMessages = [...latest.messages, sysMsg];
+          const hasEvidence =
+            Boolean(latest.latestReview?.evidence) || nextMessages.some((m) => Boolean(m.reviewReport?.evidence));
+          const codeOnlyReview = hasEvidence
+            ? selectReview(
+                { ...latest, worktree: nextWorktree, messages: nextMessages, latestReview: null },
+                effectivePostCodeTreeHash,
+                effectivePostBaseBranchHead,
+                effectivePostBaselineHead,
+              )
+            : latest.latestReview;
           return {
             state: {
               ...latest,
               worktree: nextWorktree,
-              messages: [...latest.messages, sysMsg],
+              messages: nextMessages,
+              latestReview: codeOnlyReview,
               attentionReason: null,
             },
             ...(nextPlanMarkdown !== undefined ? { planMarkdown: nextPlanMarkdown } : {}),
             diffStats: nextDiffStats,
+            ...(willRestoreCode
+              ? {
+                  observedCodeTreeHash: effectivePostCodeTreeHash,
+                  observedBaseBranchHead: effectivePostBaseBranchHead,
+                  observedBaselineHead: effectivePostBaselineHead ?? null,
+                }
+              : {}),
           };
         }
 
@@ -737,9 +784,26 @@ export async function rewindTaskToMessage(
           nextChecks = prevCheckMsg?.checksSnapshot ?? null;
         }
 
+        const hasEvidenceReports =
+          Boolean(latest.latestReview?.evidence) ||
+          keptMessages.some((m) => !m.delegation && Boolean(m.reviewReport?.evidence));
         let nextReview = latest.latestReview;
-        if (nextReview && nextReview.reviewedAt >= targetMsg.at) {
-          const prevReviewMsg = [...keptMessages].reverse().find((m) => !m.delegation && m.reviewReport);
+        if (hasEvidenceReports) {
+          nextReview = selectReview(
+            {
+              ...latest,
+              worktree: nextWorktree,
+              messages: keptMessages,
+              latestReview: null,
+            },
+            effectivePostCodeTreeHash,
+            effectivePostBaseBranchHead,
+            effectivePostBaselineHead,
+          );
+        } else if (nextReview && nextReview.reviewedAt >= targetMsg.at) {
+          const prevReviewMsg = [...keptMessages]
+            .reverse()
+            .find((m) => !m.delegation && m.reviewReport && m.reviewReport.evidence?.coverage !== "partial");
           nextReview = prevReviewMsg?.reviewReport ?? null;
         }
 
@@ -766,6 +830,13 @@ export async function rewindTaskToMessage(
           },
           ...(nextPlanMarkdown !== undefined ? { planMarkdown: nextPlanMarkdown } : {}),
           diffStats: nextDiffStats,
+          ...(effectivePostCodeTreeHash !== null || effectivePostBaseBranchHead !== null
+            ? {
+                observedCodeTreeHash: effectivePostCodeTreeHash,
+                observedBaseBranchHead: effectivePostBaseBranchHead,
+                observedBaselineHead: effectivePostBaselineHead ?? null,
+              }
+            : {}),
         };
       });
     } catch (err) {

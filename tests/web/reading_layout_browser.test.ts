@@ -4,7 +4,7 @@ import type { Page } from "puppeteer-core";
 import { appendTaskMessage, createTask, createTaskWorktree, initProject, saveTaskPlan } from "../../src/core/engine.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
-import { createBrowserTestHarness } from "./browser_helpers.ts";
+import { createBrowserTestHarness, openPlanFromRightPanel } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 const capture = process.env.MANGOSTEEN_CAPTURE_UI === "1";
@@ -113,7 +113,7 @@ runTest("keeps reading groups and technical content intact across workspace layo
 
     await page.setViewport({ width: 1540, height: 1000 });
     await theme("dark");
-    await page.click('[data-testid="header-plan-pill"]');
+    await openPlanFromRightPanel(page);
     await page.waitForSelector(plan, { visible: true });
     await checkLayout(page, "plan-dark", [feed, plan]);
 

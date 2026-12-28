@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { RunBillingMode } from "../../core/types.ts";
 import type { ReasoningEffort } from "../types.ts";
 import {
   isReasoningEffort,
@@ -126,13 +127,186 @@ export function parseAgyCliOutput(stdout: string): RawModelSpec[] {
   return out;
 }
 
-/** Returns a lightweight fingerprint of local CLI model caches to detect external updates. */
-export function getLocalCatalogFingerprint(homeDir = os.homedir()): string {
-  const watchFiles = [
-    path.join(homeDir, ".codex/models_cache.json"),
-    path.join(homeDir, ".codex/config.toml"),
+function resolveCodexHomeDir(homeDir: string, env: Record<string, string | undefined> = process.env): string {
+  const custom = env.CODEX_HOME?.trim();
+  return custom || path.join(homeDir, ".codex");
+}
+
+function readJsonObjectSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Positively verifies whether Codex CLI is running in ChatGPT subscription mode.
+ * Any API key env var, non-ChatGPT auth_mode/provider, or missing/unreadable auth.json
+ * fails closed to `"api"`.
+ */
+export function detectCodexBillingMode(
+  homeDir: string,
+  env: Record<string, string | undefined> = process.env,
+): RunBillingMode {
+  if (env.OPENAI_API_KEY?.trim() || env.CODEX_API_KEY?.trim()) {
+    return "api";
+  }
+  const codexHome = resolveCodexHomeDir(homeDir, env);
+  try {
+    const cfgPath = path.join(codexHome, "config.toml");
+    if (fs.existsSync(cfgPath)) {
+      const toml = fs.readFileSync(cfgPath, "utf8");
+      const prefAuth = /^\s*preferred_auth_method\s*=\s*"([^"]+)"/m.exec(toml)?.[1]?.trim().toLowerCase();
+      if (prefAuth && prefAuth !== "chatgpt" && prefAuth !== "chatgpt_auth_tokens") {
+        return "api";
+      }
+      const provider = /^\s*model_provider\s*=\s*"([^"]+)"/m.exec(toml)?.[1]?.trim().toLowerCase();
+      if (provider && provider !== "openai" && provider !== "chatgpt") {
+        return "api";
+      }
+    }
+  } catch {
+    // Unreadable config falls through to auth.json check (still fails closed if auth.json is absent).
+  }
+
+  const auth = readJsonObjectSafe(path.join(codexHome, "auth.json"));
+  if (!auth) return "api";
+
+  const hasStoredApiKey = typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.trim().length > 0;
+  if (typeof auth.auth_mode === "string") {
+    const mode = auth.auth_mode.trim().toLowerCase();
+    if ((mode === "chatgpt" || mode === "chatgpt_auth_tokens") && !hasStoredApiKey) {
+      return "subscription";
+    }
+    return "api";
+  }
+
+  // Legacy Codex auth.json without explicit auth_mode: require OAuth tokens and no stored API key.
+  const tokens =
+    auth.tokens && typeof auth.tokens === "object" && !Array.isArray(auth.tokens)
+      ? (auth.tokens as Record<string, unknown>)
+      : null;
+  if (
+    !hasStoredApiKey &&
+    tokens &&
+    ((typeof tokens.access_token === "string" && tokens.access_token.trim().length > 0) ||
+      (typeof tokens.id_token === "string" && tokens.id_token.trim().length > 0) ||
+      (typeof tokens.refresh_token === "string" && tokens.refresh_token.trim().length > 0))
+  ) {
+    return "subscription";
+  }
+  return "api";
+}
+
+const AGY_API_AUTH_TYPES = new Set(["gemini-api-key", "api-key", "apikey", "api", "vertex-ai", "vertex"]);
+const AGY_SUBSCRIPTION_AUTH_TYPES = new Set([
+  "oauth-personal",
+  "login-with-google",
+  "google-account",
+  "antigravity",
+  "subscription",
+  "oauth",
+]);
+
+function extractNestedAuthType(obj: Record<string, unknown>): string | null {
+  const direct = [obj.selectedAuthType, obj.authMode, obj.auth_mode, obj.type].find(
+    (v): v is string => typeof v === "string" && v.trim().length > 0,
+  );
+  if (direct) return direct.trim().toLowerCase();
+  const sec = obj.security && typeof obj.security === "object" ? (obj.security as Record<string, unknown>) : null;
+  const auth = sec?.auth && typeof sec.auth === "object" ? (sec.auth as Record<string, unknown>) : null;
+  if (typeof auth?.selectedType === "string" && auth.selectedType.trim()) {
+    return auth.selectedType.trim().toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Positively verifies whether AGY CLI is using subscription/OAuth account billing.
+ * Any Gemini/Google API key or Vertex AI env/setting, or unverified auth state,
+ * fails closed to `"api"`.
+ */
+export function detectAgyBillingMode(
+  homeDir: string,
+  env: Record<string, string | undefined> = process.env,
+): RunBillingMode {
+  if (
+    env.GEMINI_API_KEY?.trim() ||
+    env.GOOGLE_API_KEY?.trim() ||
+    env.ANTIGRAVITY_API_KEY?.trim() ||
+    /^(1|true|yes)$/i.test(env.GOOGLE_GENAI_USE_VERTEXAI?.trim() ?? "")
+  ) {
+    return "api";
+  }
+
+  const settingsPaths = [
+    path.join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+    path.join(homeDir, ".gemini", "settings.json"),
   ];
-  return watchFiles
+  let verifiedSubscriptionBySetting = false;
+  for (const settingsPath of settingsPaths) {
+    const parsed = readJsonObjectSafe(settingsPath);
+    if (!parsed) continue;
+    const authType = extractNestedAuthType(parsed);
+    if (!authType) continue;
+    if (AGY_API_AUTH_TYPES.has(authType)) return "api";
+    if (AGY_SUBSCRIPTION_AUTH_TYPES.has(authType)) {
+      verifiedSubscriptionBySetting = true;
+    }
+  }
+
+  const authPaths = [
+    path.join(homeDir, ".gemini", "antigravity-cli", "auth.json"),
+    path.join(homeDir, ".gemini", "oauth_creds.json"),
+  ];
+  for (const authPath of authPaths) {
+    const parsed = readJsonObjectSafe(authPath);
+    if (!parsed) continue;
+    const hasApiKey =
+      (typeof parsed.apiKey === "string" && parsed.apiKey.trim().length > 0) ||
+      (typeof parsed.api_key === "string" && parsed.api_key.trim().length > 0) ||
+      (typeof parsed.GEMINI_API_KEY === "string" && parsed.GEMINI_API_KEY.trim().length > 0);
+    if (hasApiKey) return "api";
+    const authType = extractNestedAuthType(parsed);
+    if (authType && AGY_API_AUTH_TYPES.has(authType)) return "api";
+    if (authType && AGY_SUBSCRIPTION_AUTH_TYPES.has(authType)) return "subscription";
+    const hasOAuthToken =
+      (typeof parsed.refresh_token === "string" && parsed.refresh_token.trim().length > 0) ||
+      (typeof parsed.access_token === "string" && parsed.access_token.trim().length > 0);
+    if (hasOAuthToken) return "subscription";
+  }
+
+  return verifiedSubscriptionBySetting ? "subscription" : "api";
+}
+
+/** Returns a lightweight fingerprint of local CLI model & auth caches to detect external updates. */
+export function getLocalCatalogFingerprint(
+  homeDir = os.homedir(),
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const codexHome = resolveCodexHomeDir(homeDir, env);
+  const watchFiles = [
+    path.join(codexHome, "models_cache.json"),
+    path.join(codexHome, "config.toml"),
+    path.join(codexHome, "auth.json"),
+    path.join(homeDir, ".gemini", "settings.json"),
+    path.join(homeDir, ".gemini", "oauth_creds.json"),
+    path.join(homeDir, ".gemini", "antigravity-cli", "settings.json"),
+    path.join(homeDir, ".gemini", "antigravity-cli", "auth.json"),
+  ];
+  const envFlags = [
+    Boolean(env.OPENAI_API_KEY?.trim()),
+    Boolean(env.CODEX_API_KEY?.trim()),
+    Boolean(env.GEMINI_API_KEY?.trim()),
+    Boolean(env.GOOGLE_API_KEY?.trim()),
+    Boolean(env.ANTIGRAVITY_API_KEY?.trim()),
+    /^(1|true|yes)$/i.test(env.GOOGLE_GENAI_USE_VERTEXAI?.trim() ?? ""),
+    codexHome,
+  ].join(",");
+  return `${envFlags}|${watchFiles
     .map((p) => {
       try {
         const st = fs.statSync(p);
@@ -141,5 +315,5 @@ export function getLocalCatalogFingerprint(homeDir = os.homedir()): string {
         return "0";
       }
     })
-    .join("|");
+    .join("|")}`;
 }

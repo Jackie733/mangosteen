@@ -64,6 +64,17 @@ export function createBrowserTestHarness(): BrowserTestHarness {
   };
 }
 
+export async function openPlanFromRightPanel(page: Page) {
+  await page.locator('[data-testid="toggle-right-panel-btn"]').click();
+  // Tabs have dimensions even while the drawer is clipped and moving.
+  await page.waitForFunction(() => {
+    const panel = document.getElementById("mgs-right-panel");
+    return panel?.dataset.open === "true" && panel.getAnimations().length === 0;
+  }, { timeout: 5000 });
+  await page.locator('[data-testid="right-tab-plan"]').setTimeout(10_000).click();
+  await page.waitForSelector('[data-testid="plan-document-preview"]', { visible: true, timeout: 5000 });
+}
+
 export async function samplePanelMotion(page: Page, id: string, activate: () => Promise<unknown>) {
   const pending = await page.evaluateHandle((panelId) => {
     const panel = document.getElementById(panelId)!;

@@ -125,17 +125,18 @@ export function ReviewCard({
   const verificationNote = report.verificationNote?.trim() ?? "";
 
   const partial = report.evidence?.coverage === "partial";
-  const toneClass = partial ? "before:bg-warning" :
+  const showVerdictBadge = !(partial && report.verdict === "pass");
+  const toneClass =
     report.verdict === "block"
       ? "before:bg-destructive"
-      : report.verdict === "concern"
+      : report.verdict === "concern" || partial
         ? "before:bg-warning"
         : "before:bg-success";
 
-  const iconClass = partial ? "text-warning-foreground" :
+  const iconClass =
     report.verdict === "block"
       ? "text-destructive-foreground"
-      : report.verdict === "concern"
+      : report.verdict === "concern" || partial
         ? "text-warning-foreground"
         : "text-success-foreground";
 
@@ -176,18 +177,30 @@ export function ReviewCard({
               {severitySummary}
             </span>
           )}
-          <Badge
-            size="sm"
-            variant={
-              partial ? "warning" : report.verdict === "block"
-                ? "error"
-                : report.verdict === "concern"
-                  ? "warning"
-                  : "success"
-            }
-          >
-            {partial ? "部分覆盖" : reviewVerdictLabel(report.verdict)}
-          </Badge>
+          {partial && (
+            <Badge
+              size="sm"
+              variant="warning"
+              data-testid={`review-partial-badge-${msg.id}`}
+            >
+              部分覆盖
+            </Badge>
+          )}
+          {showVerdictBadge && (
+            <Badge
+              size="sm"
+              variant={
+                report.verdict === "block"
+                  ? "error"
+                  : report.verdict === "concern"
+                    ? "warning"
+                    : "success"
+              }
+              data-testid={`review-verdict-badge-${msg.id}`}
+            >
+              {reviewVerdictLabel(report.verdict)}
+            </Badge>
+          )}
           <CopyReviewReportButton report={report} messageId={msg.id} />
         </div>
       </div>

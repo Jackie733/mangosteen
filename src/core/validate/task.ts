@@ -27,6 +27,7 @@ import {
   TASK_STATUSES,
   TASK_TIERS,
   TASK_TITLE_SOURCES,
+  TASK_WORKTREE_SETUP_STATUSES,
   type QueuedTurn,
   type SlashCommandKind,
   type TaskChecksSnapshot,
@@ -480,6 +481,12 @@ export function validateTaskState(raw: unknown): TaskState {
     !isSafeText(raw.worktree.baseRef, MAX_GIT_REF_BYTES)
   ) {
     throw new MangosteenError("corrupt_record", "task.json worktree.baseRef 字段损坏");
+  }
+  if (
+    raw.worktree.setupStatus !== undefined &&
+    !(TASK_WORKTREE_SETUP_STATUSES as readonly string[]).includes(String(raw.worktree.setupStatus))
+  ) {
+    throw new MangosteenError("corrupt_record", "task.json worktree.setupStatus 字段损坏");
   }
   raw.messages.forEach(validateTaskMessage);
   const queuedTurns = raw.queuedTurns.map(validateQueuedTurn);

@@ -38,6 +38,7 @@ export {
 } from "./task_store.ts";
 
 export {
+  HUB_INTERRUPTED_ATTENTION_REASON,
   autoDetectProjectChecks,
   getProjectStatus,
   initProject,
@@ -114,6 +115,8 @@ export {
   restoreTaskWorktreeToCheckpoint,
   deleteWorktreeSnapshotRef,
   pruneTaskCheckpointRefs,
+  reviewRefName,
+  pruneTaskReviewRefs,
   deleteEphemeralTaskSnapshotRefs,
   cleanupTaskWorktree,
   recycleIdleCleanWorktrees,

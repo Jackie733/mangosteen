@@ -281,7 +281,33 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        {
+          id: "codex",
+          label: "Codex",
+          subscription: "test",
+          billingMode: "subscription",
+          installed: true,
+          executable: "codex",
+          defaultModel: conversationModel.model,
+          detectedAt: Date.now(),
+          models: [{ id: conversationModel.model, label: conversationModel.model, tier: "sota", source: "detected" }],
+        },
+        {
+          id: "agy",
+          label: "AGY",
+          subscription: "test",
+          billingMode: "subscription",
+          installed: true,
+          executable: "agy",
+          defaultModel: reviewer.model,
+          detectedAt: Date.now(),
+          models: [{ id: reviewer.model, label: reviewer.model, tier: "sota", source: "detected" }],
+        },
+      ],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
     const task = await createTask(repoRoot, { title: "Update x", tier: "sota" });
     await createTaskWorktree(repoRoot, task.id);
 

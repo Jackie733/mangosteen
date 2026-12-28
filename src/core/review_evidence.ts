@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import type { ReviewReport, TaskState } from "./types.ts";
 
-export function reviewKeys(task: TaskState) {
+export function reviewKeys(task: TaskState, focus = "") {
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const requests = task.messages.filter(m => m.role === "user" && (!m.slashCommand || m.slashCommand === "plan"));
-  const focus = [...task.messages].reverse().find(m => m.role === "user" && m.slashCommand === "review");
   return {
     requirements: digest(requests.map(m => [m.id, m.text, m.attachments, m.mentions])),
-    scope: digest(["project-v1", task.worktree.baseHead, task.worktree.baseRef, task.worktree.baseBranch, focus?.text.trim() ?? ""]),
+    scope: digest(["project-v1", task.worktree.baseHead, task.worktree.baseRef, task.worktree.baseBranch, focus.trim()]),
   };
 }
 

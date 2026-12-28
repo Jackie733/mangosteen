@@ -16,6 +16,9 @@ export type TaskInteractionMode = (typeof TASK_INTERACTION_MODES)[number];
 export const TASK_BRANCH_MODES = ["spawn", "attach", "main_dir"] as const;
 export type TaskBranchMode = (typeof TASK_BRANCH_MODES)[number];
 
+export const TASK_WORKTREE_SETUP_STATUSES = ["pending", "ok", "failed", "skipped"] as const;
+export type TaskWorktreeSetupStatus = (typeof TASK_WORKTREE_SETUP_STATUSES)[number];
+
 export const BRANCH_REF_SOURCES = ["local", "remote"] as const;
 export type BranchRefSource = (typeof BRANCH_REF_SOURCES)[number];
 

@@ -71,6 +71,7 @@ function makeHarness(id: HarnessInfo["id"], model: string): HarnessInfo {
     id,
     label: id,
     subscription: "none",
+    billingMode: id === "codex" || id === "agy" ? "subscription" : "api",
     installed: true,
     executable: id,
     defaultModel: model,

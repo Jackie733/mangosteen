@@ -64,6 +64,7 @@ function makeHarness(id: "codex" | "acp" = "codex", model = "gpt"): HarnessInfo 
     id,
     label: id === "codex" ? "Codex" : "Custom ACP",
     subscription: "test",
+    billingMode: id === "codex" ? "subscription" : "api",
     installed: true,
     executable: process.execPath,
     defaultModel: model,
@@ -984,8 +985,32 @@ describe("M4 pinned review evidence", () => {
     expect(drifted.reviewBaseDrifted).toBeTrue();
     expect(getTask(repo, id, { ...observed, currentBaseBranchHead: null }).reviewStale).toBe(true);
     expect(getTask(repo, id, { ...observed, currentBaseBranchHead: "f".repeat(40) }).state.latestReview).toBeNull();
+    // A focused /review request (pending, failed, partial, or even passing with narrowed scope)
+    // must NEVER erase an active full-project block verdict on the same code version.
     await appendTaskMessage(repo, id, { role: "user", slashCommand: "review", text: "/review API only" });
-    expect(getTask(repo, id, observed).state.latestReview).toBeNull();
+    expect(getTask(repo, id, observed).state.latestReview?.id).toBe("review-3");
+    expect(listTasks(repo)[0]?.reviewVerdict).toBe("block");
+    const focusedKeys = reviewKeys(readTaskState(repo, id), "API only");
+    await appendTaskMessage(repo, id, {
+      role: "reviewer",
+      text: "focused pass",
+      reviewReport: {
+        id: "review-5",
+        reviewerHarness: "codex",
+        reviewerModel: "gpt",
+        verdict: "pass",
+        summary: "focused-api-ok",
+        markdown: "report",
+        reviewedAt: Date.now(),
+        reviewedCodeTreeHash: b.codeTreeHash!,
+        reviewedBaseBranchHead: b.currentBaseBranchHead,
+        evidence: { ...focusedKeys, dispatchSeq: 5, baselineHead: b.baseHead!, coverage: "full" },
+      },
+      reviewObservation: b,
+    });
+    expect(getTask(repo, id, observed).state.latestReview?.id).toBe("review-3");
+    expect(listTasks(repo)[0]?.reviewVerdict).toBe("block");
+    expect((await hub.summarizeDelivery(repo, id, {})).prBody).toContain("result-3");
     await appendTaskMessage(repo, id, { role: "user", slashCommand: "review", text: "/review" });
     await appendTaskMessage(repo, id, { role: "user", text: "New acceptance criteria" });
     expect(listTasks(repo)[0]?.reviewVerdict).toBeNull();
