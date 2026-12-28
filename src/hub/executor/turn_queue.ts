@@ -271,10 +271,6 @@ export class TurnDispatcher {
     }
     const activeHandle = this.deps.supervisor.getActiveHandle(base, taskId);
     const isTaskRunning = this.deps.supervisor.isLeadBusy(base, taskId);
-    if (input.delegation && (isTaskRunning || command || isGeneral || !state.worktree.enabled || effectiveMode !== "auto" ||
-        (input.dispatch && input.dispatch !== "send") || input.text.trimStart().startsWith("/"))) {
-      throw new MangosteenError("forbidden", "只读委派仅限启用独立 Worktree 的本地项目中立即发送的普通开发回合");
-    }
 
     // 1. Handle running task: Steer vs Queue.
     if (isTaskRunning) {
@@ -412,10 +408,6 @@ export class TurnDispatcher {
         if (command !== "plan" && input.mode === "auto" && state.mode === "plan") {
           await updateTaskMeta(base, taskId, { mode: "auto" });
         }
-        // A first or recycled turn needs its actual lead worktree before the checkpoint.
-        if (input.delegation) {
-          await ensureTaskWorktreeMounted(base, taskId, { activeTaskIds: this.deps.supervisor.getActiveTaskIdsForRoot(base) });
-        }
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         const priorLastRunId = readTaskState(base, taskId).runs.at(-1)?.id;
@@ -450,7 +442,6 @@ export class TurnDispatcher {
             skillName: input.skillName,
             runnerOverride: input.runnerOverride,
             userMessageId: userMsg.id,
-            delegation: input.delegation,
           });
         } catch (err) {
           // Roll back orphaned user message and pinned checkpoint ref when startRun fails pre-launch.

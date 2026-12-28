@@ -1147,7 +1147,6 @@ describe("Task Checkpoints & Rewind Engine", () => {
       })
     ).message;
     const { mutateTask } = await import("../../src/core/task_store.ts");
-    const { settleDelegation } = await import("../../src/core/task_delegation.ts");
     const treeHash = cp1.codeTreeHash ?? "a".repeat(64);
     const commitHash = cp1.gitCommit ?? "0".repeat(40);
     await mutateTask(repoRoot, created.id, undefined, (cur, now) => ({
@@ -1186,8 +1185,17 @@ describe("Task Checkpoints & Rewind Engine", () => {
       rewindTaskToMessage(repoRoot, created.id, { messageId: u1.id, mode: "conversation_only" }),
     ).rejects.toThrow("只读委派");
 
-    // Settle delegation -> rewind succeeds cleanly!
-    await settleDelegation(repoRoot, created.id, "run-del-active", { status: "cancelled", summary: "cancelled" });
+    // Mark legacy delegation settled -> rewind succeeds cleanly!
+    await mutateTask(repoRoot, created.id, undefined, (cur) => ({
+      state: {
+        ...cur,
+        messages: cur.messages.map((m) =>
+          m.runId === "run-del-active" && m.delegation
+            ? { ...m, delegation: { ...m.delegation, status: "cancelled" } }
+            : m,
+        ),
+      },
+    }));
     const res = await rewindTaskToMessage(repoRoot, created.id, { messageId: u1.id, mode: "conversation_only" });
     expect(res.removedMessages).toBe(2);
   });

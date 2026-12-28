@@ -80,7 +80,7 @@ export function TaskRecoveryBanner({
   const isRateOrQuota = category === "rate_limit" || category === "quota_exhausted";
   const isInterrupted = category === "hub_interrupted";
   const isReview = failedRun?.action === "review";
-  const unavailableReview = isReview && (!failedRun.reviewInput?.snapshot || failedRun.rewound);
+  const unavailableReview = isReview && (!failedRun.reviewInput || failedRun.rewound);
   const isContextOverflow = !isReview && category === "context_overflow";
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
   const diffScopeStats = resolveDiffScopeStats({ stats: detail.diffStats });

@@ -779,7 +779,7 @@ export function createHubChannelBackend(options: {
         await executor.cancelTaskRun(ws.root, taskId, undefined, {
           skipPostRunWorktree: opts.discardWorktree === true,
           waitForSettleMs: 5_000,
-          includeDelegations: true,
+          includeAuxiliary: true,
         });
         return doClose();
       }

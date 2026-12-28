@@ -996,10 +996,12 @@ process.stdin.on("data", (chunk: string) => {
     expect(ctx2?.workerMode).toBe("warm_reuse");
     expect(typeof ctx2?.protocolSetupMs).toBe("number");
 
-    // Each pinned review owns its files and process. The lead remains warm.
+    // Each opt-in pinned review owns its files and process. The lead remains warm.
     fs.writeFileSync(path.join(wtPath, "index.ts"), "export const v = 2;\n", "utf8");
     const previous = process.env.MGS_TEST_PRIVATE_MARKER;
+    const prevPinned = process.env.MANGOSTEEN_REVIEW_PINNED_COPY;
     process.env.MGS_TEST_PRIVATE_MARKER = "never-forward";
+    process.env.MANGOSTEEN_REVIEW_PINNED_COPY = "1";
     fs.writeFileSync(path.join(wtPath, ".env.local"), "private");
     try {
       await executor.dispatchTaskTurn(repo, task.id, {
@@ -1017,6 +1019,8 @@ process.stdin.on("data", (chunk: string) => {
     } finally {
       if (previous === undefined) delete process.env.MGS_TEST_PRIVATE_MARKER;
       else process.env.MGS_TEST_PRIVATE_MARKER = previous;
+      if (prevPinned === undefined) delete process.env.MANGOSTEEN_REVIEW_PINNED_COPY;
+      else process.env.MANGOSTEEN_REVIEW_PINNED_COPY = prevPinned;
     }
 
     const summary = await executor.summarizeDelivery(repo, task.id, {

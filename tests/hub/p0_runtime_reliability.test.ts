@@ -653,7 +653,10 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
     expect(suggestion.prBody).not.toContain("- E2E：通过");
   });
 
-  test("review binds to immutable pre-review snapshot so mid-review edits mark review stale", async () => {
+  test("opt-in pinned review binds to immutable pre-review snapshot so mid-review edits mark review stale", async () => {
+    const prevPinned = process.env.MANGOSTEEN_REVIEW_PINNED_COPY;
+    process.env.MANGOSTEEN_REVIEW_PINNED_COPY = "1";
+    try {
     const repo = makeTempGitRepo("mgs-p04-review-");
     await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
     const task = await createTask(repo, { title: "Mid-review edit staleness" });
@@ -740,6 +743,10 @@ describe("P0-4: Check skipped transparency and immutable pre-review code snapsho
     expect(kept).not.toContain("outside");
     expect(detail.state.latestReview).toBeNull();
     expect(detail.reviewStale).toBe(true);
+    } finally {
+      if (prevPinned === undefined) delete process.env.MANGOSTEEN_REVIEW_PINNED_COPY;
+      else process.env.MANGOSTEEN_REVIEW_PINNED_COPY = prevPinned;
+    }
   });
 });
 

@@ -1175,7 +1175,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
             pipelinePhase={liveRun ? null : pipelinePhase}
             backgroundBusy={backgroundBusy}
             taskClosed={detail?.state.status === "closed"}
-            delegationVersions={detail?.delegationVersions}
             onAskFixFindings={handleAskFixFindings}
             onAskFixChecks={handleAskFixChecks}
             onAdoptConsultation={handleAdoptConsultation}

@@ -79,9 +79,6 @@ export interface NativeSlashPromptPayload {
 }
 
 export interface DriverAttachOptions {
-  /** Exposed only on a locally authorized lead. Never infer a request from output. */
-  delegationKind?: "review" | "research";
-  requestDelegation?: (request: unknown) => Promise<{ runId: string }>;
   harness: HarnessId;
   cwd: string;
   prompt: string;

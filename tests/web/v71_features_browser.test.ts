@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect } from "bun:test";
@@ -332,55 +333,67 @@ describe("Failed review recovery", () => {
   }
 });
 
-runTest("M5 scoped review displays status badge, stop button, version drift, decision, expandable evidence, and 390px long-model wrap", async () => {
+runTest("Historical persisted msg.delegation renders as minimal read-only archive card without overflow on 390px viewport", async () => {
   const root = makeTempGitRepo();
   await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
-  const { id } = await createTask(root, { title: "Scoped report" });
-  const wt = await createTaskWorktree(root, id);
+  const { id } = await createTask(root, { title: "Legacy delegation archive" });
+  await createTaskWorktree(root, id);
   const longModel = "reader-very-long-model-name-without-spaces-0123456789abcdef";
-  let callIndex = 0;
-  let releaseFirstChild!: () => void;
-  const driver: HarnessRunDriver = {
-    id: "mock", canHandle: () => true,
-    resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
-    capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
-    attach: (_, options) => ({
-      driverId: "mock", capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
-      done: (async () => {
-        await options.requestDelegation!({ kind: "review" });
-        writeFileSync(join(wt.path!, "hello.ts"), callIndex === 0 ? "B" : "C");
-        options.onReplyText("完成开发");
-        return { exitCode: 0 };
-      })(),
-      cancel() {}, flush() {}, readReplyTail: () => "",
-    }),
-  };
+  const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  const fakeHash = "a".repeat(64);
+  const { mutateTask } = await import("../../src/core/task_store.ts");
+  await mutateTask(root, id, undefined, (cur, now) => ({
+    state: {
+      ...cur,
+      messages: [
+        ...cur.messages,
+        { id: "msg-u-1", role: "user", at: now, text: "开发" },
+        {
+          id: "msg-del-legacy",
+          runId: "run-del-legacy",
+          role: "reviewer",
+          at: now + 1,
+          text: "存在边界问题",
+          harness: "codex",
+          model: longModel,
+          reviewReport: {
+            id: "run-del-legacy",
+            reviewerHarness: "codex",
+            reviewerModel: longModel,
+            verdict: "block",
+            summary: "存在边界问题",
+            markdown: "line 1",
+            reviewedAt: now + 1,
+            reviewedCommit: head,
+            reviewedCodeTreeHash: fakeHash,
+            reviewedBaseBranchHead: head,
+            evidence: { dispatchSeq: 1, baselineHead: head, scope: fakeHash, requirements: fakeHash, coverage: "partial" },
+          },
+          delegation: {
+            kind: "review",
+            status: "succeeded",
+            delegatedByRunId: "run-lead-1",
+            sourceMessageId: "msg-u-1",
+            dispatchSeq: 1,
+            commit: head,
+            tree: fakeHash,
+            baseline: head,
+            tip: head,
+            files: ["hello.ts"],
+            objective: "审查",
+            decision: "确认边界",
+            evidence: "line 1",
+          },
+        },
+      ],
+    },
+  }));
+
   const executor = new HubExecutor({
     initialHarnesses: [makeHarness("agy", "AGY", "lead"), makeHarness("codex", "Codex", longModel)],
-    driverRegistry: new RunDriverRegistry([driver]),
-    delegationBackend: {
-      verifiedTargets: [{ harness: "codex", model: longModel }],
-      runTextOnly: (_req, signal) => {
-        const idx = callIndex++;
-        if (idx === 0) {
-          return Promise.resolve({ verdict: "block", summary: "存在边界问题", decision: "确认边界", evidence: "line 1" });
-        }
-        return new Promise((resolve) => {
-          releaseFirstChild = () => resolve({ verdict: "pass", summary: "done" });
-          signal.addEventListener("abort", () => resolve({ summary: "aborted" }));
-        });
-      },
-    },
   });
   const server = await startMangosteenServer({ root, port: 0, writeDiscovery: false, hubMode: false, executor });
   handles.push(server);
-  const res = await fetch(`${server.url}/api/tasks/${id}/turns`, {
-    method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text: "开发", runnerOverride: { harness: "agy", model: "lead" },
-      delegation: { kind: "review", objective: "审查", files: ["hello.ts"] } }),
-  });
-  expect(res.status).toBe(200);
-  expect(await executor.waitForTaskSettled(root, id, 8000)).toBeTrue();
   const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
   const browser = await puppeteer.launch({ executablePath: browserEnv!.chromePath, headless: browserEnv!.headless,
     args: ["--no-sandbox", "--disable-setuid-sandbox"] });
@@ -391,30 +404,15 @@ runTest("M5 scoped review displays status badge, stop button, version drift, dec
     const card = '[data-testid="delegation-result"]';
     await page.waitForSelector(card, { timeout: 5000 });
     const visible = () => page.$eval(card, e => (e as HTMLElement).innerText);
-    for (const label of ["已完成", "版本已过期", "部分覆盖", "有阻塞项", "确认边界"]) expect(await visible()).toContain(label);
+    for (const label of ["已完成", "历史委派审查 · 部分覆盖", "有阻塞项", "确认边界"]) expect(await visible()).toContain(label);
     expect(await visible()).not.toContain("line 1");
     await page.click(card + " summary");
     expect(await visible()).toContain("line 1");
     expect(await visible()).toContain("hello.ts");
+    // No interactive stop button on read-only legacy archive card.
+    expect(await page.$('[data-testid^="delegation-stop-"]')).toBeNull();
     // 390px viewport must not overflow even with a long unbreakable model string.
     expect(await page.$eval(card, e => e.scrollWidth <= e.clientWidth)).toBeTrue();
-
-    // Start a second delegation that stays running -> verify "进行中" badge and child Stop button!
-    const res2 = await fetch(`${server.url}/api/tasks/${id}/turns`, {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ text: "第二次开发", runnerOverride: { harness: "agy", model: "lead" },
-        delegation: { kind: "review", objective: "审查第二次", files: ["hello.ts"] } }),
-    });
-    expect(res2.status).toBe(200);
-    const stopBtnSelector = '[data-testid^="delegation-stop-"]';
-    await page.waitForSelector(stopBtnSelector, { timeout: 5000 });
-    await page.click(stopBtnSelector);
-    await page.waitForFunction(
-      () => Array.from(document.querySelectorAll('[data-testid="delegation-status-badge"]')).some(el => el.textContent?.trim() === "已取消"),
-      { timeout: 5000 },
-    );
-    expect(await executor.waitForTaskSettled(root, id, 5000)).toBeTrue();
-    void releaseFirstChild;
   } finally {
     await browser.close();
   }

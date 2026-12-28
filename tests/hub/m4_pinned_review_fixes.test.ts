@@ -480,10 +480,10 @@ process.stdin.on("data", (chunk: string) => {
     const msg =
       readTaskState(repo, task.id).messages.find((m) => m.slashCommand === "review") ??
       (await appendTaskMessage(repo, task.id, { role: "user", text: "/review", slashCommand: "review" })).message;
-    const prep1 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-old-full", msg.id, {});
-    const prep2 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-latest-full", msg.id, {});
-    const prep3 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-old-failed", msg.id, {});
-    const prep4 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-retryable-failed", msg.id, {});
+    const prep1 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-old-full", msg.id, { pinnedCopy: true });
+    const prep2 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-latest-full", msg.id, { pinnedCopy: true });
+    const prep3 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-old-failed", msg.id, { pinnedCopy: true });
+    const prep4 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-retryable-failed", msg.id, { pinnedCopy: true });
 
     await upsertTaskRun(repo, task.id, {
       id: "run-old-full",
@@ -599,9 +599,11 @@ process.stdin.on("data", (chunk: string) => {
       text: "/review",
     });
     const prep1 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-rev-1", revMsg1.id, {});
-    // Verify changedFileDetails and diffStats appear in prompt!
-    expect(prep1.manifest.prompt.prompt).toContain("Diff stats: 1 file(s), +2/-1");
-    expect(prep1.manifest.prompt.prompt).toContain("`src/app.ts` (M, +2/-1)");
+    // Default zero-copy direct mode writes no .review.json and still populates changedFileDetails/diffStats!
+    expect(prep1.mode).toBe("direct");
+    expect(prep1.manifest).toBeUndefined();
+    expect(prep1.prompt.prompt).toContain("Diff stats: 1 file(s), +2/-1");
+    expect(prep1.prompt.prompt).toContain("`src/app.ts` (M, +2/-1)");
 
     // Persist full review 1, then a partial review (which leaves latestReview = null after code change).
     const obs1 = await inspectTaskWorktree(repo, task.id);
@@ -619,12 +621,12 @@ process.stdin.on("data", (chunk: string) => {
         reviewedAt: Date.now(),
         reviewedCodeTreeHash: prep1.input.codeTreeHash,
         reviewedBaseBranchHead: prep1.input.baseBranchHead,
-        reviewedCommit: prep1.input.snapshot!.commit,
+        reviewedCommit: prep1.commit,
         evidence: {
           dispatchSeq: 1,
           baselineHead: prep1.input.baselineHead,
-          requirements: prep1.input.snapshot!.requirements,
-          scope: prep1.input.snapshot!.scope,
+          requirements: prep1.keys.requirements,
+          scope: prep1.keys.scope,
           coverage: "full",
         },
       },
@@ -652,8 +654,8 @@ process.stdin.on("data", (chunk: string) => {
         evidence: {
           dispatchSeq: 2,
           baselineHead: prep1.input.baselineHead,
-          requirements: prep1.input.snapshot!.requirements,
-          scope: prep1.input.snapshot!.scope,
+          requirements: prep1.keys.requirements,
+          scope: prep1.keys.scope,
           coverage: "partial",
         },
       },
@@ -663,8 +665,8 @@ process.stdin.on("data", (chunk: string) => {
 
     // prepareReview on forward commit 2 MUST find rev-1 in task.messages and compute incremental diff!
     const prep2 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-rev-2", revMsg1.id, {});
-    expect(prep2.manifest.incremental).toContain("src/extra.ts");
-    expect(prep2.manifest.prompt.prompt).toContain("Incremental");
+    expect(prep2.incremental).toContain("src/extra.ts");
+    expect(prep2.prompt.prompt).toContain("Incremental");
 
     // Now amend commit 1 / reset history so rev-1's source HEAD is NO LONGER an ancestor of HEAD!
     git(wt.path!, ["reset", "--hard", "HEAD~2"]);
@@ -673,8 +675,8 @@ process.stdin.on("data", (chunk: string) => {
     git(wt.path!, ["commit", "-m", "rewritten history"]);
 
     const prep3 = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-rev-3", revMsg1.id, {});
-    expect(prep3.manifest.incremental).toBe("");
-    expect(prep3.manifest.prompt.prompt).not.toContain("Incremental Diff Since Last Review");
+    expect(prep3.incremental).toBe("");
+    expect(prep3.prompt.prompt).not.toContain("Incremental Diff Since Last Review");
   });
 
   test("Finding #7: large diff (>2 MiB) caps cleanly to non-empty changes.patch with partial coverage; missing base branch throws 404 on first /review and 409 on retry", async () => {
@@ -693,9 +695,9 @@ process.stdin.on("data", (chunk: string) => {
       slashCommand: "review",
       text: "/review",
     });
-    const prepared = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-big-1", revMsg.id, {});
+    const prepared = await prepareReview(repo, wt.path!, readTaskState(repo, task.id), "run-big-1", revMsg.id, { pinnedCopy: true });
     expect(prepared.input.snapshot?.coverage).toBe("partial");
-    expect(prepared.manifest.diff.length).toBeGreaterThan(100_000);
+    expect(prepared.diff.length).toBeGreaterThan(100_000);
     const materialized = await materializeReview(wt.path!, task.id, prepared);
     try {
       const patch = fs.readFileSync(path.join(materialized.cwd, ".mgs-review", "changes.patch"), "utf8");
@@ -771,9 +773,9 @@ process.stdin.on("data", (chunk: string) => {
     expect(snap.commitOid).toBeTruthy();
     expect(snap.refName).toBe(reviewRefName(task.id, "run-mono-1"));
 
-    const prepared = await prepareReview(appDir, appDir, readTaskState(appDir, task.id), "run-mono-2", revMsg.id, {});
+    const prepared = await prepareReview(appDir, appDir, readTaskState(appDir, task.id), "run-mono-2", revMsg.id, { pinnedCopy: true });
     expect(prepared.input.snapshot?.coverage).toBe("full");
-    expect(prepared.manifest.diff).toContain("packages/app/src/index.ts");
+    expect(prepared.diff).toContain("packages/app/src/index.ts");
     const mat = await materializeReview(appDir, task.id, prepared);
     try {
       expect(fs.readFileSync(path.join(mat.cwd, "packages", "app", "src", "index.ts"), "utf8")).toContain("x = 2");
