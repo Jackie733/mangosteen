@@ -238,8 +238,9 @@ export function ContextTab({
     <div data-testid="context-inspector-tab" className="flex flex-col gap-4 text-xs">
       {/* Top Mode Switcher + Refresh (coss SegmentedControl + Button) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <SegmentedControl size="sm">
+        <SegmentedControl size="sm" role="group" aria-label="上下文视图模式">
           <SegmentedControlItem
+            aria-pressed={viewMode === "preview"}
             data-testid="context-mode-preview"
             data-checked={viewMode === "preview" ? "" : undefined}
             onClick={() => setViewMode("preview")}
@@ -248,6 +249,7 @@ export function ContextTab({
             下一轮预览
           </SegmentedControlItem>
           <SegmentedControlItem
+            aria-pressed={viewMode === "history"}
             data-testid="context-mode-history"
             data-checked={viewMode === "history" ? "" : undefined}
             onClick={() => setViewMode("history")}
@@ -291,10 +293,11 @@ export function ContextTab({
               onChange={setSelectedTargetKey}
             />
           </div>
-          <SegmentedControl size="sm" className="shrink-0">
+          <SegmentedControl size="sm" role="group" aria-label="预览交互模式" className="shrink-0">
             {(["auto", "plan"] as const).map((m) => (
               <SegmentedControlItem
                 key={m}
+                aria-pressed={previewMode === m}
                 data-checked={previewMode === m ? "" : undefined}
                 onClick={() => setPreviewMode(m)}
                 className="px-2 text-xs uppercase"

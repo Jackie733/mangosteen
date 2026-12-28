@@ -394,8 +394,9 @@ export function RunsTab({
                     )}
 
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <SegmentedControl size="sm">
+                      <SegmentedControl size="sm" role="group" aria-label="运行详情视图">
                         <SegmentedControlItem
+                          aria-pressed={mode === "steps"}
                           data-testid={`run-mode-steps-${run.id}`}
                           data-checked={mode === "steps" ? "" : undefined}
                           onClick={() => void switchMode(run.id, "steps")}
@@ -405,6 +406,7 @@ export function RunsTab({
                           <span>步骤</span>
                         </SegmentedControlItem>
                         <SegmentedControlItem
+                          aria-pressed={mode === "log"}
                           data-testid={`run-mode-log-${run.id}`}
                           data-checked={mode === "log" ? "" : undefined}
                           onClick={() => void switchMode(run.id, "log")}

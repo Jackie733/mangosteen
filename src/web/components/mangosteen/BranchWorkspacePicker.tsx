@@ -466,6 +466,7 @@ export function BranchWorkspacePicker({
             </p>
             {selectionError && (
               <div
+                role="alert"
                 data-testid="branch-picker-selection-error"
                 className="mt-1.5 flex items-center gap-1.5 rounded-md bg-destructive/12 px-2 py-1 text-[11px] text-destructive"
               >
@@ -475,6 +476,7 @@ export function BranchWorkspacePicker({
             )}
             {activeMode === "main_dir" && branches?.mainDirty && (
               <div
+                role="status"
                 data-testid="branch-picker-main-dirty-hint"
                 className="mt-1.5 flex items-center gap-1.5 rounded-md bg-warning/12 px-2 py-1 text-[11px] text-warning-foreground"
               >
@@ -492,6 +494,7 @@ export function BranchWorkspacePicker({
               <Search aria-hidden="true" className="pointer-events-none absolute start-2 size-3.5 text-muted-foreground" />
               <Input
                 size="sm"
+                aria-label="搜索本地或远端分支"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 data-testid="branch-picker-search"
@@ -520,6 +523,7 @@ export function BranchWorkspacePicker({
               data-testid="branch-picker-new-btn"
               title="基于当前所选分支新建本地分支"
               aria-label="新建分支"
+              aria-expanded={creatingOpen}
               onClick={() => {
                 setCreatingOpen((prev) => !prev);
                 setCreateError(null);
@@ -541,6 +545,7 @@ export function BranchWorkspacePicker({
                 <Input
                   size="sm"
                   autoFocus
+                  aria-label="新分支名称"
                   value={newBranchName}
                   onChange={(e) => setNewBranchName(e.target.value)}
                   onKeyDown={(e) => {
@@ -567,7 +572,7 @@ export function BranchWorkspacePicker({
                   创建
                 </Button>
               </div>
-              {createError && <span className="text-[11px] text-destructive">{createError}</span>}
+              {createError && <span role="alert" className="text-[11px] text-destructive">{createError}</span>}
             </div>
           )}
 

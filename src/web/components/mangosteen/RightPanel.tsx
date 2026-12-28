@@ -30,6 +30,7 @@ import { formatCheckFixPrompt } from "../../../core/check_fix_prompt.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";
+import { hasOpenFloatingPopup, hasOpenModalDialog, trapTabKey } from "../../lib/focusTrap.ts";
 import {
   formatDiffTabTitle,
   resolveDiffComparison,
@@ -76,7 +77,32 @@ function resizeLimit(panel: HTMLElement): number {
   return Number.parseFloat(getComputedStyle(panel).maxWidth);
 }
 
-function RightPanelFrame({ open, children }: { open: boolean; children?: ReactNode }) {
+function useIsRightPanelOverlay(): boolean {
+  const [isOverlay, setIsOverlay] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 959px)").matches : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(max-width: 959px)");
+    const sync = () => setIsOverlay(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  return isOverlay;
+}
+
+function RightPanelFrame({
+  open,
+  modal = false,
+  panelRef,
+  children,
+}: {
+  open: boolean;
+  modal?: boolean;
+  panelRef?: React.Ref<HTMLDivElement>;
+  children?: ReactNode;
+}) {
   const width = useUiStore((s) => s.rightPanelWidth);
   const setWidth = useUiStore((s) => s.setRightPanelWidth);
   const handleRef = useRef<HTMLDivElement>(null);
@@ -143,7 +169,14 @@ function RightPanelFrame({ open, children }: { open: boolean; children?: ReactNo
   }
 
   return (
-    <MangosteenPanel side="right" open={open} width={width}>
+    <MangosteenPanel
+      side="right"
+      open={open}
+      width={width}
+      modal={modal}
+      drawerKind="overlay-right-panel"
+      panelRef={panelRef}
+    >
       <div
         ref={handleRef}
         className="right-panel-resizer"
@@ -240,8 +273,63 @@ export function RightPanel({
     projectId: string | null;
   } | null>(null);
   const deliveryTrigger = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(rightPanelOpen);
+  const isOverlayViewport = useIsRightPanelOverlay();
+  const isOverlayRightPanel = isOverlayViewport && rightPanelOpen && Boolean(selectedTaskId && taskData);
   const { isDesktop, isMac } = useDesktopRuntimeInfo();
   const showWindowControlsHere = isDesktop && !isMac && rightPanelOpen;
+
+  // Restore focus to right-panel toggle if panel closes while focus was inside it (preventing inert drop to body).
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = rightPanelOpen;
+    if (wasOpen && !rightPanelOpen) {
+      const active = document.activeElement;
+      const panel = panelRef.current;
+      if (
+        !hasOpenModalDialog() &&
+        (!active || active === document.body || (panel && panel.contains(active)))
+      ) {
+        document.getElementById("mgs-right-panel-toggle")?.focus();
+      }
+    }
+  }, [rightPanelOpen]);
+
+  // Keyboard Escape dismissal (and Tab focus trap in narrow overlay mode) with focus return to #mgs-right-panel-toggle.
+  useEffect(() => {
+    if (!rightPanelOpen || !selectedTaskId || !taskData) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (hasOpenModalDialog()) return;
+      const panel = panelRef.current;
+      if (event.key === "Escape") {
+        if (event.defaultPrevented || hasOpenFloatingPopup() || editingPlan) return;
+        const target = event.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable ||
+            Boolean(target.closest(".xterm")))
+        ) {
+          return;
+        }
+        const focusInsidePanel = Boolean(panel && document.activeElement && panel.contains(document.activeElement));
+        if (isOverlayViewport || focusInsidePanel) {
+          event.preventDefault();
+          setRightPanelOpen(false);
+          document.getElementById("mgs-right-panel-toggle")?.focus();
+        }
+        return;
+      }
+      if (event.key === "Tab" && isOverlayViewport && !hasOpenFloatingPopup()) {
+        trapTabKey(event, panel);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [rightPanelOpen, selectedTaskId, taskData, isOverlayViewport, editingPlan, setRightPanelOpen]);
 
   // Reset task-local editing and destructive confirmation state whenever the selected task or project changes
   // so drafts or dialogs from Task A can never leak into or execute against Task B.
@@ -439,7 +527,7 @@ export function RightPanel({
   const overlapFileCount = Array.from(new Set(taskOverlaps.flatMap((o) => o.files))).length;
 
   return (
-    <RightPanelFrame open={rightPanelOpen}>
+    <RightPanelFrame open={rightPanelOpen} modal={isOverlayRightPanel} panelRef={panelRef}>
       {/* Flat Underline Tabs Header aligned to panel seam */}
       <div
         data-tauri-drag-region={isDesktop ? "" : undefined}
@@ -983,6 +1071,7 @@ export function RightPanel({
 
               {editingPlan ? (
                 <Textarea
+                  aria-label="编辑 plan.md"
                   rows={18}
                   value={planDraft}
                   onChange={(e) => setPlanDraft(e.target.value)}
