@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ChevronRight, GitBranch, Plus, Search, X } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type TaskSummary } from "../../core/types.ts";
 import { Button } from "../components/ui/button.tsx";
+import { DIFF_MINUS_SIGN, resolveDiffScopeStats } from "../lib/diffLabels.ts";
 import { makeTaskUnreadKey } from "../lib/taskStatusIndicator.ts";
 import { useTasksQuery } from "../queries.ts";
 import { useUiStore } from "../stores/uiStore.ts";
@@ -19,10 +20,12 @@ function MobileTaskListRow({
   onSelect: () => void;
 }) {
   const [label, Icon, tone] = TASK_STATUS_META[task.derivedStatus];
+  const diffStats = task.diffStats ? resolveDiffScopeStats({ stats: task.diffStats }) : null;
+
   return (
     <button type="button" className="mobile-row" onClick={onSelect}>
       <span className={"mobile-icon " + tone}>
-        <Icon aria-hidden />
+        <Icon aria-hidden="true" />
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex items-start gap-1.5">
@@ -37,12 +40,25 @@ function MobileTaskListRow({
           <span className="shrink-0">{label}</span>
           {task.branch && projectId !== GENERAL_WORKSPACE_ID && (
             <>
-              <span aria-hidden>·</span>
+              <span aria-hidden="true">·</span>
               <span className="inline-flex min-w-0 items-center gap-0.5 truncate font-mono">
-                <GitBranch className="size-3 shrink-0" aria-hidden />
+                <GitBranch className="size-3 shrink-0" aria-hidden="true" />
                 <span className="truncate">{task.branch}</span>
               </span>
             </>
+          )}
+          {diffStats?.hasChanges && (
+            <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+              {task.diffStats!.additions > 0 && (
+                <span className="text-success-foreground">+{task.diffStats!.additions}</span>
+              )}
+              {task.diffStats!.deletions > 0 && (
+                <span className="text-destructive">
+                  {DIFF_MINUS_SIGN}
+                  {task.diffStats!.deletions}
+                </span>
+              )}
+            </span>
           )}
           <time
             className="ml-auto shrink-0 tabular-nums"
@@ -52,7 +68,7 @@ function MobileTaskListRow({
           </time>
         </span>
       </span>
-      <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground/70" />
+      <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground/70" />
     </button>
   );
 }
@@ -94,13 +110,13 @@ export function MobileProjectTasks({
           className="mobile-primary h-10 shrink-0 gap-1 rounded-full px-3.5"
           onClick={onNewTask}
         >
-          <Plus className="size-4" aria-hidden />
+          <Plus className="size-4" aria-hidden="true" />
           新建
         </Button>
       </div>
 
       <div className="my-3 flex items-center gap-2 rounded-xl border border-border/70 bg-background px-3 text-muted-foreground focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
-        <Search aria-hidden className="size-4 shrink-0" />
+        <Search aria-hidden="true" className="size-4 shrink-0" />
         <input
           type="search"
           className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"

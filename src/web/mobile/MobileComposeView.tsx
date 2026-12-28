@@ -16,8 +16,8 @@ export function MobileComposeView({ onBack }: { onBack: () => void }) {
     : (hub?.projects.find((p) => p.id === activeProjectId)?.name ?? "选择项目");
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background" data-testid="mobile-compose-view">
-      <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 px-2 py-1.5">
+    <div className="flex min-h-0 flex-1 flex-col bg-[var(--surface-paper)]" data-testid="mobile-compose-view">
+      <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2 py-1.5">
         <Button
           type="button"
           variant="ghost"
@@ -42,7 +42,7 @@ export function MobileComposeView({ onBack }: { onBack: () => void }) {
         </p>
       </div>
 
-      <div className="mobile-composer-dock relative z-20 max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-background">
+      <div className="mobile-composer-dock relative z-20 max-h-none! overflow-visible! shrink-0 border-t border-border/80 bg-[var(--surface-paper)]">
         <Composer
           mobile
           projectId={activeProjectId}

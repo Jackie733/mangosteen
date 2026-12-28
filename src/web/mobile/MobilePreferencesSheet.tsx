@@ -1,15 +1,9 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Ellipsis, LogOut, Monitor, RefreshCw, Smartphone } from "lucide-react";
+import { Ellipsis, LogOut, Monitor, RefreshCw, Settings, Smartphone } from "lucide-react";
 import { api } from "../api.ts";
 import { Button } from "../components/ui/button.tsx";
-import {
-  Dialog,
-  DialogHeader,
-  DialogPopup,
-  DialogPrimitive,
-  DialogTitle,
-} from "../components/ui/dialog.tsx";
+import { SnapSheet, SNAP_SHEET_PEEK } from "../components/ui/snap-sheet.tsx";
 import { gatewayAuthRequired, reloadForGatewayAuth } from "../lib/gatewayAuth.ts";
 import { getThemeModeLabel } from "../lib/theme.ts";
 import { qk, useAuthQuery } from "../queries.ts";
@@ -35,6 +29,7 @@ export function MobilePreferencesSheet({
   const setTheme = useUiStore((s) => s.setTheme);
   const shellPreference = useUiStore((s) => s.shellPreference);
   const setShellPreference = useUiStore((s) => s.setShellPreference);
+  const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
   const showToast = useUiStore((s) => s.showToast);
   const { data: auth } = useAuthQuery();
   const [internalOpen, setInternalOpen] = useState(false);
@@ -57,21 +52,33 @@ export function MobilePreferencesSheet({
   }
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <>
       {!hideTrigger && (
-        <DialogPrimitive.Trigger
-          render={
-            <Button aria-label="更多选项" variant="ghost" size="icon-xl" className="size-11" />
-          }
+        <Button
+          type="button"
+          aria-label="更多选项"
+          variant="ghost"
+          size="icon-xl"
+          className="size-11"
+          onClick={() => setOpen(true)}
         >
           <Ellipsis className="size-5" />
-        </DialogPrimitive.Trigger>
+        </Button>
       )}
-      <DialogPopup className="mobile-sheet" closeProps={{ "aria-label": "关闭选项" }}>
-        <DialogHeader>
-          <DialogTitle>工作台设置</DialogTitle>
-        </DialogHeader>
-        <div className="grid gap-5 overflow-auto p-4 pb-6">
+
+      <SnapSheet
+        open={open}
+        onOpenChange={setOpen}
+        initialSnap={SNAP_SHEET_PEEK}
+        title="工作台设置"
+        description="切换外观主题、界面视图或打开完整全局设置"
+        closeLabel="关闭选项"
+        testId="mobile-preferences-sheet"
+      >
+        <div
+          data-vaul-no-drag=""
+          className="grid gap-5 overflow-y-auto overscroll-contain p-4 pb-6"
+        >
           <div className="grid gap-2">
             <span className="text-xs font-medium text-muted-foreground">外观主题</span>
             <div className="mobile-segments" role="group" aria-label="外观">
@@ -102,9 +109,9 @@ export function MobilePreferencesSheet({
                   }}
                 >
                   {opt.value === "desktop" ? (
-                    <Monitor className="size-3.5" aria-hidden />
+                    <Monitor className="size-3.5" aria-hidden="true" />
                   ) : opt.value === "mobile" ? (
-                    <Smartphone className="size-3.5" aria-hidden />
+                    <Smartphone className="size-3.5" aria-hidden="true" />
                   ) : null}
                   {opt.label}
                 </Button>
@@ -112,7 +119,18 @@ export function MobilePreferencesSheet({
             </div>
           </div>
 
-          <div className="grid gap-2 border-t border-border pt-3">
+          <div className="grid gap-1.5 border-t border-border pt-3">
+            <Button
+              variant="ghost"
+              className="h-11 justify-start gap-2.5"
+              onClick={() => {
+                setOpen(false);
+                setGlobalSettingsOpen(true, "general");
+              }}
+            >
+              <Settings className="size-4 text-muted-foreground" />
+              打开完整全局设置
+            </Button>
             <Button
               variant="ghost"
               className="h-11 justify-start gap-2.5"
@@ -138,7 +156,7 @@ export function MobilePreferencesSheet({
             )}
           </div>
         </div>
-      </DialogPopup>
-    </Dialog>
+      </SnapSheet>
+    </>
   );
 }

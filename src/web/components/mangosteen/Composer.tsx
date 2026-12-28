@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
+  AtSign,
   Check,
   ChevronDown,
   CornerDownRight,
@@ -10,6 +11,8 @@ import {
   FolderPlus,
   ListPlus,
   MessageSquare,
+  Mic,
+  MicOff,
   Paperclip,
   RotateCcw,
   Search,
@@ -359,11 +362,32 @@ export function Composer({
   const [composerFocused, setComposerFocused] = useState(false);
   const [steerBypass, setSteerBypass] = useState(false);
   const [activeElicitationId, setActiveElicitationId] = useState<string | null>(null);
+  const [dictating, setDictating] = useState(false);
+  const speechRecognitionRef = useRef<{ stop: () => void } | null>(null);
+  const speechSupported =
+    mobile &&
+    typeof window !== "undefined" &&
+    Boolean(
+      (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown })
+        .SpeechRecognition ||
+        (window as unknown as { webkitSpeechRecognition?: unknown }).webkitSpeechRecognition,
+    );
   const pendingMorphFocusRef = useRef<FocusElicitationDetail | null>(null);
   const composerCardWrapRef = useRef<HTMLDivElement | null>(null);
   const lastComposerHeightRef = useRef<number | null>(null);
   const slashMenuViewportRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuViewportRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      try {
+        speechRecognitionRef.current?.stop();
+      } catch {
+        // ignore stop errors on unmount
+      }
+      speechRecognitionRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (slashQuery === null) return;
@@ -617,6 +641,108 @@ export function Composer({
 
   const focusInput = () => {
     document.getElementById("mgs-composer-input")?.focus();
+  };
+
+  const handleMobileTriggerSlash = () => {
+    if (taskClosed || nodeOffline) return;
+    if (slashQuery !== null) {
+      setSlashQuery(null);
+      return;
+    }
+    const nextText = draft.text.trim().length === 0 ? "/" : draft.text.startsWith("/") ? draft.text : `/${draft.text}`;
+    patchDraft(draftKey, { text: nextText });
+    setSlashQuery(nextText.slice(1).split(/\s/)[0] ?? "");
+    setMentionQuery(null);
+    setMenuIdx(0);
+    window.requestAnimationFrame(() => focusInput());
+  };
+
+  const handleMobileTriggerMention = () => {
+    if (taskClosed || nodeOffline || !taskId || isGeneral) return;
+    if (mentionQuery !== null) {
+      setMentionQuery(null);
+      return;
+    }
+    const current = draft.text;
+    const needsSpace = current.length > 0 && !/[\s([{"'`]$/.test(current);
+    const nextText = current.endsWith("@") ? current : `${current}${needsSpace ? " " : ""}@`;
+    patchDraft(draftKey, { text: nextText });
+    setMentionQuery("");
+    setSlashQuery(null);
+    setMenuIdx(0);
+    window.requestAnimationFrame(() => focusInput());
+  };
+
+  const handleToggleDictation = () => {
+    if (!speechSupported || taskClosed || nodeOffline) return;
+    if (dictating && speechRecognitionRef.current) {
+      try {
+        speechRecognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      speechRecognitionRef.current = null;
+      setDictating(false);
+      return;
+    }
+    const win = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        continuous: boolean;
+        interimResults: boolean;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+        stop: () => void;
+      };
+    };
+    const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
+    if (!Ctor) return;
+    try {
+      const rec = new Ctor();
+      rec.lang = "zh-CN";
+      rec.continuous = false;
+      rec.interimResults = false;
+      rec.onresult = (ev) => {
+        const parts: string[] = [];
+        for (let i = 0; i < ev.results.length; i += 1) {
+          const item = ev.results[i]?.[0]?.transcript;
+          if (item) parts.push(item);
+        }
+        const spoken = parts.join("").trim();
+        if (spoken) {
+          const latest = useDraftStore.getState().getDraft(draftKey).text;
+          const sep = latest.length > 0 && !/\s$/.test(latest) ? " " : "";
+          patchDraft(draftKey, { text: `${latest}${sep}${spoken}` });
+        }
+      };
+      rec.onerror = () => {
+        setDictating(false);
+        speechRecognitionRef.current = null;
+      };
+      rec.onend = () => {
+        setDictating(false);
+        speechRecognitionRef.current = null;
+      };
+      speechRecognitionRef.current = rec;
+      setDictating(true);
+      rec.start();
+    } catch {
+      setDictating(false);
+      speechRecognitionRef.current = null;
+      showToast("语音输入启动失败", "warning");
+    }
   };
 
   const handleUploadFiles = async (files: File[]) => {
@@ -1364,7 +1490,7 @@ export function Composer({
             projectId={projectId}
             taskId={taskId}
             activeRunAction={isRunning ? activeRun?.action ?? null : null}
-            pendingElicitations={pendingElicitations}
+            pendingElicitations={mobile ? [] : pendingElicitations}
             asyncQuestions={activeAsyncQuestions}
             onSubmitAsyncQuestions={handleSubmitAsyncQuestions}
             onDismissAsyncQuestions={() => {
@@ -1406,6 +1532,7 @@ export function Composer({
           <ComposerInput
             id="mgs-composer-input"
             data-testid="composer-input"
+            enterKeyHint={mobile ? "enter" : "send"}
             aria-label={isGeneral ? "输入会话消息" : "输入任务指令"}
             rows={2}
             placeholder={
@@ -1528,8 +1655,13 @@ export function Composer({
               }
 
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
                 const mod = e.metaKey || e.ctrlKey;
+                // Decision 6a: on mobile, soft-keyboard Enter inserts a newline;
+                // explicit 40x40px submit/queue/steer button (or hardware Cmd/Ctrl+Enter) sends.
+                if (mobile && !mod) {
+                  return;
+                }
+                e.preventDefault();
                 if (!taskId && mod && e.altKey) {
                   void submitMessage({ stayNewAfterCreate: true });
                 } else if (isBusy) {
@@ -1567,6 +1699,59 @@ export function Composer({
                 >
                   {uploading ? <Spinner className="size-4" /> : <Paperclip aria-hidden="true" className="size-4" />}
                 </Button>
+
+                <Button
+                  type="button"
+                  size="icon-xl"
+                  variant={slashQuery !== null ? "secondary" : "ghost"}
+                  aria-label="插入斜杠命令"
+                  aria-pressed={slashQuery !== null}
+                  data-testid="mobile-composer-slash-btn"
+                  disabled={taskClosed || nodeOffline}
+                  className="size-9 shrink-0 rounded-full font-mono text-sm font-semibold text-muted-foreground"
+                  onClick={handleMobileTriggerSlash}
+                >
+                  /
+                </Button>
+
+                {taskId && !isGeneral && (
+                  <Button
+                    type="button"
+                    size="icon-xl"
+                    variant={mentionQuery !== null ? "secondary" : "ghost"}
+                    aria-label="引用文件"
+                    aria-pressed={mentionQuery !== null}
+                    data-testid="mobile-composer-mention-btn"
+                    disabled={taskClosed || nodeOffline}
+                    className="size-9 shrink-0 rounded-full text-muted-foreground"
+                    onClick={handleMobileTriggerMention}
+                  >
+                    <AtSign aria-hidden="true" className="size-4" />
+                  </Button>
+                )}
+
+                {speechSupported && (
+                  <Button
+                    type="button"
+                    size="icon-xl"
+                    variant={dictating ? "secondary" : "ghost"}
+                    aria-label={dictating ? "停止语音输入" : "语音输入"}
+                    aria-pressed={dictating}
+                    data-testid="mobile-composer-dictate-btn"
+                    disabled={taskClosed || nodeOffline}
+                    className={cn(
+                      "size-9 shrink-0 rounded-full",
+                      dictating ? "text-destructive" : "text-muted-foreground",
+                    )}
+                    onClick={handleToggleDictation}
+                  >
+                    {dictating ? (
+                      <MicOff aria-hidden="true" className="size-4" />
+                    ) : (
+                      <Mic aria-hidden="true" className="size-4" />
+                    )}
+                  </Button>
+                )}
 
                 <ComposerModelEffortPicker
                   mobile

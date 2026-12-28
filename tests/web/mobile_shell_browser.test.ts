@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { Page } from "puppeteer-core";
 import { appendTaskMessage, createTask, createTaskWorktree, initProject, writeTaskPlanMarkdown } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
+import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { registerHubProject } from "../../src/hub/registry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
@@ -20,6 +21,7 @@ function createMockMobileHarnesses(): HarnessInfo[] {
       id: "codex",
       label: "Codex",
       subscription: "ChatGPT",
+      billingMode: "subscription",
       installed: true,
       executable: "/usr/bin/codex",
       defaultModel: "gpt-5.4",
@@ -52,6 +54,7 @@ function createMockMobileHarnesses(): HarnessInfo[] {
       id: "agy",
       label: "Antigravity",
       subscription: "Google",
+      billingMode: "subscription",
       installed: true,
       executable: "/usr/bin/agy",
       defaultModel: "gemini-2.5-pro",
@@ -121,10 +124,10 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
       page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
 
-      // 1. Open home on 390px viewport -> automatically mounts MobileShell Overview
+      // 1. Open home on 390px viewport -> automatically mounts MobileShell Overview + 3-Tab Bottom Nav
       await page.goto(hub.url, { waitUntil: "domcontentloaded" });
       await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
-      await page.waitForFunction(() => document.body.innerText.includes("AlphaRepo"));
+      await page.waitForSelector('[data-testid="mobile-bottom-nav"]', { timeout: 10_000 });
 
       // No horizontal overflow on mobile home
       const homeOverflow = await page.evaluate(
@@ -132,7 +135,11 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       );
       expect(homeOverflow).toBeLessThanOrEqual(1);
 
-      // 2. Navigate to project task list -> filter -> enter task
+      // 2. Switch to Projects tab -> verify AlphaRepo -> enter project task list -> enter task
+      await page.click('[data-testid="mobile-tab-projects"]');
+      await page.waitForSelector('[data-testid="mobile-projects"]', { timeout: 10_000 });
+      await page.waitForFunction(() => document.body.innerText.includes("AlphaRepo"));
+
       await page.evaluate(() => {
         const btns = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-projects"] button'));
         btns.find((b) => b.textContent?.includes("AlphaRepo"))?.click();
@@ -147,48 +154,60 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       await page.waitForSelector('[data-testid="mobile-task-view"]', { timeout: 10_000 });
       await page.waitForSelector("#mgs-composer-input", { timeout: 10_000 });
       await page.waitForFunction(() => document.body.innerText.includes("已完成分析"));
+      // Bottom nav must hide cleanly inside task view
+      expect(await page.$('[data-testid="mobile-bottom-nav"]')).toBeNull();
 
-      // 3. Open Artifact Bottom Sheet -> verify Diff, Plan, Checks tabs
+      // 3. Open Artifact vaul Snap Sheet -> verify Diff, Plan, Checks, Runs tabs & snap toggle
       await page.click('[data-testid="mobile-artifact-trigger"]');
       await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="mobile-diff-comparison"]', { timeout: 10_000 });
       expect(await page.$eval('[data-testid="mobile-diff-files"]', (el) => el.textContent ?? "")).toContain("demo.ts");
 
+      // Toggle peek <-> full snap point via header toggle button
+      expect(await page.$eval('[data-testid="mobile-artifact-sheet"]', (el) => el.getAttribute("data-snap"))).toBe("0.92");
+      await page.click('[data-testid="mobile-artifact-sheet-snap-toggle"]');
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="mobile-artifact-sheet"]')?.getAttribute("data-snap") === "0.6",
+        { timeout: 5_000 },
+      );
+      await page.click('[data-testid="mobile-artifact-sheet-snap-toggle"]');
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="mobile-artifact-sheet"]')?.getAttribute("data-snap") === "0.92",
+        { timeout: 5_000 },
+      );
+
       // Switch to Plan tab inside sheet
-      await page.evaluate(() => {
-        const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-artifact-sheet"] [role="tab"]'));
-        tabs.find((t) => t.textContent?.includes("计划"))?.click();
-      });
+      await page.click('[data-testid="mobile-artifact-tab-plan"]');
       await page.waitForSelector('[data-testid="mobile-plan-view"]', { timeout: 10_000 });
       expect(await page.$eval('[data-testid="mobile-plan-view"]', (el) => el.textContent ?? "")).toContain("实施计划");
 
       // Switch to Checks tab inside sheet
-      await page.evaluate(() => {
-        const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-artifact-sheet"] [role="tab"]'));
-        tabs.find((t) => t.textContent?.includes("检查"))?.click();
-      });
+      await page.click('[data-testid="mobile-artifact-tab-checks"]');
       await page.waitForSelector('[data-testid="mobile-checks-view"]', { timeout: 10_000 });
+
+      // Switch to Runs tab inside sheet
+      await page.click('[data-testid="mobile-artifact-tab-runs"]');
+      await page.waitForSelector('[data-testid="mobile-runs-view"]', { timeout: 10_000 });
+
       await page.click('[aria-label="关闭面板"]');
       await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { hidden: true });
 
-      // 4. Open New Task Compose view from home FAB
+      // 4. Open New Task Compose view from home Portal FAB
       await page.click('[aria-label="返回"]');
       await page.waitForSelector('[data-testid="mobile-project-tasks"]', { timeout: 10_000 });
-      await page.click('[aria-label="返回收件箱"]');
-      await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
+      await page.click('[aria-label="返回项目列表"]');
+      await page.waitForSelector('[data-testid="mobile-projects-tab"]', { timeout: 10_000 });
       await page.click('[data-testid="mobile-fab-new-task"]');
       await page.waitForSelector('[data-testid="mobile-compose-view"]', { timeout: 10_000 });
       await page.waitForSelector("#mgs-composer-input", { timeout: 10_000 });
+      expect(await page.$('[data-testid="mobile-bottom-nav"]')).toBeNull();
 
-      // 5. Switch manually to DesktopShell even at 390px -> mounts #mgs-main-content
+      // 5. Switch manually to DesktopShell via Settings tab even at 390px -> mounts #mgs-main-content
       await page.click('[aria-label="返回"]');
-      await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
-      await page.click('[aria-label="更多选项"]');
-      await page.waitForFunction(() => document.body.innerText.includes("桌面版"));
-      await page.evaluate(() => {
-        const btns = Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="界面视图"] button'));
-        btns.find((b) => b.textContent?.includes("桌面版"))?.click();
-      });
+      await page.waitForSelector('[data-testid="mobile-bottom-nav"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-tab-settings"]');
+      await page.waitForSelector('[data-testid="mobile-settings-tab"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-shell-pref-desktop"]');
       await page.waitForSelector("#mgs-main-content", { timeout: 10_000 });
 
       // 6. Direct deep link on mobile viewport after resetting preference to auto
@@ -587,6 +606,265 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       expect(
         await page.$eval('[data-slot="toast-viewport"]', (el) => el.getAttribute("data-position")),
       ).toBe("bottom-right");
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  runTest("supports Phase 3 Mobile PWA parity: LAN HTTP banner, Quick Switcher, Conditional Signal Strip, Approval/Diff/Plan/Terminal Snap Sheets, and Enter=Newline", async () => {
+    if (!browserEnv) throw new Error("Chromium browser required");
+    const root = makeTempGitRepo();
+    await initProject(root, {
+      name: "PwaParityRepo",
+      automation: { autoCheck: false, autoHeal: false },
+    });
+    const project = registerHubProject(root).project;
+
+    const taskA = await createTask(root, { title: "空闲主任务" });
+    const wtA = await createTaskWorktree(root, taskA.id);
+    await appendTaskMessage(root, taskA.id, { role: "user", text: "请准备变更和方案" });
+    await appendTaskMessage(root, taskA.id, { role: "assistant", text: "方案与代码改动已就绪。" });
+    writeTaskPlanMarkdown(
+      root,
+      taskA.id,
+      "# 移动端升级方案\n\n实现 3-Tab 底部导航与 vaul 抽屉。\n\n- 补齐点行代码批注\n- 开启计划引用模式\n",
+    );
+    fs.writeFileSync(
+      path.join(wtA.path!, "parity.ts"),
+      "export function greet(name: string): string {\n  return `hello ${name}`;\n}\n",
+      "utf8",
+    );
+
+    const taskB = await createTask(root, { title: "需恢复信号任务" });
+    const taskBFile = path.join(root, ".mangosteen", "tasks", taskB.id, "task.json");
+    const taskBJson = JSON.parse(fs.readFileSync(taskBFile, "utf8")) as Record<string, unknown>;
+    taskBJson.attentionReason = "等待人工确认 PR 状态";
+    fs.writeFileSync(taskBFile, JSON.stringify(taskBJson, null, 2), "utf8");
+
+    let capturedApprovalChoice = "";
+    let dispatchedPrompt = "";
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
+      attach: (_child, options) => {
+        const done = (async () => {
+          dispatchedPrompt = options.prompt;
+          const answer = await options.onElicitationRequest?.({
+            message: "请选择移动端部署策略",
+            requestedSchema: {
+              type: "object",
+              properties: {
+                strategy: {
+                  type: "string",
+                  title: "部署策略",
+                  enum: ["Tailscale HTTPS (推荐)", "仅本机调试"],
+                  default: "Tailscale HTTPS (推荐)",
+                },
+              },
+              required: ["strategy"],
+            },
+          });
+          capturedApprovalChoice = String(answer?.content?.strategy ?? "");
+          options.onReplyText(`已采用部署策略：${capturedApprovalChoice}`);
+          return { exitCode: 0 };
+        })();
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
+          done,
+          cancel: () => {},
+          steer: async () => ({ accepted: true, mode: "native_mid_turn" as const }),
+          flush: () => {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const hub = await startMangosteenServer({
+      root,
+      hubMode: true,
+      port: 0,
+      writeDiscovery: false,
+      executor: new HubExecutor({
+        initialHarnesses: createMockMobileHarnesses(),
+        driverRegistry: new RunDriverRegistry([mockDriver]),
+      }),
+    });
+    handles.push(hub);
+
+    const puppeteer = (await import(browserEnv.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv.chromePath,
+      headless: browserEnv.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      // Simulate LAN HTTP (non-secure context) to verify explicit LAN HTTP guidance banner in Settings tab
+      await page.evaluateOnNewDocument(() => {
+        Object.defineProperty(window, "isSecureContext", {
+          value: false,
+          configurable: true,
+        });
+      });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+      // 1. Open home -> check Settings tab LAN HTTP notice
+      await page.goto(hub.url, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="mobile-bottom-nav"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-tab-settings"]');
+      await page.waitForSelector('[data-testid="mobile-lan-http-banner"]', { timeout: 10_000 });
+      expect(await page.$eval('[data-testid="mobile-lan-http-banner"]', (el) => el.textContent ?? "")).toContain("Tailscale");
+
+      // 2. Navigate directly to idle Task A -> Conditional Signal Strip must be completely hidden
+      await page.goto(
+        `${hub.url}/?project=${encodeURIComponent(project.id)}&task=${encodeURIComponent(taskA.id)}`,
+        { waitUntil: "domcontentloaded" },
+      );
+      await page.waitForSelector('[data-testid="mobile-task-view"]', { timeout: 10_000 });
+      await page.waitForSelector("#mgs-composer-input", { timeout: 10_000 });
+      expect(await page.$('[data-testid="mobile-bottom-nav"]')).toBeNull();
+      expect(await page.$('[data-testid="mobile-signal-strip"]')).toBeNull();
+
+      // 3. Tappable header title -> opens Task Quick Switcher Snap Sheet -> 1-tap switch to Task B
+      await page.click('[data-testid="mobile-task-title-btn"]');
+      await page.waitForSelector('[data-testid="mobile-quick-switcher"]', { timeout: 10_000 });
+      await page.waitForSelector(`[data-testid="quick-switcher-item-${taskB.id}"]`, { timeout: 10_000 });
+      await page.click(`[data-testid="quick-switcher-item-${taskB.id}"]`);
+      await page.waitForSelector('[data-testid="mobile-quick-switcher"]', { hidden: true });
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="mobile-task-title-btn"]')?.textContent?.includes("需恢复信号任务"),
+        { timeout: 10_000 },
+      );
+      // Conditional Signal Strip MUST appear on Task B (has attentionReason)
+      await page.waitForSelector('[data-testid="mobile-signal-strip"]', { timeout: 10_000 });
+
+      // Switch back to Task A via Quick Switcher
+      await page.click('[data-testid="mobile-task-title-btn"]');
+      await page.waitForFunction(
+        (id) => {
+          const el = document.querySelector<HTMLElement>(`[data-testid="quick-switcher-item-${id}"]`);
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          return r.height > 0 && r.top >= 0 && r.bottom <= window.innerHeight + 2;
+        },
+        { timeout: 10_000 },
+        taskA.id,
+      );
+      await page.click(`[data-testid="quick-switcher-item-${taskA.id}"]`);
+      await page.waitForSelector('[data-testid="mobile-quick-switcher"]', { hidden: true });
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="mobile-task-title-btn"]')?.textContent?.includes("空闲主任务"),
+        { timeout: 10_000 },
+      );
+
+      // 4. Diff Tap-Line Inline Comment + Syntax Highlighting + data-vaul-no-drag
+      await page.click('[data-testid="mobile-artifact-trigger"]');
+      await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="mobile-diff-file-toggle-parity.ts"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-diff-file-toggle-parity.ts"]');
+      await page.waitForSelector('[data-testid="mobile-diff-line"]', { timeout: 10_000 });
+
+      const hasNoDrag = await page.$eval('[data-testid="mobile-diff-patch"]', (el) =>
+        el.hasAttribute("data-vaul-no-drag"),
+      );
+      expect(hasNoDrag).toBe(true);
+
+      await page.click('[data-testid="mobile-diff-line"]');
+      await page.waitForSelector('[data-testid="mobile-diff-inline-comment"]', { timeout: 10_000 });
+      await page.type('[data-testid="mobile-diff-comment-input"]', "请补充空字符串校验");
+      await page.click('[data-testid="mobile-diff-comment-save"]');
+      await page.waitForSelector('[data-testid="mobile-diff-saved-comment"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="mobile-diff-comments-bar"]', { timeout: 10_000 });
+      expect(await page.$eval('[data-testid="mobile-diff-comments-bar"]', (el) => el.textContent ?? "")).toContain("1 条行内批注");
+
+      // 5. Plan Quote Mode inside Snap Sheet -> tapping a quote block adds quote directly to Composer
+      await page.click('[data-testid="mobile-artifact-tab-plan"]');
+      await page.waitForSelector('[data-testid="mobile-plan-quote-mode-btn"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-plan-quote-mode-btn"]');
+      await page.waitForSelector('[data-testid="mobile-plan-quote-block"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-plan-quote-block"]');
+      await page.waitForFunction(
+        () => document.querySelector('[data-testid="mobile-plan-quote-block"]')?.getAttribute("data-quoted") === "true",
+        { timeout: 5_000 },
+      );
+
+      // 6. Terminal 403 Guide inside Snap Sheet (simulate remote LAN client receiving 403)
+      await page.setRequestInterception(true);
+      page.on("request", (req) => {
+        if (req.method() === "POST" && /\/api\/tasks\/[^/]+\/terminals/.test(req.url())) {
+          void req.respond({
+            status: 403,
+            contentType: "application/json",
+            body: JSON.stringify({
+              error: {
+                code: "forbidden",
+                message: "远程终端默认关闭；如需在局域网使用，请在本机全局设置中显式开启远程终端",
+              },
+            }),
+          });
+          return;
+        }
+        void req.continue();
+      });
+
+      await page.click('[data-testid="mobile-artifact-tab-terminal"]');
+      await page.waitForSelector('[data-testid="mobile-terminal-403-guide"]', { timeout: 10_000 });
+      expect(
+        await page.$eval('[data-testid="mobile-terminal-403-guide"]', (el) => el.textContent ?? ""),
+      ).toContain("需在本机设置开启远程终端");
+
+      await page.click('[aria-label="关闭面板"]');
+      await page.waitForSelector('[data-testid="mobile-artifact-sheet"]', { hidden: true });
+      // Verify the quoted plan block landed in Composer dock
+      await page.waitForSelector('[data-testid="plan-quote-card"]', { timeout: 10_000 });
+
+      // 7. Mobile Composer Decision 6a: Enter inserts newline (does NOT send); explicit submit button sends!
+      const enterHint = await page.$eval("#mgs-composer-input", (el) => el.getAttribute("enterkeyhint"));
+      expect(enterHint).toBe("enter");
+
+      await page.focus("#mgs-composer-input");
+      await page.type("#mgs-composer-input", "第一行说明");
+      await page.keyboard.press("Enter");
+      await page.type("#mgs-composer-input", "第二行说明");
+
+      const textareaVal = await page.$eval("#mgs-composer-input", (el) => (el as HTMLTextAreaElement).value);
+      expect(textareaVal).toBe("第一行说明\n第二行说明");
+      // Must NOT have dispatched yet!
+      expect(dispatchedPrompt).toBe("");
+
+      // Click explicit 40x40px submit button -> dispatches turn & triggers live pending elicitation
+      await page.click('[data-testid="composer-send-btn"]');
+
+      // 8. Dedicated Approval Banner + vaul Snap Sheet (with >= 48px touch option rows)
+      await page.waitForSelector('[data-testid="mobile-approval-banner"]', { timeout: 10_000 });
+      // Inline ElicitationCard must NOT be embedded inside Composer on mobile
+      expect(await page.$('[data-testid="mgs-composer"] [data-testid^="elicitation-card-"]')).toBeNull();
+
+      await page.click('[data-testid="mobile-approval-open-btn"]');
+      await page.waitForSelector('[data-testid="mobile-approval-sheet"]', { timeout: 10_000 });
+      const optionHeight = await page.$eval(
+        '[data-testid="mobile-approval-option-strategy-Tailscale HTTPS (推荐)"]',
+        (el) => Math.round(el.getBoundingClientRect().height),
+      );
+      expect(optionHeight).toBeGreaterThanOrEqual(48);
+
+      await page.click('[data-testid="mobile-approval-option-strategy-Tailscale HTTPS (推荐)"]');
+      await page.click('[data-testid="mobile-approval-confirm-btn"]');
+      await page.waitForSelector('[data-testid="mobile-approval-sheet"]', { hidden: true, timeout: 10_000 });
+      await page.waitForSelector('[data-testid="mobile-approval-banner"]', { hidden: true, timeout: 10_000 });
+      await page.waitForFunction(
+        () => document.body.innerText.includes("已采用部署策略：Tailscale HTTPS (推荐)"),
+        { timeout: 10_000 },
+      );
+      expect(capturedApprovalChoice).toBe("Tailscale HTTPS (推荐)");
 
       expect(pageErrors).toEqual([]);
     } finally {

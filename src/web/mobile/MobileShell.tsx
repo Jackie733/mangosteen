@@ -1,20 +1,24 @@
-import { useEffect, useState } from "react";
-import { ChevronLeft, Search } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import { ChevronLeft, FolderKanban, Inbox, Plus, Search, Settings } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, GENERAL_WORKSPACE_NAME } from "../../core/types.ts";
 import { BrandMark } from "../components/BrandMark.tsx";
 import { MangosteenWorkspace } from "../components/mangosteen/MangosteenWorkspace.tsx";
 import { Button } from "../components/ui/button.tsx";
 import type { ShellTier } from "../hooks/useActiveShell.ts";
 import { isDesktopApp, setDesktopBadgeCount } from "../lib/desktopBridge.ts";
+import { collectInboxTasks } from "../lib/inbox.ts";
 import { computeHubAttentionCount, syncAppBadge } from "../lib/pwa.ts";
 import { readCurrentTaskRoute } from "../lib/taskRoute.ts";
+import { cn } from "../lib/utils.ts";
 import { connectMangosteenWs, useHubStateQuery } from "../queries.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
 import { useUiStore } from "../stores/uiStore.ts";
-import { MobileOverview } from "./MobileOverview.tsx";
-import { MobilePreferencesSheet } from "./MobilePreferencesSheet.tsx";
+import { MobileOverview, MobileProjectsTab } from "./MobileOverview.tsx";
 import { MobileProjectTasks } from "./MobileProjectTasks.tsx";
+import { MobileSettingsTab } from "./MobileSettingsTab.tsx";
 
+type MobileTopTab = "inbox" | "projects" | "settings";
 type MobileScreen = "home" | "project" | "compose" | "task";
 
 function initialMobileScreen(): MobileScreen {
@@ -24,6 +28,54 @@ function initialMobileScreen(): MobileScreen {
   return "home";
 }
 
+function isTextInputElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA") return true;
+  if (tag === "INPUT") {
+    const type = ((el as HTMLInputElement).type || "text").toLowerCase();
+    return !["checkbox", "radio", "button", "submit", "reset", "file", "range", "color"].includes(type);
+  }
+  return (el as HTMLElement).isContentEditable === true;
+}
+
+function useSoftKeyboardActive(): boolean {
+  const [focusedInput, setFocusedInput] = useState(false);
+  const [compactHeight, setCompactHeight] = useState(() => {
+    if (typeof window === "undefined") return false;
+    const h = window.visualViewport?.height ?? window.innerHeight;
+    return h < 520;
+  });
+
+  useEffect(() => {
+    const syncFocus = () => {
+      setFocusedInput(isTextInputElement(document.activeElement));
+    };
+    const syncHeight = () => {
+      const h = window.visualViewport?.height ?? window.innerHeight;
+      setCompactHeight(h < 520);
+    };
+    const onFocusOut = () => {
+      window.setTimeout(syncFocus, 20);
+    };
+
+    syncFocus();
+    syncHeight();
+    document.addEventListener("focusin", syncFocus, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    window.addEventListener("resize", syncHeight);
+    window.visualViewport?.addEventListener("resize", syncHeight);
+    return () => {
+      document.removeEventListener("focusin", syncFocus, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+      window.removeEventListener("resize", syncHeight);
+      window.visualViewport?.removeEventListener("resize", syncHeight);
+    };
+  }, []);
+
+  return focusedInput || compactHeight;
+}
+
 export default function MobileShell({ shellTier = "compact" }: { shellTier?: ShellTier } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
@@ -31,10 +83,14 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
   const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
   const setSearchDialogOpen = useUiStore((s) => s.setSearchDialogOpen);
   const wsConnected = useStreamStore((s) => s.wsConnected);
+  const activeRuns = useStreamStore((s) => s.activeRuns);
+  const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
 
   const { data: hub, isPending, isError, refetch } = useHubStateQuery();
+  const [activeTab, setActiveTab] = useState<MobileTopTab>("inbox");
   const [screen, setScreen] = useState<MobileScreen>(initialMobileScreen);
   const [returnTo, setReturnTo] = useState<"home" | "project">("home");
+  const softKeyboardOpen = useSoftKeyboardActive();
 
   useEffect(() => connectMangosteenWs(), []);
 
@@ -69,10 +125,22 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
     }
   }, [selectedTaskId, screen, returnTo]);
 
+  const inboxAttentionCount = useMemo(() => {
+    if (!hub) return 0;
+    return collectInboxTasks(hub, activeRuns, pendingElicitations).attentionCount;
+  }, [hub, activeRuns, pendingElicitations]);
+
   const activeProjectName =
     activeProjectId === GENERAL_WORKSPACE_ID
       ? (hub?.generalWorkspace?.name || GENERAL_WORKSPACE_NAME)
       : (hub?.projects.find((p) => p.id === activeProjectId)?.name ?? "项目");
+
+  const defaultNewProjectId =
+    activeProjectId ??
+    hub?.activeProjectId ??
+    hub?.projects[0]?.id ??
+    hub?.generalWorkspace?.id ??
+    null;
 
   const openTask = (projectId: string, taskId: string, from: "home" | "project") => {
     setReturnTo(from);
@@ -87,18 +155,16 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
   const openCompose = (projectId?: string | null, from: "home" | "project" = "home") => {
     setReturnTo(from);
-    const targetProject =
-      projectId ??
-      activeProjectId ??
-      hub?.activeProjectId ??
-      hub?.projects[0]?.id ??
-      hub?.generalWorkspace?.id ??
-      null;
+    const targetProject = projectId ?? defaultNewProjectId;
+    if (targetProject) {
+      setActiveProjectId(targetProject, { history: "none" });
+    }
     selectTask(null, targetProject, { history: "replace" });
     setScreen("compose");
   };
 
-  const goHome = () => {
+  const goHome = (tab?: MobileTopTab) => {
+    if (tab) setActiveTab(tab);
     selectTask(null, null, { history: "push" });
     setScreen("home");
   };
@@ -113,6 +179,18 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
   };
 
   const showWorkspace = screen === "task" || screen === "compose";
+  const showBottomNav = !showWorkspace && screen === "home" && !softKeyboardOpen;
+  const showPortalFab =
+    showBottomNav && Boolean(hub) && (activeTab === "inbox" || activeTab === "projects");
+
+  const headerTitle =
+    screen === "project"
+      ? activeProjectName
+      : activeTab === "projects"
+        ? "项目"
+        : activeTab === "settings"
+          ? "设置"
+          : "Mangosteen";
 
   return (
     <main
@@ -121,15 +199,15 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
       className="mobile-workspace"
     >
       {!showWorkspace && (
-        <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-background px-2 py-1.5">
+        <header className="mobile-nav flex shrink-0 items-center gap-1 border-b border-border/80 bg-[var(--surface-paper)] px-2 py-1.5">
           {screen === "project" ? (
             <Button
               type="button"
               variant="ghost"
               size="icon-xl"
               className="size-11 shrink-0 text-brand"
-              aria-label="返回收件箱"
-              onClick={goHome}
+              aria-label="返回项目列表"
+              onClick={() => goHome("projects")}
             >
               <ChevronLeft className="size-6" />
             </Button>
@@ -139,11 +217,11 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
 
           <div className="min-w-0 flex-1">
             <div className="truncate text-base font-semibold leading-tight">
-              {screen === "project" ? activeProjectName : "Mangosteen"}
+              {headerTitle}
             </div>
             <div role="status" className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
               <span
-                aria-hidden
+                aria-hidden="true"
                 className={
                   "size-1.5 shrink-0 rounded-full " +
                   (wsConnected ? "bg-success" : "bg-warning")
@@ -163,7 +241,6 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
           >
             <Search className="size-5" />
           </Button>
-          <MobilePreferencesSheet />
         </header>
       )}
 
@@ -173,6 +250,8 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
           mobileCompose={screen === "compose"}
           onMobileBack={goBackFromTaskOrCompose}
         />
+      ) : screen === "home" && activeTab === "settings" ? (
+        <MobileSettingsTab />
       ) : isError && !hub ? (
         <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm text-muted-foreground">无法连接到主控 Hub，请检查网络。</p>
@@ -191,17 +270,83 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
           onSelectTask={(taskId) => openTask(activeProjectId, taskId, "project")}
           onNewTask={() => openCompose(activeProjectId, "project")}
         />
+      ) : hub && activeTab === "projects" ? (
+        <MobileProjectsTab
+          hub={hub}
+          onOpenProject={openProject}
+        />
       ) : hub ? (
         <MobileOverview
           hub={hub}
           onOpenTask={(projectId, taskId) => openTask(projectId, taskId, "home")}
-          onOpenProject={openProject}
-          onNewTask={(projectId) => {
-            if (projectId) setActiveProjectId(projectId, { history: "none" });
-            openCompose(projectId, "home");
-          }}
         />
       ) : null}
+
+      {/* 3-Tab Bottom Navigation Bar (hidden inside task/compose or when soft keyboard is active) */}
+      {showBottomNav && (
+        <nav
+          aria-label="底部导航"
+          data-testid="mobile-bottom-nav"
+          className="grid shrink-0 grid-cols-3 border-t border-border/80 bg-[var(--surface-paper)] pb-[env(safe-area-inset-bottom,0px)]"
+        >
+          {(
+            [
+              { id: "inbox", label: "收件箱", icon: Inbox, badge: inboxAttentionCount },
+              { id: "projects", label: "项目", icon: FolderKanban, badge: 0 },
+              { id: "settings", label: "设置", icon: Settings, badge: 0 },
+            ] as const
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-testid={`mobile-tab-${tab.id}`}
+                onClick={() => setActiveTab(tab.id)}
+                className={cn(
+                  "relative flex h-14 flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors",
+                  active ? "font-semibold text-brand" : "text-muted-foreground active:text-foreground",
+                )}
+              >
+                <span className="relative inline-flex items-center justify-center">
+                  <Icon aria-hidden="true" className="size-5" />
+                  {tab.badge > 0 && (
+                    <span
+                      data-testid="mobile-tab-inbox-badge"
+                      className="absolute -top-1.5 -right-3 inline-grid min-w-4.5 place-items-center rounded-full border border-[var(--surface-paper)] bg-brand px-1 text-[10px] font-bold leading-4 text-brand-foreground tabular-nums"
+                    >
+                      {tab.badge > 99 ? "99+" : tab.badge}
+                    </span>
+                  )}
+                </span>
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
+
+      {/* Portal FAB (+ 新建) mounted to document.body, immune to parent transforms, hidden on keyboard/task/settings */}
+      {showPortalFab &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="pointer-events-none fixed inset-x-0 bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] z-[var(--z-sticky)] mx-auto flex max-w-[44rem] justify-end px-4">
+            <button
+              type="button"
+              data-testid="mobile-fab-new-task"
+              aria-label="新建任务"
+              onClick={() => openCompose(defaultNewProjectId, "home")}
+              className="mobile-primary pointer-events-auto inline-flex h-12 items-center gap-1.5 rounded-full px-4 text-sm font-semibold shadow-[var(--elev-3)] active:scale-[0.98]"
+            >
+              <Plus className="size-4" aria-hidden="true" />
+              <span>新建</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </main>
   );
 }
