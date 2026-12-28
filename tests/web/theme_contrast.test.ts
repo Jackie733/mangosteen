@@ -274,6 +274,7 @@ describe("applyResolvedThemeToDom theme-color meta synchronization", () => {
     const originalDocument = globalThis.document;
     try {
       const htmlAttrs = new Map<string, string>();
+      const htmlClasses = new Set<string>();
       const metaByIdAttrs = new Map<string, string>();
       const fallbackAttrs = new Map<string, string>();
 
@@ -286,6 +287,13 @@ describe("applyResolvedThemeToDom theme-color meta synchronization", () => {
       (globalThis as Record<string, unknown>).document = {
         documentElement: {
           setAttribute: (k: string, v: string) => htmlAttrs.set(k, v),
+          classList: {
+            toggle: (cls: string, force?: boolean) => {
+              if (force) htmlClasses.add(cls);
+              else htmlClasses.delete(cls);
+              return htmlClasses.has(cls);
+            },
+          },
         },
         getElementById: (id: string) => (id === "mgs-theme-color" ? makeMeta(metaByIdAttrs) : null),
         querySelector: () => makeMeta(fallbackAttrs),
@@ -294,10 +302,12 @@ describe("applyResolvedThemeToDom theme-color meta synchronization", () => {
       applyResolvedThemeToDom("dark", "dark");
       expect(htmlAttrs.get("data-theme")).toBe("dark");
       expect(htmlAttrs.get("data-theme-mode")).toBe("dark");
+      expect(htmlClasses.has("dark")).toBe(true);
       expect(metaByIdAttrs.get("content")).toBe(THEME_COLOR_META.dark);
       expect(fallbackAttrs.has("content")).toBe(false);
 
       applyResolvedThemeToDom("light", "system");
+      expect(htmlClasses.has("dark")).toBe(false);
       expect(metaByIdAttrs.get("content")).toBe(THEME_COLOR_META.light);
 
       // Case 2: #mgs-theme-color absent -> falls back to meta[name="theme-color"]

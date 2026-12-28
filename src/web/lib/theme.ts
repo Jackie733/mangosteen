@@ -80,6 +80,7 @@ export function applyResolvedThemeToDom(
 ): void {
   if (typeof document === "undefined") return;
   document.documentElement.setAttribute("data-theme", resolvedTheme);
+  document.documentElement.classList?.toggle("dark", resolvedTheme === "dark");
   if (themeMode) {
     document.documentElement.setAttribute("data-theme-mode", themeMode);
   }

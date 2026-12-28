@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useLayoutEffect, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { AlertTriangle } from "lucide-react";
 import { createRoot } from "react-dom/client";
@@ -14,9 +14,11 @@ import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
 import { useActiveShell, type ActiveShell, type ShellTier } from "./hooks/useActiveShell.ts";
 import { isDesktopApp, openDesktopLauncher } from "./lib/desktopBridge.ts";
 import { gatewayAuthRequired, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
+import { registerMangosteenServiceWorker } from "./lib/pwa.ts";
 import { CopyTaskLink } from "./mobile/CopyTaskLink.tsx";
 import { usePhoneViewport } from "./mobile/usePhoneViewport.ts";
 import { queryClient, useAuthQuery } from "./queries.ts";
+import { useUiStore } from "./stores/uiStore.ts";
 
 class RootErrorBoundary extends Component<
   { children: ReactNode },
@@ -215,6 +217,37 @@ function App() {
   useLayoutEffect(() => {
     document.documentElement.dataset.shellTier = shellTier;
   }, [shellTier]);
+
+  useEffect(() => {
+    if (!isDesktopApp()) {
+      void registerMangosteenServiceWorker();
+    }
+    if (
+      typeof navigator === "undefined" ||
+      !("serviceWorker" in navigator) ||
+      typeof navigator.serviceWorker?.addEventListener !== "function"
+    ) {
+      return;
+    }
+    const onSwMessage = (event: MessageEvent) => {
+      const data = event.data as {
+        type?: unknown;
+        projectId?: string | null;
+        taskId?: string | null;
+      } | null;
+      if (data?.type !== "mgs.notification.click") return;
+      if (typeof data.taskId !== "string" || !data.taskId) return;
+      const ui = useUiStore.getState();
+      ui.selectTask(
+        data.taskId,
+        typeof data.projectId === "string" ? data.projectId : ui.activeProjectId,
+      );
+    };
+    navigator.serviceWorker.addEventListener("message", onSwMessage);
+    return () => {
+      navigator.serviceWorker.removeEventListener("message", onSwMessage);
+    };
+  }, []);
 
   return (
     <div data-shell-tier={shellTier} className="contents">

@@ -11,7 +11,12 @@ import {
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 import { createWebAssets } from "../../src/server/web_assets.ts";
 import { computeWsReconnectDelay, WS_BACKOFF_DELAYS_MS } from "../../src/web/queries.ts";
-import { isPwaSecureContext, registerMangosteenServiceWorker, syncAppBadge } from "../../src/web/lib/pwa.ts";
+import {
+  computeHubAttentionCount,
+  isPwaSecureContext,
+  registerMangosteenServiceWorker,
+  syncAppBadge,
+} from "../../src/web/lib/pwa.ts";
 import { deliverDesktopNotification } from "../../src/web/lib/desktopNotifications.ts";
 
 const ROOT = path.resolve(import.meta.dir, "../..");
@@ -380,6 +385,14 @@ describe("PWA client helpers & WS reconnect backoff", () => {
 
       expect(await syncAppBadge(0)).toBe(true);
       expect(state.clearedBadge).toBe(true);
+
+      expect(
+        computeHubAttentionCount({
+          projects: [{ attentionCount: 2 }, { attentionCount: 0 }, {}],
+          generalWorkspace: { attentionCount: 3 },
+        }),
+      ).toBe(5);
+      expect(computeHubAttentionCount({ projects: [], generalWorkspace: null })).toBe(0);
     } finally {
       (globalThis as Record<string, unknown>).window = origWindow;
       (globalThis as Record<string, unknown>).navigator = origNavigator;

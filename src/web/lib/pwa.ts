@@ -49,6 +49,15 @@ export async function registerMangosteenServiceWorker(options?: {
   }
 }
 
+export function computeHubAttentionCount(hub: {
+  projects: ReadonlyArray<{ attentionCount?: number }>;
+  generalWorkspace?: { attentionCount?: number } | null;
+}): number {
+  const projectAttention = hub.projects.reduce((sum, p) => sum + (p.attentionCount ?? 0), 0);
+  const generalAttention = hub.generalWorkspace?.attentionCount ?? 0;
+  return projectAttention + generalAttention;
+}
+
 export async function syncAppBadge(count: number): Promise<boolean> {
   if (typeof window === "undefined" || typeof navigator === "undefined") return false;
   if (!isPwaSecureContext()) return false;

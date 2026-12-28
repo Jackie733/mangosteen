@@ -5,6 +5,8 @@ import { BrandMark } from "../components/BrandMark.tsx";
 import { MangosteenWorkspace } from "../components/mangosteen/MangosteenWorkspace.tsx";
 import { Button } from "../components/ui/button.tsx";
 import type { ShellTier } from "../hooks/useActiveShell.ts";
+import { isDesktopApp, setDesktopBadgeCount } from "../lib/desktopBridge.ts";
+import { computeHubAttentionCount, syncAppBadge } from "../lib/pwa.ts";
 import { readCurrentTaskRoute } from "../lib/taskRoute.ts";
 import { connectMangosteenWs, useHubStateQuery } from "../queries.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
@@ -35,6 +37,16 @@ export default function MobileShell({ shellTier = "compact" }: { shellTier?: She
   const [returnTo, setReturnTo] = useState<"home" | "project">("home");
 
   useEffect(() => connectMangosteenWs(), []);
+
+  useEffect(() => {
+    if (!hub) return;
+    const totalAttention = computeHubAttentionCount(hub);
+    if (isDesktopApp()) {
+      void setDesktopBadgeCount(totalAttention);
+    } else {
+      void syncAppBadge(totalAttention);
+    }
+  }, [hub]);
 
   useEffect(() => {
     const onPopState = () => {

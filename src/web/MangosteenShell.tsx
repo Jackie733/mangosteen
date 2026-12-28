@@ -12,6 +12,7 @@ import {
   subscribeDesktopMenuAction,
   subscribeDesktopNavigate,
 } from "./lib/desktopBridge.ts";
+import { computeHubAttentionCount, syncAppBadge } from "./lib/pwa.ts";
 import {
   focusComposerInput,
   isQuickNewTaskShortcut,
@@ -59,10 +60,13 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
   }, [desktopNotifications]);
 
   useEffect(() => {
-    if (!isDesktopApp() || !hub) return;
-    const projectAttention = hub.projects.reduce((sum, p) => sum + (p.attentionCount ?? 0), 0);
-    const generalAttention = hub.generalWorkspace?.attentionCount ?? 0;
-    void setDesktopBadgeCount(projectAttention + generalAttention);
+    if (!hub) return;
+    const totalAttention = computeHubAttentionCount(hub);
+    if (isDesktopApp()) {
+      void setDesktopBadgeCount(totalAttention);
+    } else {
+      void syncAppBadge(totalAttention);
+    }
   }, [hub]);
 
   useEffect(() => {
