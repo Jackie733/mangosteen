@@ -722,9 +722,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
       await page.evaluate(() => {
         document.querySelector<HTMLElement>('[data-testid="sidebar-filter-closed"]')?.click();
       });
-      await page.waitForSelector(`[data-testid="sidebar-task-${taskA.id}"]`, { timeout: 10_000 });
+      await page.waitForSelector(`[data-testid="task-select-btn-${taskA.id}"]`, { timeout: 10_000 });
       await page.evaluate((id) => {
-        document.querySelector<HTMLElement>(`[data-testid="sidebar-task-${id}"]`)?.click();
+        document.querySelector<HTMLElement>(`[data-testid="task-select-btn-${id}"]`)?.click();
       }, taskA.id);
       await page.waitForSelector('[data-testid="delivery-dialog"]', { hidden: true, timeout: 10_000 });
       expect(
@@ -756,9 +756,9 @@ describe("Mangosteen v7 Browser E2E — Delivery & PR Lifecycle", () => {
       await page.evaluate(() => {
         document.querySelector<HTMLElement>('[data-testid="sidebar-filter-closed"]')?.click();
       });
-      await page.waitForSelector(`[data-testid="sidebar-task-${taskA.id}"]`, { timeout: 10_000 });
+      await page.waitForSelector(`[data-testid="task-select-btn-${taskA.id}"]`, { timeout: 10_000 });
       await page.evaluate((id) => {
-        document.querySelector<HTMLElement>(`[data-testid="sidebar-task-${id}"]`)?.click();
+        document.querySelector<HTMLElement>(`[data-testid="task-select-btn-${id}"]`)?.click();
       }, taskA.id);
       await page.waitForSelector('[data-testid="delivery-dialog"]', { hidden: true, timeout: 10_000 });
       await page.waitForSelector('[data-testid="task-delivery-bar"][data-delivery-kind="delivered_pr"]', {

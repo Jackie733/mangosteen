@@ -176,6 +176,9 @@ export function PlanDocumentPreview({
     const onResize = () => hide();
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
+        if (floatingRef.current) {
+          event.preventDefault();
+        }
         hide();
         clearSelection();
         return;
