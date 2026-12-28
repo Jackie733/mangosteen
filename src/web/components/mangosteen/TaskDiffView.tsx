@@ -1,4 +1,5 @@
 import {
+  ArrowRight,
   AtSign,
   ChevronDown,
   ChevronLeft,
@@ -26,6 +27,16 @@ import {
   openInDesktopEditor,
 } from "../../lib/desktopBridge.ts";
 import type { DiffLineComment } from "../../lib/diffComments.ts";
+import {
+  DIFF_COPY,
+  DIFF_MINUS_SIGN,
+  formatFileStatusLabel,
+  resolveDiffComparison,
+  resolveDiffEmptyState,
+  resolveDiffScopeStats,
+  resolveFileLineStats,
+  type DiffComparisonInput,
+} from "../../lib/diffLabels.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import {
   DIFF_LINE_WINDOW,
@@ -37,7 +48,7 @@ import {
 import { cn } from "../../lib/utils.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
-import { Empty, EmptyContent, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "../ui/empty.tsx";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group.tsx";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
@@ -147,20 +158,26 @@ function FileList({ files, patches, selected, onSelect, searchRef, scrollable = 
     >
       {shown.map((file) => {
         const filePatch = patches.get(file.path);
-        const hasLineStats = Boolean(
-          filePatch?.kind === "text" && (filePatch.additions > 0 || filePatch.deletions > 0),
-        );
+        const lineStats = resolveFileLineStats(file, filePatch);
+        const hasLineStats = Boolean(lineStats?.hasStats);
         return (
           <li key={file.path}>
             <button type="button" aria-current={file.path === selected ? "true" : undefined}
               aria-label={file.path} className="task-diff-file" onClick={() => onSelect(file.path)}
             >
-              <span className="task-diff-file-status" aria-hidden="true" data-status={file.status}>{file.status}</span>
+              <span
+                className="task-diff-file-status"
+                aria-hidden="true"
+                data-status={file.status}
+                title={formatFileStatusLabel(file.status)}
+              >
+                {file.status}
+              </span>
               <FileName path={file.path} />
-              {hasLineStats && filePatch && (
+              {hasLineStats && lineStats && (
                 <span className="task-diff-file-stats" aria-hidden="true">
-                  {filePatch.additions > 0 && <span className="task-diff-stat-add">+{filePatch.additions}</span>}
-                  {filePatch.deletions > 0 && <span className="task-diff-stat-del">−{filePatch.deletions}</span>}
+                  {lineStats.additions > 0 && <span className="task-diff-stat-add">+{lineStats.additions}</span>}
+                  {lineStats.deletions > 0 && <span className="task-diff-stat-del">{DIFF_MINUS_SIGN}{lineStats.deletions}</span>}
                 </span>
               )}
             </button>
@@ -398,6 +415,7 @@ export function TaskDiffView({
   taskId,
   worktreePath = null,
   nodeId = null,
+  comparison: comparisonInput,
   observation,
   stats,
   request,
@@ -420,6 +438,7 @@ export function TaskDiffView({
   taskId?: string | null;
   worktreePath?: string | null;
   nodeId?: string | null;
+  comparison?: DiffComparisonInput | null;
   observation: GitObservation | undefined;
   stats: TaskDiffStats;
   request: { loading: boolean; fetching: boolean; failed: boolean; refresh: () => void };
@@ -477,6 +496,25 @@ export function TaskDiffView({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const patches = useMemo(() => indexFilePatches(observation), [observation]);
+  const comparison = useMemo(
+    () =>
+      resolveDiffComparison({
+        ...comparisonInput,
+        baseHead: comparisonInput?.baseHead ?? observation?.baselineHead ?? null,
+        filesScope: comparisonInput?.filesScope ?? observation?.filesScope ?? null,
+        baselineAvailable: comparisonInput?.baselineAvailable ?? observation?.baselineAvailable ?? true,
+      }),
+    [comparisonInput, observation?.baselineHead, observation?.filesScope, observation?.baselineAvailable],
+  );
+  const scopeStats = useMemo(
+    () =>
+      resolveDiffScopeStats({
+        stats,
+        displayedFilesCount: observation ? files.length : null,
+        diffTruncated: observation?.diffTruncated,
+      }),
+    [stats, observation, files.length],
+  );
 
   const matchedPendingTarget =
     targetFile && targetFile.id !== appliedTargetId && files.some((f) => f.path === targetFile.path)
@@ -501,6 +539,7 @@ export function TaskDiffView({
   }
   if (!panelOpen && pickerOpen) setPickerOpen(false);
   const patch = file ? patches.get(file.path) : undefined;
+  const selectedFileStats = file ? resolveFileLineStats(file, patch) : null;
   const currentLineTarget =
     activeLineTarget && file && activeLineTarget.path === file.path ? activeLineTarget : null;
 
@@ -554,10 +593,23 @@ export function TaskDiffView({
     );
   } else if (observation?.diffStatus === "unavailable") {
     isStatusBlock = true;
-    content = observation.diffReason ?? "当前无法生成 Diff";
+    const emptyState = resolveDiffEmptyState({
+      diffStatus: observation.diffStatus,
+      diffReason: observation.diffReason,
+      comparison,
+    });
+    content = (
+      <Empty className="gap-2 py-8 px-4" data-testid="task-diff-unavailable">
+        <EmptyHeader className="gap-1">
+          <FileDiff aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
+          <EmptyTitle className="text-xs font-medium">{emptyState.title}</EmptyTitle>
+          <EmptyDescription className="text-xs">{emptyState.description}</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    );
   } else if (patch?.kind === "binary" || patch?.kind === "omitted") {
     const fallbackLabel =
-      patch.kind === "omitted" ? "文件内容已省略" : "二进制文件";
+      patch.kind === "omitted" ? DIFF_COPY.omittedFile : DIFF_COPY.binaryFile;
     if (file && taskId && file.status !== "D" && DIFF_IMAGE_EXT_RE.test(file.path)) {
       content = (
         <DiffBinaryImagePreview
@@ -589,14 +641,20 @@ export function TaskDiffView({
     content = <pre className="task-diff-metadata">{patch.metadata.trimEnd()}</pre>;
   } else if (file || (observation && observation.diffStatus !== "empty")) {
     isStatusBlock = true;
-    content = observation?.diffTruncated ? "补丁因截断未包含" : "无可预览补丁";
+    content = observation?.diffTruncated ? DIFF_COPY.truncatedPatch : DIFF_COPY.noPatchPreview;
   } else if (observation) {
     isStatusBlock = true;
+    const emptyState = resolveDiffEmptyState({
+      diffStatus: observation.diffStatus,
+      diffReason: observation.diffReason,
+      comparison,
+    });
     content = (
-      <Empty className="gap-2 py-8 px-4">
+      <Empty className="gap-2 py-8 px-4" data-testid="task-diff-empty">
         <EmptyHeader className="gap-1">
           <FileDiff aria-hidden="true" className="mb-1 size-5 text-muted-foreground/70" />
-          <EmptyTitle className="text-xs font-medium">暂无代码改动</EmptyTitle>
+          <EmptyTitle className="text-xs font-medium">{emptyState.title}</EmptyTitle>
+          <EmptyDescription className="text-xs">{emptyState.description}</EmptyDescription>
         </EmptyHeader>
       </Empty>
     );
@@ -604,14 +662,38 @@ export function TaskDiffView({
 
   return (
     <div ref={layoutRef} className="task-diff" data-testid="task-diff">
+      <div
+        className="task-diff-comparison"
+        data-testid="task-diff-comparison"
+        title={comparison.directionLabel}
+        aria-label={comparison.ariaLabel}
+      >
+        <span className="task-diff-compare-side">
+          <span className="task-diff-compare-role">{comparison.baseRole}</span>
+          <span className="task-diff-compare-ref" data-testid="task-diff-base-ref" title={comparison.baseLabel}>
+            {comparison.baseLabel}
+          </span>
+        </span>
+        <ArrowRight aria-hidden="true" className="size-3 shrink-0 text-muted-foreground" />
+        <span className="task-diff-compare-side">
+          <span className="task-diff-compare-role">{comparison.candidateRole}</span>
+          <span
+            className="task-diff-compare-ref"
+            data-testid="task-diff-candidate-ref"
+            title={comparison.candidateLabel}
+          >
+            {comparison.candidateLabel}
+          </span>
+        </span>
+      </div>
       <div className="task-diff-toolbar">
-        <span className="task-diff-wide-count">{files.length} 文件</span>
+        <span className="task-diff-wide-count" data-testid="task-diff-file-count">{scopeStats.fileCountLabel}</span>
         <div className="task-diff-picker">
           <Popover open={pickerOpen} onOpenChange={setPickerOpen}>
             <PopoverTrigger render={<Button ref={triggerRef} variant="ghost" size="xs" disabled={!files.length} data-testid="task-diff-picker" />}>
-              {files.length} 文件 <ChevronDown aria-hidden="true" className="size-3" />
+              {scopeStats.shortFileCountLabel} <ChevronDown aria-hidden="true" className="size-3" />
             </PopoverTrigger>
-            <PopoverPopup align="start" initialFocus={searchRef} className="w-72" viewportClassName="p-0!">
+            <PopoverPopup align="start" initialFocus={searchRef} className="w-72 max-w-[calc(100vw-24px)]" viewportClassName="p-0!">
               <PopoverTitle className="sr-only">变更文件</PopoverTitle>
               <FileList files={files} patches={patches} selected={file?.path} searchRef={searchRef} onSelect={(path) => {
                 selectFileManually(path);
@@ -620,9 +702,9 @@ export function TaskDiffView({
             </PopoverPopup>
           </Popover>
         </div>
-        {stats.filesChanged > 0 && (
-          <span className="task-diff-stats" aria-label={`新增 ${stats.additions} 行，删除 ${stats.deletions} 行`}>
-            <span>+{stats.additions}</span> <span>−{stats.deletions}</span>
+        {scopeStats.hasChanges && (
+          <span className="task-diff-stats" data-testid="task-diff-stats" aria-label={scopeStats.ariaSummary}>
+            <span>{scopeStats.additionsLabel}</span> <span>{scopeStats.deletionsLabel}</span>
           </span>
         )}
         <div className="ms-auto flex shrink-0 items-center gap-1">
@@ -637,7 +719,7 @@ export function TaskDiffView({
         <div className="task-diff-signals">
           {signals}
           {observation?.diffTruncated && (
-            <Badge size="sm" variant="warning">Diff 已截断</Badge>
+            <Badge size="sm" variant="warning">{DIFF_COPY.truncatedBadge}</Badge>
           )}
           {request.failed && observation && (
             <Badge size="sm" variant="error">刷新失败</Badge>
@@ -653,7 +735,25 @@ export function TaskDiffView({
         <section className="task-diff-detail" aria-label="文件差异">
           {file && (
             <div className="task-diff-file-head">
+              <span
+                className="task-diff-file-status"
+                data-status={file.status}
+                title={formatFileStatusLabel(file.status)}
+                aria-label={`状态：${formatFileStatusLabel(file.status)}`}
+              >
+                {file.status}
+              </span>
               <div className="min-w-0 flex-1" data-testid="task-diff-selected"><FileName path={file.path} /></div>
+              {selectedFileStats?.hasStats && (
+                <span className="task-diff-file-head-stats" aria-hidden="true">
+                  {selectedFileStats.additions > 0 && (
+                    <span className="task-diff-stat-add">+{selectedFileStats.additions}</span>
+                  )}
+                  {selectedFileStats.deletions > 0 && (
+                    <span className="task-diff-stat-del">{DIFF_MINUS_SIGN}{selectedFileStats.deletions}</span>
+                  )}
+                </span>
+              )}
               <div className="flex shrink-0 items-center gap-0.5">
                 <Button size="icon-xs" variant="ghost" aria-label="上一个文件" title="上一个文件" disabled={selectedIndex === 0}
                   onClick={() => selectFileManually(files[selectedIndex - 1]!.path)}>

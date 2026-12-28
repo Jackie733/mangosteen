@@ -4,6 +4,7 @@ import { GENERAL_WORKSPACE_ID, type AgentRunRecord, type ModelTarget, type RunFa
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type HubStateResponse } from "../../api.ts";
 import { formatModelLabel } from "../../lib/models.ts";
+import { resolveDiffScopeStats } from "../../lib/diffLabels.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { invalidateProjectTasks } from "../../queries.ts";
 import { useDraftStore } from "../../stores/draftStore.ts";
@@ -82,8 +83,8 @@ export function TaskRecoveryBanner({
   const unavailableReview = isReview && (!failedRun.reviewInput?.snapshot || failedRun.rewound);
   const isContextOverflow = !isReview && category === "context_overflow";
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
-  const hasDiff =
-    !isGeneral && (detail.diffStats.filesChanged > 0 || detail.diffStats.additions > 0 || detail.diffStats.deletions > 0);
+  const diffScopeStats = resolveDiffScopeStats({ stats: detail.diffStats });
+  const hasDiff = !isGeneral && diffScopeStats.hasChanges;
   const draftKey = state.id;
   const pr = state.delivery?.pr ?? null;
 
@@ -205,7 +206,7 @@ export function TaskRecoveryBanner({
               {unavailableReview && <span>原审查版本不可用，请使用 /review 审查当前版本。</span>}
               {isInterrupted && hasDiff && (
                 <Badge size="sm" variant="secondary" className="font-mono tabular-nums">
-                  +{detail.diffStats.additions} -{detail.diffStats.deletions} · {detail.diffStats.filesChanged} 文件
+                  {diffScopeStats.shortFileCountLabel} · {diffScopeStats.additionsLabel} {diffScopeStats.deletionsLabel}
                 </Badge>
               )}
             </>
