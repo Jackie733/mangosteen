@@ -86,7 +86,7 @@ import { Input } from "../ui/input.tsx";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { getGlobalSearchShortcutHint } from "./GlobalSearchDialog.tsx";
-import { TaskListErrorState } from "./LoadingStates.tsx";
+import { HubStateErrorState, HubStateLoadingState, TaskListErrorState } from "./LoadingStates.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
 
 const GENERAL_PREVIEW_LIMIT = 5;
@@ -101,6 +101,18 @@ function projectCollapseKey(key: string): string {
 
 function isAttentionStatus(status: TaskDerivedStatus): boolean {
   return status === "needs_attention" || status === "checks_failed" || status === "review_concern";
+}
+
+export type HubSidebarStatus = "loading" | "error" | "ready";
+
+export function resolveHubSidebarStatus(input: {
+  hasData: boolean;
+  isLoading: boolean;
+  isError: boolean;
+}): HubSidebarStatus {
+  if (input.hasData) return "ready";
+  if (input.isError) return "error";
+  return "loading";
 }
 
 export function shouldShowTaskListError(input: {
@@ -1242,8 +1254,19 @@ export function Sidebar() {
   const expandSidebarSections = useUiStore((s) => s.expandSidebarSections);
   const showToast = useUiStore((s) => s.showToast);
 
-  const { data: hub } = useHubStateQuery();
-  const { data: localProject } = useProjectQuery(activeProjectId, !hub?.hubMode);
+  const {
+    data: hub,
+    isLoading: hubLoading,
+    isError: hubError,
+    error: hubFetchError,
+    refetch: refetchHub,
+  } = useHubStateQuery();
+  const hubStatus = resolveHubSidebarStatus({
+    hasData: Boolean(hub),
+    isLoading: hubLoading,
+    isError: hubError,
+  });
+  const { data: localProject } = useProjectQuery(activeProjectId, Boolean(hub && !hub.hubMode));
 
   const [dirtyCloseTarget, setDirtyCloseTarget] = useState<{ task: TaskSummary; projectId: string | null } | null>(null);
   const [forceDeleteTarget, setForceDeleteTarget] = useState<{ task: TaskSummary; projectId: string | null } | null>(null);
@@ -1261,12 +1284,13 @@ export function Sidebar() {
   const quickShortcutHint = getQuickNewTaskShortcutHint();
   const searchShortcutHint = getGlobalSearchShortcutHint();
   const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, quickShortcutHint);
-  const isNewTaskCanvasActive = selectedTaskId === null && !quickTarget.disabled;
+  const quickNewTaskDisabled = quickTarget.disabled || hubStatus !== "ready";
+  const isNewTaskCanvasActive = selectedTaskId === null && !quickNewTaskDisabled;
   const isQuickTargetGeneral = quickTarget.projectId === GENERAL_WORKSPACE_ID;
   const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
 
   const handleQuickNewTask = () => {
-    if (quickTarget.disabled) return;
+    if (quickNewTaskDisabled) return;
     if (hub?.hubMode && quickTarget.projectId && quickTarget.projectId !== hub.activeProjectId) {
       void api.activateHubProject(quickTarget.projectId).catch(() => {});
     }
@@ -1278,41 +1302,40 @@ export function Sidebar() {
   };
 
   const multiNode = isMultiNodeHub(hub);
-  const projects: SidebarProjectView[] = useMemo(
-    () =>
-      hub?.hubMode
-        ? (hub.projects as HubProjectSummary[]).map((p) => ({
-            id: p.id,
-            name: p.name,
-            root: p.root,
-            pinned: Boolean(p.pinned),
-            isGitRepo: p.isGitRepo,
-            openCount: p.openCount,
-            attentionCount: p.attentionCount,
-            runningCount: p.runningCount,
-            initialized: p.initialized,
-            nodeId: p.nodeId ?? LOCAL_NODE_ID,
-            nodeName: p.nodeName ?? "本机",
-            nodeOnline: p.nodeOnline !== false,
-          }))
-        : [
-            {
-              id: null,
-              name: localProject?.project?.name ?? "当前项目",
-              root: localProject?.root ?? "",
-              pinned: false,
-              isGitRepo: true,
-              openCount: 0,
-              attentionCount: 0,
-              runningCount: (localProject?.activeRuns ?? []).length,
-              initialized: localProject?.initialized ?? true,
-              nodeId: LOCAL_NODE_ID,
-              nodeName: "本机",
-              nodeOnline: true,
-            },
-          ],
-    [hub, localProject],
-  );
+  const projects: SidebarProjectView[] = useMemo(() => {
+    if (!hub) return [];
+    return hub.hubMode
+      ? (hub.projects as HubProjectSummary[]).map((p) => ({
+          id: p.id,
+          name: p.name,
+          root: p.root,
+          pinned: Boolean(p.pinned),
+          isGitRepo: p.isGitRepo,
+          openCount: p.openCount,
+          attentionCount: p.attentionCount,
+          runningCount: p.runningCount,
+          initialized: p.initialized,
+          nodeId: p.nodeId ?? LOCAL_NODE_ID,
+          nodeName: p.nodeName ?? "本机",
+          nodeOnline: p.nodeOnline !== false,
+        }))
+      : [
+          {
+            id: null,
+            name: localProject?.project?.name ?? "当前项目",
+            root: localProject?.root ?? "",
+            pinned: false,
+            isGitRepo: true,
+            openCount: 0,
+            attentionCount: 0,
+            runningCount: (localProject?.activeRuns ?? []).length,
+            initialized: localProject?.initialized ?? true,
+            nodeId: LOCAL_NODE_ID,
+            nodeName: "本机",
+            nodeOnline: true,
+          },
+        ];
+  }, [hub, localProject]);
 
   const sortedSingleNodeProjects = useMemo(() => sortProjectsForSidebar(projects), [projects]);
 
@@ -1452,7 +1475,7 @@ export function Sidebar() {
           <Button
             size="sm"
             variant={isNewTaskCanvasActive ? "secondary" : "outline"}
-            disabled={quickTarget.disabled}
+            disabled={quickNewTaskDisabled}
             title={quickNewTaskTooltip}
             aria-label={
               isQuickTargetGeneral
@@ -1496,95 +1519,106 @@ export function Sidebar() {
         {/* General Conversations + Device -> Project -> Task Tree */}
         <ScrollArea className="min-h-0 flex-1">
           <div className="group/closed-list pb-4">
-            {generalWorkspace && (
-              <SidebarGeneralSection
-                generalWorkspace={generalWorkspace}
-                filter={taskFilter}
-                onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
-                onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
+            {hubStatus === "loading" ? (
+              <HubStateLoadingState />
+            ) : hubStatus === "error" ? (
+              <HubStateErrorState
+                message={hubFetchError instanceof Error ? hubFetchError.message : undefined}
+                onRetry={() => refetchHub()}
               />
-            )}
+            ) : (
+              <>
+                {generalWorkspace && (
+                  <SidebarGeneralSection
+                    generalWorkspace={generalWorkspace}
+                    filter={taskFilter}
+                    onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
+                    onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
+                  />
+                )}
 
-            {hub?.hubMode && !multiNode && taskFilter === "open" && (
-              <div className="flex items-center justify-between gap-2 px-3 py-1">
-                <span className="text-[11px] font-medium text-muted-foreground">项目</span>
-                <Button
-                  type="button"
-                  size="icon-xs"
-                  variant="ghost"
-                  title="添加本地项目"
-                  aria-label="添加本地项目"
-                  data-testid="sidebar-add-project-btn"
-                  className="size-6 text-muted-foreground hover:text-foreground"
-                  onClick={() => {
-                    closeMobileSidebar();
-                    setAddProjectOpen(true, LOCAL_NODE_ID);
-                  }}
-                >
-                  <FolderPlus aria-hidden="true" className="size-3.5" />
-                </Button>
-              </div>
-            )}
-
-            {projects.length === 0 && !multiNode ? (
-              taskFilter === "open" ? (
-                <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-8"}>
-                  <EmptyHeader>
-                    <EmptyMedia variant="icon">
-                      <FolderGit2 aria-hidden="true" />
-                    </EmptyMedia>
-                    <EmptyTitle className="text-sm">尚未纳管项目</EmptyTitle>
-                  </EmptyHeader>
-                  <EmptyContent>
+                {hub?.hubMode && !multiNode && taskFilter === "open" && (
+                  <div className="flex items-center justify-between gap-2 px-3 py-1">
+                    <span className="text-[11px] font-medium text-muted-foreground">项目</span>
                     <Button
-                      size="sm"
-                      variant={generalWorkspace ? "outline" : "default"}
-                      onClick={() => setAddProjectOpen(true, LOCAL_NODE_ID)}
+                      type="button"
+                      size="icon-xs"
+                      variant="ghost"
+                      title="添加本地项目"
+                      aria-label="添加本地项目"
+                      data-testid="sidebar-add-project-btn"
+                      className="size-6 text-muted-foreground hover:text-foreground"
+                      onClick={() => {
+                        closeMobileSidebar();
+                        setAddProjectOpen(true, LOCAL_NODE_ID);
+                      }}
                     >
                       <FolderPlus aria-hidden="true" className="size-3.5" />
-                      <span>添加本地项目</span>
                     </Button>
-                  </EmptyContent>
-                </Empty>
-              ) : null
-            ) : !multiNode ? (
-              sortedSingleNodeProjects.map((proj) => (
-                <SidebarProjectItem
-                  key={proj.id ?? "__local__"}
-                  proj={proj}
-                  hubMode={Boolean(hub?.hubMode)}
-                  nested={false}
-                  filter={taskFilter}
-                  onRemoveProject={setRemoveProjectTarget}
-                  onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
-                  onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
-                />
-              ))
-            ) : (
-              (hub?.nodes ?? []).map((node) => (
-                <SidebarNodeGroup
-                  key={node.id}
-                  node={node}
-                  projects={projects.filter((p) => p.nodeId === node.id)}
-                  hubMode={Boolean(hub?.hubMode)}
-                  filter={taskFilter}
-                  onAddProjectForNode={(nodeId) => {
-                    closeMobileSidebar();
-                    setAddProjectOpen(true, nodeId);
-                  }}
-                  onRemoveProject={setRemoveProjectTarget}
-                  onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
-                  onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
-                />
-              ))
-            )}
-            {taskFilter === "closed" && (
-              <div
-                data-testid="sidebar-closed-empty"
-                className="block px-4 py-8 text-center text-xs text-muted-foreground group-has-[[data-closed-visible]]/closed-list:hidden"
-              >
-                暂无已关闭任务
-              </div>
+                  </div>
+                )}
+
+                {projects.length === 0 && !multiNode ? (
+                  taskFilter === "open" ? (
+                    <Empty className={generalWorkspace ? "gap-3 px-4 py-6" : "gap-3 px-4 py-8"}>
+                      <EmptyHeader>
+                        <EmptyMedia variant="icon">
+                          <FolderGit2 aria-hidden="true" />
+                        </EmptyMedia>
+                        <EmptyTitle className="text-sm">尚未纳管项目</EmptyTitle>
+                      </EmptyHeader>
+                      <EmptyContent>
+                        <Button
+                          size="sm"
+                          variant={generalWorkspace ? "outline" : "default"}
+                          onClick={() => setAddProjectOpen(true, LOCAL_NODE_ID)}
+                        >
+                          <FolderPlus aria-hidden="true" className="size-3.5" />
+                          <span>添加本地项目</span>
+                        </Button>
+                      </EmptyContent>
+                    </Empty>
+                  ) : null
+                ) : !multiNode ? (
+                  sortedSingleNodeProjects.map((proj) => (
+                    <SidebarProjectItem
+                      key={proj.id ?? "__local__"}
+                      proj={proj}
+                      hubMode={Boolean(hub?.hubMode)}
+                      nested={false}
+                      filter={taskFilter}
+                      onRemoveProject={setRemoveProjectTarget}
+                      onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
+                      onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
+                    />
+                  ))
+                ) : (
+                  (hub?.nodes ?? []).map((node) => (
+                    <SidebarNodeGroup
+                      key={node.id}
+                      node={node}
+                      projects={projects.filter((p) => p.nodeId === node.id)}
+                      hubMode={Boolean(hub?.hubMode)}
+                      filter={taskFilter}
+                      onAddProjectForNode={(nodeId) => {
+                        closeMobileSidebar();
+                        setAddProjectOpen(true, nodeId);
+                      }}
+                      onRemoveProject={setRemoveProjectTarget}
+                      onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
+                      onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
+                    />
+                  ))
+                )}
+                {taskFilter === "closed" && (
+                  <div
+                    data-testid="sidebar-closed-empty"
+                    className="block px-4 py-8 text-center text-xs text-muted-foreground group-has-[[data-closed-visible]]/closed-list:hidden"
+                  >
+                    暂无已关闭任务
+                  </div>
+                )}
+              </>
             )}
           </div>
         </ScrollArea>

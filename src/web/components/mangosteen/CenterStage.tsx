@@ -72,7 +72,7 @@ import { Button } from "../ui/button.tsx";
 import { Input } from "../ui/input.tsx";
 import { Skeleton } from "../ui/skeleton.tsx";
 import { Composer } from "./Composer.tsx";
-import { TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.tsx";
+import { HubStateErrorState, TaskDetailErrorState, TaskDetailLoadingState } from "./LoadingStates.tsx";
 import { MessageFeed } from "./MessageFeed.tsx";
 import { PromoteTaskDialog } from "./PromoteTaskDialog.tsx";
 import { QueryRefreshNotice } from "./QueryRefreshNotice.tsx";
@@ -153,12 +153,17 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
 
-  const { data: hub } = useHubStateQuery();
+  const {
+    data: hub,
+    isError: hubError,
+    error: hubFetchError,
+    refetch: refetchHub,
+  } = useHubStateQuery();
   const quickTarget = resolveQuickNewTaskTarget(hub, activeProjectId);
   const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, getQuickNewTaskShortcutHint());
 
   const handleQuickNewTask = () => {
-    if (quickTarget.disabled) return;
+    if (quickTarget.disabled || !hub) return;
     if (hub?.hubMode && quickTarget.projectId && quickTarget.projectId !== hub.activeProjectId) {
       void api.activateHubProject(quickTarget.projectId).catch(() => {});
     }
@@ -635,7 +640,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       );
   const { data: localProjectData } = useProjectQuery(
     activeProjectId,
-    isNewCanvas && !isGeneral && !hub?.hubMode,
+    isNewCanvas && !isGeneral && Boolean(hub && !hub.hubMode),
   );
   const activeHubProject = hub?.hubMode && !isGeneral
     ? (hub.projects.find((p) => p.id === activeProjectId) ??
@@ -684,8 +689,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
               </Button>
               <Button
                 size="icon-xs"
-                variant={selectedTaskId === null && !quickTarget.disabled ? "secondary" : "ghost"}
-                disabled={quickTarget.disabled}
+                variant={selectedTaskId === null && !quickTarget.disabled && Boolean(hub) ? "secondary" : "ghost"}
+                disabled={quickTarget.disabled || !hub}
                 title={quickNewTaskTooltip}
                 aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
                 data-testid="header-new-task-btn"
@@ -931,6 +936,14 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
           onRetryDiff={delivery.retryDiff}
           receiptRef={delivery.receiptRef}
           prLinkRef={delivery.prLinkRef}
+        />
+      )}
+
+      {!hub && hubError && !sidebarOpen && (
+        <HubStateErrorState
+          className="shrink-0 px-3 pt-2 pb-0 sm:px-4"
+          message={hubFetchError instanceof Error ? hubFetchError.message : undefined}
+          onRetry={() => refetchHub()}
         />
       )}
 
