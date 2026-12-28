@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { describe, expect } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -80,7 +81,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
 
     const generalRootRef = { root: path.join(hubDir, "general") };
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([makeGeneralMockDriver(generalRootRef)]),
     });
     const server = await startMangosteenServer({
@@ -286,7 +287,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
     const generalRootRef = { root: ensureGeneralWorkspaceInitializedSync().root };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([makeGeneralMockDriver(generalRootRef)]),
     });
     const server = await startMangosteenServer({
@@ -545,7 +546,7 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mediaDriver]),
     });
     const server = await startMangosteenServer({

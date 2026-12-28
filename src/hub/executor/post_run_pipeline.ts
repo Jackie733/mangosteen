@@ -46,7 +46,7 @@ import type { ElicitationBroker } from "../elicitation_broker.ts";
 import { collectAndIngestRunMedia, type PreRunImageSnapshot } from "../media_ingest.ts";
 import { computeRunCost, type ResolvedModelPriceSpec } from "../pricing.ts";
 import { buildMessageTimelineBlocks, parseReviewReportFromReply, summarizeTraceSteps } from "../prompt.ts";
-import { classifyRateLimitOrQuotaError } from "../routing.ts";
+import { classifyRateLimitOrQuotaError, recoveryHint } from "../routing.ts";
 import { recordModelRunOutcome } from "../telemetry.ts";
 import type { LaunchedRunContext, RunSupervisor } from "./run_supervisor.ts";
 import type { SessionCoordinator } from "./session_coordinator.ts";
@@ -83,6 +83,7 @@ export interface AttachCompletionInput {
   modelSpec: ResolvedModelPriceSpec;
   outputLanguage?: OutputLanguage;
   mcpSignature?: string;
+  reuseKey?: string;
   launched: LaunchedRunContext;
 }
 
@@ -479,6 +480,19 @@ export class PostRunPipeline {
                         ? "infra_error"
                         : "execution_error";
 
+          const recovery =
+            status === "failed" && !timedOut
+              ? rateLimitKind
+                ? (() => {
+                    const fromErr = driverResult.errorMessage
+                      ? recoveryHint(driverResult.errorMessage, rateLimitKind, endedAt)
+                      : undefined;
+                    return fromErr?.cooldownMs !== undefined
+                      ? fromErr
+                      : recoveryHint(rateLimitInput, rateLimitKind, endedAt);
+                  })()
+                : recoveryHint(driverResult.errorMessage || handle.rawLog, null, endedAt)
+              : undefined;
           const errorSummary =
             status === "succeeded"
               ? undefined
@@ -488,11 +502,9 @@ export class PostRunPipeline {
                   ? "已手动停止"
                   : timedOut
                     ? timeoutDetail.message || "运行超时"
-                    : rateLimitKind === "quota_exhausted"
-                      ? "触发模型订阅/API 额度耗尽"
-                      : rateLimited
-                        ? "触发模型限流（429）"
-                        : degradedEmptyReply
+                    : recovery
+                      ? recovery.message
+                      : degradedEmptyReply
                           ? `模型返回空响应（输入 ${preUsage?.inputTokens ?? prePeakCtx} / 输出 ${preUsage?.outputTokens ?? 0} tokens），疑似触及上下文窗口上限，建议执行 /compact 后重试`
                           : spawnErrorMsg || driverResult.errorMessage || `进程异常退出（code ${exitCode ?? "?"}）`;
 
@@ -540,7 +552,7 @@ export class PostRunPipeline {
               timedOut,
               ...(handle.modelFallback ? { modelFallback: true } : {}),
               ...(traceFinal.toolCallsCount !== undefined ? { toolCalls: traceFinal.toolCallsCount } : {}),
-              ...(rateLimited ? { cooldownMs: 5 * 60_000 } : {}),
+              ...(rateLimited ? { cooldownMs: recovery?.cooldownMs ?? 5 * 60_000 } : {}),
               ...(effectiveUsage
                 ? {
                     tokens: effectiveUsage.totalTokens,
@@ -832,6 +844,7 @@ export class PostRunPipeline {
                 action: opts.action,
                 outputLanguage,
                 mcpSignature,
+                reuseKey: input.reuseKey,
               });
             }
           } else if (!succeeded && !handle.cancelled && !hibernation.hibernated) {

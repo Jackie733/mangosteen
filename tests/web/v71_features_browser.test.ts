@@ -1,16 +1,20 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect } from "bun:test";
+import { afterEach, describe, expect } from "bun:test";
 import type { Page } from "puppeteer-core";
 import { createTask, createTaskWorktree, enqueueTurn, initProject, readTaskState } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
+import { clearModelCooldown } from "../../src/hub/telemetry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
+
+// The simulated 429s affect the provider pool across executors in the same process.
+afterEach(() => { clearModelCooldown("codex", "gpt-5.4"); });
 
 function makeHarness(
   id: "codex" | "agy",
@@ -22,6 +26,7 @@ function makeHarness(
     id,
     label,
     subscription: "test",
+    billingMode: "subscription",
     installed: true,
     executable: process.execPath,
     defaultModel: modelId,
@@ -148,6 +153,7 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
       expect(bannerCategory).toBe("quota_exhausted");
       const bannerText = await page.$eval('[data-testid="task-recovery-banner"]', (el) => el.textContent ?? "");
       expect(bannerText).toContain("额度已耗尽");
+      expect(bannerText).toContain("重置时间未知");
       expect(bannerText).toContain("换模型继续");
       expect(bannerText).toContain("gemini-3.1-pro-high");
       expect(bannerText).toContain("继续执行队列 (1)");

@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto";
 import * as path from "node:path";
 import { taskAttachmentsDir, attachmentFileName } from "../core/attachments.ts";
-import { isGeneratedCheckFixPrompt } from "../core/check_fix_prompt.ts";
-import { isGeneratedReviewFixPrompt } from "../core/review_fix_prompt.ts";
+import { MangosteenError } from "../core/errors.ts";
 import {
   findNextToolNameAfter,
   isBriefPreToolCommentary,
@@ -44,6 +43,8 @@ import {
 import { estimateTokens } from "./pricing.ts";
 import {
   buildHotBriefEntries,
+  recentRequirements,
+  isOriginalUserRequest,
   computePlanHash,
   digestMessagesFairlyWithMetrics,
   maxMinFairAllocations,
@@ -67,7 +68,110 @@ export interface BuiltPromptWithMetrics {
   truncatedSections: string[];
 }
 
-function finalizePromptSections(entries: BuiltPromptSectionEntry[]): BuiltPromptWithMetrics {
+/** The existing handoff ceiling also applies to small model windows. Reserve response
+ * space before packing input, using a conservative three UTF-8 bytes per estimated token. */
+export function promptBudgetBytes(windowTokens?: number, request = ""): number {
+  const envelope = 64 * 1024 + Buffer.byteLength(request);
+  if (!windowTokens || windowTokens < 0) return envelope;
+  const output = Math.min(4096, Math.ceil(windowTokens / 4));
+  return Math.min(envelope, Math.floor((windowTokens - output) * 3));
+}
+
+const REQUIRED = new Set([
+  "role_prefix", "review_role", "delivery_role", "mode_switch", "mode_directive", "task_workspace",
+  "user_message", "user_focus", "output_format",
+]);
+const RETENTION_RANK: Readonly<Record<string, number>> = {
+  mentions: 95,
+  attachments: 95,
+  recent_requests: 90,
+  previous_findings: 80,
+  waived_findings: 80,
+  workspace_status: 80,
+  external_code_changes: 80,
+  upstream_base_drift: 80,
+  language_reminder: 80,
+  mcp_servers: 80,
+  active_skill: 75,
+  incremental_diff: 70,
+  worktree_diff: 65,
+  changed_files: 60,
+  original_request: 55,
+  checks_snapshot: 50,
+  review_snapshot: 50,
+  compacted_and_working_set: 45,
+  conversation_delta: 30,
+  prior_context: 25,
+  plan_delta: 20,
+  plan: 15,
+  available_skills: 12,
+  task_title: 5,
+  commit_style_samples: 4,
+  background_conversation: 3,
+};
+function retention(key: string): number {
+  if (REQUIRED.has(key)) return 100;
+  return RETENTION_RANK[key] ?? 40;
+}
+
+// Allocate by importance, preserving prefix cache order and the current message at the tail.
+function fitContext(entries: BuiltPromptSectionEntry[], budget: number): void {
+  const available = budget - Math.max(0, entries.length - 1) * 2;
+  const omission = "\n[部分背景已截断。按需查阅本任务的 handoff.md、plan.md 或工作区。]";
+  const omissionBytes = Buffer.byteLength(omission, "utf8");
+  const ordered = [...entries].sort((a, b) => retention(b.key) - retention(a.key));
+  for (const entry of ordered) {
+    if (entry.key !== "user_message") entry.text = sanitizeOutput(entry.text, Number.MAX_SAFE_INTEGER).text;
+    if (entry.key === "plan" || entry.key === "plan_delta") {
+      entry.text = "Draft only. Newer user instructions supersede this plan.\n" + entry.text;
+    }
+  }
+  const totalBytes = ordered.reduce((n, entry) => n + Buffer.byteLength(entry.text, "utf8"), 0);
+  const overflow = totalBytes > available;
+  let requiredBytes = 0;
+  for (const entry of ordered) {
+    if (REQUIRED.has(entry.key)) {
+      requiredBytes += Buffer.byteLength(entry.text, "utf8");
+    }
+  }
+  if (requiredBytes > available) {
+    throw new MangosteenError("invalid_input", "本轮请求与必要指令超过上下文预算，请缩短请求或将长文改为附件");
+  }
+  let remaining = available - requiredBytes;
+  // Reserve omission notice bytes strictly from non-required budget so REQUIRED entries that fit
+  // in `budget` are never falsely rejected when droppable background causes overflow.
+  const canAppendOmission = overflow && remaining >= omissionBytes;
+  if (canAppendOmission) {
+    remaining -= omissionBytes;
+  }
+  for (const entry of ordered) {
+    if (REQUIRED.has(entry.key)) continue;
+    const entryBytes = Buffer.byteLength(entry.text, "utf8");
+    if (entryBytes > remaining) {
+      const allowed = Math.max(0, remaining);
+      if (allowed === 0) {
+        entry.text = "";
+      } else if (entry.key === "recent_requests" && allowed >= 256) {
+        const clipped = clipHeadTailUtf8(entry.text, 100, allowed - 240, { alreadySanitized: true });
+        entry.text = Buffer.byteLength(clipped.text, "utf8") > allowed
+          ? sanitizeOutput(clipped.text, allowed).text
+          : clipped.text;
+      } else {
+        entry.text = sanitizeOutput(entry.text, allowed).text;
+      }
+      entry.truncated = true;
+    }
+    remaining = Math.max(0, remaining - Buffer.byteLength(entry.text, "utf8"));
+  }
+  if (canAppendOmission) {
+    const truncated = entries.find(e => e.truncated && e.text && !REQUIRED.has(e.key)) ??
+      entries.find(e => e.truncated && !REQUIRED.has(e.key));
+    if (truncated) truncated.text += omission;
+  }
+}
+
+function finalizePromptSections(entries: BuiltPromptSectionEntry[], budget = 64 * 1024): BuiltPromptWithMetrics {
+  fitContext(entries, budget);
   const sections: HandoffSectionMetric[] = [];
   const truncatedSections: string[] = [];
   const contextParts: string[] = [];
@@ -213,10 +317,6 @@ function formatRecentHistoryWithMetrics(
   };
 }
 
-function isUserRequest(message: TaskMessage): boolean {
-  return message.role === "user" && (!message.slashCommand || message.slashCommand === "plan");
-}
-
 function formatOriginalRequest(request: TaskMessage): string {
   return `### Original Task Request\n${clipHeadTailUtf8(request.text, 6000, 4000).text}`;
 }
@@ -306,6 +406,7 @@ function buildTaskWorkspaceSection(input: {
 }
 
 export function buildTurnPromptWithMetrics(input: {
+  budgetBytes?: number;
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -624,13 +725,20 @@ export function buildTurnPromptWithMetrics(input: {
     }
   }
 
+  // An unchanged native session already has its own history.
+  if (input.handoffMode !== "native_resume" ||
+      entries.some(e => e.key === "conversation_delta" || e.key === "plan_delta")) {
+    const requirements = recentRequirements(priorMessages, input.task.compactedUpToMessageId);
+    if (requirements) entries.push(makeSectionEntry("recent_requests", "近期澄清与修改要求", 2, requirements));
+  }
+
   // Dynamic user message at the tail (0-byte wrapper on unchanged native_resume).
   if (entries.length === 0) {
-    return finalizePromptSections([makeSectionEntry("user_message", "当前用户消息", 8, input.userText)]);
+    return finalizePromptSections([makeSectionEntry("user_message", "当前用户消息", 8, input.userText)], input.budgetBytes ?? promptBudgetBytes(undefined, input.userText));
   }
   entries.push(makeSectionEntry("user_message", "当前用户消息", 8, `### User Message\n${input.userText}`));
 
-  return finalizePromptSections(entries);
+  return finalizePromptSections(entries, input.budgetBytes ?? promptBudgetBytes(undefined, input.userText));
 }
 
 export function buildTurnPrompt(input: Parameters<typeof buildTurnPromptWithMetrics>[0]): string {
@@ -690,6 +798,7 @@ function collectWaivedReviewFindings(task: TaskState): ReviewFinding[] {
 }
 
 export function buildReviewPromptWithMetrics(input: {
+  budgetBytes?: number;
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -724,15 +833,8 @@ export function buildReviewPromptWithMetrics(input: {
     ? { text: input.diffText || "", truncated: false, totalFilesCount: input.changedFiles.length }
     : null;
 
-  const userRequests = input.task.messages.filter(isUserRequest);
-  const originalRequest = userRequests[0];
-  // Exclude auto-generated review-fix batch prompts so re-reviews don't snowball old findings as scope creep.
-  const recentClarifications = userRequests
-    .slice(1)
-    .filter((m) => !isGeneratedReviewFixPrompt(m.text) && !isGeneratedCheckFixPrompt(m.text));
-  const recentRequests = recentClarifications
-    .slice(-4)
-    .map((m) => clipHeadTailUtf8(m.text, 3000, 2000).text);
+  const originalRequest = input.task.messages.find(isOriginalUserRequest);
+  const requirements = recentRequirements(input.task.messages, input.task.compactedUpToMessageId);
   const checks = input.task.latestChecks;
   const previousOpenFindings = (input.task.latestReview?.findings ?? []).filter((f) => f.disposition !== "waived");
   const waivedFindings = collectWaivedReviewFindings(input.task);
@@ -762,15 +864,8 @@ export function buildReviewPromptWithMetrics(input: {
   if (originalRequest) {
     entries.push(makeSectionEntry("original_request", "原始需求", 1, formatOriginalRequest(originalRequest)));
   }
-  if (recentRequests.length) {
-    entries.push(
-      makeSectionEntry(
-        "recent_requests",
-        "近期澄清与修改要求",
-        2,
-        `### Recent User Clarifications and Fix Requests\n${recentRequests.join("\n\n---\n\n")}`,
-      ),
-    );
+  if (requirements) {
+    entries.push(makeSectionEntry("recent_requests", "近期澄清与修改要求", 2, requirements));
   }
   if (planContent?.trim()) {
     const planClipped = clipHeadTailUtf8(planContent.trim(), 4000, 1500);
@@ -931,7 +1026,7 @@ export function buildReviewPromptWithMetrics(input: {
       ].join("\n"),
     ),
   );
-  return finalizePromptSections(entries);
+  return finalizePromptSections(entries, input.budgetBytes);
 }
 
 export function buildReviewPrompt(input: Parameters<typeof buildReviewPromptWithMetrics>[0]): string {
@@ -1066,6 +1161,7 @@ export function parseReviewReportFromReply(input: {
 }
 
 export function buildDeliverySummaryPromptWithMetrics(input: {
+  budgetBytes?: number;
   projectRoot: string;
   codeRoot: string;
   task: TaskState;
@@ -1208,7 +1304,7 @@ export function buildDeliverySummaryPromptWithMetrics(input: {
     ),
   );
 
-  return finalizePromptSections(entries);
+  return finalizePromptSections(entries, input.budgetBytes);
 }
 
 export function buildDeliverySummaryPrompt(input: Parameters<typeof buildDeliverySummaryPromptWithMetrics>[0]): string {

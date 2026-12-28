@@ -88,7 +88,7 @@ export interface HubExecutorOptions {
   getHubPreferences?: () => {
     outputLanguage?: OutputLanguage;
     modelVisibility?: HubModelVisibilityConfig;
-    observability?: unknown;
+    observability?: import("../types.ts").HubObservabilityConfig;
   };
   initialHarnesses?: HarnessInfo[];
   /** Injectable CLI probe; defaults to the real discovery scan (used by tests and forced refreshes). */

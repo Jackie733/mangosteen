@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { describe, expect } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -78,7 +79,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const server = await startMangosteenServer({
       root: repoRoot,
       port: 0,

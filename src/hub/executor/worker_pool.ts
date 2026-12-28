@@ -47,6 +47,7 @@ export interface WorkerLeaseKeyComponents {
   args: readonly string[];
   envSignature: string;
   mcpSignature?: string;
+  reuseKey?: string;
 }
 
 export interface AcquireWorkerBaseRequest {
@@ -61,11 +62,14 @@ export interface AcquireWorkerBaseRequest {
   args: readonly string[];
   env: Record<string, string | undefined>;
   mcpSignature?: string;
+  reuseKey?: string;
 }
 
 export interface AcquireAcpWorkerRequest extends AcquireWorkerBaseRequest {
   protocol?: "acp";
   profile: AcpHarnessProfile;
+  /** Optional prior write-mode reuseKey eligible for a one-shot live Auto -> Plan switch. */
+  transitionFromReuseKey?: string;
 }
 
 export interface AcquireCodexWorkerRequest extends AcquireWorkerBaseRequest {
@@ -77,7 +81,8 @@ export type AcquireWorkerRequest = AcquireAcpWorkerRequest | AcquireCodexWorkerR
 
 interface WarmWorkerEntryBase {
   readonly id: string;
-  readonly leaseKey: string;
+  leaseKey: string;
+  reuseKey?: string;
   readonly runtimeIdentity: string;
   readonly scope: WarmWorkerScope;
   readonly root: string;
@@ -215,6 +220,7 @@ export function computeWorkerLeaseKey(components: WorkerLeaseKeyComponents): str
     args: [...components.args],
     envSignature: components.envSignature,
     mcpSignature: components.mcpSignature ?? "",
+    reuseKey: components.reuseKey,
   };
   return createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
@@ -286,6 +292,7 @@ export class ProtocolWorkerPool {
       args: req.args,
       envSignature,
       mcpSignature: req.mcpSignature,
+      reuseKey: req.reuseKey,
     });
 
     const now = Date.now();
@@ -311,6 +318,47 @@ export class ProtocolWorkerPool {
           : { worker: entry, workerMode: "warm_reuse" };
       }
       this.disposeWorker(entry, 100);
+    }
+
+    // 1b. Explicit one-shot live ACP Auto -> Plan transition: reuse a verified idle write worker
+    //     that advertises `plan` mode, and immediately re-key it to the distinct plan lease/reuseKey
+    //     so write and plan persisted/warm boundaries never alias.
+    if (protocol === "acp" && req.protocol !== "codex" && req.transitionFromReuseKey) {
+      const fromLeaseKey = computeWorkerLeaseKey({
+        harness: req.harness,
+        runtimeIdentity,
+        scope,
+        root: baseRoot,
+        taskId: req.taskId,
+        codeRoot,
+        command: req.command,
+        args: req.args,
+        envSignature,
+        mcpSignature: req.mcpSignature,
+        reuseKey: req.transitionFromReuseKey,
+      });
+      for (const entry of Array.from(this.workers.values())) {
+        if (entry.protocol !== "acp" || entry.leaseKey !== fromLeaseKey || entry.state !== "idle") continue;
+        const withinLimits =
+          !entry.evictAfterTurn &&
+          entry.turnsServed < this.maxTurnsPerWorker &&
+          now - entry.createdAt < this.maxWorkerAgeMs &&
+          entry.connection.isReusable() &&
+          entry.connection.supportsPlanSwitch &&
+          fs.existsSync(codeRoot);
+        if (withinLimits) {
+          if (entry.idleTimer) {
+            clearTimeout(entry.idleTimer);
+            entry.idleTimer = null;
+          }
+          entry.leaseKey = leaseKey;
+          entry.reuseKey = req.reuseKey;
+          entry.state = "leased";
+          entry.lastUsedAt = now;
+          entry.turnsServed += 1;
+          return { worker: entry, workerMode: "warm_reuse" };
+        }
+      }
     }
 
     // 2. Single-slot-per-(task, runtimeIdentity, scope) replacement: evict any older idle worker in
@@ -357,6 +405,7 @@ export class ProtocolWorkerPool {
         ? {
             id: workerId,
             leaseKey,
+            reuseKey: req.reuseKey,
             runtimeIdentity,
             protocol: "codex",
             scope,
@@ -377,6 +426,7 @@ export class ProtocolWorkerPool {
         : {
             id: workerId,
             leaseKey,
+            reuseKey: req.reuseKey,
             runtimeIdentity,
             protocol: "acp",
             scope,
@@ -462,17 +512,24 @@ export class ProtocolWorkerPool {
     return affected;
   }
 
+  canSwitchToPlan(reuseKey: string): boolean {
+    return [...this.workers.values()].some(w => w.protocol === "acp" && w.state === "idle" &&
+      w.reuseKey === reuseKey && !w.evictAfterTurn && w.connection.isReusable() && w.connection.supportsPlanSwitch &&
+      w.turnsServed < this.maxTurnsPerWorker && Date.now() - w.createdAt < this.maxWorkerAgeMs);
+  }
+
   /**
    * Leases an existing healthy idle lead Codex warm worker for a task so native
    * `thread/compact/start` can run in-place without cold-spawning a second app-server.
    */
-  leaseIdleCodexWorker(root: string, taskId: string): CodexWarmWorkerEntry | null {
+  leaseIdleCodexWorker(root: string, taskId: string, reuseKey: string, threadId: string): CodexWarmWorkerEntry | null {
     const baseRoot = canonicalOrSelf(root);
     const now = Date.now();
     for (const entry of Array.from(this.workers.values())) {
       if (
         entry.protocol !== "codex" ||
         entry.scope !== "lead" ||
+        entry.reuseKey !== reuseKey || entry.connection.activeThreadId !== threadId ||
         entry.root !== baseRoot ||
         entry.taskId !== taskId ||
         entry.state !== "idle"

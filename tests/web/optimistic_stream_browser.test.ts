@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { describe, expect } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -65,7 +66,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
     });
@@ -336,7 +337,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
     });
@@ -674,7 +675,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
     });
@@ -896,7 +897,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
     });
@@ -1138,7 +1139,7 @@ describe("Mangosteen v7 Browser E2E — Optimistic Send, Phase Feedback & Smooth
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       workerPoolOptions: { enabledHarnesses: new Set(), registryFilePath: null },
     });

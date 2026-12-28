@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { describe, expect } from "bun:test";
 import { appendTaskMessage, initProject, listTasks } from "../../src/core/engine.ts";
 import type { ElicitationField, ElicitationResponsePayload } from "../../src/core/types.ts";
@@ -328,7 +329,7 @@ describe("Mangosteen v7 Browser E2E — Unified Stepped Elicitation & Codex Asyn
         },
       };
 
-      const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+      const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
       const server = await startMangosteenServer({
         root: repoRoot,
         port: 0,

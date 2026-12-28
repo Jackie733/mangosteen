@@ -485,4 +485,6 @@ export interface ProviderSessionCursor {
   lastSyncedOutputLanguage?: OutputLanguage;
   /** Stable fingerprint of mounted MCP servers at last sync (null/"" when none); announces MCP changes on native_resume. */
   lastSyncedMcpSignature?: string | null;
+  /** Execution environment fingerprint. A legacy cursor without proof requires a fresh handoff. */
+  reuseKey?: string;
 }

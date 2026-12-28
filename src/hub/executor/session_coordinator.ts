@@ -23,6 +23,8 @@ export interface ResolvedSessionContext {
   matchedBucketKey?: string;
   existingCursor: ProviderSessionCursor | undefined;
   canResume: boolean;
+  /** True when `canResume` was authorized solely by a one-shot live ACP Auto -> Plan transition. */
+  warmSwitchResume: boolean;
   handoffMode: RunHandoffMode;
   handoffReason: string;
 }
@@ -43,6 +45,8 @@ export class SessionCoordinator {
     target: ModelTarget;
     harnesses: HarnessInfo[];
     forceFreshHandoff?: boolean;
+    reuseKey?: string;
+    warmSwitchFromReuseKey?: string;
   }): ResolvedSessionContext {
     const sessionScope = input.action === "review" ? "review" : "lead";
     const bucketKey = `${sessionScope}::${resolveSessionRuntimeBucket(input.target)}`;
@@ -56,13 +60,23 @@ export class SessionCoordinator {
         break;
       }
     }
-    const existingCursor = input.forceFreshHandoff ? undefined : matchedCursor;
+    const directCompatible = !!input.reuseKey && matchedCursor?.reuseKey === input.reuseKey;
+    const warmSwitchCompatible = Boolean(
+      !directCompatible &&
+        input.reuseKey &&
+        input.warmSwitchFromReuseKey &&
+        matchedCursor?.reuseKey === input.warmSwitchFromReuseKey &&
+        matchedCursor?.lastSyncedMode === "auto",
+    );
+    const compatible = directCompatible || warmSwitchCompatible;
+    const existingCursor = !input.forceFreshHandoff && compatible ? matchedCursor : undefined;
     const canResume = Boolean(
       existingCursor?.healthy &&
         existingCursor.sessionId &&
         input.action !== "review" &&
         input.action !== "summarize",
     );
+    const warmSwitchResume = Boolean(canResume && warmSwitchCompatible);
     const hasCompactedSummary = Boolean(input.task.compactedSummary?.trim());
     const hasPromotedSummary = hasCompactedSummary && !input.task.compactedUpToMessageId;
     const activeRuns = input.task.runs.filter((r) => !r.rewound);
@@ -83,8 +97,10 @@ export class SessionCoordinator {
       handoffReason = "首次运行：新建会话并注入基础工作区上下文";
     } else if (input.forceFreshHandoff) {
       handoffReason = "新建会话：强制触发 Fresh Handoff（二次自愈或过期降级）";
+    } else if (matchedCursor && !compatible) {
+      handoffReason = "新建会话：运行环境、目录、工具或权限已变化，或旧会话缺少兼容性记录";
     } else if (matchedCursor && !matchedCursor.healthy) {
-      handoffReason = "新建会话：原原生会话已失效，降级为 Hot Brief + handoff.md 交接";
+      handoffReason = "新建会话：原生会话已失效，降级为 Hot Brief + handoff.md 交接";
     } else if (activeRuns.length === 0 && hasPromotedSummary) {
       handoffReason = "新建会话：已继承通用会话讨论摘要，基于 Hot Brief + handoff.md 启动";
     } else if (hasCompactedSummary && Object.keys(input.task.providerSessions).length === 0) {
@@ -108,6 +124,7 @@ export class SessionCoordinator {
       ...(matchedBucketKey ? { matchedBucketKey } : {}),
       existingCursor,
       canResume,
+      warmSwitchResume,
       handoffMode,
       handoffReason,
     };
@@ -129,6 +146,7 @@ export class SessionCoordinator {
     action: AgentAction;
     outputLanguage?: OutputLanguage;
     mcpSignature?: string;
+    reuseKey?: string;
   }): Promise<void> {
     const finalPlanHash = computePlanHash(readTaskPlanMarkdown(input.root, input.taskId));
     await updateTaskProviderSession(input.root, input.taskId, input.bucketKey, {
@@ -149,6 +167,7 @@ export class SessionCoordinator {
         : {}),
       lastSyncedMode: input.action === "plan" ? "plan" : "auto",
       ...(input.outputLanguage ? { lastSyncedOutputLanguage: input.outputLanguage } : {}),
+      reuseKey: input.reuseKey,
       lastSyncedMcpSignature: input.mcpSignature || null,
     });
   }

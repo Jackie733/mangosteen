@@ -346,6 +346,7 @@ export interface TaskSummary extends TaskIndexEntry {
 }
 
 export interface TaskDetail {
+  recoveryTarget?: ModelTarget | null;
   /** Transient UI hint for failed native-sandbox reviews. The executor rechecks on launch. */
   nativeReviewTargets?: ModelTarget[];
   state: TaskState;

@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -172,7 +173,7 @@ describe("General Workspace (Non-Project Conversations)", () => {
     };
 
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([concurrentDriver]),
     });
 
@@ -366,7 +367,7 @@ describe("General Workspace (Non-Project Conversations)", () => {
     const prevDisable = process.env.MANGOSTEEN_DISABLE_OS_SANDBOX;
     process.env.MANGOSTEEN_DISABLE_OS_SANDBOX = "1";
     try {
-      const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+      const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
       const dispatched = await executor.dispatchTaskTurn(root, task.id, { text: "写个脚本", mode: "auto" });
       expect(dispatched.kind).toBe("dispatched");
       const deadline = Date.now() + 5_000;

@@ -23,6 +23,8 @@ import {
 } from "./discovery/capabilities.ts";
 import {
   AGY_DEFAULT_MODELS,
+  detectAgyBillingMode,
+  detectCodexBillingMode,
   getLocalCatalogFingerprint,
   parseAgyCliOutput,
   parseCodexModels,
@@ -338,12 +340,15 @@ function readLocalHarnesses(
   enrichCodexIndex(capIndex, codexParsed.models);
   const now = Date.now();
 
+  const codexBillingMode = detectCodexBillingMode(homeDir);
+  const agyBillingMode = detectAgyBillingMode(homeDir);
   const agyModels = mergeModels(normalizeAgyModels(AGY_DEFAULT_MODELS), "builtin", capIndex, "google-antigravity");
   const harnesses: HarnessInfo[] = [
     {
       id: "codex",
       label: "Codex CLI",
-      subscription: "ChatGPT Plus",
+      subscription: codexBillingMode === "subscription" ? "ChatGPT Plus" : "OpenAI API",
+      billingMode: codexBillingMode,
       installed: Boolean(executables.codex),
       executable: executables.codex,
       models: mergeModels(codexParsed.models, codexParsed.fromCache ? "detected" : "builtin", capIndex, "openai-codex"),
@@ -353,7 +358,8 @@ function readLocalHarnesses(
     {
       id: "agy",
       label: "Antigravity (agy)",
-      subscription: "Google AI Pro / AGY",
+      subscription: agyBillingMode === "subscription" ? "Google AI Pro / AGY" : "Gemini API",
+      billingMode: agyBillingMode,
       installed: Boolean(executables.agy),
       executable: executables.agy,
       models: agyModels,
@@ -442,9 +448,15 @@ export class HarnessDiscovery {
         run: (signal) => this.probe(id, executable, identity, fallback, capIndex, signal),
       });
       if (cached?.harness) {
-        return cached.harness.slashCommands || !fallback.slashCommands
-          ? cached.harness
-          : { ...cached.harness, slashCommands: fallback.slashCommands };
+        const refreshed: HarnessInfo = {
+          ...cached.harness,
+          subscription: fallback.subscription,
+          billingMode: fallback.billingMode,
+          ...(cached.harness.slashCommands || !fallback.slashCommands
+            ? {}
+            : { slashCommands: fallback.slashCommands }),
+        };
+        return refreshed;
       }
       return fallback;
     });

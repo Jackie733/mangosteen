@@ -27,7 +27,9 @@ import {
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { DriverAttachOptions, HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
-import { buildTurnPrompt } from "../../src/hub/prompt.ts";
+import { upsertProjectMcpServer, deleteProjectMcpServer } from "../../src/hub/mcp_config.ts";
+import { buildDeliverySummaryPromptWithMetrics, buildTurnPrompt, buildTurnPromptWithMetrics, promptBudgetBytes } from "../../src/hub/prompt.ts";
+import { clearModelCooldown, recordModelRunOutcome } from "../../src/hub/telemetry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { computeLatestContextUsage } from "../../src/web/lib/runUsage.ts";
 
@@ -58,6 +60,7 @@ function makeHarnessCatalog(): HarnessInfo[] {
       id: "codex",
       label: "Codex",
       subscription: "test",
+      billingMode: "subscription",
       detectedAt: Date.now(),
       installed: true,
       executable: process.execPath,
@@ -71,6 +74,7 @@ function makeHarnessCatalog(): HarnessInfo[] {
       id: "agy",
       label: "AGY",
       subscription: "test",
+      billingMode: "subscription",
       detectedAt: Date.now(),
       installed: true,
       executable: process.execPath,
@@ -90,6 +94,7 @@ async function waitForTaskIdle(executor: HubExecutor, root: string, taskId: stri
 }
 
 afterEach(() => {
+  clearModelCooldown();
   if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
   else process.env.MANGOSTEEN_HUB_DIR = prevHubDir;
   while (tempDirs.length > 0) {
@@ -670,5 +675,318 @@ describe("M0 end-to-end HubExecutor context continuity", () => {
     expect(fs.readFileSync(path.join(wtPath, "foo.ts"), "utf8")).toBe(
       "export const v = 50; // mid-turn before steer\n",
     );
+  });
+});
+
+describe("M3 execution boundaries and requirements", () => {
+  function recordingExecutor(visibility?: () => boolean) {
+    const seen: DriverAttachOptions[] = [];
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      capabilities: () => ({ steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true }),
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      attach: (_child, options) => {
+        seen.push(options);
+        const sessionId = options.resumedSessionId ?? "session-" + seen.length;
+        options.onSessionId(sessionId);
+        options.onReplyText("Done.");
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "native_mid_turn", tokenStreaming: true, nativeResume: true },
+          done: Promise.resolve({ exitCode: 0, sessionId, resumed: !!options.resumedSessionId }),
+          cancel: () => {}, flush: () => {}, readReplyTail: () => "",
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: makeHarnessCatalog(),
+      driverRegistry: new RunDriverRegistry([driver]),
+      getHubPreferences: () => ({ modelVisibility: { harnesses: { codex: { disabled: visibility?.() === false } } } }),
+    });
+    return { executor, seen };
+  }
+
+  const lead = { harness: "codex", model: "gpt-6.2-sol" } as const;
+  const alternate = { harness: "agy", model: "gemini-4-hydrogen" } as const;
+
+  test("rejects a disabled explicit target before mounting a worktree", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Preflight" });
+    const { executor, seen } = recordingExecutor(() => false);
+    await expect(executor.dispatchTaskTurn(root, task.id, { text: "run", runnerOverride: lead })).rejects.toThrow();
+    expect(getTask(root, task.id).state.worktree.path).toBeFalsy();
+    expect(seen).toHaveLength(0);
+  });
+
+  test("rechecks a revoked model at launch and never attaches the driver", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Revoke" });
+    const { executor, seen } = recordingExecutor(() => !getTask(root, task.id).state.worktree.path);
+    await expect(executor.dispatchTaskTurn(root, task.id, { text: "run", runnerOverride: lead })).rejects.toThrow("禁用");
+    expect(seen).toHaveLength(0);
+    expect(getTask(root, task.id).state.runs).toHaveLength(0);
+  });
+
+  test("removing a mounted tool invalidates a healthy native cursor", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Tools" });
+    const { executor, seen } = recordingExecutor();
+    upsertProjectMcpServer(root, { id: "readme", name: "Readme", transport: "stdio", command: "true", enabled: true });
+    await executor.dispatchTaskTurn(root, task.id, { text: "one", runnerOverride: lead });
+    await waitForTaskIdle(executor, root, task.id);
+    expect(seen[0]?.mcpServers).toHaveLength(1);
+    deleteProjectMcpServer(root, "readme");
+    await executor.dispatchTaskTurn(root, task.id, { text: "two", runnerOverride: lead });
+    await waitForTaskIdle(executor, root, task.id);
+    expect(seen[1]?.resumedSessionId).toBeUndefined();
+    expect(getTask(root, task.id).state.runs.at(-1)?.handoffMode).toBe("fresh_handoff");
+  });
+
+  test("a missing initial catalog stops before preparing a worktree", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "No targets" });
+    const executor = new HubExecutor({ initialHarnesses: [] });
+    await expect(executor.dispatchTaskTurn(root, task.id, { text: "run" })).rejects.toThrow("没有可用");
+    expect(getTask(root, task.id).state.worktree.path).toBeFalsy();
+  });
+
+  test("small windows reserve output, retain corrections and report clipped background", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Small window" });
+    await appendTaskMessage(root, task.id, { role: "user", text: "Use SQLite" });
+    await appendTaskMessage(root, task.id, { role: "user", text: "Use PostgreSQL instead" });
+    await appendTaskMessage(root, task.id, { role: "assistant", text: "trace".repeat(4000) });
+    await saveTaskPlan(root, task.id, "SQLite ".repeat(500));
+    const budgetBytes = promptBudgetBytes(4096);
+    expect(budgetBytes).toBe(9216);
+    const request = { task: getTask(root, task.id).state, projectRoot: root, codeRoot: root,
+      mode: "auto" as const, userText: "检查索引", handoffMode: "fresh_handoff" as const, budgetBytes };
+    const built = buildTurnPromptWithMetrics(request);
+    expect(Buffer.byteLength(built.prompt)).toBeLessThanOrEqual(budgetBytes);
+    expect(built.truncatedSections).toContain("plan");
+    expect(built.prompt).toContain("已截断");
+    expect(built.prompt).toContain("PostgreSQL");
+    expect(built.prompt.endsWith(request.userText)).toBe(true);
+    expect(() => buildTurnPromptWithMetrics({ ...request, userText: "过长".repeat(3000) })).toThrow("预算");
+  });
+
+  test("a recreated attachment mount and unverified Auto → Plan switch invalidate resume", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Mount" });
+    const { executor, seen } = recordingExecutor();
+    const send = async (text: string) => {
+      await executor.dispatchTaskTurn(root, task.id, { text, runnerOverride: lead });
+      await waitForTaskIdle(executor, root, task.id);
+      return seen.at(-1)?.resumedSessionId;
+    };
+    await send("one");
+    expect(await send("two")).toBe("session-1");
+    const dir = path.join(root, ".mangosteen", "tasks", task.id, "attachments");
+    fs.renameSync(dir, dir + "-old");
+    fs.mkdirSync(dir);
+    expect(await send("three")).toBeUndefined();
+    expect(await send("/plan assess")).toBeUndefined();
+    expect(await send("/plan refine")).toBe("session-4");
+  }, 15_000);
+
+  test("compaction, model switch, return and independent review retain the user's correction", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "DB" });
+    const { executor, seen } = recordingExecutor();
+    const send = async (text: string, runnerOverride: typeof lead | typeof alternate = lead) => {
+      await executor.dispatchTaskTurn(root, task.id, { text, runnerOverride });
+      await waitForTaskIdle(executor, root, task.id);
+    };
+    const other = await createTask(root, { title: "Unrelated" });
+    await appendTaskMessage(root, other.id, { role: "user", text: "unrelated-requirement" });
+    await send("Use SQLite");
+    await saveTaskPlan(root, task.id, "# Use SQLite\n## api_key=secret-credential");
+    await send("Correction: PostgreSQL only");
+    for (let i = 0; i < 12; i++) {
+      await appendTaskMessage(root, task.id, { role: "assistant", text: "TOOL LOG ".repeat(1200) });
+    }
+    await send("/compact database");
+    expect(getTask(root, task.id).state.compactedSummary).toContain("PostgreSQL only");
+    await send("continue", alternate);
+    await send("verify");
+    await send("Correction: require TLS", alternate);
+    await send("check connectivity");
+    expect(seen.at(-1)?.resumedSessionId).toBe("session-4");
+    expect(seen.at(-1)?.prompt).toContain("require TLS");
+    await send("/review database", alternate);
+    expect(seen).toHaveLength(7);
+    expect(fs.readFileSync(taskHandoffPath(root, task.id), "utf8")).not.toContain("secret-credential");
+    for (const input of seen.slice(2)) {
+      expect(input.prompt.includes("PostgreSQL only"), "prompt " + seen.indexOf(input)).toBe(true);
+      expect(input.prompt.includes("secret-credential")).toBe(false);
+      expect(input.prompt.includes("unrelated-requirement")).toBe(false);
+      expect(input.prompt).toContain("supersede");
+    }
+    expect(seen.at(-1)?.resumedSessionId).toBeUndefined();
+    expect(seen.at(-1)?.permissionPolicy).toBe("active_review");
+  }, 20_000);
+
+  test("fitContext allows near-exact REQUIRED + background overflow, never throws on recent_requests < 256B, and preserves priority order", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Tight fitContext boundaries" });
+    await appendTaskMessage(root, task.id, { role: "user", text: "Initial requirement" });
+    await appendTaskMessage(root, task.id, { role: "user", text: "Important correction: keep strict schema" });
+    await saveTaskPlan(root, task.id, "Plan draft line\n".repeat(400));
+
+    // 1. Measure REQUIRED-only byte footprint (no history/plan) vs with background overflow:
+    const cleanTask = await createTask(root, { title: "Measure required" });
+    const reqBaseline = buildTurnPromptWithMetrics({
+      task: getTask(root, cleanTask.id).state,
+      projectRoot: root,
+      codeRoot: root,
+      mode: "auto",
+      userText: "short ask",
+      handoffMode: "first_run",
+      budgetBytes: 64 * 1024,
+    });
+    const requiredOnlyBytes = reqBaseline.sections
+      .filter((s) => ["role_prefix", "mode_directive", "task_workspace", "user_message"].includes(s.key))
+      .reduce((sum, s) => sum + s.finalBytes, 0);
+
+    // Budget leaves only +40B above REQUIRED (less than omission's ~96B AND < 256B for recent_requests),
+    // while plan + prior_context + recent_requests cause overflow. Must NOT throw invalid_input!
+    const state = getTask(root, task.id).state;
+    const tightBudget = requiredOnlyBytes + 16 * 2 + 40;
+    const tightBuilt = buildTurnPromptWithMetrics({
+      task: state,
+      projectRoot: root,
+      codeRoot: root,
+      mode: "auto",
+      userText: "short ask",
+      handoffMode: "fresh_handoff",
+      budgetBytes: tightBudget,
+    });
+    expect(Buffer.byteLength(tightBuilt.prompt, "utf8")).toBeLessThanOrEqual(tightBudget);
+    expect(tightBuilt.prompt.endsWith("short ask")).toBe(true);
+
+    // 2. Current-turn mentions & attachments outrank recent_requests and plan under tight budget.
+    const mediumBudget = requiredOnlyBytes + 900;
+    const priorityBuilt = buildTurnPromptWithMetrics({
+      task: state,
+      projectRoot: root,
+      codeRoot: root,
+      mode: "auto",
+      userText: "inspect files",
+      handoffMode: "fresh_handoff",
+      mentions: [{ path: "src/critical-mention.ts", startLine: 10, endLine: 20 }],
+      attachments: [
+        {
+          id: "att-1",
+          name: "spec-important.md",
+          mimeType: "text/markdown",
+          size: 120,
+          sha256: "a".repeat(64),
+          addedAt: Date.now(),
+        },
+      ],
+      budgetBytes: mediumBudget,
+    });
+    expect(Buffer.byteLength(priorityBuilt.prompt, "utf8")).toBeLessThanOrEqual(mediumBudget);
+    expect(priorityBuilt.prompt).toContain("src/critical-mention.ts:10-20");
+    expect(priorityBuilt.prompt).toContain("spec-important.md");
+    expect(priorityBuilt.truncatedSections).toContain("plan");
+
+    // 3. Delivery summary: delivery_role is REQUIRED and worktree_diff outranks weak hints
+    //    (background_conversation, commit_style_samples, task_title).
+    const diffSnippet = "diff --git a/src/auth.ts b/src/auth.ts\n+export const SOLE_SOURCE_OF_TRUTH = true;\n";
+    const deliveryBuilt = buildDeliverySummaryPromptWithMetrics({
+      projectRoot: root,
+      codeRoot: root,
+      task: state,
+      diffText: diffSnippet,
+      changedFiles: ["src/auth.ts"],
+      baselineHead: null,
+      codeTreeHash: null,
+      recentCommitSubjects: Array.from({ length: 20 }, (_, i) => `chore: commit style sample number ${i} ${"x".repeat(40)}`),
+      budgetBytes: 2200,
+    });
+    expect(Buffer.byteLength(deliveryBuilt.prompt, "utf8")).toBeLessThanOrEqual(2200);
+    expect(deliveryBuilt.truncatedSections).not.toContain("delivery_role");
+    expect(deliveryBuilt.prompt).toContain("SOLE_SOURCE_OF_TRUTH");
+    expect(deliveryBuilt.truncatedSections).toContain("commit_style_samples");
+  });
+
+  test("removed custom ACP agent does not crash previewNextTurnContext or /compact, explicit /review rejects empty catalog, and initial target rechecks cooldown", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root);
+    const task = await createTask(root, { title: "Edge admission & ACP removal" });
+
+    // 1. Removed custom ACP agent: executionKey catches resolveSpawn error -> preview & /compact work cleanly.
+    const defaultExecutor = new HubExecutor({
+      initialHarnesses: [
+        {
+          id: "acp",
+          label: "Custom ACP",
+          subscription: "Custom ACP",
+          installed: true,
+          executable: process.execPath,
+          defaultModel: "deleted-agent/pro",
+          models: [{ id: "deleted-agent/pro", label: "Deleted", tier: "sota", source: "detected" }],
+          detectedAt: Date.now(),
+        },
+      ],
+    });
+    const preview = await defaultExecutor.previewNextTurnContext(root, task.id, {
+      target: { harness: "acp", model: "deleted-agent/pro" },
+      userText: "hello world",
+    });
+    expect(preview.handoffMode).toBe("first_run");
+    const compactRes = await defaultExecutor.dispatchTaskTurn(root, task.id, {
+      text: "/compact",
+      runnerOverride: { harness: "acp", model: "deleted-agent/pro" },
+    });
+    expect(compactRes.kind).toBe("compacted");
+    await defaultExecutor.shutdownAll();
+
+    // 2. Explicit runnerOverride on /review with empty catalog is blocked BEFORE mounting a worktree (P2 #7).
+    const reviewTask = await createTask(root, { title: "Empty catalog review" });
+    const emptyCatalogExecutor = new HubExecutor({ initialHarnesses: [] });
+    await expect(
+      emptyCatalogExecutor.dispatchTaskTurn(root, reviewTask.id, {
+        text: "/review",
+        runnerOverride: { harness: "codex", model: "gpt-6.2-sol" },
+      }),
+    ).rejects.toThrow("未安装");
+    expect(getTask(root, reviewTask.id).state.worktree.path).toBeFalsy();
+    await emptyCatalogExecutor.shutdownAll();
+
+    // 3. Initial auto-selected target rechecks cooldown in checkTarget() at launch (P3 #9).
+    const coolTask = await createTask(root, { title: "Cooldown recheck" });
+    const { executor: coolExec, seen } = recordingExecutor();
+    const supervisor = (coolExec as unknown as { supervisor: { launchRun: (inp: { checkTarget: () => void }) => Promise<unknown> } }).supervisor;
+    const origLaunch = supervisor.launchRun.bind(supervisor);
+    supervisor.launchRun = async (inp) => {
+      recordModelRunOutcome({
+        harness: "codex",
+        model: "gpt-6.2-sol",
+        action: "turn",
+        status: "failed",
+        durationMs: 100,
+        rateLimited: true,
+        cooldownMs: 60_000,
+      });
+      return origLaunch(inp);
+    };
+    try {
+      await expect(coolExec.dispatchTaskTurn(root, coolTask.id, { text: "auto pick" })).rejects.toThrow("冷却");
+      expect(seen).toHaveLength(0);
+    } finally {
+      supervisor.launchRun = origLaunch;
+      await coolExec.shutdownAll();
+    }
   });
 });

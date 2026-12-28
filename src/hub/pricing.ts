@@ -72,12 +72,17 @@ function normalizeProviderPool(rawProvider: string): string {
   return lower || "unknown";
 }
 
-function defaultBillingForPool(pool: string, model: string, isFreeHint?: boolean): RunBillingMode {
+function defaultBillingForPool(
+  _pool: string,
+  model: string,
+  isFreeHint?: boolean,
+  detectedBillingMode?: RunBillingMode,
+): RunBillingMode {
   if (isFreeHint || /-free(?::|$)/i.test(model.trim())) {
     return "free";
   }
-  if (pool === "openai-codex" || pool === "google-antigravity") {
-    return "subscription";
+  if (detectedBillingMode) {
+    return detectedBillingMode;
   }
   return "api";
 }
@@ -85,6 +90,7 @@ function defaultBillingForPool(pool: string, model: string, isFreeHint?: boolean
 /**
  * Resolves the underlying provider quota pool and billing mode for a run.
  * Custom ACP agents delegate to their `<agentId>` prefix (or `<provider>` prefix when present).
+ * Defaults fail-closed to `"api"` unless subscription/free is positively verified or explicitly overridden.
  */
 export function resolveQuotaPool(
   harness = "",
@@ -92,6 +98,7 @@ export function resolveQuotaPool(
   options: {
     billingOverrides?: Record<string, RunBillingMode>;
     isFreeHint?: boolean;
+    detectedBillingMode?: RunBillingMode;
   } = {},
 ): QuotaPoolResolution {
   const h = (typeof harness === "string" ? harness : "").trim().toLowerCase();
@@ -110,7 +117,7 @@ export function resolveQuotaPool(
   }
 
   const override = options.billingOverrides?.[quotaPool] ?? options.billingOverrides?.[h];
-  const billingMode = override ?? defaultBillingForPool(quotaPool, m, isFreeModel);
+  const billingMode = override ?? defaultBillingForPool(quotaPool, m, isFreeModel, options.detectedBillingMode);
 
   return {
     quotaPool,
@@ -146,10 +153,11 @@ export function resolveModelSpec(
 ): ResolvedModelPriceSpec {
   const safeHarness = typeof harness === "string" ? harness : "";
   const safeModel = typeof model === "string" ? model : "";
+  const hInfo = harnessesCatalog.find((h) => h.id === safeHarness);
   const { quotaPool, billingMode } = resolveQuotaPool(safeHarness, safeModel, {
     billingOverrides: observability?.billingOverrides,
+    detectedBillingMode: hInfo?.billingMode,
   });
-  const hInfo = harnessesCatalog.find((h) => h.id === safeHarness);
   const mInfo =
     hInfo?.models.find((m) => m.id === safeModel) ??
     hInfo?.models.find((m) => m.effortVariants && Object.values(m.effortVariants).includes(safeModel));

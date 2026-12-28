@@ -1,3 +1,4 @@
+import { mockCodexHarness } from "../mock_harness.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -92,19 +93,6 @@ function makeHydrogenHarness(overrides: {
           effortVariants,
         }]
       : [],
-  };
-}
-
-function makeCodexHarness(installed = true): HarnessInfo {
-  return {
-    id: "codex",
-    label: "Codex",
-    subscription: "none",
-    installed,
-    executable: installed ? "codex" : null,
-    models: [],
-    defaultModel: installed ? "gpt" : null,
-    detectedAt: Date.now(),
   };
 }
 
@@ -221,7 +209,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `, { mode: 0o755 });
-    const executor = new HubExecutor({ initialHarnesses: [{ ...makeCodexHarness(), executable }] });
+    const executor = new HubExecutor({ initialHarnesses: [{ ...mockCodexHarness(), executable }] });
     const runnerOverride = { harness: "codex", model: "gpt" } as const;
     await executor.dispatchTaskTurn(repoRoot, task.id, { mode: "plan", text: "Inspect app", runnerOverride });
     await waitForIdle(executor, repoRoot);
@@ -293,7 +281,33 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        {
+          id: "codex",
+          label: "Codex",
+          subscription: "test",
+          billingMode: "subscription",
+          installed: true,
+          executable: "codex",
+          defaultModel: conversationModel.model,
+          detectedAt: Date.now(),
+          models: [{ id: conversationModel.model, label: conversationModel.model, tier: "sota", source: "detected" }],
+        },
+        {
+          id: "agy",
+          label: "AGY",
+          subscription: "test",
+          billingMode: "subscription",
+          installed: true,
+          executable: "agy",
+          defaultModel: reviewer.model,
+          detectedAt: Date.now(),
+          models: [{ id: reviewer.model, label: reviewer.model, tier: "sota", source: "detected" }],
+        },
+      ],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
     const task = await createTask(repoRoot, { title: "Update x", tier: "sota" });
     await createTaskWorktree(repoRoot, task.id);
 
@@ -448,7 +462,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   });
 
-  test("resumes a historical AGY variant conversation at its implied thinking depth", async () => {
+  test("hands off an unverified legacy AGY cursor while keeping its implied thinking depth", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
       automation: { autoCheck: false, autoHeal: false },
@@ -507,16 +521,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       harness: "agy",
       model: "gemini-4-hydrogen",
       reasoningEffort: "low",
-      handoffMode: "native_resume",
+      handoffMode: "fresh_handoff",
     });
-    // The legacy cursor resumes the original native session via ACP at the implied depth.
     expect(capture.hadBuilt).toBe(false);
-    expect(capture.resumedSessionId).toBe("sess-legacy-agy");
+    expect(capture.resumedSessionId).toBeUndefined();
     expect(capture.selectedModel).toBe("gemini-4-hydrogen");
     expect(capture.selectedEffort).toBe("low");
   });
 
-  test("resumes an AGY conversation keyed by the default effort variant when no depth is configured", async () => {
+  test("retains default effort without resuming an unverified legacy AGY session", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
       automation: { autoCheck: false, autoHeal: false },
@@ -574,11 +587,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       action: "turn",
       harness: "agy",
       model: "gemini-4-hydrogen",
-      handoffMode: "native_resume",
+      handoffMode: "fresh_handoff",
     });
-    // The cursor lookup must find the default variant key and resume that native session via ACP.
     expect(capture.hadBuilt).toBe(false);
-    expect(capture.resumedSessionId).toBe("sess-default-agy");
+    expect(capture.resumedSessionId).toBeUndefined();
     expect(capture.selectedModel).toBe("gemini-4-hydrogen");
     expect(capture.selectedEffort).toBe("high");
   });
@@ -670,7 +682,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
     };
 
-    const executor = new HubExecutor({ initialHarnesses: [], driverRegistry: new RunDriverRegistry([mockDriver]) });
+    const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()], driverRegistry: new RunDriverRegistry([mockDriver]) });
     const task = await createTask(repoRoot);
     await createTaskWorktree(repoRoot, task.id);
 
@@ -802,7 +814,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
     const events: Array<Record<string, unknown>> = [];
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       onBroadcast: (ev) => events.push(ev),
     });
@@ -854,7 +866,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
     const events: Array<Record<string, unknown>> = [];
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: [mockCodexHarness()],
       driverRegistry: new RunDriverRegistry([mockDriver]),
       onBroadcast: (ev) => events.push(ev),
     });

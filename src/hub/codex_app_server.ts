@@ -2057,6 +2057,7 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           turn.actuallyResumedSession = true;
           turn.threadUsageBaseline = lastTotalUsageByThread.get(resolvedThreadId) ?? null;
         } else {
+          const prevActiveThread = activeThread;
           activeThread = null;
           let threadResult: Record<string, unknown> | null = null;
           if (options.resumedSessionId) {
@@ -2107,21 +2108,29 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           if (!resolvedThreadId) {
             throw new Error("codex app-server thread/start did not return thread.id");
           }
+          const samePrevThread =
+            actuallyResumed && prevActiveThread?.threadId === resolvedThreadId ? prevActiveThread : null;
           const threadModel =
             (typeof threadResult?.model === "string" && threadResult.model.trim()
               ? threadResult.model.trim()
-              : undefined) ?? resolvedModel;
+              : undefined) ??
+            resolvedModel ??
+            samePrevThread?.model;
           const resumedCollab =
             threadResult?.collaborationMode && typeof threadResult.collaborationMode === "object"
               ? (threadResult.collaborationMode as Record<string, unknown>)
               : undefined;
+          const preservedInPlan =
+            resumedCollab?.mode !== undefined
+              ? resumedCollab.mode === "plan"
+              : samePrevThread?.inPlanCollaborationMode === true;
           activeThread = {
             threadId: resolvedThreadId,
             cwd: options.cwd,
             sandboxMode,
             mcpSignature: currentMcpSignature,
             ...(threadModel ? { model: threadModel } : {}),
-            ...(resumedCollab?.mode === "plan" ? { inPlanCollaborationMode: true } : {}),
+            ...(preservedInPlan ? { inPlanCollaborationMode: true } : {}),
           };
         }
 
@@ -2508,14 +2517,16 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
           initialized = true;
         }
         let resolvedThreadId = threadId;
-        if (!activeThread || activeThread.threadId !== threadId) {
+        if (!activeThread || activeThread.threadId !== threadId || activeThread.sandboxMode !== "read-only" ||
+            (opts?.cwd && activeThread.cwd !== opts.cwd)) {
+          const prevThread = activeThread?.threadId === threadId ? activeThread : null;
           const resumed = await sendRequest<Record<string, unknown>>(
             "thread/resume",
             {
               threadId,
               ...(opts?.cwd ? { cwd: opts.cwd } : {}),
               approvalPolicy: "never",
-              sandbox: "danger-full-access",
+              sandbox: "read-only",
             },
             remainingMs("thread/resume"),
           );
@@ -2523,19 +2534,27 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
             resumed?.thread && typeof (resumed.thread as Record<string, unknown>).id === "string"
               ? ((resumed.thread as Record<string, unknown>).id as string)
               : threadId;
+          if (resolvedThreadId !== threadId) return { ok: false, error: "compact thread mismatch" };
+          // Compact always resumes in read-only sandbox for safety (the next Auto turn will
+          // re-resume with its write sandbox policy); preserve model and collaboration-mode
+          // tracking so follow-up turns still know whether to exit Plan collaboration mode.
           activeThread = {
             threadId: resolvedThreadId,
-            cwd: opts?.cwd ?? "",
-            sandboxMode: "danger-full-access",
-            mcpSignature: activeThread?.mcpSignature ?? "",
+            cwd: opts?.cwd ?? prevThread?.cwd ?? "",
+            sandboxMode: "read-only",
+            mcpSignature: prevThread?.mcpSignature ?? "",
+            ...(prevThread?.model ? { model: prevThread.model } : {}),
+            ...(prevThread?.inPlanCollaborationMode !== undefined
+              ? { inPlanCollaborationMode: prevThread.inPlanCollaborationMode }
+              : {}),
           };
         }
         const compactTurn = createCodexTurnBinding({
           cwd: opts?.cwd ?? activeThread.cwd,
           prompt: "",
-          permissionPolicy: "write",
+          permissionPolicy: "active_review",
           externalSandboxActive: false,
-          onApprovalRequest: () => true,
+          onApprovalRequest: () => false,
         });
         compactTurn.threadId = resolvedThreadId;
         currentTurn = compactTurn;

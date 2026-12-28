@@ -203,6 +203,7 @@ export function validateProviderSessions(raw: unknown): Record<string, ProviderS
         entry.lastSyncedOutputLanguage !== "zh-CN" &&
         entry.lastSyncedOutputLanguage !== "en" &&
         entry.lastSyncedOutputLanguage !== "auto") ||
+      (entry.reuseKey !== undefined && (typeof entry.reuseKey !== "string" || !/^[a-f0-9]{64}$/.test(entry.reuseKey))) ||
       (entry.lastSyncedMcpSignature !== undefined &&
         entry.lastSyncedMcpSignature !== null &&
         !isSafeText(entry.lastSyncedMcpSignature, 128))
