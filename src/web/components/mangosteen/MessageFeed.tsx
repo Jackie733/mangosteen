@@ -21,6 +21,7 @@ import {
   type ReviewFinding,
   type ReviewFindingDisposition,
   type TaskCheckResult,
+  type TaskDetail,
   type TaskMessage,
   type TaskPasteBlock,
 } from "../../../core/types.ts";
@@ -1160,6 +1161,7 @@ export function MessageFeed({
   pipelinePhase = null,
   backgroundBusy = false,
   taskClosed = false,
+  delegationVersions,
   onAskFixFindings,
   onAskFixChecks,
   onUpdateFindingDisposition,
@@ -1176,6 +1178,7 @@ export function MessageFeed({
   pipelinePhase?: PipelinePhaseInfo | null;
   backgroundBusy?: boolean;
   taskClosed?: boolean;
+  delegationVersions?: TaskDetail["delegationVersions"];
   onAskFixFindings: (findings: ReviewFinding[]) => Promise<void> | void;
   onAskFixChecks?: (failedResults: TaskCheckResult[]) => Promise<void> | void;
   onUpdateFindingDisposition?: (input: {
@@ -1795,6 +1798,31 @@ export function MessageFeed({
                   }
                 />
               </div>
+            );
+          }
+
+          if (msg.delegation) {
+            const d = msg.delegation;
+            const version = delegationVersions?.[msg.runId!];
+            const verdict = msg.reviewReport?.verdict;
+            return (
+              <section key={msg.id} data-testid="delegation-result" className="min-w-0 space-y-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                  <strong className="text-foreground">{d.kind === "research" ? "只读调研" : "委派审查 · 部分覆盖"}</strong>
+                  <span>{msg.harness}/{msg.model}</span>
+                  <code title={d.commit}>{d.commit.slice(0, 8)}</code>
+                  <span>{version === "matching" ? "当前版本" : version === "stale" ? "版本已过期" : "版本待核实"}</span>
+                  {verdict && <strong>{verdict === "block" ? "有阻塞项" : verdict === "concern" ? "有关注项" : "范围内通过"}</strong>}
+                </div>
+                <p className="whitespace-pre-wrap break-words">{msg.text}</p>
+                {d.decision && <p className="break-words"><strong>待决定</strong>　{d.decision}</p>}
+                <details className="text-xs text-muted-foreground">
+                  <summary className="cursor-pointer">范围与证据</summary>
+                  <p className="my-1 break-words">{d.objective}</p>
+                  <pre className="overflow-x-auto">{d.files.join("\n")}</pre>
+                  {d.evidence && <p className="mt-1 whitespace-pre-wrap break-words">{d.evidence}</p>}
+                </details>
+              </section>
             );
           }
 

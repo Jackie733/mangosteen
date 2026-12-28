@@ -16,7 +16,7 @@ export function reviewKeys(task: TaskState) {
 export function selectReview(task: TaskState, tree?: string | null, tip?: string | null, baseline?: string | null): ReviewReport | null {
   const previous = task.latestReview;
   if (task.status === "closed") return previous;
-  const reports = task.messages.flatMap(m => m.reviewReport?.evidence ? [m.reviewReport] : []);
+  const reports = task.messages.flatMap(m => !m.delegation && m.reviewReport?.evidence ? [m.reviewReport] : []);
   if (previous?.evidence) reports.push(previous);
   if (!reports.length) return previous;
   const { requirements, scope } = reviewKeys(task);

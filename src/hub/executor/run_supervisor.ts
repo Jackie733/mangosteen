@@ -1,3 +1,5 @@
+import { Delegations } from "./delegation.ts";
+import { settleDelegation } from "../../core/task_delegation.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -88,6 +90,9 @@ import { materializeReview, type prepareReview } from "./review_workspace.ts";
 import { unavailableReview } from "./review_retry.ts";
 
 export interface LaunchRunInput {
+  requestDelegation?: DriverAttachOptions["requestDelegation"];
+  delegationKind?: DriverAttachOptions["delegationKind"];
+  deliveredChildren?: string[];
   checkTarget: () => void;
   reuseKey?: string;
   remoteCheck?: () => void;
@@ -179,6 +184,7 @@ export interface LaunchedRunContext {
  * memory eviction on run finish, and orphaned process recovery on Hub restart.
  */
 export class RunSupervisor {
+  readonly delegations: Delegations;
   private readonly runs = new Map<string, LiveRunHandle>();
   private readonly activeRunByTask = new Map<string, string>();
   private readonly pendingRunStarts = new Set<string>();
@@ -201,6 +207,7 @@ export class RunSupervisor {
     },
   ) {
     this.workerPool = new ProtocolWorkerPool(deps.workerPoolOptions);
+    this.delegations = new Delegations(deps.emit, key => this.notifyTaskIdleWaitersIfIdle(key));
   }
 
   releaseWorkerForRun(runId: string, opts: { healthy: boolean; reason?: string }): void {
@@ -423,7 +430,7 @@ export class RunSupervisor {
   }
 
   getLiveRunCount(): number {
-    return this.runs.size;
+    return this.runs.size + this.delegations.live.size;
   }
 
   clearActiveTaskRun(taskKey: string, runId: string): void {
@@ -441,18 +448,22 @@ export class RunSupervisor {
     }
     this.runs.delete(runId);
     if (key) {
+      const child = this.delegations.forTask(key);
+      if (child?.parentId === runId && handle && handle.status !== "succeeded") child.controller.abort();
       this.notifyTaskIdleWaitersIfIdle(key);
     }
   }
 
-  private isTaskKeyBusy(key: string): boolean {
+  // The lead queue is independent. Cleanup and settlement must also wait for children.
+  private isTaskKeyBusy(key: string, leadOnly = false): boolean {
     const activeId = this.activeRunByTask.get(key);
     const active = activeId ? this.runs.get(activeId) : undefined;
     return Boolean(
+      (!leadOnly && this.delegations.forTask(key)) ||
       (active && active.status === "running") ||
-        this.pipelineBusyTasks.has(key) ||
-        this.pendingRunStarts.has(key) ||
-        this.exclusiveOps.has(key),
+      this.pipelineBusyTasks.has(key) ||
+      this.pendingRunStarts.has(key) ||
+      this.exclusiveOps.has(key),
     );
   }
 
@@ -505,6 +516,10 @@ export class RunSupervisor {
     return this.isTaskKeyBusy(makeTaskKey(root, taskId));
   }
 
+  isLeadBusy(root: string, taskId: string): boolean {
+    return this.isTaskKeyBusy(makeTaskKey(root, taskId), true);
+  }
+
   getActiveTaskIdsForRoot(root: string): Set<string> {
     const base = canonicalRoot(root);
     const ids = new Set<string>();
@@ -514,6 +529,9 @@ export class RunSupervisor {
       }
     }
     const prefix = `${base}::`;
+    for (const child of this.delegations.live.values()) {
+      if (child.key.startsWith(prefix)) ids.add(child.key.slice(prefix.length));
+    }
     for (const key of this.pipelineBusyTasks.keys()) {
       if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
     }
@@ -645,12 +663,24 @@ export class RunSupervisor {
   ): Promise<boolean> {
     const base = canonicalRoot(root);
     const key = makeTaskKey(base, taskId);
+    const delegated = this.delegations.forTask(key);
+    if (runId && delegated?.runId === runId && !opts?.exact) {
+      delegated.controller.abort();
+      return true;
+    }
+    // A stale or foreign ID must not fall through to cancelling this task's pipeline.
+    if (runId && this.activeRunByTask.get(key) !== runId) return false;
     if (opts?.exact) {
       const active = this.getActiveHandle(base, taskId);
       if (!active || active.runId !== runId || active.root !== base || active.taskId !== taskId ||
           active.status !== "running" || active.cancelled) return false;
     }
     let cancelledAny = false;
+    const parent = runId ?? this.activeRunByTask.get(key);
+    if (delegated && (delegated.parentId === parent || (!runId && (!parent || opts?.waitForSettleMs)))) {
+      delegated.controller.abort();
+      cancelledAny = true;
+    }
 
     const pipelineAbort = opts?.exact ? undefined : this.pipelineAbortControllers.get(key);
     if (pipelineAbort && !pipelineAbort.signal.aborted) {
@@ -689,7 +719,9 @@ export class RunSupervisor {
       }
     }
     if (opts?.waitForSettleMs && opts.waitForSettleMs > 0) {
-      await this.waitForTaskSettled(base, taskId, opts.waitForSettleMs);
+      if (!await this.waitForTaskSettled(base, taskId, opts.waitForSettleMs) && this.delegations.forTask(key)) {
+        throw new MangosteenError("conflict", "等待只读委派结束后再清理任务");
+      }
     }
     return cancelledAny;
   }
@@ -735,6 +767,13 @@ export class RunSupervisor {
           if (!entry.isDirectory() || !entry.name.startsWith("task-")) continue;
           try {
             const state = readTaskState(base, entry.name);
+            for (const message of state.messages) {
+              if (message.delegation?.status !== "running" || !message.runId || this.delegations.live.has(message.runId)) continue;
+              const parent = state.runs.find(r => r.id === message.delegation!.delegatedByRunId);
+              if (!parent?.hubPid || !isProcessAlive(parent.hubPid)) {
+                await settleDelegation(base, state.id, message.runId, { status: "failed", summary: "委派因 Hub 中断，未自动重试" });
+              }
+            }
             let recoveredAny = false;
             for (const run of state.runs) {
               if (run.status === "running" && (!run.hubPid || !isProcessAlive(run.hubPid))) {
@@ -770,6 +809,7 @@ export class RunSupervisor {
   }
 
   shutdownAll(): void {
+    for (const child of this.delegations.live.values()) child.controller.abort();
     for (const controller of this.pipelineAbortControllers.values()) {
       if (!controller.signal.aborted) controller.abort();
     }
@@ -828,6 +868,10 @@ export class RunSupervisor {
     const driverPlan = this.deps.driverRegistry.resolve(resolveCtx);
     const driver = driverPlan.driver;
 
+    if (input.requestDelegation && (!driverPlan.capabilities.controlledDelegation || input.action !== "turn" ||
+        input.dispatchReason !== "user" || input.remoteCheck || input.reuseKey || input.canResume)) {
+      throw new MangosteenError("forbidden", "当前驱动无法提供独立的委派通道");
+    }
     const isGeneral = input.workspaceKind === "general";
     const nativeReadOnly = (isReadOnlyAction || isPlan) && driverPlan.capabilities.osSandbox === "native";
 
@@ -1178,6 +1222,7 @@ export class RunSupervisor {
       }
 
       const attachOptions: DriverAttachOptions = {
+        ...(input.requestDelegation ? { requestDelegation: input.requestDelegation, delegationKind: input.delegationKind } : {}),
         cwd,
         prompt: input.prompt,
         ...(input.developerInstructions ? { developerInstructions: input.developerInstructions } : {}),
@@ -1515,8 +1560,9 @@ export class RunSupervisor {
         resolveReusableChecks: async (finalCodeTreeHash: string | null) =>
           checkReuseTracker ? checkReuseTracker.resolveReusableForHash(finalCodeTreeHash) : new Map(),
         commitStartMetadata: async () => {
-          if (initialRunRecord.childPid || initialRunRecord.childIdentity || input.consumeQueuedTurnId) {
+          if (initialRunRecord.childPid || initialRunRecord.childIdentity || input.consumeQueuedTurnId || input.deliveredChildren?.length) {
             await finalizeRunStartCommit(input.base, input.taskId, input.runId, {
+              deliveredChildren: input.deliveredChildren,
               childPid: initialRunRecord.childPid,
               childIdentity: initialRunRecord.childIdentity,
               consumeQueuedTurnId: input.consumeQueuedTurnId,

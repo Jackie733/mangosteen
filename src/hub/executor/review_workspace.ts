@@ -27,7 +27,7 @@ const digest = (data: string) => createHash("sha256").update(data).digest("hex")
 const MAX_FILE = 8 * 1024 * 1024;
 const MAX_TOTAL = 256 * 1024 * 1024;
 
-function visible(name: string) {
+export function visibleReviewPath(name: string) {
   return !/[\\:\x00-\x1f\ufffd]/.test(name) && name.split("/").every(part =>
     part && part !== "." && part !== ".." &&
     !/^(?:\.git|\.mangosteen|\.mgs-review|\.omp|node_modules|\.ssh|\.aws|\.config|\.docker|\.kube|\.git-credentials|\.yarnrc(?:\.yml)?|\.gnupg|\.codex|\.claude|\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|.*\.(?:key|pem|p12|pfx))$/i.test(part));
@@ -52,7 +52,7 @@ async function listFiles(root: string, commit: string) {
     const [mode, kind, oid, bytes] = row.slice(0, tab).split(/\s+/);
     const name = row.slice(tab + 1);
     const size = Number(bytes);
-    if (kind !== "blob" || !/^100(644|755)$/.test(mode!) || !visible(name) ||
+    if (kind !== "blob" || !/^100(644|755)$/.test(mode!) || !visibleReviewPath(name) ||
         !Number.isSafeInteger(size) || size > MAX_FILE || total + size > MAX_TOTAL) {
       excluded.add(name);
       continue;
@@ -84,7 +84,7 @@ async function diff(root: string, from: string, to: string, excluded: Set<string
   // Even literal Git pathspecs recurse into directories on file/directory swaps.
   const blocked = new Set(excluded);
   for (const name of changed) {
-    if (visible(name) && !excluded.has(name)) continue;
+    if (visibleReviewPath(name) && !excluded.has(name)) continue;
     for (let part = name; part !== "."; part = path.posix.dirname(part)) blocked.add(part);
   }
   const names = changed.filter(name => !blocked.has(name));
@@ -101,6 +101,26 @@ async function diff(root: string, from: string, to: string, excluded: Set<string
     }
   }
   return { names, text, partial };
+}
+
+/** Read only named regular blobs from an existing checkpoint. Never consult the live checkout. */
+export async function checkpointTexts(root: string, commit: string, paths: string[]) {
+  const { files } = await listFiles(root, commit);
+  let remaining = 32 * 1024;
+  const result = [];
+  for (const name of paths) {
+    const file = files.find(f => f.name === name);
+    if (!file || file.size > remaining) {
+      throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
+    }
+    const raw = await git(root, ["cat-file", "blob", file.oid]);
+    if (raw.length !== file.size || raw.includes(0) || !Buffer.from(raw.toString("utf8")).equals(raw)) {
+      throw new MangosteenError("invalid_input", "只读委派仅接受 UTF-8 文本");
+    }
+    result.push({ path: name, text: raw.toString("utf8") });
+    remaining -= file.size;
+  }
+  return result;
 }
 
 export async function prepareReview(
@@ -209,7 +229,7 @@ export async function materializeReview(root: string, taskId: string, review: Aw
       let offset = 0;
       for (const file of batch) {
         const end = blobs.indexOf(10, offset);
-        if (!visible(file.name) || blobs.toString("ascii", offset, end) !== `${file.oid} blob ${file.size}`) return unavailableReview();
+        if (!visibleReviewPath(file.name) || blobs.toString("ascii", offset, end) !== `${file.oid} blob ${file.size}`) return unavailableReview();
         put(file.name, blobs.subarray(end + 1, end + 1 + file.size));
         offset = end + file.size + 2;
       }

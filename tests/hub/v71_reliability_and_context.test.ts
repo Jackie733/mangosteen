@@ -1,3 +1,4 @@
+import { clearModelCooldown, recordModelRunOutcome } from "../../src/hub/telemetry.ts";
 import { taskRunsDir } from "../../src/core/task_store.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
@@ -19,7 +20,7 @@ import {
   upsertTaskRun,
 } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
-import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
+import type { DriverAttachOptions, HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
 import { recoveryHint, classifyRateLimitOrQuotaError, pickEligibleTarget } from "../../src/hub/routing.ts";
@@ -85,6 +86,7 @@ async function waitForIdle(executor: HubExecutor, root: string, taskId: string, 
 }
 
 afterEach(() => {
+  clearModelCooldown();
   while (serverHandles.length > 0) serverHandles.pop()!.stop();
   queryClient.clear();
   if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
@@ -730,4 +732,168 @@ describe("Review retry API", () => {
     expect((await post({ ...body, revision: state().revision })).status).toBe(409);
     expect(count()).toBe(1);
   }, 20000);
+});
+
+describe("M5 one-level delegation", () => {
+  const grant = { kind: "review" as const, files: ["src/shared.ts"], objective: "Check the function" };
+  async function fixture(verified = true) {
+    const root = makeTempGitRepo();
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Delegate" });
+    const tree = await createTaskWorktree(root, id);
+    const file = path.join(tree.path!, "src/shared.ts");
+    fs.writeFileSync(file, "PINNED_A");
+    fs.writeFileSync(path.join(tree.path!, "src/other.ts"), "SECRET_NEIGHBOUR");
+    const turns: DriverAttachOptions[] = [];
+    let endLead!: () => void;
+    let finish!: (result: unknown) => void;
+    const requests: unknown[] = [];
+    const driver: HarnessRunDriver = {
+      id: "mock", canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      attach: (_, options) => {
+        turns.push(options);
+        const done = new Promise<{ exitCode: number }>(resolve => {
+          endLead = () => { options.onReplyText("ordinary reply"); resolve({ exitCode: 0 }); };
+          if (turns.length > 1) endLead();
+        });
+        return { driverId: "mock", capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done, cancel: endLead, flush() {}, readReplyTail: () => "" };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("agy", [{ id: "lead" }]), makeHarness("codex", [{ id: "reader" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+      delegationBackend: {
+        verifiedTargets: verified ? [{ harness: "codex", model: "reader" }] : [],
+        runTextOnly: (request, signal) => new Promise(resolve => {
+          requests.push(request);
+          finish = resolve;
+          signal.addEventListener("abort", () => resolve({ summary: "late result" }));
+        }),
+      },
+    });
+    const send = (text: string, delegation?: import("../../src/hub/executor/delegation.ts").DelegationGrant) =>
+      executor.dispatchTaskTurn(root, id, { text, delegation, runnerOverride: { harness: "agy", model: "lead" } });
+    const state = () => readTaskState(root, id);
+    const children = () => state().messages.filter(m => m.delegation);
+    return { executor, root, id, turns, send, state, children, file, requests,
+      end: () => endLead(), finish: (value: unknown) => finish(value) };
+  }
+
+  test("AGY writes B while Codex sees only A, child never takes the lead slot or drains the queue", async () => {
+    const f = await fixture();
+    const parent = await f.send("implement", grant);
+    const tool = f.turns[0]!.requestDelegation;
+    expect(typeof tool).toBe("function");
+    fs.writeFileSync(f.file, "ACTIVE_B");
+    await expect(tool!({ kind: "research" })).rejects.toThrow();
+    await expect(tool!({ kind: "review", files: [".env"] })).rejects.toThrow();
+    const [first, duplicate] = await Promise.allSettled([tool!({ kind: "review" }), tool!({ kind: "review" })]);
+    expect(first.status).toBe("fulfilled");
+    expect(duplicate.status).toBe("rejected");
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]).toMatchObject({ target: { harness: "codex", model: "reader" },
+      files: [{ path: "src/shared.ts", text: "PINNED_A" }] });
+    expect(JSON.stringify(f.requests)).not.toMatch(/ACTIVE_B|SECRET_NEIGHBOUR|MANGOSTEEN_ROOT|cwd/);
+    expect(f.executor.listActiveRuns(f.root)[0]?.id).toBe(parent.runId!);
+    expect((await f.send("queued")).kind).toBe("queued");
+    f.finish({ verdict: "block", summary: "child-only-marker", evidence: "line 1", decision: "confirm" });
+    f.finish({ verdict: "pass", summary: "ignored" });
+    await waitUntil(() => f.children()[0]?.delegation?.status === "succeeded");
+    expect(f.children()).toHaveLength(1);
+    expect(f.children()[0]?.reviewReport?.verdict).toBe("block");
+    expect(f.state().latestReview).toBeNull();
+    expect(f.state().queuedTurns).toHaveLength(1);
+    expect(f.state().attentionReason).toBeFalsy();
+    expect(f.turns).toHaveLength(1);
+    f.end();
+    await waitUntil(() => f.turns.length === 2);
+    await waitForIdle(f.executor, f.root, f.id);
+    expect(f.turns[1]!.prompt.match(/child-only-marker/g)).toHaveLength(1);
+    expect(f.turns[1]!.prompt).toContain("stale");
+    await f.send("next");
+    await waitForIdle(f.executor, f.root, f.id);
+    expect(f.turns[2]!.prompt).not.toContain("child-only-marker");
+    expect(f.state().runs.every(r => r.harness === "agy")).toBeTrue();
+  }, 20000);
+
+  async function waitUntil(check: () => boolean) {
+    const deadline = Date.now() + 5000;
+    while (!check() && Date.now() < deadline) await Bun.sleep(15);
+    expect(check()).toBeTrue();
+  }
+
+  test("research outlives a successful lead without blocking the next turn or starting a paid turn", async () => {
+    const f = await fixture();
+    await f.send("investigate", { ...grant, kind: "research" });
+    const child = await f.turns[0]!.requestDelegation!({ kind: "research" });
+    f.end();
+    await waitUntil(() => f.executor.listActiveRuns(f.root).length === 0 && f.state().runs[0]?.status === "succeeded");
+    expect(f.executor.getActiveTaskIdsForRoot(f.root).has(f.id)).toBeTrue();
+    expect(f.children()[0]?.runId).toBe(child.runId);
+    await f.send("keep working");
+    await waitUntil(() => f.turns.length === 2 && f.state().runs.at(-1)?.status === "succeeded");
+    f.finish({ summary: "research-result", verdict: "pass" });
+    await waitForIdle(f.executor, f.root, f.id);
+    expect(f.children()[0]?.reviewReport).toBeUndefined();
+    expect(f.state().latestReview).toBeNull();
+    expect(f.turns).toHaveLength(2);
+    await f.send("continue");
+    await waitForIdle(f.executor, f.root, f.id);
+    expect(f.turns[2]!.prompt.match(/research-result/g)).toHaveLength(1);
+  }, 20000);
+
+  test("stop is scoped to a task and child ID, late completion cannot rewrite the terminal message", async () => {
+    const f = await fixture();
+    const parent = await f.send("work", grant);
+    const child = await f.turns[0]!.requestDelegation!({ kind: "review" });
+    expect(await f.executor.cancelTaskRun(f.root, "task-other", child.runId)).toBeFalse();
+    expect(await f.executor.cancelTaskRun(f.root, f.id, child.runId)).toBeTrue();
+    await waitUntil(() => f.children()[0]?.delegation?.status === "cancelled");
+    const { settleDelegation } = await import("../../src/core/task_delegation.ts");
+    await settleDelegation(f.root, f.id, child.runId, { status: "succeeded", summary: "late", verdict: "pass" });
+    expect(f.children()[0]?.delegation?.status).toBe("cancelled");
+    expect(f.children()[0]?.reviewReport).toBeUndefined();
+    expect(f.executor.listActiveRuns(f.root)[0]?.id).toBe(parent.runId!);
+    f.end();
+    await waitForIdle(f.executor, f.root, f.id);
+  });
+
+  test("admission is checked again at tool time and cooldown never causes paid fallback", async () => {
+    const f = await fixture();
+    await f.send("work", grant);
+    recordModelRunOutcome({ harness: "codex", model: "reader", action: "review", status: "failed",
+      durationMs: 100, rateLimited: true, cooldownMs: 60000 });
+    await expect(f.turns[0]!.requestDelegation!({ kind: "review" })).rejects.toThrow("没有合格");
+    expect(f.requests).toHaveLength(0);
+    f.end();
+    await waitForIdle(f.executor, f.root, f.id);
+    clearModelCooldown();
+    await expect(f.turns[0]!.requestDelegation!({ kind: "review" })).rejects.toThrow();
+  });
+
+  test("rejects oversize or linked inputs instead of silently switching to live reads", async () => {
+    const f = await fixture();
+    const dir = path.dirname(f.file);
+    fs.writeFileSync(f.file, "x".repeat(32769));
+    fs.symlinkSync("shared.ts", path.join(dir, "link.ts"));
+    await expect(f.send("over budget", grant)).rejects.toThrow();
+    await expect(f.send("via symlink", { ...grant, files: ["src/link.ts"] })).rejects.toThrow();
+    expect(f.requests).toHaveLength(0);
+    expect(f.turns).toHaveLength(0);
+  });
+
+  test("no implicit grants, private files or unverified fallback", async () => {
+    const f = await fixture();
+    await f.send('{"kind":"review","tool":"delegate"}');
+    expect(f.turns[0]?.requestDelegation).toBeUndefined();
+    f.end();
+    await waitForIdle(f.executor, f.root, f.id);
+    await expect(f.send("grant", { ...grant, files: [".env.local"] })).rejects.toThrow();
+    const blocked = await fixture(false);
+    await expect(blocked.send("grant", grant)).rejects.toThrow();
+    expect(blocked.requests).toHaveLength(0);
+  });
 });

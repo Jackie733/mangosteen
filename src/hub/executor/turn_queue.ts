@@ -5,6 +5,7 @@ import {
   clearTaskProviderSessions,
   deleteWorktreeSnapshotRef,
   enqueueTurn,
+  ensureTaskWorktreeMounted,
   inspectTaskWorktree,
   isGeneralWorkspace,
   peekQueuedTurn,
@@ -254,7 +255,11 @@ export class TurnDispatcher {
       throw new MangosteenError("conflict", "任务正在执行回退或恢复操作，请稍后再发送");
     }
     const activeHandle = this.deps.supervisor.getActiveHandle(base, taskId);
-    const isTaskRunning = this.deps.supervisor.isTaskBusy(base, taskId);
+    const isTaskRunning = this.deps.supervisor.isLeadBusy(base, taskId);
+    if (input.delegation && (isTaskRunning || command || isGeneral || effectiveMode !== "auto" ||
+        (input.dispatch && input.dispatch !== "send") || input.text.trimStart().startsWith("/"))) {
+      throw new MangosteenError("forbidden", "只读委派仅限本地项目中立即发送的普通开发回合");
+    }
 
     // 1. Handle running task: Steer vs Queue.
     if (isTaskRunning) {
@@ -318,7 +323,7 @@ export class TurnDispatcher {
       this.deps.emit({ type: "task.updated", root: base, taskId });
       // If the active run settled while enqueueTurn (or a declined steer) was in flight,
       // kick off a drain so the newly queued turn never sits stranded.
-      if (!this.deps.supervisor.isTaskBusy(base, taskId)) {
+      if (!this.deps.supervisor.isLeadBusy(base, taskId)) {
         void this.drainNextQueuedTurn(base, taskId).catch(() => {});
       }
       return { kind: "queued", queuedId: queued.id };
@@ -379,6 +384,10 @@ export class TurnDispatcher {
         if (command !== "plan" && input.mode === "auto" && state.mode === "plan") {
           await updateTaskMeta(base, taskId, { mode: "auto" });
         }
+        // A first or recycled turn needs its actual lead worktree before the checkpoint.
+        if (input.delegation) {
+          await ensureTaskWorktreeMounted(base, taskId, { activeTaskIds: this.deps.supervisor.getActiveTaskIdsForRoot(base) });
+        }
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
         const { message: userMsg } = await appendTaskMessage(base, taskId, {
@@ -411,6 +420,7 @@ export class TurnDispatcher {
           skillName: input.skillName,
           runnerOverride: input.runnerOverride,
           userMessageId: userMsg.id,
+          delegation: input.delegation,
         });
       }
       return { kind: "dispatched", runId };
@@ -441,7 +451,7 @@ export class TurnDispatcher {
       do {
         this.drainAgainTasks.delete(key);
         await this.drainNextQueuedTurnOnce(base, taskId, key);
-      } while (this.drainAgainTasks.has(key) && !this.deps.supervisor.isTaskBusy(base, taskId));
+      } while (this.drainAgainTasks.has(key) && !this.deps.supervisor.isLeadBusy(base, taskId));
     } finally {
       this.drainAgainTasks.delete(key);
       this.drainingTasks.delete(key);
@@ -449,7 +459,7 @@ export class TurnDispatcher {
   }
 
   private async drainNextQueuedTurnOnce(base: string, taskId: string, key: string): Promise<void> {
-    while (!this.deps.supervisor.isTaskBusy(base, taskId)) {
+    while (!this.deps.supervisor.isLeadBusy(base, taskId)) {
       let peeked: Awaited<ReturnType<typeof peekQueuedTurn>>;
       try {
         // Serialize peek under the project write lock so any in-flight enqueueTurn
@@ -458,7 +468,7 @@ export class TurnDispatcher {
       } catch {
         return;
       }
-      if (this.deps.supervisor.isTaskBusy(base, taskId)) return;
+      if (this.deps.supervisor.isLeadBusy(base, taskId)) return;
       if (peeked.status === "closed") return;
       const nextTurn = peeked.turn;
       if (!nextTurn) return;

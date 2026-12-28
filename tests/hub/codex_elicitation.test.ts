@@ -99,7 +99,7 @@ async function handleMessage(msg: Record<string, unknown>) {
   if (method === "initialized") return;
 
   if (method === "thread/start" || method === "thread/resume") {
-    record({ event: method, approvalPolicy: params.approvalPolicy });
+    record({ event: method, approvalPolicy: params.approvalPolicy, dynamicTools: params.dynamicTools });
     if (mode === "legacy_approval" && typeof params.approvalPolicy !== "string") {
       send({
         jsonrpc: "2.0",
@@ -125,6 +125,13 @@ async function handleMessage(msg: Record<string, unknown>) {
     send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId } } });
     send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: tid, turn: { id: turnId } } });
 
+    if (mode === "delegate") {
+      const request = { threadId: tid, turnId, tool: "mangosteen_delegate", callId: "delegate-1", arguments: { kind: "research" } };
+      const forged = await askClient("item/tool/call", { ...request, turnId: "wrong-turn" });
+      const ok = await askClient("item/tool/call", request);
+      const duplicate = await askClient("item/tool/call", request);
+      record({ event: "delegation", forged, ok, duplicate });
+    }
     if (mode === "user_input") {
       const answer = await askClient("item/tool/requestUserInput", {
         threadId: tid,
@@ -805,3 +812,40 @@ describe("Codex App-Server interactive questions and elicitations", () => {
     expect(await emptyPromise).toEqual({ action: "accept", content: {} });
   });
 });
+
+test("Codex advertises a single scoped tool only on an authorized thread and checks the turn ID", async () => {
+  const repo = makeTempGitRepo();
+  const dir = makeTempDir("mgs-delegate-");
+  const bin = path.join(dir, "mock-codex");
+  const trace = path.join(dir, "trace");
+  writeMockCodexBinary(bin, trace);
+  await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
+  const { id } = await createTask(repo, { title: "test delegation" });
+  const harness = makeCodexHarness(bin);
+  harness.models.push({ ...harness.models[0]!, id: "reader" });
+  let calls = 0;
+  const executor = new HubExecutor({ initialHarnesses: [harness], delegationBackend: {
+    verifiedTargets: [{ harness: "codex", model: "reader" }],
+    runTextOnly: async () => { calls++; return { summary: "scoped answer" }; },
+  } });
+  try {
+    process.env.MOCK_CODEX_MODE = "delegate";
+    const runnerOverride = { harness: "codex", model: "gpt-5.4" } as const;
+    await executor.dispatchTaskTurn(repo, id, { text: "start", runnerOverride,
+      delegation: { kind: "research", objective: "explain", files: ["index.ts"] } });
+    await waitForIdle(executor, repo, id);
+    await executor.dispatchTaskTurn(repo, id, { text: "ordinary", runnerOverride });
+    await waitForIdle(executor, repo, id);
+    const rows = readTraceRecords(trace);
+    const starts = rows.filter(r => r.event === "thread/start");
+    expect(starts[0]?.dynamicTools).toMatchObject([{ name: "mangosteen_delegate" }]);
+    expect(starts[1]?.dynamicTools).toBeUndefined();
+    const replies = rows.filter(r => r.event === "delegation");
+    expect(replies[0]).toMatchObject({ forged: { success: false }, ok: { success: true }, duplicate: { success: false } });
+    expect(replies[1]).toMatchObject({ ok: { success: false } });
+    expect(calls).toBe(1);
+  } finally {
+    delete process.env.MOCK_CODEX_MODE;
+    await executor.shutdownAll();
+  }
+}, 25000);

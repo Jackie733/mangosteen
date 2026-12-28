@@ -569,7 +569,7 @@ export function buildPromotionBrief(input: {
   task: TaskState;
 }): string {
   const { task } = input;
-  const nonCompact = task.messages.filter((m) => m.slashCommand !== "compact");
+  const nonCompact = task.messages.filter((m) => !m.delegation && m.slashCommand !== "compact");
   const { filtered } = foldNoisyInfraFailuresForDigest(nonCompact, task.runs);
   const sections: string[] = [];
   if (task.compactedSummary?.trim()) {
@@ -621,7 +621,7 @@ export function buildDeterministicCompaction(input: {
   };
 
   // Messages eligible to be folded (exclude the trailing /compact command message itself if already appended).
-  const nonCompactMessages = task.messages.filter((m) => m.slashCommand !== "compact");
+  const nonCompactMessages = task.messages.filter((m) => !m.delegation && m.slashCommand !== "compact");
   const latestMsg = nonCompactMessages.at(-1) ?? task.messages.at(-1) ?? null;
   const newSincePrev = sliceMessagesAfterCompaction(nonCompactMessages, task.compactedUpToMessageId);
 
@@ -836,7 +836,7 @@ export function buildLivingHandoffMarkdown(input: {
     `# Task Handoff Archive: ${task.title} (\`${task.id}\`)`,
   ];
 
-  const nonCompactMessages = task.messages.filter((m) => m.slashCommand !== "compact");
+  const nonCompactMessages = task.messages.filter((m) => !m.delegation && m.slashCommand !== "compact");
   const requirements = recentRequirements(nonCompactMessages, task.compactedUpToMessageId);
   if (requirements) sections.push(requirements);
   const original = nonCompactMessages.find(isOriginalUserRequest);

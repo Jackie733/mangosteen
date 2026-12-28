@@ -330,3 +330,61 @@ describe("Failed review recovery", () => {
     }
   }
 });
+
+runTest("M5 scoped review displays version drift, decision and expandable evidence", async () => {
+  const root = makeTempGitRepo();
+  await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+  const { id } = await createTask(root, { title: "Scoped report" });
+  const wt = await createTaskWorktree(root, id);
+  const driver: HarnessRunDriver = {
+    id: "mock", canHandle: () => true,
+    resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+    capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+    attach: (_, options) => ({
+      driverId: "mock", capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+      done: (async () => {
+        await options.requestDelegation!({ kind: "review" });
+        writeFileSync(join(wt.path!, "hello.ts"), "B");
+        options.onReplyText("完成开发");
+        return { exitCode: 0 };
+      })(),
+      cancel() {}, flush() {}, readReplyTail: () => "",
+    }),
+  };
+  const executor = new HubExecutor({
+    initialHarnesses: [makeHarness("agy", "AGY", "lead"), makeHarness("codex", "Codex", "reader")],
+    driverRegistry: new RunDriverRegistry([driver]),
+    delegationBackend: {
+      verifiedTargets: [{ harness: "codex", model: "reader" }],
+      runTextOnly: async () => ({ verdict: "block", summary: "存在边界问题", decision: "确认边界", evidence: "line 1" }),
+    },
+  });
+  const server = await startMangosteenServer({ root, port: 0, writeDiscovery: false, hubMode: false, executor });
+  handles.push(server);
+  const res = await fetch(`${server.url}/api/tasks/${id}/turns`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ text: "开发", runnerOverride: { harness: "agy", model: "lead" },
+      delegation: { kind: "review", objective: "审查", files: ["hello.ts"] } }),
+  });
+  expect(res.status).toBe(200);
+  expect(await executor.waitForTaskSettled(root, id, 8000)).toBeTrue();
+  const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+  const browser = await puppeteer.launch({ executablePath: browserEnv!.chromePath, headless: browserEnv!.headless,
+    args: ["--no-sandbox", "--disable-setuid-sandbox"] });
+  try {
+    const page: Page = await browser.newPage();
+    await page.setViewport({ width: 390, height: 844 });
+    await page.goto(`${server.url}/?task=${id}`, { waitUntil: "networkidle0" });
+    const card = '[data-testid="delegation-result"]';
+    await page.waitForSelector(card, { timeout: 5000 });
+    const visible = () => page.$eval(card, e => (e as HTMLElement).innerText);
+    for (const label of ["版本已过期", "部分覆盖", "有阻塞项", "确认边界"]) expect(await visible()).toContain(label);
+    expect(await visible()).not.toContain("line 1");
+    await page.click(card + " summary");
+    expect(await visible()).toContain("line 1");
+    expect(await visible()).toContain("hello.ts");
+    expect(await page.$eval(card, e => e.scrollWidth <= e.clientWidth)).toBeTrue();
+  } finally {
+    await browser.close();
+  }
+}, 25000);
