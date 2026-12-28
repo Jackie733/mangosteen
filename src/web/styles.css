@@ -1196,16 +1196,26 @@ body:has(.right-panel-resizer[data-dragging]) {
 }
 }
 
-/* Unified MobileShell layout: follows visual keyboard viewport and Linear floating card aesthetic. */
+/* Unified MobileShell layout: locks outer document scroll so inner scrollers never fight visualViewport rubber-band. */
+html.mgs-mobile-lock,
+html.mgs-mobile-lock body {
+  overflow: hidden;
+  overscroll-behavior: none;
+  height: 100%;
+  width: 100%;
+  touch-action: manipulation;
+}
 .mobile-workspace {
   position: fixed;
   inset-inline: 0;
-  top: var(--mobile-top, 0px);
+  top: 0;
   height: var(--mobile-height, 100dvh);
   max-width: 44rem;
   margin-inline: auto;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  overscroll-behavior: none;
   container: phone / size;
   padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   background: var(--surface);
@@ -1216,8 +1226,10 @@ body:has(.right-panel-resizer[data-dragging]) {
 .mobile-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
   padding: var(--space-4);
 }
 .mobile-section {
@@ -1316,6 +1328,14 @@ body:has(.right-panel-resizer[data-dragging]) {
 .mobile-composer-dock textarea {
   font-size: 16px;
   line-height: 1.5;
+}
+/* Prevent iOS Safari / mobile WebKit auto-zoom on focusing any text input, textarea, or select (including portaled dialogs). */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"]),
+  textarea,
+  select {
+    font-size: 16px;
+  }
 }
 @container phone (height < 520px) {
   .mobile-nav { padding-block: 2px; }

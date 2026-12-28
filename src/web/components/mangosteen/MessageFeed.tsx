@@ -1699,6 +1699,7 @@ export function MessageFeed({
       <ScrollArea
         className="min-h-0 flex-1"
         data-testid="message-feed"
+        overscrollContain
         scrollFade
         viewportProps={{ ref: viewportRef, onScroll: handleViewportScroll }}
       >

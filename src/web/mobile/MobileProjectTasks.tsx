@@ -103,7 +103,7 @@ export function MobileProjectTasks({
         <Search aria-hidden className="size-4 shrink-0" />
         <input
           type="search"
-          className="h-11 min-w-0 flex-1 bg-transparent text-base text-foreground outline-none placeholder:text-muted-foreground"
+          className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"
           aria-label="筛选任务"
           placeholder="筛选任务标题或分支…"
           value={filter}

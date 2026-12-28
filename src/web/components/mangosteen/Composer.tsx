@@ -1273,7 +1273,7 @@ export function Composer({
                           ? "输入消息…"
                           : "描述需求…"
             }
-            className="text-(length:--fs-reading) leading-[1.6]"
+            className={mobile ? "text-[16px] leading-[1.5]" : "text-(length:--fs-reading) leading-[1.6]"}
             onPaste={(e) => {
               const files = Array.from(e.clipboardData?.files ?? []);
               if (files.length > 0) {

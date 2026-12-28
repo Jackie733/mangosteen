@@ -230,7 +230,7 @@ export function MobileDiffSheet({
               placeholder="搜索文件…"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              className="min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-muted-foreground"
+              className="min-w-0 flex-1 bg-transparent text-[16px] outline-none placeholder:text-muted-foreground"
             />
             {search && (
               <button

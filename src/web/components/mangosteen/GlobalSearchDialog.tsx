@@ -459,7 +459,7 @@ export function GlobalSearchDialog() {
             }}
             onKeyDown={handleInputKeyDown}
             placeholder="搜索任务、分支、项目或快捷操作..."
-            className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-muted-foreground"
+            className="min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground sm:text-sm"
           />
           {query && (
             <Button

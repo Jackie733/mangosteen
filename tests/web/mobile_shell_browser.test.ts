@@ -255,12 +255,23 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
 
       await page.goto(hub.url, { waitUntil: "domcontentloaded" });
       await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
+
+      // Global Search input must be >= 16px on mobile to prevent iOS Safari focus zoom
+      await page.click('[aria-label="搜索任务"]');
+      await page.waitForSelector('[data-testid="global-search-input"]', { timeout: 10_000 });
+      const globalSearchFontPx = await page.$eval('[data-testid="global-search-input"]', (el) =>
+        parseFloat(window.getComputedStyle(el).fontSize),
+      );
+      expect(globalSearchFontPx).toBeGreaterThanOrEqual(16);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector('[data-testid="global-search-input"]', { hidden: true });
+
       await page.click('[data-testid="mobile-fab-new-task"]');
       await page.waitForSelector('[data-testid="mobile-compose-view"]', { timeout: 10_000 });
       await page.waitForSelector('[data-testid="mobile-workspace-bar"]', { timeout: 10_000 });
       await snap("1-compose");
 
-      // Check thumb-friendly pill sizes and zero horizontal overflow
+      // Check thumb-friendly pill sizes, 16px input font-size, locked outer viewport, and zero horizontal overflow
       const layoutMetrics = await page.evaluate(() => {
         const measure = (sel: string) => {
           const el = document.querySelector<HTMLElement>(sel);
@@ -268,8 +279,15 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
           const r = el.getBoundingClientRect();
           return { width: Math.round(r.width), height: Math.round(r.height) };
         };
+        const composerEl = document.querySelector<HTMLElement>("#mgs-composer-input");
+        const shellEl = document.querySelector<HTMLElement>('[data-testid="mobile-shell"]');
+        const metaViewport = document.querySelector<HTMLMetaElement>('meta[name="viewport"]')?.content ?? "";
         return {
           overflow: document.documentElement.scrollWidth - window.innerWidth,
+          mobileLocked: document.documentElement.classList.contains("mgs-mobile-lock"),
+          shellTop: shellEl ? window.getComputedStyle(shellEl).top : null,
+          metaViewport,
+          composerFontPx: composerEl ? parseFloat(window.getComputedStyle(composerEl).fontSize) : 0,
           projectBtn: measure('[data-testid="composer-project-btn"]'),
           branchBtn: measure('[data-testid="composer-worktree-toggle"]'),
           modelBtn: measure('[data-testid="composer-model-btn"]'),
@@ -277,6 +295,11 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
         };
       });
       expect(layoutMetrics.overflow).toBeLessThanOrEqual(1);
+      expect(layoutMetrics.mobileLocked).toBe(true);
+      expect(layoutMetrics.shellTop).toBe("0px");
+      expect(layoutMetrics.metaViewport).toContain("maximum-scale=1");
+      expect(layoutMetrics.metaViewport).toContain("interactive-widget=resizes-content");
+      expect(layoutMetrics.composerFontPx).toBeGreaterThanOrEqual(16);
       expect(layoutMetrics.projectBtn?.height).toBeGreaterThanOrEqual(40);
       expect(layoutMetrics.branchBtn?.height).toBeGreaterThanOrEqual(40);
       expect(layoutMetrics.modelBtn?.height).toBeGreaterThanOrEqual(40);
