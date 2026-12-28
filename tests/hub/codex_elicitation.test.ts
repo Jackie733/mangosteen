@@ -127,10 +127,11 @@ async function handleMessage(msg: Record<string, unknown>) {
 
     if (mode === "delegate") {
       const request = { threadId: tid, turnId, tool: "mangosteen_delegate", callId: "delegate-1", arguments: { kind: "research" } };
+      const unknownTool = await askClient("item/tool/call", { ...request, tool: "unknown_tool" });
       const forged = await askClient("item/tool/call", { ...request, turnId: "wrong-turn" });
       const ok = await askClient("item/tool/call", request);
       const duplicate = await askClient("item/tool/call", request);
-      record({ event: "delegation", forged, ok, duplicate });
+      record({ event: "delegation", unknownTool, forged, ok, duplicate });
     }
     if (mode === "user_input") {
       const answer = await askClient("item/tool/requestUserInput", {
@@ -841,8 +842,8 @@ test("Codex advertises a single scoped tool only on an authorized thread and che
     expect(starts[0]?.dynamicTools).toMatchObject([{ name: "mangosteen_delegate" }]);
     expect(starts[1]?.dynamicTools).toBeUndefined();
     const replies = rows.filter(r => r.event === "delegation");
-    expect(replies[0]).toMatchObject({ forged: { success: false }, ok: { success: true }, duplicate: { success: false } });
-    expect(replies[1]).toMatchObject({ ok: { success: false } });
+    expect(replies[0]).toMatchObject({ unknownTool: { success: false }, forged: { success: false }, ok: { success: true }, duplicate: { success: false } });
+    expect(replies[1]).toMatchObject({ unknownTool: { success: false }, ok: { success: false } });
     expect(calls).toBe(1);
   } finally {
     delete process.env.MOCK_CODEX_MODE;

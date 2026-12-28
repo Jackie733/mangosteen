@@ -365,6 +365,10 @@ function collectRetainedCheckpointRefs(base: string, taskId: string, activeState
         keep.add(inferredRef);
         keep.add(`${inferredRef}-idx`);
       }
+      if (m.delegation?.sourceMessageId) {
+        const safeTag = m.delegation.sourceMessageId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 64);
+        keep.add(`refs/mangosteen/checkpoints/${taskId}/${safeTag}`);
+      }
     }
   };
 
@@ -735,7 +739,7 @@ export async function rewindTaskToMessage(
 
         let nextReview = latest.latestReview;
         if (nextReview && nextReview.reviewedAt >= targetMsg.at) {
-          const prevReviewMsg = [...keptMessages].reverse().find((m) => m.reviewReport);
+          const prevReviewMsg = [...keptMessages].reverse().find((m) => !m.delegation && m.reviewReport);
           nextReview = prevReviewMsg?.reviewReport ?? null;
         }
 

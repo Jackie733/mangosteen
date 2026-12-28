@@ -217,6 +217,7 @@ export function createHubChannelBackend(options: {
         | "getActiveTaskIdsForRoot"
         | "isTaskBusy"
         | "withExclusiveTaskLock"
+        | "withTaskDrainLock"
         | "evictTaskWorkers"
       >
     >;
@@ -741,25 +742,40 @@ export function createHubChannelBackend(options: {
             };
           }
         }
-        await executor.cancelTaskRun(ws.root, taskId);
-        executor.evictTaskWorkers?.(ws.root, taskId);
-        previewManager?.stopPreview(ws.root, taskId, "cleanup");
-        const cleanup = await cleanupTaskWorktree(ws.root, taskId, {
-          force: opts.discardWorktree === true,
-          deleteBranch: true,
+        const doClose = async () => {
+          executor.evictTaskWorkers?.(ws.root, taskId);
+          previewManager?.stopPreview(ws.root, taskId, "cleanup");
+          const cleanup = await cleanupTaskWorktree(ws.root, taskId, {
+            force: opts.discardWorktree === true,
+            deleteBranch: true,
+          });
+          if (cleanup.cleaned) {
+            terminalManager?.closeByTask(ws.root, taskId);
+          }
+          if (cleanup.hadUnsavedWork && opts.discardWorktree === undefined) {
+            return {
+              closed: false,
+              needsWorktreeDecision: true,
+              message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘。",
+            };
+          }
+          await closeTaskCore(ws.root, taskId);
+          return { closed: true, worktreeCleaned: cleanup.cleaned };
+        };
+        if (executor.withTaskDrainLock) {
+          return executor.withTaskDrainLock(
+            ws.root,
+            taskId,
+            { skipPostRunWorktree: opts.discardWorktree === true, waitForSettleMs: 5_000 },
+            doClose,
+          );
+        }
+        await executor.cancelTaskRun(ws.root, taskId, undefined, {
+          skipPostRunWorktree: opts.discardWorktree === true,
+          waitForSettleMs: 5_000,
+          includeDelegations: true,
         });
-        if (cleanup.cleaned) {
-          terminalManager?.closeByTask(ws.root, taskId);
-        }
-        if (cleanup.hadUnsavedWork && opts.discardWorktree === undefined) {
-          return {
-            closed: false,
-            needsWorktreeDecision: true,
-            message: "此任务沙箱中存在未合并代码改动，请选择保留 Worktree 仅关闭，或丢弃改动并清理磁盘。",
-          };
-        }
-        await closeTaskCore(ws.root, taskId);
-        return { closed: true, worktreeCleaned: cleanup.cleaned };
+        return doClose();
       }
       const nodeId = assertOnline(ws);
       const req = new Request(`http://hub.internal/api/tasks/${encodeURIComponent(taskId)}/close?${remoteProjectQuery(ws)}`, {

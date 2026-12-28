@@ -590,7 +590,16 @@ export class PostRunPipeline {
             codeChanged,
             ...(wipCommitHash ? { wipCommitHash } : {}),
           };
-          await upsertTaskRun(base, opts.taskId, finalRecord);
+          const isPreDispatchFailure =
+            status === "failed" &&
+            driverResult.handshakeFailed === true &&
+            !codeChanged &&
+            !effectiveUsage &&
+            !authoritativeTurnsCount;
+          await upsertTaskRun(base, opts.taskId, finalRecord, {
+            rollbackDelivery: isPreDispatchFailure,
+            promoteDelivery: !isPreDispatchFailure,
+          });
           persistedFinalRun = true;
           persistedFinalRecord = finalRecord;
 
@@ -607,8 +616,9 @@ export class PostRunPipeline {
             if (proceed && !handle.cancelled) {
               this.deps.supervisor.clearPipelinePhase(base, opts.taskId, runId);
               this.deps.emit({ type: "run.ended", root: base, taskId: opts.taskId, run: finalRecord, ephemeral: true });
+              const { delegation: _omittedDelegation, ...retryOpts } = opts;
               await this.deps.startRun({
-                ...opts,
+                ...retryOpts,
                 runnerOverride: target,
                 retriedTransientHandshake: true,
                 parentRunId: runId,

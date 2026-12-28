@@ -874,7 +874,7 @@ describe("M5 one-level delegation", () => {
     await expect(f.turns[0]!.requestDelegation!({ kind: "review" })).rejects.toThrow();
   });
 
-  test("rejects oversize or linked inputs instead of silently switching to live reads", async () => {
+  test("rejects oversize, linked, or main_dir inputs without leaking phantom user messages or checkpoint refs", async () => {
     const f = await fixture();
     const dir = path.dirname(f.file);
     fs.writeFileSync(f.file, "x".repeat(32769));
@@ -883,6 +883,25 @@ describe("M5 one-level delegation", () => {
     await expect(f.send("via symlink", { ...grant, files: ["src/link.ts"] })).rejects.toThrow();
     expect(f.requests).toHaveLength(0);
     expect(f.turns).toHaveLength(0);
+    // P1 #3: zero orphaned user messages and zero leaked checkpoint refs
+    expect(f.state().messages).toHaveLength(0);
+    const leakedRefs = execFileSync(
+      "git",
+      ["-C", f.root, "for-each-ref", "--format=%(refname)", `refs/mangosteen/checkpoints/${f.id}/`],
+      { encoding: "utf8" },
+    ).trim();
+    expect(leakedRefs).toBe("");
+
+    // P1 #3: main_dir task (worktree.enabled === false) rejected upfront
+    const mainDirTask = await createTask(f.root, { title: "MainDir", worktree: { enabled: false } });
+    await expect(
+      f.executor.dispatchTaskTurn(f.root, mainDirTask.id, {
+        text: "delegate on main_dir",
+        delegation: grant,
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+    expect(readTaskState(f.root, mainDirTask.id).messages).toHaveLength(0);
   });
 
   test("no implicit grants, private files or unverified fallback", async () => {
@@ -896,4 +915,525 @@ describe("M5 one-level delegation", () => {
     await expect(blocked.send("grant", grant)).rejects.toThrow();
     expect(blocked.requests).toHaveLength(0);
   });
+
+  test("P1 #1 & P2 #8: Stop during ACP transient-handshake retry backoff aborts retry, and retry omits delegation", async () => {
+    const prevDelay = process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS;
+    process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS = "250";
+    try {
+      const root = makeTempGitRepo();
+      await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+      const { id } = await createTask(root, { title: "ACP Stop Retry" });
+      await createTaskWorktree(root, id);
+
+      let launchCount = 0;
+      const seenDelegations: boolean[] = [];
+      const driver: HarnessRunDriver = {
+        id: "acp",
+        canHandle: () => true,
+        resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock-acp", stdioPipe: false }),
+        capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+        attach: (_child, options) => {
+          launchCount += 1;
+          seenDelegations.push(Boolean(options.requestDelegation));
+          return {
+            driverId: "acp",
+            capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+            done: Promise.resolve(
+              launchCount === 1
+                ? { exitCode: 1, handshakeFailed: true, errorMessage: "无法加载可用模型目录" }
+                : { exitCode: 0 },
+            ),
+            cancel() {},
+            flush() {},
+            readReplyTail: () => "",
+          };
+        },
+      };
+      const executor = new HubExecutor({
+        initialHarnesses: [makeHarness("agy", [{ id: "lead" }]), makeHarness("codex", [{ id: "reader" }])],
+        driverRegistry: new RunDriverRegistry([driver]),
+        delegationBackend: {
+          verifiedTargets: [{ harness: "codex", model: "reader" }],
+          runTextOnly: async () => ({ verdict: "pass", summary: "ok" }),
+        },
+      });
+
+      // 1. Stop during ACP transient-handshake retry backoff (after activeRunByTask was cleared).
+      const dispatched = await executor.dispatchTaskTurn(root, id, {
+        text: "first attempt",
+        delegation: grant,
+        runnerOverride: { harness: "agy", model: "lead" },
+      });
+      // Wait until activeRun is cleared (first run entered post-run pipeline backoff).
+      await waitUntil(() => executor.listActiveRuns(root).length === 0 && executor.isTaskBusy(root, id));
+      // Foreign/stale ID must be rejected.
+      expect(await executor.cancelTaskRun(root, id, "run-stale-foreign")).toBeFalse();
+      // Stopping with the visible first runId must abort the retry backoff!
+      expect(await executor.cancelTaskRun(root, id, dispatched.runId)).toBeTrue();
+      await waitForIdle(executor, root, id);
+      expect(launchCount).toBe(1);
+      expect(readTaskState(root, id).runs.find((r) => r.id === dispatched.runId)?.status).toBe("cancelled");
+
+      // 2. Uninterrupted transient handshake retry must omit `delegation` on the retried run (P2 #8).
+      launchCount = 0;
+      seenDelegations.length = 0;
+      process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS = "30";
+      await executor.dispatchTaskTurn(root, id, {
+        text: "retry without delegation",
+        delegation: grant,
+        runnerOverride: { harness: "agy", model: "lead" },
+      });
+      await waitForIdle(executor, root, id);
+      expect(launchCount).toBe(2);
+      expect(seenDelegations).toEqual([true, false]);
+    } finally {
+      if (prevDelay === undefined) delete process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS;
+      else process.env.MANGOSTEEN_ACP_HANDSHAKE_RETRY_MS = prevDelay;
+    }
+  }, 20000);
+
+  test("P1 #4: timeout settles as failed (not cancelled), hanging backend hits grace barrier, and settle failure retains live guard", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Timeout & Hang" });
+    await createTaskWorktree(root, id);
+
+    let mode: "timeout_coop" | "hang_forever" | "barrier_a" | "barrier_b" = "timeout_coop";
+    let releaseHang!: () => void;
+    let resolveBackend!: (val: unknown) => void;
+    const turns: DriverAttachOptions[] = [];
+    let endLead!: () => void;
+
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      attach: (_, options) => {
+        turns.push(options);
+        const done = new Promise<{ exitCode: number }>((resolve) => {
+          endLead = () => {
+            options.onReplyText("done");
+            resolve({ exitCode: 0 });
+          };
+        });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done,
+          cancel: endLead,
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("agy", [{ id: "lead" }]), makeHarness("codex", [{ id: "reader" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+      delegationTimeouts: { timeoutMs: 60, cancelGraceMs: 60 },
+      delegationBackend: {
+        verifiedTargets: [{ harness: "codex", model: "reader" }],
+        runTextOnly: (_req, signal) =>
+          new Promise((resolve) => {
+            resolveBackend = resolve;
+            if (mode === "timeout_coop") {
+              signal.addEventListener("abort", () => {
+                // Even if backend returns a late pass after timeout, it must never become pass or cancelled.
+                resolve({ verdict: "pass", summary: "late pass" });
+              });
+            } else if (mode === "hang_forever") {
+              // Deliberately ignores AbortSignal until releaseHang() is called!
+              releaseHang = () => resolve({ verdict: "pass", summary: "way too late" });
+            }
+          }),
+      },
+    });
+
+    // 1. Timeout must settle as `failed` (NOT `cancelled`), with NO reviewReport.
+    await executor.dispatchTaskTurn(root, id, {
+      text: "timeout test",
+      delegation: grant,
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child1 = await turns[0]!.requestDelegation!({ kind: "review" });
+    await waitUntil(() => readTaskState(root, id).messages.find((m) => m.runId === child1.runId)?.delegation?.status === "failed");
+    const msg1 = readTaskState(root, id).messages.find((m) => m.runId === child1.runId)!;
+    expect(msg1.delegation?.status).toBe("failed");
+    expect(msg1.reviewReport).toBeUndefined();
+    endLead();
+    await waitForIdle(executor, root, id);
+
+    // 2. Hanging backend (ignores AbortSignal): cancel hits bounded cancelGraceMs -> settles cancelled + needsVerification,
+    //    and withTaskDrainLock fails with conflict until backend promise finally finishes!
+    mode = "hang_forever";
+    await executor.dispatchTaskTurn(root, id, {
+      text: "hang test",
+      delegation: grant,
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child2 = await turns[1]!.requestDelegation!({ kind: "review" });
+    endLead();
+    await waitUntil(() => executor.listActiveRuns(root).length === 0);
+    expect(await executor.cancelTaskRun(root, id, child2.runId)).toBeTrue();
+    // Repeated cancel returns false.
+    expect(await executor.cancelTaskRun(root, id, child2.runId)).toBeFalse();
+    const msg2 = readTaskState(root, id).messages.find((m) => m.runId === child2.runId)!;
+    expect(msg2.delegation?.status).toBe("cancelled");
+    expect(msg2.delegation?.needsVerification).toBeTrue();
+    expect(msg2.reviewReport).toBeUndefined();
+    // While backend promise is still dangling, task remains busy and drain lock rejects with conflict!
+    expect(executor.isTaskBusy(root, id)).toBeTrue();
+    await expect(
+      executor.withTaskDrainLock(root, id, { waitForSettleMs: 60 }, async () => "should-not-run"),
+    ).rejects.toThrow();
+    // Once the hanging promise eventually resolves, live entry cleans up and task becomes idle.
+    releaseHang();
+    await waitForIdle(executor, root, id);
+    expect(readTaskState(root, id).messages.find((m) => m.runId === child2.runId)?.delegation?.status).toBe("cancelled");
+
+    // 3. Barrier A: backend resolves with `pass` at the exact tick cancelTaskRun fires -> cancelled, NO reviewReport.
+    mode = "barrier_a";
+    await executor.dispatchTaskTurn(root, id, {
+      text: "barrier a",
+      delegation: grant,
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child3 = await turns[2]!.requestDelegation!({ kind: "review" });
+    const cancelP = executor.cancelTaskRun(root, id, child3.runId);
+    resolveBackend({ verdict: "pass", summary: "raced pass" });
+    expect(await cancelP).toBeTrue();
+    const msg3 = readTaskState(root, id).messages.find((m) => m.runId === child3.runId)!;
+    expect(msg3.delegation?.status).toBe("cancelled");
+    expect(msg3.reviewReport).toBeUndefined();
+    endLead();
+    await waitForIdle(executor, root, id);
+
+    // 4. Barrier B: backend already committed `succeeded` -> cancelTaskRun returns false, disk remains succeeded.
+    mode = "barrier_b";
+    await executor.dispatchTaskTurn(root, id, {
+      text: "barrier b",
+      delegation: grant,
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child4 = await turns[3]!.requestDelegation!({ kind: "review" });
+    resolveBackend({ verdict: "pass", summary: "already won" });
+    await waitUntil(() => readTaskState(root, id).messages.find((m) => m.runId === child4.runId)?.delegation?.status === "succeeded");
+    expect(await executor.cancelTaskRun(root, id, child4.runId)).toBeFalse();
+    expect(readTaskState(root, id).messages.find((m) => m.runId === child4.runId)?.delegation?.status).toBe("succeeded");
+    endLead();
+    await waitForIdle(executor, root, id);
+  }, 20000);
+
+  test("P1 #5 & P2 #9: same-PID crash recovery via hubBootId and deliveryAttemptRunId reconciliation", async () => {
+    const f = await fixture();
+    // 1. Reserve a running delegation in executor #1 (hubBootId #1, same process.pid!), simulate crash without settling.
+    await f.send("crash window 1", grant);
+    const child = await f.turns[0]!.requestDelegation!({ kind: "review" });
+    await waitUntil(() => f.children()[0]?.delegation?.status === "running");
+    expect(f.children()[0]?.delegation?.hubBootId).toBeTruthy();
+    expect(f.children()[0]?.delegation?.hubPid).toBe(process.pid);
+
+    // Create a brand new HubExecutor instance in the SAME OS PID and recover orphaned runs!
+    const restarted = new HubExecutor({
+      initialHarnesses: [makeHarness("agy", [{ id: "lead" }]), makeHarness("codex", [{ id: "reader" }])],
+      driverRegistry: new RunDriverRegistry([]),
+    });
+    await restarted.recoverOrphanedRuns([f.root]);
+    const recovered = readTaskState(f.root, f.id).messages.find((m) => m.runId === child.runId)!;
+    expect(recovered.delegation?.status).toBe("failed");
+    expect(recovered.delegation?.needsVerification).toBeTrue();
+    expect(readTaskState(f.root, f.id).attentionReason).toBeFalsy();
+    // Clean up executor #1's mock lead/child.
+    f.finish({ verdict: "pass", summary: "late after crash" });
+    f.end();
+    await waitForIdle(f.executor, f.root, f.id);
+
+    // 2. Ambiguous delivery crash (deliveryAttemptRunId set on succeeded delegation, run has NO childPid):
+    //    recoverOrphanedRuns marks needsVerification and does NOT auto-redeliver in pendingBrief!
+    const { mutateTask } = await import("../../src/core/task_store.ts");
+    const { pendingBrief } = await import("../../src/hub/executor/delegation.ts");
+    const s = readTaskState(f.root, f.id);
+    const existing = s.messages.find((m) => m.runId === child.runId)!;
+    const baseDelegation = existing.delegation!;
+    await mutateTask(f.root, f.id, undefined, (cur, now) => ({
+      state: {
+        ...cur,
+        runs: [
+          ...cur.runs,
+          {
+            id: "run-ambiguous-crash",
+            taskId: f.id,
+            action: "turn",
+            harness: "agy",
+            model: "lead",
+            hubPid: 999999,
+            status: "running",
+            startedAt: now,
+            endedAt: null,
+            exitCode: null,
+            durationMs: 0,
+            logPath: "runs/run-ambiguous-crash.log",
+            codeChanged: false,
+          },
+          {
+            id: "run-executed-crash",
+            taskId: f.id,
+            action: "turn",
+            harness: "agy",
+            model: "lead",
+            hubPid: 999999,
+            childPid: 888888,
+            status: "running",
+            startedAt: now,
+            endedAt: null,
+            exitCode: null,
+            durationMs: 0,
+            logPath: "runs/run-executed-crash.log",
+            codeChanged: false,
+          },
+          {
+            id: "run-handshake-failed",
+            taskId: f.id,
+            action: "turn",
+            harness: "agy",
+            model: "lead",
+            status: "failed",
+            handshakeFailed: true,
+            startedAt: now,
+            endedAt: now + 10,
+            exitCode: 1,
+            durationMs: 10,
+            logPath: "runs/run-handshake-failed.log",
+            codeChanged: false,
+          },
+        ],
+        messages: [
+          ...cur.messages,
+          {
+            id: "msg-del-ambig",
+            runId: "run-del-ambig",
+            role: "system",
+            at: now,
+            text: "ambig summary",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              ...baseDelegation,
+              kind: "research",
+              status: "succeeded",
+              needsVerification: undefined,
+              deliveryAttemptRunId: "run-ambiguous-crash",
+            },
+          },
+          {
+            id: "msg-del-exec",
+            runId: "run-del-exec",
+            role: "system",
+            at: now,
+            text: "exec summary",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              ...baseDelegation,
+              kind: "research",
+              status: "succeeded",
+              needsVerification: undefined,
+              deliveryAttemptRunId: "run-executed-crash",
+            },
+          },
+          {
+            id: "msg-del-hs",
+            runId: "run-del-hs",
+            role: "system",
+            at: now,
+            text: "handshake summary",
+            harness: "codex",
+            model: "reader",
+            delegation: {
+              ...baseDelegation,
+              kind: "research",
+              status: "succeeded",
+              needsVerification: undefined,
+              deliveryAttemptRunId: "run-handshake-failed",
+            },
+          },
+        ],
+      },
+    }));
+
+    await restarted.recoverOrphanedRuns([f.root]);
+    const afterRec = readTaskState(f.root, f.id);
+    const ambig = afterRec.messages.find((m) => m.runId === "run-del-ambig")!;
+    const execd = afterRec.messages.find((m) => m.runId === "run-del-exec")!;
+    const hs = afterRec.messages.find((m) => m.runId === "run-del-hs")!;
+
+    // Ambiguous: needsVerification=true, deliveryAttemptRunId kept, NOT included in pendingBrief!
+    expect(ambig.delegation?.needsVerification).toBeTrue();
+    expect(ambig.delegation?.deliveredToRunId).toBeUndefined();
+    expect(ambig.delegation?.deliveryAttemptRunId).toBe("run-ambiguous-crash");
+
+    // Executed (had childPid): promoted to deliveredToRunId, NOT included in pendingBrief!
+    expect(execd.delegation?.deliveredToRunId).toBe("run-executed-crash");
+    expect(execd.delegation?.deliveryAttemptRunId).toBeUndefined();
+
+    // Proven pre-dispatch handshake failure: rolled back so next turn delivers it once!
+    expect(hs.delegation?.deliveryAttemptRunId).toBeUndefined();
+    expect(hs.delegation?.deliveredToRunId).toBeUndefined();
+    const brief = pendingBrief(afterRec.messages, baseDelegation.tree, baseDelegation.tip, baseDelegation.baseline);
+    expect(brief.ids).toEqual(["run-del-hs"]);
+  }, 20000);
+
+  test("P2 #7, #8, #12: targeted checkpointTexts, trimTaskMessages, and parseResult empty/long CJK handling", async () => {
+    const f = await fixture();
+    // P2 #12: empty optional strings ("", "   ") and verbose CJK summary (>2000 UTF-8 bytes) succeed cleanly.
+    await f.send("cjk and empty optionals", grant);
+    const child = await f.turns[0]!.requestDelegation!({ kind: "review" });
+    f.finish({
+      verdict: "concern",
+      summary: "中文边界审查结论测试".repeat(120),
+      evidence: "",
+      decision: "   ",
+    });
+    await waitUntil(() => f.children()[0]?.delegation?.status === "succeeded");
+    const msg = f.children().find((m) => m.runId === child.runId)!;
+    expect(msg.delegation?.status).toBe("succeeded");
+    expect(msg.delegation?.evidence).toBeUndefined();
+    expect(msg.delegation?.decision).toBeUndefined();
+    expect(Buffer.byteLength(msg.text, "utf8")).toBeLessThanOrEqual(2000);
+    expect(msg.reviewReport?.verdict).toBe("concern");
+    f.end();
+    await waitForIdle(f.executor, f.root, f.id);
+
+    // P2 #7: checkpointTexts reads targeted regular blobs and rejects directories/symlinks/hidden files.
+    const { checkpointTexts } = await import("../../src/hub/executor/review_workspace.ts");
+    const commit = msg.delegation!.commit;
+    const ok = await checkpointTexts(f.root, commit, ["src/shared.ts"]);
+    expect(ok).toEqual([{ path: "src/shared.ts", text: "PINNED_A" }]);
+    await expect(checkpointTexts(f.root, commit, ["src"])).rejects.toThrow();
+    await expect(checkpointTexts(f.root, commit, ["src/missing.ts"])).rejects.toThrow();
+
+    // P2 #8: trimTaskMessages preserves index 0 original user request, running delegation, and undelivered succeeded delegation.
+    const { trimTaskMessages } = await import("../../src/core/task_delegation.ts");
+    const { MAX_TASK_MESSAGES } = await import("../../src/core/types.ts");
+    const baseDel = msg.delegation!;
+    const bloated = [
+      { id: "msg-orig", role: "user" as const, at: 1, text: "original request" },
+      {
+        id: "msg-undeliv",
+        runId: "run-undeliv",
+        role: "system" as const,
+        at: 2,
+        text: "undelivered",
+        delegation: { ...baseDel, kind: "research" as const, status: "succeeded" as const, deliveredToRunId: undefined },
+      },
+      {
+        id: "msg-running",
+        runId: "run-running",
+        role: "system" as const,
+        at: 3,
+        text: "running",
+        delegation: { ...baseDel, kind: "research" as const, status: "running" as const },
+      },
+      ...Array.from({ length: MAX_TASK_MESSAGES + 5 }, (_, i) => ({
+        id: `msg-fill-${i}`,
+        role: "assistant" as const,
+        at: 10 + i,
+        text: `fill ${i}`,
+      })),
+    ];
+    const trimmed = trimTaskMessages(bloated);
+    expect(trimmed.length).toBe(MAX_TASK_MESSAGES);
+    expect(trimmed[0]?.id).toBe("msg-orig");
+    expect(trimmed.some((m) => m.id === "msg-undeliv")).toBeTrue();
+    expect(trimmed.some((m) => m.id === "msg-running")).toBeTrue();
+  }, 20000);
+
+  test("C2 Finding #4: backend version drift and verifyAvailability fail closed at dispatch and tool-call time", async () => {
+    const root = makeTempGitRepo();
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Version Drift" });
+    await createTaskWorktree(root, id);
+
+    let currentVersion = "0.180.0";
+    let available = true;
+    const turns: DriverAttachOptions[] = [];
+    const requests: unknown[] = [];
+    let endLead!: () => void;
+
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      attach: (_, options) => {
+        turns.push(options);
+        const done = new Promise<{ exitCode: number }>((resolve) => {
+          endLead = () => {
+            options.onReplyText("ok");
+            resolve({ exitCode: 0 });
+          };
+        });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
+          done,
+          cancel: endLead,
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("agy", [{ id: "lead" }]), makeHarness("codex", [{ id: "reader" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+      delegationBackend: {
+        verifiedTargets: [{ harness: "codex", model: "reader" }],
+        verifiedVersion: "0.180.0",
+        getCurrentVersion: () => currentVersion,
+        verifyAvailability: () => available,
+        runTextOnly: async (req) => {
+          requests.push(req);
+          return { verdict: "pass", summary: "ok" };
+        },
+      },
+    });
+
+    // 1. Version drift at dispatch time -> rejected closed.
+    currentVersion = "0.181.0";
+    await expect(
+      executor.dispatchTaskTurn(root, id, {
+        text: "drifted at dispatch",
+        delegation: grant,
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+    expect(requests).toHaveLength(0);
+
+    // 2. verifyAvailability returning false at dispatch time -> rejected closed.
+    currentVersion = "0.180.0";
+    available = false;
+    await expect(
+      executor.dispatchTaskTurn(root, id, {
+        text: "unavailable at dispatch",
+        delegation: grant,
+        runnerOverride: { harness: "agy", model: "lead" },
+      }),
+    ).rejects.toThrow();
+    expect(requests).toHaveLength(0);
+
+    // 3. Version valid at dispatch, then drifts before tool-call time -> rejected closed at tool-call time!
+    available = true;
+    await executor.dispatchTaskTurn(root, id, {
+      text: "drifts before tool call",
+      delegation: grant,
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    currentVersion = "0.182.0";
+    await expect(turns[0]!.requestDelegation!({ kind: "review" })).rejects.toThrow("没有合格");
+    expect(requests).toHaveLength(0);
+    endLead();
+    await waitForIdle(executor, root, id);
+  }, 20000);
 });

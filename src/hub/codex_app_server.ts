@@ -917,7 +917,15 @@ export function createCodexClientConnection(child: ChildProcess): CodexClientCon
     }
     const { options } = turn;
 
-    if (method === "item/tool/call" && params.tool === "mangosteen_delegate") {
+    if (method === "item/tool/call") {
+      if (params.tool !== "mangosteen_delegate") {
+        writeJsonLine({
+          jsonrpc: "2.0",
+          id,
+          result: { success: false, contentItems: [{ type: "inputText", text: "Unsupported tool." }] },
+        });
+        return;
+      }
       let success = false;
       let text = "Delegation unavailable or request outside the authorized turn.";
       if (options.requestDelegation && turn.turnActive && !turn.cancelled && !turn.turnCompleted &&

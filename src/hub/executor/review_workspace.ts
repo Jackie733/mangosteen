@@ -105,11 +105,29 @@ async function diff(root: string, from: string, to: string, excluded: Set<string
 
 /** Read only named regular blobs from an existing checkpoint. Never consult the live checkout. */
 export async function checkpointTexts(root: string, commit: string, paths: string[]) {
-  const { files } = await listFiles(root, commit);
+  if (!paths.length) return [];
+  const entries = (await git(root, ["ls-tree", "-z", "-l", commit, "--", ...paths])).toString().split("\0");
+  const byName = new Map<string, File>();
+  for (const row of entries) {
+    if (!row) continue;
+    const tab = row.indexOf("\t");
+    if (tab < 0) continue;
+    const [mode, kind, oid, bytes] = row.slice(0, tab).split(/\s+/);
+    const name = row.slice(tab + 1);
+    const size = Number(bytes);
+    if (kind !== "blob" || !/^100(644|755)$/.test(mode!) || !visibleReviewPath(name) ||
+        !Number.isSafeInteger(size) || size < 0) {
+      continue;
+    }
+    byName.set(name, { mode: mode!, name, oid: oid!, size });
+  }
   let remaining = 32 * 1024;
   const result = [];
   for (const name of paths) {
-    const file = files.find(f => f.name === name);
+    if (!visibleReviewPath(name)) {
+      throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
+    }
+    const file = byName.get(name);
     if (!file || file.size > remaining) {
       throw new MangosteenError("forbidden", "授权文件不可见或文本总量超过 32 KiB");
     }

@@ -198,6 +198,10 @@ export interface TaskMessage {
     evidence?: string;
     decision?: string;
     deliveredToRunId?: string;
+    deliveryAttemptRunId?: string;
+    hubPid?: number;
+    hubBootId?: string;
+    needsVerification?: boolean;
   };
   id: string;
   role: TaskMessageRole;

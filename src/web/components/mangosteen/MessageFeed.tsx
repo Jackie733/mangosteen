@@ -43,7 +43,7 @@ import {
 } from "../../lib/toolShape.ts";
 import { buildTurnRailItems } from "../../lib/turnRail.ts";
 import { cn } from "../../lib/utils.ts";
-import { useScratchFilePreviewQuery, useScratchFilesQuery } from "../../queries.ts";
+import { invalidateProjectTasks, useScratchFilePreviewQuery, useScratchFilesQuery } from "../../queries.ts";
 import {
   getChatScrollSnapshot,
   makeChatScrollKey,
@@ -1197,8 +1197,25 @@ export function MessageFeed({
 }) {
   const addAttachments = useDraftStore((s) => s.addAttachments);
   const showToast = useUiStore((s) => s.showToast);
+  const [stoppingDelegationId, setStoppingDelegationId] = useState<string | null>(null);
   const isGeneral = projectId === GENERAL_WORKSPACE_ID;
   const { data: scratchFilesData } = useScratchFilesQuery(projectId, taskId, isGeneral);
+
+  const handleStopDelegation = useCallback(
+    async (runId: string) => {
+      if (!taskId || taskClosed || stoppingDelegationId) return;
+      setStoppingDelegationId(runId);
+      try {
+        await api.stopTask(taskId, runId, projectId);
+        invalidateProjectTasks(projectId, taskId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "停止只读委派失败", "error");
+      } finally {
+        setStoppingDelegationId((prev) => (prev === runId ? null : prev));
+      }
+    },
+    [projectId, showToast, stoppingDelegationId, taskClosed, taskId],
+  );
 
   const runsById = useMemo(() => {
     const map = new Map<string, AgentRunRecord>();
@@ -1805,15 +1822,53 @@ export function MessageFeed({
             const d = msg.delegation;
             const version = delegationVersions?.[msg.runId!];
             const verdict = msg.reviewReport?.verdict;
+            const statusLabel =
+              d.status === "running"
+                ? "进行中"
+                : d.status === "succeeded"
+                  ? "已完成"
+                  : d.status === "cancelled"
+                    ? "已取消"
+                    : "已失败";
+            const statusVariant =
+              d.status === "running"
+                ? "info"
+                : d.status === "succeeded"
+                  ? "success"
+                  : d.status === "cancelled"
+                    ? "outline"
+                    : "error";
             return (
-              <section key={msg.id} data-testid="delegation-result" className="min-w-0 space-y-1 rounded-lg border border-border bg-surface px-3 py-2 text-sm">
+              <section key={msg.id} data-testid="delegation-result" className="min-w-0 space-y-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-sm">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   <strong className="text-foreground">{d.kind === "research" ? "只读调研" : "委派审查 · 部分覆盖"}</strong>
-                  <span>{msg.harness}/{msg.model}</span>
+                  <Badge variant={statusVariant} size="sm" data-testid="delegation-status-badge">
+                    {statusLabel}
+                  </Badge>
+                  <span className="min-w-0 break-all">{msg.harness}/{msg.model}</span>
                   <code title={d.commit}>{d.commit.slice(0, 8)}</code>
                   <span>{version === "matching" ? "当前版本" : version === "stale" ? "版本已过期" : "版本待核实"}</span>
                   {verdict && <strong>{verdict === "block" ? "有阻塞项" : verdict === "concern" ? "有关注项" : "范围内通过"}</strong>}
+                  {d.status === "running" && !taskClosed && msg.runId && taskId && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      data-testid={`delegation-stop-${msg.runId}`}
+                      disabled={stoppingDelegationId === msg.runId}
+                      onClick={() => void handleStopDelegation(msg.runId!)}
+                      className="ml-auto h-6 gap-1 px-2 text-xs"
+                    >
+                      <Square aria-hidden="true" className="size-3" />
+                      <span>停止</span>
+                    </Button>
+                  )}
                 </div>
+                {d.needsVerification && (
+                  <p data-testid="delegation-needs-verification" className="break-words text-xs text-warning-foreground">
+                    需要人工核实：未能确认该委派的执行或投递结果，系统未自动重试。
+                  </p>
+                )}
                 <p className="whitespace-pre-wrap break-words">{msg.text}</p>
                 {d.decision && <p className="break-words"><strong>待决定</strong>　{d.decision}</p>}
                 <details className="text-xs text-muted-foreground">

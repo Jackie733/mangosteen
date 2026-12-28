@@ -214,6 +214,10 @@ export async function handleProjectRoutes(
     const activeIds = ctx.executor.getActiveTaskIdsForRoot(base);
     const recycled = await recycleIdleCleanWorktrees(base, {
       activeTaskIds: activeIds,
+      isTaskActive: (taskId) => ctx.executor.isTaskBusy(base, taskId, { ignoreExclusive: true }),
+      withTaskLock: (taskId, fn) =>
+        ctx.executor.withExclusiveTaskLock(base, taskId, "任务正在运行，跳过空闲工作区回收", fn),
+      onBeforeRecycleTask: (taskId) => ctx.executor.evictTaskWorkers(base, taskId, "idle_recycle"),
       overrideIdleHours: typeof body.idleHours === "number" ? body.idleHours : 0,
     });
     ctx.broadcastUi({ type: "project.updated", root: base });

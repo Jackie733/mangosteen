@@ -251,14 +251,14 @@ export class TurnDispatcher {
     }
     const effectiveMode: TaskInteractionMode = command === "plan" ? "plan" : input.mode ?? state.mode;
     const key = makeTaskKey(base, taskId);
-    if (this.deps.supervisor.isExclusiveOpActive(base, taskId)) {
-      throw new MangosteenError("conflict", "任务正在执行回退或恢复操作，请稍后再发送");
+    if (this.deps.supervisor.isExclusiveOpActive(base, taskId) || this.deps.supervisor.isDraining(base, taskId)) {
+      throw new MangosteenError("conflict", "任务正在执行清理、回退或恢复操作，请稍后再发送");
     }
     const activeHandle = this.deps.supervisor.getActiveHandle(base, taskId);
     const isTaskRunning = this.deps.supervisor.isLeadBusy(base, taskId);
-    if (input.delegation && (isTaskRunning || command || isGeneral || effectiveMode !== "auto" ||
+    if (input.delegation && (isTaskRunning || command || isGeneral || !state.worktree.enabled || effectiveMode !== "auto" ||
         (input.dispatch && input.dispatch !== "send") || input.text.trimStart().startsWith("/"))) {
-      throw new MangosteenError("forbidden", "只读委派仅限本地项目中立即发送的普通开发回合");
+      throw new MangosteenError("forbidden", "只读委派仅限启用独立 Worktree 的本地项目中立即发送的普通开发回合");
     }
 
     // 1. Handle running task: Steer vs Queue.
@@ -360,6 +360,7 @@ export class TurnDispatcher {
       if (command === "review") {
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
+        const priorLastRunId = readTaskState(base, taskId).runs.at(-1)?.id;
         await appendTaskMessage(base, taskId, {
           id: msgId,
           role: "user",
@@ -367,15 +368,27 @@ export class TurnDispatcher {
           slashCommand: "review",
           checkpoint,
         });
-        runId = await this.deps.startRun({
-          root: base,
-          taskId,
-          action: "review",
-          dispatchReason: "slash_review",
-          userText: rest,
-          userMessageId: msgId,
-          runnerOverride: input.runnerOverride,
-        });
+        try {
+          runId = await this.deps.startRun({
+            root: base,
+            taskId,
+            action: "review",
+            dispatchReason: "slash_review",
+            userText: rest,
+            userMessageId: msgId,
+            runnerOverride: input.runnerOverride,
+          });
+        } catch (err) {
+          if (readTaskState(base, taskId).runs.at(-1)?.id === priorLastRunId) {
+            await removeTaskMessage(base, taskId, msgId).catch(() => {});
+            if (checkpoint?.refName) {
+              deleteWorktreeSnapshotRef(base, checkpoint.refName);
+              if (checkpoint.indexTree) deleteWorktreeSnapshotRef(base, `${checkpoint.refName}-idx`);
+            }
+            this.deps.emit({ type: "task.updated", root: base, taskId });
+          }
+          throw err;
+        }
       } else {
         // 5. Normal conversational turn or /plan turn.
         // If a caller (e.g. Web Composer) explicitly dispatches a non-/plan turn in "auto"
@@ -390,6 +403,7 @@ export class TurnDispatcher {
         }
         const msgId = `msg-${randomBytes(5).toString("hex")}`;
         const checkpoint = await this.captureCheckpointSafe(base, taskId, msgId);
+        const priorLastRunId = readTaskState(base, taskId).runs.at(-1)?.id;
         const { message: userMsg } = await appendTaskMessage(base, taskId, {
           id: msgId,
           role: "user",
@@ -405,23 +419,36 @@ export class TurnDispatcher {
         });
         this.deps.emit({ type: "task.updated", root: base, taskId });
 
-        runId = await this.deps.startRun({
-          root: base,
-          taskId,
-          action: effectiveMode === "plan" ? "plan" : "turn",
-          dispatchReason: command === "plan" ? "slash_plan" : "user",
-          userText:
-            command === "plan"
-              ? rest || buildDefaultPlanPrompt(isGeneral, state.messages)
-              : input.text.trim(),
-          mode: effectiveMode,
-          attachments: input.attachments,
-          mentions: input.mentions,
-          skillName: input.skillName,
-          runnerOverride: input.runnerOverride,
-          userMessageId: userMsg.id,
-          delegation: input.delegation,
-        });
+        try {
+          runId = await this.deps.startRun({
+            root: base,
+            taskId,
+            action: effectiveMode === "plan" ? "plan" : "turn",
+            dispatchReason: command === "plan" ? "slash_plan" : "user",
+            userText:
+              command === "plan"
+                ? rest || buildDefaultPlanPrompt(isGeneral, state.messages)
+                : input.text.trim(),
+            mode: effectiveMode,
+            attachments: input.attachments,
+            mentions: input.mentions,
+            skillName: input.skillName,
+            runnerOverride: input.runnerOverride,
+            userMessageId: userMsg.id,
+            delegation: input.delegation,
+          });
+        } catch (err) {
+          // Roll back orphaned user message and pinned checkpoint ref when startRun fails pre-launch.
+          if (readTaskState(base, taskId).runs.at(-1)?.id === priorLastRunId) {
+            await removeTaskMessage(base, taskId, userMsg.id).catch(() => {});
+            if (checkpoint?.refName) {
+              deleteWorktreeSnapshotRef(base, checkpoint.refName);
+              if (checkpoint.indexTree) deleteWorktreeSnapshotRef(base, `${checkpoint.refName}-idx`);
+            }
+            this.deps.emit({ type: "task.updated", root: base, taskId });
+          }
+          throw err;
+        }
       }
       return { kind: "dispatched", runId };
     } finally {

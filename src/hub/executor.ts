@@ -1,4 +1,4 @@
-import { parseGrant, pendingBrief } from "./executor/delegation.ts";
+import { isBackendTargetVerified, parseGrant, pendingBrief } from "./executor/delegation.ts";
 import { selectReview } from "../core/review_evidence.ts";
 import { prepareReview } from "./executor/review_workspace.ts";
 import * as fs from "node:fs";
@@ -210,6 +210,7 @@ export class HubExecutor {
         this.harnessCatalog.updateDiscoveredCustomAcpModels(agentId, models);
       },
       workerPoolOptions: options.workerPoolOptions,
+      delegationTimeouts: options.delegationTimeouts,
     });
 
     this.sessions = new SessionCoordinator();
@@ -288,6 +289,9 @@ export class HubExecutor {
         const activeIds = this.getActiveTaskIdsForRoot(root);
         void recycleIdleCleanWorktrees(root, {
           activeTaskIds: activeIds,
+          isTaskActive: (taskId) => this.supervisor.isTaskBusy(root, taskId, { ignoreExclusive: true }),
+          withTaskLock: (taskId, fn) =>
+            this.withExclusiveTaskLock(root, taskId, "任务正在运行，跳过空闲工作区回收", fn),
           onBeforeRecycleTask: (taskId) => this.evictTaskWorkers(root, taskId, "idle_recycle"),
         }).catch(() => {});
       }
@@ -295,8 +299,8 @@ export class HubExecutor {
     this.sweepTimer.unref();
   }
 
-  isTaskBusy(root: string, taskId: string): boolean {
-    return this.supervisor.isTaskBusy(root, taskId);
+  isTaskBusy(root: string, taskId: string, opts?: { ignoreExclusive?: boolean }): boolean {
+    return this.supervisor.isTaskBusy(root, taskId, opts);
   }
 
   withExclusiveTaskLock<T>(
@@ -306,6 +310,15 @@ export class HubExecutor {
     fn: () => Promise<T>,
   ): Promise<T> {
     return this.supervisor.withExclusiveTaskLock(root, taskId, busyMessage, fn);
+  }
+
+  withTaskDrainLock<T>(
+    root: string,
+    taskId: string,
+    opts: { skipPostRunWorktree?: boolean; waitForSettleMs?: number },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    return this.supervisor.withTaskDrainLock(root, taskId, opts, fn);
   }
 
   /**
@@ -563,7 +576,7 @@ export class HubExecutor {
     root: string,
     taskId: string,
     runId?: string,
-    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean },
+    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean; includeDelegations?: boolean },
   ): Promise<boolean> {
     return this.supervisor.cancelTaskRun(root, taskId, runId, opts);
   }
@@ -710,9 +723,13 @@ export class HubExecutor {
   }
 
   private delegationTarget(lead: ModelTarget) {
+    const backend = this.delegationBackend;
+    if (!backend?.verifiedTargets.length) return null;
+    const allowedTargets = backend.verifiedTargets.filter(t => isBackendTargetVerified(backend, t));
+    if (!allowedTargets.length) return null;
     const prefs = this.getHubPreferences();
     return pickEligibleTarget({
-      current: lead, harnesses: this.getHarnessesSnapshot(), allowedTargets: this.delegationBackend?.verifiedTargets ?? [],
+      current: lead, harnesses: this.getHarnessesSnapshot(), allowedTargets,
       modelVisibility: prefs.modelVisibility, billingOverrides: prefs.observability?.billingOverrides,
       ...summarizeTelemetry(),
     });
@@ -730,9 +747,10 @@ export class HubExecutor {
       }
       const state = readTaskState(root, taskId);
       const catalog = this.getHarnessesSnapshot();
-      const lead = input.runnerOverride ?? (state.runs.some(r => !r.rewound && (r.action === "turn" || r.action === "plan"))
+      const rawLead = input.runnerOverride ?? (state.runs.some(r => !r.rewound && (r.action === "turn" || r.action === "plan"))
         ? resolveConversationTarget(catalog, state.runs, this.getHubPreferences().modelVisibility)
         : this.eligibleTarget(catalog, "turn"));
+      const lead = rawLead ? resolveTargetVariant(rawLead, catalog) : null;
       if (!lead || targetBlockReason(lead, catalog, this.getHubPreferences().modelVisibility, true) ||
           !this.delegationTarget(lead) ||
           !this.driverRegistry.capabilitiesFor({ target: lead, action: "turn",

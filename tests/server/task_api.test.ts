@@ -780,4 +780,172 @@ describe("Mangosteen v7 Server Task API", () => {
     expect(payload.detail.state.title).toBe("Import these dependencies into the...");
     expect(payload.detail.state.titleSource).toBe("derived");
   });
+
+  test("P1 #6: POST /close, DELETE /, POST /stop, and Feishu closeTask drain delegations and block concurrent turns", async () => {
+    const repoRoot = makeTempGitRepo();
+    fs.writeFileSync(path.join(repoRoot, "app.ts"), "export const v = 1;\n", "utf8");
+    execFileSync("git", ["add", "."], { cwd: repoRoot, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "add app.ts"], { cwd: repoRoot, stdio: "ignore" });
+    await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+
+    const { createHubChannelBackend } = await import("../../src/hub/channels/workspace_backend.ts");
+    const { readTaskState } = await import("../../src/core/engine.ts");
+    let endLead!: () => void;
+    let releaseChild!: () => void;
+    let holdChildOnAbort = false;
+    let onChildAbort: (() => void) | undefined;
+    let lastRequestDelegation: ((req: unknown) => Promise<{ runId: string }>) | undefined;
+
+    const driver: import("../../src/hub/drivers/types.ts").HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none" as const, tokenStreaming: true, nativeResume: false, controlledDelegation: true }),
+      attach: (_child: unknown, options: import("../../src/hub/drivers/types.ts").DriverAttachOptions) => {
+        lastRequestDelegation = options.requestDelegation;
+        const done = new Promise<{ exitCode: number }>((resolve) => {
+          endLead = () => {
+            options.onReplyText("lead ok");
+            resolve({ exitCode: 0 });
+          };
+        });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none" as const, tokenStreaming: true, nativeResume: false },
+          done,
+          cancel: endLead,
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [
+        {
+          id: "agy",
+          label: "AGY",
+          subscription: "test",
+          installed: true,
+          executable: process.execPath,
+          defaultModel: "lead",
+          models: [{ id: "lead", label: "lead", tier: "balanced", source: "detected" }],
+          detectedAt: Date.now(),
+        },
+        {
+          id: "codex",
+          label: "Codex",
+          subscription: "test",
+          installed: true,
+          executable: process.execPath,
+          defaultModel: "reader",
+          models: [{ id: "reader", label: "reader", tier: "balanced", source: "detected" }],
+          detectedAt: Date.now(),
+        },
+      ],
+      driverRegistry: new RunDriverRegistry([driver]),
+      delegationTimeouts: { timeoutMs: 30_000, cancelGraceMs: 120 },
+      delegationBackend: {
+        verifiedTargets: [{ harness: "codex", model: "reader" }],
+        runTextOnly: (_req, signal) =>
+          new Promise((resolve) => {
+            releaseChild = () => resolve({ summary: "settled" });
+            signal.addEventListener("abort", () => {
+              onChildAbort?.();
+              if (!holdChildOnAbort) {
+                setTimeout(() => resolve({ summary: "aborted" }), 80);
+              }
+            });
+          }),
+      },
+    });
+    const server = await startMangosteenServer({
+      root: repoRoot,
+      port: 0,
+      writeDiscovery: false,
+      hubMode: false,
+      executor,
+    });
+    handles.push(server);
+
+    const t1 = await createTask(repoRoot, { title: "Close drain task" });
+    await createTaskWorktree(repoRoot, t1.id);
+    await executor.dispatchTaskTurn(repoRoot, t1.id, {
+      text: "run with delegation",
+      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child1 = await lastRequestDelegation!({ kind: "research" });
+    endLead();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Concurrent POST /turns while POST /close is draining the child delegation MUST return 409!
+    const drainEntered = Promise.withResolvers<void>();
+    onChildAbort = () => drainEntered.resolve();
+    const closePromise = fetch(`${server.url}/api/tasks/${t1.id}/close`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    await drainEntered.promise;
+    onChildAbort = undefined;
+    const racingTurn = await fetch(`${server.url}/api/tasks/${t1.id}/turns`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "sneak during close" }),
+    });
+    expect(racingTurn.status).toBe(409);
+    const closeRes = await closePromise;
+    expect(closeRes.status).toBe(200);
+    expect(readTaskState(repoRoot, t1.id).status).toBe("closed");
+    expect(readTaskState(repoRoot, t1.id).messages.find((m) => m.runId === child1.runId)?.delegation?.status).toBe("cancelled");
+
+    // Feishu workspace_backend.closeTask drains & cancels active delegation cleanly!
+    const t2 = await createTask(repoRoot, { title: "Feishu close task" });
+    await createTaskWorktree(repoRoot, t2.id);
+    await executor.dispatchTaskTurn(repoRoot, t2.id, {
+      text: "feishu delegation",
+      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child2 = await lastRequestDelegation!({ kind: "research" });
+    endLead();
+    await new Promise((r) => setTimeout(r, 80));
+    const backend = createHubChannelBackend({ executor });
+    const feishuClose = await backend.closeTask!(
+      { id: "proj-1", name: "Repo", root: repoRoot, nodeId: "local", nodeName: "Local" },
+      t2.id,
+    );
+    expect(feishuClose.closed).toBeTrue();
+    expect(readTaskState(repoRoot, t2.id).messages.find((m) => m.runId === child2.runId)?.delegation?.status).toBe("cancelled");
+
+    // Hanging delegation on DELETE / returns 409 conflict instead of falsely deleting!
+    holdChildOnAbort = true;
+    const t3 = await createTask(repoRoot, { title: "Hanging delete task" });
+    await createTaskWorktree(repoRoot, t3.id);
+    await executor.dispatchTaskTurn(repoRoot, t3.id, {
+      text: "hanging delegation",
+      delegation: { kind: "research", objective: "check", files: ["app.ts"] },
+      runnerOverride: { harness: "agy", model: "lead" },
+    });
+    const child3 = await lastRequestDelegation!({ kind: "research" });
+    endLead();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // POST /stop with childRunId cancels child cleanly (and hits cancelGraceMs -> needsVerification).
+    const stopRes = await fetch(`${server.url}/api/tasks/${t3.id}/stop`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ runId: child3.runId }),
+    });
+    expect(stopRes.status).toBe(200);
+    expect(((await stopRes.json()) as { cancelled: boolean }).cancelled).toBeTrue();
+    expect(readTaskState(repoRoot, t3.id).messages.find((m) => m.runId === child3.runId)?.delegation?.needsVerification).toBeTrue();
+
+    // Release hanging child and verify DELETE succeeds once settled.
+    releaseChild();
+    await executor.waitForTaskSettled(repoRoot, t3.id, 3_000);
+    const delRes = await fetch(`${server.url}/api/tasks/${t3.id}`, { method: "DELETE" });
+    expect(delRes.status).toBe(200);
+  }, 20000);
 });

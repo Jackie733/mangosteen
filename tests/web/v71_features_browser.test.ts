@@ -331,11 +331,14 @@ describe("Failed review recovery", () => {
   }
 });
 
-runTest("M5 scoped review displays version drift, decision and expandable evidence", async () => {
+runTest("M5 scoped review displays status badge, stop button, version drift, decision, expandable evidence, and 390px long-model wrap", async () => {
   const root = makeTempGitRepo();
   await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
   const { id } = await createTask(root, { title: "Scoped report" });
   const wt = await createTaskWorktree(root, id);
+  const longModel = "reader-very-long-model-name-without-spaces-0123456789abcdef";
+  let callIndex = 0;
+  let releaseFirstChild!: () => void;
   const driver: HarnessRunDriver = {
     id: "mock", canHandle: () => true,
     resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
@@ -344,7 +347,7 @@ runTest("M5 scoped review displays version drift, decision and expandable eviden
       driverId: "mock", capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false },
       done: (async () => {
         await options.requestDelegation!({ kind: "review" });
-        writeFileSync(join(wt.path!, "hello.ts"), "B");
+        writeFileSync(join(wt.path!, "hello.ts"), callIndex === 0 ? "B" : "C");
         options.onReplyText("完成开发");
         return { exitCode: 0 };
       })(),
@@ -352,11 +355,20 @@ runTest("M5 scoped review displays version drift, decision and expandable eviden
     }),
   };
   const executor = new HubExecutor({
-    initialHarnesses: [makeHarness("agy", "AGY", "lead"), makeHarness("codex", "Codex", "reader")],
+    initialHarnesses: [makeHarness("agy", "AGY", "lead"), makeHarness("codex", "Codex", longModel)],
     driverRegistry: new RunDriverRegistry([driver]),
     delegationBackend: {
-      verifiedTargets: [{ harness: "codex", model: "reader" }],
-      runTextOnly: async () => ({ verdict: "block", summary: "存在边界问题", decision: "确认边界", evidence: "line 1" }),
+      verifiedTargets: [{ harness: "codex", model: longModel }],
+      runTextOnly: (_req, signal) => {
+        const idx = callIndex++;
+        if (idx === 0) {
+          return Promise.resolve({ verdict: "block", summary: "存在边界问题", decision: "确认边界", evidence: "line 1" });
+        }
+        return new Promise((resolve) => {
+          releaseFirstChild = () => resolve({ verdict: "pass", summary: "done" });
+          signal.addEventListener("abort", () => resolve({ summary: "aborted" }));
+        });
+      },
     },
   });
   const server = await startMangosteenServer({ root, port: 0, writeDiscovery: false, hubMode: false, executor });
@@ -378,13 +390,31 @@ runTest("M5 scoped review displays version drift, decision and expandable eviden
     const card = '[data-testid="delegation-result"]';
     await page.waitForSelector(card, { timeout: 5000 });
     const visible = () => page.$eval(card, e => (e as HTMLElement).innerText);
-    for (const label of ["版本已过期", "部分覆盖", "有阻塞项", "确认边界"]) expect(await visible()).toContain(label);
+    for (const label of ["已完成", "版本已过期", "部分覆盖", "有阻塞项", "确认边界"]) expect(await visible()).toContain(label);
     expect(await visible()).not.toContain("line 1");
     await page.click(card + " summary");
     expect(await visible()).toContain("line 1");
     expect(await visible()).toContain("hello.ts");
+    // 390px viewport must not overflow even with a long unbreakable model string.
     expect(await page.$eval(card, e => e.scrollWidth <= e.clientWidth)).toBeTrue();
+
+    // Start a second delegation that stays running -> verify "进行中" badge and child Stop button!
+    const res2 = await fetch(`${server.url}/api/tasks/${id}/turns`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "第二次开发", runnerOverride: { harness: "agy", model: "lead" },
+        delegation: { kind: "review", objective: "审查第二次", files: ["hello.ts"] } }),
+    });
+    expect(res2.status).toBe(200);
+    const stopBtnSelector = '[data-testid^="delegation-stop-"]';
+    await page.waitForSelector(stopBtnSelector, { timeout: 5000 });
+    await page.click(stopBtnSelector);
+    await page.waitForFunction(
+      () => Array.from(document.querySelectorAll('[data-testid="delegation-status-badge"]')).some(el => el.textContent?.trim() === "已取消"),
+      { timeout: 5000 },
+    );
+    expect(await executor.waitForTaskSettled(root, id, 5000)).toBeTrue();
+    void releaseFirstChild;
   } finally {
     await browser.close();
   }
-}, 25000);
+}, 30000);

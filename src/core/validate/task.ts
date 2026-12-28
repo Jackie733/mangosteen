@@ -235,6 +235,10 @@ export function validateTaskMessage(raw: unknown): TaskMessage {
         !isSafeText(d.objective, 1000) || (d.evidence !== undefined && !isSafeText(d.evidence, 8000)) ||
         (d.decision !== undefined && !isSafeText(d.decision, 500)) ||
         (d.deliveredToRunId !== undefined && (!token(d.deliveredToRunId) || d.status !== "succeeded")) ||
+        (d.deliveryAttemptRunId !== undefined && (!token(d.deliveryAttemptRunId) || d.status !== "succeeded")) ||
+        (d.hubPid !== undefined && !isSafeInt(d.hubPid, 1)) ||
+        (d.hubBootId !== undefined && !token(d.hubBootId)) ||
+        (d.needsVerification !== undefined && typeof d.needsVerification !== "boolean") ||
         (d.kind === "review" && d.status === "succeeded"
           ? raw.role !== "reviewer" || !isRecord(raw.reviewReport) || !isRecord(raw.reviewReport.evidence) ||
             raw.reviewReport.evidence.coverage !== "partial" || raw.reviewReport.reviewedCodeTreeHash !== d.tree

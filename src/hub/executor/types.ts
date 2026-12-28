@@ -87,6 +87,7 @@ export interface DispatchTurnResult {
 
 export interface HubExecutorOptions {
   delegationBackend?: import("./delegation.ts").TextOnlyBackend;
+  delegationTimeouts?: import("./delegation.ts").DelegationTimeoutOptions;
   getHubPreferences?: () => {
     outputLanguage?: OutputLanguage;
     modelVisibility?: HubModelVisibilityConfig;

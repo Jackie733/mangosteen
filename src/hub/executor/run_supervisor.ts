@@ -1,5 +1,6 @@
-import { Delegations } from "./delegation.ts";
-import { settleDelegation } from "../../core/task_delegation.ts";
+import { randomBytes } from "node:crypto";
+import { Delegations, type DelegationTimeoutOptions } from "./delegation.ts";
+import { reconcileDelegationDelivery, settleDelegation } from "../../core/task_delegation.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -184,15 +185,17 @@ export interface LaunchedRunContext {
  * memory eviction on run finish, and orphaned process recovery on Hub restart.
  */
 export class RunSupervisor {
+  readonly hubBootId = `boot-${randomBytes(6).toString("hex")}`;
   readonly delegations: Delegations;
   private readonly runs = new Map<string, LiveRunHandle>();
   private readonly activeRunByTask = new Map<string, string>();
   private readonly pendingRunStarts = new Set<string>();
   private readonly exclusiveOps = new Set<string>();
+  private readonly drainingTasks = new Set<string>();
   private readonly pipelineBusyTasks = new Map<string, Set<string>>();
   private readonly pipelinePhases = new Map<string, PipelinePhaseState>();
   private readonly pipelineAbortControllers = new Map<string, AbortController>();
-  private readonly taskIdleWaiters = new Map<string, Set<() => void>>();
+  private readonly taskIdleWaiters = new Map<string, Set<{ wake: () => void; ignoreExclusive?: boolean }>>();
   private readonly workerPool: ProtocolWorkerPool;
   private readonly workerByRunId = new Map<string, { workerId: string; detachListeners: () => void }>();
 
@@ -204,10 +207,17 @@ export class RunSupervisor {
       onAvailableCommands?: (harness: HarnessId, commands: HarnessSlashCommand[], runtimeIdentity?: string) => void;
       onDiscoveredModels?: (agentId: string, models: Array<{ id: string; label?: string }>) => void;
       workerPoolOptions?: ProtocolWorkerPoolOptions;
+      delegationTimeouts?: DelegationTimeoutOptions;
     },
   ) {
     this.workerPool = new ProtocolWorkerPool(deps.workerPoolOptions);
-    this.delegations = new Delegations(deps.emit, key => this.notifyTaskIdleWaitersIfIdle(key));
+    this.delegations = new Delegations(
+      deps.emit,
+      key => this.notifyTaskIdleWaitersIfIdle(key),
+      key => this.drainingTasks.has(key),
+      this.hubBootId,
+      deps.delegationTimeouts,
+    );
   }
 
   releaseWorkerForRun(runId: string, opts: { healthy: boolean; reason?: string }): void {
@@ -328,6 +338,10 @@ export class RunSupervisor {
     return this.exclusiveOps.has(makeTaskKey(root, taskId));
   }
 
+  isDraining(root: string, taskId: string): boolean {
+    return this.drainingTasks.has(makeTaskKey(root, taskId));
+  }
+
   /**
    * Atomically checks task idleness and holds a shared task reservation (blocking concurrent turns,
    * queued drains, and overlapping rewind/undo calls) for the entire duration of `fn`.
@@ -349,6 +363,52 @@ export class RunSupervisor {
     } finally {
       this.exclusiveOps.delete(key);
       this.pendingRunStarts.delete(key);
+      this.notifyTaskIdleWaitersIfIdle(key);
+    }
+  }
+
+  /**
+   * Drain-before-cleanup barrier for destructive operations (close, delete):
+   * synchronously blocks all new dispatches/delegations/queued-turn drains, cancels both lead
+   * and child delegations, verifies complete settlement (throwing conflict on hang), and holds
+   * the exclusive lock through `fn`.
+   */
+  async withTaskDrainLock<T>(
+    root: string,
+    taskId: string,
+    opts: { skipPostRunWorktree?: boolean; waitForSettleMs?: number } = {},
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const base = canonicalRoot(root);
+    const key = makeTaskKey(base, taskId);
+    if (this.drainingTasks.has(key) || this.exclusiveOps.has(key)) {
+      throw new MangosteenError("conflict", "任务正在执行清理、关闭或回退操作，请稍后再试");
+    }
+    this.drainingTasks.add(key);
+    this.exclusiveOps.add(key);
+    try {
+      await this.cancelTaskRun(base, taskId, undefined, {
+        includeDelegations: true,
+        skipPostRunWorktree: opts.skipPostRunWorktree,
+        waitForSettleMs: opts.waitForSettleMs ?? 5_000,
+        ignoreExclusive: true,
+      });
+      if (this.isTaskKeyBusy(key, { ignoreExclusive: true })) {
+        throw new MangosteenError("conflict", "等待当前运行和只读委派结束后再清理任务");
+      }
+      try {
+        const state = readTaskState(base, taskId);
+        if (state.messages.some(m => m.delegation?.status === "running")) {
+          throw new MangosteenError("conflict", "任务仍有未落盘结束的只读委派，请稍后重试");
+        }
+      } catch (err) {
+        if (err instanceof MangosteenError && err.code === "conflict") throw err;
+        // Task may not exist; let caller handle not_found.
+      }
+      return await fn();
+    } finally {
+      this.drainingTasks.delete(key);
+      this.exclusiveOps.delete(key);
       this.notifyTaskIdleWaitersIfIdle(key);
     }
   }
@@ -449,41 +509,46 @@ export class RunSupervisor {
     this.runs.delete(runId);
     if (key) {
       const child = this.delegations.forTask(key);
-      if (child?.parentId === runId && handle && handle.status !== "succeeded") child.controller.abort();
+      if (child?.parentId === runId && handle && handle.status !== "succeeded") {
+        this.delegations.abort(child.runId, "cancelled");
+      }
       this.notifyTaskIdleWaitersIfIdle(key);
     }
   }
 
   // The lead queue is independent. Cleanup and settlement must also wait for children.
-  private isTaskKeyBusy(key: string, leadOnly = false): boolean {
+  private isTaskKeyBusy(key: string, opts?: { leadOnly?: boolean; ignoreExclusive?: boolean }): boolean {
     const activeId = this.activeRunByTask.get(key);
     const active = activeId ? this.runs.get(activeId) : undefined;
     return Boolean(
-      (!leadOnly && this.delegations.forTask(key)) ||
+      (!opts?.leadOnly && this.delegations.forTask(key)) ||
       (active && active.status === "running") ||
       this.pipelineBusyTasks.has(key) ||
       this.pendingRunStarts.has(key) ||
-      this.exclusiveOps.has(key),
+      (!opts?.ignoreExclusive && (this.exclusiveOps.has(key) || this.drainingTasks.has(key))),
     );
   }
 
   private notifyTaskIdleWaitersIfIdle(key: string): void {
-    if (this.isTaskKeyBusy(key)) return;
     const waiters = this.taskIdleWaiters.get(key);
     if (!waiters || waiters.size === 0) return;
-    this.taskIdleWaiters.delete(key);
-    for (const wake of waiters) {
+    for (const waiter of Array.from(waiters)) {
+      if (this.isTaskKeyBusy(key, { ignoreExclusive: waiter.ignoreExclusive })) continue;
+      waiters.delete(waiter);
       try {
-        wake();
+        waiter.wake();
       } catch {
         // Ignore waiter errors.
       }
     }
+    if (waiters.size === 0) {
+      this.taskIdleWaiters.delete(key);
+    }
   }
 
-  async waitForTaskSettled(root: string, taskId: string, timeoutMs = 5_000): Promise<boolean> {
+  async waitForTaskSettled(root: string, taskId: string, timeoutMs = 5_000, ignoreExclusive = false): Promise<boolean> {
     const key = makeTaskKey(canonicalOrSelf(root), taskId);
-    if (!this.isTaskKeyBusy(key)) return true;
+    if (!this.isTaskKeyBusy(key, { ignoreExclusive })) return true;
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const done = (idle: boolean) => {
@@ -492,32 +557,32 @@ export class RunSupervisor {
         clearTimeout(timer);
         const set = this.taskIdleWaiters.get(key);
         if (set) {
-          set.delete(onWake);
+          set.delete(entry);
           if (set.size === 0) this.taskIdleWaiters.delete(key);
         }
         resolve(idle);
       };
-      const onWake = () => done(true);
-      const timer = setTimeout(() => done(!this.isTaskKeyBusy(key)), Math.max(50, timeoutMs));
+      const entry = { wake: () => done(true), ignoreExclusive };
+      const timer = setTimeout(() => done(!this.isTaskKeyBusy(key, { ignoreExclusive })), Math.max(50, timeoutMs));
       timer.unref?.();
       let set = this.taskIdleWaiters.get(key);
       if (!set) {
-        set = new Set<() => void>();
+        set = new Set<{ wake: () => void; ignoreExclusive?: boolean }>();
         this.taskIdleWaiters.set(key, set);
       }
-      set.add(onWake);
-      if (!this.isTaskKeyBusy(key)) {
+      set.add(entry);
+      if (!this.isTaskKeyBusy(key, { ignoreExclusive })) {
         done(true);
       }
     });
   }
 
-  isTaskBusy(root: string, taskId: string): boolean {
-    return this.isTaskKeyBusy(makeTaskKey(root, taskId));
+  isTaskBusy(root: string, taskId: string, opts?: { ignoreExclusive?: boolean }): boolean {
+    return this.isTaskKeyBusy(makeTaskKey(root, taskId), opts);
   }
 
   isLeadBusy(root: string, taskId: string): boolean {
-    return this.isTaskKeyBusy(makeTaskKey(root, taskId), true);
+    return this.isTaskKeyBusy(makeTaskKey(root, taskId), { leadOnly: true });
   }
 
   getActiveTaskIdsForRoot(root: string): Set<string> {
@@ -659,17 +724,32 @@ export class RunSupervisor {
     root: string,
     taskId: string,
     runId?: string,
-    opts?: { skipPostRunWorktree?: boolean; waitForSettleMs?: number; exact?: boolean },
+    opts?: {
+      skipPostRunWorktree?: boolean;
+      waitForSettleMs?: number;
+      exact?: boolean;
+      includeDelegations?: boolean;
+      ignoreExclusive?: boolean;
+    },
   ): Promise<boolean> {
     const base = canonicalRoot(root);
     const key = makeTaskKey(base, taskId);
     const delegated = this.delegations.forTask(key);
     if (runId && delegated?.runId === runId && !opts?.exact) {
-      delegated.controller.abort();
-      return true;
+      return this.delegations.cancel(runId);
     }
-    // A stale or foreign ID must not fall through to cancelling this task's pipeline.
-    if (runId && this.activeRunByTask.get(key) !== runId) return false;
+    // Validate ownership against active run, live task handle, or post-run pipeline busy set
+    // (covers ACP transient-handshake retry backoff after activeRunByTask is cleared) while
+    // rejecting stale or foreign run IDs.
+    if (runId) {
+      const handle = this.runs.get(runId);
+      const isActive = this.activeRunByTask.get(key) === runId;
+      const isTaskHandle = Boolean(handle && handle.root === base && handle.taskId === taskId);
+      const isPipelineBusy = Boolean(this.pipelineBusyTasks.get(key)?.has(runId));
+      if (!isActive && !isTaskHandle && !isPipelineBusy) {
+        return false;
+      }
+    }
     if (opts?.exact) {
       const active = this.getActiveHandle(base, taskId);
       if (!active || active.runId !== runId || active.root !== base || active.taskId !== taskId ||
@@ -677,9 +757,14 @@ export class RunSupervisor {
     }
     let cancelledAny = false;
     const parent = runId ?? this.activeRunByTask.get(key);
-    if (delegated && (delegated.parentId === parent || (!runId && (!parent || opts?.waitForSettleMs)))) {
-      delegated.controller.abort();
-      cancelledAny = true;
+    if (
+      delegated &&
+      (delegated.parentId === parent ||
+        (!runId && (!parent || opts?.includeDelegations || opts?.waitForSettleMs)))
+    ) {
+      if (this.delegations.abort(delegated.runId, "cancelled")) {
+        cancelledAny = true;
+      }
     }
 
     const pipelineAbort = opts?.exact ? undefined : this.pipelineAbortControllers.get(key);
@@ -716,11 +801,18 @@ export class RunSupervisor {
           killProcessGroup(handle.child);
         }
         cancelledAny = true;
+      } else if (handle && this.pipelineBusyTasks.get(key)?.has(activeId) && !handle.cancelled) {
+        handle.cancelled = true;
+        if (opts?.skipPostRunWorktree) {
+          handle.skipPostRunWorktree = true;
+        }
+        cancelledAny = true;
       }
     }
     if (opts?.waitForSettleMs && opts.waitForSettleMs > 0) {
-      if (!await this.waitForTaskSettled(base, taskId, opts.waitForSettleMs) && this.delegations.forTask(key)) {
-        throw new MangosteenError("conflict", "等待只读委派结束后再清理任务");
+      const settled = await this.waitForTaskSettled(base, taskId, opts.waitForSettleMs, opts.ignoreExclusive === true);
+      if (!settled) {
+        throw new MangosteenError("conflict", "等待当前运行和只读委派结束后再清理任务");
       }
     }
     return cancelledAny;
@@ -768,10 +860,20 @@ export class RunSupervisor {
           try {
             const state = readTaskState(base, entry.name);
             for (const message of state.messages) {
-              if (message.delegation?.status !== "running" || !message.runId || this.delegations.live.has(message.runId)) continue;
-              const parent = state.runs.find(r => r.id === message.delegation!.delegatedByRunId);
-              if (!parent?.hubPid || !isProcessAlive(parent.hubPid)) {
-                await settleDelegation(base, state.id, message.runId, { status: "failed", summary: "委派因 Hub 中断，未自动重试" });
+              const d = message.delegation;
+              if (d?.status !== "running" || !message.runId || this.delegations.live.has(message.runId)) continue;
+              const parent = state.runs.find(r => r.id === d.delegatedByRunId);
+              const orphanByBoot =
+                d.hubBootId !== undefined
+                  ? d.hubBootId !== this.hubBootId || !d.hubPid || !isProcessAlive(d.hubPid)
+                  : (!d.hubPid || !isProcessAlive(d.hubPid)) &&
+                    (!parent || parent.status !== "running" || !parent.hubPid || !isProcessAlive(parent.hubPid));
+              if (orphanByBoot) {
+                await settleDelegation(base, state.id, message.runId, {
+                  status: "failed",
+                  summary: "委派因 Hub 中断或缺乏进程身份，已暂停，请核实，未自动重试",
+                  needsVerification: true,
+                });
               }
             }
             let recoveredAny = false;
@@ -793,6 +895,46 @@ export class RunSupervisor {
                 recoveredAny = true;
               }
             }
+            const latestState = readTaskState(base, state.id);
+            for (const message of latestState.messages) {
+              const d = message.delegation;
+              if (
+                !message.runId ||
+                d?.status !== "succeeded" ||
+                !d.deliveryAttemptRunId ||
+                d.deliveredToRunId ||
+                this.runs.has(d.deliveryAttemptRunId)
+              ) {
+                continue;
+              }
+              const attemptRun = latestState.runs.find(r => r.id === d.deliveryAttemptRunId);
+              if (
+                attemptRun &&
+                (attemptRun.childPid ||
+                  attemptRun.status === "succeeded" ||
+                  attemptRun.usage ||
+                  (attemptRun.turnsCount ?? 0) > 0)
+              ) {
+                await reconcileDelegationDelivery(base, state.id, message.runId, {
+                  kind: "promote",
+                  leadRunId: attemptRun.id,
+                });
+              } else if (
+                attemptRun &&
+                attemptRun.status === "failed" &&
+                attemptRun.handshakeFailed === true &&
+                !attemptRun.codeChanged &&
+                !attemptRun.usage &&
+                !attemptRun.turnsCount
+              ) {
+                await reconcileDelegationDelivery(base, state.id, message.runId, {
+                  kind: "rollback",
+                  leadRunId: attemptRun.id,
+                });
+              } else {
+                await reconcileDelegationDelivery(base, state.id, message.runId, { kind: "verify" });
+              }
+            }
             if (recoveredAny && !state.attentionReason) {
               await updateTaskMeta(base, state.id, {
                 attentionReason: "Hub 重启导致运行中断，请检查工作区后继续",
@@ -809,7 +951,7 @@ export class RunSupervisor {
   }
 
   shutdownAll(): void {
-    for (const child of this.delegations.live.values()) child.controller.abort();
+    for (const child of this.delegations.live.values()) this.delegations.abort(child.runId, "cancelled");
     for (const controller of this.pipelineAbortControllers.values()) {
       if (!controller.signal.aborted) controller.abort();
     }
@@ -968,6 +1110,7 @@ export class RunSupervisor {
       const persistedTask = await upsertTaskRun(input.base, input.taskId, initialRunRecord, {
         allocateDispatchSeq: input.action !== "summarize",
         expectedRevision: input.retry?.revision,
+        deliverChildren: input.deliveredChildren,
       });
       dispatchSeq = input.action === "summarize" ? 0 : (persistedTask.nextDispatchSeq ?? 1);
       runPersisted = true;
@@ -1561,12 +1704,26 @@ export class RunSupervisor {
           checkReuseTracker ? checkReuseTracker.resolveReusableForHash(finalCodeTreeHash) : new Map(),
         commitStartMetadata: async () => {
           if (initialRunRecord.childPid || initialRunRecord.childIdentity || input.consumeQueuedTurnId || input.deliveredChildren?.length) {
-            await finalizeRunStartCommit(input.base, input.taskId, input.runId, {
-              deliveredChildren: input.deliveredChildren,
-              childPid: initialRunRecord.childPid,
-              childIdentity: initialRunRecord.childIdentity,
-              consumeQueuedTurnId: input.consumeQueuedTurnId,
-            }).catch(() => {});
+            const commit = () =>
+              finalizeRunStartCommit(input.base, input.taskId, input.runId, {
+                deliveredChildren: input.deliveredChildren,
+                childPid: initialRunRecord.childPid,
+                childIdentity: initialRunRecord.childIdentity,
+                consumeQueuedTurnId: input.consumeQueuedTurnId,
+              });
+            try {
+              await commit();
+            } catch (firstErr) {
+              if (input.deliveredChildren?.length) {
+                try {
+                  await commit();
+                } catch (secondErr) {
+                  // deliveryAttemptRunId was already persisted atomically before spawn, preventing
+                  // duplicate delivery; post-run finalization or restart recovery will reconcile it.
+                  console.warn("Unable to commit delegation delivery receipt", input.runId, firstErr, secondErr);
+                }
+              }
+            }
           }
         },
       };
@@ -1583,12 +1740,17 @@ export class RunSupervisor {
       this.evictRun(input.runId, taskKey);
       if (runPersisted && !markedFailedOnAbort) {
         const msg = err instanceof Error ? err.message : String(err);
-        await upsertTaskRun(input.base, input.taskId, {
-          ...initialRunRecord,
-          status: "failed",
-          endedAt: Date.now(),
-          errorSummary: msg,
-        }).catch(() => {});
+        await upsertTaskRun(
+          input.base,
+          input.taskId,
+          {
+            ...initialRunRecord,
+            status: "failed",
+            endedAt: Date.now(),
+            errorSummary: msg,
+          },
+          { rollbackDelivery: !child?.pid },
+        ).catch(() => {});
       }
       throw err;
     }

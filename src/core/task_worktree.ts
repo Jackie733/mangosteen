@@ -43,6 +43,7 @@ import type {
   CascadeSyncItemResult,
   CommitInfo,
   ProjectMetadata,
+  TaskState,
   TaskBranchMode,
   TaskDiffStats,
   TaskRewindAffectedFile,
@@ -2266,6 +2267,8 @@ export async function recycleIdleCleanWorktrees(
   projectRoot: string,
   opts: {
     activeTaskIds?: ReadonlySet<string>;
+    isTaskActive?: (taskId: string) => boolean;
+    withTaskLock?: (taskId: string, fn: () => Promise<void>) => Promise<void>;
     now?: number;
     overrideIdleHours?: number;
     onBeforeRecycleTask?: (taskId: string) => void;
@@ -2282,11 +2285,30 @@ export async function recycleIdleCleanWorktrees(
   const index = readTaskIndex(base);
   const recycled: string[] = [];
 
+  const isRetryableFailedReview = (state: TaskState): boolean => {
+    const latestRun = [...state.runs].reverse().find((r) => !r.rewound);
+    return Boolean(
+      latestRun &&
+      latestRun.action === "review" &&
+      latestRun.status === "failed" &&
+      latestRun.reviewInput?.snapshot,
+    );
+  };
+
   for (const entry of index.tasks) {
     if (!entry.worktreePath) continue;
-    if (opts.activeTaskIds?.has(entry.id)) continue;
+    if (opts.activeTaskIds?.has(entry.id) || opts.isTaskActive?.(entry.id)) continue;
     if (now - entry.updatedAt < thresholdMs) continue;
-    try {
+    const recycleOne = async () => {
+      if (opts.activeTaskIds?.has(entry.id) || opts.isTaskActive?.(entry.id)) return;
+      const state = readTaskState(base, entry.id);
+      if (
+        state.messages.some((m) => m.delegation?.status === "running") ||
+        state.queuedTurns.length > 0 ||
+        isRetryableFailedReview(state)
+      ) {
+        return;
+      }
       opts.onBeforeRecycleTask?.(entry.id);
       const res = await cleanupTaskWorktree(base, entry.id, {
         force: false,
@@ -2296,8 +2318,15 @@ export async function recycleIdleCleanWorktrees(
       if (res.cleaned) {
         recycled.push(entry.id);
       }
+    };
+    try {
+      if (opts.withTaskLock) {
+        await opts.withTaskLock(entry.id, recycleOne);
+      } else {
+        await recycleOne();
+      }
     } catch {
-      // Skip individual failures during background sweep.
+      // Skip individual failures (including lock conflicts if task became busy) during background sweep.
     }
   }
   return recycled;
