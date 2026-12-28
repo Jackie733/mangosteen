@@ -3,6 +3,8 @@ import { GENERAL_WORKSPACE_ID, type ModelTarget } from "../../../core/types.ts";
 import { resolveConversationTarget } from "../../../hub/routing.ts";
 import { api, type ProjectStatusResponse, type ScratchFileEntry, type TaskDetailResponse, type TaskDiffResponse } from "../../api.ts";
 import { ApiError } from "../../api_error.ts";
+import type { ShellTier } from "../../hooks/useActiveShell.ts";
+import { hasOpenFloatingPopup, hasOpenModalDialog } from "../../lib/focusTrap.ts";
 import { extractRepoRelativeCandidate, resolveFileLinkTarget, type ParsedFileLink } from "../../lib/markdownLinks.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
@@ -112,18 +114,46 @@ export function MangosteenWorkspace({
   mobileMode = false,
   mobileCompose = false,
   onMobileBack,
+  shellTier = "expanded",
 }: {
   mobileMode?: boolean;
   mobileCompose?: boolean;
   onMobileBack?: () => void;
+  shellTier?: ShellTier;
 } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
+  const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const markTaskRead = useUiStore((s) => s.markTaskRead);
   const showToast = useUiStore((s) => s.showToast);
+
+  const isMediumOverlayInspector = !mobileMode && shellTier === "medium" && rightPanelOpen && Boolean(selectedTaskId);
+
+  useEffect(() => {
+    if (!isMediumOverlayInspector) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (hasOpenModalDialog() || hasOpenFloatingPopup()) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          Boolean(target.closest(".xterm")))
+      ) {
+        return;
+      }
+      event.preventDefault();
+      setRightPanelOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isMediumOverlayInspector, setRightPanelOpen]);
 
   const [mobileArtifactTab, setMobileArtifactTab] = useState<MobileArtifactTab | null>(null);
   const openSurfaceTab = useCallback(
@@ -1282,11 +1312,12 @@ export function MangosteenWorkspace({
       <WidgetActionProvider value={widgetActions}>
       <div
         data-sidebar-open={sidebarOpen ? "true" : "false"}
+        data-inspector-overlay={isMediumOverlayInspector ? "true" : undefined}
         data-tauri={isDesktopApp() ? "true" : "false"}
         className={
           mobileMode
             ? "mangosteen-workspace flex min-h-0 min-w-0 flex-1 flex-col"
-            : "mangosteen-workspace mangosteen-workspace-desktop flex min-w-0 flex-1"
+            : "mangosteen-workspace mangosteen-workspace-desktop relative flex min-w-0 flex-1"
         }
       >
         {mobileMode ? (
@@ -1308,6 +1339,14 @@ export function MangosteenWorkspace({
         ) : (
           <>
             <CenterStage delivery={deliveryController} />
+            {isMediumOverlayInspector && (
+              <div
+                aria-hidden="true"
+                data-testid="tablet-inspector-backdrop"
+                className="tablet-inspector-backdrop"
+                onClick={() => setRightPanelOpen(false)}
+              />
+            )}
             <RightPanel
               delivery={deliveryController}
               diffQuery={diffQueryState}

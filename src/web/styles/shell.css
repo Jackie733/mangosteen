@@ -218,6 +218,76 @@
     }
   }
 
+  /* Tablet Medium Tier (768–1199px): Portrait 56px Icon Rail + 300px Slide-Over Drawer,
+     Landscape 260px Collapsible Sidebar, and Right Overlay Inspector (CenterStage >= 540px). */
+  [data-shell-tier="medium"] .mangosteen-workspace-desktop {
+    position: relative;
+  }
+
+  [data-shell-tier="medium"][data-tablet-layout="portrait"] .mangosteen-panel[data-side="left"] {
+    --mangosteen-panel-size: 300px;
+    --mangosteen-panel-limit: min(300px, calc(100dvw - 56px));
+    --mangosteen-panel-width: min(300px, calc(100dvw - 56px));
+    position: absolute;
+    inset: 0 auto 0 56px;
+    z-index: var(--z-drawer);
+  }
+
+  [data-shell-tier="medium"][data-tablet-layout="portrait"] .mangosteen-panel[data-side="left"][data-open="true"] {
+    box-shadow: var(--elev-3);
+  }
+
+  [data-shell-tier="medium"][data-tablet-layout="portrait"] .mangosteen-panel[data-side="left"] > .mangosteen-panel-inner {
+    width: min(300px, calc(100dvw - 56px));
+    max-width: min(300px, calc(100dvw - 56px));
+    background: var(--surface-floating);
+    border-right: 1px solid var(--border);
+  }
+
+  [data-shell-tier="medium"][data-tablet-layout="portrait"] .left-panel-resizer {
+    display: none;
+  }
+
+  [data-shell-tier="medium"][data-tablet-layout="landscape"] .mangosteen-panel[data-side="left"] {
+    --mangosteen-panel-size: 260px;
+    --mangosteen-panel-limit: 260px;
+    --mangosteen-panel-width: 260px;
+  }
+
+  [data-shell-tier="medium"][data-tablet-layout="landscape"] .mangosteen-panel[data-side="left"] > .mangosteen-panel-inner {
+    width: 260px;
+    max-width: 260px;
+  }
+
+  [data-shell-tier="medium"] .mangosteen-panel[data-side="right"] {
+    --mangosteen-panel-size: min(560px, 82dvw);
+    --mangosteen-panel-limit: min(560px, 82dvw);
+    --mangosteen-panel-width: min(560px, 82dvw);
+    position: absolute;
+    inset: 0 0 0 auto;
+    z-index: var(--z-drawer);
+  }
+
+  [data-shell-tier="medium"] .mangosteen-panel[data-side="right"][data-open="true"] {
+    box-shadow: var(--elev-3);
+  }
+
+  [data-shell-tier="medium"] .mangosteen-panel[data-side="right"] > .mangosteen-panel-inner {
+    width: min(560px, 82dvw);
+    max-width: min(560px, 82dvw);
+  }
+
+  [data-shell-tier="medium"] .right-panel-resizer {
+    display: none;
+  }
+
+  .tablet-inspector-backdrop {
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-drawer) - 1);
+    background: var(--backdrop);
+  }
+
   /* Runs Timeline Rail */
   .run-tree {
     position: relative;

@@ -1,9 +1,11 @@
-import { useEffect } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api.ts";
 import { isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { resolveHubSidebarStatus, Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
+import { TabletIconRail } from "./components/mangosteen/navigation/TabletIconRail.tsx";
 import type { ShellTier } from "./hooks/useActiveShell.ts";
+import { cn } from "./lib/utils.ts";
 import {
   desktopWindowControl,
   isDesktopApp,
@@ -22,12 +24,85 @@ import { readCurrentTaskRoute } from "./lib/taskRoute.ts";
 import { connectMangosteenWs, useHubStateQuery } from "./queries.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 
+const PORTRAIT_TABLET_MEDIA_QUERY = "(max-width: 1023px)";
+
+function useIsPortraitTabletViewport(): boolean {
+  const [isPortrait, setIsPortrait] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia(PORTRAIT_TABLET_MEDIA_QUERY).matches : false,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia(PORTRAIT_TABLET_MEDIA_QUERY);
+    const sync = () => setIsPortrait(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+  return isPortrait;
+}
+
 export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?: ShellTier } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const taskSelectionVersion = useUiStore((s) => s.taskSelectionVersion);
+  const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
   const selectTask = useUiStore((s) => s.selectTask);
+
+  const isPortraitTabletViewport = useIsPortraitTabletViewport();
+  const isMediumTier = shellTier === "medium";
+  const isPortraitTablet = isMediumTier && isPortraitTabletViewport;
+  const isLandscapeTablet = isMediumTier && !isPortraitTabletViewport;
+  const tabletLayout: "portrait" | "landscape" | undefined = isPortraitTablet
+    ? "portrait"
+    : isLandscapeTablet
+      ? "landscape"
+      : undefined;
+
+  const prevTabletLayoutRef = useRef<"portrait" | "landscape" | undefined>(undefined);
+  const prevRightPanelOpenRef = useRef(false);
+  const prevSelectionVersionRef = useRef(taskSelectionVersion);
+
+  // Portrait tablet (768–1023px): start with slide-over drawer collapsed so CenterStage gets full width.
+  // Rotating portrait -> landscape (1024–1199px): restore collapsible 260px sidebar unless Inspector is open.
+  useEffect(() => {
+    const prevLayout = prevTabletLayoutRef.current;
+    prevTabletLayoutRef.current = tabletLayout;
+    const ui = useUiStore.getState();
+    if (tabletLayout === "portrait" && prevLayout !== "portrait") {
+      if (ui.sidebarOpen) {
+        ui.setSidebarOpen(false, { restoreFocus: false });
+      }
+    } else if (tabletLayout === "landscape" && prevLayout === "portrait" && !ui.rightPanelOpen) {
+      ui.setSidebarOpen(true, { restoreFocus: false });
+    }
+  }, [tabletLayout]);
+
+  // Medium tier (768–1199px): auto-collapse sidebar whenever Right Inspector opens so CenterStage is never crushed.
+  useEffect(() => {
+    const openedNow = rightPanelOpen && !prevRightPanelOpenRef.current;
+    prevRightPanelOpenRef.current = rightPanelOpen;
+    if (!isMediumTier || !rightPanelOpen) return;
+    if (openedNow || isLandscapeTablet) {
+      const ui = useUiStore.getState();
+      if (ui.sidebarOpen) {
+        ui.setSidebarOpen(false, { restoreFocus: false });
+      }
+    }
+  }, [isMediumTier, isLandscapeTablet, rightPanelOpen]);
+
+  // Portrait tablet drawer: dismiss slide-over sidebar after selecting a task.
+  useEffect(() => {
+    if (taskSelectionVersion === prevSelectionVersionRef.current) return;
+    prevSelectionVersionRef.current = taskSelectionVersion;
+    if (isPortraitTablet) {
+      const ui = useUiStore.getState();
+      if (ui.sidebarOpen) {
+        ui.setSidebarOpen(false, { restoreFocus: false });
+      }
+    }
+  }, [taskSelectionVersion, isPortraitTablet]);
 
   const { data: hub, isLoading: hubLoading, isError: hubError } = useHubStateQuery();
   const hubStatus = resolveHubSidebarStatus({
@@ -140,7 +215,7 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
         if (ui.globalSettingsOpen || ui.settingsOpen || ui.addProjectOpen) return;
         if (document.querySelector('[role="dialog"]:not([data-drawer]), [role="alertdialog"]')) return;
         event.preventDefault();
-        if (typeof window !== "undefined" && window.innerWidth < 640 && ui.sidebarOpen) {
+        if ((isPortraitTablet || (typeof window !== "undefined" && window.innerWidth < 640)) && ui.sidebarOpen) {
           ui.setSidebarOpen(false, { restoreFocus: false });
         }
         ui.setSearchDialogOpen(true);
@@ -161,7 +236,7 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
       const target = resolveQuickNewTaskTarget(hub, ui.activeProjectId);
       if (target.disabled) return;
       event.preventDefault();
-      if (typeof window !== "undefined" && window.innerWidth < 640 && ui.sidebarOpen) {
+      if ((isPortraitTablet || (typeof window !== "undefined" && window.innerWidth < 640)) && ui.sidebarOpen) {
         ui.setSidebarOpen(false, { restoreFocus: false });
       }
       if (hub?.hubMode && target.projectId && target.projectId !== hub.activeProjectId) {
@@ -172,7 +247,7 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hub]);
+  }, [hub, isPortraitTablet]);
 
   useEffect(() => {
     if (!hub) return;
@@ -204,7 +279,11 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
     <div
       data-hub-status={hubStatus}
       data-shell-tier={shellTier}
-      className="isolate relative flex h-dvh w-full overflow-hidden bg-[var(--surface-navigator)] text-foreground md:pl-2"
+      data-tablet-layout={tabletLayout}
+      className={cn(
+        "isolate relative flex h-dvh w-full overflow-hidden bg-[var(--surface-navigator)] text-foreground",
+        isPortraitTablet ? "pl-0" : "md:pl-2",
+      )}
     >
       <a
         href="#mgs-main-content"
@@ -217,8 +296,9 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
       >
         跳至主内容
       </a>
-      <Sidebar />
-      <MangosteenWorkspace />
+      {isPortraitTablet && <TabletIconRail hub={hub} hubStatus={hubStatus} />}
+      <Sidebar tabletDrawerMode={isPortraitTablet} />
+      <MangosteenWorkspace shellTier={shellTier} />
     </div>
   );
 }

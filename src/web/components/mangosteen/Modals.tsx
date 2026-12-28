@@ -380,6 +380,21 @@ export function ProjectSettingsModal() {
       (privacyMode !== (project.privacyMode ?? "local") ||
         outputLanguage !== (project.outputLanguage ?? "inherit")),
   );
+  const anyProjectDirty = checksDirty || worktreeDirty || generalDirty;
+
+  const handleDiscardProjectChanges = () => {
+    if (!project) return;
+    const nextChecks = project.checks?.commands ?? [];
+    setChecks(nextChecks);
+    setMatchPathsRaw(
+      Object.fromEntries(nextChecks.map((c) => [c.id, (c.matchPaths ?? []).join(", ")])),
+    );
+    setSetupScript(project.worktree?.setupScript ?? "");
+    setPreviewCommand(project.worktree?.previewCommand ?? "");
+    setIdleHours(project.worktree?.autoCleanupIdleHours ?? 24);
+    setPrivacyMode(project.privacyMode ?? "local");
+    setOutputLanguage(project.outputLanguage ?? "inherit");
+  };
 
   const handleInitProject = async () => {
     setInitializing(true);
@@ -501,6 +516,8 @@ export function ProjectSettingsModal() {
       testId="project-settings-modal"
       title="项目设置"
       icon={Settings}
+      dirty={anyProjectDirty}
+      onDiscard={handleDiscardProjectChanges}
       headerBadge={
         <Badge variant="secondary" size="sm" className="max-w-[180px] shrink-0 truncate font-normal">
           <Folder aria-hidden="true" className="size-3" />

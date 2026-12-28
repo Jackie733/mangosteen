@@ -479,6 +479,8 @@ export function GlobalSettingsModal() {
     }
   };
 
+  const hasUnsavedChanges = anyDirty || feishuDirty;
+
   return (
     <SettingsDialogLayout
       open={open}
@@ -486,7 +488,11 @@ export function GlobalSettingsModal() {
       testId="global-settings-modal"
       title="全局设置"
       icon={Settings}
-      dialogClassName="sm:max-w-3xl"
+      dirty={hasUnsavedChanges}
+      onDiscard={() => {
+        handleDiscardChanges();
+        setFeishuDirty(false);
+      }}
       groups={groups}
       activeSection={section}
       onSelectSection={setSection}

@@ -380,7 +380,7 @@ function StandardCodeBlock({
               type="button"
               size="xs"
               variant="ghost"
-              className="console-msg-code-copy h-6 px-2 text-xs"
+              className="console-msg-code-copy touch-visible h-6 px-2 text-xs"
               data-testid="codeblock-preview-html-btn"
               title="在安全沙箱中预览 HTML"
               onClick={onPreviewHtml}
@@ -393,7 +393,7 @@ function StandardCodeBlock({
             type="button"
             size="icon-xs"
             variant={wrap ? "secondary" : "ghost"}
-            className="console-msg-code-copy"
+            className="console-msg-code-copy touch-visible"
             aria-label={wrap ? "取消自动换行" : "自动换行"}
             aria-pressed={wrap}
             title={wrap ? "取消自动换行" : "自动换行"}
@@ -406,7 +406,7 @@ function StandardCodeBlock({
               type="button"
               size="xs"
               variant="ghost"
-              className="console-msg-code-copy h-6 px-2 text-xs"
+              className="console-msg-code-copy touch-visible h-6 px-2 text-xs"
               data-testid="codeblock-expand-toggle"
               onClick={() => setExpanded((e) => !e)}
             >
@@ -427,7 +427,7 @@ function StandardCodeBlock({
             type="button"
             size="icon-xs"
             variant="ghost"
-            className="console-msg-code-copy"
+            className="console-msg-code-copy touch-visible"
             aria-label={copied ? "已复制" : "复制代码"}
             title={copied ? "已复制" : "复制代码"}
             onClick={() => void handleCopy()}
@@ -566,7 +566,7 @@ function MarkdownTable({
         title={copied ? "已复制表格" : "复制表格 (TSV)"}
         aria-label={copied ? "已复制表格" : "复制表格"}
         onClick={() => void handleCopyTable()}
-        className="absolute end-1.5 top-1.5 opacity-0 shadow-xs transition-opacity duration-150 group-hover/table:opacity-100 focus-visible:opacity-100"
+        className="touch-visible absolute end-1.5 top-1.5 opacity-0 shadow-xs transition-opacity duration-150 group-hover/table:opacity-100 focus-visible:opacity-100"
       >
         {copied ? (
           <Check aria-hidden="true" className="size-3 text-success-foreground" />

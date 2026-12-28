@@ -791,6 +791,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     });
     try {
       const page = await browser.newPage();
+      await page.setViewport({ width: 1400, height: 900 });
       await page.goto(server.url, { waitUntil: "networkidle0" });
 
       for (const task of [clean, changed, prTask]) {

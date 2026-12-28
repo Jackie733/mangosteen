@@ -305,7 +305,13 @@ function SidebarResizer() {
   );
 }
 
-function SidebarInboxButton({ hub }: { hub: HubStateResponse | undefined }) {
+function SidebarInboxButton({
+  hub,
+  isDrawerOverlay,
+}: {
+  hub: HubStateResponse | undefined;
+  isDrawerOverlay: boolean;
+}) {
   const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
   const setDesktopInboxOpen = useUiStore((s) => s.setDesktopInboxOpen);
   const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
@@ -327,7 +333,7 @@ function SidebarInboxButton({ hub }: { hub: HubStateResponse | undefined }) {
       title="收件箱：查看所有项目的待处理与运行中任务 (⌘⇧I)"
       onClick={() => {
         setDesktopInboxOpen(!desktopInboxOpen);
-        if (typeof window !== "undefined" && window.innerWidth < 640) {
+        if (isDrawerOverlay) {
           setSidebarOpen(false, { restoreFocus: false });
         }
       }}
@@ -362,11 +368,13 @@ function SidebarInboxButton({ hub }: { hub: HubStateResponse | undefined }) {
 function SidebarGeneralSection({
   generalWorkspace,
   filter,
+  isDrawerOverlay,
   onDirtyClosePrompt,
   onForceDeletePrompt,
 }: {
   generalWorkspace: HubGeneralWorkspaceSummary;
   filter: TaskListFilter;
+  isDrawerOverlay: boolean;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
   onForceDeletePrompt: (task: TaskSummary, projectId: string | null) => void;
 }) {
@@ -484,7 +492,7 @@ function SidebarGeneralSection({
                 await api.activateHubProject(GENERAL_WORKSPACE_ID).catch(() => {});
               }
               selectTask(null, GENERAL_WORKSPACE_ID);
-              if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false, { restoreFocus: false });
+              if (isDrawerOverlay) setSidebarOpen(false, { restoreFocus: false });
               focusComposerInput();
             }}
           >
@@ -565,6 +573,7 @@ function SidebarProjectItem({
   hubMode,
   nested,
   filter,
+  isDrawerOverlay,
   onRemoveProject,
   onDirtyClosePrompt,
   onForceDeletePrompt,
@@ -573,6 +582,7 @@ function SidebarProjectItem({
   hubMode: boolean;
   nested: boolean;
   filter: TaskListFilter;
+  isDrawerOverlay: boolean;
   onRemoveProject: (target: { id: string; name: string }) => void;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
   onForceDeletePrompt: (task: TaskSummary, projectId: string | null) => void;
@@ -632,7 +642,7 @@ function SidebarProjectItem({
       await api.activateHubProject(proj.id).catch(() => {});
     }
     selectTask(null, proj.id);
-    if (typeof window !== "undefined" && window.innerWidth < 640) {
+    if (isDrawerOverlay) {
       setSidebarOpen(false, { restoreFocus: false });
     }
     focusComposerInput();
@@ -874,6 +884,7 @@ function SidebarNodeGroup({
   projects,
   hubMode,
   filter,
+  isDrawerOverlay,
   onAddProjectForNode,
   onRemoveProject,
   onDirtyClosePrompt,
@@ -883,6 +894,7 @@ function SidebarNodeGroup({
   projects: SidebarProjectView[];
   hubMode: boolean;
   filter: TaskListFilter;
+  isDrawerOverlay: boolean;
   onAddProjectForNode: (nodeId: string) => void;
   onRemoveProject: (target: { id: string; name: string }) => void;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
@@ -1024,6 +1036,7 @@ function SidebarNodeGroup({
               hubMode={hubMode}
               nested
               filter={filter}
+              isDrawerOverlay={isDrawerOverlay}
               onRemoveProject={onRemoveProject}
               onDirtyClosePrompt={onDirtyClosePrompt}
               onForceDeletePrompt={onForceDeletePrompt}
@@ -1035,7 +1048,7 @@ function SidebarNodeGroup({
   );
 }
 
-export function Sidebar() {
+export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boolean } = {}) {
   const theme = useUiStore((s) => s.theme);
   const setTheme = useUiStore((s) => s.setTheme);
   const setShellPreference = useUiStore((s) => s.setShellPreference);
@@ -1080,7 +1093,8 @@ export function Sidebar() {
   const collapseButtonRef = useRef<HTMLButtonElement | null>(null);
   const lastRevealedSelectionRef = useRef(0);
   const isNarrowViewport = useIsNarrowViewport();
-  const isMobileOverlay = isNarrowViewport && sidebarOpen;
+  const isDrawerOverlay = isNarrowViewport || tabletDrawerMode;
+  const isMobileOverlay = isDrawerOverlay && sidebarOpen;
 
   useEffect(() => {
     if (sidebarToggleFocus !== "collapse") return;
@@ -1133,7 +1147,7 @@ export function Sidebar() {
       void api.activateHubProject(quickTarget.projectId).catch(() => {});
     }
     selectTask(null, quickTarget.projectId);
-    if (typeof window !== "undefined" && window.innerWidth < 640) {
+    if (isDrawerOverlay) {
       setSidebarOpen(false, { restoreFocus: false });
     }
     focusComposerInput();
@@ -1248,7 +1262,7 @@ export function Sidebar() {
   };
 
   const closeMobileSidebar = (restoreFocus = false) => {
-    if (typeof window !== "undefined" && window.innerWidth < 640) {
+    if (isDrawerOverlay) {
       setSidebarOpen(false, { restoreFocus });
     }
   };
@@ -1256,7 +1270,15 @@ export function Sidebar() {
 
   return (
     <>
-      {sidebarOpen && (
+      {sidebarOpen && tabletDrawerMode && (
+        <div
+          aria-hidden="true"
+          data-testid="tablet-sidebar-backdrop"
+          className="fixed inset-0 z-[calc(var(--z-drawer)-1)] bg-backdrop"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+      {sidebarOpen && !tabletDrawerMode && (
         <div
           aria-hidden="true"
           data-testid="mobile-sidebar-backdrop"
@@ -1294,7 +1316,7 @@ export function Sidebar() {
               className="-ml-1.5 gap-2 px-1.5 font-semibold tracking-tight text-foreground"
               onClick={() => {
                 selectTask(null, activeProjectId);
-                if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
+                if (isDrawerOverlay) setSidebarOpen(false);
               }}
             >
               <BrandMark className="size-5 shrink-0" />
@@ -1342,7 +1364,7 @@ export function Sidebar() {
             <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
           </Button>
 
-          <SidebarInboxButton hub={hub} />
+          <SidebarInboxButton hub={hub} isDrawerOverlay={isDrawerOverlay} />
 
           {taskFilter === "closed" && (
             <div
@@ -1381,6 +1403,7 @@ export function Sidebar() {
                   <SidebarGeneralSection
                     generalWorkspace={generalWorkspace}
                     filter={taskFilter}
+                    isDrawerOverlay={isDrawerOverlay}
                     onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
                     onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
                   />
@@ -1436,6 +1459,7 @@ export function Sidebar() {
                       hubMode={Boolean(hub?.hubMode)}
                       nested={false}
                       filter={taskFilter}
+                      isDrawerOverlay={isDrawerOverlay}
                       onRemoveProject={setRemoveProjectTarget}
                       onDirtyClosePrompt={(task, pid) => setDirtyCloseTarget({ task, projectId: pid })}
                       onForceDeletePrompt={(task, pid) => setForceDeleteTarget({ task, projectId: pid })}
@@ -1449,6 +1473,7 @@ export function Sidebar() {
                       projects={projects.filter((p) => p.nodeId === node.id)}
                       hubMode={Boolean(hub?.hubMode)}
                       filter={taskFilter}
+                      isDrawerOverlay={isDrawerOverlay}
                       onAddProjectForNode={(nodeId) => {
                         closeMobileSidebar();
                         setAddProjectOpen(true, nodeId);
