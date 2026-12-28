@@ -204,7 +204,7 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
     <div
       data-hub-status={hubStatus}
       data-shell-tier={shellTier}
-      className="isolate relative flex h-dvh w-full overflow-hidden bg-[var(--token-chrome)] text-foreground md:pl-2"
+      className="isolate relative flex h-dvh w-full overflow-hidden bg-[var(--surface-navigator)] text-foreground md:pl-2"
     >
       <a
         href="#mgs-main-content"

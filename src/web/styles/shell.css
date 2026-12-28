@@ -62,7 +62,7 @@
     background: var(--surface-paper);
   }
 
-  /* Linear-inspired floating main workspace canvas on desktop viewports (>= 768px) */
+  /* Craft-Agent-style Joined Paper Card on desktop viewports (>= 768px) */
   .mangosteen-workspace-desktop {
     background: var(--surface-paper);
   }
@@ -71,13 +71,58 @@
     .mangosteen-workspace-desktop {
       margin: var(--space-2) var(--space-2) var(--space-2) 0;
       border-radius: 12px;
-      box-shadow: var(--elev-1);
+      box-shadow: var(--elev-2);
       overflow: hidden;
     }
     .mangosteen-workspace-desktop[data-tauri="true"] {
       margin-top: 0;
       border-top-left-radius: 0;
       border-top-right-radius: 0;
+    }
+  }
+
+  .left-panel-resizer {
+    position: absolute;
+    inset: var(--space-2) 0 var(--space-2) auto;
+    width: 7px;
+    cursor: col-resize;
+    z-index: var(--z-rail);
+    touch-action: none;
+    visibility: hidden;
+  }
+
+  .mangosteen-panel[data-open="true"] .left-panel-resizer {
+    visibility: visible;
+    transition: visibility 0s var(--mangosteen-panel-duration);
+  }
+
+  .left-panel-resizer::after {
+    content: "";
+    position: absolute;
+    inset: 0 2px 0 auto;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--brand);
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
+  .left-panel-resizer:is(:hover, :focus-visible, [data-dragging])::after {
+    opacity: 0.7;
+  }
+
+  .left-panel-resizer:focus-visible {
+    outline: none;
+  }
+
+  body:has(.left-panel-resizer[data-dragging]) {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  @media (width < 640px) {
+    .left-panel-resizer {
+      display: none;
     }
   }
 

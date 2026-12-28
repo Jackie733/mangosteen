@@ -405,14 +405,14 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.click(refresh);
       await patchContains("Change 0");
       await page.setViewport({ width: 1441, height: 900 });
-      await waitForPanelWidth(page, "mgs-right-panel", 574.5);
-      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(574.5);
+      await waitForPanelWidth(page, "mgs-right-panel", 578.5);
+      expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(578.5);
       await page.focus(separator);
       await page.keyboard.press("Home");
       await waitForPanelWidth(page, "mgs-right-panel", 360);
       await page.keyboard.press("End");
-      await waitForPanelWidth(page, "mgs-right-panel", 574.5);
-      expect(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow"))).toBe("574.5");
+      await waitForPanelWidth(page, "mgs-right-panel", 578.5);
+      expect(await page.$eval(separator, (grip) => grip.getAttribute("aria-valuenow"))).toBe("578.5");
       await page.click('[data-testid="sidebar-collapse-btn"]');
       await waitForPanelWidth(page, "mgs-right-panel", 712.5);
       expect(await page.$eval(center, (main) => main.getBoundingClientRect().width)).toBe(712.5);
@@ -675,7 +675,7 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
     }
   }, 30_000);
 
-  runTest("hides sidebar diff numbers, shows PR icon with stable hover height, and dismisses non-run attention banner", async () => {
+  runTest("shows priority subtitle diff stats for ready tasks, PR icon with stable hover height, and dismisses non-run attention banner", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot);
     const clean = await createTask(repoRoot, { title: "Clean task" });
@@ -785,12 +785,12 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
             };
           }, task.id);
         const idle = await readRow();
-        expect(idle.showsDiff).toBe(false);
+        expect(idle.showsDiff).toBe(task === changed);
         expect(idle.prVisible).toBe(task === prTask);
 
         await row.hover();
         await page.waitForFunction((sel: string) => document.querySelector(sel)?.matches(":hover"), {}, selector);
-        expect(await readRow()).toEqual({ height: idle.height, showsDiff: false, prVisible: false });
+        expect(await readRow()).toEqual({ height: idle.height, showsDiff: task === changed, prVisible: false });
         await page.mouse.move(0, 0);
         await page.waitForFunction((sel: string) => !document.querySelector(sel)?.matches(":hover"), {}, selector);
         expect(await readRow()).toEqual(idle);

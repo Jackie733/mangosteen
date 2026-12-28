@@ -49,6 +49,9 @@ export interface ToastOptions {
 }
 
 export const RIGHT_PANEL_MIN_WIDTH = 360;
+export const SIDEBAR_DEFAULT_WIDTH = 268;
+export const SIDEBAR_MIN_WIDTH = 220;
+export const SIDEBAR_MAX_WIDTH = 420;
 
 interface UiState {
   theme: ThemeMode;
@@ -90,6 +93,7 @@ interface UiState {
   setDesktopInboxOpen: (open: boolean) => void;
   consumeSidebarToggleFocus: () => void;
   setSidebarWidth: (width: number) => void;
+  resetSidebarWidth: () => void;
   setRightPanelOpen: (open: boolean) => void;
   setRightPanelWidth: (width: number | null) => void;
   openRightPanelTab: (tab: RightPanelTab) => void;
@@ -124,7 +128,35 @@ interface UiState {
 }
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "mgs.sidebarCollapsed.v1";
+const SIDEBAR_WIDTH_STORAGE_KEY = "mgs.sidebarWidth.v1";
 const SHELL_PREFERENCE_STORAGE_KEY = "mgs.shellPreference.v1";
+
+function clampSidebarWidth(width: number): number {
+  if (!Number.isFinite(width)) return SIDEBAR_DEFAULT_WIDTH;
+  return Math.round(Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, width)));
+}
+
+function readStoredSidebarWidth(): number {
+  if (typeof window === "undefined") return SIDEBAR_DEFAULT_WIDTH;
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    if (!raw) return SIDEBAR_DEFAULT_WIDTH;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return SIDEBAR_DEFAULT_WIDTH;
+    return clampSidebarWidth(parsed);
+  } catch {
+    return SIDEBAR_DEFAULT_WIDTH;
+  }
+}
+
+function persistSidebarWidth(width: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(width));
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 function readStoredShellPreference(): ShellPreference {
   if (typeof window === "undefined") return "auto";
@@ -189,7 +221,7 @@ export const useUiStore = create<UiState>((set, get) => ({
   shellPreference: readStoredShellPreference(),
   desktopNotifications: readStoredDesktopNotifications(),
   sidebarOpen: initialSidebarOpen,
-  sidebarWidth: 276,
+  sidebarWidth: readStoredSidebarWidth(),
   desktopInboxOpen: false,
   sidebarToggleFocus: null,
   rightPanelOpen: false,
@@ -241,7 +273,19 @@ export const useUiStore = create<UiState>((set, get) => ({
     }),
   setDesktopInboxOpen: (desktopInboxOpen) => set({ desktopInboxOpen }),
   consumeSidebarToggleFocus: () => set({ sidebarToggleFocus: null }),
-  setSidebarWidth: (sidebarWidth) => set({ sidebarWidth: Math.min(420, Math.max(220, sidebarWidth)) }),
+  setSidebarWidth: (width) => {
+    const sidebarWidth = clampSidebarWidth(width);
+    persistSidebarWidth(sidebarWidth);
+    if (sidebarWidth !== get().sidebarWidth) {
+      set({ sidebarWidth });
+    }
+  },
+  resetSidebarWidth: () => {
+    persistSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+    if (get().sidebarWidth !== SIDEBAR_DEFAULT_WIDTH) {
+      set({ sidebarWidth: SIDEBAR_DEFAULT_WIDTH });
+    }
+  },
   setRightPanelOpen: (rightPanelOpen) => set({ rightPanelOpen }),
   setRightPanelWidth: (width) => {
     const rightPanelWidth = width === null ? null : Math.max(RIGHT_PANEL_MIN_WIDTH, width);

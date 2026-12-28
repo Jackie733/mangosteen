@@ -194,6 +194,48 @@ export function pipelinePhaseKey(projectId: string | null | undefined, taskId: s
   return `${projectId ?? "__local__"}::${taskId}`;
 }
 
+export function streamTaskKey(projectId: string | null | undefined, taskId: string): string {
+  return pipelinePhaseKey(projectId, taskId);
+}
+
+function shallowEqualRecord<T extends string | number>(
+  a: Record<string, T>,
+  b: Record<string, T>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (a[key] !== b[key]) return false;
+  }
+  return true;
+}
+
+function deriveActiveRunStatusByTaskKey(
+  activeRuns: Record<string, LiveRunInfo>,
+  prev: Record<string, "running">,
+): Record<string, "running"> {
+  const next: Record<string, "running"> = {};
+  for (const run of Object.values(activeRuns)) {
+    if (run.status !== "running" || !run.taskId) continue;
+    next[streamTaskKey(run.projectId, run.taskId)] = "running";
+  }
+  return shallowEqualRecord(prev, next) ? prev : next;
+}
+
+function derivePendingElicitationCountByTaskKey(
+  elicitations: readonly PendingElicitationItem[],
+  prev: Record<string, number>,
+): Record<string, number> {
+  const next: Record<string, number> = {};
+  for (const item of elicitations) {
+    if (!item.taskId) continue;
+    const key = streamTaskKey(item.projectId, item.taskId);
+    next[key] = (next[key] ?? 0) + 1;
+  }
+  return shallowEqualRecord(prev, next) ? prev : next;
+}
+
 interface StreamStoreState {
   wsConnected: boolean;
   lastEventAt: number;
@@ -201,6 +243,9 @@ interface StreamStoreState {
   lastGlobalSnapshotAt: number;
   lastProjectSnapshotAt: Record<string, number>;
   activeRuns: Record<string, LiveRunInfo>;
+  /** Lightweight per-task derived index maps isolated from high-frequency delta/trace dispatches. */
+  activeRunStatusByTaskKey: Record<string, "running">;
+  pendingElicitationCountByTaskKey: Record<string, number>;
   /** Per-run lifecycle timestamps (same clock domain as `syncSnapshot.snapshotAt`) for linearizable resync. */
   runStartedAtById: Record<string, number>;
   runEndedAtById: Record<string, number>;
@@ -335,6 +380,8 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
   lastGlobalSnapshotAt: 0,
   lastProjectSnapshotAt: {},
   activeRuns: {},
+  activeRunStatusByTaskKey: {},
+  pendingElicitationCountByTaskKey: {},
   runStartedAtById: {},
   runEndedAtById: {},
   elicitationSeenAtById: {},
@@ -519,10 +566,23 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           }
         : state.lastProjectSnapshotAt;
 
+      const nextActiveRunStatusByTaskKey = runs
+        ? deriveActiveRunStatusByTaskKey(nextRuns, state.activeRunStatusByTaskKey)
+        : state.activeRunStatusByTaskKey;
+      const nextPendingElicitationCountByTaskKey = elicitations
+        ? derivePendingElicitationCountByTaskKey(
+            nextElicitations,
+            state.pendingElicitationCountByTaskKey,
+          )
+        : state.pendingElicitationCountByTaskKey;
+
       return {
         lastGlobalSnapshotAt: nextLastGlobalSnapshotAt,
         lastProjectSnapshotAt: nextLastProjectSnapshotAt,
         activeRuns: nextRuns,
+        ...(nextActiveRunStatusByTaskKey !== state.activeRunStatusByTaskKey
+          ? { activeRunStatusByTaskKey: nextActiveRunStatusByTaskKey }
+          : {}),
         runStartedAtById: nextRunStartedAt,
         runEndedAtById: nextRunEndedAt,
         runPhaseByRun: nextRunPhases,
@@ -536,6 +596,9 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
           ? {
               pendingElicitations: nextElicitations,
               elicitationSeenAtById: nextElicitationSeenAt,
+              ...(nextPendingElicitationCountByTaskKey !== state.pendingElicitationCountByTaskKey
+                ? { pendingElicitationCountByTaskKey: nextPendingElicitationCountByTaskKey }
+                : {}),
             }
           : {}),
       };
@@ -568,9 +631,17 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       delete nextRunPhases[run.id];
       const nextRunEndedAt = { ...state.runEndedAtById };
       delete nextRunEndedAt[run.id];
+      const nextActiveRuns = { ...state.activeRuns, [run.id]: run };
+      const nextActiveRunStatusByTaskKey = deriveActiveRunStatusByTaskKey(
+        nextActiveRuns,
+        state.activeRunStatusByTaskKey,
+      );
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
-        activeRuns: { ...state.activeRuns, [run.id]: run },
+        activeRuns: nextActiveRuns,
+        ...(nextActiveRunStatusByTaskKey !== state.activeRunStatusByTaskKey
+          ? { activeRunStatusByTaskKey: nextActiveRunStatusByTaskKey }
+          : {}),
         runStartedAtById: { ...state.runStartedAtById, [run.id]: at },
         runEndedAtById: nextRunEndedAt,
         runPhaseByRun: nextRunPhases,
@@ -669,9 +740,21 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         runId,
       ].slice(-MAX_RETAINED_COMPLETED_TRACES);
       const pruned = pruneTracesByRun(state.tracesByRun, nextRuns, nextSettled, nextRecentTraceIds);
+      const nextPendingElicitations = state.pendingElicitations.filter((e) => e.runId !== runId);
+      const nextActiveRunStatusByTaskKey = deriveActiveRunStatusByTaskKey(
+        nextRuns,
+        state.activeRunStatusByTaskKey,
+      );
+      const nextPendingElicitationCountByTaskKey = derivePendingElicitationCountByTaskKey(
+        nextPendingElicitations,
+        state.pendingElicitationCountByTaskKey,
+      );
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         activeRuns: nextRuns,
+        ...(nextActiveRunStatusByTaskKey !== state.activeRunStatusByTaskKey
+          ? { activeRunStatusByTaskKey: nextActiveRunStatusByTaskKey }
+          : {}),
         runStartedAtById: nextRunStartedAt,
         runEndedAtById: nextRunEndedAt,
         runPhaseByRun: nextRunPhases,
@@ -680,7 +763,10 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
         stepCountByRun: pruneRecordByKeys(state.stepCountByRun, pruned.keep),
         seenStepKeysByRun: pruneRecordByKeys(state.seenStepKeysByRun, pruned.keep),
         recentCompletedTraceRunIds: nextRecentTraceIds,
-        pendingElicitations: state.pendingElicitations.filter((e) => e.runId !== runId),
+        pendingElicitations: nextPendingElicitations,
+        ...(nextPendingElicitationCountByTaskKey !== state.pendingElicitationCountByTaskKey
+          ? { pendingElicitationCountByTaskKey: nextPendingElicitationCountByTaskKey }
+          : {}),
         endedRunsByTask: nextEnded,
         settledRunsByTask: nextSettled,
       };
@@ -965,14 +1051,22 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
     set((state) => {
       const nextResolved = { ...state.resolvedElicitationIds };
       delete nextResolved[item.elicitationId];
+      const nextPendingElicitations = [
+        ...state.pendingElicitations.filter((e) => e.elicitationId !== item.elicitationId),
+        item,
+      ];
+      const nextPendingElicitationCountByTaskKey = derivePendingElicitationCountByTaskKey(
+        nextPendingElicitations,
+        state.pendingElicitationCountByTaskKey,
+      );
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         resolvedElicitationIds: nextResolved,
         elicitationSeenAtById: { ...state.elicitationSeenAtById, [item.elicitationId]: at },
-        pendingElicitations: [
-          ...state.pendingElicitations.filter((e) => e.elicitationId !== item.elicitationId),
-          item,
-        ],
+        pendingElicitations: nextPendingElicitations,
+        ...(nextPendingElicitationCountByTaskKey !== state.pendingElicitationCountByTaskKey
+          ? { pendingElicitationCountByTaskKey: nextPendingElicitationCountByTaskKey }
+          : {}),
       };
     }),
 
@@ -990,11 +1084,21 @@ export const useStreamStore = create<StreamStoreState>((set) => ({
       }
       const nextSeen = { ...state.elicitationSeenAtById };
       delete nextSeen[elicitationId];
+      const nextPendingElicitations = state.pendingElicitations.filter(
+        (e) => e.elicitationId !== elicitationId,
+      );
+      const nextPendingElicitationCountByTaskKey = derivePendingElicitationCountByTaskKey(
+        nextPendingElicitations,
+        state.pendingElicitationCountByTaskKey,
+      );
       return {
         lastEventAt: Math.max(state.lastEventAt, at),
         resolvedElicitationIds: nextResolved,
         elicitationSeenAtById: nextSeen,
-        pendingElicitations: state.pendingElicitations.filter((e) => e.elicitationId !== elicitationId),
+        pendingElicitations: nextPendingElicitations,
+        ...(nextPendingElicitationCountByTaskKey !== state.pendingElicitationCountByTaskKey
+          ? { pendingElicitationCountByTaskKey: nextPendingElicitationCountByTaskKey }
+          : {}),
       };
     }),
 }));

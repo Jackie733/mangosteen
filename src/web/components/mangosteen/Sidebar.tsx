@@ -1,19 +1,15 @@
 import { useQueries } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
   Archive,
   Bell,
   BellOff,
-  Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Folder,
   FolderGit2,
   FolderPlus,
-  GitCompareArrows,
-  GitMerge,
-  GitPullRequest,
   Inbox,
   Laptop,
   Loader2,
@@ -22,11 +18,9 @@ import {
   Moon,
   MoreHorizontal,
   PanelLeftClose,
-  Pencil,
   Pin,
   PinOff,
   Plus,
-  RotateCcw,
   Search,
   Server,
   Settings,
@@ -34,15 +28,12 @@ import {
   SquarePen,
   Sun,
   Trash2,
-  X,
 } from "lucide-react";
 import { GENERAL_WORKSPACE_ID, type TaskDerivedStatus, type TaskSummary } from "../../../core/types.ts";
-import { api, type HubGeneralWorkspaceSummary, type HubProjectSummary, type NodeSummary } from "../../api.ts";
-import { ApiError } from "../../api_error.ts";
+import { api, type HubGeneralWorkspaceSummary, type HubProjectSummary, type HubStateResponse, type NodeSummary } from "../../api.ts";
 import { getBrowserNotificationPermission } from "../../lib/desktopNotifications.ts";
 import { hasOpenFloatingPopup, hasOpenModalDialog, trapTabKey } from "../../lib/focusTrap.ts";
 import { isMultiNodeHub, LOCAL_NODE_ID } from "../../lib/nodeScope.ts";
-import { collectInboxTasks } from "../../lib/inbox.ts";
 import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
@@ -50,12 +41,7 @@ import {
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
 import { getThemeModeLabel } from "../../lib/theme.ts";
-import {
-  makeTaskUnreadKey,
-  resolveTaskIndicator,
-  sortTasksForSidebar,
-  taskIndicatorDotClass,
-} from "../../lib/taskStatusIndicator.ts";
+import { sortTasksForSidebar } from "../../lib/taskStatusIndicator.ts";
 import { cn } from "../../lib/utils.ts";
 import {
   invalidateProjectTasks,
@@ -67,7 +53,12 @@ import {
   useWorktreeOverlapsQuery,
 } from "../../queries.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
-import { useUiStore, type TaskListFilter } from "../../stores/uiStore.ts";
+import {
+  SIDEBAR_MAX_WIDTH,
+  SIDEBAR_MIN_WIDTH,
+  useUiStore,
+  type TaskListFilter,
+} from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
 import {
   DesktopHubSwitcher,
@@ -87,12 +78,13 @@ import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible.tsx";
 import { Empty, EmptyContent, EmptyHeader, EmptyMedia, EmptyTitle } from "../ui/empty.tsx";
-import { Input } from "../ui/input.tsx";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { getGlobalSearchShortcutHint } from "./GlobalSearchDialog.tsx";
 import { HubStateErrorState, HubStateLoadingState, TaskListErrorState } from "./LoadingStates.tsx";
 import { MangosteenPanel } from "./MangosteenPanel.tsx";
+import { TaskRow, type TaskOverlapInfo } from "./navigation/TaskRow.tsx";
+import { countSidebarInboxFromTaskKeys } from "./navigation/taskRowModel.ts";
 
 const GENERAL_PREVIEW_LIMIT = 5;
 
@@ -167,16 +159,6 @@ function sortProjectsForSidebar<T extends { pinned?: boolean }>(items: T[]): T[]
     .map((x) => x.item);
 }
 
-function formatRelative(ts: number): string {
-  const diff = Math.max(0, Date.now() - ts);
-  const mins = Math.floor(diff / 60_000);
-  if (mins < 1) return "刚刚";
-  if (mins < 60) return `${mins}m`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h`;
-  return `${Math.floor(hrs / 24)}d`;
-}
-
 interface SidebarProjectView {
   id: string | null;
   name: string;
@@ -218,368 +200,162 @@ function TaskRowsList({
   projectId: string | null;
   isGeneral?: boolean;
   nested?: boolean;
-  overlapsByTask?: Record<string, Array<{ taskId: string; taskTitle: string; files: string[] }>>;
+  overlapsByTask?: Record<string, TaskOverlapInfo[]>;
   onDirtyClosePrompt: (task: TaskSummary, projectId: string | null) => void;
   onForceDeletePrompt: (task: TaskSummary, projectId: string | null) => void;
 }) {
-  const selectedTaskId = useUiStore((s) => s.selectedTaskId);
-  const activeProjectId = useUiStore((s) => s.activeProjectId);
-  const unreadTasks = useUiStore((s) => s.taskUnread.unread);
-  const selectTask = useUiStore((s) => s.selectTask);
-  const markTaskRead = useUiStore((s) => s.markTaskRead);
-  const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
-  const showToast = useUiStore((s) => s.showToast);
-
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameText, setRenameText] = useState("");
-  const cancelRenameRef = useRef(false);
-
-  const commitRename = async (taskId: string) => {
-    if (cancelRenameRef.current) {
-      cancelRenameRef.current = false;
-      return;
-    }
-    const clean = renameText.trim();
-    setRenamingId(null);
-    if (!clean) return;
-    try {
-      await api.updateTask(taskId, { title: clean }, projectId);
-      invalidateProjectTasks(projectId, taskId);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "重命名失败", "error");
-    }
-  };
-
-  const handleTogglePin = async (task: TaskSummary) => {
-    const nextPinned = !task.pinned;
-    try {
-      await api.updateTask(task.id, { pinned: nextPinned }, projectId);
-      invalidateProjectTasks(projectId, task.id);
-      showToast(
-        nextPinned ? (isGeneral ? "已置顶会话" : "已置顶任务") : (isGeneral ? "已取消置顶会话" : "已取消置顶"),
-        "success",
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "置顶操作失败", "error");
-    }
-  };
-
-  const handleClose = async (task: TaskSummary) => {
-    try {
-      const res = await api.closeTask(task.id, {}, projectId);
-      markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
-      invalidateProjectTasks(projectId, task.id);
-      const liveUi = useUiStore.getState();
-      if (liveUi.selectedTaskId === task.id && (liveUi.activeProjectId ?? null) === (projectId ?? null)) {
-        selectTask(null, projectId);
-      }
-      showToast(
-        isGeneral ? "已关闭会话" : res.worktreeCleaned ? "已关闭并自动清理空 Worktree" : "已关闭任务",
-        "success",
-      );
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.details?.needsWorktreeDecision) {
-        onDirtyClosePrompt(task, projectId);
-        return;
-      }
-      showToast(err instanceof Error ? err.message : "关闭失败", "error");
-    }
-  };
-
-  const handleReopen = async (task: TaskSummary) => {
-    try {
-      await api.reopenTask(task.id, projectId);
-      invalidateProjectTasks(projectId, task.id);
-      selectTask(task.id, projectId);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "重新打开失败", "error");
-    }
-  };
-
-  const handleDelete = async (task: TaskSummary) => {
-    try {
-      await api.deleteTask(task.id, false, projectId);
-      markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
-      invalidateProjectTasks(projectId, task.id);
-      const liveUi = useUiStore.getState();
-      if (liveUi.selectedTaskId === task.id && (liveUi.activeProjectId ?? null) === (projectId ?? null)) {
-        selectTask(null, projectId, { history: "replace" });
-      }
-      showToast(isGeneral ? "已删除会话" : "已删除任务", "success");
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        onForceDeletePrompt(task, projectId);
-        return;
-      }
-      showToast(err instanceof Error ? err.message : "删除失败", "error");
-    }
-  };
-
   return (
     <div
       className={cn(
         "flex flex-col gap-0.5",
-        isGeneral
-          ? "px-2"
-          : nested
-            ? "ml-[26px] mr-2 border-l border-border/70 pl-2"
-            : "ml-[18px] mr-2 border-l border-border/70 pl-2",
+        isGeneral ? "px-2" : nested ? "ml-3 mr-2 border-l border-border/60 pl-1.5" : "px-2",
       )}
     >
-      {items.map((task) => {
-        const isSelected = selectedTaskId === task.id && (activeProjectId ?? null) === (projectId ?? null);
-        const pr = !isGeneral ? (task.pr ?? null) : null;
-        const prStateText = pr
-          ? pr.state === "merged"
-            ? "已合并"
-            : pr.state === "closed"
-              ? "已关闭"
-              : pr.ciStatus === "failure"
-                ? "CI 失败"
-                : "开放中"
-          : "";
-        const prTitlePart = pr ? ` · PR #${pr.number}（${prStateText}）` : "";
-        const overlaps = isGeneral ? undefined : overlapsByTask[task.id];
-        const overlapCount = overlaps?.length ?? 0;
-        const overlapTooltip = overlapCount
-          ? `与 ${overlapCount} 个并行任务共享修改文件：\n${overlaps!
-              .map(
-                (o) =>
-                  `• ${o.taskTitle}（${o.files.slice(0, 3).join(", ")}${o.files.length > 3 ? ` 等 ${o.files.length} 个文件` : ""}）`,
-              )
-              .join("\n")}`
-          : undefined;
-
-        if (renamingId === task.id) {
-          return (
-            <div key={task.id} className="flex items-center gap-1 py-1">
-              <Input
-                size="sm"
-                autoFocus
-                aria-label="编辑任务标题"
-                value={renameText}
-                onChange={(e) => setRenameText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void commitRename(task.id);
-                  if (e.key === "Escape") {
-                    cancelRenameRef.current = true;
-                    setRenamingId(null);
-                  }
-                }}
-                onBlur={() => void commitRename(task.id)}
-                className="flex-1 text-xs"
-              />
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label="保存标题"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void commitRename(task.id)}
-              >
-                <Check aria-hidden="true" className="size-3.5" />
-              </Button>
-              <Button
-                size="icon-xs"
-                variant="ghost"
-                aria-label="取消重命名"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  cancelRenameRef.current = true;
-                }}
-                onClick={() => setRenamingId(null)}
-              >
-                <X aria-hidden="true" className="size-3.5" />
-              </Button>
-            </div>
-          );
-        }
-
-        const sidebarBranchLabel = !isGeneral
-          ? task.branchMode === "attach" && task.branch
-            ? task.branch
-            : task.baseBranch && task.baseBranch !== "main" && task.baseBranch !== "master"
-              ? task.baseBranch
-              : null
-          : null;
-        const branchTitlePart = !isGeneral
-          ? task.branchMode === "attach" && task.branch
-            ? ` · 续写 ${task.branch}`
-            : task.branch
-              ? ` · ${task.branch}${task.baseBranch ? ` → ${task.baseBranch}` : ""}`
-              : ""
-          : "";
-
-        const indicator = resolveTaskIndicator(task, {
-          isUnread: Boolean(unreadTasks[makeTaskUnreadKey(projectId, task.id)]),
-        });
-
-        return (
-          <div
-            key={task.id}
-            data-testid={`sidebar-task-${task.id}`}
-            title={`${task.title}${task.pinned ? " · 已置顶" : ""}${prTitlePart}${branchTitlePart} · ${formatRelative(task.updatedAt)}`}
-            className={cn(
-              "group relative flex items-center gap-1 rounded-md pr-1.5 text-[13px] transition-colors",
-              isSelected
-                ? "bg-accent font-medium text-foreground before:absolute before:inset-y-1 before:start-0 before:w-0.5 before:rounded-full before:bg-brand"
-                : indicator.tone === "unread"
-                  ? "text-foreground hover:bg-accent/70"
-                  : "text-foreground/80 hover:bg-accent/70 hover:text-foreground",
-            )}
-          >
-            <button
-              type="button"
-              data-testid={`task-select-btn-${task.id}`}
-              aria-current={isSelected ? "page" : undefined}
-              onClick={() => {
-                if (projectId && projectId !== activeProjectId) {
-                  void api.activateHubProject(projectId).catch(() => {});
-                }
-                markTaskRead(projectId, task.id, task.messageCount, task.updatedAt);
-                selectTask(task.id, projectId);
-                if (typeof window !== "undefined" && window.innerWidth < 640) {
-                  setSidebarOpen(false);
-                }
-              }}
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md py-1.5 pl-2 pr-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <span
-                data-testid={`task-status-indicator-${task.id}`}
-                data-status-tone={indicator.tone}
-                className="flex size-3 shrink-0 items-center justify-center"
-                title={indicator.label}
-              >
-                {indicator.tone === "running" ? (
-                  <Loader2
-                    aria-hidden="true"
-                    className="size-3 animate-spin text-muted-foreground motion-reduce:animate-none"
-                  />
-                ) : (
-                  <span className={cn("size-1.5 rounded-full", taskIndicatorDotClass(indicator.tone))} />
-                )}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{task.title}</span>
-              {sidebarBranchLabel && (
-                <span
-                  data-testid={`sidebar-task-branch-${task.id}`}
-                  title={branchTitlePart.replace(/^ · /, "")}
-                  className="max-w-[82px] shrink-0 truncate rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
-                >
-                  {sidebarBranchLabel}
-                </span>
-              )}
-              {task.pinned && (
-                <span
-                  className="shrink-0 text-brand/75"
-                  title="已置顶"
-                  data-testid={`task-pinned-icon-${task.id}`}
-                >
-                  <Pin aria-hidden="true" className="size-3 rotate-45" />
-                </span>
-              )}
-              {overlapCount > 0 && (
-                <span
-                  className="shrink-0 text-warning"
-                  title={overlapTooltip}
-                  data-testid={`sidebar-overlap-${task.id}`}
-                >
-                  <GitCompareArrows aria-hidden="true" className="size-3.5" />
-                </span>
-              )}
-            </button>
-            <div className="grid shrink-0 items-center">
-              {pr && (
-                <span
-                  data-testid={`sidebar-task-pr-${task.id}`}
-                  data-pr-state={pr.state}
-                  data-pr-ci={pr.ciStatus ?? ""}
-                  title={`PR #${pr.number} · ${prStateText}`}
-                  className={cn(
-                    "pointer-events-none col-start-1 row-start-1 flex size-5 items-center justify-center group-hover:invisible group-focus-within:invisible group-has-[[data-popup-open]]:invisible",
-                    pr.state === "merged"
-                      ? "text-brand/80"
-                      : pr.state === "closed"
-                        ? "text-muted-foreground/60"
-                        : pr.ciStatus === "failure"
-                          ? "text-destructive"
-                          : "text-success-foreground/80",
-                  )}
-                >
-                  {pr.state === "merged" ? (
-                    <GitMerge aria-hidden="true" className="size-3.5" />
-                  ) : (
-                    <GitPullRequest aria-hidden="true" className="size-3.5" />
-                  )}
-                </span>
-              )}
-              <div
-                className="col-start-1 row-start-1 flex justify-self-end"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <Menu>
-                  <MenuTrigger
-                    render={
-                      <Button
-                        size="icon-xs"
-                        variant="ghost"
-                        aria-label="任务操作"
-                        data-testid={`task-menu-btn-${task.id}`}
-                        className="size-5 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 data-popup-open:opacity-100"
-                      >
-                        <MoreHorizontal aria-hidden="true" className="size-3.5" />
-                      </Button>
-                    }
-                  />
-                  <MenuPopup align="end" sideOffset={4} className="min-w-36">
-                    <MenuItem
-                      data-testid={`task-pin-item-${task.id}`}
-                      onClick={() => void handleTogglePin(task)}
-                    >
-                      {task.pinned ? (
-                        <>
-                          <PinOff aria-hidden="true" className="size-3.5" />
-                          <span>取消置顶</span>
-                        </>
-                      ) : (
-                        <>
-                          <Pin aria-hidden="true" className="size-3.5" />
-                          <span>{isGeneral ? "置顶会话" : "置顶任务"}</span>
-                        </>
-                      )}
-                    </MenuItem>
-                    <MenuItem
-                      onClick={() => {
-                        setRenamingId(task.id);
-                        setRenameText(task.title);
-                      }}
-                    >
-                      <Pencil aria-hidden="true" className="size-3.5" />
-                      <span>重命名</span>
-                    </MenuItem>
-                    {task.status === "open" ? (
-                      <MenuItem onClick={() => void handleClose(task)}>
-                        <Archive aria-hidden="true" className="size-3.5" />
-                        <span>{isGeneral ? "关闭会话" : "关闭任务"}</span>
-                      </MenuItem>
-                    ) : (
-                      <MenuItem onClick={() => void handleReopen(task)}>
-                        <RotateCcw aria-hidden="true" className="size-3.5" />
-                        <span>重新打开</span>
-                      </MenuItem>
-                    )}
-                    <MenuSeparator />
-                    <MenuItem variant="destructive" onClick={() => void handleDelete(task)}>
-                      <Trash2 aria-hidden="true" className="size-3.5" />
-                      <span>删除</span>
-                    </MenuItem>
-                  </MenuPopup>
-                </Menu>
-              </div>
-            </div>
-          </div>
-        );
-      })}
+      {items.map((task) => (
+        <TaskRow
+          key={task.id}
+          task={task}
+          projectId={projectId}
+          isGeneral={isGeneral}
+          overlaps={overlapsByTask[task.id]}
+          onDirtyClosePrompt={onDirtyClosePrompt}
+          onForceDeletePrompt={onForceDeletePrompt}
+        />
+      ))}
     </div>
+  );
+}
+
+function SidebarResizer() {
+  const sidebarWidth = useUiStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useUiStore((s) => s.setSidebarWidth);
+  const resetSidebarWidth = useUiStore((s) => s.resetSidebarWidth);
+  const dragRef = useRef<{ id: number; startX: number; startWidth: number } | null>(null);
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || dragRef.current) return;
+    const handle = event.currentTarget;
+    dragRef.current = {
+      id: event.pointerId,
+      startX: event.clientX,
+      startWidth: sidebarWidth,
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.dataset.dragging = "true";
+    handle.focus({ preventScroll: true });
+    event.preventDefault();
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = dragRef.current;
+    if (!start || start.id !== event.pointerId) return;
+    setSidebarWidth(start.startWidth + (event.clientX - start.startX));
+  };
+
+  const handlePointerStop = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (dragRef.current?.id !== event.pointerId) return;
+    dragRef.current = null;
+    delete event.currentTarget.dataset.dragging;
+  };
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    switch (event.key) {
+      case "ArrowRight":
+        setSidebarWidth(sidebarWidth + 16);
+        break;
+      case "ArrowLeft":
+        setSidebarWidth(sidebarWidth - 16);
+        break;
+      case "Home":
+        setSidebarWidth(SIDEBAR_MIN_WIDTH);
+        break;
+      case "End":
+        setSidebarWidth(SIDEBAR_MAX_WIDTH);
+        break;
+      case "0":
+      case "Enter":
+        resetSidebarWidth();
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+  };
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="调整导航栏宽度（双击重置）"
+      aria-controls="mgs-sidebar"
+      aria-valuemin={SIDEBAR_MIN_WIDTH}
+      aria-valuemax={SIDEBAR_MAX_WIDTH}
+      aria-valuenow={sidebarWidth}
+      tabIndex={0}
+      title="拖拽调整宽度，双击重置"
+      data-testid="sidebar-resizer"
+      className="left-panel-resizer"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerStop}
+      onPointerCancel={handlePointerStop}
+      onDoubleClick={() => resetSidebarWidth()}
+      onKeyDown={handleKeyDown}
+    />
+  );
+}
+
+function SidebarInboxButton({ hub }: { hub: HubStateResponse | undefined }) {
+  const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
+  const setDesktopInboxOpen = useUiStore((s) => s.setDesktopInboxOpen);
+  const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
+  const activeRunStatusByTaskKey = useStreamStore((s) => s.activeRunStatusByTaskKey);
+  const pendingElicitationCountByTaskKey = useStreamStore((s) => s.pendingElicitationCountByTaskKey);
+
+  const inboxSummary = useMemo(
+    () => countSidebarInboxFromTaskKeys(hub, activeRunStatusByTaskKey, pendingElicitationCountByTaskKey),
+    [hub, activeRunStatusByTaskKey, pendingElicitationCountByTaskKey],
+  );
+
+  if (!hub?.hubMode) return null;
+
+  return (
+    <button
+      type="button"
+      data-testid="sidebar-inbox-btn"
+      aria-pressed={desktopInboxOpen}
+      title="收件箱：查看所有项目的待处理与运行中任务 (⌘⇧I)"
+      onClick={() => {
+        setDesktopInboxOpen(!desktopInboxOpen);
+        if (typeof window !== "undefined" && window.innerWidth < 640) {
+          setSidebarOpen(false, { restoreFocus: false });
+        }
+      }}
+      className={cn(
+        "flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+        desktopInboxOpen
+          ? "bg-brand-soft text-brand"
+          : "text-foreground/80 hover:bg-accent hover:text-foreground",
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <Inbox aria-hidden="true" className="size-3.5 shrink-0" />
+        <span className="truncate">收件箱</span>
+      </span>
+      {inboxSummary.totalCount > 0 && (
+        <span
+          data-testid="sidebar-inbox-count"
+          className={cn(
+            "inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums",
+            inboxSummary.attentionCount > 0
+              ? "bg-brand-soft text-brand"
+              : "bg-[var(--success-soft)] text-success-foreground",
+          )}
+        >
+          {inboxSummary.totalCount}
+        </span>
+      )}
+    </button>
   );
 }
 
@@ -654,13 +430,13 @@ function SidebarGeneralSection({
       data-closed-visible={filter === "closed" ? "true" : undefined}
       className="mb-2 border-b border-border pb-2"
     >
-      <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
+      <div className="group flex items-center justify-between gap-1 px-4 py-1">
         <CollapsibleTrigger
           render={
             <button
               type="button"
               className={cn(
-                "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md px-0.5 py-0.5 text-left text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
+                "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-md py-0.5 text-left text-xs font-semibold transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none",
                 activeProjectId === GENERAL_WORKSPACE_ID
                   ? "text-foreground"
                   : "text-muted-foreground hover:text-foreground",
@@ -727,32 +503,13 @@ function SidebarGeneralSection({
           )}
           {items.length === 0 ? null : (
             <div>
-              {hasOverflow && expandedMore ? (
-                <ScrollArea
-                  className="h-auto"
-                  viewportProps={{
-                    className: "max-h-60",
-                    "data-testid": "general-scroll-viewport",
-                  }}
-                  overscrollContain
-                >
-                  <TaskRowsList
-                    items={visibleItems}
-                    projectId={GENERAL_WORKSPACE_ID}
-                    isGeneral
-                    onDirtyClosePrompt={onDirtyClosePrompt}
-                    onForceDeletePrompt={onForceDeletePrompt}
-                  />
-                </ScrollArea>
-              ) : (
-                <TaskRowsList
-                  items={visibleItems}
-                  projectId={GENERAL_WORKSPACE_ID}
-                  isGeneral
-                  onDirtyClosePrompt={onDirtyClosePrompt}
-                  onForceDeletePrompt={onForceDeletePrompt}
-                />
-              )}
+              <TaskRowsList
+                items={visibleItems}
+                projectId={GENERAL_WORKSPACE_ID}
+                isGeneral
+                onDirtyClosePrompt={onDirtyClosePrompt}
+                onForceDeletePrompt={onForceDeletePrompt}
+              />
 
               {hasOverflow && (
                 <div className="mt-0.5 px-2">
@@ -949,8 +706,8 @@ function SidebarProjectItem({
     >
       <div
         className={cn(
-          "group flex items-center justify-between gap-1 rounded-md py-0.5 transition-colors hover:bg-accent/40",
-          nested ? "ml-3 mr-1.5 pl-1.5 pr-1" : "mx-1.5 pl-1.5 pr-1",
+          "group flex items-center justify-between gap-1 rounded-lg py-0.5 transition-colors hover:bg-accent/60",
+          nested ? "ml-3 mr-2 pl-2 pr-1" : "mx-2 pl-2 pr-1",
         )}
       >
         {isTrulyEmptyOpenProject ? (
@@ -989,7 +746,7 @@ function SidebarProjectItem({
                     aria-label="项目操作"
                     disabled={!proj.nodeOnline}
                     data-testid={`project-menu-btn-${key}`}
-                    className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-popup-open:opacity-100"
+                    className="touch-visible size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 data-popup-open:opacity-100"
                   >
                     <MoreHorizontal aria-hidden="true" className="size-3.5" />
                   </Button>
@@ -1036,7 +793,7 @@ function SidebarProjectItem({
               title="项目设置"
               aria-label="项目设置"
               data-testid={`project-settings-btn-${key}`}
-              className="size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+              className="touch-visible size-6 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
               onClick={() => setSettingsOpen(true, proj.id)}
             >
               <Settings aria-hidden="true" className="size-3.5" />
@@ -1049,7 +806,7 @@ function SidebarProjectItem({
             data-testid={`new-task-btn-${key}`}
             aria-label={`在 ${proj.name} 新建任务`}
             title={proj.nodeOnline ? "新建任务" : "设备离线"}
-            className="size-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
+            className="touch-visible size-6 text-muted-foreground opacity-0 transition-opacity hover:text-foreground group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100"
             onClick={() => void handleOpenNewTask()}
           >
             <Plus aria-hidden="true" className="size-3.5" />
@@ -1149,7 +906,7 @@ function SidebarNodeGroup({
       data-closed-visible={filter === "closed" ? "true" : undefined}
       className="mb-2"
     >
-      <div className="group flex items-center justify-between gap-1 px-2.5 py-1">
+      <div className="group flex items-center justify-between gap-1 px-4 py-1">
         <CollapsibleTrigger
           render={
             <button
@@ -1264,9 +1021,6 @@ export function Sidebar() {
   const setTheme = useUiStore((s) => s.setTheme);
   const setShellPreference = useUiStore((s) => s.setShellPreference);
   const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
-  const setDesktopInboxOpen = useUiStore((s) => s.setDesktopInboxOpen);
-  const activeRuns = useStreamStore((s) => s.activeRuns);
-  const pendingElicitations = useStreamStore((s) => s.pendingElicitations);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setDesktopNotifications = useUiStore((s) => s.setDesktopNotifications);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
@@ -1351,11 +1105,6 @@ export function Sidebar() {
   const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, quickShortcutHint);
   const quickNewTaskDisabled = quickTarget.disabled || hubStatus !== "ready";
   const isNewTaskCanvasActive = !desktopInboxOpen && selectedTaskId === null && !quickNewTaskDisabled;
-  const inboxSummary = useMemo(
-    () => collectInboxTasks(hub, activeRuns, pendingElicitations),
-    [hub, activeRuns, pendingElicitations],
-  );
-  const inboxTotalCount = inboxSummary.attentionCount + inboxSummary.runningCount;
   const isQuickTargetGeneral = quickTarget.projectId === GENERAL_WORKSPACE_ID;
   const generalWorkspace = hub?.hubMode ? (hub.generalWorkspace ?? null) : null;
 
@@ -1504,13 +1253,14 @@ export function Sidebar() {
         drawerKind="mobile-sidebar"
         panelRef={panelRef}
       >
+        <SidebarResizer />
         {/* Top Bar aligned with CenterStage & RightPanel */}
         <div
           data-tauri-drag-region={isDesktop ? "" : undefined}
           onDoubleClick={handleDesktopHeaderDoubleClick}
           className={cn(
-            "flex h-12 shrink-0 select-none items-center justify-between gap-1 pr-3",
-            showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
+            "flex h-12 shrink-0 select-none items-center justify-between gap-1 pr-2.5",
+            showMacTrafficLightInset ? "pl-[78px]" : "pl-4",
           )}
         >
           {isDesktop ? (
@@ -1522,7 +1272,7 @@ export function Sidebar() {
               type="button"
               size="sm"
               variant="ghost"
-              className="gap-2 px-1 font-semibold tracking-tight text-foreground"
+              className="-ml-1.5 gap-2 px-1.5 font-semibold tracking-tight text-foreground"
               onClick={() => {
                 selectTask(null, activeProjectId);
                 if (typeof window !== "undefined" && window.innerWidth < 640) setSidebarOpen(false);
@@ -1548,8 +1298,8 @@ export function Sidebar() {
           </Button>
         </div>
 
-        {/* Primary Navigation: New Task & Global Inbox (+ Closed Archive Banner) */}
-        <div className="flex flex-col gap-1.5 px-3 pb-3 pt-1">
+        {/* Primary Navigation — One Content Edge (8px outer inset + 8px inner padding = 16px gutter) */}
+        <div className="flex flex-col gap-1 px-2 pb-2.5 pt-0.5">
           <Button
             size="sm"
             variant={isNewTaskCanvasActive ? "secondary" : "outline"}
@@ -1565,7 +1315,7 @@ export function Sidebar() {
             data-testid="sidebar-new-task-btn"
             onClick={handleQuickNewTask}
             className={cn(
-              "h-8 w-full justify-start gap-2 rounded-lg border-border/80 bg-background/85 px-2.5 text-sm font-medium shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:bg-background",
+              "h-8 w-full justify-start gap-2 rounded-lg border-border/80 bg-[var(--surface-paper)]/85 px-2 text-sm font-medium shadow-[0_1px_2px_rgba(0,0,0,0.03)] hover:bg-[var(--surface-paper)]",
               isNewTaskCanvasActive && "border-brand/30 bg-brand-soft text-brand hover:bg-brand-soft",
             )}
           >
@@ -1573,49 +1323,12 @@ export function Sidebar() {
             <span>{isQuickTargetGeneral ? "新建会话" : "新建任务"}</span>
           </Button>
 
-          {hub?.hubMode && (
-            <button
-              type="button"
-              data-testid="sidebar-inbox-btn"
-              aria-pressed={desktopInboxOpen}
-              title="收件箱：查看所有项目的待处理与运行中任务 (⌘⇧I)"
-              onClick={() => {
-                setDesktopInboxOpen(!desktopInboxOpen);
-                if (typeof window !== "undefined" && window.innerWidth < 640) {
-                  setSidebarOpen(false, { restoreFocus: false });
-                }
-              }}
-              className={cn(
-                "flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 text-sm font-medium transition-colors focus-visible:outline-2 focus-visible:outline-ring",
-                desktopInboxOpen
-                  ? "bg-brand-soft text-brand"
-                  : "text-foreground/80 hover:bg-background/70 hover:text-foreground",
-              )}
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                <Inbox aria-hidden="true" className="size-3.5 shrink-0" />
-                <span className="truncate">收件箱</span>
-              </span>
-              {inboxTotalCount > 0 && (
-                <span
-                  data-testid="sidebar-inbox-count"
-                  className={cn(
-                    "inline-flex h-5 min-w-5 items-center justify-center rounded-full px-1.5 text-[11px] font-medium tabular-nums",
-                    inboxSummary.attentionCount > 0
-                      ? "bg-brand-soft text-brand"
-                      : "bg-[var(--success-soft)] text-success-foreground",
-                  )}
-                >
-                  {inboxTotalCount}
-                </span>
-              )}
-            </button>
-          )}
+          <SidebarInboxButton hub={hub} />
 
           {taskFilter === "closed" && (
             <div
               data-testid="sidebar-closed-banner"
-              className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-surface px-2.5 py-1.5 text-xs"
+              className="flex items-center justify-between gap-2 rounded-lg border border-border/80 bg-surface px-2 py-1.5 text-xs"
             >
               <span className="flex min-w-0 items-center gap-1.5 font-medium text-foreground">
                 <Archive aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
@@ -1655,7 +1368,7 @@ export function Sidebar() {
                 )}
 
                 {hub?.hubMode && !multiNode && taskFilter === "open" && (
-                  <div className="flex items-center justify-between gap-2 px-3 py-1">
+                  <div className="flex items-center justify-between gap-2 px-4 py-1">
                     <span className="text-[11px] font-medium text-muted-foreground">项目</span>
                     <Button
                       type="button"
