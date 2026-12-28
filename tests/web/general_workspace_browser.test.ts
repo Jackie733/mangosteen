@@ -163,15 +163,18 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       expect(await page.$('[data-testid="header-diff-pill"]')).toBeNull();
       expect(await page.$('[data-testid="header-checks-pill"]')).toBeNull();
 
-      // 4. Header shows 文件 pill for generated scratch artifact; RightPanel shows 文件 / 上下文 / 运行 (no 变更/检查/终端).
+      // 4. Header shows 文件 pill for generated scratch artifact; RightPanel shows 文件 / 审计（上下文 / 运行记录） (no 变更/检查/终端).
       await page.waitForSelector('[data-testid="header-files-pill"]', { timeout: 10_000 });
       await page.click('[data-testid="header-files-pill"]');
       await page.waitForSelector('[data-testid="right-tab-files"]');
-      await page.waitForSelector('[data-testid="right-tab-context"]');
-      await page.waitForSelector('[data-testid="right-tab-runs"]');
+      await page.waitForSelector('[data-testid="right-tab-audit"]');
       expect(await page.$('[data-testid="right-tab-diff"]')).toBeNull();
       expect(await page.$('[data-testid="right-tab-checks"]')).toBeNull();
       expect(await page.$('[data-testid="right-tab-terminal"]')).toBeNull();
+      await page.click('[data-testid="right-tab-audit"]');
+      await page.waitForSelector('[data-testid="right-tab-context"]');
+      await page.waitForSelector('[data-testid="right-tab-runs"]');
+      await page.click('[data-testid="right-tab-files"]');
       await page.waitForFunction(
         () => (document.querySelector('[data-testid="scratch-file-preview"]')?.textContent ?? "").includes("临时文件预览正常"),
         { timeout: 10_000 },

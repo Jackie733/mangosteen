@@ -1356,6 +1356,7 @@ export function MangosteenWorkspace({
               onCloseRepoFile={handleCloseRepoFile}
               scratchTarget={scratchTarget}
               onConsumeScratchTarget={handleConsumeScratchTarget}
+              shellTier={shellTier}
             />
           </>
         )}

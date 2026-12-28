@@ -31,6 +31,7 @@ import { formatCheckFixPrompt } from "../../../core/check_fix_prompt.ts";
 import { resolveRememberedModelTarget } from "../../lib/models.ts";
 import { resolveNodeHarnesses, resolveNodeModelVisibility } from "../../lib/nodeScope.ts";
 import { formatDiffCommentsPrompt } from "../../lib/diffComments.ts";
+import type { ShellTier } from "../../hooks/useActiveShell.ts";
 import { hasOpenFloatingPopup, hasOpenModalDialog, trapTabKey } from "../../lib/focusTrap.ts";
 import {
   formatDiffTabTitle,
@@ -286,6 +287,7 @@ export function RightPanel({
   onCloseRepoFile,
   scratchTarget,
   onConsumeScratchTarget,
+  shellTier = "expanded",
 }: {
   delivery: WorkspaceDeliveryController;
   diffQuery: WorkspaceDiffQueryState;
@@ -295,6 +297,7 @@ export function RightPanel({
   onCloseRepoFile?: () => void;
   scratchTarget?: ScratchFileTarget | null;
   onConsumeScratchTarget?: (id: number) => void;
+  shellTier?: ShellTier;
 }) {
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const rightTab = useUiStore((s) => s.rightTab);
@@ -1338,7 +1341,11 @@ export function RightPanel({
             aria-label="收起面板"
             title="收起面板"
             data-testid="close-right-panel-btn"
-            className="shrink-0 text-muted-foreground hover:text-foreground min-[960px]:hidden"
+            className={
+              shellTier === "medium"
+                ? "shrink-0 text-muted-foreground hover:text-foreground"
+                : "shrink-0 text-muted-foreground hover:text-foreground min-[960px]:hidden"
+            }
             onClick={() => {
               setRightPanelOpen(false);
               document.getElementById("mgs-right-panel-toggle")?.focus();

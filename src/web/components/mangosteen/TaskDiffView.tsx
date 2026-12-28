@@ -1062,6 +1062,7 @@ export function TaskDiffView({
           <SegmentedControl size="sm" role="group" aria-label="Diff 布局模式" className="p-0.5">
             <SegmentedControlItem
               data-testid="task-diff-mode-unified"
+              aria-label="统一视图"
               aria-pressed={effectiveViewMode === "unified"}
               data-checked={effectiveViewMode === "unified" ? "" : undefined}
               title="统一视图 (Unified)"
@@ -1073,6 +1074,7 @@ export function TaskDiffView({
             </SegmentedControlItem>
             <SegmentedControlItem
               data-testid="task-diff-mode-split"
+              aria-label="分栏视图"
               aria-pressed={effectiveViewMode === "split"}
               data-checked={effectiveViewMode === "split" ? "" : undefined}
               title={canSplit ? "分栏视图 (Split)" : "分栏视图（面板宽度 ≥ 680px 时自动启用）"}

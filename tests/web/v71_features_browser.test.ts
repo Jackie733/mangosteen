@@ -172,16 +172,18 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
       page.on("request", onRequest);
 
       await page.click('[data-testid="toggle-right-panel-btn"]');
-      await page.waitForSelector('[data-testid="right-tab-context"]');
+      await page.waitForSelector('[data-testid="right-tab-audit"]');
       expect(await page.$eval('[data-testid="right-tab-diff"]', (el) => el.textContent?.trim())).toContain("变更");
       expect(await page.$eval('[data-testid="right-tab-checks"]', (el) => el.textContent?.trim())).toBe("检查");
-      expect(await page.$eval('[data-testid="right-tab-context"]', (el) => el.textContent?.trim())).toBe("上下文");
       expect(await page.$eval('[data-testid="right-tab-terminal"]', (el) => el.textContent?.trim())).toBe("终端");
-      expect(await page.$eval('[data-testid="right-tab-runs"]', (el) => el.textContent?.trim())).toBe("运行");
+      expect(await page.$eval('[data-testid="right-tab-audit"]', (el) => el.textContent?.trim())).toBe("审计");
       // Opening right panel defaults to Diff tab -> zero /context/preview requests.
       expect(contextPreviewRequests).toBe(0);
 
-      await page.click('[data-testid="right-tab-context"]');
+      await page.click('[data-testid="right-tab-audit"]');
+      await page.waitForSelector('[data-testid="right-tab-context"]');
+      expect(await page.$eval('[data-testid="right-tab-context"]', (el) => el.textContent?.trim())).toBe("上下文");
+      expect(await page.$eval('[data-testid="right-tab-runs"]', (el) => el.textContent?.trim())).toContain("运行记录");
       await page.waitForSelector('[data-testid="context-inspector-tab"]');
       await page.waitForSelector('[data-testid="context-handoff-mode-badge"]');
       const requestsAfterFirstOpen = contextPreviewRequests;
@@ -189,7 +191,7 @@ describe("Mangosteen v7.1 Browser E2E — Recovery Banner, Cooldown Badges & Con
 
       // Switching away and back on the same revision serves from TanStack Query cache without refetching.
       await page.click('[data-testid="right-tab-diff"]');
-      await page.click('[data-testid="right-tab-context"]');
+      await page.click('[data-testid="right-tab-audit"]');
       await page.waitForSelector('[data-testid="context-handoff-mode-badge"]');
       expect(contextPreviewRequests).toBe(requestsAfterFirstOpen);
       page.off("request", onRequest);

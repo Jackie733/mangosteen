@@ -383,9 +383,11 @@ describe("Issue #16 Browser E2E — Hub, ContextTab History, and ChecksTab Log S
           },
           { timeout: 5_000 },
         );
-        await page.waitForSelector('[data-testid="right-tab-context"]');
+        await page.waitForSelector('[data-testid="right-tab-audit"]');
 
         // ==================== GAP 2: ContextTab History ====================
+        await page.click('[data-testid="right-tab-audit"]');
+        await page.waitForSelector('[data-testid="right-tab-context"]');
         await page.click('[data-testid="right-tab-context"]');
         await page.waitForSelector('[data-testid="context-mode-history"]');
         await page.click('[data-testid="context-mode-history"]');

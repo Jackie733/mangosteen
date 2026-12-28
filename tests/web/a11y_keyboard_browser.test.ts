@@ -340,6 +340,10 @@ describe("Issue #21 Browser E2E — Global Keyboard Loop, Mobile Drawer Focus & 
         await page.waitForSelector('[data-testid="checks-tab-run-btn"]', { timeout: 5_000 });
         expect(await auditVisibleA11y(page, "#mgs-right-panel")).toEqual([]);
 
+        await page.focus('[data-testid="right-tab-audit"]');
+        await page.keyboard.press("Enter");
+        await page.waitForSelector('[data-testid="right-tab-audit"][aria-selected="true"]', { timeout: 5_000 });
+        await page.waitForSelector('[data-testid="right-tab-runs"]', { timeout: 5_000 });
         await page.focus('[data-testid="right-tab-runs"]');
         await page.keyboard.press("Enter");
         await page.waitForSelector('[data-testid="right-tab-runs"][aria-selected="true"]', { timeout: 5_000 });
