@@ -12,8 +12,10 @@ import {
   MessageSquare,
   Paperclip,
   RotateCcw,
+  Search,
   Sparkles,
   Square,
+  X,
 } from "lucide-react";
 import { findPendingAsyncQuestionMessage } from "../../../core/elicitation.ts";
 import {
@@ -41,11 +43,14 @@ import { api, type LiveRunInfo } from "../../api.ts";
 import {
   collectModelOptions,
   cycleReasoningEffort,
+  filterRunnerModelOptions,
   getModelEffortCapability,
   pickDefaultOracleTarget,
   resolveNextEffortForModelSwitch,
   resolveRememberedModelTarget,
 } from "../../lib/models.ts";
+import { resolveModelVendor } from "../../lib/modelVendor.ts";
+import { cn } from "../../lib/utils.ts";
 import {
   isProjectNodeOffline,
   parseScopedProjectId,
@@ -99,8 +104,15 @@ import {
   ComposerActions,
   ComposerInput,
 } from "../ui/composer.tsx";
+import {
+  Dialog,
+  DialogHeader,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog.tsx";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 import { ModelPickerMenu } from "../ui/ModelPickerMenu.tsx";
+import { ModelVendorIcon } from "../ui/ModelVendorIcon.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
 import { Spinner } from "../ui/spinner.tsx";
@@ -225,6 +237,7 @@ export function Composer({
   taskBusy = false,
   queuedTurns,
   pendingElicitations,
+  mobile = false,
 }: {
   projectId: string | null;
   taskId: string | null;
@@ -237,6 +250,7 @@ export function Composer({
   taskBusy?: boolean;
   queuedTurns: QueuedTurn[];
   pendingElicitations: PendingElicitationItem[];
+  mobile?: boolean;
 }) {
   const projectKey = projectId ?? "__local__";
   const draftKey = taskId ?? `__new__:${projectKey}`;
@@ -331,6 +345,9 @@ export function Composer({
   const [menuIdx, setMenuIdx] = useState(0);
   const [modelPopoverOpen, setModelPopoverOpen] = useState(false);
   const [oraclePopoverOpen, setOraclePopoverOpen] = useState(false);
+  const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [projectQuery, setProjectQuery] = useState("");
+  const [oracleQuery, setOracleQuery] = useState("");
   const [dismissedAsyncMsgIds, setDismissedAsyncMsgIds] = useState<ReadonlySet<string>>(new Set());
   const slashMenuViewportRef = useRef<HTMLDivElement | null>(null);
   const mentionMenuViewportRef = useRef<HTMLDivElement | null>(null);
@@ -994,9 +1011,109 @@ export function Composer({
         .filter(Boolean)
         .join("\n");
 
+  const mobileProjectGroups = useMemo(() => {
+    if (!mobile) return [];
+    const q = projectQuery.trim().toLowerCase();
+    const filtered = q
+      ? hubProjects.filter((p) =>
+          `${p.name} ${p.root} ${p.nodeName ?? ""}`.toLowerCase().includes(q),
+        )
+      : hubProjects;
+    const nodeIds = new Set(filtered.map((p) => p.nodeId ?? "local"));
+    if (nodeIds.size <= 1) {
+      return filtered.length > 0 ? [{ key: "default", label: "代码项目", items: filtered }] : [];
+    }
+    const groups = new Map<string, { key: string; label: string; items: typeof filtered }>();
+    for (const proj of filtered) {
+      const key = proj.nodeId ?? "local";
+      const label = proj.nodeName ?? "本机设备";
+      const existing = groups.get(key);
+      if (existing) {
+        existing.items.push(proj);
+      } else {
+        groups.set(key, { key, label, items: [proj] });
+      }
+    }
+    return Array.from(groups.values());
+  }, [mobile, hubProjects, projectQuery]);
+
+  const showGeneralInMobileSheet = useMemo(() => {
+    if (!mobile || !generalWorkspace) return false;
+    const q = projectQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `${generalWorkspace.name} 通用 会话 general`.toLowerCase().includes(q);
+  }, [mobile, generalWorkspace, projectQuery]);
+
+  const filteredMobileOracleOptions = useMemo(
+    () => (mobile && oraclePopoverOpen ? filterRunnerModelOptions(oracleOptions, oracleQuery) : []),
+    [mobile, oraclePopoverOpen, oracleOptions, oracleQuery],
+  );
+
+  const showMobileWorkspaceBar =
+    mobile && !taskId && (Boolean(projectName) || (!isGeneral && isGitProject));
+
   return (
-    <div className="shrink-0 px-4 pb-4 pt-1 sm:px-8">
+    <div className={mobile ? "shrink-0 px-3 pb-2.5 pt-2" : "shrink-0 px-4 pb-4 pt-1 sm:px-8"}>
       <div className="relative mx-auto w-full max-w-3xl">
+        {/* Mobile Workspace & Branch Context Bar (New Task) */}
+        {showMobileWorkspaceBar && (
+          <div
+            data-testid="mobile-workspace-bar"
+            className="mb-2 flex items-center gap-2"
+          >
+            {projectName && (
+              canSwitchProject ? (
+                <button
+                  type="button"
+                  data-testid="composer-project-btn"
+                  aria-label={`选择工作区：${projectName}`}
+                  onClick={() => {
+                    setProjectQuery("");
+                    setProjectSheetOpen(true);
+                  }}
+                  className="inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/80 bg-surface/80 px-3 text-xs font-medium text-foreground transition-colors active:bg-brand-soft"
+                >
+                  <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                  <span className="min-w-0 truncate">{projectName}</span>
+                  <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                </button>
+              ) : (
+                <div
+                  data-testid="composer-project-indicator"
+                  className="inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border border-border/60 bg-surface/60 px-3 text-xs font-medium text-muted-foreground select-none"
+                >
+                  <ProjectIcon aria-hidden="true" className="size-3.5 shrink-0 opacity-80" />
+                  <span className="min-w-0 truncate">{projectName}</span>
+                </div>
+              )
+            )}
+
+            {!isGeneral && isGitProject && (
+              <BranchWorkspacePicker
+                mobile
+                projectId={projectId}
+                branches={branchesData}
+                loading={branchesLoading}
+                selection={effectiveBranchSelection}
+                selectionError={branchSelectionError}
+                fallbackBranch={mainBranchName}
+                disabled={submitting || nodeOffline}
+                onChange={(next) => {
+                  patchDraft(draftKey, {
+                    useWorktree: next.branchMode !== "main_dir",
+                    branchSelection: next,
+                  });
+                  rememberBranch(projectKey, next);
+                }}
+                onOpenTask={(occupiedTaskId) => selectTask(occupiedTaskId, projectId)}
+                onBranchesUpdated={(updated) => {
+                  queryClient.setQueryData(qk.projectBranches(projectId), updated);
+                }}
+              />
+            )}
+          </div>
+        )}
+
         {/* Slash Command / Skill Popover Menu */}
         {slashQuery !== null && slashItems.length > 0 && (
           <div
@@ -1024,9 +1141,11 @@ export function Composer({
                     e.preventDefault();
                     applySlashEntry(item);
                   }}
-                  className={`flex w-full items-center justify-between gap-3 rounded-lg px-2 py-2 text-left text-xs transition-colors ${
-                    idx === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent"
-                  }`}
+                  className={cn(
+                    "flex w-full items-center justify-between gap-3 rounded-lg text-left transition-colors",
+                    mobile ? "min-h-[44px] px-3 py-2 text-sm" : "px-2 py-2 text-xs",
+                    idx === activeIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent",
+                  )}
                 >
                   <div className="flex shrink-0 items-center gap-2 font-mono font-medium">
                     {item.kind === "skill" && <Sparkles aria-hidden="true" className="size-3 text-brand" />}
@@ -1072,9 +1191,11 @@ export function Composer({
                       e.preventDefault();
                       applyFileMention(fp);
                     }}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left font-mono text-xs transition-colors ${
-                      idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent"
-                    }`}
+                    className={cn(
+                      "flex w-full items-center gap-2 rounded-lg text-left font-mono transition-colors",
+                      mobile ? "min-h-[44px] px-3 py-2 text-sm" : "px-2 py-2 text-xs",
+                      idx === menuIdx ? "bg-accent text-accent-foreground" : "hover:bg-accent",
+                    )}
                   >
                     <FileCode2 aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
                     <span className="truncate">{fp}</span>
@@ -1263,6 +1384,202 @@ export function Composer({
           />
 
           {/* Layer 3: Minimal coss Footer Controls */}
+          {mobile ? (
+            <ComposerActions className="gap-1.5 px-2 pb-2 pt-1">
+              <ComposerActionGroup align="start" className="min-w-0 flex-1 flex-nowrap gap-1.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    e.target.value = "";
+                    void handleUploadFiles(files);
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="icon-xl"
+                  variant="ghost"
+                  aria-label="添加附件"
+                  disabled={uploading || taskClosed || nodeOffline}
+                  className="size-10 shrink-0 rounded-full text-muted-foreground"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {uploading ? <Spinner className="size-4" /> : <Paperclip aria-hidden="true" className="size-4" />}
+                </Button>
+
+                <ComposerModelEffortPicker
+                  mobile
+                  harnesses={harnesses}
+                  options={modelOptions}
+                  activeTarget={activeTarget}
+                  open={modelPopoverOpen}
+                  onOpenChange={setModelPopoverOpen}
+                  filtered={hasVisibilityFilter}
+                  activeCountByOptionKey={activeCountByOptionKey}
+                  cooldownUntilByOptionKey={cooldownUntilByOptionKey}
+                  activeTargetCooldownLabel={activeTargetCooldownLabel}
+                  activeTargetPoolLabel={activeTargetPool.label}
+                  activeTargetPoolCount={activeTargetPoolCount}
+                  disabled={taskClosed || nodeOffline}
+                  onSelectModel={(option) => {
+                    const nextEffort = resolveNextEffortForModelSwitch({
+                      harnesses,
+                      harnessId: option.harnessId,
+                      modelId: option.modelId,
+                      currentEffort,
+                      rememberedModelEffort: effortByModelKey[option.key],
+                    });
+                    const next: ModelTarget = {
+                      harness: option.harnessId as HarnessId,
+                      model: option.modelId,
+                      ...(nextEffort ? { reasoningEffort: nextEffort } : {}),
+                    };
+                    patchDraft(draftKey, { runnerOverride: next });
+                    rememberModel(projectKey, next);
+                  }}
+                  onSelectEffort={(nextEffort) => {
+                    applyComposerEffort(nextEffort);
+                  }}
+                />
+
+                {askCmd.isAsk && taskId && (
+                  <button
+                    type="button"
+                    data-testid="composer-oracle-model-btn"
+                    onClick={() => {
+                      setOracleQuery("");
+                      setOraclePopoverOpen(true);
+                    }}
+                    className="inline-flex h-10 min-w-0 max-w-[140px] shrink items-center gap-1 rounded-full border border-brand/40 bg-brand-soft/60 px-2.5 text-xs font-medium text-brand"
+                  >
+                    <Sparkles aria-hidden="true" className="size-3.5 shrink-0" />
+                    <span className="truncate font-mono">{oracleTarget.model}</span>
+                  </button>
+                )}
+              </ComposerActionGroup>
+
+              <ComposerActionGroup align="end" className="shrink-0 flex-nowrap gap-1.5">
+                {contextUsage && (
+                  contextUsage.level === "high" && !taskClosed && !isBusy ? (
+                    <Badge
+                      size="sm"
+                      variant="error"
+                      data-testid="composer-context-usage"
+                      data-level={contextUsage.level}
+                      className="cursor-pointer font-mono text-xs tabular-nums"
+                      render={
+                        <button
+                          type="button"
+                          onClick={() => patchDraft(draftKey, { text: "/compact " })}
+                        />
+                      }
+                    >
+                      {contextUsage.percent}%
+                    </Badge>
+                  ) : (
+                    <Badge
+                      size="sm"
+                      variant={contextUsage.level === "high" ? "error" : contextUsage.level === "warn" ? "warning" : "secondary"}
+                      data-testid="composer-context-usage"
+                      data-level={contextUsage.level}
+                      className={
+                        contextUsage.level === "normal"
+                          ? "bg-transparent font-mono text-xs font-normal text-muted-foreground tabular-nums"
+                          : "font-mono text-xs tabular-nums"
+                      }
+                    >
+                      {contextUsage.percent}%
+                    </Badge>
+                  )
+                )}
+
+                {isRestagingAttachments && (
+                  <span
+                    data-testid="composer-restaging-attachments"
+                    className="inline-flex items-center gap-1 text-xs text-muted-foreground"
+                  >
+                    <Spinner className="size-3.5" />
+                  </span>
+                )}
+
+                {isBusy && !askCmd.isAsk && (draft.text.trim() || (draft.pasteBlocks?.length ?? 0) > 0) ? (
+                  <>
+                    {canSteer && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        disabled={submitting || isRestagingAttachments}
+                        data-testid="composer-steer-btn"
+                        className="h-10 rounded-full px-3 text-xs font-medium"
+                        onClick={() => void submitMessage({ dispatch: "steer" })}
+                      >
+                        <CornerDownRight aria-hidden="true" className="size-3.5" />
+                        <span>{isCancelAndContinueSteer ? "中断插话" : "插话"}</span>
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      disabled={submitting || isRestagingAttachments}
+                      data-testid="composer-queue-btn"
+                      className="h-10 rounded-full px-3.5 text-xs font-medium"
+                      onClick={() => void submitMessage({ dispatch: "queue" })}
+                    >
+                      <ListPlus aria-hidden="true" className="size-3.5" />
+                      <span>排队</span>
+                    </Button>
+                  </>
+                ) : isBusy && !askCmd.isAsk ? (
+                  <Button
+                    type="button"
+                    size="icon-xl"
+                    variant="destructive"
+                    data-testid="composer-stop-btn"
+                    aria-label={isRunning ? "停止运行" : "停止后台检查/自愈"}
+                    className="size-10 rounded-full"
+                    onClick={() => void handleStop()}
+                  >
+                    <Square aria-hidden="true" className="size-4" />
+                  </Button>
+                ) : taskClosed && taskId ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    data-testid="composer-reopen-btn"
+                    loading={reopening}
+                    className="h-10 rounded-full px-3.5 text-xs font-medium"
+                    onClick={() => void handleReopenTask()}
+                  >
+                    <RotateCcw aria-hidden="true" className="size-3.5" />
+                    <span>重新打开</span>
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    size="icon-xl"
+                    disabled={
+                      submitting ||
+                      isRestagingAttachments ||
+                      (!draft.text.trim() && (draft.pasteBlocks?.length ?? 0) === 0) ||
+                      taskClosed
+                    }
+                    data-testid="composer-send-btn"
+                    aria-label={isRestagingAttachments ? "正在恢复附件，请稍候" : "发送消息"}
+                    className="size-10 rounded-full border-brand bg-brand text-brand-foreground hover:bg-brand/90"
+                    onClick={() => void submitMessage({ dispatch: "send" })}
+                  >
+                    {submitting || isRestagingAttachments ? (
+                      <Spinner className="size-4" />
+                    ) : (
+                      <ArrowUp aria-hidden="true" className="size-4.5" />
+                    )}
+                  </Button>
+                )}
+              </ComposerActionGroup>
+            </ComposerActions>
+          ) : (
           <ComposerActions>
             <ComposerActionGroup align="start" className="flex-wrap">
               <input
@@ -1625,7 +1942,243 @@ export function Composer({
               )}
             </ComposerActionGroup>
           </ComposerActions>
+          )}
         </UiComposer>
+
+        {/* Mobile Project / Workspace Bottom Sheet */}
+        {mobile && canSwitchProject && (
+          <Dialog
+            open={projectSheetOpen}
+            onOpenChange={(next) => {
+              if (!next) setProjectQuery("");
+              setProjectSheetOpen(next);
+            }}
+          >
+            <DialogPopup
+              className="mobile-sheet mobile-sheet-tall"
+              data-testid="mobile-project-sheet"
+              closeProps={{ "aria-label": "关闭工作区选择" }}
+            >
+              <DialogHeader>
+                <DialogTitle>选择工作区与项目</DialogTitle>
+              </DialogHeader>
+
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {hubProjects.length > 5 && (
+                  <div className="shrink-0 border-b border-border px-4 py-2.5">
+                    <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-background px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+                      <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <input
+                        type="search"
+                        aria-label="搜索项目"
+                        data-testid="mobile-project-search"
+                        placeholder="搜索项目名称或路径…"
+                        value={projectQuery}
+                        onChange={(e) => setProjectQuery(e.target.value)}
+                        className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"
+                      />
+                      {projectQuery && (
+                        <button
+                          type="button"
+                          aria-label="清空搜索"
+                          onClick={() => setProjectQuery("")}
+                          className="grid size-9 place-items-center text-muted-foreground"
+                        >
+                          <X className="size-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 pb-8">
+                  <div className="flex flex-col gap-4">
+                    {showGeneralInMobileSheet && generalWorkspace && (
+                      <div>
+                        <div className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          自由对话
+                        </div>
+                        <div className="mobile-group overflow-hidden">
+                          <button
+                            type="button"
+                            data-testid={`composer-project-option-${GENERAL_WORKSPACE_ID}`}
+                            onClick={() => {
+                              setProjectSheetOpen(false);
+                              if (projectId === GENERAL_WORKSPACE_ID) return;
+                              selectTask(null, GENERAL_WORKSPACE_ID);
+                              void api.activateHubProject(GENERAL_WORKSPACE_ID).catch(() => {});
+                            }}
+                            className={cn(
+                              "mobile-row",
+                              projectId === GENERAL_WORKSPACE_ID && "bg-brand-soft/60",
+                            )}
+                          >
+                            <span className="mobile-icon bg-brand-soft text-brand">
+                              <MessageSquare aria-hidden="true" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-sm font-medium text-foreground">
+                                {generalWorkspace.name}
+                              </div>
+                              <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                                不绑定代码仓库，独立沙箱自由对话
+                              </div>
+                            </div>
+                            {projectId === GENERAL_WORKSPACE_ID && (
+                              <Check aria-hidden="true" className="size-4.5 shrink-0 text-brand" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {mobileProjectGroups.map((group) => (
+                      <div key={group.key}>
+                        <div className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          {group.label}
+                        </div>
+                        <div className="mobile-group overflow-hidden">
+                          {group.items.map((proj) => {
+                            const isCurrent = proj.id === projectId;
+                            const isOffline = proj.nodeOnline === false;
+                            const RowIcon = proj.isGitRepo ? FolderGit2 : Folder;
+                            return (
+                              <button
+                                key={proj.id}
+                                type="button"
+                                data-testid={`composer-project-option-${proj.id}`}
+                                onClick={() => {
+                                  setProjectSheetOpen(false);
+                                  if (proj.id === projectId) return;
+                                  selectTask(null, proj.id);
+                                  void api.activateHubProject(proj.id).catch(() => {});
+                                }}
+                                className={cn(
+                                  "mobile-row",
+                                  isCurrent && "bg-brand-soft/60",
+                                  isOffline && "opacity-60",
+                                )}
+                              >
+                                <span className="mobile-icon bg-surface text-muted-foreground">
+                                  <RowIcon aria-hidden="true" />
+                                </span>
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5">
+                                    <span
+                                      className={cn(
+                                        "truncate text-sm font-medium",
+                                        isCurrent ? "text-brand" : "text-foreground",
+                                      )}
+                                    >
+                                      {proj.name}
+                                    </span>
+                                    {isOffline && (
+                                      <Badge size="sm" variant="warning" className="shrink-0">
+                                        离线
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                                    {proj.root}
+                                  </div>
+                                </div>
+                                {isCurrent && (
+                                  <Check aria-hidden="true" className="size-4.5 shrink-0 text-brand" />
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+
+                    {!showGeneralInMobileSheet && mobileProjectGroups.length === 0 && (
+                      <p className="py-10 text-center text-sm text-muted-foreground">
+                        未找到匹配的项目
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </DialogPopup>
+          </Dialog>
+        )}
+
+        {/* Mobile Oracle Model Bottom Sheet (/ask) */}
+        {mobile && askCmd.isAsk && taskId && (
+          <Dialog
+            open={oraclePopoverOpen}
+            onOpenChange={(next) => {
+              if (!next) setOracleQuery("");
+              setOraclePopoverOpen(next);
+            }}
+          >
+            <DialogPopup
+              className="mobile-sheet mobile-sheet-tall"
+              data-testid="mobile-oracle-sheet"
+              closeProps={{ "aria-label": "关闭会诊模型选择" }}
+            >
+              <DialogHeader>
+                <DialogTitle>选择会诊模型 (/ask)</DialogTitle>
+              </DialogHeader>
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {oracleOptions.length > 5 && (
+                  <div className="shrink-0 border-b border-border px-4 py-2.5">
+                    <div className="flex items-center gap-2 rounded-xl border border-border/80 bg-background px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+                      <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                      <input
+                        type="search"
+                        aria-label="搜索会诊模型"
+                        placeholder="搜索会诊模型…"
+                        value={oracleQuery}
+                        onChange={(e) => setOracleQuery(e.target.value)}
+                        className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 pb-8">
+                  <div className="mobile-group overflow-hidden">
+                    {filteredMobileOracleOptions.map((option) => {
+                      const selected =
+                        option.harnessId === oracleTarget.harness &&
+                        option.modelId === oracleTarget.model;
+                      return (
+                        <button
+                          key={option.key}
+                          type="button"
+                          data-testid={`composer-oracle-model-option-${option.key}`}
+                          onClick={() => {
+                            rememberOracleModel(projectKey, {
+                              harness: option.harnessId as HarnessId,
+                              model: option.modelId,
+                            });
+                            setOraclePopoverOpen(false);
+                          }}
+                          className={cn(
+                            "flex min-h-[52px] w-full items-center gap-3 border-t border-border/60 px-4 py-2.5 text-left first:border-t-0 active:bg-brand-soft",
+                            selected && "bg-brand-soft/60",
+                          )}
+                        >
+                          <ModelVendorIcon vendor={resolveModelVendor(option)} className="size-4.5 shrink-0" />
+                          <div className="min-w-0 flex-1">
+                            <div className={cn("truncate font-mono text-sm", selected ? "font-semibold text-brand" : "text-foreground")}>
+                              {option.modelId}
+                            </div>
+                            <div className="mt-0.5 text-xs text-muted-foreground">
+                              {option.harnessLabel || option.harnessId}
+                            </div>
+                          </div>
+                          {selected && <Check aria-hidden="true" className="size-4.5 shrink-0 text-brand" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </DialogPopup>
+          </Dialog>
+        )}
       </div>
     </div>
   );

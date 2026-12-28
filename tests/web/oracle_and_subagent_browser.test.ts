@@ -432,7 +432,19 @@ describe("Stage 2.2 & 2.3 Browser E2E — /ask Oracle Consultation & Subagent Co
 
       // --- Part C: Verify narrow mobile viewport (390x844) layout safety (zero horizontal overflow) ---
       await page.setViewport({ width: 390, height: 844 });
-      await new Promise((r) => setTimeout(r, 150));
+      await page.waitForSelector('[data-testid="message-feed"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid^="msg-consultation-"]', { timeout: 10_000 });
+      // Switching to MobileShell at 390px mounts a fresh MessageFeed; expand execution steps if collapsed
+      const hasSubGroup = await page.$(
+        '[data-testid="execution-subagent-group-subagent-group-sub-alpha"]',
+      );
+      if (!hasSubGroup) {
+        await page.waitForSelector('[data-testid="message-execution-steps-trigger"]', { timeout: 10_000 });
+        await page.click('[data-testid="message-execution-steps-trigger"]');
+        await page.waitForSelector('[data-testid="execution-subagent-group-subagent-group-sub-alpha"]', {
+          timeout: 10_000,
+        });
+      }
       const narrowMetrics = await page.evaluate(() => {
         const card = document.querySelector('[data-testid^="msg-consultation-"]');
         const subGroup = document.querySelector('[data-testid="execution-subagent-group-subagent-group-sub-alpha"]');

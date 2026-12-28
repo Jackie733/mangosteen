@@ -24,6 +24,12 @@ import type { BranchSelection } from "../../stores/lastBranchStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
+import {
+  Dialog,
+  DialogHeader,
+  DialogPopup,
+  DialogTitle,
+} from "../ui/dialog.tsx";
 import { Input } from "../ui/input.tsx";
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover.tsx";
 import { ScrollArea } from "../ui/scroll-area.tsx";
@@ -77,6 +83,7 @@ export function BranchWorkspacePicker({
   selectionError = null,
   fallbackBranch,
   disabled = false,
+  mobile = false,
   onChange,
   onOpenTask,
   onBranchesUpdated,
@@ -88,6 +95,7 @@ export function BranchWorkspacePicker({
   selectionError?: string | null;
   fallbackBranch: string | null;
   disabled?: boolean;
+  mobile?: boolean;
   onChange: (next: BranchSelection) => void;
   onOpenTask?: (taskId: string) => void;
   onBranchesUpdated?: (next: ProjectBranchesResponse) => void;
@@ -384,6 +392,368 @@ export function BranchWorkspacePicker({
       </div>
     );
   };
+
+  if (mobile) {
+    const renderMobileBranchRow = (item: ProjectBranchItem) => {
+      const isSelected =
+        selection?.branch === item.name &&
+        selection?.branchSource === item.source &&
+        selection?.branchMode === activeMode;
+      const isOccupiedWorktree = item.source === "local" && item.checkedOutIn === "worktree";
+      const isMainCurrentInAttach = activeMode === "attach" && item.source === "local" && item.checkedOutIn === "main";
+      const isBlockedRemote = activeMode !== "spawn" && item.source === "remote" && !item.remoteOnly;
+      const isBlocked = (activeMode !== "spawn" && isOccupiedWorktree) || isBlockedRemote;
+      const displayName = item.source === "remote" ? `${item.remoteName || "origin"}/${item.name}` : item.name;
+      const testId = `branch-option-${item.source}-${item.name}`;
+
+      return (
+        <div
+          key={item.refName}
+          className="flex items-center border-t border-border/60 first:border-t-0"
+        >
+          <button
+            type="button"
+            data-testid={testId}
+            disabled={isBlocked}
+            onClick={() => handleSelectBranch(item)}
+            className={cn(
+              "flex min-h-[54px] min-w-0 flex-1 items-center justify-between gap-2.5 px-4 py-2.5 text-left transition-colors",
+              isBlocked ? "opacity-50" : "active:bg-brand-soft",
+              isSelected && "bg-brand-soft/60",
+            )}
+          >
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span
+                  className={cn(
+                    "truncate font-mono text-sm",
+                    isSelected ? "font-semibold text-brand" : "text-foreground",
+                  )}
+                >
+                  {displayName}
+                </span>
+                {item.isCurrent && (
+                  <Badge size="sm" variant="secondary" className="shrink-0">
+                    当前
+                  </Badge>
+                )}
+                {item.isDefault && !item.isCurrent && (
+                  <Badge size="sm" variant="outline" className="shrink-0">
+                    默认
+                  </Badge>
+                )}
+                {item.source === "remote" && (
+                  <Badge
+                    size="sm"
+                    variant={item.remoteOnly ? "outline" : item.sameAsLocal ? "secondary" : "info"}
+                    className="shrink-0"
+                  >
+                    {item.remoteOnly ? "远端" : item.sameAsLocal ? "与本地同步" : "origin 最新"}
+                  </Badge>
+                )}
+                {isMainCurrentInAttach && (
+                  <Badge size="sm" variant="warning" className="shrink-0">
+                    主目录已检出
+                  </Badge>
+                )}
+                {isOccupiedWorktree && (
+                  <Badge size="sm" variant="warning" className="shrink-0">
+                    {activeMode === "spawn" ? "任务中" : "任务占用"}
+                  </Badge>
+                )}
+              </div>
+              {item.subject && (
+                <p className="mt-0.5 truncate text-xs text-muted-foreground">{item.subject}</p>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5 font-mono text-xs text-muted-foreground tabular-nums">
+              {item.source === "local" && item.aheadRemote > 0 && (
+                <span className="inline-flex items-center text-success-foreground">
+                  <ArrowUp aria-hidden="true" className="size-3.5" />
+                  {item.aheadRemote}
+                </span>
+              )}
+              {item.source === "local" && item.behindRemote > 0 && (
+                <span className="inline-flex items-center text-warning-foreground">
+                  <ArrowDown aria-hidden="true" className="size-3.5" />
+                  {item.behindRemote}
+                </span>
+              )}
+              {isSelected && <Check aria-hidden="true" className="size-4.5 text-brand" />}
+            </div>
+          </button>
+
+          {isOccupiedWorktree && item.checkedOutTaskId && onOpenTask && activeMode !== "spawn" && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="mr-2 h-11 shrink-0 px-3 text-xs font-medium text-brand"
+              onClick={() => {
+                setOpen(false);
+                onOpenTask(item.checkedOutTaskId!);
+              }}
+            >
+              查看
+            </Button>
+          )}
+        </div>
+      );
+    };
+
+    return (
+      <>
+        <button
+          type="button"
+          disabled={disabled}
+          data-testid="composer-worktree-toggle"
+          data-branch-mode={effectiveMode}
+          data-branch-name={selection?.branch ?? fallbackBranch ?? ""}
+          data-branch-source={selection?.branchSource ?? "local"}
+          data-branch-invalid={selectionError ? "true" : undefined}
+          onClick={() => !disabled && handleOpenChange(true)}
+          className={cn(
+            "inline-flex h-10 min-w-0 max-w-full shrink items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors active:bg-brand-soft disabled:opacity-50",
+            selectionError
+              ? "border-destructive/40 bg-destructive/10 text-destructive"
+              : effectiveMode === "attach"
+                ? "border-brand/30 bg-brand-soft/70 text-brand"
+                : effectiveMode === "main_dir"
+                  ? isNonDefault
+                    ? "border-warning/40 bg-warning/12 text-warning-foreground"
+                    : "border-border/80 bg-surface/80 text-muted-foreground"
+                  : "border-brand/30 bg-brand-soft/60 text-brand",
+          )}
+        >
+          <ModeIcon aria-hidden="true" className="size-3.5 shrink-0" />
+          <span className="shrink-0">{modeShortLabel}</span>
+          <span aria-hidden="true" className="opacity-45">·</span>
+          <span className="min-w-0 truncate font-mono">{effectiveBranch}</span>
+          <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 opacity-70" />
+        </button>
+
+        <Dialog open={disabled ? false : open} onOpenChange={handleOpenChange}>
+          <DialogPopup
+            className="mobile-sheet mobile-sheet-tall"
+            data-testid="mobile-branch-sheet"
+            closeProps={{ "aria-label": "关闭分支与工作区选择" }}
+          >
+            <DialogHeader>
+              <DialogTitle>分支与工作区模式</DialogTitle>
+            </DialogHeader>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              {/* Section A: Execution Mode Segmented Control */}
+              <div className="shrink-0 border-b border-border bg-surface/60 px-4 py-3">
+                <div
+                  role="radiogroup"
+                  aria-label="分支执行模式"
+                  className="mobile-segments"
+                >
+                  {MODE_OPTIONS.map((opt) => {
+                    const selected = activeMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        aria-pressed={selected}
+                        data-testid={`branch-mode-${opt.id}`}
+                        onClick={() => handleModeSwitch(opt.id)}
+                        className="text-xs font-medium"
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="mt-2 px-0.5 text-xs leading-relaxed text-muted-foreground">
+                  {activeModeMeta.hint}
+                </p>
+                {selectionError && (
+                  <div
+                    role="alert"
+                    data-testid="branch-picker-selection-error"
+                    className="mt-2 flex items-center gap-2 rounded-xl bg-destructive/12 px-3 py-2 text-xs text-destructive"
+                  >
+                    <AlertTriangle aria-hidden="true" className="size-4 shrink-0" />
+                    <span>{selectionError}</span>
+                  </div>
+                )}
+                {activeMode === "main_dir" && branches?.mainDirty && (
+                  <div
+                    role="status"
+                    data-testid="branch-picker-main-dirty-hint"
+                    className="mt-2 flex items-center gap-2 rounded-xl bg-warning/12 px-3 py-2 text-xs text-warning-foreground"
+                  >
+                    <AlertTriangle aria-hidden="true" className="size-4 shrink-0" />
+                    <span>
+                      主目录有 {branches.mainDirtyFilesCount || ""} 个未提交改动，切换其他分支将被拦截
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Section B: Search + Fetch + Create Branch (16px inputs to prevent iOS Safari zoom) */}
+              <div className="flex shrink-0 items-center gap-2 border-b border-border px-4 py-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-border/80 bg-background px-3 focus-within:border-brand focus-within:ring-2 focus-within:ring-brand-soft">
+                  <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                  <input
+                    type="search"
+                    aria-label="搜索本地或远端分支"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    data-testid="branch-picker-search"
+                    placeholder="搜索本地或远端分支…"
+                    className="h-11 min-w-0 flex-1 bg-transparent text-[16px] text-foreground outline-none placeholder:text-muted-foreground"
+                  />
+                  {query && (
+                    <button
+                      type="button"
+                      aria-label="清空搜索"
+                      onClick={() => setQuery("")}
+                      className="grid size-9 place-items-center text-muted-foreground"
+                    >
+                      <X className="size-4" />
+                    </button>
+                  )}
+                </div>
+                {branches?.hasOriginRemote && (
+                  <Button
+                    type="button"
+                    size="icon-xl"
+                    variant="outline"
+                    disabled={fetching}
+                    data-testid="branch-picker-fetch-btn"
+                    aria-label="刷新远端分支"
+                    className="size-11 shrink-0 rounded-xl"
+                    onClick={() => void handleFetchRemote()}
+                  >
+                    {fetching ? <Spinner className="size-4" /> : <RefreshCw aria-hidden="true" className="size-4" />}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  size="icon-xl"
+                  variant={creatingOpen ? "secondary" : "outline"}
+                  data-testid="branch-picker-new-btn"
+                  aria-label="新建分支"
+                  aria-expanded={creatingOpen}
+                  className="size-11 shrink-0 rounded-xl"
+                  onClick={() => {
+                    setCreatingOpen((prev) => !prev);
+                    setCreateError(null);
+                  }}
+                >
+                  {creatingOpen ? <X aria-hidden="true" className="size-4" /> : <Plus aria-hidden="true" className="size-4" />}
+                </Button>
+              </div>
+
+              {/* Inline Create Branch Form */}
+              {creatingOpen && (
+                <div className="flex shrink-0 flex-col gap-2 border-b border-border bg-surface/60 px-4 py-3">
+                  <div className="text-xs text-muted-foreground">
+                    基于 <span className="font-mono font-medium text-foreground">{effectiveBranch}</span> 新建分支
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label="新分支名称"
+                      value={newBranchName}
+                      onChange={(e) => setNewBranchName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void handleCreateBranch();
+                        }
+                        if (e.key === "Escape") {
+                          setCreatingOpen(false);
+                        }
+                      }}
+                      data-testid="branch-create-input"
+                      placeholder="例如 feat/new-module"
+                      className="h-11 min-w-0 flex-1 rounded-xl border border-border/80 bg-background px-3 font-mono text-[16px] text-foreground outline-none focus:border-brand focus:ring-2 focus:ring-brand-soft"
+                    />
+                    <Button
+                      type="button"
+                      disabled={!newBranchName.trim() || creating}
+                      loading={creating}
+                      data-testid="branch-create-submit-btn"
+                      className="mobile-primary h-11 shrink-0 px-4 font-medium"
+                      onClick={() => void handleCreateBranch()}
+                    >
+                      创建
+                    </Button>
+                  </div>
+                  {createError && <span role="alert" className="text-xs text-destructive">{createError}</span>}
+                </div>
+              )}
+
+              {/* Section C: Grouped Branch List */}
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-3 pb-6">
+                {loading && !branches ? (
+                  <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground">
+                    <Spinner className="size-4" />
+                    <span>加载分支列表…</span>
+                  </div>
+                ) : pinnedLocal.length === 0 && otherLocal.length === 0 && remoteList.length === 0 ? (
+                  <div data-testid="branch-picker-empty" className="py-10 text-center text-sm text-muted-foreground">
+                    未找到匹配的分支
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-4">
+                    {pinnedLocal.length > 0 && (
+                      <div data-testid="branch-group-pinned">
+                        <div className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          常用 / 当前
+                        </div>
+                        <div className="mobile-group overflow-hidden">
+                          {pinnedLocal.map(renderMobileBranchRow)}
+                        </div>
+                      </div>
+                    )}
+                    {otherLocal.length > 0 && (
+                      <div data-testid="branch-group-local">
+                        <div className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          本地分支
+                        </div>
+                        <div className="mobile-group overflow-hidden">
+                          {otherLocal.map(renderMobileBranchRow)}
+                        </div>
+                      </div>
+                    )}
+                    {remoteList.length > 0 && (
+                      <div data-testid="branch-group-remote">
+                        <div className="mb-1.5 px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                          远端分支 (origin)
+                        </div>
+                        <div className="mobile-group overflow-hidden">
+                          {remoteList.map(renderMobileBranchRow)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Sticky Done Footer */}
+              <div className="shrink-0 border-t border-border bg-background px-4 py-3">
+                <Button
+                  type="button"
+                  data-testid="mobile-branch-done-btn"
+                  className="mobile-primary h-11 w-full font-medium"
+                  onClick={() => handleOpenChange(false)}
+                >
+                  完成（{modeShortLabel} · {effectiveBranch}）
+                </Button>
+              </div>
+            </div>
+          </DialogPopup>
+        </Dialog>
+      </>
+    );
+  }
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>

@@ -456,6 +456,7 @@ export function MobileTaskView({
       {detail && (
         <div className="mobile-composer-dock shrink-0 border-t border-border/80 bg-background">
           <Composer
+            mobile
             projectId={activeProjectId}
             taskId={selectedTaskId}
             worktreePath={detail.state.worktree.path}

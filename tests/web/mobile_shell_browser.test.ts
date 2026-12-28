@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Page } from "puppeteer-core";
@@ -6,10 +7,81 @@ import { appendTaskMessage, createTask, createTaskWorktree, initProject, writeTa
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { registerHubProject } from "../../src/hub/registry.ts";
+import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { runTest, browserEnv, handles, makeTempGitRepo } = createBrowserTestHarness();
+
+function createMockMobileHarnesses(): HarnessInfo[] {
+  const now = Date.now();
+  return [
+    {
+      id: "codex",
+      label: "Codex",
+      subscription: "ChatGPT",
+      installed: true,
+      executable: "/usr/bin/codex",
+      defaultModel: "gpt-5.4",
+      detectedAt: now,
+      models: [
+        {
+          id: "gpt-5.4",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: ["low", "medium", "high", "xhigh"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "gpt-5.4-mini",
+          tier: "fast",
+          source: "detected",
+          supportedEfforts: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "o3-pro",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: ["medium", "high"],
+          defaultEffort: "high",
+        },
+      ],
+    },
+    {
+      id: "agy",
+      label: "Antigravity",
+      subscription: "Google",
+      installed: true,
+      executable: "/usr/bin/agy",
+      defaultModel: "gemini-2.5-pro",
+      detectedAt: now,
+      models: [
+        {
+          id: "gemini-2.5-pro",
+          tier: "sota",
+          source: "detected",
+          supportedEfforts: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+        {
+          id: "gemini-2.5-flash",
+          tier: "fast",
+          source: "detected",
+          supportedEfforts: ["low", "medium"],
+          defaultEffort: "low",
+        },
+        {
+          id: "claude-sonnet-4-6",
+          tier: "balanced",
+          source: "detected",
+          supportedEfforts: ["low", "medium", "high"],
+          defaultEffort: "medium",
+        },
+      ],
+    },
+  ];
+}
 
 describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
   runTest("loads MobileShell below 768px, shows Inbox & projects, opens Plan/Diff/Checks bottom sheets, composes tasks, and switches to DesktopShell", async () => {
@@ -129,6 +201,167 @@ describe("Mangosteen Browser E2E — Unified MobileShell (4318)", () => {
       expect(await page.$eval('[data-testid="mobile-task-view"]', (el) => el.textContent ?? "")).toContain(
         "移动工作台联调验证",
       );
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await browser.close();
+    }
+  }, 60_000);
+
+  runTest("provides native mobile bottom sheets for Project/Workspace, Branch/Worktree, and Model/Effort pickers without iOS zoom or overflow", async () => {
+    if (!browserEnv) throw new Error("Chromium browser required");
+    const rootA = makeTempGitRepo();
+    const rootB = makeTempGitRepo();
+    execFileSync("git", ["branch", "feat/mobile-composer"], { cwd: rootA });
+    await initProject(rootA, { name: "AlphaRepo" });
+    await initProject(rootB, { name: "BetaRepo" });
+    const projA = registerHubProject(rootA).project;
+    registerHubProject(rootB);
+
+    const hub = await startMangosteenServer({
+      root: rootA,
+      hubMode: true,
+      port: 0,
+      writeDiscovery: false,
+      executor: new HubExecutor({
+        initialHarnesses: createMockMobileHarnesses(),
+        driverRegistry: new RunDriverRegistry([]),
+      }),
+    });
+    handles.push(hub);
+
+    const puppeteer = (await import(browserEnv.puppeteerPath)).default;
+    const browser = await puppeteer.launch({
+      executablePath: browserEnv.chromePath,
+      headless: browserEnv.headless,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    const pageErrors: string[] = [];
+    try {
+      const page: Page = await browser.newPage();
+      await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+      page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+      const captureDir = process.env.MANGOSTEEN_CAPTURE_UI === "1"
+        ? path.join(process.cwd(), ".mangosteen-ui-capture", "mobile-composer")
+        : null;
+      if (captureDir) fs.mkdirSync(captureDir, { recursive: true });
+      const snap = async (name: string) => {
+        if (!captureDir) return;
+        await new Promise((r) => setTimeout(r, 250));
+        await page.screenshot({ path: path.join(captureDir, `${name}.png`) });
+      };
+
+      await page.goto(hub.url, { waitUntil: "domcontentloaded" });
+      await page.waitForSelector('[data-testid="mobile-overview"]', { timeout: 10_000 });
+      await page.click('[data-testid="mobile-fab-new-task"]');
+      await page.waitForSelector('[data-testid="mobile-compose-view"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="mobile-workspace-bar"]', { timeout: 10_000 });
+      await snap("1-compose");
+
+      // Check thumb-friendly pill sizes and zero horizontal overflow
+      const layoutMetrics = await page.evaluate(() => {
+        const measure = (sel: string) => {
+          const el = document.querySelector<HTMLElement>(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { width: Math.round(r.width), height: Math.round(r.height) };
+        };
+        return {
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          projectBtn: measure('[data-testid="composer-project-btn"]'),
+          branchBtn: measure('[data-testid="composer-worktree-toggle"]'),
+          modelBtn: measure('[data-testid="composer-model-btn"]'),
+          sendBtn: measure('[data-testid="composer-send-btn"]'),
+        };
+      });
+      expect(layoutMetrics.overflow).toBeLessThanOrEqual(1);
+      expect(layoutMetrics.projectBtn?.height).toBeGreaterThanOrEqual(40);
+      expect(layoutMetrics.branchBtn?.height).toBeGreaterThanOrEqual(40);
+      expect(layoutMetrics.modelBtn?.height).toBeGreaterThanOrEqual(40);
+      expect(layoutMetrics.sendBtn?.height).toBeGreaterThanOrEqual(40);
+
+      // 1. Mobile Project / Workspace Bottom Sheet -> switch to 通用会话 and back to AlphaRepo
+      await page.click('[data-testid="composer-project-btn"]');
+      await page.waitForSelector('[data-testid="mobile-project-sheet"]', { timeout: 10_000 });
+      await snap("2-project-sheet");
+      await page.click('[data-testid="composer-project-option-__general__"]');
+      await page.waitForSelector('[data-testid="mobile-project-sheet"]', { hidden: true });
+      await page.waitForFunction(
+        () => !document.querySelector('[data-testid="composer-worktree-toggle"]'),
+      );
+
+      await page.click('[data-testid="composer-project-btn"]');
+      await page.waitForSelector('[data-testid="mobile-project-sheet"]', { timeout: 10_000 });
+      await page.click(`[data-testid="composer-project-option-${projA.id}"]`);
+      await page.waitForSelector('[data-testid="mobile-project-sheet"]', { hidden: true });
+      await page.waitForSelector('[data-testid="composer-worktree-toggle"]', { timeout: 10_000 });
+
+      // 2. Mobile Branch & Workspace Bottom Sheet -> mode switch + search (16px font) + branch pick
+      await page.click('[data-testid="composer-worktree-toggle"]');
+      await page.waitForSelector('[data-testid="mobile-branch-sheet"]', { timeout: 10_000 });
+      await snap("3-branch-sheet");
+      const branchSearchFontPx = await page.$eval('[data-testid="branch-picker-search"]', (el) =>
+        parseFloat(window.getComputedStyle(el).fontSize),
+      );
+      expect(branchSearchFontPx).toBeGreaterThanOrEqual(16);
+
+      await page.click('[data-testid="branch-mode-attach"]');
+      await page.type('[data-testid="branch-picker-search"]', "feat/mobile");
+      await page.waitForSelector('[data-testid="branch-option-local-feat/mobile-composer"]', { timeout: 10_000 });
+      await page.click('[data-testid="branch-option-local-feat/mobile-composer"]');
+      await page.waitForSelector('[data-testid="mobile-branch-sheet"]', { hidden: true });
+
+      const branchAttrs = await page.$eval('[data-testid="composer-worktree-toggle"]', (el) => ({
+        mode: el.getAttribute("data-branch-mode"),
+        name: el.getAttribute("data-branch-name"),
+      }));
+      expect(branchAttrs).toEqual({ mode: "attach", name: "feat/mobile-composer" });
+
+      // Re-open and switch to main_dir then confirm with sticky Done button
+      await page.click('[data-testid="composer-worktree-toggle"]');
+      await page.waitForSelector('[data-testid="mobile-branch-sheet"]', { timeout: 10_000 });
+      await page.click('[data-testid="branch-mode-main_dir"]');
+      await page.click('[data-testid="mobile-branch-done-btn"]');
+      await page.waitForSelector('[data-testid="mobile-branch-sheet"]', { hidden: true });
+      expect(
+        await page.$eval('[data-testid="composer-worktree-toggle"]', (el) => el.getAttribute("data-branch-mode")),
+      ).toBe("main_dir");
+
+      // 3. Mobile Model & 思考深度 Bottom Sheet -> effort selection, star favorite, search (16px font), model switch
+      await page.click('[data-testid="composer-model-btn"]');
+      await page.waitForSelector('[data-testid="mobile-model-sheet"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="mobile-effort-section"]', { timeout: 10_000 });
+      const modelSearchFontPx = await page.$eval('[data-testid="composer-model-search"]', (el) =>
+        parseFloat(window.getComputedStyle(el).fontSize),
+      );
+      expect(modelSearchFontPx).toBeGreaterThanOrEqual(16);
+
+      // Select "high" reasoning effort
+      await page.click('[data-testid="composer-effort-option-high"]');
+      expect(
+        await page.$eval('[data-testid="composer-effort-option-high"]', (el) => el.getAttribute("aria-checked")),
+      ).toBe("true");
+
+      // Star a model and verify Favorites group appears
+      await page.click('[data-testid="composer-model-fav-codex::gpt-5.4-mini"]');
+      await page.waitForSelector('[data-testid="composer-model-favorites"]', { timeout: 10_000 });
+      await snap("4-model-sheet");
+
+      // Search and select gpt-5.4-mini, then tap Done
+      await page.type('[data-testid="composer-model-search"]', "5.4-mini");
+      await page.waitForSelector('[data-testid="composer-model-option-codex::gpt-5.4-mini"]', { timeout: 10_000 });
+      await page.click('[data-testid="composer-model-option-codex::gpt-5.4-mini"]');
+      await page.click('[data-testid="mobile-model-done-btn"]');
+      await page.waitForSelector('[data-testid="mobile-model-sheet"]', { hidden: true });
+
+      const modelSummary = await page.$eval('[data-testid="composer-model-btn"]', (el) => ({
+        text: el.textContent ?? "",
+        effort: el.getAttribute("data-effort"),
+      }));
+      expect(modelSummary.text).toContain("gpt-5.4-mini");
+      expect(modelSummary.effort).toBe("high");
 
       expect(pageErrors).toEqual([]);
     } finally {

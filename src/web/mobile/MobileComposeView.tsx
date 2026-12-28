@@ -44,6 +44,7 @@ export function MobileComposeView({ onBack }: { onBack: () => void }) {
 
       <div className="mobile-composer-dock shrink-0 border-t border-border/80 bg-background">
         <Composer
+          mobile
           projectId={activeProjectId}
           taskId={null}
           taskRuns={[]}
