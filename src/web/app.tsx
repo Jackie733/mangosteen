@@ -1,4 +1,4 @@
-import { Component, lazy, Suspense, useEffect, useLayoutEffect, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type FormEvent, type ReactNode } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { AlertTriangle } from "lucide-react";
 import { createRoot } from "react-dom/client";
@@ -15,9 +15,16 @@ import { useActiveShell, type ActiveShell, type ShellTier } from "./hooks/useAct
 import { isDesktopApp, openDesktopLauncher } from "./lib/desktopBridge.ts";
 import { gatewayAuthRequired, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
 import { registerMangosteenServiceWorker } from "./lib/pwa.ts";
+import { focusComposerInput } from "./lib/quickNewTask.ts";
+import {
+  newTaskDraftKey,
+  parseShareTargetSearch,
+  scrubShareTargetParams,
+} from "./lib/shareTarget.ts";
 import { CopyTaskLink } from "./mobile/CopyTaskLink.tsx";
 import { usePhoneViewport } from "./mobile/usePhoneViewport.ts";
 import { queryClient, useAuthQuery } from "./queries.ts";
+import { useDraftStore } from "./stores/draftStore.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 
 class RootErrorBoundary extends Component<
@@ -170,6 +177,11 @@ function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
 const MangosteenShell = lazy(() => import("./MangosteenShell.tsx"));
 const MobileShell = lazy(() => import("./mobile/MobileShell.tsx"));
 const WorkspaceDialogsHost = lazy(() => import("./components/mangosteen/WorkspaceDialogsHost.tsx"));
+const ShortcutCheatSheet = lazy(() =>
+  import("./components/mangosteen/ShortcutCheatSheet.tsx").then((m) => ({
+    default: m.ShortcutCheatSheet,
+  })),
+);
 
 function AccessGate({ activeShell, shellTier }: { activeShell: ActiveShell; shellTier: ShellTier }) {
   const { data: auth, error, isPending, isError, refetch } = useAuthQuery();
@@ -206,17 +218,85 @@ function AccessGate({ activeShell, shellTier }: { activeShell: ActiveShell; shel
         <MangosteenShell shellTier={shellTier} />
       )}
       <WorkspaceDialogsHost />
+      <ShortcutCheatSheet />
     </Suspense>
   );
 }
 
 function App() {
   const { activeShell, shellTier } = useActiveShell();
+  const startupIntentConsumedRef = useRef(false);
   usePhoneViewport({ lockDocument: activeShell === "mobile" });
 
   useLayoutEffect(() => {
     document.documentElement.dataset.shellTier = shellTier;
   }, [shellTier]);
+
+  useEffect(() => {
+    if (startupIntentConsumedRef.current || typeof window === "undefined") return;
+    startupIntentConsumedRef.current = true;
+
+    const intent = parseShareTargetSearch(window.location.search);
+    if (!intent) return;
+
+    scrubShareTargetParams();
+
+    const ui = useUiStore.getState();
+    if (intent.kind === "inbox") {
+      ui.setDesktopInboxOpen(true);
+      return;
+    }
+
+    ui.setDesktopInboxOpen(false);
+    ui.selectTask(null, ui.activeProjectId, { history: "none" });
+
+    let unsubscribeHydration: (() => void) | null = null;
+    if (intent.kind === "share") {
+      const initialProjectId = ui.activeProjectId;
+      const initialKey = newTaskDraftKey(initialProjectId);
+      const draftStore = useDraftStore.getState();
+      const prevText = draftStore.getDraft(initialKey).text;
+      const mergedText = prevText.trim()
+        ? `${prevText.trimEnd()}\n\n${intent.snippet}`
+        : intent.snippet;
+      draftStore.patchDraft(initialKey, { text: mergedText });
+
+      // In Hub mode without ?project=..., activeProjectId starts as null and hydrates once hub
+      // state loads. Mirror the shared snippet onto the hydrated default project's new-task draft.
+      if (initialProjectId === null) {
+        unsubscribeHydration = useUiStore.subscribe((state) => {
+          if (state.selectedTaskId !== null) {
+            unsubscribeHydration?.();
+            unsubscribeHydration = null;
+            return;
+          }
+          if (state.activeProjectId !== null) {
+            const hydratedKey = newTaskDraftKey(state.activeProjectId);
+            const ds = useDraftStore.getState();
+            if (!ds.getDraft(hydratedKey).text.trim()) {
+              ds.patchDraft(hydratedKey, { text: intent.snippet });
+            }
+            if (ds.getDraft(initialKey).text === intent.snippet) {
+              ds.patchDraft(initialKey, { text: "" });
+            }
+            unsubscribeHydration?.();
+            unsubscribeHydration = null;
+          }
+        });
+      }
+    }
+
+    const focusTimer = window.setTimeout(() => {
+      if (!document.querySelector('[data-slot="dialog-popup"], [data-slot="alert-dialog-popup"]')) {
+        focusComposerInput();
+      }
+    }, 80);
+
+    return () => {
+      window.clearTimeout(focusTimer);
+      unsubscribeHydration?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isDesktopApp()) {

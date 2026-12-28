@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Minimize2, X } from "lucide-react";
+import { DISMISS_PRIORITY, useDismissibleLayer } from "../../../lib/dismissibleLayer.ts";
 import { hasOpenFloatingPopup } from "../../../lib/focusTrap.ts";
 import { cn } from "../../../lib/utils.ts";
 import { Button } from "../../ui/button.tsx";
@@ -46,35 +47,38 @@ export function FullscreenArtifactOverlay({
     if (node && !node.contains(document.activeElement)) {
       node.focus({ preventScroll: true });
     }
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      if (event.defaultPrevented || hasOpenFloatingPopup()) return;
-      // Do not close fullscreen if a nested alert/modal dialog is mounted above it.
-      if (document.querySelector('[data-slot="alert-dialog-popup"], [data-slot="dialog-popup"]')) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (target?.closest(".xterm") && !event.shiftKey) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      onCloseRef.current();
-    };
-
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [open]);
+
+  useDismissibleLayer(
+    open,
+    DISMISS_PRIORITY.FULLSCREEN,
+    () => {
+      onCloseRef.current();
+    },
+    {
+      canDismiss: (event) => {
+        if (hasOpenFloatingPopup()) return false;
+        // Do not close fullscreen if a nested alert/modal dialog is mounted above it.
+        if (document.querySelector('[data-slot="alert-dialog-popup"], [data-slot="dialog-popup"]')) {
+          return false;
+        }
+        const target = event.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable)
+        ) {
+          return false;
+        }
+        if (target?.closest(".xterm") && !event.shiftKey) {
+          return false;
+        }
+        return true;
+      },
+    },
+  );
 
   if (!open || typeof document === "undefined") return null;
 

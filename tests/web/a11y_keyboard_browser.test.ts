@@ -679,4 +679,118 @@ describe("Issue #21 Browser E2E — Global Keyboard Loop, Mobile Drawer Focus & 
     },
     45_000,
   );
+
+  runTest(
+    "ShortcutCheatSheet (?, Mod+Shift+/, Esc dismiss), composer ? input isolation, Mod+/ model picker preservation, and share_target prefill",
+    async () => {
+      const repoRoot = makeTempGitRepo();
+      await initProject(repoRoot, {
+        name: "ShortcutSheetRepo",
+        automation: { autoCheck: false, autoHeal: false },
+      });
+      registerHubProject(repoRoot, { name: "ShortcutSheetRepo", activate: true });
+
+      const executor = new HubExecutor({ initialHarnesses: [mockCodexHarness()] });
+      const server = await startMangosteenServer({
+        root: repoRoot,
+        port: 0,
+        writeDiscovery: false,
+        hubMode: true,
+        executor,
+      });
+      handles.push(server);
+
+      const puppeteer = (await import(browserEnv!.puppeteerPath)).default;
+      const browser = await puppeteer.launch({
+        executablePath: browserEnv!.chromePath,
+        headless: browserEnv!.headless,
+        args: ["--no-sandbox", "--disable-setuid-sandbox"],
+      });
+
+      const pageErrors: string[] = [];
+      try {
+        const page: Page = await browser.newPage();
+        await page.setViewport({ width: 1440, height: 900 });
+        page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
+
+        // 1. Verify PWA share_target prefills composer draft with deduplicated URL and scrubs query params
+        await page.goto(
+          `${server.url}/?title=${encodeURIComponent("Shared Issue")}&text=${encodeURIComponent("See https://example.com/pr/9")}&url=${encodeURIComponent("https://example.com/pr/9")}`,
+          { waitUntil: "networkidle0" },
+        );
+        await page.waitForSelector("#mgs-composer-input", { visible: true, timeout: 10_000 });
+        await page.waitForFunction(
+          () => {
+            const el = document.getElementById("mgs-composer-input") as HTMLTextAreaElement | null;
+            return el?.value === "Shared Issue\n\nSee https://example.com/pr/9";
+          },
+          { timeout: 5_000 },
+        );
+        const scrubbedSearch = await page.evaluate(() => window.location.search);
+        expect(scrubbedSearch).not.toContain("title=");
+        expect(scrubbedSearch).not.toContain("text=");
+        expect(scrubbedSearch).not.toContain("url=");
+
+        // 2. Typing '?' inside #mgs-composer-input MUST insert '?' and MUST NOT open ShortcutCheatSheet
+        await page.focus("#mgs-composer-input");
+        await page.keyboard.type("?");
+        const composerValueAfterQ = await page.$eval(
+          "#mgs-composer-input",
+          (el) => (el as HTMLTextAreaElement).value,
+        );
+        expect(composerValueAfterQ).toContain("?");
+        const sheetOpenAfterComposerQ = await page.evaluate(() =>
+          Boolean(document.querySelector('[data-testid="shortcut-cheat-sheet-dialog"]')),
+        );
+        expect(sheetOpenAfterComposerQ).toBe(false);
+
+        // 3. Mod+/ (Ctrl+/) inside #mgs-composer-input STILL triggers ComposerModelEffortPicker (never stolen)
+        await page.keyboard.down("Control");
+        await page.keyboard.press("Slash");
+        await page.keyboard.up("Control");
+        await page.waitForSelector('[data-testid="composer-model-popover"]', { visible: true, timeout: 5_000 });
+        expect(
+          await page.evaluate(() =>
+            Boolean(document.querySelector('[data-testid="shortcut-cheat-sheet-dialog"]')),
+          ),
+        ).toBe(false);
+        await page.keyboard.press("Escape");
+        await page.waitForSelector('[data-testid="composer-model-popover"]', { hidden: true, timeout: 5_000 });
+
+        // 4. Single-key '?' outside inputs opens ShortcutCheatSheet, passes A11y audit, and Esc dismisses it
+        await page.focus("#mgs-main-content");
+        await page.keyboard.down("Shift");
+        await page.keyboard.press("Slash");
+        await page.keyboard.up("Shift");
+        await page.waitForSelector('[data-testid="shortcut-cheat-sheet-dialog"]', { visible: true, timeout: 5_000 });
+        expect(await auditVisibleA11y(page, '[data-testid="shortcut-cheat-sheet-dialog"]')).toEqual([]);
+
+        const sheetGroups = await page.evaluate(() =>
+          Array.from(
+            document.querySelectorAll('[data-testid="shortcut-cheat-sheet-dialog"] section h3'),
+          ).map((el) => el.textContent?.trim()),
+        );
+        expect(sheetGroups).toEqual(["导航与分诊", "对话与输入", "审查与帮助"]);
+
+        await page.keyboard.press("Escape");
+        await page.waitForSelector('[data-testid="shortcut-cheat-sheet-dialog"]', { hidden: true, timeout: 5_000 });
+
+        // 5. Mod+Shift+/ opens ShortcutCheatSheet even while composer is focused, and Esc dismisses it
+        await page.focus("#mgs-composer-input");
+        await page.keyboard.down("Control");
+        await page.keyboard.down("Shift");
+        await page.keyboard.press("Slash");
+        await page.keyboard.up("Shift");
+        await page.keyboard.up("Control");
+        await page.waitForSelector('[data-testid="shortcut-cheat-sheet-dialog"]', { visible: true, timeout: 5_000 });
+        await page.keyboard.press("Escape");
+        await page.waitForSelector('[data-testid="shortcut-cheat-sheet-dialog"]', { hidden: true, timeout: 5_000 });
+
+        expect(pageErrors).toEqual([]);
+      } finally {
+        await browser.close();
+      }
+    },
+    45_000,
+  );
 });

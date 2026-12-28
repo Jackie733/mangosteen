@@ -14,6 +14,10 @@ import {
 import { api, taskAttachmentUrl, type TaskDetailResponse } from "../../api.ts";
 import { buildPasteBlockHint, splitMessageWithPasteBlocks } from "../../lib/composerPaste.ts";
 import {
+  ESCAPE_INTERRUPT_WINDOW_MS,
+  useEscapeInterruptGuard,
+} from "../../lib/escapeInterrupt.ts";
+import {
   focusComposerInput,
   formatQuickNewTaskTooltip,
   getQuickNewTaskShortcutHint,
@@ -130,6 +134,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const openRightPanelTab = useUiStore((s) => s.openRightPanelTab);
   const selectTask = useUiStore((s) => s.selectTask);
   const showToast = useUiStore((s) => s.showToast);
+  const dismissToast = useUiStore((s) => s.dismissToast);
 
   const {
     data: hub,
@@ -251,6 +256,8 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const [handoffOpen, setHandoffOpen] = useState(false);
   const [rewindMessage, setRewindMessage] = useState<TaskMessage | null>(null);
   const retryingRef = useRef(false);
+  const stoppingRunRef = useRef(false);
+  const interruptToastIdRef = useRef<string | null>(null);
   const expandButtonRef = useRef<HTMLButtonElement | null>(null);
   const patchDraft = useDraftStore((s) => s.patchDraft);
   const currentTaskDraft = useDraftStore((s) =>
@@ -681,6 +688,58 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
       "Mangosteen");
 
   const isTaskBusy = Boolean(liveRun || pipelinePhase || backgroundBusy);
+  const canInterruptActiveRun = Boolean(
+    !desktopInboxOpen && selectedTaskId && (liveRun || detail?.isRunning),
+  );
+
+  useEffect(() => {
+    if (!canInterruptActiveRun && interruptToastIdRef.current) {
+      dismissToast(interruptToastIdRef.current);
+      interruptToastIdRef.current = null;
+    }
+  }, [canInterruptActiveRun, dismissToast]);
+
+  useEffect(() => {
+    if (interruptToastIdRef.current) {
+      dismissToast(interruptToastIdRef.current);
+      interruptToastIdRef.current = null;
+    }
+  }, [activeProjectId, selectedTaskId, dismissToast]);
+
+  useEscapeInterruptGuard({
+    active: canInterruptActiveRun,
+    onFirstPress: () => {
+      if (interruptToastIdRef.current) {
+        dismissToast(interruptToastIdRef.current);
+      }
+      interruptToastIdRef.current = showToast("再按一次 Esc 停止当前任务", "info", {
+        timeout: ESCAPE_INTERRUPT_WINDOW_MS,
+      });
+    },
+    onInterrupt: () => {
+      if (interruptToastIdRef.current) {
+        dismissToast(interruptToastIdRef.current);
+        interruptToastIdRef.current = null;
+      }
+      if (!selectedTaskId || stoppingRunRef.current) return;
+      stoppingRunRef.current = true;
+      const targetTaskId = selectedTaskId;
+      const targetProjectId = activeProjectId;
+      const targetRunId = liveRun?.id;
+      void api
+        .stopTask(targetTaskId, targetRunId, targetProjectId)
+        .then(() => {
+          invalidateProjectTasks(targetProjectId, targetTaskId);
+        })
+        .catch((err) => {
+          showToast(err instanceof Error ? err.message : "停止失败", "error");
+        })
+        .finally(() => {
+          stoppingRunRef.current = false;
+        });
+    },
+  });
+
   const refreshNoticeState = useQueryRefreshNoticeState(activeProjectId, selectedTaskId);
 
   // Enforce strict "1 Quiet 48px Header + AT MOST 1 Mutually-Exclusive Conditional Bar" budget:
