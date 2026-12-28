@@ -16,6 +16,7 @@ import {
   enqueueTurn,
   ensureTaskWorktreeMounted,
   getTask,
+  HUB_INTERRUPTED_ATTENTION_REASON,
   readProjectMeta,
   getTaskDiff,
   initProject,
@@ -41,9 +42,11 @@ import {
   updateReviewFindingDisposition,
   updateTaskIndexDiffStats,
   updateTaskMeta,
+  upsertTaskRun,
 } from "../../src/core/engine.ts";
 import { mutateTask, rebuildTaskIndex } from "../../src/core/task_store.ts";
 import { MAX_TASK_MESSAGES } from "../../src/core/types.ts";
+import { validateAgentRunRecord } from "../../src/core/validate/runs.ts";
 import { buildReviewPrompt, buildTurnPrompt } from "../../src/hub/prompt.ts";
 
 const tempDirs: string[] = [];
@@ -1188,5 +1191,141 @@ describe("Mangosteen v7 Core Task Engine & Worktree Lifecycle", () => {
     );
     expect(listTasks(repoRoot)[0]?.checksAllPassed).toBe(false);
     expect(listTasks(repoRoot)[0]?.derivedStatus).toBe("checks_failed");
+  });
+
+  test("validateAgentRunRecord enforces safe extension keys on nested reviewInput and reviewRetry", () => {
+    const validReviewInput = {
+      sourceMessageId: "msg-abc123",
+      codeTreeHash: "a".repeat(64),
+      baselineHead: "b".repeat(40),
+      baseBranchHead: "c".repeat(40),
+      nativeReadOnly: true,
+    };
+    const validReviewRetry = {
+      retryOfRunId: "run-prev1",
+      idempotencyKey: "retry-key-1",
+      requestHash: "d".repeat(64),
+    };
+    const baseRun = {
+      id: "run-next1",
+      taskId: "task-12345678",
+      action: "review",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "running",
+      startedAt: Date.now(),
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      logPath: "runs/run-next1.log",
+      reviewInput: validReviewInput,
+      reviewRetry: validReviewRetry,
+    };
+
+    expect(validateAgentRunRecord(baseRun).id).toBe("run-next1");
+
+    const badInput = Object.create(null) as Record<string, unknown>;
+    Object.assign(badInput, validReviewInput, { constructor: "evil" });
+    expect(() => validateAgentRunRecord({ ...baseRun, reviewInput: badInput })).toThrow("agentRun.reviewInput 包含非法字段名");
+
+    const badRetry = Object.create(null) as Record<string, unknown>;
+    Object.assign(badRetry, validReviewRetry, { prototype: "evil" });
+    expect(() => validateAgentRunRecord({ ...baseRun, reviewRetry: badRetry })).toThrow("agentRun.reviewRetry 包含非法字段名");
+  });
+
+  test("upsertTaskRun clears matching retried failure or hub_interrupted attention on durable acceptance while preserving unrelated PR/CI attention", async () => {
+    const { repoRoot } = makeTempGitRepo();
+    await initProject(repoRoot);
+    const task = await createTask(repoRoot, { title: "Review retry attention clearing" });
+    const reviewInput = {
+      sourceMessageId: "msg-src1",
+      codeTreeHash: "a".repeat(64),
+      baselineHead: "b".repeat(40),
+      baseBranchHead: "c".repeat(40),
+      nativeReadOnly: true,
+    };
+
+    // 1. hub_interrupted review failure -> durable retry acceptance clears HUB_INTERRUPTED_ATTENTION_REASON immediately.
+    await upsertTaskRun(repoRoot, task.id, {
+      id: "run-interrupted",
+      taskId: task.id,
+      action: "review",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "failed",
+      failureCategory: "hub_interrupted",
+      errorSummary: "Hub 重启后检测到中断的孤儿运行",
+      startedAt: Date.now() - 1000,
+      endedAt: Date.now(),
+      exitCode: null,
+      durationMs: 1000,
+      logPath: "runs/run-interrupted.log",
+      reviewInput,
+    });
+    await updateTaskMeta(repoRoot, task.id, { attentionReason: HUB_INTERRUPTED_ATTENTION_REASON });
+    expect(getTask(repoRoot, task.id).derivedStatus).toBe("needs_attention");
+
+    await upsertTaskRun(repoRoot, task.id, {
+      id: "run-retry-1",
+      taskId: task.id,
+      action: "review",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "running",
+      startedAt: Date.now(),
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      logPath: "runs/run-retry-1.log",
+      reviewInput,
+      reviewRetry: {
+        retryOfRunId: "run-interrupted",
+        idempotencyKey: "k-1",
+        requestHash: "e".repeat(64),
+      },
+    });
+    const inFlight = getTask(repoRoot, task.id, { runtime: { isRunning: true } });
+    expect(inFlight.state.attentionReason).toBeNull();
+    expect(inFlight.derivedStatus).toBe("running");
+
+    // 2. Unrelated PR/CI attention must NOT be cleared when retrying a failed review.
+    const prAttention = "PR #42 远端 CI 失败：unit-tests";
+    await upsertTaskRun(repoRoot, task.id, {
+      id: "run-retry-1",
+      taskId: task.id,
+      action: "review",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "failed",
+      errorSummary: "触发模型限流（429）",
+      startedAt: Date.now() - 500,
+      endedAt: Date.now(),
+      exitCode: 1,
+      durationMs: 500,
+      logPath: "runs/run-retry-1.log",
+      reviewInput,
+    });
+    await updateTaskMeta(repoRoot, task.id, { attentionReason: prAttention });
+
+    await upsertTaskRun(repoRoot, task.id, {
+      id: "run-retry-2",
+      taskId: task.id,
+      action: "review",
+      harness: "codex",
+      model: "gpt-5.4",
+      status: "running",
+      startedAt: Date.now(),
+      endedAt: null,
+      exitCode: null,
+      durationMs: 0,
+      logPath: "runs/run-retry-2.log",
+      reviewInput,
+      reviewRetry: {
+        retryOfRunId: "run-retry-1",
+        idempotencyKey: "k-2",
+        requestHash: "f".repeat(64),
+      },
+    });
+    expect(getTask(repoRoot, task.id).state.attentionReason).toBe(prAttention);
   });
 });

@@ -8,12 +8,11 @@ import { HubExecutor } from "../../src/hub/executor.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
-import { createBrowserTestHarness, FEED_VIEWPORT, readFeedScrollTop, seedLongConversation, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
+import { createBrowserTestHarness, FEED_VIEWPORT, openPlanFromRightPanel, readFeedScrollTop, seedLongConversation, waitForCondition, waitForFeedBottom, waitForRunCount } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
 
-describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
-  const runPlanAutoOpenTest = runTest;
+describe("Mangosteen v7 Browser E2E — Plan reading and quoting", () => {
   runTest("keeps plan quoting available during streamed chat scrolling and dismisses it for plan scrolling", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, { automation: { autoCheck: false, autoHeal: false } });
@@ -84,15 +83,11 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       );
       await page.waitForSelector('[data-testid="scroll-to-bottom-btn"]', { visible: true });
       await page.click('[data-testid="scroll-to-bottom-btn"]');
-      await page.waitForSelector('[data-testid="header-plan-pill"]');
-      await page.click('[data-testid="header-plan-pill"]');
+      await openPlanFromRightPanel(page);
       const preview = '[data-testid="plan-document-preview"]';
       const quoteButton = '[data-testid="plan-quote-add-btn"]';
       const planViewport = '#mgs-right-panel [data-slot="scroll-area-viewport"]';
       const codeViewport = `${preview} .console-msg-code-scroll [data-slot="scroll-area-viewport"]`;
-      await page.waitForSelector(preview);
-      // Settle the panel transition before capturing fixed-position button coordinates.
-      await page.waitForFunction(() => document.getElementById("mgs-right-panel")!.getAnimations().length === 0);
       await waitForFeedBottom(page);
 
       const selectText = async (text: string) => {
@@ -278,15 +273,12 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
 
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.click(`[data-testid="sidebar-task-${task.id}"]`);
-      await page.waitForSelector('[data-testid="header-plan-pill"]');
-      await page.click('[data-testid="header-plan-pill"]');
+      await openPlanFromRightPanel(page);
       await page.waitForFunction(
         (m: string) => (document.querySelector('[data-testid="plan-document-preview"]')?.textContent ?? "").includes(m),
         { timeout: 10_000 },
         marker1,
       );
-      // Wait for the right panel opening animation to settle so drag coordinates stay valid.
-      await new Promise((resolve) => setTimeout(resolve, 900));
 
       const quoteBtn = '[data-testid="plan-quote-add-btn"]';
 
@@ -601,10 +593,10 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     }
   }, 60_000);
 
-  runPlanAutoOpenTest("auto-opens the right Plan panel after a Plan run generates plan.md", async () => {
+  runTest("keeps focus and the Diff tab when a file-only plan finishes; opens only on request", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
-      name: "PlanAutoOpen",
+      name: "PlanReading",
       automation: { autoCheck: false, autoHeal: false },
     });
 
@@ -627,7 +619,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           }
           const planPath = planMatch[1]!;
           fs.mkdirSync(path.dirname(planPath), { recursive: true });
-          fs.writeFileSync(planPath, "# 自动打开的方案\n\nPLAN_AUTO_OPEN_MARKER\n", "utf8");
+          fs.writeFileSync(planPath, "# 仅输出文件的方案\n\nPLAN_FILE_ONLY\n", "utf8");
           options.onTraceEvent({
             type: "tool.start",
             turnIndex: 1,
@@ -648,7 +640,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           });
           // Hold the run open after the write: the panel must not pop open mid-run.
           await planGate;
-          options.onReplyText("技术方案已生成。");
+          // File only. No assistant prose.
           return { exitCode: 0 };
         })();
         return {
@@ -703,32 +695,33 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.type('[data-testid="composer-input"]', "分析需求并写技术方案");
       await page.click('[data-testid="composer-send-btn"]');
 
-      // The mock writes plan.md mid-run; the header pill appears once the
-      // detail refresh lands, but the run has not finished generating yet.
-      await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
-
-      // Let the Plan run finish: the right panel auto-opens on the Plan tab
-      // showing the generated document.
+      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
+      expect(await page.$('[data-testid="header-plan-pill"]')).toBeNull();
+      expect(await page.$('[data-testid="view-current-plan"]')).toBeNull();
+      await page.click('[data-testid="toggle-right-panel-btn"]');
+      const diff = '[data-testid="right-tab-diff"][aria-selected="true"]';
+      await page.waitForSelector(diff, { visible: true });
+      await page.type('[data-testid="composer-input"]', "保留草稿");
       releasePlanRun();
-      await page.waitForFunction(
-        () => {
-          const panel = document.getElementById("mgs-right-panel");
-          return Boolean(
-            panel &&
-            !panel.hasAttribute("inert") &&
-            panel.getAttribute("data-open") === "true" &&
-            (panel.textContent ?? "").includes("PLAN_AUTO_OPEN_MARKER"),
-          );
-        },
-        { timeout: 10_000 },
+      await page.waitForSelector('[data-testid="view-current-plan"]', { visible: true, timeout: 10_000 });
+      expect(await page.$(diff)).not.toBeNull();
+      expect(await page.$eval('[data-testid="composer-input"]', (input) =>
+        [document.activeElement === input, (input as HTMLTextAreaElement).value],
+      )).toEqual([true, "保留草稿"]);
+      await page.click('[data-testid="view-current-plan"]');
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="plan-document-preview"]')?.textContent?.includes("PLAN_FILE_ONLY"),
       );
-      expect(await page.$('[data-testid="right-tab-plan"]')).not.toBeNull();
 
-      // Closing it manually afterwards stays closed (no reopen loop).
-      await page.$eval('[data-testid="toggle-right-panel-btn"]', (button) => {
-        (button as HTMLButtonElement).click();
-      });
+      // The manual entry still opens the editable task document.
+      await page.locator('aria/编辑[role="button"]').setTimeout(5000).click();
+      await page.waitForSelector("#mgs-right-panel textarea", { visible: true, timeout: 5000 });
+      await page.type("#mgs-right-panel textarea", "MANUAL_EDIT");
+      await page.locator('aria/保存[role="button"]').setTimeout(5000).click();
+      await page.waitForFunction(() =>
+        document.querySelector('[data-testid="plan-document-preview"]')?.textContent?.includes("MANUAL_EDIT"),
+      );
+      await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.waitForFunction(
         () => document.getElementById("mgs-right-panel")?.hasAttribute("inert"),
         { timeout: 5_000 },
@@ -742,10 +735,10 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     }
   }, 60_000);
 
-  runPlanAutoOpenTest("auto-opens when a Plan run finishes before the first detail response", async () => {
+  runTest("keeps an early Plan response inline on mobile and readable after plan.md disappears", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
-      name: "PlanAutoOpenEarlyFinish",
+      name: "PlanReadingEarlyFinish",
       automation: { autoCheck: false, autoHeal: false },
     });
 
@@ -776,7 +769,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           const planPath = planMatch[1]!;
           fs.mkdirSync(path.dirname(planPath), { recursive: true });
           fs.writeFileSync(planPath, "# 首屏前完成的方案\n\nPLAN_EARLY_DETAIL_MARKER\n", "utf8");
-          options.onReplyText("技术方案已生成。");
+          options.onReplyText("# 首屏前完成的方案\n\nPLAN_EARLY_DETAIL_MARKER");
           return { exitCode: 0 };
         })();
         return {
@@ -823,7 +816,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     });
     try {
       const page: Page = await browser.newPage();
-      await page.setViewport({ width: 1440, height: 900 });
+      await page.setViewport({ width: 390, height: 844 });
       page.on("pageerror", (err) => { pageErrors.push(err instanceof Error ? err.message : String(err)); });
       await page.setRequestInterception(true);
       page.on("request", (request) => {
@@ -862,48 +855,25 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
-      // Release the delayed detail response: the already-finished Plan run must
-      // still auto-open the panel on its generated document.
       releaseDetails();
-      await page.waitForFunction(
-        () => {
-          const panel = document.getElementById("mgs-right-panel");
-          return Boolean(
-            panel &&
-            !panel.hasAttribute("inert") &&
-            (panel.textContent ?? "").includes("PLAN_EARLY_DETAIL_MARKER"),
-          );
-        },
-        { timeout: 10_000 },
-      );
-      expect(await page.$('[data-testid="right-tab-plan"]')).not.toBeNull();
-
-      // Browsing the completed task in a fresh session must stay closed: only
-      // dispatch-time registrations may auto-open, never a historical plan.md.
-      await page.$eval('[data-testid="toggle-right-panel-btn"]', (button) => {
-        (button as HTMLButtonElement).click();
-      });
-      await page.waitForFunction(
-        () => document.getElementById("mgs-right-panel")?.hasAttribute("inert"),
-        { timeout: 5_000 },
-      );
+      const readInline = async () => {
+        await page.waitForFunction(
+          () => document.querySelector('[data-testid^="msg-assistant-"]')?.textContent?.includes("首屏前完成的方案"),
+          { timeout: 10_000 },
+        );
+        expect(await page.$('[data-testid="view-current-plan"]')).toBeNull();
+        expect(await page.$('[data-testid="header-plan-pill"]')).toBeNull();
+        expect(await page.$eval("#mgs-right-panel", panel => panel.hasAttribute("inert"))).toBe(true);
+      };
+      await readInline();
       await page.reload({ waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
-
-      // Opening the root URL starts a fresh blank session; clicking the completed task also keeps the right panel closed.
-      await page.goto(server.url, { waitUntil: "networkidle0" });
-      await page.waitForSelector('[data-testid="new-task-canvas"]');
-      const taskId = fs
-        .readdirSync(path.join(repoRoot, ".mangosteen", "tasks"))
-        .find((name) => name.startsWith("task-"));
-      expect(taskId).toBeDefined();
-      await page.waitForSelector(`[data-testid="sidebar-task-${taskId}"]`, { timeout: 10_000 });
-      await page.click(`[data-testid="sidebar-task-${taskId}"]`);
-      await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
+      await readInline();
+      const taskId = new URL(page.url()).searchParams.get("task")!;
+      expect(taskId).toMatch(/^task-/);
+      fs.unlinkSync(path.join(repoRoot, ".mangosteen", "tasks", taskId, "plan.md"));
+      await page.reload({ waitUntil: "networkidle0" });
+      await readInline();
+      expect(await page.$('[data-testid="right-tab-plan"]')).toBeNull();
       expect(pageErrors).toEqual([]);
     } finally {
       releaseDetails();
@@ -912,13 +882,13 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     }
   }, 60_000);
 
-  runPlanAutoOpenTest("keeps the Plan panel closed when a delayed dispatch response returns after the run was consumed", async () => {
+  runTest("keeps a manually closed panel closed through completion and a delayed dispatch response", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
-      name: "PlanAutoOpenLateDispatch",
+      name: "PlanReadingLateDispatch",
       automation: { autoCheck: false, autoHeal: false },
     });
-    const task = await createTask(repoRoot, { title: "已有任务", mode: "plan" });
+    const task = await seedLongConversation(repoRoot, "已有任务", "PLAN-LATE-HISTORY");
 
     let releasePlanRun: () => void = () => {};
     const planGate = new Promise<void>((resolve) => {
@@ -940,8 +910,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           const planPath = planMatch[1]!;
           fs.mkdirSync(path.dirname(planPath), { recursive: true });
           fs.writeFileSync(planPath, "# 延迟派发的方案\n\nPLAN_LATE_DISPATCH_MARKER\n", "utf8");
-          // Keep the run open until the UI has observed it, so the panel opens
-          // from the live run/detail path rather than the dispatch response.
+          // Let the reader inspect and close the document while the run is still live.
           await planGate;
           options.onReplyText("技术方案已生成。");
           return { exitCode: 0 };
@@ -1013,45 +982,30 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await page.type('[data-testid="composer-input"]', "/plan 更新已有任务的技术方案");
       await page.click('[data-testid="composer-send-btn"]');
 
-      // The run writes plan.md mid-run; the header pill appears, but the held
-      // run keeps the panel closed until it actually finishes.
-      await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
-      expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
-
+      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
+      await openPlanFromRightPanel(page);
+      await page.click('[data-testid="toggle-right-panel-btn"]');
+      await page.waitForFunction(() => document.getElementById("mgs-right-panel")?.hasAttribute("inert"));
+      await page.waitForFunction(() => !document.getElementById("mgs-right-panel")?.getAnimations().length);
+      await page.$eval(FEED_VIEWPORT, el => { el.scrollTop = 80; });
+      await page.waitForFunction(selector => document.querySelector(selector)?.scrollTop === 80, {}, FEED_VIEWPORT);
+      const readingPosition = await readFeedScrollTop(page);
       releasePlanRun();
-      await page.waitForFunction(
-        () => {
-          const panel = document.getElementById("mgs-right-panel");
-          return Boolean(
-            panel &&
-            !panel.hasAttribute("inert") &&
-            (panel.textContent ?? "").includes("PLAN_LATE_DISPATCH_MARKER"),
-          );
-        },
-        { timeout: 10_000 },
-      );
-      expect(await page.$('[data-testid="right-tab-plan"]')).not.toBeNull();
-
-      // The user closes the auto-opened panel before the dispatch response
-      // arrives. The late response must not revive this consumed run.
-      await page.$eval('[data-testid="toggle-right-panel-btn"]', (button) => {
-        (button as HTMLButtonElement).click();
-      });
-      await page.waitForFunction(
-        () => document.getElementById("mgs-right-panel")?.hasAttribute("inert"),
-        { timeout: 5_000 },
-      );
+      await page.waitForSelector('[data-testid="view-current-plan"]', { visible: true, timeout: 10_000 });
+      expect(Math.abs(await readFeedScrollTop(page) - readingPosition)).toBeLessThan(3);
+      expect(await page.$eval("#mgs-right-panel", panel => panel.hasAttribute("inert"))).toBe(true);
 
       await page.evaluate(() => {
         (window as unknown as { __mgsReleaseTurn?: () => void }).__mgsReleaseTurn?.();
       });
       // The composer clears its draft only after the dispatch response resumes,
-      // which proves the late registration path has run.
+      // which proves the held response has been processed.
       await page.waitForFunction(
         () => document.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]')?.value === "",
         { timeout: 5_000 },
       );
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      expect(Math.abs(await readFeedScrollTop(page) - readingPosition)).toBeLessThan(3);
       expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
       expect(pageErrors).toEqual([]);
     } finally {
@@ -1065,10 +1019,10 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
     }
   }, 60_000);
 
-  runPlanAutoOpenTest.each(["after", "before"] as const)("keeps the Plan panel closed after a late dispatch response when navigating %s observing the run", async (navigate) => {
+  runTest.each(["after", "before"] as const)("keeps the Plan panel closed after a late dispatch response when navigating %s observing the run", async (navigate) => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
-      name: "PlanAutoOpenAbandonedDispatch",
+      name: "PlanReadingAbandonedDispatch",
       automation: { autoCheck: false, autoHeal: false },
     });
     const planTask = await createTask(repoRoot, { title: "计划任务 A", mode: "plan" });
@@ -1180,14 +1134,14 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
           () => typeof (window as unknown as { __mgsStartTurn?: () => void }).__mgsStartTurn === "function",
           { timeout: 10_000 },
         );
-        expect(await page.$('[data-testid="header-plan-pill"]')).toBeNull();
+        expect(await page.$('[data-testid="right-tab-plan"]')).toBeNull();
       } else {
-        await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
+        await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
       }
       expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       // Switch away while the Plan run is still gated. Task A finishes in the
-      // background; its abandoned observation must not open the panel later.
+      // background. Neither task should have its panel opened by that response.
       await page.click(`[data-testid="sidebar-task-${otherTask.id}"]`);
       await page.waitForFunction(
         (title) =>
@@ -1206,6 +1160,8 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
       await waitForRunCount(repoRoot, planTask.id, 1);
       expect(getTask(repoRoot, planTask.id).state.runs.at(-1)?.status).toBe("succeeded");
 
+      expect(await page.$('[data-testid="view-current-plan"]')).toBeNull();
+      expect(await page.$eval("#mgs-right-panel", panel => panel.hasAttribute("inert"))).toBe(true);
       // Return to task A before the held dispatch response is released.
       await page.click(`[data-testid="sidebar-task-${planTask.id}"]`);
       await page.waitForFunction(
@@ -1216,7 +1172,7 @@ describe("Mangosteen v7 Browser E2E — Plan Quoting & Auto-Open", () => {
         { timeout: 10_000 },
         "计划任务 A",
       );
-      await page.waitForSelector('[data-testid="header-plan-pill"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
       expect(await page.$eval("#mgs-right-panel", (panel) => panel.hasAttribute("inert"))).toBe(true);
 
       await page.evaluate(() => {

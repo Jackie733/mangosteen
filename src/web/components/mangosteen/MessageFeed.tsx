@@ -8,6 +8,7 @@ import {
   ClipboardType,
   Copy,
   FileCode2,
+  FileText,
   RotateCcw,
   Square,
   Undo2,
@@ -34,6 +35,7 @@ import {
   findMessageScratchHtmlFiles,
   hasInlinePreviewableHtmlBlock,
 } from "../../lib/htmlSandbox.ts";
+import { resolvePlanLinkMessageId } from "../../lib/planLink.ts";
 import { formatCompactTokens } from "../../lib/runUsage.ts";
 import {
   findLastTimelineStepSeq,
@@ -327,6 +329,7 @@ function AssistantMessageItem({
   isBusy,
   msg,
   runRecord,
+  showPlanLink,
   liveRun,
   settledDelta,
   streaming,
@@ -346,6 +349,7 @@ function AssistantMessageItem({
   isBusy: boolean;
   msg?: TaskMessage;
   runRecord?: AgentRunRecord;
+  showPlanLink?: boolean;
   liveRun?: LiveRunInfo;
   settledDelta?: LiveDeltaState;
   streaming: boolean;
@@ -863,6 +867,21 @@ function AssistantMessageItem({
         </div>
       </MarkdownMediaProvider>
 
+      {showPlanLink && (
+        <Button
+          type="button"
+          size="xs"
+          variant="outline"
+          className="mt-2"
+          data-testid="view-current-plan"
+          title="打开当前任务的最新方案"
+          onClick={() => showRightPanelTab("plan")}
+        >
+          <FileText aria-hidden="true" className="size-3.5" />
+          查看方案
+        </Button>
+      )}
+
       {unreferencedAttachments.length > 0 && (
         <AttachmentPreview
           attachments={unreferencedAttachments}
@@ -1153,6 +1172,7 @@ export function MessageFeed({
   projectId,
   taskId,
   messages,
+  planMarkdown,
   optimisticMessages = EMPTY_OPTIMISTIC_MESSAGES,
   runs = [],
   activeRun,
@@ -1169,6 +1189,7 @@ export function MessageFeed({
   projectId: string | null;
   taskId: string | null;
   messages: TaskMessage[];
+  planMarkdown?: string | null;
   optimisticMessages?: OptimisticUserMessage[];
   runs?: AgentRunRecord[];
   activeRun: LiveRunInfo | null;
@@ -1202,6 +1223,12 @@ export function MessageFeed({
     for (const r of runs) map.set(r.id, r);
     return map;
   }, [runs]);
+
+  // There is one mutable document per task. Never attach it to every historical Plan reply.
+  const planLinkId = useMemo(
+    () => resolvePlanLinkMessageId({ messages, runs, planMarkdown }),
+    [messages, runs, planMarkdown],
+  );
 
   const handleReuseAttachment = useCallback(
     async (meta: AttachmentMeta) => {
@@ -1914,6 +1941,7 @@ export function MessageFeed({
               isBusy={isBusy}
               msg={msg}
               runRecord={runRecord}
+              showPlanLink={msg.id === planLinkId}
               streaming={false}
               defaultExpandedSteps={false}
               isLastAssistant={msg.id === lastAssistantMsgId}

@@ -68,13 +68,7 @@ import {
   resolveNextEffortForModelSwitch,
   splitFavoriteRunnerModelOptions,
 } from "../../src/web/lib/models.ts";
-import {
-  adoptPlanFallbackRun,
-  evaluatePlanAutoOpen,
-  isPlanDispatchIntent,
-  togglePlanCommandPrefix,
-  type PlanRunRecord,
-} from "../../src/web/lib/planAutoOpen.ts";
+import { togglePlanCommandPrefix } from "../../src/web/lib/composerCommands.ts";
 import {
   getIncompatibleSlashCommand,
   PLAN_QUOTE_MAX_COUNT,
@@ -118,7 +112,6 @@ import {
   filterUnconfirmedOptimisticQueued,
   useOptimisticStore,
 } from "../../src/web/stores/optimisticStore.ts";
-import { usePlanAutoOpenStore } from "../../src/web/stores/planAutoOpenStore.ts";
 import {
   pipelinePhaseKey,
   SETTLED_RUN_TTL_MS,
@@ -220,7 +213,6 @@ beforeEach(() => {
   queryClient.clear();
   useOptimisticStore.getState().resetAll();
   useDraftStore.setState({ draftsByKey: {} });
-  usePlanAutoOpenStore.setState({ runsByTask: {}, consumedRunIdsByTask: {} });
   clearMarkdownBlockStateCache();
 });
 
@@ -949,33 +941,8 @@ describe("Web State, Stores & Pure UI Logic Property Tests (Historical Bug Fixes
     );
   });
 
-  test("[1fae3b2f6, bea83fc6b, 3d1c727dd, 6afd2f16f, 46b2b9725, 333ecf63f] planAutoOpen, planQuotes/draftStore, unread watermarks, optimisticStore, smoothCursor, turnRail & scroll anchor", () => {
-    // 1. adoptPlanFallbackRun terminates on cycles; usePlanAutoOpenStore is one-shot & honors tombstones
-    const cyclicRuns: PlanRunRecord[] = [
-      { id: "r1", action: "plan", status: "failed", parentRunId: "r2", endedAt: 100 },
-      { id: "r2", action: "plan", status: "succeeded", parentRunId: "r1", endedAt: 200 },
-    ];
-    const adopted = adoptPlanFallbackRun({ taskKey: "p::t", runId: "r1", baselinePlanMarkdown: null }, cyclicRuns);
-    expect(adopted?.taskKey).toBe("p::t");
-    expect(
-      evaluatePlanAutoOpen({
-        taskKey: "p::t",
-        pending: { taskKey: "p::t", runId: "r2", baselinePlanMarkdown: "# Same" },
-        registeredPlanRun: null,
-        runningPlanRunId: null,
-        planMarkdown: "# Same",
-        preRunPlanMarkdown: "# Same",
-        alreadyOpenedPlanMarkdown: null,
-        runFinished: true,
-        runStatus: "succeeded",
-        consumedRunIds: new Set(),
-      }).open,
-    ).toBe(false);
-
-    usePlanAutoOpenStore.getState().markPlanRunConsumed("p::t", "r-done");
-    usePlanAutoOpenStore.getState().registerPlanRun({ taskKey: "p::t", runId: "r-done", baselinePlanMarkdown: null });
-    expect(usePlanAutoOpenStore.getState().takePlanRun("p::t")).toBeNull();
-    expect(isPlanDispatchIntent({ mode: "plan", text: "/review check this" })).toBe(false);
+  test("[1fae3b2f6, bea83fc6b, 3d1c727dd, 6afd2f16f, 46b2b9725, 333ecf63f] composer commands, planQuotes/draftStore, unread watermarks, optimisticStore, smoothCursor, turnRail & scroll anchor", () => {
+    // 1. The Plan prefix is reversible.
     expect(togglePlanCommandPrefix(togglePlanCommandPrefix("design auth"))).toBe("design auth");
 
     // 2. Plan quotes Unicode code-point quota + draftStore clearAfterSend preserves in-flight edits

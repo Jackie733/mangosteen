@@ -53,11 +53,7 @@ import {
   resolveNodeHarnesses,
   resolveNodeModelVisibility,
 } from "../../lib/nodeScope.ts";
-import {
-  hasCoreSlashCommand,
-  isPlanDispatchIntent,
-  togglePlanCommandPrefix,
-} from "../../lib/planAutoOpen.ts";
+import { hasCoreSlashCommand, togglePlanCommandPrefix } from "../../lib/composerCommands.ts";
 import {
   applyAuthoritativeTaskDetail,
   invalidateProjectTasks,
@@ -92,8 +88,7 @@ import {
   optimisticTaskKey,
   useOptimisticStore,
 } from "../../stores/optimisticStore.ts";
-import { usePlanAutoOpenStore } from "../../stores/planAutoOpenStore.ts";
-import { pipelinePhaseKey, useStreamStore } from "../../stores/streamStore.ts";
+import { useStreamStore } from "../../stores/streamStore.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { Badge } from "../ui/badge.tsx";
 import { Button } from "../ui/button.tsx";
@@ -147,14 +142,14 @@ export interface SlashEntry {
 }
 
 const CORE_SLASH_COMMANDS: SlashEntry[] = [
-  { kind: "command", id: "plan", label: "/plan", description: "生成或更新 plan.md", insertText: "/plan " },
+  { kind: "command", id: "plan", label: "/plan", description: "讨论或完善方案", insertText: "/plan " },
   { kind: "command", id: "review", label: "/review", description: "审查当前 Diff", insertText: "/review" },
   { kind: "command", id: "check", label: "/check", description: "运行项目 Checks", insertText: "/check" },
   { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
 ];
 
 const GENERAL_SLASH_COMMANDS: SlashEntry[] = [
-  { kind: "command", id: "plan", label: "/plan", description: "生成或更新 plan.md", insertText: "/plan " },
+  { kind: "command", id: "plan", label: "/plan", description: "讨论或完善方案", insertText: "/plan " },
   { kind: "command", id: "compact", label: "/compact", description: "压缩上下文", insertText: "/compact" },
 ];
 
@@ -217,7 +212,6 @@ export function Composer({
   projectId,
   taskId,
   worktreePath = null,
-  planMarkdown,
   taskRuns,
   taskMessages = [],
   taskClosed,
@@ -229,12 +223,6 @@ export function Composer({
   projectId: string | null;
   taskId: string | null;
   worktreePath?: string | null;
-  /**
-   * Current plan.md, captured before dispatch as the next Plan run's baseline.
-   * `undefined` means the task detail has not loaded yet, so no reliable
-   * before-value exists.
-   */
-  planMarkdown: string | null | undefined;
   taskRuns: AgentRunRecord[];
   taskMessages?: TaskMessage[];
   taskClosed: boolean;
@@ -261,7 +249,6 @@ export function Composer({
   const setGlobalSettingsOpen = useUiStore((s) => s.setGlobalSettingsOpen);
   const setAddProjectOpen = useUiStore((s) => s.setAddProjectOpen);
   const showToast = useUiStore((s) => s.showToast);
-  const registerPlanRun = usePlanAutoOpenStore((s) => s.registerPlanRun);
 
   const rememberedTarget = useLastModelStore((s) => s.targetsByProject[projectKey] ?? null);
   const rememberModel = useLastModelStore((s) => s.rememberModel);
@@ -551,7 +538,6 @@ export function Composer({
     }
     const { text: assembledText, pasteBlockHints } = assembleTextWithPasteBlocks(userText, pasteBlocks);
     const text = serializePlanQuotes(assembledText, planQuotes);
-    const planIntent = isPlanDispatchIntent({ mode: "auto", text });
     const slashMatch = /^\/(plan|review|check|compact)(?:\s|$)/i.exec(text.trim());
     const slashCommand = slashMatch ? (slashMatch[1]!.toLowerCase() as "plan" | "review" | "check" | "compact") : undefined;
     const sentAt = Date.now();
@@ -680,20 +666,6 @@ export function Composer({
           currentSelectedTaskId: selection.selectedTaskId,
           currentSelectionVersion: selection.taskSelectionVersion,
         });
-        if (
-          shouldAutoSelect &&
-          planIntent &&
-          dispatched?.kind === "dispatched" &&
-          dispatched.runId
-        ) {
-          // Register before selectTask so the run is observable even if it
-          // finishes before the brand-new task's first detail response.
-          registerPlanRun({
-            taskKey: pipelinePhaseKey(projectId, res.detail.state.id),
-            runId: dispatched.runId,
-            baselinePlanMarkdown: null,
-          });
-        }
         if (opts.stayNewAfterCreate) {
           showToast(`已在后台启动：${res.detail.state.title}`, "success", {
             action: {
@@ -721,7 +693,6 @@ export function Composer({
         }
       } else {
         const dispatchMode = opts.dispatch ?? (isBusy ? "queue" : "send");
-        const { taskSelectionVersion } = useUiStore.getState();
         const baselineLastMessageId = taskMessages[taskMessages.length - 1]?.id ?? null;
         const baselineQueuedIds = queuedTurns.map((q) => q.id);
 
@@ -786,21 +757,6 @@ export function Composer({
         void queryClient.invalidateQueries({ queryKey: qk.hub });
         void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
 
-        const selection = useUiStore.getState();
-        if (
-          planIntent &&
-          // Returning to the task does not restore observation of this dispatch.
-          selection.taskSelectionVersion === taskSelectionVersion &&
-          selection.selectedTaskId === taskId &&
-          res.result.kind === "dispatched" &&
-          res.result.runId
-        ) {
-          registerPlanRun({
-            taskKey: pipelinePhaseKey(projectId, taskId),
-            runId: res.result.runId,
-            baselinePlanMarkdown: planMarkdown,
-          });
-        }
         if (res.result.kind === "queued") {
           showToast("已加入待发队列，本轮结束后自动执行", "info");
         } else if (res.result.kind === "steered") {
