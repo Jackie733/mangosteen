@@ -538,6 +538,7 @@ describe("High-Severity Invariant Hardening Regressions", () => {
           id: "codex",
           label: "Codex",
           subscription: "test",
+          billingMode: "subscription",
           installed: true,
           executable: process.execPath,
           models: [{ id: "gpt", label: "gpt", tier: "balanced", source: "detected" }],

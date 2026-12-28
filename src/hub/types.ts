@@ -57,6 +57,8 @@ export interface HarnessInfo {
   defaultModel: string | null;
   detectedAt: number;
   note?: string;
+  /** Positively verified billing mode detected from local CLI auth config/env; absent or `"api"` fails closed to `"api"`. */
+  billingMode?: RunBillingMode;
   /** Harness-native slash commands eligible for Composer discovery and protocol passthrough. */
   slashCommands?: HarnessSlashCommand[];
 }

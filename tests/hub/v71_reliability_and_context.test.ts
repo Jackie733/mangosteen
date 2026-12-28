@@ -1,4 +1,3 @@
-import { taskRunsDir } from "../../src/core/task_store.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -10,19 +9,25 @@ import {
   createTaskWorktree,
   detectWorktreeFileOverlaps,
   enqueueTurn,
+  getTask,
+  HUB_INTERRUPTED_ATTENTION_REASON,
   initProject,
   readTaskState,
   rewindTaskToMessage,
   runTaskChecks,
+  taskRunsDir,
   tasksIndexPath,
   updateProjectConfig,
+  updateTaskMeta,
   upsertTaskRun,
 } from "../../src/core/engine.ts";
 import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import type { HarnessRunDriver } from "../../src/hub/drivers/types.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { buildReviewPromptWithMetrics, buildTurnPromptWithMetrics } from "../../src/hub/prompt.ts";
+import { resolveQuotaPool } from "../../src/hub/pricing.ts";
 import { recoveryHint, classifyRateLimitOrQuotaError, pickEligibleTarget } from "../../src/hub/routing.ts";
+import { clearModelCooldown } from "../../src/hub/telemetry.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 import { startMangosteenServer, type MangosteenServerHandle } from "../../src/server/index.ts";
 import { createTaskInvalidationCoalescer, invalidateProjectTasks, qk, queryClient } from "../../src/web/queries.ts";
@@ -54,11 +59,13 @@ function makeTempGitRepo(prefix = "mgs-v71-"): string {
 function makeHarness(
   id: "codex" | "agy" | "acp",
   models: Array<{ id: string; tier?: "sota" | "balanced" | "fast" }>,
+  billingMode: "subscription" | "api" | "free" | null = id === "codex" || id === "agy" ? "subscription" : null,
 ): HarnessInfo {
   return {
     id,
     label: id.toUpperCase(),
     subscription: "test",
+    ...(billingMode ? { billingMode } : {}),
     installed: true,
     executable: process.execPath,
     defaultModel: models[0]!.id,
@@ -85,6 +92,7 @@ async function waitForIdle(executor: HubExecutor, root: string, taskId: string, 
 }
 
 afterEach(() => {
+  clearModelCooldown();
   while (serverHandles.length > 0) serverHandles.pop()!.stop();
   queryClient.clear();
   if (prevHubDir === undefined) delete process.env.MANGOSTEEN_HUB_DIR;
@@ -250,7 +258,128 @@ describe("v7.1 Area 2: Failure classification, cancellable checks/pipeline, cool
     expect(recoveryHint("quota exhausted", "quota_exhausted", now)?.message).toContain("未知");
     expect(recoveryHint("reset_at: 2026-12-01T11:00:00Z", "quota_exhausted", now)?.cooldownMs).toBe(3600_000);
     expect(recoveryHint("401 invalid_token", null, now)?.message).toContain("重新登录");
+    expect(recoveryHint("HTTP 401 Unauthorized", null, now)?.message).toContain("模型认证失败");
+    expect(recoveryHint("status_code: 401", null, now)?.message).toContain("模型认证失败");
     expect(recoveryHint("timeout", null, now)).toBeUndefined();
+
+    // P1 #1: Ordinary numeric 401 mentions must NOT be misclassified as auth failures.
+    expect(recoveryHint("Error on line 401: unexpected token", null, now)).toBeUndefined();
+    expect(recoveryHint("completed in 401ms with exit 1", null, now)).toBeUndefined();
+    expect(recoveryHint("401 tests failed", null, now)).toBeUndefined();
+
+    // P1 #1: Genuine rate_limit / quota_exhausted must evaluate BEFORE auth heuristics
+    // even if an earlier tool log tail mentioned 401 or invalid_token.
+    const rateWithEarlier401 = recoveryHint(
+      "curl output: HTTP 401 invalid_token\nprovider response: 429 Retry-After: 45",
+      "rate_limit",
+      now,
+    );
+    expect(rateWithEarlier401?.message).toContain("429");
+    expect(rateWithEarlier401?.message).toContain("45 秒");
+    expect(rateWithEarlier401?.cooldownMs).toBe(45_000);
+
+    const quotaWithEarlier401 = recoveryHint(
+      "earlier log: HTTP 401 Unauthorized\nquota exceeded reset_at: 2026-12-01T11:00:00Z",
+      "quota_exhausted",
+      now,
+    );
+    expect(quotaWithEarlier401?.message).toContain("额度已耗尽");
+    expect(quotaWithEarlier401?.cooldownMs).toBe(3600_000);
+  });
+
+  test("PostRunPipeline does not misclassify rawLog 401 noise as auth error and preserves 429 cooldown", async () => {
+    const repo = makeTempGitRepo("mgs-v71-recovery-401-");
+    await initProject(repo, { automation: { autoCheck: false, autoHeal: false } });
+    const task = await createTask(repo, { title: "Recovery classification" });
+
+    let mode: "line401" | "rate429With401Log" = "line401";
+    const mockDriver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: process.execPath, args: ["-e", "process.exit(0)"], displayCommand: "mock", stdioPipe: true }),
+      capabilities: () => ({ steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false }),
+      attach: (_child, options) => ({
+        driverId: "mock",
+        capabilities: { steerMode: "cancel_and_continue", tokenStreaming: true, nativeResume: false },
+        done: (async () => {
+          if (mode === "line401") {
+            options.onDisplayText("Running test suite... failed at src/app.ts line 401 (401ms)\n");
+            return { exitCode: 1, errorMessage: "Build failed at src/app.ts:401" };
+          }
+          options.onDisplayText("Earlier tool output: HTTP 401 invalid_token\n");
+          return { exitCode: 1, errorMessage: "HTTP 429 Too Many Requests, Retry-After: 90" };
+        })(),
+        cancel: () => {},
+        flush: () => {},
+        readReplyTail: () => "",
+      }),
+    };
+
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }])],
+      driverRegistry: new RunDriverRegistry([mockDriver]),
+    });
+
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "run build",
+      runnerOverride: { harness: "codex", model: "gpt-5.4" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    const run1 = readTaskState(repo, task.id).runs.at(-1)!;
+    expect(run1.status).toBe("failed");
+    expect(run1.errorSummary).toBe("Build failed at src/app.ts:401");
+    expect(run1.errorSummary).not.toContain("认证失败");
+
+    mode = "rate429With401Log";
+    await executor.dispatchTaskTurn(repo, task.id, {
+      text: "retry after build",
+      runnerOverride: { harness: "codex", model: "gpt-5.4" },
+    });
+    await waitForIdle(executor, repo, task.id);
+    const run2 = readTaskState(repo, task.id).runs.at(-1)!;
+    expect(run2.status).toBe("failed");
+    expect(run2.failureCategory).toBe("rate_limit");
+    expect(run2.rateLimited).toBe(true);
+    expect(run2.errorSummary).toContain("429");
+    expect(run2.errorSummary).toContain("90 秒");
+    executor.shutdownAll();
+  });
+
+  test("pickEligibleTarget evaluates all custom ACP agents/pools and rejects unverified API-mode Codex/AGY", () => {
+    // P2 #5: Multiple custom ACP agents share one HarnessInfo (`id: "acp"`); do not break after agent-a.
+    const acp = makeHarness("acp", [
+      { id: "agent-a/fast", tier: "fast" },
+      { id: "agent-b/pro", tier: "sota" },
+    ]);
+    const pickedAcp = pickEligibleTarget({
+      current: { harness: "acp", model: "agent-a/main" },
+      harnesses: [acp],
+      billingOverrides: { "agent-a": "subscription", "agent-b": "subscription" },
+    });
+    expect(pickedAcp).toEqual({ harness: "acp", model: "agent-b/pro" });
+
+    // C2 Finding #2: Codex/AGY default fail-closed to "api" unless subscription/free is positively verified.
+    expect(resolveQuotaPool("codex", "gpt-5.4").billingMode).toBe("api");
+    expect(resolveQuotaPool("agy", "gemini-4-hydrogen").billingMode).toBe("api");
+    expect(resolveQuotaPool("codex", "gpt-5.4", { detectedBillingMode: "subscription" }).billingMode).toBe("subscription");
+    expect(resolveQuotaPool("codex", "gpt-5.4", { detectedBillingMode: "api" }).billingMode).toBe("api");
+
+    const apiCodex = makeHarness("codex", [{ id: "gpt-5.4", tier: "sota" }], "api");
+    const unverifiedAgy = makeHarness("agy", [{ id: "gemini-4-hydrogen", tier: "sota" }], null);
+    expect(pickEligibleTarget({ harnesses: [apiCodex, unverifiedAgy] })).toBeNull();
+    expect(
+      pickEligibleTarget({
+        current: { harness: "codex", model: "gpt-5.4" },
+        harnesses: [apiCodex, unverifiedAgy],
+      }),
+    ).toBeNull();
+
+    // Explicit billingOverride or verified subscription admits the target cleanly.
+    expect(
+      pickEligibleTarget({
+        harnesses: [apiCodex, makeHarness("agy", [{ id: "gemini-4-hydrogen", tier: "sota" }], "subscription")],
+      }),
+    ).toEqual({ harness: "agy", model: "gemini-4-hydrogen" });
   });
 
   test("runTaskChecks aborts running slow check cleanly when AbortSignal fires", async () => {
@@ -730,4 +859,471 @@ describe("Review retry API", () => {
     expect((await post({ ...body, revision: state().revision })).status).toBe(409);
     expect(count()).toBe(1);
   }, 20000);
+
+  test("retrying a hub_interrupted review clears attentionReason and transitions through running to clean state", async () => {
+    const root = makeTempGitRepo("mgs-v71-review-orphan-");
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Hub interrupted review retry" });
+    const tree = await createTaskWorktree(root, id);
+    fs.writeFileSync(path.join(tree.path!, "src/shared.ts"), "interrupted\n");
+
+    let resolveRetryRun: ((r: { exitCode: number }) => void) | null = null;
+    let attempts = 0;
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" }),
+      attach: (_child, options) => {
+        attempts++;
+        if (attempts === 1) {
+          return {
+            driverId: "mock",
+            capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+            done: Promise.resolve({ exitCode: 1, errorMessage: "initial fail" }),
+            cancel() {}, flush() {}, readReplyTail: () => "",
+          };
+        }
+        const done = new Promise<{ exitCode: number }>((resolve) => {
+          resolveRetryRun = (res) => {
+            options.onReplyText("审查通过");
+            resolve(res);
+          };
+        });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+          done,
+          cancel() {}, flush() {}, readReplyTail: () => "",
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "first" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+    });
+    await executor.dispatchTaskTurn(root, id, {
+      text: "/review orphan check",
+      runnerOverride: { harness: "codex", model: "first" },
+    });
+    await waitForIdle(executor, root, id);
+
+    // Simulate Hub crash while the review run was still running, then recoverOrphanedRuns on restart.
+    const originalRun = readTaskState(root, id).runs[0]!;
+    await upsertTaskRun(root, id, {
+      ...originalRun,
+      status: "running",
+      endedAt: null,
+      exitCode: null,
+      failureCategory: undefined,
+      errorSummary: undefined,
+      hubPid: 99999999,
+    });
+    await updateTaskMeta(root, id, { attentionReason: null });
+    await executor.recoverOrphanedRuns([root]);
+
+    const afterRecover = readTaskState(root, id);
+    expect(afterRecover.runs[0]?.failureCategory).toBe("hub_interrupted");
+    expect(afterRecover.attentionReason).toBe(HUB_INTERRUPTED_ATTENTION_REASON);
+    expect(getTask(root, id).derivedStatus).toBe("needs_attention");
+
+    const server = await startMangosteenServer({ root, port: 0, hubMode: false, writeDiscovery: false, executor });
+    serverHandles.push(server);
+
+    const retryRes = await fetch(`${server.url}/api/tasks/${id}/retry`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        runId: originalRun.id,
+        revision: afterRecover.revision,
+        idempotencyKey: "retry-orphan-1",
+      }),
+    });
+    expect(retryRes.status).toBe(200);
+
+    // While retry is in-flight, attentionReason is already cleared and derivedStatus is "running".
+    const duringRetry = getTask(root, id, { runtime: executor.getRuntimeSignalsForRoot(root).get(id) });
+    expect(duringRetry.state.attentionReason).toBeNull();
+    expect(duringRetry.derivedStatus).toBe("running");
+
+    resolveRetryRun!({ exitCode: 0 });
+    await waitForIdle(executor, root, id);
+
+    const finalDetail = getTask(root, id);
+    expect(finalDetail.state.attentionReason).toBeNull();
+    expect(finalDetail.derivedStatus).not.toBe("needs_attention");
+    expect(finalDetail.state.runs.at(-1)?.status).toBe("succeeded");
+  }, 20000);
+
+  test("cancelling an in-flight retry leaves clean non-attention state with no stale attentionReason", async () => {
+    const root = makeTempGitRepo("mgs-v71-review-cancel-");
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Cancel retry" });
+    const tree = await createTaskWorktree(root, id);
+    fs.writeFileSync(path.join(tree.path!, "src/shared.ts"), "cancel-test\n");
+
+    let attempts = 0;
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" }),
+      attach: () => {
+        attempts++;
+        if (attempts === 1) {
+          return {
+            driverId: "mock",
+            capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+            done: Promise.resolve({ exitCode: 1, errorMessage: "429 rate limit" }),
+            cancel() {}, flush() {}, readReplyTail: () => "",
+          };
+        }
+        let finish!: (res: { exitCode: number | null }) => void;
+        const done = new Promise<{ exitCode: number | null }>((resolve) => {
+          finish = resolve;
+        });
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+          done,
+          cancel() {
+            finish({ exitCode: null });
+          },
+          flush() {},
+          readReplyTail: () => "",
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "first" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+    });
+    await executor.dispatchTaskTurn(root, id, {
+      text: "/review cancel check",
+      runnerOverride: { harness: "codex", model: "first" },
+    });
+    await waitForIdle(executor, root, id);
+    const failed = readTaskState(root, id);
+    expect(failed.attentionReason).toContain("触发模型限流（429）");
+
+    const retryRunId = await executor.retryReview(root, id, {
+      runId: failed.runs[0]!.id,
+      revision: failed.revision,
+      idempotencyKey: "cancel-retry-1",
+    });
+
+    const during = getTask(root, id, { runtime: executor.getRuntimeSignalsForRoot(root).get(id) });
+    expect(during.state.attentionReason).toBeNull();
+    expect(during.derivedStatus).toBe("running");
+
+    const cancelled = await executor.cancelTaskRun(root, id, retryRunId, { waitForSettleMs: 5000 });
+    expect(cancelled).toBe(true);
+    await waitForIdle(executor, root, id);
+
+    const afterCancel = getTask(root, id);
+    expect(afterCancel.state.runs.at(-1)?.status).toBe("cancelled");
+    expect(afterCancel.state.attentionReason).toBeNull();
+    expect(afterCancel.derivedStatus).not.toBe("needs_attention");
+  }, 20000);
+
+  test("supports chained retry (run1 failed -> run2 failed -> run3 succeeds) and preserves unrelated PR attention", async () => {
+    const root = makeTempGitRepo("mgs-v71-review-chain-");
+    await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+    const { id } = await createTask(root, { title: "Chained retry" });
+    const tree = await createTaskWorktree(root, id);
+    fs.writeFileSync(path.join(tree.path!, "src/shared.ts"), "chain-test\n");
+
+    let attempts = 0;
+    const driver: HarnessRunDriver = {
+      id: "mock",
+      canHandle: () => true,
+      resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+      capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" }),
+      attach: (_child, options) => {
+        attempts++;
+        if (attempts === 1) {
+          return {
+            driverId: "mock",
+            capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+            done: Promise.resolve({ exitCode: 1, errorMessage: "429 rate limit" }),
+            cancel() {}, flush() {}, readReplyTail: () => "",
+          };
+        }
+        if (attempts === 2) {
+          return {
+            driverId: "mock",
+            capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+            done: Promise.resolve({ exitCode: 1, errorMessage: "upstream 502 bad gateway" }),
+            cancel() {}, flush() {}, readReplyTail: () => "",
+          };
+        }
+        options.onReplyText("第三次尝试审查通过");
+        return {
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+          done: Promise.resolve({ exitCode: 0 }),
+          cancel() {}, flush() {}, readReplyTail: () => "",
+        };
+      },
+    };
+    const executor = new HubExecutor({
+      initialHarnesses: [makeHarness("codex", [{ id: "first" }, { id: "second" }])],
+      driverRegistry: new RunDriverRegistry([driver]),
+    });
+
+    // run1 fails
+    await executor.dispatchTaskTurn(root, id, {
+      text: "/review",
+      runnerOverride: { harness: "codex", model: "first" },
+    });
+    await waitForIdle(executor, root, id);
+    const s1 = readTaskState(root, id);
+    const run1 = s1.runs[0]!;
+    expect(run1.status).toBe("failed");
+    expect(s1.attentionReason).toContain("触发模型限流（429）");
+
+    // run2 retries run1 and fails with a different error
+    const run2Id = await executor.retryReview(root, id, {
+      runId: run1.id,
+      revision: s1.revision,
+      idempotencyKey: "chain-retry-1",
+      target: { harness: "codex", model: "second" },
+    });
+    await waitForIdle(executor, root, id);
+    const s2 = readTaskState(root, id);
+    const run2 = s2.runs.find((r) => r.id === run2Id)!;
+    expect(run2.status).toBe("failed");
+    expect(run2.reviewRetry?.retryOfRunId).toBe(run1.id);
+    expect(run2.reviewInput).toEqual(run1.reviewInput);
+    expect(s2.attentionReason).toBe("upstream 502 bad gateway");
+
+    // run3 retries run2 and succeeds
+    const run3Id = await executor.retryReview(root, id, {
+      runId: run2.id,
+      revision: s2.revision,
+      idempotencyKey: "chain-retry-2",
+      target: { harness: "codex", model: "first" },
+    });
+    await waitForIdle(executor, root, id);
+    const s3 = readTaskState(root, id);
+    const run3 = s3.runs.find((r) => r.id === run3Id)!;
+    expect(run3.status).toBe("succeeded");
+    expect(run3.reviewRetry?.retryOfRunId).toBe(run2.id);
+    expect(run3.reviewInput).toEqual(run1.reviewInput);
+    expect(s3.attentionReason).toBeNull();
+    expect(s3.latestReview).not.toBeNull();
+    expect(attempts).toBe(3);
+
+    // Unrelated PR/CI attention must survive a review retry on another task.
+    const { id: prTaskId } = await createTask(root, { title: "Preserve PR attention" });
+    const prTree = await createTaskWorktree(root, prTaskId);
+    fs.writeFileSync(path.join(prTree.path!, "src/shared.ts"), "pr-attention\n");
+    attempts = 0; // next run fails, retry succeeds (attempts=1 fails, wait: make attempts=2 succeed -> set attempts=0 then fail 1, then set attempts=2!)
+    await executor.dispatchTaskTurn(root, prTaskId, {
+      text: "/review pr check",
+      runnerOverride: { harness: "codex", model: "first" },
+    });
+    await waitForIdle(executor, root, prTaskId);
+    attempts = 2; // next attach hits attempts===3 (success)
+    const prAttention = "PR #99 远端 CI 失败：unit-tests";
+    await updateTaskMeta(root, prTaskId, { attentionReason: prAttention });
+    const prStateBefore = readTaskState(root, prTaskId);
+    await executor.retryReview(root, prTaskId, {
+      runId: prStateBefore.runs[0]!.id,
+      revision: prStateBefore.revision,
+      idempotencyKey: "pr-preserve-1",
+    });
+    await waitForIdle(executor, root, prTaskId);
+    expect(readTaskState(root, prTaskId).attentionReason).toBe(prAttention);
+  }, 20000);
+
+  test("returns 409 on vanished worktree TOCTOU or main-dir worktree, allows cold-catalog defaultModel, avoids snapshot on 403 downgrade, and cleans up post-capture throws", async () => {
+    const gitRefs = (root: string, taskId: string) =>
+      execFileSync("git", ["for-each-ref", "--format=%(refname)", `refs/mangosteen/reviews/${taskId}/`], {
+        cwd: root,
+        encoding: "utf8",
+      })
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+
+    // 1. Pre-capture nativeReadOnly 403 does not create or leak review refs or context files.
+    {
+      const { root, id, source, body, post } = await failedReview();
+      const refsBefore = gitRefs(root, id);
+      const runsDir = taskRunsDir(root, id);
+      const ctxBefore = fs.readdirSync(runsDir).filter((f) => f.endsWith(".context.json"));
+      expect((await post({ ...body, target: { harness: "agy", model: "weak" } })).status).toBe(403);
+      expect(gitRefs(root, id)).toEqual(refsBefore);
+      expect(fs.readdirSync(runsDir).filter((f) => f.endsWith(".context.json"))).toEqual(ctxBefore);
+      expect(source.reviewInput?.nativeReadOnly).toBe(true);
+    }
+
+    // 2. TOCTOU vanished worktree (removed after resolveReviewRetry while waiting on exclusive lock) returns 409, not 400.
+    {
+      const { root, id, file, executor, body, post } = await failedReview();
+      const wtPath = path.dirname(path.dirname(file));
+      let releaseLock!: () => void;
+      let lockEntered!: () => void;
+      const entered = new Promise<void>((r) => {
+        lockEntered = r;
+      });
+      const holdLock = executor.withExclusiveTaskLock(root, id, "busy", async () => {
+        lockEntered();
+        await new Promise<void>((r) => {
+          releaseLock = r;
+        });
+      });
+      await entered;
+      // Fire retry request while worktree still exists (passes resolveReviewRetry, then blocks on exclusive lock).
+      const pendingRetry = post(body);
+      await Bun.sleep(40);
+      // Remove worktree directory before releasing the lock -> startRunInternal hits vanished worktree guard.
+      fs.rmSync(wtPath, { recursive: true, force: true });
+      releaseLock();
+      await holdLock;
+      const res = await pendingRetry;
+      expect(res.status).toBe(409);
+    }
+
+    // 3. Worktree path pointing to main repo root (codeRoot === base) returns 409.
+    {
+      const { root, id, body, post, state } = await failedReview();
+      await updateTaskMeta(root, id, { worktree: { ...state().worktree, path: root } });
+      const res = await post({ ...body, revision: state().revision });
+      expect(res.status).toBe(409);
+    }
+
+    // 4. Cold-catalog defaultModel (installed harness with empty models[] and matching defaultModel) succeeds when visible, 403 when hidden.
+    {
+      const root = makeTempGitRepo("mgs-v71-cold-catalog-");
+      await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+      const { id } = await createTask(root, { title: "Cold catalog retry" });
+      const tree = await createTaskWorktree(root, id);
+      fs.writeFileSync(path.join(tree.path!, "src/shared.ts"), "cold-catalog\n");
+
+      let attempts = 0;
+      const driver: HarnessRunDriver = {
+        id: "mock",
+        canHandle: () => true,
+        resolveSpawn: () => ({ command: "true", args: [], displayCommand: "mock", stdioPipe: false }),
+        capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" }),
+        attach: (_child, options) => {
+          attempts++;
+          if (attempts > 1) options.onReplyText("冷启动默认模型审查完成");
+          return {
+            driverId: "mock",
+            capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+            done: Promise.resolve(attempts === 1 ? { exitCode: 1, errorMessage: "429 rate limit" } : { exitCode: 0 }),
+            cancel() {}, flush() {}, readReplyTail: () => "",
+          };
+        },
+      };
+
+      const coldHarness: HarnessInfo = {
+        id: "codex",
+        label: "CODEX",
+        subscription: "test",
+        installed: true,
+        executable: process.execPath,
+        defaultModel: "gpt-5.4",
+        models: [],
+        detectedAt: Date.now(),
+      };
+      let hidden = false;
+      const executor = new HubExecutor({
+        initialHarnesses: [coldHarness],
+        driverRegistry: new RunDriverRegistry([driver]),
+        getHubPreferences: () => ({
+          modelVisibility: hidden
+            ? { harnesses: { codex: { mode: "allowlist", allowedModels: ["other-model"] } } }
+            : undefined,
+        }),
+      });
+      await executor.dispatchTaskTurn(root, id, {
+        text: "/review cold",
+        runnerOverride: { harness: "codex", model: "gpt-5.4" },
+      });
+      await waitForIdle(executor, root, id);
+      const server = await startMangosteenServer({ root, port: 0, hubMode: false, writeDiscovery: false, executor });
+      serverHandles.push(server);
+      const st = readTaskState(root, id);
+      const payload = { runId: st.runs[0]!.id, revision: st.revision, idempotencyKey: "cold-1" };
+
+      // Hidden by allowlist -> 403
+      hidden = true;
+      const denied = await fetch(`${server.url}/api/tasks/${id}/retry`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      expect(denied.status).toBe(403);
+
+      // Visible cold-catalog defaultModel -> 200
+      hidden = false;
+      const allowed = await fetch(`${server.url}/api/tasks/${id}/retry`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      expect(allowed.status).toBe(200);
+      await waitForIdle(executor, root, id);
+      expect(readTaskState(root, id).runs.at(-1)?.status).toBe("succeeded");
+    }
+
+    // 5. Throw after captureReview before run persistence cleans up captured review ref and .context.json.
+    {
+      const root = makeTempGitRepo("mgs-v71-post-capture-throw-");
+      await initProject(root, { automation: { autoCheck: false, autoHeal: false }, checks: { commands: [] } });
+      const { id } = await createTask(root, { title: "Post-capture throw cleanup" });
+      const tree = await createTaskWorktree(root, id);
+      fs.writeFileSync(path.join(tree.path!, "src/shared.ts"), "cleanup-test\n");
+
+      let failResolveSpawn = false;
+      const driver: HarnessRunDriver = {
+        id: "mock",
+        canHandle: () => true,
+        resolveSpawn: () => {
+          if (failResolveSpawn) {
+            throw new Error("simulated post-capture spawn resolution error");
+          }
+          return { command: "true", args: [], displayCommand: "mock", stdioPipe: false };
+        },
+        capabilities: () => ({ steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" }),
+        attach: () => ({
+          driverId: "mock",
+          capabilities: { steerMode: "none", tokenStreaming: true, nativeResume: false, osSandbox: "native" },
+          done: Promise.resolve({ exitCode: 1, errorMessage: "429 rate limit" }),
+          cancel() {}, flush() {}, readReplyTail: () => "",
+        }),
+      };
+      const executor = new HubExecutor({
+        initialHarnesses: [makeHarness("codex", [{ id: "first" }])],
+        driverRegistry: new RunDriverRegistry([driver]),
+      });
+      await executor.dispatchTaskTurn(root, id, {
+        text: "/review cleanup",
+        runnerOverride: { harness: "codex", model: "first" },
+      });
+      await waitForIdle(executor, root, id);
+
+      const st = readTaskState(root, id);
+      const refsBefore = gitRefs(root, id);
+      const runsDir = taskRunsDir(root, id);
+      const ctxBefore = fs.readdirSync(runsDir).filter((f) => f.endsWith(".context.json"));
+      expect(refsBefore).toHaveLength(1);
+
+      failResolveSpawn = true;
+      await expect(
+        executor.retryReview(root, id, {
+          runId: st.runs[0]!.id,
+          revision: st.revision,
+          idempotencyKey: "cleanup-1",
+        }),
+      ).rejects.toThrow("simulated post-capture spawn resolution error");
+
+      expect(gitRefs(root, id)).toEqual(refsBefore);
+      expect(fs.readdirSync(runsDir).filter((f) => f.endsWith(".context.json"))).toEqual(ctxBefore);
+    }
+  }, 30000);
 });

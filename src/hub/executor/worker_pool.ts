@@ -68,6 +68,8 @@ export interface AcquireWorkerBaseRequest {
 export interface AcquireAcpWorkerRequest extends AcquireWorkerBaseRequest {
   protocol?: "acp";
   profile: AcpHarnessProfile;
+  /** Optional prior write-mode reuseKey eligible for a one-shot live Auto -> Plan switch. */
+  transitionFromReuseKey?: string;
 }
 
 export interface AcquireCodexWorkerRequest extends AcquireWorkerBaseRequest {
@@ -79,8 +81,8 @@ export type AcquireWorkerRequest = AcquireAcpWorkerRequest | AcquireCodexWorkerR
 
 interface WarmWorkerEntryBase {
   readonly id: string;
-  readonly leaseKey: string;
-  readonly reuseKey?: string;
+  leaseKey: string;
+  reuseKey?: string;
   readonly runtimeIdentity: string;
   readonly scope: WarmWorkerScope;
   readonly root: string;
@@ -316,6 +318,47 @@ export class ProtocolWorkerPool {
           : { worker: entry, workerMode: "warm_reuse" };
       }
       this.disposeWorker(entry, 100);
+    }
+
+    // 1b. Explicit one-shot live ACP Auto -> Plan transition: reuse a verified idle write worker
+    //     that advertises `plan` mode, and immediately re-key it to the distinct plan lease/reuseKey
+    //     so write and plan persisted/warm boundaries never alias.
+    if (protocol === "acp" && req.protocol !== "codex" && req.transitionFromReuseKey) {
+      const fromLeaseKey = computeWorkerLeaseKey({
+        harness: req.harness,
+        runtimeIdentity,
+        scope,
+        root: baseRoot,
+        taskId: req.taskId,
+        codeRoot,
+        command: req.command,
+        args: req.args,
+        envSignature,
+        mcpSignature: req.mcpSignature,
+        reuseKey: req.transitionFromReuseKey,
+      });
+      for (const entry of Array.from(this.workers.values())) {
+        if (entry.protocol !== "acp" || entry.leaseKey !== fromLeaseKey || entry.state !== "idle") continue;
+        const withinLimits =
+          !entry.evictAfterTurn &&
+          entry.turnsServed < this.maxTurnsPerWorker &&
+          now - entry.createdAt < this.maxWorkerAgeMs &&
+          entry.connection.isReusable() &&
+          entry.connection.supportsPlanSwitch &&
+          fs.existsSync(codeRoot);
+        if (withinLimits) {
+          if (entry.idleTimer) {
+            clearTimeout(entry.idleTimer);
+            entry.idleTimer = null;
+          }
+          entry.leaseKey = leaseKey;
+          entry.reuseKey = req.reuseKey;
+          entry.state = "leased";
+          entry.lastUsedAt = now;
+          entry.turnsServed += 1;
+          return { worker: entry, workerMode: "warm_reuse" };
+        }
+      }
     }
 
     // 2. Single-slot-per-(task, runtimeIdentity, scope) replacement: evict any older idle worker in

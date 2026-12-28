@@ -437,7 +437,7 @@ export class HubExecutor {
   async previewNextTurnContext(
     root: string,
     taskId: string,
-    opts: { target?: ModelTarget; mode?: TaskInteractionMode } = {},
+    opts: { target?: ModelTarget; mode?: TaskInteractionMode; userText?: string } = {},
   ): Promise<TaskContextPreview> {
     const base = canonicalRoot(root);
     const harnesses = this.getHarnessesSnapshot();
@@ -452,12 +452,14 @@ export class HubExecutor {
     const target = resolveTargetVariant(requestedTarget, harnesses);
 
     const effectiveMcp = resolveEffectiveMcpServers(isGeneral ? undefined : base);
+    const previewKeyInput = {
+      root: base, taskId, codeRoot, workspaceKind, action: (effectiveMode === "plan" ? "plan" : "turn") as AgentAction,
+      target, targetHarnessInfo: harnesses.find(h => h.id === target.harness),
+      extraDirs: [taskAttachmentsDir(base, taskId)], mcpSignature: effectiveMcp.signature,
+    };
     const { existingCursor, canResume, handoffMode, handoffReason } = this.sessions.resolveSession({
-      reuseKey: this.supervisor.executionKey({
-        root: base, taskId, codeRoot, workspaceKind, action: effectiveMode === "plan" ? "plan" : "turn",
-        target, targetHarnessInfo: harnesses.find(h => h.id === target.harness),
-        extraDirs: [taskAttachmentsDir(base, taskId)], mcpSignature: effectiveMcp.signature,
-      }),
+      reuseKey: this.supervisor.executionKey(previewKeyInput),
+      warmSwitchFromReuseKey: this.supervisor.resolveWarmPlanSwitchReuseKey(previewKeyInput),
       task,
       action: effectiveMode === "plan" ? "plan" : "turn",
       target,
@@ -499,12 +501,16 @@ export class HubExecutor {
       hubLanguage: hubPrefs.outputLanguage,
     });
 
+    const previewUserText = opts.userText ?? "（下一条用户消息占位预览）";
     const built = buildTurnPromptWithMetrics({
-      budgetBytes: promptBudgetBytes(resolveModelSpec(target.harness, target.model, harnesses, hubPrefs.observability).contextWindow),
+      budgetBytes: promptBudgetBytes(
+        resolveModelSpec(target.harness, target.model, harnesses, hubPrefs.observability).contextWindow,
+        previewUserText,
+      ),
       projectRoot: base,
       codeRoot,
       task,
-      userText: "（下一条用户消息占位预览）",
+      userText: previewUserText,
       mode: effectiveMode,
       workspaceKind,
       handoffMode,
@@ -846,7 +852,60 @@ export class HubExecutor {
   }
 
   private async startRunInternal(opts: StartRunOptions): Promise<string> {
+    const cleanup = {
+      base: "",
+      runId: "",
+      capturedReviewRef: null as string | null,
+      reviewManifestPath: null as string | null,
+      pendingReviewCapture: null as Promise<unknown> | null,
+      contextPath: null as string | null,
+    };
+    try {
+      return await this.startRunInternalCore(opts, cleanup);
+    } catch (error) {
+      if (cleanup.pendingReviewCapture) {
+        await cleanup.pendingReviewCapture.catch(() => {});
+      }
+      if (
+        cleanup.base &&
+        cleanup.runId &&
+        (cleanup.capturedReviewRef || cleanup.reviewManifestPath || cleanup.contextPath)
+      ) {
+        let persisted = false;
+        try {
+          persisted = readTaskState(cleanup.base, opts.taskId).runs.some((run) => run.id === cleanup.runId);
+        } catch {
+          persisted = false;
+        }
+        if (!persisted) {
+          if (cleanup.capturedReviewRef) {
+            deleteWorktreeSnapshotRef(cleanup.base, cleanup.capturedReviewRef);
+          }
+          if (cleanup.reviewManifestPath) {
+            fs.rmSync(cleanup.reviewManifestPath, { force: true });
+          }
+          if (cleanup.contextPath) {
+            fs.rmSync(cleanup.contextPath, { force: true });
+          }
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async startRunInternalCore(
+    opts: StartRunOptions,
+    cleanup: {
+      base: string;
+      runId: string;
+      capturedReviewRef: string | null;
+      reviewManifestPath: string | null;
+      pendingReviewCapture: Promise<unknown> | null;
+      contextPath: string | null;
+    },
+  ): Promise<string> {
     const base = canonicalRoot(opts.root);
+    cleanup.base = base;
     const harnesses = this.getHarnessesSnapshot();
     const projectMeta = readProjectMeta(base);
     const workspaceKind = resolveWorkspaceKind(projectMeta);
@@ -870,7 +929,12 @@ export class HubExecutor {
     const checkTarget = () => {
       const catalog = this.getHarnessesSnapshot();
       const prefs = this.getHubPreferences();
-      const blocked = targetBlockReason(target, catalog, prefs.modelVisibility, !!(initial || opts.retry || opts.remotePlan || targetHarnessInfo));
+      const blocked = targetBlockReason(
+        target,
+        catalog,
+        prefs.modelVisibility,
+        !!(initial || opts.retry || opts.remotePlan || opts.action === "review" || targetHarnessInfo),
+      );
       if (blocked) throw new MangosteenError("forbidden", blocked);
       const info = catalog.find(h => h.id === target.harness);
       const caps = this.driverRegistry.capabilitiesFor({ target, action: opts.action, targetHarnessInfo: info });
@@ -886,8 +950,18 @@ export class HubExecutor {
         const billing = resolveQuotaPool(target.harness, target.model, {
           billingOverrides: prefs.observability?.billingOverrides,
           isFreeHint: info?.models.find(m => m.id === target.model)?.isFree,
+          detectedBillingMode: info?.billingMode,
         });
         if (billing.billingMode === "api") throw new MangosteenError("forbidden", "费用未确认，请明确选择要使用的模型");
+        const now = Date.now();
+        const telemetry = summarizeTelemetry(now);
+        const modelCooling = telemetry.activeCooldowns.some(
+          (c) => c.harness === target.harness && c.model === target.model && c.until > now,
+        );
+        const poolCooling = (telemetry.poolCooldowns[billing.quotaPool] ?? 0) > now;
+        if (modelCooling || poolCooling) {
+          throw new MangosteenError("forbidden", "目标模型正在限流或额度冷却中，请稍后重试或切换其他模型");
+        }
       }
     };
     checkTarget();
@@ -899,9 +973,26 @@ export class HubExecutor {
     opts.summarySignal?.throwIfAborted();
     const task = readTaskState(base, opts.taskId);
     const codeRoot = opts.remotePlan?.tree ?? mounted?.codeRoot ?? resolveTaskCodeRoot(base, task.worktree, opts.taskId);
-    if (opts.retry && (task.revision !== opts.retry.revision || !task.worktree.path ||
-          codeRoot !== canonicalRoot(task.worktree.path))) return unavailableReview();
+    if (opts.retry) {
+      let canonicalWorktree: string | null = null;
+      if (task.worktree.enabled && task.worktree.path && fs.existsSync(task.worktree.path)) {
+        try {
+          canonicalWorktree = canonicalRoot(task.worktree.path);
+        } catch {
+          canonicalWorktree = null;
+        }
+      }
+      if (
+        task.revision !== opts.retry.revision ||
+        !canonicalWorktree ||
+        codeRoot === base ||
+        codeRoot !== canonicalWorktree
+      ) {
+        return unavailableReview();
+      }
+    }
     const runId = opts.remotePlan?.runId ?? makeRunId();
+    cleanup.runId = runId;
     this.deliverySummarizer.trackSummaryRun(opts.summarizeToken, runId);
 
     const runsDir = taskRunsDir(base, opts.taskId);
@@ -929,18 +1020,24 @@ export class HubExecutor {
       ? resolveEffectiveMcpServers(isGeneral ? undefined : base)
       : { servers: [], skipped: [], signature: "" };
     const effectiveMcp = currentTools();
-    const boundary = (signature: string, info = targetHarnessInfo) => opts.remotePlan || opts.action === "review" ? undefined : this.supervisor.executionKey({
+    const boundaryInput = (signature: string, info = targetHarnessInfo) => ({
       root: base, taskId: opts.taskId, codeRoot, workspaceKind, action: opts.action, target,
       targetHarnessInfo: info, extraDirs, mcpSignature: signature,
     });
+    const boundary = (signature: string, info = targetHarnessInfo) =>
+      opts.remotePlan || opts.action === "review" ? undefined : this.supervisor.executionKey(boundaryInput(signature, info));
     const reuseKey = boundary(effectiveMcp.signature);
-    const { bucketKey, matchedBucketKey, existingCursor, canResume, handoffMode, handoffReason } =
+    const warmSwitchFromReuseKey = opts.remotePlan || opts.action === "review"
+      ? undefined
+      : this.supervisor.resolveWarmPlanSwitchReuseKey(boundaryInput(effectiveMcp.signature));
+    const { bucketKey, matchedBucketKey, existingCursor, canResume, warmSwitchResume, handoffMode, handoffReason } =
       this.sessions.resolveSession({
         task,
         action: opts.action,
         target,
         harnesses,
         reuseKey,
+        warmSwitchFromReuseKey,
         forceFreshHandoff: opts.forceFreshHandoff,
       });
 
@@ -992,6 +1089,10 @@ export class HubExecutor {
       review = await prepareReview(base, codeRoot, task, runId, opts.userMessageId!, {
         budgetBytes, outputLanguage, userFocus: opts.userText,
       }, opts.retry?.input);
+      if (!opts.retry) {
+        cleanup.capturedReviewRef = reviewRefName(opts.taskId, runId);
+        cleanup.reviewManifestPath = path.join(runsDir, `${runId}.review.json`);
+      }
       codeTreeBefore = review.input.codeTreeHash;
       headBefore = review.input.snapshot!.commit;
       baseBranchHeadBefore = review.input.baseBranchHead;
@@ -1143,173 +1244,154 @@ export class HubExecutor {
       }
     }
 
-    let launched: Awaited<ReturnType<RunSupervisor["launchRun"]>>;
-    let quotaInfo!: ReturnType<typeof resolveQuotaPool>;
-    let preRunImageSnapshot: ReturnType<typeof snapshotTrustedRunImages> | undefined;
-    try {
-      opts.summarySignal?.throwIfAborted();
+    opts.summarySignal?.throwIfAborted();
 
-      const handoffFile = taskHandoffPath(base, opts.taskId);
-      const handoffMarkdown = fs.existsSync(handoffFile) ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES) : "";
-      const promptBytes = Buffer.byteLength(prompt, "utf8");
-      const promptEstTokens = estimateTokens(prompt);
+    const handoffFile = taskHandoffPath(base, opts.taskId);
+    const handoffMarkdown = fs.existsSync(handoffFile) ? readBoundedText(handoffFile, MAX_HANDOFF_BYTES) : "";
+    const promptBytes = Buffer.byteLength(prompt, "utf8");
+    const promptEstTokens = estimateTokens(prompt);
 
-      atomicWriteJson(
-        contextPath,
-        {
-          schemaVersion: 1,
-          runId,
-          taskId: opts.taskId,
-          action: opts.action,
-          capturedAt: Date.now(),
-          handoffMode,
-          handoffReason,
-          ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
-          ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
-          dispatchReason: opts.dispatchReason,
-          selectedTarget: target,
-          routeCandidates: [target],
-          codeTreeHashBefore: codeTreeBefore,
-          handoffTotalBytes: promptBytes,
-          handoffBudgetBytes: opts.action === "summarize" ? 64 * 1024 : budgetBytes,
-          handoffEstTokens: promptEstTokens,
-          promptBytes,
-          promptEstTokens,
-          sections: promptSections,
-          truncatedSections,
-          handoffMarkdown,
-          promptText: prompt,
-        } satisfies RunContextSnapshot,
-        { durable: false },
-      );
-
-      quotaInfo = resolveQuotaPool(target.harness, target.model, {
-        billingOverrides: hubPrefs.observability?.billingOverrides,
-        isFreeHint: targetHarnessInfo?.models.find(m => m.id === target.model)?.isFree,
-      });
-      const startedAt = Date.now();
-
-      const resolveInputAttachments = (metas: AttachmentMeta[]): DriverInputAttachment[] => {
-        const resolved: DriverInputAttachment[] = [];
-        const seen = new Set<string>();
-        for (const att of metas) {
-          if (seen.has(att.id)) continue;
-          seen.add(att.id);
-          const absPath = path.join(attDir, attachmentFileName(att));
-          if (fs.existsSync(absPath)) {
-            resolved.push({
-              id: att.id,
-              name: att.name,
-              mimeType: att.mimeType,
-              path: absPath,
-            });
-          }
-        }
-        return resolved;
-      };
-      const freshInputMetas = isConversationalAction && !opts.remotePlan
-        ? [
-            ...(opts.attachments ?? []),
-            ...task.attachments.filter((a) => a.source !== "assistant").slice(-6),
-          ]
-        : [];
-      const inputAttachments = isConversationalAction
-        ? resolveInputAttachments(handoffMode === "native_resume" ? [...(opts.attachments ?? [])] : freshInputMetas)
-        : [];
-      const fallbackInputAttachments =
-        isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
-          ? resolveInputAttachments(freshInputMetas)
-          : undefined;
-      preRunImageSnapshot = isConversationalAction && !opts.remotePlan
-        ? snapshotTrustedRunImages({
-            harness: target.harness,
-            codeRoot,
-            isGeneral,
-            existingSessionId: canResume ? existingCursor?.sessionId : undefined,
-          })
-        : undefined;
-
-      const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
-      const mcpSkippedWarnings = effectiveMcp.skipped.map(
-        (item) => `MCP「${item.name}」(${item.id}) 未启用：${item.reason}`,
-      );
-
-      launched = await this.supervisor.launchRun({
-        reuseKey,
-        checkTarget: () => {
-          checkTarget();
-          const info = this.getHarnessesSnapshot().find(h => h.id === target.harness);
-          if (boundary(currentTools().signature, info) !== reuseKey) {
-            throw new MangosteenError("conflict", "启动前工作区、运行时或工具已变化，请重新发送");
-          }
-        },
-        remoteCheck: opts.remotePlan?.check,
-        review,
-        retry: opts.retry,
-        base,
-        taskId: opts.taskId,
-        codeRoot,
-        workspaceKind,
+    atomicWriteJson(
+      contextPath,
+      {
+        schemaVersion: 1,
         runId,
+        taskId: opts.taskId,
         action: opts.action,
-        dispatchReason: opts.dispatchReason,
-        target,
-        targetHarnessInfo,
-        harnesses,
-        prompt,
-        ...(developerInstructions ? { developerInstructions } : {}),
-        ...(promptWithoutRolePrefix ? { promptWithoutRolePrefix } : {}),
-        fallbackFreshPrompt,
-        ...(nativeSlashPrompt ? { nativeSlashPrompt } : {}),
-        ...(fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt } : {}),
-        inputAttachments,
-        fallbackInputAttachments,
-        extraDirs,
-        ...(effectiveMcp.servers.length > 0 ? { mcpServers: effectiveMcp.servers } : {}),
-        ...(effectiveMcp.signature ? { mcpSignature: effectiveMcp.signature } : {}),
-        ...(mcpSkippedWarnings.length > 0 ? { mcpSkippedWarnings } : {}),
-        canResume,
-        existingCursor,
+        capturedAt: Date.now(),
         handoffMode,
-        parentRunId: opts.parentRunId,
-        summarySignal: opts.summarySignal,
-        consumeQueuedTurnId: opts.consumeQueuedTurnId,
-        tracePath,
-        startedAt,
-        quotaPool: quotaInfo.quotaPool,
-        billingMode: quotaInfo.billingMode,
-        modelSpec,
-        ...(task.worktree.enabled || review
-          ? {
-              worktreePath: task.worktree.path,
-              worktreeBranch: task.worktree.branch,
-              worktreeBaseBranch: task.worktree.baseBranch,
-              worktreeBaseRef: task.worktree.baseRef,
-            }
-          : {}),
-        trackedCheckCommands,
-        collectSessionTitle:
-          (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
-      });
-    } catch (error) {
-      // A rejected or aborted pre-launch request owns no run. Do not leave a pinned copy, manifest, or context behind.
-      if (review) {
-        let persisted = false;
-        try {
-          persisted = readTaskState(base, opts.taskId).runs.some((run) => run.id === runId);
-        } catch {
-          persisted = false;
-        }
-        if (!persisted) {
-          if (!opts.retry) {
-            deleteWorktreeSnapshotRef(base, reviewRefName(opts.taskId, runId));
-            fs.rmSync(path.join(runsDir, `${runId}.review.json`), { force: true });
-          }
-          fs.rmSync(contextPath, { force: true });
+        handoffReason,
+        ...(opts.parentRunId ? { parentRunId: opts.parentRunId } : {}),
+        ...(canResume && existingCursor?.sessionId ? { resumedSessionId: existingCursor.sessionId } : {}),
+        dispatchReason: opts.dispatchReason,
+        selectedTarget: target,
+        routeCandidates: [target],
+        codeTreeHashBefore: codeTreeBefore,
+        handoffTotalBytes: promptBytes,
+        handoffBudgetBytes: opts.action === "summarize" ? 64 * 1024 : budgetBytes,
+        handoffEstTokens: promptEstTokens,
+        promptBytes,
+        promptEstTokens,
+        sections: promptSections,
+        truncatedSections,
+        handoffMarkdown,
+        promptText: prompt,
+      } satisfies RunContextSnapshot,
+      { durable: false },
+    );
+    cleanup.contextPath = contextPath;
+
+    const quotaInfo = resolveQuotaPool(target.harness, target.model, {
+      billingOverrides: hubPrefs.observability?.billingOverrides,
+      isFreeHint: targetHarnessInfo?.models.find(m => m.id === target.model)?.isFree,
+      detectedBillingMode: targetHarnessInfo?.billingMode,
+    });
+    const startedAt = Date.now();
+
+    const resolveInputAttachments = (metas: AttachmentMeta[]): DriverInputAttachment[] => {
+      const resolved: DriverInputAttachment[] = [];
+      const seen = new Set<string>();
+      for (const att of metas) {
+        if (seen.has(att.id)) continue;
+        seen.add(att.id);
+        const absPath = path.join(attDir, attachmentFileName(att));
+        if (fs.existsSync(absPath)) {
+          resolved.push({
+            id: att.id,
+            name: att.name,
+            mimeType: att.mimeType,
+            path: absPath,
+          });
         }
       }
-      throw error;
-    }
+      return resolved;
+    };
+    const freshInputMetas = isConversationalAction && !opts.remotePlan
+      ? [
+          ...(opts.attachments ?? []),
+          ...task.attachments.filter((a) => a.source !== "assistant").slice(-6),
+        ]
+      : [];
+    const inputAttachments = isConversationalAction
+      ? resolveInputAttachments(handoffMode === "native_resume" ? [...(opts.attachments ?? [])] : freshInputMetas)
+      : [];
+    const fallbackInputAttachments =
+      isConversationalAction && handoffMode === "native_resume" && fallbackFreshPrompt
+        ? resolveInputAttachments(freshInputMetas)
+        : undefined;
+    const preRunImageSnapshot = isConversationalAction && !opts.remotePlan
+      ? snapshotTrustedRunImages({
+          harness: target.harness,
+          codeRoot,
+          isGeneral,
+          existingSessionId: canResume ? existingCursor?.sessionId : undefined,
+        })
+      : undefined;
+
+    const trackedCheckCommands = !isGeneral ? (projectMeta.checks?.commands ?? []) : [];
+    const mcpSkippedWarnings = effectiveMcp.skipped.map(
+      (item) => `MCP「${item.name}」(${item.id}) 未启用：${item.reason}`,
+    );
+
+    const launched = await this.supervisor.launchRun({
+      reuseKey,
+      ...(warmSwitchFromReuseKey ? { warmSwitchFromReuseKey } : {}),
+      ...(warmSwitchResume ? { warmSwitchResume } : {}),
+      checkTarget: () => {
+        checkTarget();
+        const info = this.getHarnessesSnapshot().find(h => h.id === target.harness);
+        if (boundary(currentTools().signature, info) !== reuseKey) {
+          throw new MangosteenError("conflict", "启动前工作区、运行时或工具已变化，请重新发送");
+        }
+      },
+      remoteCheck: opts.remotePlan?.check,
+      review,
+      retry: opts.retry,
+      base,
+      taskId: opts.taskId,
+      codeRoot,
+      workspaceKind,
+      runId,
+      action: opts.action,
+      dispatchReason: opts.dispatchReason,
+      target,
+      targetHarnessInfo,
+      harnesses,
+      prompt,
+      ...(developerInstructions ? { developerInstructions } : {}),
+      ...(promptWithoutRolePrefix ? { promptWithoutRolePrefix } : {}),
+      fallbackFreshPrompt,
+      ...(nativeSlashPrompt ? { nativeSlashPrompt } : {}),
+      ...(fallbackNativeSlashPrompt ? { fallbackNativeSlashPrompt } : {}),
+      inputAttachments,
+      fallbackInputAttachments,
+      extraDirs,
+      ...(effectiveMcp.servers.length > 0 ? { mcpServers: effectiveMcp.servers } : {}),
+      ...(effectiveMcp.signature ? { mcpSignature: effectiveMcp.signature } : {}),
+      ...(mcpSkippedWarnings.length > 0 ? { mcpSkippedWarnings } : {}),
+      canResume,
+      existingCursor,
+      handoffMode,
+      parentRunId: opts.parentRunId,
+      summarySignal: opts.summarySignal,
+      consumeQueuedTurnId: opts.consumeQueuedTurnId,
+      tracePath,
+      startedAt,
+      quotaPool: quotaInfo.quotaPool,
+      billingMode: quotaInfo.billingMode,
+      modelSpec,
+      ...(task.worktree.enabled || review
+        ? {
+            worktreePath: task.worktree.path,
+            worktreeBranch: task.worktree.branch,
+            worktreeBaseBranch: task.worktree.baseBranch,
+            worktreeBaseRef: task.worktree.baseRef,
+          }
+        : {}),
+      trackedCheckCommands,
+      collectSessionTitle:
+        (opts.action === "turn" || opts.action === "plan") && isTaskAutoTitleEligible(task),
+    });
 
     this.pipeline.attach({
       base,

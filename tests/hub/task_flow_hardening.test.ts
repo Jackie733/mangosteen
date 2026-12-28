@@ -72,6 +72,7 @@ function makeHarnesses(): HarnessInfo[] {
       id: "codex",
       label: "Codex",
       subscription: "test",
+      billingMode: "subscription",
       detectedAt: Date.now(),
       installed: true,
       executable: process.execPath,
@@ -82,6 +83,7 @@ function makeHarnesses(): HarnessInfo[] {
       id: "agy",
       label: "AGY",
       subscription: "test",
+      billingMode: "subscription",
       detectedAt: Date.now(),
       installed: true,
       executable: "/usr/local/bin/agy",
@@ -1717,7 +1719,7 @@ describe("Agent-driven verification: prompt contract, passive claiming, failFast
       },
     };
     const executor = new HubExecutor({
-      initialHarnesses: [],
+      initialHarnesses: makeHarnesses(),
       driverRegistry: new RunDriverRegistry([mockDriver]),
     });
     const waitIdle = async () => {

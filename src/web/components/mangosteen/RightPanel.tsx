@@ -259,21 +259,14 @@ export function RightPanel({
       resolveConversationTarget(harnesses, state.runs, modelVisibility)
     : null;
   const hasPlan = detail.planMarkdown !== null;
+  const canShowPlan = hasPlan || editingPlan;
   const effectiveTab: RightPanelTab = isGeneral
-    ? rightTab === "plan" && (hasPlan || editingPlan)
-      ? "plan"
-      : rightTab === "files"
-        ? "files"
-        : rightTab === "runs"
-          ? "runs"
-          : rightTab === "context"
-            ? "context"
-            : hasPlan || editingPlan
-              ? "plan"
-              : "files"
+    ? rightTab === "runs" || rightTab === "context" || (rightTab === "plan" && canShowPlan)
+      ? rightTab
+      : "files"
     : rightTab === "files" ||
         (rightTab === "file" && !repoFileTarget) ||
-        (rightTab === "plan" && !hasPlan && !editingPlan)
+        (rightTab === "plan" && !canShowPlan)
       ? "diff"
       : rightTab;
   const diffStats = diffData?.diffStats ?? detail.diffStats;
@@ -493,7 +486,7 @@ export function RightPanel({
                   </TabsTab>
                 </>
               )}
-              {(hasPlan || editingPlan) && (
+              {canShowPlan && (
                 <TabsTab
                   value="plan"
                   data-testid="right-tab-plan"

@@ -88,7 +88,7 @@ interface UiState {
   setRightPanelOpen: (open: boolean) => void;
   setRightPanelWidth: (width: number | null) => void;
   openRightPanelTab: (tab: RightPanelTab) => void;
-  /** Non-toggling open for automatic reveals (e.g. a freshly generated plan.md). */
+  /** Open links without closing a tab that is already visible. */
   showRightPanelTab: (tab: RightPanelTab) => void;
   setRightTab: (tab: RightPanelTab) => void;
   setActiveProjectId: (projectId: string | null, options?: { history?: TaskRouteHistoryMode }) => void;
@@ -228,6 +228,7 @@ export const useUiStore = create<UiState>((set, get) => ({
       set({
         activeProjectId,
         taskSelectionVersion: prev.taskSelectionVersion + 1,
+        ...(prev.rightTab === "plan" ? { rightTab: "diff" as const } : {}),
       });
     }
     const historyMode = options?.history ?? "replace";
@@ -252,6 +253,8 @@ export const useUiStore = create<UiState>((set, get) => ({
       activeProjectId,
       taskSelectionVersion: prev.taskSelectionVersion + (selectionChanged ? 1 : 0),
       ...(nextUnread !== prev.taskUnread ? { taskUnread: nextUnread } : {}),
+      // A manual document selection belongs to its task, not the next task's future plan.
+      ...(selectionChanged && prev.rightTab === "plan" ? { rightTab: "diff" as const } : {}),
       // Keep right panel closed on brand-new task canvas.
       ...(selectedTaskId === null ? { rightPanelOpen: false } : {}),
     });

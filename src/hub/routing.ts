@@ -294,7 +294,8 @@ export function targetBlockReason(
   // from a missing catalog for restricted actions or recommendations.
   if (!h && !harnesses.length && !requireListed) return;
   if (!h?.installed) return "此节点未安装目标引擎";
-  if (!model && (requireListed || (h.models.length > 0 && target.model !== h.defaultModel))) {
+  const coldDefaultAllowed = h.models.length === 0 && target.model === h.defaultModel;
+  if (!model && !coldDefaultAllowed && (requireListed || (h.models.length > 0 && target.model !== h.defaultModel))) {
     return "此节点的模型目录中没有该模型，请刷新后重新选择";
   }
 }
@@ -338,7 +339,9 @@ export function pickEligibleTarget(input: {
       const target = { harness: h.id, model: modelId };
       if (targetBlockReason(target, input.harnesses, input.modelVisibility, true)) continue;
       const billing = resolveQuotaPool(h.id, modelId, {
-        billingOverrides: input.billingOverrides, isFreeHint: info?.isFree,
+        billingOverrides: input.billingOverrides,
+        isFreeHint: info?.isFree,
+        detectedBillingMode: h.billingMode,
       });
       if (billing.billingMode === "api") continue;
       if (input.current?.harness === h.id && input.current.model === modelId) continue;
@@ -353,7 +356,7 @@ export function pickEligibleTarget(input: {
         diffPool: pool !== currentPool,
         tierScore,
       });
-      if (!input.reviewLead || candidates.at(-1)!.independent) break;
+      if (h.id !== "acp" && (!input.reviewLead || candidates.at(-1)!.independent)) break;
     }
   }
 
@@ -361,23 +364,27 @@ export function pickEligibleTarget(input: {
   return candidates[0]?.target ?? null;
 }
 
+const AUTH_FAILURE_RE =
+  /(?:(?:http(?:\/\d(?:\.\d)?)?|status(?:[\s_-]?code)?|http[\s_-]?status)\s*[:=]?\s*401\b|\berror\s*[:=]?\s*401\b|\b401\s+(?:unauthorized|unauthenticated)\b|unauthenticated|invalid[_ -]?(?:api[_ -]?key|token)|login required|not logged in|登录已过期)/i;
+
 /** Only provider-reported times are user-visible. Local backoff is not a quota reset. */
 export function recoveryHint(raw: string, kind: "rate_limit" | "quota_exhausted" | null, now: number) {
   const tail = raw.slice(-4096);
-  if (/\b401\b|unauthenticated|invalid[_ -]?(api[_ -]?key|token)|login required|not logged in|登录已过期/i.test(tail)) {
+  if (kind) {
+    const delay = /(?:retry[- ]after|try again in|resets? in)[:\s]+(\d+(?:\.\d+)?)\s*(ms|s(?:ec(?:onds?)?)?|m(?:in(?:utes?)?)?|h(?:ours?)?)?\b/i.exec(tail);
+    const timestamp = /(?:resets?(?:[_ -]at)?|retry-after)[:\s]+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)|\d{10,13}\b)/i.exec(tail)?.[1];
+    const unit = delay?.[2]?.toLowerCase();
+    const factor = unit === "ms" ? 1 : unit?.startsWith("m") ? 60_000 : unit?.startsWith("h") ? 3600_000 : 1000;
+    const until = timestamp
+      ? (/^\d+$/.test(timestamp) ? Number(timestamp) * (timestamp.length === 10 ? 1000 : 1) : Date.parse(timestamp))
+      : now + Number(delay?.[1]) * factor;
+    const cooldownMs = until > now && until - now <= 366 * 86400_000 ? Math.ceil(until - now) : undefined;
+    const message = kind === "quota_exhausted"
+      ? `额度已耗尽，重置时间${cooldownMs ? new Date(until).toISOString() : "未知"}`
+      : `触发模型限流（429），${cooldownMs ? `约${Math.ceil(cooldownMs / 1000)} 秒后重试` : "请稍后重试"}`;
+    return { message, cooldownMs };
+  }
+  if (AUTH_FAILURE_RE.test(tail)) {
     return { message: "模型认证失败，请重新登录或恢复连接后重试" };
   }
-  if (!kind) return;
-  const delay = /(?:retry[- ]after|try again in|resets? in)[:\s]+(\d+(?:\.\d+)?)\s*(ms|s(?:ec(?:onds?)?)?|m(?:in(?:utes?)?)?|h(?:ours?)?)?\b/i.exec(tail);
-  const timestamp = /(?:resets?(?:[_ -]at)?|retry-after)[:\s]+(\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d)|\d{10,13}\b)/i.exec(tail)?.[1];
-  const unit = delay?.[2]?.toLowerCase();
-  const factor = unit === "ms" ? 1 : unit?.startsWith("m") ? 60_000 : unit?.startsWith("h") ? 3600_000 : 1000;
-  const until = timestamp
-    ? (/^\d+$/.test(timestamp) ? Number(timestamp) * (timestamp.length === 10 ? 1000 : 1) : Date.parse(timestamp))
-    : now + Number(delay?.[1]) * factor;
-  const cooldownMs = until > now && until - now <= 366 * 86400_000 ? Math.ceil(until - now) : undefined;
-  const message = kind === "quota_exhausted"
-    ? `额度已耗尽，重置时间${cooldownMs ? new Date(until).toISOString() : "未知"}`
-    : `触发模型限流（429），${cooldownMs ? `约${Math.ceil(cooldownMs / 1000)} 秒后重试` : "请稍后重试"}`;
-  return { message, cooldownMs };
 }
