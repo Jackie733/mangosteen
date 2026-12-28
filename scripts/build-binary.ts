@@ -16,6 +16,9 @@ const BRAND_FILES: Record<string, string> = {
   "/favicon.ico": "favicon.ico",
   "/apple-touch-icon.png": "apple-touch-icon.png",
   "/brand/symbol-compact.svg": "symbol-compact.svg",
+  "/brand/icon-192.png": "icon-192.png",
+  "/brand/icon-512.png": "icon-512.png",
+  "/brand/icon-maskable-512.png": "icon-maskable-512.png",
 };
 
 interface BuildCliOptions {
@@ -68,6 +71,13 @@ async function buildEmbeddedWebAssets(version: string, commit: string, buildTime
     }
   }
 
+  const sharedDefine = {
+    "process.env.NODE_ENV": JSON.stringify("production"),
+    __MANGOSTEEN_BUILD_COMMIT__: JSON.stringify(commit),
+    __MANGOSTEEN_BUILD_TIME__: JSON.stringify(buildTime),
+    __MANGOSTEEN_DEV_WEB__: JSON.stringify(false),
+  };
+
   const build = await Bun.build({
     entrypoints: [entryTsx],
     target: "browser",
@@ -79,11 +89,7 @@ async function buildEmbeddedWebAssets(version: string, commit: string, buildTime
       entry: "app.js",
       chunk: "chunks/[name]-[hash].js",
     },
-    define: {
-      "process.env.NODE_ENV": JSON.stringify("production"),
-      __MANGOSTEEN_BUILD_COMMIT__: JSON.stringify(commit),
-      __MANGOSTEEN_BUILD_TIME__: JSON.stringify(buildTime),
-    },
+    define: sharedDefine,
   });
 
   if (!build.success || build.outputs.length === 0) {
@@ -101,6 +107,27 @@ async function buildEmbeddedWebAssets(version: string, commit: string, buildTime
       const buf = Buffer.from(await output.arrayBuffer());
       chunks[`/${normalized}`] = buf.toString("base64");
     }
+  }
+
+  const manifestPath = path.join(WEB_DIR, "manifest.webmanifest");
+  const manifest = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, "utf8") : undefined;
+
+  const swPath = path.join(WEB_DIR, "sw.ts");
+  let swJs: string | undefined;
+  if (fs.existsSync(swPath)) {
+    const swBuild = await Bun.build({
+      entrypoints: [swPath],
+      target: "browser",
+      format: "iife",
+      minify: true,
+      splitting: false,
+      define: sharedDefine,
+    });
+    if (!swBuild.success || swBuild.outputs.length === 0) {
+      const msgs = swBuild.logs.map((l) => l.message).join("; ");
+      throw new Error(`构建 Service Worker 失败: ${msgs}`);
+    }
+    swJs = await swBuild.outputs[0]!.text();
   }
 
   const brand: Record<string, string> = {};
@@ -127,6 +154,8 @@ async function buildEmbeddedWebAssets(version: string, commit: string, buildTime
     html,
     css,
     js: entryJs,
+    ...(manifest ? { manifest } : {}),
+    ...(swJs ? { swJs } : {}),
     chunks,
     brand,
     ...(xtermCss ? { xtermCss } : {}),

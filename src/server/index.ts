@@ -43,6 +43,7 @@ import {
   isCrossOriginRequest,
   isLocalRequest,
   isLoopbackBind,
+  isSecureRequest,
   issueSessionToken,
   loginLockRemainingMs,
   parseAllowedOrigins,
@@ -510,7 +511,7 @@ export async function startMangosteenServer(options: {
           headers: {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
-            "Set-Cookie": sessionCookieHeader(issueSessionToken(hubDir)),
+            "Set-Cookie": sessionCookieHeader(issueSessionToken(hubDir), { secure: isSecureRequest(req) }),
           },
         });
       }
@@ -520,7 +521,7 @@ export async function startMangosteenServer(options: {
           headers: {
             "Content-Type": "application/json; charset=utf-8",
             "Cache-Control": "no-store",
-            "Set-Cookie": expiredSessionCookieHeader(),
+            "Set-Cookie": expiredSessionCookieHeader({ secure: isSecureRequest(req) }),
           },
         });
       }
@@ -729,6 +730,23 @@ export async function startMangosteenServer(options: {
         if (ws.data.kind === "remote_terminal") {
           const raw = typeof message === "string" ? message : Buffer.from(message).toString("utf8");
           ws.data.tunnelStream?.send(raw);
+          return;
+        }
+        if (ws.data.kind === "ui") {
+          const raw = typeof message === "string" ? message : Buffer.from(message).toString("utf8");
+          let parsed: Record<string, unknown>;
+          try {
+            parsed = JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          if (parsed.type === "ping") {
+            try {
+              ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+            } catch {
+              uiSockets.delete(ws);
+            }
+          }
           return;
         }
         if (ws.data.kind !== "terminal") return;

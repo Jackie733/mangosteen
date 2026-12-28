@@ -4,13 +4,18 @@ import * as path from "node:path";
 import { readSourceRevision } from "../core/revision.ts";
 import { getEmbeddedWebAssets, type EmbeddedWebAssets } from "./embedded_web_assets.ts";
 
-// 只公开界面与浏览器图标实际使用的四个文件；精确路径映射到 brand 下的固定文件名。
+// 只公开界面、浏览器图标与 PWA Manifest 实际使用的素材；精确路径映射到 brand 下的固定文件名。
 const BRAND_ASSETS: Record<string, { file: string; contentType: string }> = {
   "/favicon.svg": { file: "favicon.svg", contentType: "image/svg+xml" },
   "/favicon.ico": { file: "favicon.ico", contentType: "image/x-icon" },
   "/apple-touch-icon.png": { file: "apple-touch-icon.png", contentType: "image/png" },
   "/brand/symbol-compact.svg": { file: "symbol-compact.svg", contentType: "image/svg+xml" },
+  "/brand/icon-192.png": { file: "icon-192.png", contentType: "image/png" },
+  "/brand/icon-512.png": { file: "icon-512.png", contentType: "image/png" },
+  "/brand/icon-maskable-512.png": { file: "icon-maskable-512.png", contentType: "image/png" },
 };
+
+const BRAND_CACHE_CONTROL = "public, max-age=86400";
 
 type AssetRepresentation = {
   body: Uint8Array<ArrayBuffer>;
@@ -27,6 +32,8 @@ type WebBundle = {
   html: string;
   css: WebAsset;
   js: WebAsset;
+  manifest: WebAsset | null;
+  swJs: WebAsset | null;
   chunks: Map<string, WebAsset>;
 };
 
@@ -82,29 +89,53 @@ function selectEncoding(header: string | null): "identity" | "gzip" | null {
   return identity > 0 ? "identity" : null;
 }
 
+function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  return header.split(",").some((value) => {
+    const tag = value.trim();
+    return tag === "*" || tag.replace(/^W\//, "") === etag;
+  });
+}
+
 function serveWebAsset(
   req: Request,
   asset: WebAsset,
   contentType: string,
   cacheControl = "no-cache",
+  extraHeaders?: Record<string, string>,
 ): Response {
   const encoding = selectEncoding(req.headers.get("Accept-Encoding"));
   const headers = new Headers({
     "Content-Type": contentType,
     "Cache-Control": cacheControl,
     Vary: "Accept-Encoding",
+    ...extraHeaders,
   });
   if (!encoding) return new Response(null, { status: 406, headers });
   const representation = resolveRepresentation(asset, encoding);
   headers.set("ETag", representation.etag);
   if (encoding === "gzip") headers.set("Content-Encoding", "gzip");
   const method = req.method.toUpperCase();
-  if (method === "GET" || method === "HEAD") {
-    const matches = req.headers.get("If-None-Match")?.split(",").some((value) => {
-      const tag = value.trim();
-      return tag === "*" || tag.replace(/^W\//, "") === representation.etag;
-    });
-    if (matches) return new Response(null, { status: 304, headers });
+  if ((method === "GET" || method === "HEAD") && matchesIfNoneMatch(req.headers.get("If-None-Match"), representation.etag)) {
+    return new Response(null, { status: 304, headers });
+  }
+  headers.set("Content-Length", String(representation.body.byteLength));
+  return new Response(method === "HEAD" ? null : representation.body, { headers });
+}
+
+function serveBrandBytes(
+  req: Request,
+  representation: AssetRepresentation,
+  contentType: string,
+): Response {
+  const method = req.method.toUpperCase();
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Cache-Control": BRAND_CACHE_CONTROL,
+    ETag: representation.etag,
+  });
+  if ((method === "GET" || method === "HEAD") && matchesIfNoneMatch(req.headers.get("If-None-Match"), representation.etag)) {
+    return new Response(null, { status: 304, headers });
   }
   headers.set("Content-Length", String(representation.body.byteLength));
   return new Response(method === "HEAD" ? null : representation.body, { headers });
@@ -178,6 +209,12 @@ async function buildWebBundle(webDir: string, isDevWeb: boolean): Promise<WebBun
   }
   const buildCommit = readSourceRevision()?.slice(0, 12) ?? "";
   const buildTime = new Date().toISOString();
+  const sharedDefine = {
+    "process.env.NODE_ENV": JSON.stringify(isDevWeb ? "development" : "production"),
+    __MANGOSTEEN_BUILD_COMMIT__: JSON.stringify(buildCommit),
+    __MANGOSTEEN_BUILD_TIME__: JSON.stringify(buildTime),
+    __MANGOSTEEN_DEV_WEB__: JSON.stringify(isDevWeb),
+  };
   const build = await Bun.build({
     entrypoints: [entryTs],
     target: "browser",
@@ -189,11 +226,7 @@ async function buildWebBundle(webDir: string, isDevWeb: boolean): Promise<WebBun
       entry: "app.js",
       chunk: "chunks/[name]-[hash].js",
     },
-    define: {
-      "process.env.NODE_ENV": JSON.stringify(isDevWeb ? "development" : "production"),
-      __MANGOSTEEN_BUILD_COMMIT__: JSON.stringify(buildCommit),
-      __MANGOSTEEN_BUILD_TIME__: JSON.stringify(buildTime),
-    },
+    define: sharedDefine,
   });
   if (!build.success || build.outputs.length === 0) {
     const msgs = build.logs.map((l) => l.message).join("; ");
@@ -213,7 +246,31 @@ async function buildWebBundle(webDir: string, isDevWeb: boolean): Promise<WebBun
   if (!entryJs) {
     entryJs = await build.outputs[0]!.text();
   }
-  return { html, css: prepareWebAsset(css), js: prepareWebAsset(entryJs), chunks };
+
+  const manifestPath = path.join(webDir, "manifest.webmanifest");
+  const manifest = fs.existsSync(manifestPath)
+    ? prepareWebAsset(fs.readFileSync(manifestPath, "utf8"))
+    : null;
+
+  const swPath = path.join(webDir, "sw.ts");
+  let swJs: WebAsset | null = null;
+  if (fs.existsSync(swPath)) {
+    const swBuild = await Bun.build({
+      entrypoints: [swPath],
+      target: "browser",
+      format: "iife",
+      minify: !isDevWeb,
+      splitting: false,
+      define: sharedDefine,
+    });
+    if (!swBuild.success || swBuild.outputs.length === 0) {
+      const msgs = swBuild.logs.map((l) => l.message).join("; ");
+      throw new Error(`构建 Service Worker 失败: ${msgs}`);
+    }
+    swJs = prepareWebAsset(await swBuild.outputs[0]!.text());
+  }
+
+  return { html, css: prepareWebAsset(css), js: prepareWebAsset(entryJs), manifest, swJs, chunks };
 }
 
 function decodeBase64Bytes(b64: string): Uint8Array<ArrayBuffer> {
@@ -232,6 +289,8 @@ function bundleFromEmbedded(embedded: EmbeddedWebAssets): WebBundle {
     html: embedded.html,
     css: prepareWebAsset(embedded.css),
     js: prepareWebAsset(embedded.js),
+    manifest: embedded.manifest ? prepareWebAsset(embedded.manifest) : null,
+    swJs: embedded.swJs ? prepareWebAsset(embedded.swJs) : null,
     chunks,
   };
 }
@@ -245,7 +304,8 @@ export async function createWebAssets(
   let cachedWeb: WebBundle | null;
   let cachedDevSig = isDevWeb ? computeWebDirSignature(webDir) : "";
   let inFlightDevBuild: Promise<WebBundle | null> | null = null;
-  const brandCache = new Map<string, { sig: string; body: ArrayBuffer }>();
+  const brandCache = new Map<string, { sig: string; rep: AssetRepresentation }>();
+  const embeddedBrandCache = new Map<string, AssetRepresentation>();
 
   if (embedded) {
     cachedWeb = bundleFromEmbedded(embedded);
@@ -384,40 +444,33 @@ export async function createWebAssets(
           });
         }
         if (embedded?.brand[url.pathname]) {
-          const bytes = decodeBase64Bytes(embedded.brand[url.pathname]!);
-          return new Response(method === "HEAD" ? null : bytes.buffer, {
-            headers: {
-              "Content-Type": brandAsset.contentType,
-              "Content-Length": String(bytes.byteLength),
-              "Cache-Control": "no-store",
-            },
-          });
+          let rep = embeddedBrandCache.get(url.pathname);
+          if (!rep) {
+            rep = makeRepresentation(decodeBase64Bytes(embedded.brand[url.pathname]!));
+            embeddedBrandCache.set(url.pathname, rep);
+          }
+          return serveBrandBytes(req, rep, brandAsset.contentType);
         }
         const brandPath = path.join(webDir, "brand", brandAsset.file);
-        let body: ArrayBuffer;
+        let rep: AssetRepresentation;
         try {
           const st = fs.statSync(brandPath);
           const sig = `${st.mtimeMs}:${st.size}`;
           const hit = brandCache.get(brandPath);
           if (hit && hit.sig === sig) {
-            body = hit.body;
+            rep = hit.rep;
           } else {
             const file = fs.readFileSync(brandPath);
-            body = new ArrayBuffer(file.byteLength);
-            new Uint8Array(body).set(file);
-            brandCache.set(brandPath, { sig, body });
+            const body = new Uint8Array(new ArrayBuffer(file.byteLength));
+            body.set(file);
+            rep = makeRepresentation(body);
+            brandCache.set(brandPath, { sig, rep });
           }
         } catch {
           brandCache.delete(brandPath);
           return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
         }
-        return new Response(method === "HEAD" ? null : body, {
-          headers: {
-            "Content-Type": brandAsset.contentType,
-            "Content-Length": String(body.byteLength),
-            "Cache-Control": "no-store",
-          },
-        });
+        return serveBrandBytes(req, rep, brandAsset.contentType);
       }
 
       if (isDevWeb) {
@@ -431,6 +484,24 @@ export async function createWebAssets(
         });
       }
 
+      if (url.pathname === "/manifest.webmanifest") {
+        if (!cachedWeb.manifest) {
+          return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+        }
+        return serveWebAsset(req, cachedWeb.manifest, "application/manifest+json; charset=utf-8", "no-cache");
+      }
+      if (url.pathname === "/sw.js") {
+        if (!cachedWeb.swJs) {
+          return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+        }
+        return serveWebAsset(
+          req,
+          cachedWeb.swJs,
+          "application/javascript; charset=utf-8",
+          "no-cache",
+          { "Service-Worker-Allowed": "/" },
+        );
+      }
       if (url.pathname === "/styles.css") {
         return serveWebAsset(req, cachedWeb.css, "text/css; charset=utf-8");
       }

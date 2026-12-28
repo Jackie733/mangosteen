@@ -1,5 +1,6 @@
 import type { AgentAction, PendingElicitationItem } from "../../core/types.ts";
 import { focusDesktopTask, isDesktopApp, sendDesktopNotification } from "./desktopBridge.ts";
+import { buildTaskRouteUrl } from "./taskRoute.ts";
 
 export interface DesktopNotificationPayload {
   title: string;
@@ -144,18 +145,72 @@ export function deliverDesktopNotification(
   if (!canDeliverDesktopNotification({ enabled: options.enabled, hidden: document.hidden, permission })) {
     return false;
   }
-  try {
-    const notice = new Notification(payload.title, {
-      body: payload.body,
-      tag: payload.tag,
+
+  const deliverViaBrowserConstructor = (): boolean => {
+    try {
+      const notice = new Notification(payload.title, {
+        body: payload.body,
+        tag: payload.tag,
+      });
+      notice.onclick = () => {
+        window.focus();
+        options.onSelectTask(payload.taskId, payload.projectId);
+        notice.close();
+      };
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  if (
+    window.isSecureContext &&
+    typeof navigator !== "undefined" &&
+    "serviceWorker" in navigator &&
+    navigator.serviceWorker
+  ) {
+    const taskUrl = buildTaskRouteUrl(`${window.location.origin}/`, {
+      projectId: payload.projectId,
+      taskId: payload.taskId,
     });
-    notice.onclick = () => {
-      window.focus();
-      options.onSelectTask(payload.taskId, payload.projectId);
-      notice.close();
-    };
-    return true;
-  } catch {
-    return false;
+    const showViaServiceWorker = (registration: ServiceWorkerRegistration) =>
+      registration.showNotification(payload.title, {
+        body: payload.body,
+        tag: payload.tag,
+        icon: "/brand/icon-192.png",
+        data: {
+          url: taskUrl,
+          projectId: payload.projectId,
+          taskId: payload.taskId,
+        },
+      });
+
+    if (typeof navigator.serviceWorker.getRegistration === "function") {
+      void navigator.serviceWorker
+        .getRegistration()
+        .then(async (reg) => {
+          if (reg?.active) {
+            const readyReg = (await navigator.serviceWorker.ready) ?? reg;
+            await showViaServiceWorker(readyReg);
+            return;
+          }
+          deliverViaBrowserConstructor();
+        })
+        .catch(() => {
+          deliverViaBrowserConstructor();
+        });
+      return true;
+    }
+
+    if (navigator.serviceWorker.controller && navigator.serviceWorker.ready) {
+      void navigator.serviceWorker.ready
+        .then((reg) => showViaServiceWorker(reg))
+        .catch(() => {
+          deliverViaBrowserConstructor();
+        });
+      return true;
+    }
   }
+
+  return deliverViaBrowserConstructor();
 }

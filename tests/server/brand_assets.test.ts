@@ -20,6 +20,9 @@ const ASSETS = [
   { path: "/favicon.ico", file: "favicon.ico", contentType: "image/x-icon" },
   { path: "/apple-touch-icon.png", file: "apple-touch-icon.png", contentType: "image/png" },
   { path: "/brand/symbol-compact.svg", file: "symbol-compact.svg", contentType: "image/svg+xml" },
+  { path: "/brand/icon-192.png", file: "icon-192.png", contentType: "image/png" },
+  { path: "/brand/icon-512.png", file: "icon-512.png", contentType: "image/png" },
+  { path: "/brand/icon-maskable-512.png", file: "icon-maskable-512.png", contentType: "image/png" },
 ] as const;
 
 /** 非回环 Host 让回环连接也走未登录分支，模拟局域网访客。 */
@@ -39,14 +42,22 @@ afterAll(() => {
 });
 
 describe("REQ-007 public brand assets", () => {
-  test("serves the four exact paths with the right media type and original bytes without login", async () => {
+  test("serves the public brand paths with the right media type, cache headers, ETag, and original bytes without login", async () => {
     for (const asset of ASSETS) {
       const res = await fetch(`${server.url}${asset.path}`, { headers: remoteHeaders });
       expect(res.status, `${asset.path} must stay public`).toBe(200);
       expect(res.headers.get("content-type"), `${asset.path} media type`).toBe(asset.contentType);
-      expect(res.headers.get("cache-control"), `${asset.path} cache policy`).toBe("no-store");
+      expect(res.headers.get("cache-control"), `${asset.path} cache policy`).toBe("public, max-age=86400");
+      const etag = res.headers.get("etag");
+      expect(etag, `${asset.path} ETag`).toMatch(/^"[a-f0-9]{64}"$/);
       const served = Buffer.from(await res.arrayBuffer());
       expect(served.equals(fs.readFileSync(path.join(SOURCE_BRAND_DIR, asset.file))), `${asset.path} bytes`).toBe(true);
+
+      const notModified = await fetch(`${server.url}${asset.path}`, {
+        headers: { ...remoteHeaders, "if-none-match": etag! },
+      });
+      expect(notModified.status, `${asset.path} If-None-Match 304`).toBe(304);
+      expect((await notModified.arrayBuffer()).byteLength).toBe(0);
     }
   });
 
@@ -55,7 +66,8 @@ describe("REQ-007 public brand assets", () => {
       const res = await fetch(`${server.url}${asset.path}`, { method: "HEAD", headers: remoteHeaders });
       expect(res.status, `${asset.path} HEAD status`).toBe(200);
       expect(res.headers.get("content-type")).toBe(asset.contentType);
-      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("cache-control")).toBe("public, max-age=86400");
+      expect(res.headers.get("etag")).toMatch(/^"[a-f0-9]{64}"$/);
       const size = fs.statSync(path.join(SOURCE_BRAND_DIR, asset.file)).size;
       expect(Number(res.headers.get("content-length")), `${asset.path} HEAD length`).toBe(size);
       expect((await res.arrayBuffer()).byteLength, `${asset.path} HEAD body`).toBe(0);

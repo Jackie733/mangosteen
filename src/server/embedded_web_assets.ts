@@ -5,6 +5,10 @@ export interface EmbeddedWebAssets {
   html: string;
   css: string;
   js: string;
+  /** Web App Manifest JSON string */
+  manifest?: string;
+  /** Bundled single-file Service Worker script */
+  swJs?: string;
   /** Route path (e.g. "/chunks/foo-abc.js") -> base64 encoded bytes */
   chunks: Record<string, string>;
   /** Route path (e.g. "/favicon.svg") -> base64 encoded bytes */

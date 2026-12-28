@@ -740,19 +740,152 @@ export function handleRunEndedUnreadEvent(input: {
   return true;
 }
 
+export const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+export const WS_PONG_TIMEOUT_MS = 8_000;
+export const WS_RESUME_PROBE_TIMEOUT_MS = 2_500;
+export const WS_BACKOFF_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const;
+
+export function computeWsReconnectDelay(attempt: number, random: () => number = Math.random): number {
+  const index = Math.min(Math.max(0, Math.floor(attempt)), WS_BACKOFF_DELAYS_MS.length - 1);
+  const base = WS_BACKOFF_DELAYS_MS[index]!;
+  // Apply +-20% jitter so reconnecting clients spread out evenly.
+  const jitter = 0.8 + Math.min(1, Math.max(0, random())) * 0.4;
+  return Math.round(base * jitter);
+}
+
 export function connectMangosteenWs(): () => void {
   let ws: WebSocket | null = null;
   let closed = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let pongTimer: ReturnType<typeof setTimeout> | null = null;
+  let reconnectAttempt = 0;
   const diffRefresh = createThrottledScheduler(LIVE_DIFF_REFRESH_WINDOW_MS);
   const taskInvalidation = createTaskInvalidationCoalescer(invalidateProjectTasks, WS_TASK_INVALIDATION_COALESCE_MS);
 
+  const isDocumentVisible = () => typeof document === "undefined" || document.visibilityState === "visible";
+  const isNavigatorOnline = () => typeof navigator === "undefined" || navigator.onLine !== false;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const clearHeartbeatTimer = () => {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  };
+
+  const clearPongTimer = () => {
+    if (pongTimer) {
+      clearTimeout(pongTimer);
+      pongTimer = null;
+    }
+  };
+
+  const invalidateStaleResumeQueries = () => {
+    const ui = useUiStore.getState();
+    const activeProjectId = ui.activeProjectId;
+    const selectedTaskId = ui.selectedTaskId;
+    void queryClient.invalidateQueries({ queryKey: qk.hub });
+    void queryClient.invalidateQueries({ queryKey: qk.hubAttention });
+    if (activeProjectId) {
+      void queryClient.invalidateQueries({ queryKey: qk.project(activeProjectId) });
+      void queryClient.invalidateQueries({ queryKey: ["tasks", activeProjectId] });
+    } else {
+      void queryClient.invalidateQueries({ queryKey: ["project"] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks"] });
+    }
+    if (selectedTaskId) {
+      void queryClient.invalidateQueries({ queryKey: qk.task(activeProjectId, selectedTaskId) });
+      void queryClient.invalidateQueries({ queryKey: qk.taskDiff(activeProjectId, selectedTaskId) });
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || reconnectTimer || !isNavigatorOnline()) return;
+    const delay = computeWsReconnectDelay(reconnectAttempt);
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  };
+
+  const forceReconnect = (socket: WebSocket | null) => {
+    if (closed) return;
+    if (socket && ws === socket) {
+      ws = null;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onclose = null;
+      socket.onerror = null;
+      try {
+        socket.close();
+      } catch {
+        // Ignore already-closed socket errors.
+      }
+    }
+    clearHeartbeatTimer();
+    clearPongTimer();
+    const store = useStreamStore.getState();
+    store.setWsConnected(false);
+    store.clearPipelinePhases();
+    if (!isNavigatorOnline()) return;
+    clearReconnectTimer();
+    reconnectAttempt = 0;
+    connect();
+  };
+
+  const sendPing = (timeoutMs: number) => {
+    const socket = ws;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    clearPongTimer();
+    try {
+      socket.send(JSON.stringify({ type: "ping" }));
+    } catch {
+      forceReconnect(socket);
+      return;
+    }
+    pongTimer = setTimeout(() => {
+      pongTimer = null;
+      if (!closed && ws === socket) {
+        forceReconnect(socket);
+      }
+    }, timeoutMs);
+  };
+
+  const startHeartbeat = () => {
+    clearHeartbeatTimer();
+    heartbeatTimer = setInterval(() => {
+      if (closed || !isDocumentVisible()) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!pongTimer) {
+        sendPing(WS_PONG_TIMEOUT_MS);
+      }
+    }, WS_HEARTBEAT_INTERVAL_MS);
+  };
+
   const connect = () => {
     if (closed) return;
+    if (!isNavigatorOnline()) return;
+    clearReconnectTimer();
+    clearHeartbeatTimer();
+    clearPongTimer();
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+    const socket = new WebSocket(`${proto}//${window.location.host}/ws`);
+    ws = socket;
 
-    ws.onopen = () => {
+    socket.onopen = () => {
+      if (closed || ws !== socket) return;
+      reconnectAttempt = 0;
+      clearReconnectTimer();
+      clearPongTimer();
+      startHeartbeat();
       const store = useStreamStore.getState();
       store.setWsConnected(true);
       // Phase knowledge belongs to a single connection; after (re)connect the generic
@@ -768,11 +901,17 @@ export function connectMangosteenWs(): () => void {
       void queryClient.invalidateQueries({ queryKey: ["taskDiff"] });
     };
 
-    ws.onmessage = (evt) => {
+    socket.onmessage = (evt) => {
+      if (closed || ws !== socket) return;
+      // Any inbound traffic proves the socket is alive.
+      clearPongTimer();
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(String(evt.data)) as Record<string, unknown>;
       } catch {
+        return;
+      }
+      if (msg.type === "pong") {
         return;
       }
       // Use browser-local clock for streamStore lifecycle ordering so server-vs-browser
@@ -1042,22 +1181,97 @@ export function connectMangosteenWs(): () => void {
       }
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (ws !== socket) return;
+      ws = null;
+      clearHeartbeatTimer();
+      clearPongTimer();
       const store = useStreamStore.getState();
       store.setWsConnected(false);
       store.clearPipelinePhases();
       if (!closed) {
-        reconnectTimer = setTimeout(connect, 1500);
+        scheduleReconnect();
       }
     };
   };
+
+  const handleResume = () => {
+    if (closed || !isDocumentVisible()) return;
+    invalidateStaleResumeQueries();
+    if (!isNavigatorOnline()) return;
+    if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      reconnectAttempt = 0;
+      clearReconnectTimer();
+      connect();
+      return;
+    }
+    if (ws.readyState === WebSocket.OPEN) {
+      sendPing(WS_RESUME_PROBE_TIMEOUT_MS);
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (isDocumentVisible()) {
+      handleResume();
+    } else {
+      // Avoid false zombie reconnects while backgrounded tabs throttle timers.
+      clearPongTimer();
+    }
+  };
+
+  const handlePageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) {
+      handleResume();
+    }
+  };
+
+  const handleOnline = () => {
+    reconnectAttempt = 0;
+    handleResume();
+  };
+
+  const handleOffline = () => {
+    clearReconnectTimer();
+    clearPongTimer();
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pageshow", handlePageShow);
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+  }
 
   connect();
   return () => {
     closed = true;
     diffRefresh.dispose();
     taskInvalidation.dispose();
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    ws?.close();
+    clearReconnectTimer();
+    clearHeartbeatTimer();
+    clearPongTimer();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.removeEventListener("pageshow", handlePageShow);
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    }
+    if (ws) {
+      const current = ws;
+      ws = null;
+      current.onopen = null;
+      current.onmessage = null;
+      current.onclose = null;
+      current.onerror = null;
+      try {
+        current.close();
+      } catch {
+        // Ignore close errors during teardown.
+      }
+    }
   };
 }

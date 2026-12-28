@@ -2,21 +2,48 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111113" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" id="mgs-theme-color" content="#ffffff" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Mangosteen" />
     <title>Mangosteen</title>
+    <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="alternate icon" href="/favicon.ico" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" href="/brand/icon-192.png" />
     <link rel="modulepreload" href="/app.js" />
+    <script>
+      (() => {
+        try {
+          const raw = localStorage.getItem("mgs.theme");
+          const mode = raw === "light" || raw === "dark" || raw === "system" ? raw : "system";
+          const resolved =
+            mode === "system"
+              ? matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : mode;
+          const root = document.documentElement;
+          root.setAttribute("data-theme", resolved);
+          root.setAttribute("data-theme-mode", mode);
+          if (resolved === "dark") root.classList.add("dark");
+          else root.classList.remove("dark");
+          const meta = document.getElementById("mgs-theme-color");
+          if (meta) meta.setAttribute("content", resolved === "dark" ? "#141418" : "#ffffff");
+        } catch {}
+      })();
+    </script>
     <style>
-      .app-boot { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: var(--token-canvas, #ffffff); color: var(--token-ink, #18181b); font: 14px system-ui, sans-serif; }
-      .app-boot-spinner { width: 32px; height: 32px; color: var(--token-accent, #7a2264); animation: app-boot-spin 1s linear infinite; }
+      .app-boot { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: var(--surface-paper, var(--token-canvas, #ffffff)); color: var(--token-ink, #18181b); font: 14px system-ui, sans-serif; }
+      .app-boot-spinner { width: 32px; height: 32px; color: var(--brand, var(--token-accent, #7a2264)); animation: app-boot-spin 1s linear infinite; }
       @keyframes app-boot-spin { to { transform: rotate(360deg); } }
+      html[data-theme="dark"] .app-boot, html.dark .app-boot { background: var(--surface-paper, var(--token-canvas, #141418)); color: var(--token-ink, #f4f4f5); }
+      html[data-theme="dark"] .app-boot-spinner, html.dark .app-boot-spinner { color: var(--brand, var(--token-accent, #df86cc)); }
       @media (prefers-color-scheme: dark) {
-        .app-boot { background: var(--token-canvas, #111113); color: var(--token-ink, #f4f4f5); }
-        .app-boot-spinner { color: var(--token-accent, #d87cc4); }
+        html:not([data-theme="light"]) .app-boot { background: var(--surface-paper, var(--token-canvas, #141418)); color: var(--token-ink, #f4f4f5); }
+        html:not([data-theme="light"]) .app-boot-spinner { color: var(--brand, var(--token-accent, #df86cc)); }
       }
       @media (prefers-reduced-motion: reduce) { .app-boot-spinner { animation: none; } }
     </style>
