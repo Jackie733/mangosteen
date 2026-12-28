@@ -52,7 +52,6 @@ import {
 } from "./auth.ts";
 import { createHubApiHandler } from "./hub_api.ts";
 import { createProjectApiHandler, httpStatusForError, jsonResponse, readBody } from "./project_api.ts";
-import { watchRemoteAccess } from "./remote_access.ts";
 import { createWebAssets } from "./web_assets.ts";
 
 type WsClientData =
@@ -189,9 +188,7 @@ export async function startMangosteenServer(options: {
     pendingStreamEvents.clear();
   };
 
-  let remoteAccess: ReturnType<typeof watchRemoteAccess> | undefined;
-  const broadcastUi = (event: Record<string, unknown>, source: "local" | "node" = "local") => {
-    if (source === "local") remoteAccess?.notify(event);
+  const broadcastUi = (event: Record<string, unknown>, _source: "local" | "node" = "local") => {
     if (uiSockets.size === 0) return;
     const hasProjectId = typeof event.projectId === "string" && event.projectId.length > 0;
     const projectId = hasProjectId
@@ -844,14 +841,12 @@ export async function startMangosteenServer(options: {
 
   void feishu?.start();
 
-  if (hubMode) remoteAccess = watchRemoteAccess(hubDir, actualPort, { executor, webAssets });
   let shutdownPromise: Promise<void> | null = null;
   const serverHandle: MangosteenServerHandle = {
     port: actualPort,
     url: serverUrl,
     root: defaultRoot,
     stop() {
-      remoteAccess?.stop();
       feishu?.stop();
       remotePreviewProxy?.stopAll();
       nodeTunnel?.stop();

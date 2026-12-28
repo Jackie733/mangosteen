@@ -8,7 +8,6 @@ import { RunDriverRegistry } from "../../src/hub/drivers/registry.ts";
 import { HubExecutor } from "../../src/hub/executor.ts";
 import { registerHubProject, resolveHubDir } from "../../src/hub/registry.ts";
 import { startMangosteenServer } from "../../src/server/index.ts";
-import { setRemotePassword } from "../../src/server/remote_config.ts";
 import { createBrowserTestHarness } from "./browser_helpers.ts";
 
 const { browserEnv, runTest, handles, makeTempGitRepo } = createBrowserTestHarness();
@@ -179,8 +178,13 @@ describe("Mangosteen Browser E2E — Unified Diff Naming & Presentation (Issue #
         await page.click('[data-testid="task-diff-expand-lines"]');
         await page.waitForSelector('[data-testid="task-diff-expand-lines"]', { hidden: true });
 
-        // --- C. Narrow-width (390px) & deeply nested long-path check ---
-        // Collapse left sidebar before switching to 390px mobile viewport so the right panel fills the screen cleanly.
+        // --- C. Narrow-width (390px) & deeply nested long-path check (pinned to DesktopShell) ---
+        // Pin shell preference to desktop so resizing to 390px exercises Desktop RightPanel's narrow picker fallback.
+        await page.evaluate(() => window.localStorage.setItem("mgs.shellPreference.v1", "desktop"));
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await page.waitForSelector("#mgs-right-panel-toggle", { timeout: 10_000 });
+        await page.click("#mgs-right-panel-toggle");
+        await page.waitForSelector('[data-testid="task-diff-nav"]', { timeout: 10_000 });
         await page.click('[data-testid="sidebar-collapse-btn"]');
         await page.setViewport({ width: 390, height: 844 });
         await page.waitForSelector('[data-testid="task-diff-picker"]', { visible: true, timeout: 10_000 });
@@ -282,61 +286,6 @@ describe("Mangosteen Browser E2E — Unified Diff Naming & Presentation (Issue #
       const expectedChangedDiff = await getTaskDiff(root, changedTask.id);
       expect(expectedChangedDiff.diffStats.filesChanged).toBe(2);
 
-      // Spin up local TLS gateway mirroring remote_workspace_browser.test.ts
-      const host = "127.0.0.1";
-      const probe = Bun.serve({ hostname: host, port: 0, fetch: () => new Response() });
-      const upstream = `http://${host}:${probe.port}`;
-      await probe.stop(true);
-
-      const key = path.join(dir, "remote-diff.key");
-      const cert = path.join(dir, "remote-diff.crt");
-      execFileSync(
-        "openssl",
-        [
-          "req",
-          "-new",
-          "-x509",
-          "-nodes",
-          "-days",
-          "1",
-          "-subj",
-          "/CN=localhost",
-          "-newkey",
-          "rsa:2048",
-          "-keyout",
-          key,
-          "-out",
-          cert,
-        ],
-        { stdio: "ignore" },
-      );
-
-      const gateway = Bun.serve({
-        hostname: host,
-        port: 0,
-        tls: { cert: Bun.file(cert), key: Bun.file(key) },
-        async fetch(req) {
-          const url = new URL(req.url);
-          const headers = new Headers(req.headers);
-          headers.set("x-forwarded-proto", "https");
-          headers.set("accept-encoding", "identity");
-          return fetch(upstream + url.pathname + url.search, {
-            method: req.method,
-            headers,
-            body: req.method === "POST" ? await req.text() : undefined,
-          });
-        },
-      });
-      const origin = `https://${host}:${gateway.port}`;
-      const password = setRemotePassword(dir, {
-        bind: host,
-        peer: host,
-        origin,
-        port: Number(new URL(upstream).port),
-        projects: [project.id],
-        roots: [project.root],
-      });
-
       const hub = await startMangosteenServer({
         hubMode: true,
         root,
@@ -353,7 +302,7 @@ describe("Mangosteen Browser E2E — Unified Diff Naming & Presentation (Issue #
       const browser = await puppeteer.launch({
         executablePath: browserEnv.chromePath,
         headless: browserEnv.headless,
-        args: ["--no-sandbox", "--disable-setuid-sandbox", "--ignore-certificate-errors"],
+        args: ["--no-sandbox", "--disable-setuid-sandbox"],
       });
 
       const pageErrors: string[] = [];
@@ -362,48 +311,45 @@ describe("Mangosteen Browser E2E — Unified Diff Naming & Presentation (Issue #
         await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
         page.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
 
-        // Open changed task directly via remote deep link
-        await page.goto(`${origin}/?project=${encodeURIComponent(project.id)}&task=${encodeURIComponent(changedTask.id)}`, {
+        // Open changed task directly via deep link on mobile viewport -> MobileShell
+        await page.goto(`${hub.url}/?project=${encodeURIComponent(project.id)}&task=${encodeURIComponent(changedTask.id)}`, {
           waitUntil: "domcontentloaded",
         });
-        await page.waitForSelector('input[type="password"]', { timeout: 10_000 });
-        await page.type('input[type="password"]', password);
-        await page.click('button[type="submit"]');
-        await page.waitForSelector('[aria-label="查看变更"]', { timeout: 10_000 });
+        await page.waitForSelector('[data-testid="mobile-artifact-trigger"]', { timeout: 10_000 });
 
-        // --- A. Remote With-Diff state ---
-        await page.click('[aria-label="查看变更"]');
-        await page.waitForSelector('[data-testid="remote-diff-comparison"]', { timeout: 10_000 });
+        // --- A. Mobile With-Diff state ---
+        await page.click('[data-testid="mobile-artifact-trigger"]');
+        await page.waitForSelector('[data-testid="mobile-diff-comparison"]', { timeout: 10_000 });
 
-        const remoteChangedCmp = await page.$eval(
-          '[data-testid="remote-diff-comparison"]',
+        const mobileChangedCmp = await page.$eval(
+          '[data-testid="mobile-diff-comparison"]',
           (el) => el.getAttribute("title") ?? "",
         );
-        expect(remoteChangedCmp).toBe(`基准 main → 当前 ${changedWt.branch} · 工作区`);
+        expect(mobileChangedCmp).toBe(`基准 main → 当前 ${changedWt.branch} · 工作区`);
         expect(
-          await page.$eval('[data-testid="remote-diff-file-count"]', (el) => el.textContent?.trim()),
+          await page.$eval('[data-testid="mobile-diff-file-count"]', (el) => el.textContent?.trim()),
         ).toBe("2 个文件");
-        const remoteStatsText = await page.$eval(
-          '[data-testid="remote-diff-stats"]',
+        const mobileStatsText = await page.$eval(
+          '[data-testid="mobile-diff-stats"]',
           (el) => el.textContent?.trim() ?? "",
         );
-        expect(remoteStatsText).toContain(`+${expectedChangedDiff.diffStats.additions}`);
-        expect(remoteStatsText).toContain(`−${expectedChangedDiff.diffStats.deletions}`);
+        expect(mobileStatsText).toContain(`+${expectedChangedDiff.diffStats.additions}`);
+        expect(mobileStatsText).toContain(`−${expectedChangedDiff.diffStats.deletions}`);
 
         // Expand the deeply nested long path file & check layout / wrap toggle
         const deepBtnHandle = await page.evaluateHandle((targetPath) => {
-          const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="remote-files"] button'));
+          const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-testid="mobile-diff-files"] button'));
           return buttons.find((b) => b.textContent?.includes(targetPath)) ?? null;
         }, deepRelPath);
         const deepBtn = deepBtnHandle.asElement();
         expect(deepBtn).not.toBeNull();
         await (deepBtn as unknown as { click: () => Promise<void> }).click();
-        await page.waitForSelector('[data-testid="remote-diff-patch"]', { timeout: 10_000 });
+        await page.waitForSelector('[data-testid="mobile-diff-patch"]', { timeout: 10_000 });
 
-        const remoteLayoutBeforeWrap = await page.evaluate(() => {
-          const container = document.querySelector<HTMLElement>('[data-testid="remote-files"]')!;
-          const cmp = document.querySelector<HTMLElement>('[data-testid="remote-diff-comparison"]')!;
-          const pre = document.querySelector<HTMLElement>('[data-testid="remote-diff-patch"]')!;
+        const mobileLayoutBeforeWrap = await page.evaluate(() => {
+          const container = document.querySelector<HTMLElement>('[data-testid="mobile-diff-files"]')!;
+          const cmp = document.querySelector<HTMLElement>('[data-testid="mobile-diff-comparison"]')!;
+          const pre = document.querySelector<HTMLElement>('[data-testid="mobile-diff-patch"]')!;
           return {
             docOverflow: document.documentElement.scrollWidth - window.innerWidth,
             containerOverflow: container.scrollWidth - container.clientWidth,
@@ -411,48 +357,47 @@ describe("Mangosteen Browser E2E — Unified Diff Naming & Presentation (Issue #
             preHasHorizontalScroll: pre.scrollWidth > pre.clientWidth,
           };
         });
-        expect(remoteLayoutBeforeWrap.docOverflow).toBeLessThanOrEqual(1);
-        expect(remoteLayoutBeforeWrap.containerOverflow).toBeLessThanOrEqual(1);
-        expect(remoteLayoutBeforeWrap.cmpOverflow).toBeLessThanOrEqual(1);
-        expect(remoteLayoutBeforeWrap.preHasHorizontalScroll).toBe(true);
+        expect(mobileLayoutBeforeWrap.docOverflow).toBeLessThanOrEqual(1);
+        expect(mobileLayoutBeforeWrap.containerOverflow).toBeLessThanOrEqual(1);
+        expect(mobileLayoutBeforeWrap.cmpOverflow).toBeLessThanOrEqual(1);
+        expect(mobileLayoutBeforeWrap.preHasHorizontalScroll).toBe(true);
 
         // Toggle wrap on mobile drawer -> long line wraps inside <pre>
-        await page.click('[data-testid="remote-diff-wrap-toggle"]');
+        await page.click('[data-testid="mobile-diff-wrap-toggle"]');
         await page.waitForFunction(() => {
-          const pre = document.querySelector<HTMLElement>('[data-testid="remote-diff-patch"]');
+          const pre = document.querySelector<HTMLElement>('[data-testid="mobile-diff-patch"]');
           return Boolean(pre && pre.getAttribute("data-wrap") === "true" && pre.scrollWidth <= pre.clientWidth + 1);
         });
-        await page.click('[aria-label="关闭变更"]');
-        await page.waitForSelector('[data-testid="remote-files"]', { hidden: true });
+        await page.click('[aria-label="关闭面板"]');
+        await page.waitForSelector('[data-testid="mobile-diff-files"]', { hidden: true });
 
-        // --- B. Remote Empty-Diff state ---
-        await page.goto(`${origin}/?project=${encodeURIComponent(project.id)}&task=${encodeURIComponent(emptyTask.id)}`, {
+        // --- B. Mobile Empty-Diff state ---
+        await page.goto(`${hub.url}/?project=${encodeURIComponent(project.id)}&task=${encodeURIComponent(emptyTask.id)}`, {
           waitUntil: "domcontentloaded",
         });
-        await page.waitForSelector('[aria-label="查看变更"]', { timeout: 10_000 });
-        await page.click('[aria-label="查看变更"]');
-        await page.waitForSelector('[data-testid="remote-diff-empty"]', { timeout: 10_000 });
+        await page.waitForSelector('[data-testid="mobile-artifact-trigger"]', { timeout: 10_000 });
+        await page.click('[data-testid="mobile-artifact-trigger"]');
+        await page.waitForSelector('[data-testid="mobile-diff-empty"]', { timeout: 10_000 });
 
-        const remoteEmptyCmp = await page.$eval(
-          '[data-testid="remote-diff-comparison"]',
+        const mobileEmptyCmp = await page.$eval(
+          '[data-testid="mobile-diff-comparison"]',
           (el) => el.getAttribute("title") ?? "",
         );
-        expect(remoteEmptyCmp).toBe(`基准 main → 当前 ${emptyWt.branch} · 工作区`);
+        expect(mobileEmptyCmp).toBe(`基准 main → 当前 ${emptyWt.branch} · 工作区`);
         expect(
-          await page.$eval('[data-testid="remote-diff-file-count"]', (el) => el.textContent?.trim()),
+          await page.$eval('[data-testid="mobile-diff-file-count"]', (el) => el.textContent?.trim()),
         ).toBe("0 个文件");
-        expect(await page.$('[data-testid="remote-diff-stats"]')).toBeNull();
-        const remoteEmptyText = await page.$eval(
-          '[data-testid="remote-diff-empty"]',
+        expect(await page.$('[data-testid="mobile-diff-stats"]')).toBeNull();
+        const mobileEmptyText = await page.$eval(
+          '[data-testid="mobile-diff-empty"]',
           (el) => el.textContent ?? "",
         );
-        expect(remoteEmptyText).toContain("暂无代码变更");
-        expect(remoteEmptyText).toContain(`基准 main → 当前 ${emptyWt.branch} · 工作区`);
+        expect(mobileEmptyText).toContain("暂无代码变更");
+        expect(mobileEmptyText).toContain(`基准 main → 当前 ${emptyWt.branch} · 工作区`);
 
         expect(pageErrors).toEqual([]);
       } finally {
         await browser.close();
-        await gateway.stop(true);
       }
     },
     60_000,

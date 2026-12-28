@@ -34,6 +34,8 @@ import { RightPanel } from "./RightPanel.tsx";
 import type { DeliveryBusyAction } from "./TaskDeliveryBar.tsx";
 import { TaskDeliveryDialog } from "./TaskDeliveryDialog.tsx";
 import { WidgetActionProvider, type WidgetActionHandlers } from "./WidgetActionContext.tsx";
+import { MobileComposeView } from "../../mobile/MobileComposeView.tsx";
+import { MobileTaskView, type MobileArtifactTab } from "../../mobile/MobileTaskView.tsx";
 
 export interface DiffFileTarget {
   id: number;
@@ -105,13 +107,41 @@ function makeTaskKey(projectId: string | null, taskId: string | null): string | 
   return `${projectId ?? "__local__"}/${taskId}`;
 }
 
-export function MangosteenWorkspace() {
+export function MangosteenWorkspace({
+  mobileMode = false,
+  mobileCompose = false,
+  onMobileBack,
+}: {
+  mobileMode?: boolean;
+  mobileCompose?: boolean;
+  onMobileBack?: () => void;
+} = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const showRightPanelTab = useUiStore((s) => s.showRightPanelTab);
   const markTaskRead = useUiStore((s) => s.markTaskRead);
   const showToast = useUiStore((s) => s.showToast);
+
+  const [mobileArtifactTab, setMobileArtifactTab] = useState<MobileArtifactTab | null>(null);
+  const openSurfaceTab = useCallback(
+    (tab: "diff" | "file" | "checks" | "plan" | "files" | "context" | "terminal" | "runs") => {
+      if (mobileMode) {
+        if (tab === "plan" || tab === "checks" || tab === "files") {
+          setMobileArtifactTab(tab);
+        } else {
+          setMobileArtifactTab("diff");
+        }
+        return;
+      }
+      showRightPanelTab(tab);
+    },
+    [mobileMode, showRightPanelTab],
+  );
+
+  useEffect(() => {
+    setMobileArtifactTab(null);
+  }, [activeProjectId, selectedTaskId]);
 
   const taskKey = makeTaskKey(activeProjectId, selectedTaskId);
   const projectKey = activeProjectId ?? "__local__";
@@ -248,13 +278,13 @@ export function MangosteenWorkspace() {
   const diffQueryEnabled =
     !isGeneralWorkspace &&
     Boolean(selectedTaskId) &&
-    (rightPanelOpen || dialogMode !== null || needsLocalPushCheck || (!isRunning && !waitingForUser && hasDetailDeliveryCandidate));
+    (rightPanelOpen || mobileArtifactTab === "diff" || dialogMode !== null || needsLocalPushCheck || (!isRunning && !waitingForUser && hasDetailDeliveryCandidate));
 
   const diffQuery = useTaskDiffQuery(activeProjectId, selectedTaskId, diffQueryEnabled);
   const projectQuery = useProjectQuery(activeProjectId, !isGeneralWorkspace && Boolean(selectedTaskId));
   const configuredCheckCommands = projectQuery.data?.project?.checks?.commands;
   const checksConfigured = Boolean(configuredCheckCommands?.length);
-  const metadataEnabled = Boolean(selectedTaskId) && (rightPanelOpen || dialogMode !== null);
+  const metadataEnabled = Boolean(selectedTaskId) && (rightPanelOpen || mobileArtifactTab !== null || dialogMode !== null);
   const { data: hubData } = useHubStateQuery(metadataEnabled);
   const isManualChecksRunning = Boolean(
     (taskKey && busyByTask[taskKey] === "checks") || (!liveRun && pipelinePhase?.phase === "checks"),
@@ -990,7 +1020,7 @@ export function MangosteenWorkspace() {
     detail,
     rightPanelOpen,
     diffQuery,
-    showRightPanelTab,
+    showRightPanelTab: openSurfaceTab,
     showToast,
   };
 
@@ -1248,18 +1278,36 @@ export function MangosteenWorkspace() {
   return (
     <FileLinkProvider value={handleOpenFileLink}>
       <WidgetActionProvider value={widgetActions}>
-      <div className="mangosteen-workspace flex min-w-0 flex-1">
-        <CenterStage delivery={deliveryController} />
-        <RightPanel
-          delivery={deliveryController}
-          diffQuery={diffQueryState}
-          diffTarget={diffTarget}
-          onConsumeDiffTarget={handleConsumeDiffTarget}
-          repoFileTarget={repoFileTarget}
-          onCloseRepoFile={handleCloseRepoFile}
-          scratchTarget={scratchTarget}
-          onConsumeScratchTarget={handleConsumeScratchTarget}
-        />
+      <div className={mobileMode ? "mangosteen-workspace flex min-h-0 min-w-0 flex-1 flex-col" : "mangosteen-workspace flex min-w-0 flex-1"}>
+        {mobileMode ? (
+          mobileCompose || !selectedTaskId ? (
+            <MobileComposeView onBack={onMobileBack ?? (() => {})} />
+          ) : (
+            <MobileTaskView
+              delivery={deliveryController}
+              diffQuery={diffQueryState}
+              artifactSheetTab={mobileArtifactTab}
+              artifactFilePath={diffTarget?.path ?? null}
+              onOpenArtifactTab={setMobileArtifactTab}
+              onCloseArtifactSheet={() => setMobileArtifactTab(null)}
+              onBack={onMobileBack ?? (() => {})}
+            />
+          )
+        ) : (
+          <>
+            <CenterStage delivery={deliveryController} />
+            <RightPanel
+              delivery={deliveryController}
+              diffQuery={diffQueryState}
+              diffTarget={diffTarget}
+              onConsumeDiffTarget={handleConsumeDiffTarget}
+              repoFileTarget={repoFileTarget}
+              onCloseRepoFile={handleCloseRepoFile}
+              scratchTarget={scratchTarget}
+              onConsumeScratchTarget={handleConsumeScratchTarget}
+            />
+          </>
+        )}
         <TaskDeliveryDialog
         mode={dialogMode}
         view={deliveryView}

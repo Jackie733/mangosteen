@@ -1,7 +1,7 @@
 import { keepPreviousData, MutationCache, QueryCache, QueryClient, useQuery } from "@tanstack/react-query";
 import { api, type HubAttentionResponse, type HubStateResponse, type LiveRunInfo, type TaskDetailResponse } from "./api.ts";
 import { ApiError } from "./api_error.ts";
-import { gatewayAuthRequired, reloadForGatewayAuth } from "./remote/data.ts";
+import { gatewayAuthRequired, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
 import {
   buildAttentionNotification,
   buildElicitationNotification,

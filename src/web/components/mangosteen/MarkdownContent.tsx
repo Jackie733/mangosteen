@@ -909,27 +909,6 @@ const MarkdownImage: Components["img"] = function MarkdownImage({ node: _node, s
   );
 };
 
-// Keep the reading typography, but never auto-load media, run previews, or resolve
-// repository links from a remote transcript.
-const REMOTE_MARKDOWN_COMPONENTS: Components = {
-  ...BASE_MARKDOWN_COMPONENTS,
-  pre: ({ children }) => <div className="min-w-0 overflow-x-auto rounded-lg bg-surface"><pre className="console-msg-code">{children}</pre></div>,
-  img: ({ alt }) => <span className="text-muted-foreground">[图片{alt ? ` · ${alt}` : ""}]</span>,
-  a: ({ href, children }) => href && /^https?:\/\//i.test(href)
-    ? <a href={href} rel="noopener noreferrer" target="_blank" className="text-brand underline">{children}</a>
-    : <span>{children}</span>,
-};
-
-export const RemoteMarkdown = memo(function RemoteMarkdown({ text }: { text: string }) {
-  return (
-    <div className="console-msg-rich console-msg-reading">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={REMOTE_MARKDOWN_COMPONENTS} skipHtml>
-        {text}
-      </ReactMarkdown>
-    </div>
-  );
-});
-
 const STATIC_MARKDOWN_COMPONENTS: Components = {
   ...BASE_MARKDOWN_COMPONENTS,
   a: MarkdownAnchor,

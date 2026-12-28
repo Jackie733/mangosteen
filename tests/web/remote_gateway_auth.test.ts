@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { reqJson } from "../../src/web/api.ts";
 import { ApiError } from "../../src/web/api_error.ts";
-import { gatewayAuthRequired } from "../../src/web/remote/data.ts";
+import { gatewayAuthRequired } from "../../src/web/lib/gatewayAuth.ts";
 
 const originalFetch = globalThis.fetch;
 

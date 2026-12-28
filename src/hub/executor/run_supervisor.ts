@@ -153,7 +153,6 @@ export interface LaunchRunInput {
   warmSwitchFromReuseKey?: string;
   /** True when `canResume` was authorized exclusively via `warmSwitchFromReuseKey`. */
   warmSwitchResume?: boolean;
-  remoteCheck?: () => void;
   review?: PreparedReview;
   retry?: StartRunOptions["retry"];
   base: string;
@@ -1041,7 +1040,7 @@ export class RunSupervisor {
     const isReview = input.action === "review";
     const isAsk = input.action === "ask";
     const isSummarize = input.action === "summarize";
-    const isReadOnlyAction = isReview || isAsk || isSummarize || !!input.remoteCheck;
+    const isReadOnlyAction = isReview || isAsk || isSummarize;
     const isPlan = input.action === "plan";
     const permissionPolicy: RunPermissionPolicy = isReadOnlyAction ? "active_review" : isPlan ? "plan" : "write";
     const lockMode = isReadOnlyAction || isPlan ? "read" : "write";
@@ -1070,22 +1069,9 @@ export class RunSupervisor {
         (input.retry.input.nativeReadOnly && !nativeReadOnly))) {
       throw new MangosteenError("forbidden", "目标模型无法保持原审查的只读隔离，请选择同等隔离的模型");
     }
-    if (input.remoteCheck) {
-      input.remoteCheck();
-      if (!nativeReadOnly || driver.id !== "codex_app_server" || input.target.harness !== "codex" ||
-          input.canResume || input.mcpServers?.length || input.extraDirs?.length || input.inputAttachments?.length) {
-        throw new MangosteenError("forbidden", "远程询问必须使用独立只读沙箱");
-      }
-    }
     const baseSpawnEnv = isReview || isAsk
       ? buildReviewSpawnEnv(process.env, driverPlan.spawn.env)
-      : input.remoteCheck
-        ? {
-            HOME: process.env.HOME,
-            PATH: "/usr/local/bin:/usr/bin:/bin",
-            LANG: "C.UTF-8",
-          }
-        : buildSanitizedChildEnv({
+      : buildSanitizedChildEnv({
             purpose: "agent",
             harness: input.target.harness,
             overrides: {
@@ -1258,7 +1244,7 @@ export class RunSupervisor {
       const isCodexAppServer = driver.warmPoolProtocol === "codex";
       const workerScope = isReadOnlyAction ? "readonly" : "lead";
       const useWarmPool = Boolean(
-        input.reuseKey && !input.remoteCheck && spawnSpec.stdioPipe &&
+        input.reuseKey && spawnSpec.stdioPipe &&
           this.workerPool.isHarnessEnabled(input.target.harness) &&
           (Boolean(acpProfile) || isCodexAppServer),
       );
@@ -1303,7 +1289,6 @@ export class RunSupervisor {
         child = leasedWorker.worker.child;
       } else {
         workerMode = "ephemeral";
-        input.remoteCheck?.();
         child = spawn(spawnSpec.command, spawnSpec.args, {
           cwd,
           detached: true,
@@ -1603,12 +1588,12 @@ export class RunSupervisor {
         onWarning: (msg) => {
           appendLog(`\n[warning] ${msg}\n`);
         },
-        onApprovalRequest: isReview || input.remoteCheck ? () => false : createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
+        onApprovalRequest: isReview ? () => false : createRunApprovalPolicy(permissionPolicy, osSandboxActive, {
           ...(isPlan ? { allowedWritePaths: [taskPlanPath(input.base, input.taskId)] } : {}),
         }),
         onElicitationRequest: async (req) => {
           if (isAsk) return { action: "cancel" };
-          if ((isReview || input.remoteCheck) && req.source !== "codex_user_input") return { action: "cancel" };
+          if (isReview && req.source !== "codex_user_input") return { action: "cancel" };
           return this.deps.elicitationBroker.request(input.runId, req);
         },
         onCancelElicitation: (elicitationId, source) => {

@@ -43,7 +43,6 @@ import {
   visibleReviewPath,
 } from "../../src/hub/executor/review_workspace.ts";
 import { buildReviewSpawnEnv } from "../../src/hub/executor/run_supervisor.ts";
-import { isolatedTree } from "../../src/hub/remote_actions.ts";
 import type { HarnessInfo } from "../../src/hub/types.ts";
 
 const tempDirs: string[] = [];
@@ -726,20 +725,17 @@ process.stdin.on("data", (chunk: string) => {
     });
   });
 
-  test("Finding #8: isolatedTree rejects setupStatus='pending' and validateTaskState validates setupStatus enum", async () => {
+  test("Finding #8: ensureTaskWorktreeMounted tracks setupStatus='pending' and validateTaskState validates setupStatus enum", async () => {
     const repo = makeTempGitRepo("mgs-m4-pending-");
     await initProject(repo, { worktree: { enabled: true, setupScript: "echo ok > .done" } });
     const task = await createTask(repo, { title: "Pending setup check" });
     await ensureTaskWorktreeMounted(repo, task.id, { skipSetup: true });
     const pendingState = readTaskState(repo, task.id);
     expect(pendingState.worktree.setupStatus).toBe("pending");
-    expect(isolatedTree(repo, pendingState)).toBeNull();
 
-    // After full mount (setupStatus: "ok"), isolatedTree permits it.
     await ensureTaskWorktreeMounted(repo, task.id);
     const readyState = readTaskState(repo, task.id);
     expect(readyState.worktree.setupStatus).toBe("ok");
-    expect(isolatedTree(repo, readyState)).toBe(readyState.worktree.path);
 
     // validateTaskState rejects invalid setupStatus enum values.
     expect(() =>

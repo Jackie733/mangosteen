@@ -29,6 +29,7 @@ import {
   Search,
   Server,
   Settings,
+  Smartphone,
   SquarePen,
   Sun,
   Trash2,
@@ -1258,6 +1259,7 @@ function SidebarNodeGroup({
 export function Sidebar() {
   const theme = useUiStore((s) => s.theme);
   const setTheme = useUiStore((s) => s.setTheme);
+  const setShellPreference = useUiStore((s) => s.setShellPreference);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setDesktopNotifications = useUiStore((s) => s.setDesktopNotifications);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
@@ -1823,6 +1825,14 @@ export function Sidebar() {
                     </span>
                   </MenuRadioItem>
                 </MenuRadioGroup>
+                <MenuSeparator />
+                <MenuItem
+                  data-testid="sidebar-switch-mobile"
+                  onClick={() => setShellPreference("mobile")}
+                >
+                  <Smartphone aria-hidden="true" className="size-3.5 text-muted-foreground" />
+                  <span>切换到移动版</span>
+                </MenuItem>
               </MenuPopup>
             </Menu>
           </div>

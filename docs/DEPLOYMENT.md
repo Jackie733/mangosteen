@@ -286,130 +286,19 @@ curl -fsSL https://raw.githubusercontent.com/Jackie733/mangosteen/main/scripts/i
   - Desktop 版本需同步更新 `apps/desktop/package.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/tauri.conf.json` 与 `apps/desktop/src-tauri/Cargo.lock`。
 
 
-## 可选的远程入口（默认只读，独立于 LAN 登录）
+## 11. 外网移动访问（HTTPS 网关 + WireGuard → 统一主控）
 
-默认关闭。仅主控 Hub 会加载 `<hubDir>/remote.json`（0600），不启动第二个 Hub。
-主控原有端口、CLI、节点隧道及本地免登录规则不变。通过远程入口登录后默认进入单栏只读工作台，手机直接访问原有主控端口仍使用原工作台。
+Mangosteen 桌面端与移动端共用同一个主控服务（默认端口 `4318`）：视口宽度 `< 768px` 自动呈现专为触屏优化的单栏 `MobileShell`（收件箱、全项目、完整对话/新建任务/审批/交付、底部 Sheet 承载变更/计划/检查），`>= 768px` 呈现宽屏桌面工作台，并在设置菜单支持手动切换「自动 / 移动版 / 桌面版」。
 
-**先完成网络与认证网关配置。** 仅在获准的私网或专用 WireGuard 链路内使用。新端口提供明文 HTTP，
-不直接对公网监听。防火墙限定隧道接口与网关源 IP，同时阻断隧道访问普通 Hub、终端和预览端口。
-公网 HTTPS 网关必须对全部路径（含 WS 握手）做单用户双因素认证和限流，校验证书并固定 Host，
-覆盖 X-Forwarded-Proto 为 https，保留浏览器 Origin。只转发应用 Cookie，清除 Authorization。
-网关对页面导航 `/` 保留 302 跳转登录页，对 `/api/` 与 `/ws` 未认证时建议返回 `401` 并附带 `X-Mgs-Gateway-Auth: required` 响应头，以便前端自动刷新回跳网关登录并保留当前任务链接。
-网关可以看到解密后的数据。仅授权可交给该网关处理的项目。
+如需通过公网域名（例如 `https://mgs.example.com`）与飞书卡片深链在手机端远程访问本机主控，推荐采用 **公网 HTTPS 反向代理 + 双因素认证网关（如 Authelia）+ 私有 WireGuard 隧道** 架构：
 
-在 Hub 所属用户的本地终端执行，项目 ID 从已注册的本地项目 URL 获取。以下值仅为示例。
-
-```sh
-mgs remote enable --bind 10.66.0.2 --peer 10.66.0.1 --port 14318 \
-  --origin https://mgs.example.com --projects myapp-0123abcd
-mgs remote status    # 只显示配置，不代表网络已就绪
-mgs remote revoke    # 撤销所有远程会话，保留口令
-mgs remote password  # 轮换口令并撤销所有远程会话
-mgs remote disable   # 紧急关闭入口，移除远程配置
-```
-
-- enable 及 password 会生成并显示一次新口令（包括 JSON 输出），请保存在密码管理器，避免写入日志。
-  多个项目 ID 用逗号分隔。只允许明确的私有 IPv4 或单机反代地址 127.0.0.1。禁止通配监听和通用工作区。
-- 首次升级二进制需重启 Hub，之后每秒检查配置。配置或口令变化会关闭所有旧连接。
-  配置损坏、地址未就绪或端口冲突时保留主控，仅远程入口关闭并自动重试。重启后会话失效。
-- POST /api/auth/login 接受 JSON password，使用独立的 __Host-mgs_remote 安全 Cookie。
-  GET /api/auth/status 返回 required、authenticated、remote、mode 和剩余有效期 expiresInMs。POST /api/auth/logout 吊销当前会话。
-  POST 和 /ws 升级必须携带精确的 HTTPS Origin。
-- 应用会话从登录或最近一次服务端确认交互起空闲 30 分钟过期，登录后最多保留 8 小时。
-  网关需允许同样受保护的 `POST /api/auth/activity`，无查询参数和请求体。页面在前台点击、触摸、按键、输入或滚轮操作时发送，
-  每个标签页每 15 秒最多一次。只发送活动信号，不上传输入内容或客户端时间。多个标签页共用同一应用会话。
-  自动同步、回执查询、页面恢复、状态探测和 WS 重连均不续期。离线时到期会遮住工作区，联网后重新核验身份。
-- WS 必须在 5 分钟内重新握手。网关单独退出不会立即断开已升级的连接，
-  设备丢失时同时吊销网关会话并在本机执行 mgs remote disable，检查旧连接已断开。
-
-### 手机查看任务
-
-通过 HTTPS 网关验证身份后，用远程口令登录。首页优先列出待处理和运行中任务。
-也可以从项目进入未关闭或已关闭列表，点进会话后打开「变更」，按文件展开文本差异。
-会话不加载外部图片。默认只能查看内容。高权限审批与终端操作始终关闭。
-
-飞书沿用现有任务链接 `https://mgs.example.com/?project=ID&task=task-abc123`。
-网关登录回跳应保留这两个参数。应用登录后回到对应任务，权限不足时不切换到其他项目。
-如果飞书内置浏览器无法完成登录，可在应用登录页或任务页复制链接，到 Safari 打开并独立登录。
-复制的链接仅包含项目与任务 ID，不携带登录凭据。先手动验证示例链路，再决定是否调整飞书
-`publicBaseUrl`，无需新增事件订阅。
-
-返回前台或网络恢复时，页面会重新确认身份、连接 WebSocket 并刷新当前视图。
-顶部导航显示连接状态和手动刷新按钮。屏宽不足 380px 时，最后同步时间收进「更多选项」。
-会话失效后需重新登录。使用完毕请从「更多选项」退出应用，再退出网关。
-
-### 只读接口和项目边界
-
-每次 enable 将项目 ID 与注册的规范化目录一起固定到本地配置。只选已初始化的本地普通项目。
-使用早期仅支持认证的 v1 远程配置时，须在本地重新执行 enable 生成 v2 配置和新口令。
-移除或更换项目目录会使整组权限失效并撤销会话。用新的项目清单重新 enable。
-权限以整个项目为单位，包含该项目已关闭任务、消息、工作区改动和代码文本，内容中可能存在敏感信息。
-
-| 路径 | 返回范围 |
-| --- | --- |
-| GET /api/hub/state | 已授权项目的 ID 与名称，不继承桌面当前项目 |
-| GET /api/hub/attention | 待处理和运行中两组摘要，各最多 100 条，待处理优先且不重复 |
-| GET /api/tasks?project=ID | 最多 100 条，scope 可选 open、closed 或 all |
-| GET /api/tasks/:id?project=ID | 最近 40 条消息范围内的非系统正文及关联运行 ID，正文合计最多 65536 个 UTF-16 码元 |
-| GET /api/tasks/:id/diff?project=ID | 统计和前 100 个文件，追加 &text=1 返回最多 65536 个 UTF-16 码元的文本差异 |
-| WS /ws | 当前授权项目的文本增量和刷新通知，不传原始日志、工具跟踪、思考内容、节点事件或控制帧 |
-
-应用只返回明确列出的构建资源。未知路径不会回退到首页。API 返回 no-store。
-任务接口不接受省略项目、重复参数、节点选择器或项目请求头。默认拒绝业务写操作。通用工作区、终端、
-附件、预览、节点管理、服务重启等均未接入。重连后应从授权接口获取最新状态。
-
-### 按项目授权手机操作
-
-先在测试项目只读试用至少 24 小时，完成权限撤销、跨项目拒绝、断线恢复与本地主控回归验证。
-从主控终端操作，`allow` **替换**指定项目的整套授权。清单以外的项目无法授权。每次修改都使现有远程会话失效，需重新登录。
-移除授权只阻止后续操作，在途运行需要单独核对。升级前备份配置和回执库。回退到旧版本前先执行 `readonly`。
-
-```sh
-mgs remote allow --project myapp-0123abcd --actions stop,answer
-mgs remote status
-mgs remote readonly --project myapp-0123abcd   # 只撤销这个项目的操作
-mgs remote readonly                            # 全部退回只读，保留入口
-```
-
-`stop` 只停止当前精确匹配的运行。`answer` 仅提交 Codex 普通用户问题和 ACP 工具问题中的文本与单选答案。
-不支持密钥、网页授权、无字段确认或 MCP 表单。回答可能影响主控上已有的高权限运行，请先确认该运行和问题的来源。
-过期运行、过期问题或过时的任务版本返回 409，核对刷新后的内容再决定是否操作。
-
-#### 第二阶段：受限文本询问
-
-只有管理员核实 Ubuntu 上的 Hub 使用专用非 root 账户，且账户、Codex 配置、工作树与项目本地配置均适合隔离运行后，
-才能加上 `turn`。确认账户无法访问不相关项目、云凭据、管理密钥和特权服务，关闭本机 Codex 的外部 MCP、插件和钩子。
-如不能保证这些条件，请保持只读。`--confirm-isolated` 是管理员对环境的确认。程序绑定当前 UID，
-不创建账户，也无法自动核实操作系统权限和本机 Codex 配置。请将下列示例中的 MODEL_ID 替换为主控已发现的具体模型 ID。
-
-```sh
-mgs remote allow --project myapp-0123abcd --actions stop,answer,turn --model MODEL_ID --confirm-isolated
-```
-
-- 只有已有、打开、空闲且已挂载独立 Git 工作树的任务可发送。项目内有运行时暂停发送。输入上限为 1000 个 UTF-16 码元、3000 字节，整个请求体上限 4096 字节。
-- 服务端固定 Codex 模型。询问以规划轮次记录，使用独立进程、新会话、原生只读沙箱、禁用沙箱网络并拒绝提权。
-  不继承桌面会话或回写其会话游标，不注入 Hub MCP、附件和额外目录，不自动覆盖计划文件。模型推理仍需外部服务。
-- 禁止斜杠命令、排队、引导、指定文件、调整执行权限、创建任务、合并或推送。每项目每分钟至多 3 次新询问，停止、回答各 20 次。
-- 在测试项目上验证双击、过时停止、重复回答、响应丢失、重启和回退，稳定观察 48 小时后再扩大授权。
-
-#### 请求与回执
-
-以下任务操作要求精确的 HTTPS Origin 和独立应用会话。提交时只接受 `application/json`，查询参数 `project` 必填。
-每个请求体都含 `taskId` 和新生成的 UUID v4 `requestId`。下表列出额外字段。
-
-| 路径 | 额外字段 |
-| --- | --- |
-| POST /api/tasks/:id/stop | runId |
-| POST /api/runs/:runId/elicitations/:id | runId、elicitationId、action 固定为 accept、content 为字符串答案映射 |
-| POST /api/tasks/:id/turns | text、revision |
-| GET /api/remote/requests/:requestId?project=ID&task=任务ID | 无请求体，只核对回执 |
-
-手机只在当前标签页的会话存储中保留未确认请求的编号，不保存正文或离线队列。发送时请勿关闭标签页。
-看到「结果待确认」时先点「查询结果」。202 表示仍不确定，404 表示没有可见回执，两种情况都不能据此推断未执行。
-网络中断或重新登录后不会自动重发。核对主控消息、运行和问题记录后才能决定是否发起新请求。「已接受」只表示主控接受操作，运行是否成功请看任务。
-
-Hub 在项目锁内将请求归属摘要、载荷摘要和结果写入 `<hubDir>/remote-requests.sqlite`（0600）。
-同 ID 不同载荷返回 409。无法确定派发结果时保留占位记录，再次查询可用运行记录核对。
-审计表仅含时间、匿名会话标识、项目 ID、操作、请求 ID 和结果，处理新写请求时清理超过 7 天的审计记录。
-防重记录单独长期保留。不要删除或回滚此库，否则旧请求可能失去防重保护。正常任务历史仍按原规则保留消息和运行记录。
+1. **网络隔离**：本机与公网中转机之间建立点对点 WireGuard 隧道，双端防火墙（`nftables` / `ufw`）仅允许中转机隧道 IP 访问本机主控端口 `4318`，继续阻断 SSH、开发预览等其他端口；公网不直接暴露本机。
+2. **公网网关（Nginx + Authelia 2FA）**：
+   - 强制 HTTPS 与单用户双因素认证及登录限流；
+   - 仅向本机透传主控会话 Cookie（`mgs_session`），不透传网关 Cookie，并清除 `Authorization` 头；
+   - 封禁 `/ws/node`（返回 `404`），为 `/ws`（及按需 `/ws/terminal`）配置 WebSocket 升级与长超时（如 `3600s`）；
+   - 页面导航 `/` 未认证时 `302` 跳转认证页；`/api/` 与 `/ws` 未认证时返回 `401` 并附带 `X-Mgs-Gateway-Auth: required` 响应头，前端检测到后自动刷新顶层页面完成重新认证并保留 `?project=&task=` 路由。
+3. **本机主控配置**：
+   - 在服务环境中配置 `MANGOSTEEN_ALLOW_ORIGINS=https://mgs.example.com` 放行外网同源请求；
+   - 如不希望在外网开放 Web 终端，在全局设置中将 `terminal.allowRemote` 保持关闭（`false`）；
+   - 将飞书通知 `publicBaseUrl` 设为 `https://mgs.example.com`，即可从飞书消息直接点击打开手机端 `MobileShell` 对应任务。

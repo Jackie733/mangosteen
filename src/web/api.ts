@@ -488,7 +488,7 @@ function sendJson<T>(method: "POST" | "PUT" | "PATCH" | "DELETE", url: string, b
 export const api = {
   // Auth
   authStatus: (signal?: AbortSignal) => reqJson<{
-    required: boolean; authenticated: boolean; remote?: boolean; mode?: string; expiresInMs?: number;
+    required: boolean; authenticated: boolean;
   }>("/api/auth/status", { signal, cache: "no-store", redirect: "error" }),
   logout: () => reqJson<{ authenticated: boolean }>("/api/auth/logout", {
     method: "POST",

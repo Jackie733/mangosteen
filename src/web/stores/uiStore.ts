@@ -35,6 +35,7 @@ export type RightPanelTab = "diff" | "file" | "checks" | "plan" | "files" | "con
 export type GlobalSettingsSection = "general" | "nodes" | "channels" | "cli" | "mcp" | "workspace";
 export type ProjectSettingsSection = "checks" | "worktree" | "mcp" | "general";
 export type TaskListFilter = "open" | "closed";
+export type ShellPreference = "auto" | "mobile" | "desktop";
 
 export type ToastTone = "info" | "success" | "error" | "warning";
 
@@ -52,6 +53,7 @@ export const RIGHT_PANEL_MIN_WIDTH = 360;
 interface UiState {
   theme: ThemeMode;
   resolvedTheme: ResolvedTheme;
+  shellPreference: ShellPreference;
   desktopNotifications: boolean;
   sidebarOpen: boolean;
   sidebarWidth: number;
@@ -81,6 +83,7 @@ interface UiState {
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  setShellPreference: (pref: ShellPreference) => void;
   setDesktopNotifications: (enabled: boolean) => void;
   setSidebarOpen: (open: boolean, options?: { restoreFocus?: boolean }) => void;
   consumeSidebarToggleFocus: () => void;
@@ -119,6 +122,27 @@ interface UiState {
 }
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = "mgs.sidebarCollapsed.v1";
+const SHELL_PREFERENCE_STORAGE_KEY = "mgs.shellPreference.v1";
+
+function readStoredShellPreference(): ShellPreference {
+  if (typeof window === "undefined") return "auto";
+  try {
+    const raw = window.localStorage.getItem(SHELL_PREFERENCE_STORAGE_KEY);
+    if (raw === "mobile" || raw === "desktop" || raw === "auto") return raw;
+  } catch {
+    // Ignore private-mode storage errors.
+  }
+  return "auto";
+}
+
+function persistShellPreference(pref: ShellPreference): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(SHELL_PREFERENCE_STORAGE_KEY, pref);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
 
 function readStoredSidebarCollapsed(): Record<string, boolean> {
   if (typeof window === "undefined") return {};
@@ -160,6 +184,7 @@ const initialSidebarOpen = typeof window !== "undefined" ? window.innerWidth >= 
 export const useUiStore = create<UiState>((set, get) => ({
   theme: initialTheme,
   resolvedTheme: initialResolvedTheme,
+  shellPreference: readStoredShellPreference(),
   desktopNotifications: readStoredDesktopNotifications(),
   sidebarOpen: initialSidebarOpen,
   sidebarWidth: 276,
@@ -195,6 +220,10 @@ export const useUiStore = create<UiState>((set, get) => ({
     persistTheme(next);
     applyResolvedThemeToDom(resolvedTheme, next);
     set({ theme: next, resolvedTheme });
+  },
+  setShellPreference: (shellPreference) => {
+    persistShellPreference(shellPreference);
+    set({ shellPreference });
   },
   setDesktopNotifications: (desktopNotifications) => {
     if (typeof window !== "undefined") {

@@ -20,7 +20,6 @@ const BOOLEAN_FLAGS: Record<string, true> = {
   hub: true,
   single: true,
   "keep-home": true,
-  "confirm-isolated": true,
   "save-only": true,
   "no-linger": true,
 };

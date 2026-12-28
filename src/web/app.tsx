@@ -11,10 +11,11 @@ import { Input } from "./components/ui/input.tsx";
 import { ToastProvider } from "./components/ui/toast.tsx";
 import { TooltipProvider } from "./components/ui/tooltip.tsx";
 import { DesktopTitlebar } from "./components/mangosteen/DesktopTitlebar.tsx";
+import { useActiveShell } from "./hooks/useActiveShell.ts";
 import { isDesktopApp, openDesktopLauncher } from "./lib/desktopBridge.ts";
-import { CopyRoute } from "./remote/CopyRoute.tsx";
-import { gatewayAuthRequired, reloadForGatewayAuth } from "./remote/data.ts";
-import { qk, queryClient, useAuthQuery } from "./queries.ts";
+import { gatewayAuthRequired, reloadForGatewayAuth } from "./lib/gatewayAuth.ts";
+import { CopyTaskLink } from "./mobile/CopyTaskLink.tsx";
+import { queryClient, useAuthQuery } from "./queries.ts";
 
 class RootErrorBoundary extends Component<
   { children: ReactNode },
@@ -77,7 +78,7 @@ class RootErrorBoundary extends Component<
   }
 }
 
-function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boolean }) {
+function LoginGate({ onLoggedIn }: { onLoggedIn: () => void }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -113,7 +114,7 @@ function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boo
               <BrandMark className="size-6" />
               <CardTitle className="text-xl">Mangosteen</CardTitle>
             </div>
-            <p className="text-sm text-muted-foreground">{remote ? "使用远程口令登录移动工作台" : "输入访问密码以继续"}</p>
+            <p className="text-sm text-muted-foreground">输入访问密码以继续</p>
           </CardHeader>
           <CardPanel className="flex flex-col gap-3">
             <Input
@@ -127,8 +128,8 @@ function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boo
               aria-invalid={Boolean(error) || undefined}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder={remote ? "远程口令" : "访问密码"}
-              className={remote ? "h-11 text-lg" : undefined}
+              placeholder="访问密码"
+              className="h-11 text-base"
             />
             {error && (
               <Alert variant="error" className="text-xs" data-testid="login-error">
@@ -138,15 +139,15 @@ function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boo
             )}
             <Button
               type="submit"
-              className="w-full"
+              className="h-11 w-full"
               data-testid="login-submit-btn"
               disabled={busy || !password.trim()}
               loading={busy}
             >
               {busy ? "验证中..." : "登录"}
             </Button>
-            {remote && <CopyRoute />}
-            {!remote && isDesktopApp() && (
+            <CopyTaskLink />
+            {isDesktopApp() && (
               <Button
                 type="button"
                 variant="outline"
@@ -164,18 +165,14 @@ function LoginGate({ onLoggedIn, remote }: { onLoggedIn: () => void; remote: boo
 }
 
 const MangosteenShell = lazy(() => import("./MangosteenShell.tsx"));
-const RemoteWorkspace = lazy(() => import("./remote/RemoteWorkspace.tsx"));
-
-function expireRemoteSession() {
-  queryClient.setQueryData(qk.auth, { required: true, authenticated: false, remote: true, mode: "read-only" });
-}
+const MobileShell = lazy(() => import("./mobile/MobileShell.tsx"));
 
 function AccessGate() {
-  const { data: auth, error, dataUpdatedAt, isPending, isError, refetch } = useAuthQuery();
+  const { data: auth, error, isPending, isError, refetch } = useAuthQuery();
+  const { activeShell } = useActiveShell();
   const waiting = <div className="grid h-dvh place-items-center"><BrandMark className="size-9" /></div>;
   if (isPending) return waiting;
-  if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean" ||
-      (auth.remote !== undefined && (auth.remote !== true || (auth.mode !== "read-only" && auth.mode !== "controlled") || !auth.required))) {
+  if (isError || !auth || typeof auth.required !== "boolean" || typeof auth.authenticated !== "boolean") {
     const gatewayExpired = gatewayAuthRequired(error);
     return (
       <div className="flex h-dvh flex-col items-center justify-center gap-4">
@@ -187,16 +184,16 @@ function AccessGate() {
   if (auth.required && !auth.authenticated) {
     return (
       <div className="flex h-dvh flex-col overflow-hidden bg-background text-foreground">
-        {!auth.remote && <DesktopTitlebar />}
+        <DesktopTitlebar />
         <div className="min-h-0 flex-1 overflow-auto">
-          <LoginGate remote={!!auth.remote} onLoggedIn={() => void refetch()} />
+          <LoginGate onLoggedIn={() => void refetch()} />
         </div>
       </div>
     );
   }
   return (
     <Suspense fallback={waiting}>
-      {auth.remote ? <RemoteWorkspace onExpired={expireRemoteSession} expiresAt={dataUpdatedAt + (auth.expiresInMs ?? 0)} /> : <MangosteenShell />}
+      {activeShell === "mobile" ? <MobileShell /> : <MangosteenShell />}
     </Suspense>
   );
 }
