@@ -70,7 +70,7 @@ function makeGeneralMockDriver(generalRootRef: { root: string }): HarnessRunDriv
 }
 
 describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversations)", () => {
-  runTest("supports zero-project onboarding, general conversation flow, plan auto-open, and clean right panel", async () => {
+  runTest("supports zero-project onboarding, general conversation flow, manual plan access, and clean right panel", async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "mgs-browser-gen-"));
     const plainDir = path.join(tempRoot, "plain");
     const hubDir = path.join(tempRoot, "hub");
@@ -196,13 +196,15 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
         { timeout: 10_000 },
       );
 
-      // Close right panel, then run /plan and confirm Plan tab auto-opens with plan.md content.
+      // Close right panel, then run /plan and open the saved document from the reply.
       await page.click('[data-testid="toggle-right-panel-btn"]');
       await page.click('[data-testid="composer-input"]');
       await page.type('[data-testid="composer-input"]', "/plan 整理架构方案");
       await page.click('[data-testid="composer-send-btn"]');
 
-      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="view-current-plan"]', { visible: true, timeout: 10_000 });
+      expect(await page.$eval("#mgs-right-panel", panel => panel.hasAttribute("inert"))).toBe(true);
+      await page.click('[data-testid="view-current-plan"]');
       await page.waitForFunction(
         () => (document.querySelector("#mgs-right-panel")?.textContent ?? "").includes("架构讨论方案"),
         { timeout: 10_000 },
@@ -319,7 +321,10 @@ describe("Mangosteen v7 Browser E2E — General Workspace (Non-Project Conversat
       await page.type('[data-testid="composer-input"]', "/plan 设计缓存策略");
       await page.click('[data-testid="composer-send-btn"]');
 
-      await page.waitForSelector('[data-testid="right-tab-plan"]', { timeout: 10_000 });
+      await page.waitForSelector('[data-testid="view-current-plan"]', { visible: true, timeout: 10_000 });
+      expect(await page.$eval("#mgs-right-panel", panel => panel.hasAttribute("inert"))).toBe(true);
+      // Without an explicit tab choice the general workspace still defaults to Files.
+      expect(await page.$('[data-testid="right-tab-files"][aria-selected="true"]')).not.toBeNull();
       await page.waitForSelector('[data-testid="header-promote-btn"]');
 
       // Capture the general chat's taskId from URL before promoting.
