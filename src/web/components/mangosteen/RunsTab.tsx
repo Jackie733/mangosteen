@@ -1,8 +1,22 @@
-import { useMemo, useState } from "react";
-import { Activity, Check, ChevronDown, Copy, FileText, ListTree } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Activity, Check, ChevronDown, Copy, CornerDownRight, FileCode2, FileText, ListTree } from "lucide-react";
 import type { AgentRunRecord } from "../../../core/types.ts";
 import { api } from "../../api.ts";
 import { copyTextToClipboard } from "../../lib/clipboard.ts";
+import {
+  buildRunIndexMap,
+  formatRunDuration,
+  formatRunErrorSummary,
+  formatRunFullTimestamp,
+  formatRunStartedAt,
+  formatRunTimeTooltip,
+  getRunCodeChangedMeta,
+  getRunFailureCategoryMeta,
+  getRunHandoffModeMeta,
+  getRunStatusMeta,
+  isValidRunTimestamp,
+  resolveParentRunLink,
+} from "../../lib/runDisplay.ts";
 import {
   formatCompactTokens,
   formatCostUsd,
@@ -26,18 +40,38 @@ export function RunsTab({
   projectId,
   taskId,
   runs,
+  nowMs: controlledNowMs,
 }: {
   projectId: string | null;
   taskId: string;
   runs: AgentRunRecord[];
+  /** Optional clock override for deterministic tests. */
+  nowMs?: number;
 }) {
   const [openRunId, setOpenRunId] = useState<string | null>(null);
   const [viewModeByRun, setViewModeByRun] = useState<Record<string, RunDetailMode>>({});
   const [runLogs, setRunLogs] = useState<Record<string, string>>({});
   const [loadingLogId, setLoadingLogId] = useState<string | null>(null);
   const [copiedRunId, setCopiedRunId] = useState<string | null>(null);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => controlledNowMs ?? Date.now());
+
+  const hasRunningRun = useMemo(() => runs.some((run) => run.status === "running"), [runs]);
+
+  useEffect(() => {
+    if (controlledNowMs !== undefined) return;
+    if (!hasRunningRun) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setLiveNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [controlledNowMs, hasRunningRun]);
+
+  const effectiveNowMs = controlledNowMs ?? liveNowMs;
 
   const summary = useMemo(() => summarizeTaskRuns(runs), [runs]);
+  const runIndexMap = useMemo(() => buildRunIndexMap(runs), [runs]);
+  const orderedRuns = useMemo(() => [...runs].reverse(), [runs]);
 
   const ensureRunLog = async (runId: string) => {
     if (runLogs[runId] !== undefined) return;
@@ -82,7 +116,7 @@ export function RunsTab({
   };
 
   return (
-    <div className="@container flex flex-col gap-4">
+    <div className="@container flex min-w-0 flex-col gap-4">
       {/* Single stat strip (flat surface + hairline dividers) */}
       {runs.length > 0 && (
         <div
@@ -136,61 +170,230 @@ export function RunsTab({
           </EmptyHeader>
         </Empty>
       ) : (
-        <div className="run-tree" data-testid="run-tree">
-          {[...runs].reverse().map((run) => {
+        <div className="run-tree min-w-0" data-testid="run-tree">
+          {orderedRuns.map((run) => {
             const expanded = openRunId === run.id;
             const mode: RunDetailMode = viewModeByRun[run.id] ?? (run.tracePath ? "steps" : "log");
+            const seq = runIndexMap.get(run.id)?.seq;
+            const statusMeta = getRunStatusMeta(run.status);
+            const modelLabel = `${run.harness}/${run.effectiveModel || run.model}`;
+            const startedAtLabel = formatRunStartedAt(run.startedAt, effectiveNowMs);
+            const timeTooltip = formatRunTimeTooltip(run);
+            const fullStartedAt = formatRunFullTimestamp(run.startedAt);
+            const fullEndedAt = formatRunFullTimestamp(run.endedAt);
+            const durationLabel = formatRunDuration(run, effectiveNowMs);
+            const handoffMeta = getRunHandoffModeMeta(run.handoffMode);
+            const parentLink = resolveParentRunLink(run.parentRunId, runIndexMap);
+            const failureMeta = getRunFailureCategoryMeta(run.failureCategory);
+            const errorSummary = formatRunErrorSummary(run.errorSummary);
+            const codeChangedMeta = getRunCodeChangedMeta(run.codeChanged);
+            const hasSummaryLine = Boolean(failureMeta || errorSummary);
+            const hasExpandedDetail = Boolean(
+              fullStartedAt ||
+                fullEndedAt ||
+                parentLink ||
+                handoffMeta ||
+                codeChangedMeta ||
+                failureMeta ||
+                errorSummary ||
+                run.exitCode !== null,
+            );
+
             return (
               <Collapsible
                 key={run.id}
                 open={expanded}
                 onOpenChange={(next) => void handleToggleRun(run, next)}
-                className="run-tree-item text-xs"
+                className="run-tree-item min-w-0 text-xs"
                 data-testid={`run-tree-row-${run.id}`}
+                data-status={run.status}
               >
                 <span className="run-tree-dot" data-status={run.status} aria-hidden="true" />
                 <CollapsibleTrigger
                   render={
                     <button
                       type="button"
-                      className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2 py-1 -mx-2 text-left transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                      className="flex w-full min-w-0 cursor-pointer flex-col gap-1 rounded-lg px-2 py-1 text-left transition-colors hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none motion-reduce:transition-none"
                     />
                   }
                 >
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Badge
-                      size="sm"
-                      variant={
-                        run.status === "succeeded" ? "success" : run.status === "failed" ? "error" : "secondary"
-                      }
-                    >
-                      {run.action}
-                    </Badge>
-                    <span className="truncate font-mono text-xs text-foreground">
-                      {run.harness}/{run.effectiveModel || run.model}
-                    </span>
+                  {/* Primary row: status + action + model + duration + chevron */}
+                  <div className="flex w-full min-w-0 items-center justify-between gap-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <Badge
+                        size="sm"
+                        variant={statusMeta.variant}
+                        data-testid={`run-status-${run.id}`}
+                      >
+                        {statusMeta.label}
+                      </Badge>
+                      <span
+                        className="inline-flex h-5 shrink-0 items-center rounded border border-border/80 bg-surface px-1.5 font-mono text-xs text-foreground/85"
+                        data-testid={`run-action-${run.id}`}
+                      >
+                        {run.action}
+                      </span>
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-xs text-foreground"
+                        title={modelLabel}
+                      >
+                        {modelLabel}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
+                      <span data-testid={`run-duration-${run.id}`}>{durationLabel}</span>
+                      <ChevronDown
+                        aria-hidden="true"
+                        className={cn(
+                          "size-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none",
+                          expanded && "rotate-180",
+                        )}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Secondary metadata row: seq + time + tokens + handoff/parent + result signals */}
+                  <div
+                    className="flex w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
+                    data-testid={`run-meta-${run.id}`}
+                  >
+                    {seq !== undefined && (
+                      <span className="font-mono tabular-nums text-muted-foreground/80">#{seq}</span>
+                    )}
+                    {isValidRunTimestamp(run.startedAt) ? (
+                      <time
+                        dateTime={new Date(run.startedAt).toISOString()}
+                        title={timeTooltip}
+                        data-testid={`run-time-${run.id}`}
+                        className="tabular-nums"
+                      >
+                        {startedAtLabel}
+                      </time>
+                    ) : (
+                      <span title={timeTooltip} data-testid={`run-time-${run.id}`}>
+                        {startedAtLabel}
+                      </span>
+                    )}
+                    {run.usage?.totalTokens ? (
+                      <span className="tabular-nums">{formatCompactTokens(run.usage.totalTokens)} tok</span>
+                    ) : null}
+                    {handoffMeta && (
+                      <Badge
+                        size="sm"
+                        variant={handoffMeta.variant}
+                        title={handoffMeta.title}
+                        data-testid={`run-handoff-${run.id}`}
+                        data-handoff-mode={handoffMeta.mode}
+                      >
+                        {handoffMeta.label}
+                      </Badge>
+                    )}
+                    {parentLink && (
+                      <span
+                        className="inline-flex min-w-0 max-w-full items-center gap-0.5 font-mono text-xs text-muted-foreground"
+                        title={parentLink.title}
+                        data-testid={`run-parent-${run.id}`}
+                        data-parent-run-id={parentLink.parentRunId}
+                      >
+                        <CornerDownRight aria-hidden="true" className="size-3 shrink-0 opacity-75" />
+                        <span className="truncate">{parentLink.label}</span>
+                      </span>
+                    )}
+                    {codeChangedMeta && (
+                      <Badge
+                        size="sm"
+                        variant={codeChangedMeta.variant}
+                        data-testid={`run-code-changed-${run.id}`}
+                        data-code-changed={String(codeChangedMeta.changed)}
+                      >
+                        {codeChangedMeta.changed && (
+                          <FileCode2 aria-hidden="true" className="size-3" />
+                        )}
+                        <span>{codeChangedMeta.label}</span>
+                      </Badge>
+                    )}
                     {run.rewound && (
                       <Badge size="sm" variant="secondary">
                         已回退
                       </Badge>
                     )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground tabular-nums">
-                    <span>{(run.durationMs / 1000).toFixed(1)}s</span>
-                    {run.usage?.totalTokens ? <span>{formatCompactTokens(run.usage.totalTokens)} tok</span> : null}
-                    <ChevronDown
-                      aria-hidden="true"
-                      className={cn(
-                        "size-3.5 shrink-0 transition-transform duration-150",
-                        expanded && "rotate-180",
+
+                  {/* Compact result / failure summary line (only when persisted failureCategory or errorSummary exists) */}
+                  {hasSummaryLine && (
+                    <div
+                      className="flex w-full min-w-0 items-center gap-1.5 pt-0.5"
+                      data-testid={`run-summary-line-${run.id}`}
+                    >
+                      {failureMeta && (
+                        <Badge
+                          size="sm"
+                          variant={failureMeta.variant}
+                          data-testid={`run-failure-category-${run.id}`}
+                          data-failure-category={failureMeta.category}
+                        >
+                          {failureMeta.label}
+                        </Badge>
                       )}
-                    />
-                  </div>
+                      {errorSummary && (
+                        <span
+                          className={cn(
+                            "min-w-0 flex-1 truncate text-xs",
+                            run.status === "failed" ? "text-destructive-foreground" : "text-muted-foreground",
+                          )}
+                          title={errorSummary.raw}
+                          data-testid={`run-error-summary-${run.id}`}
+                        >
+                          {errorSummary.preview}
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </CollapsibleTrigger>
 
                 <CollapsiblePanel>
-                  <div className="mt-2 flex flex-col gap-2">
-                    <div className="flex items-center justify-between gap-2">
+                  <div className="mt-2 flex min-w-0 flex-col gap-2">
+                    {hasExpandedDetail && (
+                      <div
+                        className="flex min-w-0 flex-col gap-1.5 rounded-lg border border-border bg-surface px-3 py-2 text-xs"
+                        data-testid={`run-expanded-detail-${run.id}`}
+                      >
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground tabular-nums">
+                          {fullStartedAt && <span>开始 {fullStartedAt}</span>}
+                          {fullEndedAt ? (
+                            <span>结束 {fullEndedAt}</span>
+                          ) : run.status === "running" && fullStartedAt ? (
+                            <span>进行中</span>
+                          ) : null}
+                          {run.exitCode !== null && run.exitCode !== undefined && (
+                            <span className="font-mono">exit {run.exitCode}</span>
+                          )}
+                          {parentLink && (
+                            <span
+                              className="min-w-0 break-all font-mono"
+                              title={parentLink.title}
+                              data-testid={`run-expanded-parent-${run.id}`}
+                            >
+                              上级 {parentLink.parentSeq !== null ? `#${parentLink.parentSeq} · ` : ""}
+                              {parentLink.parentRunId}
+                            </span>
+                          )}
+                        </div>
+                        {errorSummary && (
+                          <div
+                            className={cn(
+                              "min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed",
+                              run.status === "failed" ? "text-destructive-foreground" : "text-foreground",
+                            )}
+                            data-testid={`run-expanded-error-${run.id}`}
+                          >
+                            {errorSummary.raw}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <SegmentedControl size="sm">
                         <SegmentedControlItem
                           data-testid={`run-mode-steps-${run.id}`}
