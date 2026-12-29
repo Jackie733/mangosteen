@@ -1,5 +1,7 @@
+use crate::commands::{dispatch_main_navigation, NavigatePayload};
 use crate::profiles::DesktopConfig;
-use crate::windows::{show_quickbar, toggle_tray_popover};
+use crate::windows::{hide_quickbar, hide_tray_popover, show_quickbar, toggle_tray_popover};
+use crate::DesktopAppState;
 #[cfg(target_os = "macos")]
 use tauri::image::Image;
 use tauri::{
@@ -106,17 +108,29 @@ where
             if id == "tray_show" {
                 show_main_window(app_handle);
             } else if id == "tray_overview" {
+                hide_quickbar(app_handle);
+                hide_tray_popover(app_handle);
                 show_main_window(app_handle);
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.navigate(crate::launcher_url());
-                }
+                let state = app_handle.state::<DesktopAppState>();
+                let _ = dispatch_main_navigation(
+                    app_handle,
+                    &state,
+                    NavigatePayload::inbox(),
+                    crate::launcher_url(),
+                );
             } else if id == "tray_quickbar" {
                 show_quickbar(app_handle);
             } else if id == "tray_launcher" {
+                hide_quickbar(app_handle);
+                hide_tray_popover(app_handle);
                 show_main_window(app_handle);
-                if let Some(win) = app_handle.get_webview_window("main") {
-                    let _ = win.navigate(crate::launcher_manage_url());
-                }
+                let state = app_handle.state::<DesktopAppState>();
+                let _ = dispatch_main_navigation(
+                    app_handle,
+                    &state,
+                    NavigatePayload::settings_connections(),
+                    crate::launcher_manage_url(),
+                );
             } else if id == "tray_quit" {
                 app_handle.exit(0);
             } else if let Some(profile_id) = id.strip_prefix("profile:") {

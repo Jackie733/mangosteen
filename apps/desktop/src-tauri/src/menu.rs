@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+use crate::commands::{dispatch_main_navigation, NavigatePayload};
+#[cfg(target_os = "macos")]
 use crate::profiles::DesktopConfig;
 #[cfg(target_os = "macos")]
 use crate::tray::show_main_window;
@@ -164,17 +166,20 @@ pub fn handle_macos_menu_event(app: &AppHandle, id: &str) {
             hide_quickbar(app);
             hide_tray_popover(app);
             show_main_window(app);
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.navigate(launcher_url());
-            }
+            let state = app.state::<DesktopAppState>();
+            let _ = dispatch_main_navigation(app, &state, NavigatePayload::inbox(), launcher_url());
         }
         "menu_manage_hubs" => {
             hide_quickbar(app);
             hide_tray_popover(app);
             show_main_window(app);
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.navigate(launcher_manage_url());
-            }
+            let state = app.state::<DesktopAppState>();
+            let _ = dispatch_main_navigation(
+                app,
+                &state,
+                NavigatePayload::settings_connections(),
+                launcher_manage_url(),
+            );
         }
         "menu_reload" => {
             if let Some(win) = app.get_webview_window("main") {

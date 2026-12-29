@@ -496,6 +496,8 @@ mod tests {
             capabilities: vec!["scope-local".into()],
             bridge_url: None,
             legacy_aggregated_url: None,
+            api_base_url: format!("http://127.0.0.1:43180/p/{profile_id}"),
+            aggregated_api_base_url: format!("http://127.0.0.1:43180/agg/{profile_id}"),
             local_service_status: LocalServiceStatus::default(),
             direct_status: DirectConnectionStatus {
                 state: status,

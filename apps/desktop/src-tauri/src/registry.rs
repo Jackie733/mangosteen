@@ -175,6 +175,8 @@ pub struct WorkspaceSourceSnapshot {
     pub capabilities: Vec<String>,
     pub bridge_url: Option<String>,
     pub legacy_aggregated_url: Option<String>,
+    pub api_base_url: String,
+    pub aggregated_api_base_url: String,
     pub local_service_status: LocalServiceStatus,
     pub direct_status: DirectConnectionStatus,
     pub mobile_export_status: MobileExportStatus,
@@ -1365,6 +1367,9 @@ impl ConnectionRegistry {
                 capabilities,
                 bridge_url: local_route.map(|r| r.origin_url()),
                 legacy_aggregated_url: agg_route.map(|r| r.origin_url()),
+                api_base_url: bridge.api_base_url_for(&profile.id, BridgeRouteMode::Local),
+                aggregated_api_base_url: bridge
+                    .api_base_url_for(&profile.id, BridgeRouteMode::Aggregated),
                 local_service_status,
                 direct_status,
                 mobile_export_status,
@@ -1454,6 +1459,8 @@ mod tests {
             capabilities: vec!["scope-local".into()],
             bridge_url: None,
             legacy_aggregated_url: None,
+            api_base_url: format!("http://127.0.0.1:43180/p/{profile_id}"),
+            aggregated_api_base_url: format!("http://127.0.0.1:43180/agg/{profile_id}"),
             local_service_status: LocalServiceStatus::default(),
             direct_status: DirectConnectionStatus {
                 state: status,

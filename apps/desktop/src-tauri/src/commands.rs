@@ -36,6 +36,8 @@ use crate::{is_bundled_tauri_url, launcher_manage_url, launcher_url, DesktopAppS
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -49,13 +51,68 @@ pub enum CallerOrigin {
     Bridge(BridgeRouteSnapshot),
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NavigatePayload {
+    pub view: Option<String>,
+    pub settings_section: Option<String>,
     pub profile_id: Option<String>,
     pub runtime_id: Option<String>,
+    pub generation: Option<u64>,
+    pub mode: Option<String>,
+    pub api_base_url: Option<String>,
     pub project: Option<String>,
     pub task: Option<String>,
+}
+
+impl NavigatePayload {
+    pub fn inbox() -> Self {
+        Self {
+            view: Some("inbox".to_string()),
+            ..Default::default()
+        }
+    }
+
+    pub fn settings_connections() -> Self {
+        Self {
+            view: Some("settings".to_string()),
+            settings_section: Some("connections".to_string()),
+            ..Default::default()
+        }
+    }
+
+    pub fn workspace(
+        profile_id: String,
+        runtime_id: Option<String>,
+        generation: u64,
+        mode: BridgeRouteMode,
+        api_base_url: String,
+        project: Option<String>,
+        task: Option<String>,
+    ) -> Self {
+        Self {
+            view: Some("workspace".to_string()),
+            settings_section: None,
+            profile_id: Some(profile_id),
+            runtime_id,
+            generation: Some(generation),
+            mode: Some(route_mode_str(mode).to_string()),
+            api_base_url: Some(api_base_url),
+            project,
+            task,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnsureProfileBridgeResponse {
+    pub profile_id: String,
+    pub runtime_id: Option<String>,
+    pub generation: u64,
+    pub mode: String,
+    pub api_base_url: String,
+    pub status: ConnectionStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +133,8 @@ pub struct HubProfileView {
     pub include_in_workspace: bool,
     pub wsl_keepalive_enabled: bool,
     pub bridge_host: String,
+    pub api_base_url: String,
+    pub aggregated_api_base_url: String,
     pub connection_status: ConnectionStatus,
     pub last_seen_at: Option<u64>,
     pub last_error: Option<String>,
@@ -89,6 +148,7 @@ pub struct DesktopInfo {
     pub version: String,
     pub platform: String,
     pub arch: String,
+    pub bridge_base_url: String,
     pub bridge_url: String,
     pub bridge_port: u16,
     pub active_profile_id: Option<String>,
@@ -652,6 +712,47 @@ fn parse_route_mode(raw: Option<&str>) -> BridgeRouteMode {
     }
 }
 
+pub fn route_mode_str(mode: BridgeRouteMode) -> &'static str {
+    match mode {
+        BridgeRouteMode::Local => "local",
+        BridgeRouteMode::Aggregated => "aggregated",
+    }
+}
+
+pub fn parse_project_and_task_from_route(route: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(raw) = route.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let Some((_, query)) = raw.split_once('?') else {
+        return (None, None);
+    };
+    let mut project = None;
+    let mut task = None;
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        let clean = v.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        match k.as_ref() {
+            "project" if project.is_none() => project = Some(clean.to_string()),
+            "task" if task.is_none() => task = Some(clean.to_string()),
+            _ => {}
+        }
+    }
+    (project, task)
+}
+
+pub fn take_pending_navigation_from(
+    pending: &Mutex<Option<NavigatePayload>>,
+    main_ui_mounted: &AtomicBool,
+    is_main_window: bool,
+) -> Option<NavigatePayload> {
+    if is_main_window {
+        main_ui_mounted.store(true, Ordering::Relaxed);
+    }
+    pending.lock().unwrap().take()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityCheckOutcome {
     Verified(String),
@@ -838,6 +939,12 @@ fn build_profile_view(
             BridgeRouteMode::Local,
             p.fallback_bridge_port,
         ),
+        api_base_url: state
+            .bridge
+            .api_base_url_for(&p.id, BridgeRouteMode::Local),
+        aggregated_api_base_url: state
+            .bridge
+            .api_base_url_for(&p.id, BridgeRouteMode::Aggregated),
         connection_status,
         last_seen_at: meta.as_ref().and_then(|m| m.last_seen_at),
         last_error: meta.as_ref().and_then(|m| m.error.clone()),
@@ -952,15 +1059,44 @@ async fn probe_profile_cli_and_http(
     Ok((effective_url, http_probe, cli_probe))
 }
 
-/// Ensures a route exists for `(profile_id, mode)` and navigates `"main"` cleanly to it.
-/// Blocks `IdentityMismatch` and refuses `Local` mode on `UpgradeRequired` legacy servers.
-pub async fn navigate_main_to_profile_route(
+/// Dispatches in-place navigation to the bundled single-app `"main"` window via `desktop:navigate`.
+/// Never navigates `"main"` away from `launcher_url()` to a remote bridge page; only falls back to
+/// `win.navigate(fallback_url)` (after storing `pending_navigation`) if `"main"` somehow isn't on a bundled URL.
+pub fn dispatch_main_navigation(
     app: &AppHandle,
+    state: &DesktopAppState,
+    payload: NavigatePayload,
+    fallback_url: Url,
+) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        *state.pending_navigation.lock().unwrap() = Some(payload);
+        return Ok(());
+    };
+    let on_bundled = win.url().ok().is_some_and(|u| is_bundled_tauri_url(&u));
+    if on_bundled {
+        if !state.main_ui_mounted.load(Ordering::Relaxed) {
+            *state.pending_navigation.lock().unwrap() = Some(payload.clone());
+        } else {
+            *state.pending_navigation.lock().unwrap() = None;
+        }
+        let _ = app.emit_to("main", "desktop:navigate", &payload);
+        Ok(())
+    } else {
+        state.main_ui_mounted.store(false, Ordering::Relaxed);
+        *state.pending_navigation.lock().unwrap() = Some(payload);
+        win.navigate(fallback_url)
+            .map_err(|e| format!("返回应用主界面失败: {e}"))
+    }
+}
+
+/// Ensures the target profile's SSH tunnel / WSL wakeup + bound `runtimeId` identity & capability verification
+/// + local path-routed bridge registration are live, returning the bridge metadata without navigating any window.
+pub async fn ensure_profile_bridge_route_inner(
     state: &DesktopAppState,
     profile_id: &str,
     mode: BridgeRouteMode,
-    relative_route: &str,
-) -> Result<BridgeRouteSnapshot, String> {
+    notify_app: Option<&AppHandle>,
+) -> Result<EnsureProfileBridgeResponse, String> {
     let profile = {
         let cfg = state.config.lock().unwrap();
         cfg.profiles
@@ -980,11 +1116,27 @@ pub async fn navigate_main_to_profile_route(
         }
     }
 
-    let route_snap = if let Some(existing) = state.bridge.route_for(profile_id, mode) {
+    let can_reuse_existing = meta.as_ref().is_none_or(|m| {
+        m.status == ConnectionStatus::Online
+            || (mode == BridgeRouteMode::Aggregated
+                && m.status == ConnectionStatus::UpgradeRequired)
+    });
+
+    let current_bearer = load_hub_password(&state.config_dir, &profile.id);
+    let route_snap = if can_reuse_existing {
+        state
+            .bridge
+            .route_for(profile_id, mode)
+            .filter(|existing| existing.bearer_token == current_bearer)
+    } else {
+        None
+    };
+
+    let route_snap = if let Some(existing) = route_snap {
         existing
     } else {
-        // On-demand route registration (for unjoined profiles or explicit legacy aggregated view).
-        let bearer = load_hub_password(&state.config_dir, &profile.id);
+        // On-demand route registration (for unjoined profiles, offline retries, or explicit legacy aggregated view).
+        let bearer = current_bearer;
         let (effective_url, http_probe, cli_probe) =
             probe_profile_cli_and_http(state, &profile, bearer.as_deref(), None).await?;
         if !http_probe.reachable {
@@ -998,6 +1150,8 @@ pub async fn navigate_main_to_profile_route(
                 .unwrap_or_else(|| "访问密码无效，请先在连接管理更新密码".to_string()));
         }
 
+        let mut resolved_runtime_id = profile.runtime_id.clone().or(http_probe.runtime_id.clone());
+
         if mode == BridgeRouteMode::Local {
             let cfg_snap = state.config.lock().unwrap().clone();
             match evaluate_identity_and_capability(
@@ -1008,6 +1162,7 @@ pub async fn navigate_main_to_profile_route(
                 false,
             ) {
                 IdentityCheckOutcome::Verified(rt) => {
+                    resolved_runtime_id = Some(rt.clone());
                     let mut cfg_mut = state.config.lock().unwrap();
                     if let Some(p) = cfg_mut.profiles.iter_mut().find(|p| p.id == profile.id) {
                         if p.runtime_id.is_none() {
@@ -1056,7 +1211,9 @@ pub async fn navigate_main_to_profile_route(
                         observed_runtime_id,
                         message.clone(),
                     );
-                    emit_workspace_changed_and_badge(app);
+                    if let Some(app) = notify_app {
+                        emit_workspace_changed_and_badge(app);
+                    }
                     return Err(message);
                 }
             }
@@ -1073,7 +1230,9 @@ pub async fn navigate_main_to_profile_route(
                 observed_runtime_id,
                 message.clone(),
             );
-            emit_workspace_changed_and_badge(app);
+            if let Some(app) = notify_app {
+                emit_workspace_changed_and_badge(app);
+            }
             return Err(message);
         }
 
@@ -1083,7 +1242,7 @@ pub async fn navigate_main_to_profile_route(
             .register_route(BridgeRouteRegistration {
                 profile_id: profile.id.clone(),
                 profile_name: profile.name.clone(),
-                runtime_id: profile.runtime_id.clone().or(http_probe.runtime_id),
+                runtime_id: resolved_runtime_id,
                 generation,
                 mode,
                 base_url: effective_url,
@@ -1105,6 +1264,41 @@ pub async fn navigate_main_to_profile_route(
         registered
     };
 
+    let status = match state
+        .registry
+        .get_meta(&route_snap.profile_id)
+        .map(|m| m.status)
+    {
+        Some(ConnectionStatus::UpgradeRequired) if mode == BridgeRouteMode::Aggregated => {
+            ConnectionStatus::UpgradeRequired
+        }
+        _ => ConnectionStatus::Online,
+    };
+
+    Ok(EnsureProfileBridgeResponse {
+        profile_id: route_snap.profile_id.clone(),
+        runtime_id: route_snap.runtime_id.clone(),
+        generation: route_snap.generation,
+        mode: route_mode_str(route_snap.mode).to_string(),
+        api_base_url: state
+            .bridge
+            .api_base_url_for(&route_snap.profile_id, route_snap.mode),
+        status,
+    })
+}
+
+/// Ensures the profile's path-routed bridge is live and navigates `"main"` in-place via `desktop:navigate`
+/// without ever jumping the WebView away from `launcher_url()`.
+pub async fn open_profile_in_main(
+    app: &AppHandle,
+    state: &DesktopAppState,
+    profile_id: &str,
+    mode: BridgeRouteMode,
+    project: Option<String>,
+    task: Option<String>,
+) -> Result<EnsureProfileBridgeResponse, String> {
+    let ensured = ensure_profile_bridge_route_inner(state, profile_id, mode, Some(app)).await?;
+
     // Update `active_profile_id` strictly as "last viewed" record.
     let cfg_clone = {
         let mut cfg = state.config.lock().unwrap();
@@ -1116,23 +1310,21 @@ pub async fn navigate_main_to_profile_route(
     };
     refresh_tray_menu(app, &cfg_clone);
 
-    let suffix = if relative_route.starts_with('/') {
-        relative_route
-    } else {
-        "/"
-    };
-    let dest = Url::parse(&format!("{}{}", route_snap.origin_url(), suffix))
-        .map_err(|e| format!("构造设备工作台地址失败: {e}"))?;
-
     hide_quickbar(app);
     hide_tray_popover(app);
     show_main_window(app);
 
-    if let Some(win) = app.get_webview_window("main") {
-        win.navigate(dest)
-            .map_err(|e| format!("打开设备工作台失败: {e}"))?;
-    }
-    Ok(route_snap)
+    let payload = NavigatePayload::workspace(
+        ensured.profile_id.clone(),
+        ensured.runtime_id.clone(),
+        ensured.generation,
+        mode,
+        ensured.api_base_url.clone(),
+        project,
+        task,
+    );
+    dispatch_main_navigation(app, state, payload, launcher_url())?;
+    Ok(ensured)
 }
 
 // ---------- Basic Info & Profile Management Commands ----------
@@ -1177,10 +1369,11 @@ pub fn desktop_get_info(window: WebviewWindow, state: State<'_, DesktopAppState>
         version: env!("CARGO_PKG_VERSION").to_string(),
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
+        bridge_base_url: state.bridge.bridge_base_url(),
         bridge_url: window_route
             .as_ref()
             .map(|r| r.origin_url())
-            .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.bridge_port)),
+            .unwrap_or_else(|| state.bridge.bridge_base_url()),
         bridge_port: state.bridge_port,
         active_profile_id: effective_profile.map(|p| p.id.clone()),
         active_profile_name: effective_profile.map(|p| p.name.clone()),
@@ -1811,7 +2004,7 @@ pub async fn desktop_switch_profile(
     }
 
     if navigate.unwrap_or(true) {
-        navigate_main_to_profile_route(&app, &state, &target_id, route_mode, "/").await?;
+        open_profile_in_main(&app, &state, &target_id, route_mode, None, None).await?;
     } else {
         let mut cfg = state.config.lock().unwrap();
         cfg.active_profile_id = Some(target_id);
@@ -2013,7 +2206,39 @@ pub async fn desktop_test_hub(
     })
 }
 
-/// Navigates the main window to the built-in Workspace Home (`launcher_url()`).
+/// Ensures the target profile's bridge route is live without navigating the main window away from `launcher_url()`.
+#[tauri::command]
+pub async fn desktop_ensure_profile_bridge(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+    profile_id: String,
+    mode: Option<String>,
+) -> Result<EnsureProfileBridgeResponse, String> {
+    require_bundled_origin(&window)?;
+    let clean_id = profile_id.trim();
+    if clean_id.is_empty() {
+        return Err("缺少目标设备配置 ID (profileId)".to_string());
+    }
+    let route_mode = parse_route_mode(mode.as_deref());
+    ensure_profile_bridge_route_inner(&state, clean_id, route_mode, Some(&app)).await
+}
+
+/// One-shot consumption of any pending navigation queued before the bundled React app mounted.
+#[tauri::command]
+pub fn desktop_take_pending_navigation(
+    window: WebviewWindow,
+    state: State<'_, DesktopAppState>,
+) -> Result<Option<NavigatePayload>, String> {
+    require_bundled_origin(&window)?;
+    Ok(take_pending_navigation_from(
+        &state.pending_navigation,
+        &state.main_ui_mounted,
+        window.label() == "main",
+    ))
+}
+
+/// Navigates the main window in-place to the built-in Workspace Inbox view (`view: "inbox"`).
 #[tauri::command]
 pub fn desktop_open_overview(
     app: AppHandle,
@@ -2024,22 +2249,21 @@ pub fn desktop_open_overview(
     hide_quickbar(&app);
     hide_tray_popover(&app);
     show_main_window(&app);
-    if let Some(win) = app.get_webview_window("main") {
-        win.navigate(launcher_url())
-            .map_err(|e| format!("返回工作空间失败: {e}"))?;
-    }
-    Ok(())
+    dispatch_main_navigation(&app, &state, NavigatePayload::inbox(), launcher_url())
 }
 
-/// Navigates the main window to built-in connection management (`launcher_manage_url()` -> `#manage`).
+/// Navigates the main window in-place to built-in connection management (`view: "settings"`, `settingsSection: "connections"`).
 #[tauri::command]
-pub fn desktop_open_launcher(app: AppHandle) {
+pub fn desktop_open_launcher(app: AppHandle, state: State<'_, DesktopAppState>) {
     hide_quickbar(&app);
     hide_tray_popover(&app);
     show_main_window(&app);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.navigate(launcher_manage_url());
-    }
+    let _ = dispatch_main_navigation(
+        &app,
+        &state,
+        NavigatePayload::settings_connections(),
+        launcher_manage_url(),
+    );
 }
 
 #[tauri::command]
@@ -2081,11 +2305,8 @@ pub async fn desktop_open_workspace(
     };
 
     let route_mode = parse_route_mode(mode.as_deref());
-    let suffix = route
-        .as_deref()
-        .filter(|r| r.starts_with('/'))
-        .unwrap_or("/");
-    navigate_main_to_profile_route(&app, &state, &resolved_pid, route_mode, suffix).await?;
+    let (project, task) = parse_project_and_task_from_route(route.as_deref());
+    open_profile_in_main(&app, &state, &resolved_pid, route_mode, project, task).await?;
     Ok(())
 }
 
@@ -2146,44 +2367,22 @@ pub async fn desktop_focus_task(
         return Err("目标设备存在身份校验冲突，已阻断跳转".to_string());
     }
 
-    hide_quickbar(&app);
-    hide_tray_popover(&app);
-    show_main_window(&app);
+    let clean_proj = project_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_task = task_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let clean_proj = project_id.filter(|s| !s.trim().is_empty());
-    let clean_task = task_id.filter(|s| !s.trim().is_empty());
-
-    let current_main_route = app
-        .get_webview_window("main")
-        .and_then(|w| w.url().ok())
-        .and_then(|u| state.bridge.resolve_window_route(&u));
-
-    // Only emit `desktop:navigate` in-place if `"main"` is ALREADY on this exact profile's Local bridge origin!
-    if current_main_route.as_ref().is_some_and(|r| {
-        r.profile_id == target_profile.id && r.mode == BridgeRouteMode::Local
-    }) {
-        let _ = app.emit_to(
-            "main",
-            "desktop:navigate",
-            NavigatePayload {
-                profile_id: Some(target_profile.id),
-                runtime_id: target_profile.runtime_id,
-                project: clean_proj,
-                task: clean_task,
-            },
-        );
-        return Ok(());
-    }
-
-    let dl = DeepLinkTarget {
-        runtime: target_profile.runtime_id.clone(),
-        project: clean_proj,
-        task: clean_task,
-    };
-    *state.pending_deeplink.lock().unwrap() = Some(dl.clone());
-    let rel = dl.to_relative_route();
-    navigate_main_to_profile_route(&app, &state, &target_profile.id, BridgeRouteMode::Local, &rel)
-        .await?;
+    open_profile_in_main(
+        &app,
+        &state,
+        &target_profile.id,
+        BridgeRouteMode::Local,
+        clean_proj,
+        clean_task,
+    )
+    .await?;
     Ok(())
 }
 
@@ -4249,5 +4448,323 @@ mod tests {
             ssh_forward: None,
         })
         .is_ok());
+    }
+
+    #[test]
+    fn single_app_navigate_payload_and_pending_navigation_contract() {
+        let ws_nav = NavigatePayload::workspace(
+            "hub-wsl".into(),
+            Some("11111111-1111-4111-8111-111111111111".into()),
+            4,
+            BridgeRouteMode::Local,
+            "http://127.0.0.1:43180/p/hub-wsl".into(),
+            Some("demo".into()),
+            Some("task-abc123".into()),
+        );
+        let json = serde_json::to_value(&ws_nav).unwrap();
+        assert_eq!(json["view"], "workspace");
+        assert_eq!(json["settingsSection"], serde_json::Value::Null);
+        assert_eq!(json["profileId"], "hub-wsl");
+        assert_eq!(json["runtimeId"], "11111111-1111-4111-8111-111111111111");
+        assert_eq!(json["generation"], 4);
+        assert_eq!(json["mode"], "local");
+        assert_eq!(json["apiBaseUrl"], "http://127.0.0.1:43180/p/hub-wsl");
+        assert_eq!(json["project"], "demo");
+        assert_eq!(json["task"], "task-abc123");
+
+        let launcher_nav = NavigatePayload::settings_connections();
+        let launcher_json = serde_json::to_value(&launcher_nav).unwrap();
+        assert_eq!(launcher_json["view"], "settings");
+        assert_eq!(launcher_json["settingsSection"], "connections");
+
+        let inbox_nav = NavigatePayload::inbox();
+        let inbox_json = serde_json::to_value(&inbox_nav).unwrap();
+        assert_eq!(inbox_json["view"], "inbox");
+
+        // Route query parsing for `desktop_open_workspace`.
+        assert_eq!(
+            parse_project_and_task_from_route(Some("/?project=demo&task=task-abc123")),
+            (Some("demo".into()), Some("task-abc123".into()))
+        );
+        assert_eq!(parse_project_and_task_from_route(Some("/")), (None, None));
+        assert_eq!(parse_project_and_task_from_route(None), (None, None));
+
+        // One-shot pending navigation consumption + main_ui_mounted transition.
+        let pending = Mutex::new(Some(ws_nav.clone()));
+        let mounted = AtomicBool::new(false);
+        assert_eq!(take_pending_navigation_from(&pending, &mounted, false), Some(ws_nav.clone()));
+        assert!(!mounted.load(Ordering::Relaxed));
+        assert_eq!(take_pending_navigation_from(&pending, &mounted, true), None);
+        assert!(mounted.load(Ordering::Relaxed));
+
+        *pending.lock().unwrap() = Some(launcher_nav.clone());
+        assert_eq!(take_pending_navigation_from(&pending, &mounted, true), Some(launcher_nav));
+        assert_eq!(take_pending_navigation_from(&pending, &mounted, true), None);
+    }
+
+    #[tokio::test]
+    async fn ensure_profile_bridge_verifies_identity_registers_path_routes_and_handles_legacy_mode() {
+        use crate::bridge::{start_local_bridge, BridgeRoutingStrategy};
+        use crate::provisioner::SshTunnelManager;
+        use crate::registry::ConnectionRegistry;
+        use axum::{routing::get, Json, Router};
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let rt_modern = "11111111-1111-4111-8111-111111111111";
+        let rt_other = "22222222-2222-4222-8222-222222222222";
+
+        // 1. Spawn modern mock Hub with `scope-local` capability.
+        let modern_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let modern_port = modern_listener.local_addr().unwrap().port();
+        let modern_app = Router::new()
+            .route(
+                "/api/auth/status",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "required": false,
+                        "authenticated": true
+                    }))
+                }),
+            )
+            .route(
+                "/api/health",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "version": "7.5.0",
+                        "runtimeId": rt_modern,
+                        "capabilities": ["runtime-id", "scope-local"],
+                        "authRequired": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/hub/state",
+                get(|axum::extract::OriginalUri(uri): axum::extract::OriginalUri| async move {
+                    uri.path_and_query()
+                        .map(|q| q.as_str().to_string())
+                        .unwrap_or_default()
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(modern_listener, modern_app).await;
+        });
+
+        // 2. Spawn legacy mock Hub WITHOUT `scope-local` capability.
+        let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let legacy_port = legacy_listener.local_addr().unwrap().port();
+        let legacy_app = Router::new()
+            .route(
+                "/api/auth/status",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "required": false,
+                        "authenticated": true
+                    }))
+                }),
+            )
+            .route(
+                "/api/health",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "version": "6.0.0",
+                        "authRequired": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/hub/state",
+                get(|axum::extract::OriginalUri(uri): axum::extract::OriginalUri| async move {
+                    uri.path_and_query()
+                        .map(|q| q.as_str().to_string())
+                        .unwrap_or_default()
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(legacy_listener, legacy_app).await;
+        });
+
+        let started_bridge = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("mgs-ensure-bridge-{}", uuid::Uuid::new_v4()));
+
+        let mut cfg = DesktopConfig::default();
+        cfg.profiles.push(HubProfile {
+            id: "hub-modern".into(),
+            name: "Modern Hub".into(),
+            url: format!("http://127.0.0.1:{modern_port}"),
+            kind: HubProfileKind::ManualUrl,
+            wsl_distro: None,
+            ssh_target: None,
+            ssh_remote_port: None,
+            use_ssh_tunnel: false,
+            runtime_id: None,
+            include_in_workspace: true,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+        cfg.profiles.push(HubProfile {
+            id: "hub-legacy".into(),
+            name: "Legacy Hub".into(),
+            url: format!("http://127.0.0.1:{legacy_port}"),
+            kind: HubProfileKind::ManualUrl,
+            wsl_distro: None,
+            ssh_target: None,
+            ssh_remote_port: None,
+            use_ssh_tunnel: false,
+            runtime_id: None,
+            include_in_workspace: false,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+        cfg.profiles.push(HubProfile {
+            id: "hub-mismatch".into(),
+            name: "Mismatch Hub".into(),
+            url: format!("http://127.0.0.1:{modern_port}"),
+            kind: HubProfileKind::ManualUrl,
+            wsl_distro: None,
+            ssh_target: None,
+            ssh_remote_port: None,
+            use_ssh_tunnel: false,
+            runtime_id: Some(rt_other.into()),
+            include_in_workspace: false,
+            wsl_keepalive_enabled: false,
+            fallback_bridge_port: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+
+        let app_state = DesktopAppState {
+            config_dir: tmp_dir.clone(),
+            config: Mutex::new(cfg),
+            bridge: started_bridge.state.clone(),
+            bridge_port: started_bridge.port,
+            registry: Arc::new(ConnectionRegistry::default()),
+            ssh_tunnel: Arc::new(SshTunnelManager::default()),
+            pending_deeplink: Mutex::new(None),
+            pending_navigation: Mutex::new(None),
+            pending_overview_notice: Mutex::new(None),
+            main_ui_mounted: AtomicBool::new(false),
+            main_fullscreen: AtomicBool::new(false),
+        };
+
+        // Ensure Local bridge for modern Hub: verifies capability, binds runtimeId, registers `/p/hub-modern`.
+        let ensured = ensure_profile_bridge_route_inner(
+            &app_state,
+            "hub-modern",
+            BridgeRouteMode::Local,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ensured.profile_id, "hub-modern");
+        assert_eq!(ensured.runtime_id.as_deref(), Some(rt_modern));
+        assert_eq!(ensured.generation, 1);
+        assert_eq!(ensured.mode, "local");
+        assert_eq!(ensured.status, ConnectionStatus::Online);
+        assert_eq!(
+            ensured.api_base_url,
+            format!("http://127.0.0.1:{}/p/hub-modern", started_bridge.port)
+        );
+
+        // Verify HubProfileView & WorkspaceSourceSnapshot both expose path-based apiBaseUrl + aggregatedApiBaseUrl.
+        let views = build_profile_views(&app_state);
+        let modern_view = views.iter().find(|v| v.id == "hub-modern").unwrap();
+        assert_eq!(modern_view.api_base_url, ensured.api_base_url);
+        assert_eq!(
+            modern_view.aggregated_api_base_url,
+            format!("http://127.0.0.1:{}/agg/hub-modern", started_bridge.port)
+        );
+        let snap = build_workspace_snapshot(&app_state);
+        let modern_src = snap
+            .sources
+            .iter()
+            .find(|s| s.profile_id == "hub-modern")
+            .unwrap();
+        assert_eq!(modern_src.api_base_url, ensured.api_base_url);
+        assert_eq!(
+            modern_src.aggregated_api_base_url,
+            format!("http://127.0.0.1:{}/agg/hub-modern", started_bridge.port)
+        );
+
+        // Verify live path-routed proxy request works through ensured `apiBaseUrl` and forces `scope=local`.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("{}/api/hub/state?scope=all", ensured.api_base_url))
+            .header("Origin", "tauri://localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "/api/hub/state?scope=local");
+
+        // Legacy server without `scope-local`: rejected in `Local` mode, allowed in `Aggregated` mode!
+        assert!(ensure_profile_bridge_route_inner(
+            &app_state,
+            "hub-legacy",
+            BridgeRouteMode::Local,
+            None,
+        )
+        .await
+        .is_err());
+
+        let legacy_agg = ensure_profile_bridge_route_inner(
+            &app_state,
+            "hub-legacy",
+            BridgeRouteMode::Aggregated,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(legacy_agg.mode, "aggregated");
+        assert_eq!(
+            legacy_agg.api_base_url,
+            format!("http://127.0.0.1:{}/agg/hub-legacy", started_bridge.port)
+        );
+        let agg_resp = client
+            .get(format!("{}/api/hub/state", legacy_agg.api_base_url))
+            .header("Origin", "http://tauri.localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(agg_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(agg_resp.text().await.unwrap(), "/api/hub/state");
+
+        // Bound profile with mismatched runtimeId is rejected in BOTH Local and Aggregated modes!
+        // Reset hub-modern's runtime_id binding out of the way so duplicate-runtime doesn't mask mismatch.
+        {
+            let mut cfg_mut = app_state.config.lock().unwrap();
+            cfg_mut.profiles[0].runtime_id = None;
+        }
+        assert!(ensure_profile_bridge_route_inner(
+            &app_state,
+            "hub-mismatch",
+            BridgeRouteMode::Local,
+            None,
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            app_state.registry.get_meta("hub-mismatch").unwrap().status,
+            ConnectionStatus::IdentityMismatch
+        );
+        assert!(ensure_profile_bridge_route_inner(
+            &app_state,
+            "hub-mismatch",
+            BridgeRouteMode::Aggregated,
+            None,
+        )
+        .await
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

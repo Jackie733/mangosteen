@@ -3,11 +3,10 @@ use axum::{
     body::{Body, BodyDataStream},
     extract::{
         ws::{Message as AxumWsMsg, WebSocket, WebSocketUpgrade},
-        OriginalUri, State,
+        FromRequestParts, Request, State,
     },
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::get,
     Router,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -226,11 +225,173 @@ fn parse_host_header(raw: &str) -> Option<(String, u16)> {
     Some((host.to_ascii_lowercase(), port))
 }
 
+fn matched_bundled_origin(origin: &str) -> Option<&'static str> {
+    match origin.trim() {
+        "tauri://localhost" => Some("tauri://localhost"),
+        "http://tauri.localhost" => Some("http://tauri.localhost"),
+        "https://tauri.localhost" => Some("https://tauri.localhost"),
+        _ => None,
+    }
+}
+
 fn is_bundled_origin_str(origin: &str) -> bool {
-    matches!(
-        origin.trim().trim_end_matches('/'),
-        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
-    )
+    matched_bundled_origin(origin.trim().trim_end_matches('/')).is_some()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPathRoute {
+    pub profile_id: String,
+    pub mode: BridgeRouteMode,
+    /// Upstream path (always starts with `/`, e.g. `/api/hub/state`, `/ws`, `/preview/...`, or `/`).
+    pub stripped_path: String,
+    /// Upstream path + query without the `/p/<profileId>` or `/agg/<profileId>` prefix.
+    pub stripped_path_and_query: String,
+}
+
+fn decode_path_segment(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains('/')
+        || decoded.contains('\\')
+        || decoded.contains('\0')
+        || decoded.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Parses `/p/<profileId>/...` (`Local`) or `/agg/<profileId>/...` (`Aggregated`).
+/// Returns `None` for non-path-prefixed URIs (which fall through to legacy host-based routing).
+pub fn parse_path_routed_uri(path_and_query: &str) -> Option<ParsedPathRoute> {
+    let (raw_path, raw_query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let (mode, rest) = if let Some(r) = raw_path.strip_prefix("/p/") {
+        (BridgeRouteMode::Local, r)
+    } else if let Some(r) = raw_path.strip_prefix("/agg/") {
+        (BridgeRouteMode::Aggregated, r)
+    } else {
+        return None;
+    };
+
+    let (raw_profile_id, tail) = match rest.split_once('/') {
+        Some((pid, sub)) => (pid, Some(sub)),
+        None => (rest, None),
+    };
+    let profile_id = decode_path_segment(raw_profile_id)?;
+    let stripped_path = match tail {
+        Some(sub) if !sub.is_empty() => format!("/{sub}"),
+        _ => "/".to_string(),
+    };
+    let stripped_path_and_query = match raw_query {
+        Some(q) if !q.is_empty() => format!("{stripped_path}?{q}"),
+        _ => stripped_path.clone(),
+    };
+    Some(ParsedPathRoute {
+        profile_id,
+        mode,
+        stripped_path,
+        stripped_path_and_query,
+    })
+}
+
+fn apply_bundled_cors_headers(resp: &mut Response, cors_origin: Option<&'static str>) {
+    let Some(origin) = cors_origin else {
+        return;
+    };
+    let headers = resp.headers_mut();
+    headers.insert(
+        http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static(origin),
+    );
+    let vary_value = match headers
+        .get(http::header::VARY)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(existing)
+            if existing
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin")) =>
+        {
+            None
+        }
+        Some(existing) if !existing.trim().is_empty() => {
+            HeaderValue::from_str(&format!("{}, Origin", existing.trim())).ok()
+        }
+        _ => Some(HeaderValue::from_static("Origin")),
+    };
+    if let Some(v) = vary_value {
+        headers.insert(http::header::VARY, v);
+    }
+}
+
+fn build_cors_preflight_response(origin: &'static str) -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static(origin),
+    );
+    h.insert(
+        http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    );
+    h.insert(
+        http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static(
+            "Content-Type, X-Mangosteen-Project, X-Mangosteen-Node, X-Mangosteen-Generation, Accept, Cache-Control",
+        ),
+    );
+    h.insert(
+        http::header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("600"),
+    );
+    h.insert(http::header::VARY, HeaderValue::from_static("Origin"));
+    resp
+}
+
+fn is_websocket_upgrade_request(method: &Method, headers: &HeaderMap) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let has_upgrade_ws = headers
+        .get(http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if !has_upgrade_ws {
+        return false;
+    }
+    headers
+        .get(http::header::CONNECTION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+        })
 }
 
 fn is_allowed_route_origin(
@@ -336,7 +497,6 @@ impl BridgeState {
             bearer_token: reg.bearer_token,
         };
 
-        let (cancel_tx, _) = watch::channel(false);
         let mut table = self.routes.write().unwrap();
         if let Some(&min_gen) = table.min_generation.get(&reg.profile_id) {
             if reg.generation < min_gen {
@@ -349,17 +509,27 @@ impl BridgeState {
         table
             .min_generation
             .insert(reg.profile_id.clone(), reg.generation);
-        if let Some(prev) = table.by_host.insert(
-            host,
-            BridgeRouteEntry {
-                snapshot: snapshot.clone(),
-                cancel_tx,
-            },
-        ) {
-            if prev.snapshot.generation != reg.generation
-                || prev.snapshot.base_url != snapshot.base_url
-                || prev.snapshot.bearer_token != snapshot.bearer_token
-            {
+
+        let unchanged_prev = table.by_host.get(&host).is_some_and(|prev| {
+            prev.snapshot.generation == reg.generation
+                && prev.snapshot.base_url == snapshot.base_url
+                && prev.snapshot.bearer_token == snapshot.bearer_token
+                && prev.snapshot.runtime_id == snapshot.runtime_id
+                && !*prev.cancel_tx.borrow()
+        });
+        if unchanged_prev {
+            if let Some(existing) = table.by_host.get_mut(&host) {
+                existing.snapshot = snapshot.clone();
+            }
+        } else {
+            let (cancel_tx, _) = watch::channel(false);
+            if let Some(prev) = table.by_host.insert(
+                host,
+                BridgeRouteEntry {
+                    snapshot: snapshot.clone(),
+                    cancel_tx,
+                },
+            ) {
                 let _ = prev.cancel_tx.send(true);
             }
         }
@@ -399,6 +569,25 @@ impl BridgeState {
         if let Some(handle) = table.fallback_listeners.remove(&(profile_id.to_string(), mode)) {
             table.by_fallback_port.remove(&handle.port);
             let _ = handle.shutdown_tx.send(true);
+        }
+    }
+
+    /// Returns the base URL of the single local loopback bridge (`http://127.0.0.1:<port>`).
+    pub fn bridge_base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.bridge_port)
+    }
+
+    /// Returns the path-routed API base URL for `(profile_id, mode)` on the single loopback bridge:
+    /// - `Local` -> `http://127.0.0.1:<port>/p/<profileId>`
+    /// - `Aggregated` -> `http://127.0.0.1:<port>/agg/<profileId>`
+    pub fn api_base_url_for(&self, profile_id: &str, mode: BridgeRouteMode) -> String {
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(profile_id.as_bytes()).collect();
+        match mode {
+            BridgeRouteMode::Local => format!("http://127.0.0.1:{}/p/{encoded}", self.bridge_port),
+            BridgeRouteMode::Aggregated => {
+                format!("http://127.0.0.1:{}/agg/{encoded}", self.bridge_port)
+            }
         }
     }
 
@@ -535,6 +724,116 @@ impl BridgeState {
         }
         Ok((entry.snapshot, rx))
     }
+
+    /// Validates `Host` + bundled `Origin` for path-routed `/p/<profileId>/...` and `/agg/<profileId>/...`.
+    /// Returns `Ok(Some(matched_origin))` for trusted bundled origins, `Ok(None)` for allowed no-Origin GET/HEAD,
+    /// or `Err(StatusCode::FORBIDDEN)` for any untrusted `Host`, non-bundled `Origin`, or mutating request without `Origin`.
+    fn validate_path_request_origin(
+        &self,
+        method: &Method,
+        headers: &HeaderMap,
+        listener_port: u16,
+    ) -> Result<Option<&'static str>, StatusCode> {
+        let raw_host = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let Some((req_host, req_port)) = parse_host_header(raw_host) else {
+            return Err(StatusCode::FORBIDDEN);
+        };
+        if req_port != listener_port || (req_host != "127.0.0.1" && req_host != "localhost") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+
+        match headers.get("origin") {
+            Some(raw_val) => {
+                let Ok(origin_str) = raw_val.to_str() else {
+                    return Err(StatusCode::FORBIDDEN);
+                };
+                match matched_bundled_origin(origin_str) {
+                    Some(matched) => Ok(Some(matched)),
+                    None => Err(StatusCode::FORBIDDEN),
+                }
+            }
+            None => {
+                // Allow requests with NO Origin header ONLY for non-browser/test/image-tag GETs (and HEAD)
+                // on loopback Host (`127.0.0.1:<port>` or `localhost:<port>`).
+                if *method != Method::GET && *method != Method::HEAD {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                if let Some(referer) = headers.get("referer").and_then(|v| v.to_str().ok()) {
+                    let Ok(ref_url) = Url::parse(referer) else {
+                        return Err(StatusCode::FORBIDDEN);
+                    };
+                    let ref_origin = format!(
+                        "{}://{}{}",
+                        ref_url.scheme(),
+                        ref_url.host_str().unwrap_or(""),
+                        ref_url.port().map(|p| format!(":{p}")).unwrap_or_default()
+                    );
+                    let allowed_ref = matched_bundled_origin(&ref_origin).is_some()
+                        || ref_origin
+                            .eq_ignore_ascii_case(&format!("http://127.0.0.1:{listener_port}"))
+                        || ref_origin
+                            .eq_ignore_ascii_case(&format!("http://localhost:{listener_port}"));
+                    if !allowed_ref {
+                        return Err(StatusCode::FORBIDDEN);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn lookup_path_route(
+        &self,
+        parsed: &ParsedPathRoute,
+        headers: &HeaderMap,
+    ) -> Result<(BridgeRouteSnapshot, watch::Receiver<bool>), StatusCode> {
+        let key = bridge_host_for(&parsed.profile_id, parsed.mode);
+        let (entry, min_gen) = {
+            let table = self.routes.read().unwrap();
+            let entry = table
+                .by_host
+                .get(&key)
+                .filter(|e| {
+                    e.snapshot.profile_id == parsed.profile_id && e.snapshot.mode == parsed.mode
+                })
+                .cloned();
+            let min_gen = table.min_generation.get(&parsed.profile_id).copied();
+            (entry, min_gen)
+        };
+
+        let gen_header = headers
+            .get("x-mangosteen-generation")
+            .and_then(|v| v.to_str().ok());
+
+        let Some(entry) = entry else {
+            if let Some(raw_gen) = gen_header {
+                match raw_gen.trim().parse::<u64>() {
+                    Ok(expected) if min_gen.is_some_and(|m| expected < m) => {
+                        return Err(StatusCode::CONFLICT);
+                    }
+                    Err(_) => return Err(StatusCode::CONFLICT),
+                    _ => {}
+                }
+            }
+            return Err(StatusCode::NOT_FOUND);
+        };
+
+        if let Some(raw_gen) = gen_header {
+            match raw_gen.trim().parse::<u64>() {
+                Ok(expected) if expected == entry.snapshot.generation => {}
+                _ => return Err(StatusCode::CONFLICT),
+            }
+        }
+
+        let rx = entry.cancel_tx.subscribe();
+        if *rx.borrow() {
+            return Err(StatusCode::GONE);
+        }
+        Ok((entry.snapshot, rx))
+    }
 }
 
 fn is_stripped_request_header(name: &str) -> bool {
@@ -573,6 +872,12 @@ fn is_stripped_response_header(name: &str) -> bool {
             | "content-encoding"
             // M3 §3: Never forward upstream Set-Cookie into WebView storage.
             | "set-cookie"
+            // Never forward upstream CORS headers; the local bridge enforces strict bundled-origin CORS.
+            | "access-control-allow-origin"
+            | "access-control-allow-credentials"
+            | "access-control-allow-methods"
+            | "access-control-allow-headers"
+            | "access-control-max-age"
     )
 }
 
@@ -666,32 +971,11 @@ fn html_escape(input: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn ws_proxy_handler(
-    ws: WebSocketUpgrade,
-    State(ctx): State<ListenerContext>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    let (target, cancel_rx) = match ctx.state.lookup_request_route(
-        &headers,
-        ctx.listener_port,
-        ctx.is_fallback_listener,
-    ) {
-        Ok(res) => res,
-        Err(code) => return code.into_response(),
-    };
-    let raw_pq = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or("/ws");
-    let rewritten = rewrite_path_for_route_mode(raw_pq, target.mode);
-    ws.on_upgrade(move |socket| proxy_websocket(socket, target, rewritten, cancel_rx))
-}
-
 async fn proxy_websocket(
     client_ws: WebSocket,
     target: BridgeRouteSnapshot,
     path_and_query: String,
+    ws_protocol_header: Option<String>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let Ok(ws_url) = upstream_ws_url(&target.base_url, &path_and_query) else {
@@ -708,6 +992,11 @@ async fn proxy_websocket(
     if let Some(token) = target.bearer_token.as_deref().filter(|t| !t.is_empty()) {
         if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
             req.headers_mut().insert("Authorization", val);
+        }
+    }
+    if let Some(proto) = ws_protocol_header.as_deref().filter(|p| !p.trim().is_empty()) {
+        if let Ok(val) = HeaderValue::from_str(proto) {
+            req.headers_mut().insert("Sec-WebSocket-Protocol", val);
         }
     }
 
@@ -803,24 +1092,63 @@ async fn reject_oversized_body(mut body: BodyDataStream) -> Response {
     response
 }
 
-async fn http_proxy_handler(
-    State(ctx): State<ListenerContext>,
+async fn upgrade_and_proxy_ws(
+    mut parts: http::request::Parts,
+    ctx: &ListenerContext,
+    target: BridgeRouteSnapshot,
+    stripped_path_and_query: &str,
+    cancel_rx: watch::Receiver<bool>,
+    cors_origin: Option<&'static str>,
+) -> Response {
+    let ws_protocol_header = parts
+        .headers
+        .get("sec-websocket-protocol")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, ctx).await {
+        Ok(ws) => ws,
+        Err(rejection) => {
+            let mut resp = rejection.into_response();
+            apply_bundled_cors_headers(&mut resp, cors_origin);
+            return resp;
+        }
+    };
+    let ws = if let Some(ref proto_hdr) = ws_protocol_header {
+        let protos: Vec<String> = proto_hdr
+            .split(',')
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if protos.is_empty() {
+            ws
+        } else {
+            ws.protocols(protos)
+        }
+    } else {
+        ws
+    };
+    let rewritten = rewrite_path_for_route_mode(stripped_path_and_query, target.mode);
+    let mut resp = ws.on_upgrade(move |socket| {
+        proxy_websocket(socket, target, rewritten, ws_protocol_header, cancel_rx)
+    });
+    apply_bundled_cors_headers(&mut resp, cors_origin);
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_http_request(
+    ctx: &ListenerContext,
     method: Method,
-    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     body: Body,
+    target: BridgeRouteSnapshot,
+    mut cancel_rx: watch::Receiver<bool>,
+    stripped_path: &str,
+    stripped_path_and_query: &str,
+    is_path_routed: bool,
 ) -> Response {
-    let (target, mut cancel_rx) = match ctx.state.lookup_request_route(
-        &headers,
-        ctx.listener_port,
-        ctx.is_fallback_listener,
-    ) {
-        Ok(res) => res,
-        Err(code) => return code.into_response(),
-    };
-
-    let raw_pq = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    let rewritten_pq = rewrite_path_for_route_mode(raw_pq, target.mode);
+    let rewritten_pq = rewrite_path_for_route_mode(stripped_path_and_query, target.mode);
     let upstream_url = format!("{}{}", target.base_url.trim_end_matches('/'), rewritten_pq);
     let Ok(req_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -907,7 +1235,11 @@ async fn http_proxy_handler(
     let upstream_res = match upstream_res {
         Ok(res) => res,
         Err(err) => {
-            let wants_html = method == Method::GET && !uri.path().starts_with("/api/");
+            let wants_html = if is_path_routed {
+                method == Method::GET && stripped_path.starts_with("/preview/")
+            } else {
+                method == Method::GET && !stripped_path.starts_with("/api/")
+            };
             if wants_html {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -986,11 +1318,103 @@ async fn http_proxy_handler(
     response
 }
 
+async fn bridge_dispatch_handler(State(ctx): State<ListenerContext>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let raw_pq = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/")
+        .to_string();
+
+    if !ctx.is_fallback_listener {
+        if let Some(parsed) = parse_path_routed_uri(&raw_pq) {
+            let cors_origin = match ctx.state.validate_path_request_origin(
+                &parts.method,
+                &parts.headers,
+                ctx.listener_port,
+            ) {
+                Ok(origin) => origin,
+                Err(code) => return code.into_response(),
+            };
+
+            if parts.method == Method::OPTIONS {
+                return match cors_origin {
+                    Some(origin) => build_cors_preflight_response(origin),
+                    None => StatusCode::FORBIDDEN.into_response(),
+                };
+            }
+
+            let (target, cancel_rx) = match ctx.state.lookup_path_route(&parsed, &parts.headers) {
+                Ok(res) => res,
+                Err(code) => {
+                    let mut resp = code.into_response();
+                    apply_bundled_cors_headers(&mut resp, cors_origin);
+                    return resp;
+                }
+            };
+
+            if is_websocket_upgrade_request(&parts.method, &parts.headers) {
+                return upgrade_and_proxy_ws(
+                    parts,
+                    &ctx,
+                    target,
+                    &parsed.stripped_path_and_query,
+                    cancel_rx,
+                    cors_origin,
+                )
+                .await;
+            }
+
+            let mut resp = forward_http_request(
+                &ctx,
+                parts.method,
+                parts.headers,
+                body,
+                target,
+                cancel_rx,
+                &parsed.stripped_path,
+                &parsed.stripped_path_and_query,
+                true,
+            )
+            .await;
+            apply_bundled_cors_headers(&mut resp, cors_origin);
+            return resp;
+        }
+    }
+
+    // Legacy subdomain / per-profile port host-based routing.
+    let (target, cancel_rx) = match ctx.state.lookup_request_route(
+        &parts.headers,
+        ctx.listener_port,
+        ctx.is_fallback_listener,
+    ) {
+        Ok(res) => res,
+        Err(code) => return code.into_response(),
+    };
+
+    if is_websocket_upgrade_request(&parts.method, &parts.headers) {
+        return upgrade_and_proxy_ws(parts, &ctx, target, &raw_pq, cancel_rx, None).await;
+    }
+
+    let raw_path = parts.uri.path().to_string();
+    forward_http_request(
+        &ctx,
+        parts.method,
+        parts.headers,
+        body,
+        target,
+        cancel_rx,
+        &raw_path,
+        &raw_pq,
+        false,
+    )
+    .await
+}
+
 fn build_bridge_router(ctx: ListenerContext) -> Router {
     Router::new()
-        .route("/ws", get(ws_proxy_handler))
-        .route("/ws/terminal", get(ws_proxy_handler))
-        .fallback(http_proxy_handler)
+        .fallback(bridge_dispatch_handler)
         .with_state(ctx)
 }
 
@@ -1057,6 +1481,8 @@ pub async fn start_local_bridge(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::OriginalUri;
+    use axum::routing::get;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn spawn_echo_upstream(label: &'static str) -> u16 {
@@ -1752,5 +2178,591 @@ mod tests {
             matches!(closed, None | Some(Ok(TungWsMsg::Close(_))) | Some(Err(_))),
             "expected WS close after revoke, got {closed:?}"
         );
+    }
+
+    #[test]
+    fn parses_path_routed_uris_and_rejects_traversal_or_empty_profile_ids() {
+        let local = parse_path_routed_uri("/p/hub-wsl/api/hub/state?scope=all&stats=1").unwrap();
+        assert_eq!(local.profile_id, "hub-wsl");
+        assert_eq!(local.mode, BridgeRouteMode::Local);
+        assert_eq!(local.stripped_path, "/api/hub/state");
+        assert_eq!(local.stripped_path_and_query, "/api/hub/state?scope=all&stats=1");
+
+        let agg = parse_path_routed_uri("/agg/hub-legacy/api/hub/state").unwrap();
+        assert_eq!(agg.profile_id, "hub-legacy");
+        assert_eq!(agg.mode, BridgeRouteMode::Aggregated);
+        assert_eq!(agg.stripped_path, "/api/hub/state");
+        assert_eq!(agg.stripped_path_and_query, "/api/hub/state");
+
+        let root_no_slash = parse_path_routed_uri("/p/hub-wsl").unwrap();
+        assert_eq!(root_no_slash.stripped_path, "/");
+        assert_eq!(root_no_slash.stripped_path_and_query, "/");
+
+        let preview = parse_path_routed_uri("/p/hub-wsl/preview/3000/assets/app.js?v=1").unwrap();
+        assert_eq!(preview.stripped_path, "/preview/3000/assets/app.js");
+        assert_eq!(preview.stripped_path_and_query, "/preview/3000/assets/app.js?v=1");
+
+        // Rejects non-prefixed paths, empty segments, and path traversal attempts.
+        assert!(parse_path_routed_uri("/api/hub/state").is_none());
+        assert!(parse_path_routed_uri("/p/").is_none());
+        assert!(parse_path_routed_uri("/p//api/hub/state").is_none());
+        assert!(parse_path_routed_uri("/p/../api/hub/state").is_none());
+        assert!(parse_path_routed_uri("/p/a%2Fb/api/hub/state").is_none());
+        assert!(parse_path_routed_uri("/agg/").is_none());
+    }
+
+    fn header_value_ci(head: &str, name: &str) -> Option<String> {
+        let target = format!("{}:", name.to_ascii_lowercase());
+        head.lines().find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with(&target) {
+                Some(line[target.len()..].trim().to_string())
+            } else {
+                None
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn path_routing_enforces_scope_local_cors_preflight_credentials_and_generation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let upstream = Router::new()
+            .route(
+                "/api/hub/state",
+                get(|OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
+                    let pq = uri.path_and_query().map(|q| q.as_str()).unwrap_or("");
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let cookie = headers
+                        .get("cookie")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let gen_leaked = headers.contains_key("x-mangosteen-generation");
+                    let mut resp = Response::new(Body::from(format!(
+                        "pq={pq}|auth={auth}|cookie={cookie}|gen_leaked={gen_leaked}"
+                    )));
+                    resp.headers_mut().insert(
+                        http::header::SET_COOKIE,
+                        HeaderValue::from_static("mgs_session=secret; HttpOnly"),
+                    );
+                    // Malicious/wildcard upstream CORS header must be stripped by bridge.
+                    resp.headers_mut().insert(
+                        http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                        HeaderValue::from_static("*"),
+                    );
+                    resp
+                }),
+            )
+            .route(
+                "/api/hub/attention",
+                get(|OriginalUri(uri): OriginalUri| async move {
+                    format!(
+                        "pq={}",
+                        uri.path_and_query().map(|q| q.as_str()).unwrap_or("")
+                    )
+                }),
+            )
+            .route(
+                "/api/echo",
+                axum::routing::any(|method: Method, headers: HeaderMap, body: axum::body::Bytes| async move {
+                    let proj = headers
+                        .get("x-mangosteen-project")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let body_str = String::from_utf8_lossy(&body);
+                    format!("method={}|proj={proj}|body={body_str}", method.as_str())
+                }),
+            )
+            .route(
+                "/preview/3000/index.html",
+                get(|| async { "<html>preview-ok</html>" }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let started = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let p = started.port;
+
+        assert_eq!(started.state.bridge_base_url(), format!("http://127.0.0.1:{p}"));
+        assert_eq!(
+            started.state.api_base_url_for("hub-wsl", BridgeRouteMode::Local),
+            format!("http://127.0.0.1:{p}/p/hub-wsl")
+        );
+        assert_eq!(
+            started.state.api_base_url_for("hub-wsl", BridgeRouteMode::Aggregated),
+            format!("http://127.0.0.1:{p}/agg/hub-wsl")
+        );
+
+        started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-wsl".into(),
+                profile_name: "WSL".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 3,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("wsl-keychain-tok".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+        started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-wsl".into(),
+                profile_name: "WSL".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 3,
+                mode: BridgeRouteMode::Aggregated,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("wsl-keychain-tok".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        let host = format!("127.0.0.1:{p}");
+
+        // 1. `/p/<id>/api/hub/state` strips prefix, forces scope=local, injects Bearer, strips Cookie/Set-Cookie & wildcard ACAO, sets exact bundled Origin CORS.
+        let (st, head, body) = raw_http_request(
+            p,
+            "GET",
+            "/p/hub-wsl/api/hub/state?scope=all&stats=1",
+            &host,
+            &[
+                ("Origin", "tauri://localhost"),
+                ("Cookie", "stolen=1"),
+                ("Authorization", "Bearer attacker"),
+                ("X-Mangosteen-Generation", "3"),
+            ],
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(
+            body,
+            "pq=/api/hub/state?stats=1&scope=local|auth=Bearer wsl-keychain-tok|cookie=|gen_leaked=false"
+        );
+        assert!(!head.to_ascii_lowercase().contains("set-cookie"));
+        assert_eq!(
+            header_value_ci(&head, "access-control-allow-origin").as_deref(),
+            Some("tauri://localhost")
+        );
+        assert_eq!(header_value_ci(&head, "vary").as_deref(), Some("Origin"));
+
+        // 2. `/p/<id>/api/hub/attention` forces scope=local with http://tauri.localhost bundled origin.
+        let (st_att, head_att, body_att) = raw_http_request(
+            p,
+            "GET",
+            "/p/hub-wsl/api/hub/attention",
+            &host,
+            &[("Origin", "http://tauri.localhost")],
+        )
+        .await;
+        assert_eq!(st_att, 200);
+        assert_eq!(body_att, "pq=/api/hub/attention?scope=local");
+        assert_eq!(
+            header_value_ci(&head_att, "access-control-allow-origin").as_deref(),
+            Some("http://tauri.localhost")
+        );
+
+        // 3. `/agg/<id>/api/hub/state` strips prefix WITHOUT forcing scope=local.
+        let (st_agg, head_agg, body_agg) = raw_http_request(
+            p,
+            "GET",
+            "/agg/hub-wsl/api/hub/state?stats=1",
+            &host,
+            &[("Origin", "https://tauri.localhost")],
+        )
+        .await;
+        assert_eq!(st_agg, 200);
+        assert_eq!(
+            body_agg,
+            "pq=/api/hub/state?stats=1|auth=Bearer wsl-keychain-tok|cookie=|gen_leaked=false"
+        );
+        assert_eq!(
+            header_value_ci(&head_agg, "access-control-allow-origin").as_deref(),
+            Some("https://tauri.localhost")
+        );
+
+        // 4. OPTIONS preflight returns 204 No Content with exact strict CORS headers for bundled origins.
+        for origin in ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"] {
+            let (st_opt, head_opt, _) = raw_http_request(
+                p,
+                "OPTIONS",
+                "/p/hub-wsl/api/echo",
+                &host,
+                &[("Origin", origin)],
+            )
+            .await;
+            assert_eq!(st_opt, 204);
+            assert_eq!(
+                header_value_ci(&head_opt, "access-control-allow-origin").as_deref(),
+                Some(origin)
+            );
+            assert_eq!(
+                header_value_ci(&head_opt, "access-control-allow-methods").as_deref(),
+                Some("GET, POST, PUT, PATCH, DELETE, OPTIONS")
+            );
+            assert_eq!(
+                header_value_ci(&head_opt, "access-control-allow-headers").as_deref(),
+                Some("Content-Type, X-Mangosteen-Project, X-Mangosteen-Node, X-Mangosteen-Generation, Accept, Cache-Control")
+            );
+            assert_eq!(
+                header_value_ci(&head_opt, "access-control-max-age").as_deref(),
+                Some("600")
+            );
+            assert_eq!(header_value_ci(&head_opt, "vary").as_deref(), Some("Origin"));
+        }
+
+        // 5. Non-bundled cross-origin (`https://evil.example`, `http://127.0.0.1:<port>`) is rejected with 403 and NO ACAO.
+        for bad_origin in ["https://evil.example", &format!("http://127.0.0.1:{p}"), "null"] {
+            let (st_bad_get, head_bad_get, _) = raw_http_request(
+                p,
+                "GET",
+                "/p/hub-wsl/api/hub/state",
+                &host,
+                &[("Origin", bad_origin)],
+            )
+            .await;
+            assert_eq!(st_bad_get, 403);
+            assert!(header_value_ci(&head_bad_get, "access-control-allow-origin").is_none());
+
+            let (st_bad_opt, head_bad_opt, _) = raw_http_request(
+                p,
+                "OPTIONS",
+                "/agg/hub-wsl/api/hub/state",
+                &host,
+                &[("Origin", bad_origin)],
+            )
+            .await;
+            assert_eq!(st_bad_opt, 403);
+            assert!(header_value_ci(&head_bad_opt, "access-control-allow-origin").is_none());
+        }
+
+        // 6. No-Origin GET is allowed ONLY on loopback Host (for non-browser/test/image-tag GETs); no-Origin POST/OPTIONS is rejected with 403.
+        let (st_no_orig_get, _, body_no_orig) =
+            raw_http_request(p, "GET", "/p/hub-wsl/preview/3000/index.html", &host, &[]).await;
+        assert_eq!(st_no_orig_get, 200);
+        assert_eq!(body_no_orig, "<html>preview-ok</html>");
+
+        let (st_no_orig_lh, _, _) = raw_http_request(
+            p,
+            "GET",
+            "/p/hub-wsl/api/hub/attention",
+            &format!("localhost:{p}"),
+            &[],
+        )
+        .await;
+        assert_eq!(st_no_orig_lh, 200);
+
+        let (st_no_orig_post, _, _) =
+            raw_http_request(p, "POST", "/p/hub-wsl/api/echo", &host, &[]).await;
+        assert_eq!(st_no_orig_post, 403);
+
+        let (st_no_orig_opt, _, _) =
+            raw_http_request(p, "OPTIONS", "/p/hub-wsl/api/echo", &host, &[]).await;
+        assert_eq!(st_no_orig_opt, 403);
+
+        // Non-loopback Host (DNS rebind) is rejected with 403 even on `/p/...`.
+        let (st_rebind, _, _) = raw_http_request(
+            p,
+            "GET",
+            "/p/hub-wsl/api/hub/state",
+            &format!("evil.example:{p}"),
+            &[("Origin", "tauri://localhost")],
+        )
+        .await;
+        assert_eq!(st_rebind, 403);
+
+        // 7. All HTTP mutating methods work with bundled Origin + streaming body + custom Mangosteen headers.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for method in [
+            reqwest::Method::POST,
+            reqwest::Method::PUT,
+            reqwest::Method::PATCH,
+            reqwest::Method::DELETE,
+        ] {
+            let res = client
+                .request(method.clone(), format!("http://127.0.0.1:{p}/p/hub-wsl/api/echo"))
+                .header("Origin", "http://tauri.localhost")
+                .header("X-Mangosteen-Project", "demo")
+                .header("X-Mangosteen-Generation", "3")
+                .body("payload-ok")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("http://tauri.localhost")
+            );
+            assert_eq!(
+                res.text().await.unwrap(),
+                format!("method={}|proj=demo|body=payload-ok", method.as_str())
+            );
+        }
+
+        // 8. Stale `X-Mangosteen-Generation` returns 409 Conflict WITH bundled-origin CORS headers!
+        let (st_stale, head_stale, _) = raw_http_request(
+            p,
+            "GET",
+            "/p/hub-wsl/api/hub/state",
+            &host,
+            &[
+                ("Origin", "tauri://localhost"),
+                ("X-Mangosteen-Generation", "2"),
+            ],
+        )
+        .await;
+        assert_eq!(st_stale, 409);
+        assert_eq!(
+            header_value_ci(&head_stale, "access-control-allow-origin").as_deref(),
+            Some("tauri://localhost")
+        );
+        assert_eq!(header_value_ci(&head_stale, "vary").as_deref(), Some("Origin"));
+
+        // 9. Unknown profile route returns 404 WITH bundled-origin CORS headers.
+        let (st_404, head_404, _) = raw_http_request(
+            p,
+            "GET",
+            "/p/missing-profile/api/hub/state",
+            &host,
+            &[("Origin", "tauri://localhost")],
+        )
+        .await;
+        assert_eq!(st_404, 404);
+        assert_eq!(
+            header_value_ci(&head_404, "access-control-allow-origin").as_deref(),
+            Some("tauri://localhost")
+        );
+    }
+
+    #[tokio::test]
+    async fn path_routed_ws_terminal_and_preview_enforce_origin_and_cancel_on_rebind_or_revoke() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let ws_handler = |ws: WebSocketUpgrade, OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
+            let pq = uri
+                .path_and_query()
+                .map(|q| q.as_str().to_string())
+                .unwrap_or_default();
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let cookie = headers
+                .get("cookie")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            ws.on_upgrade(move |mut sock| async move {
+                let _ = sock
+                    .send(AxumWsMsg::Text(
+                        format!("pq={pq}|auth={auth}|cookie={cookie}").into(),
+                    ))
+                    .await;
+                while let Some(Ok(_)) = sock.next().await {}
+            })
+        };
+        let upstream = Router::new()
+            .route("/ws", get(ws_handler))
+            .route("/ws/terminal", get(ws_handler))
+            .route("/preview/3000/ws", get(ws_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, upstream).await;
+        });
+
+        let started = start_local_bridge(None, BridgeRoutingStrategy::SubdomainSinglePort)
+            .await
+            .unwrap();
+        let p = started.port;
+
+        started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-ws-path".into(),
+                profile_name: "WS Path Hub".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("ws-path-tok".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+        started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-ws-path".into(),
+                profile_name: "WS Path Hub".into(),
+                runtime_id: Some("11111111-1111-4111-8111-111111111111".into()),
+                generation: 1,
+                mode: BridgeRouteMode::Aggregated,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("ws-path-tok".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        // 1. `/p/<id>/ws?scope=all` forces scope=local, strips Cookie/Authorization, injects Bearer.
+        let mut req_local = format!("ws://127.0.0.1:{p}/p/hub-ws-path/ws?scope=all")
+            .into_client_request()
+            .unwrap();
+        req_local
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        req_local
+            .headers_mut()
+            .insert("Cookie", HeaderValue::from_static("evil=1"));
+        req_local
+            .headers_mut()
+            .insert("Authorization", HeaderValue::from_static("Bearer spoof"));
+        let (mut ws_local, _) = connect_async(req_local).await.unwrap();
+        let msg_local = tokio::time::timeout(Duration::from_secs(2), ws_local.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg_local.to_text().unwrap(),
+            "pq=/ws?scope=local|auth=Bearer ws-path-tok|cookie="
+        );
+
+        // 2. `/p/<id>/ws/terminal?sessionId=s1` forwards terminal WS with Bearer.
+        let mut req_term =
+            format!("ws://127.0.0.1:{p}/p/hub-ws-path/ws/terminal?sessionId=s1")
+                .into_client_request()
+                .unwrap();
+        req_term
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("http://tauri.localhost"));
+        let (mut ws_term, _) = connect_async(req_term).await.unwrap();
+        let msg_term = tokio::time::timeout(Duration::from_secs(2), ws_term.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg_term.to_text().unwrap(),
+            "pq=/ws/terminal?sessionId=s1|auth=Bearer ws-path-tok|cookie="
+        );
+
+        // 3. `/agg/<id>/ws` does NOT add scope=local.
+        let mut req_agg = format!("ws://127.0.0.1:{p}/agg/hub-ws-path/ws")
+            .into_client_request()
+            .unwrap();
+        req_agg
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        let (mut ws_agg, _) = connect_async(req_agg).await.unwrap();
+        let msg_agg = tokio::time::timeout(Duration::from_secs(2), ws_agg.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg_agg.to_text().unwrap(),
+            "pq=/ws|auth=Bearer ws-path-tok|cookie="
+        );
+
+        // 4. `/p/<id>/preview/3000/ws` forwards preview WS.
+        let mut req_prev = format!("ws://127.0.0.1:{p}/p/hub-ws-path/preview/3000/ws")
+            .into_client_request()
+            .unwrap();
+        req_prev
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        let (mut ws_prev, _) = connect_async(req_prev).await.unwrap();
+        let msg_prev = tokio::time::timeout(Duration::from_secs(2), ws_prev.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg_prev.to_text().unwrap(),
+            "pq=/preview/3000/ws|auth=Bearer ws-path-tok|cookie="
+        );
+
+        // 5. Cross-origin WS upgrade is rejected with 403 Forbidden.
+        let mut req_bad_origin = format!("ws://127.0.0.1:{p}/p/hub-ws-path/ws")
+            .into_client_request()
+            .unwrap();
+        req_bad_origin
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("https://evil.example"));
+        let err_origin = connect_async(req_bad_origin).await.unwrap_err();
+        assert!(
+            err_origin.to_string().contains("403"),
+            "expected 403 for untrusted WS Origin, got: {err_origin}"
+        );
+
+        // 6. Stale X-Mangosteen-Generation on WS upgrade is rejected with 409 Conflict.
+        let mut req_stale_gen = format!("ws://127.0.0.1:{p}/p/hub-ws-path/ws")
+            .into_client_request()
+            .unwrap();
+        req_stale_gen
+            .headers_mut()
+            .insert("Origin", HeaderValue::from_static("tauri://localhost"));
+        req_stale_gen
+            .headers_mut()
+            .insert("X-Mangosteen-Generation", HeaderValue::from_static("99"));
+        let err_gen = connect_async(req_stale_gen).await.unwrap_err();
+        assert!(
+            err_gen.to_string().contains("409"),
+            "expected 409 for stale WS generation, got: {err_gen}"
+        );
+
+        // 7. Rebinding to generation 2 immediately drops active generation-1 WS & terminal WS!
+        started
+            .state
+            .register_route(BridgeRouteRegistration {
+                profile_id: "hub-ws-path".into(),
+                profile_name: "WS Path Hub".into(),
+                runtime_id: Some("22222222-2222-4222-8222-222222222222".into()),
+                generation: 2,
+                mode: BridgeRouteMode::Local,
+                base_url: format!("http://127.0.0.1:{upstream_port}"),
+                bearer_token: Some("ws-path-tok-2".into()),
+                fallback_port: None,
+            })
+            .await
+            .unwrap();
+
+        let closed_local = tokio::time::timeout(Duration::from_secs(2), ws_local.next())
+            .await
+            .expect("rebound local WS was not closed promptly");
+        assert!(matches!(
+            closed_local,
+            None | Some(Ok(TungWsMsg::Close(_))) | Some(Err(_))
+        ));
+        let closed_term = tokio::time::timeout(Duration::from_secs(2), ws_term.next())
+            .await
+            .expect("rebound terminal WS was not closed promptly");
+        assert!(matches!(
+            closed_term,
+            None | Some(Ok(TungWsMsg::Close(_))) | Some(Err(_))
+        ));
+
+        // 8. Revoking profile also drops active Aggregated WS immediately.
+        started.state.revoke_profile("hub-ws-path", 3);
+        let closed_agg = tokio::time::timeout(Duration::from_secs(2), ws_agg.next())
+            .await
+            .expect("revoked agg WS was not closed promptly");
+        assert!(matches!(
+            closed_agg,
+            None | Some(Ok(TungWsMsg::Close(_))) | Some(Err(_))
+        ));
     }
 }
