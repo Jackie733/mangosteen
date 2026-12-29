@@ -1785,6 +1785,10 @@ fi
     let service_install_invocation = if options.preserve_existing_bind {
         r#"if "$BIN" service install --host "$TARGET_HOST" --port "$TARGET_PORT" >/dev/null 2>&1; then
   SERVICE_MODE="service"
+  if [ "$UPGRADED_BINARY" = "true" ]; then
+    echo "正在重启用户级服务以加载新版二进制..."
+    "$BIN" service restart >/dev/null
+  fi
 else
   if [ "$UPGRADED_BINARY" = "true" ] && "$BIN" status --json >/dev/null 2>&1; then
     if check_no_active_tasks; then
@@ -1806,6 +1810,10 @@ fi"#
         format!(
             r#"if "$BIN" service install --host {q_host} --port {port} >/dev/null 2>&1; then
   SERVICE_MODE="service"
+  if [ "$UPGRADED_BINARY" = "true" ]; then
+    echo "正在重启用户级服务以加载新版二进制..."
+    "$BIN" service restart >/dev/null
+  fi
 else
   if [ "$UPGRADED_BINARY" = "true" ] && "$BIN" status --json >/dev/null 2>&1; then
     if check_no_active_tasks; then
@@ -1998,8 +2006,45 @@ if (active.size > 0) {{
   '
 }}
 
+detect_legacy_node_service() {{
+  LEGACY_NODE_DETECTED=0
+  NODE_STATUS_JSON=""
+  if [ -n "${{BIN:-}}" ] && [ -x "$BIN" ]; then
+    NODE_STATUS_JSON="$("$BIN" node status --json 2>/dev/null || true)"
+    case "$NODE_STATUS_JSON" in
+      *'"installed":true'*|*'"installed": true'*|*'"active":true'*|*'"active": true'*)
+        LEGACY_NODE_DETECTED=1
+        ;;
+    esac
+  fi
+  if [ -f "$HUB_DIR/node_service.json" ]; then
+    LEGACY_NODE_DETECTED=1
+  fi
+  _sd_dir="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
+  for _unit in "$_sd_dir"/mangosteen-node.service "$_sd_dir"/mangosteen-node-*.service; do
+    if [ -f "$_unit" ]; then
+      LEGACY_NODE_DETECTED=1
+      break
+    fi
+  done
+  for _plist in "$HOME"/Library/LaunchAgents/io.mangosteen.node*.plist; do
+    if [ -f "$_plist" ]; then
+      LEGACY_NODE_DETECTED=1
+      break
+    fi
+  done
+}}
+
 BIN="$(command -v mgs 2>/dev/null || true)"
 if [ -z "$BIN" ] && [ -x "$HOME/.local/bin/mgs" ]; then BIN="$HOME/.local/bin/mgs"; fi
+
+if [ "$MIGRATE_LEGACY_NODE" -eq 1 ]; then
+  detect_legacy_node_service
+  if [ "$LEGACY_NODE_DETECTED" -eq 1 ]; then
+    echo "检测到旧版 mgs node 常驻服务，迁移前预检是否存在活动任务..."
+    check_no_active_tasks
+  fi
+fi
 
 if [ -z "$BIN" ]; then
   echo "未检测到 mgs，正在下载已发布的 Hub 独立版本..."
@@ -2026,30 +2071,7 @@ else
 fi
 
 if [ "$MIGRATE_LEGACY_NODE" -eq 1 ]; then
-  LEGACY_NODE_DETECTED=0
-  NODE_STATUS_JSON="$("$BIN" node status --json 2>/dev/null || true)"
-  case "$NODE_STATUS_JSON" in
-    *'"installed":true'*|*'"installed": true'*|*'"active":true'*|*'"active": true'*)
-      LEGACY_NODE_DETECTED=1
-      ;;
-  esac
-  if [ -f "$HUB_DIR/node_service.json" ]; then
-    LEGACY_NODE_DETECTED=1
-  fi
-  _sd_dir="${{XDG_CONFIG_HOME:-$HOME/.config}}/systemd/user"
-  for _unit in "$_sd_dir"/mangosteen-node.service "$_sd_dir"/mangosteen-node-*.service; do
-    if [ -f "$_unit" ]; then
-      LEGACY_NODE_DETECTED=1
-      break
-    fi
-  done
-  for _plist in "$HOME"/Library/LaunchAgents/io.mangosteen.node*.plist; do
-    if [ -f "$_plist" ]; then
-      LEGACY_NODE_DETECTED=1
-      break
-    fi
-  done
-
+  detect_legacy_node_service
   if [ "$LEGACY_NODE_DETECTED" -eq 1 ]; then
     echo "检测到旧版 mgs node 常驻服务，正在检查是否存在活动任务..."
     check_no_active_tasks
@@ -4276,6 +4298,40 @@ exit 0
         assert!(!calls_a.contains("node uninstall"));
         assert!(!calls_a.contains("service install"));
 
+        // Case A2: even with force_upgrade=true + installer, active task refuses BEFORE downloading/clobbering mgs!
+        let curl_marker = tmp.join("curl_should_not_run");
+        let tools_dir = tmp.join("tools");
+        write_executable(
+            &tools_dir.join("curl"),
+            &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", curl_marker.display()),
+        );
+        let installer = ResolvedHubReleaseInstaller {
+            tag_name: "hub-v1.2.0".into(),
+            install_script_url: "https://example.invalid/install.sh".into(),
+        };
+        let force_mig_script = build_hub_bootstrap_script(
+            &HubBootstrapOptions {
+                force_upgrade: true,
+                ..opts.clone()
+            },
+            "Jackie733/mangosteen",
+            Some(&installer),
+        )
+        .unwrap();
+        let path_with_tools = format!("{}:{}:/usr/bin:/bin", bin_dir.display(), tools_dir.display());
+        let (ok_a2, _, err_a2, _) = run_posix_script_in_env(
+            &force_mig_script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_with_tools),
+            ],
+        );
+        assert!(!ok_a2);
+        assert!(err_a2.contains("运行中的任务"));
+        assert!(!curl_marker.exists(), "active task preflight must run before downloading binary");
+
         // Case B: once task is idle/succeeded, migration runs cleanly, backs up (0700), restores node_client.json, enables export.
         std::fs::write(
             proj_dir.join(".mangosteen/tasks/task-live01/task.json"),
@@ -4353,6 +4409,7 @@ exit 0
         std::fs::create_dir_all(&tools_dir).unwrap();
 
         let curl_log = tmp.join("curl.log");
+        let new_mgs_log = tmp.join("new_mgs.log");
         // Mock curl emits a tiny installer script that writes an upgraded mock `mgs`.
         write_executable(
             &tools_dir.join("curl"),
@@ -4371,20 +4428,23 @@ while [ $# -gt 0 ]; do
 done
 cat > "$INSTALL_DIR/mgs" <<'NEWMGS'
 #!/bin/sh
+echo "$*" >> '{mgs_log}'
 case "$*" in
   *"--help"*) echo "mgs node export enable | disable | status"; exit 0 ;;
   "service install"*) exit 0 ;;
+  "service restart"*) exit 0 ;;
 esac
 exit 0
 NEWMGS
 chmod 755 "$INSTALL_DIR/mgs"
 INST
 "#,
-                log = curl_log.display()
+                log = curl_log.display(),
+                mgs_log = new_mgs_log.display(),
             ),
         );
 
-        // Case A: outdated standalone binary gets upgraded automatically!
+        // Case A: outdated standalone binary gets upgraded automatically AND restarts managed service!
         write_executable(
             &bin_dir.join("mgs"),
             "#!/bin/sh\ncase \"$*\" in\n  *\"--help\"*) echo \"old mgs v0.9\"; exit 0 ;;\n  \"node export\"*) exit 1 ;;\nesac\nexit 0\n",
@@ -4410,13 +4470,27 @@ INST
         let json_u = parsed_u.unwrap();
         assert!(json_u.upgraded_binary);
         assert!(curl_log.is_file());
+        let upg_calls = std::fs::read_to_string(&new_mgs_log).unwrap();
+        assert!(
+            upg_calls.contains("service install --host 127.0.0.1 --port 19319"),
+            "expected service install call, got: {upg_calls}"
+        );
+        assert!(
+            upg_calls.contains("service restart"),
+            "upgraded binary must restart managed service so new binary loads into memory, got: {upg_calls}"
+        );
 
-        // Case B: symlinked source-repo `*.ts` install is NEVER clobbered even with force_upgrade=true!
+        // Case B: symlinked source-repo `*.ts` install is NEVER clobbered even with force_upgrade=true,
+        // and does NOT run `service restart` since UPGRADED_BINARY="false"!
         let _ = std::fs::remove_file(&curl_log);
         let _ = std::fs::remove_file(bin_dir.join("mgs"));
+        let src_log = tmp.join("src_mgs.log");
         let src_cli = tmp.join("repo/src/cli/index.ts");
-        let original_src = "#!/bin/sh\ncase \"$*\" in\n  *\"--help\"*) echo \"mgs node export status\"; exit 0 ;;\n  \"service install\"*) exit 0 ;;\nesac\nexit 0\n";
-        write_executable(&src_cli, original_src);
+        let original_src = format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$*\" in\n  *\"--help\"*) echo \"mgs node export status\"; exit 0 ;;\n  \"service install\"*) exit 0 ;;\nesac\nexit 0\n",
+            src_log.display()
+        );
+        write_executable(&src_cli, &original_src);
         std::os::unix::fs::symlink(&src_cli, bin_dir.join("mgs")).unwrap();
 
         let force_opts = HubBootstrapOptions {
@@ -4447,6 +4521,12 @@ INST
         );
         assert_eq!(std::fs::read_to_string(&src_cli).unwrap(), original_src);
         assert!(!parsed_s.unwrap().upgraded_binary);
+        let src_calls = std::fs::read_to_string(&src_log).unwrap();
+        assert!(src_calls.contains("service install"));
+        assert!(
+            !src_calls.contains("service restart"),
+            "service restart must not run when binary was not upgraded, got: {src_calls}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -4497,7 +4577,67 @@ INST
         assert!(ok, "stderr: {stderr}\nstdout: {stdout}");
         let calls = std::fs::read_to_string(&mgs_log).unwrap();
         assert!(calls.contains("service install --host 10.10.0.2 --port 4399"));
+        assert!(!calls.contains("service restart"));
         assert_eq!(parsed.unwrap().url.as_deref(), Some("http://10.10.0.2:4399"));
+
+        // Also verify `preserve_existing_bind: true` + `force_upgrade: true` restarts the managed service after upgrading!
+        let tools_dir = tmp.join("tools");
+        let upg_log = tmp.join("upg_mgs.log");
+        write_executable(
+            &tools_dir.join("curl"),
+            &format!(
+                r#"#!/bin/sh
+cat <<'INST'
+#!/bin/sh
+set -eu
+INSTALL_DIR="$HOME/.local/bin"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --install-dir) INSTALL_DIR="$2"; shift 2 ;;
+    *) shift 1 ;;
+  esac
+done
+cat > "$INSTALL_DIR/mgs" <<'NEWMGS'
+#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+  *"--help"*) echo "mgs node export status"; exit 0 ;;
+esac
+exit 0
+NEWMGS
+chmod 755 "$INSTALL_DIR/mgs"
+INST
+"#,
+                log = upg_log.display()
+            ),
+        );
+        let installer = ResolvedHubReleaseInstaller {
+            tag_name: "hub-v1.2.0".into(),
+            install_script_url: "https://example.invalid/install.sh".into(),
+        };
+        let force_opts = HubBootstrapOptions {
+            force_upgrade: true,
+            ..opts
+        };
+        let force_script =
+            build_hub_bootstrap_script(&force_opts, "Jackie733/mangosteen", Some(&installer))
+                .unwrap();
+        let path_env2 = format!("{}:{}:/usr/bin:/bin", bin_dir.display(), tools_dir.display());
+        let (ok2, stdout2, stderr2, parsed2) = run_posix_script_in_env(
+            &force_script,
+            &[
+                ("HOME", home.to_str().unwrap()),
+                ("MANGOSTEEN_HUB_DIR", hub_dir.to_str().unwrap()),
+                ("PATH", &path_env2),
+            ],
+        );
+        assert!(ok2, "stderr: {stderr2}\nstdout: {stdout2}");
+        let json2 = parsed2.unwrap();
+        assert!(json2.upgraded_binary);
+        assert_eq!(json2.url.as_deref(), Some("http://10.10.0.2:4399"));
+        let calls2 = std::fs::read_to_string(&upg_log).unwrap();
+        assert!(calls2.contains("service install --host 10.10.0.2 --port 4399"));
+        assert!(calls2.contains("service restart"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
