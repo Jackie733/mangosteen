@@ -43,7 +43,6 @@ import { Switch } from "../ui/switch.tsx";
 import { McpSettingsSection } from "./McpSettingsSection.tsx";
 import { ProjectDirectoryBrowser } from "./ProjectDirectoryBrowser.tsx";
 import {
-  SettingsCloseButton,
   SettingsDialogLayout,
   type SettingsNavGroup,
 } from "./SettingsDialogLayout.tsx";
@@ -533,9 +532,8 @@ export function ProjectSettingsModal() {
       onSelectSection={setSection}
       bodyOverride={bodyOverride}
       footer={
-        <>
-          <SettingsCloseButton>取消</SettingsCloseButton>
-          {project && (
+        project ? (
+          <>
             <Button
               type="button"
               data-testid="project-settings-save"
@@ -545,8 +543,19 @@ export function ProjectSettingsModal() {
             >
               保存
             </Button>
-          )}
-        </>
+            {anyProjectDirty && (
+              <Button
+                type="button"
+                variant="ghost"
+                data-testid="project-settings-discard"
+                disabled={saving}
+                onClick={handleDiscardProjectChanges}
+              >
+                放弃
+              </Button>
+            )}
+          </>
+        ) : undefined
       }
     >
       {section === "checks" && (

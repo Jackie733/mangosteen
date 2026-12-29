@@ -282,32 +282,29 @@ export function SettingsDialogLayout<T extends string>({
     handleDialogOpenChange(false);
   }, [handleDialogOpenChange]);
 
+  const hasFooter = footer !== null && footer !== undefined && footer !== false;
+
+  const renderDirtyIndicator = () =>
+    dirty ? (
+      <span
+        data-testid="settings-dirty-indicator"
+        className="inline-flex shrink-0 items-center gap-2 text-xs font-medium text-muted-foreground"
+      >
+        <span aria-hidden="true" className="size-2 rounded-full bg-brand" />
+        <span>{dirtyMessage}</span>
+      </span>
+    ) : null;
+
   const renderInCanvasFooterContent = () => (
     <div className="mx-auto flex w-full max-w-3xl flex-row items-center justify-start gap-3">
       <div className="flex items-center gap-2">{footer}</div>
-      {dirty && (
-        <span
-          data-testid="settings-dirty-indicator"
-          className="inline-flex items-center gap-2 text-xs font-medium text-muted-foreground"
-        >
-          <span aria-hidden="true" className="size-2 rounded-full bg-brand" />
-          <span>{dirtyMessage}</span>
-        </span>
-      )}
+      {renderDirtyIndicator()}
     </div>
   );
 
   const renderDirtyFooterContent = () => (
     <>
-      {dirty && (
-        <span
-          data-testid="settings-dirty-indicator"
-          className="inline-flex items-center gap-2 text-xs font-medium text-muted-foreground"
-        >
-          <span aria-hidden="true" className="size-2 rounded-full bg-brand" />
-          <span>{dirtyMessage}</span>
-        </span>
-      )}
+      {renderDirtyIndicator()}
       <div className="flex items-center justify-end gap-2">{footer}</div>
     </>
   );
@@ -347,6 +344,7 @@ export function SettingsDialogLayout<T extends string>({
                 </h2>
                 {headerBadge}
               </div>
+              {!hasFooter && renderDirtyIndicator()}
             </header>
 
             {bodyOverride ? (
@@ -354,8 +352,11 @@ export function SettingsDialogLayout<T extends string>({
                 <ScrollArea className="min-h-0 flex-1">
                   <div className="mx-auto w-full max-w-3xl px-6 py-6 lg:px-8">{bodyOverride}</div>
                 </ScrollArea>
-                {footer && (
-                  <footer className="shrink-0 border-t border-border bg-[var(--surface-paper)] px-6 py-3 lg:px-8">
+                {hasFooter && (
+                  <footer
+                    data-testid="settings-footer"
+                    className="shrink-0 border-t border-border bg-[var(--surface-paper)] px-6 py-3 lg:px-8"
+                  >
                     {renderInCanvasFooterContent()}
                   </footer>
                 )}
@@ -430,8 +431,11 @@ export function SettingsDialogLayout<T extends string>({
                     </div>
                   </ScrollArea>
 
-                  {footer && (
-                    <footer className="shrink-0 border-t border-border bg-[var(--surface-paper)] px-6 py-3 lg:px-8">
+                  {hasFooter && (
+                    <footer
+                      data-testid="settings-footer"
+                      className="shrink-0 border-t border-border bg-[var(--surface-paper)] px-6 py-3 lg:px-8"
+                    >
                       {renderInCanvasFooterContent()}
                     </footer>
                   )}
@@ -469,12 +473,15 @@ export function SettingsDialogLayout<T extends string>({
             className={cn("min-h-[360px] max-w-2xl", dialogClassName)}
           >
             <DialogHeader className="shrink-0 border-b border-border bg-[var(--surface-paper)] px-5 py-3.5">
-              <div className="flex min-w-0 items-center gap-2 pe-8">
-                <DialogTitle className="flex min-w-0 items-center gap-2 text-lg">
-                  <HeaderIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-                  <span className="truncate">{title}</span>
-                </DialogTitle>
-                {headerBadge}
+              <div className="flex min-w-0 items-center justify-between gap-2 pe-8">
+                <div className="flex min-w-0 items-center gap-2">
+                  <DialogTitle className="flex min-w-0 items-center gap-2 text-lg">
+                    <HeaderIcon aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                    <span className="truncate">{title}</span>
+                  </DialogTitle>
+                  {headerBadge}
+                </div>
+                {!hasFooter && renderDirtyIndicator()}
               </div>
               <DialogDescription className="sr-only">
                 {currentMeta?.label || title}
@@ -546,8 +553,9 @@ export function SettingsDialogLayout<T extends string>({
               </div>
             )}
 
-            {footer && (
+            {hasFooter && (
               <DialogFooter
+                data-testid="settings-footer"
                 className={cn(
                   "shrink-0 flex-row items-center gap-2 border-t border-border bg-[var(--surface-sunken)] px-5 py-3",
                   dirty ? "justify-between" : "justify-end",

@@ -52,7 +52,6 @@ import {
   type NodeOperationState,
 } from "./NodesSettingsSection.tsx";
 import {
-  SettingsCloseButton,
   SettingsDialogLayout,
   type SettingsNavGroup,
 } from "./SettingsDialogLayout.tsx";
@@ -500,8 +499,16 @@ export function GlobalSettingsModal() {
       activeSection={section}
       onSelectSection={setSection}
       footer={
-        <>
-          {anyDirty && (
+        anyDirty ? (
+          <>
+            <Button
+              type="button"
+              data-testid="global-settings-save"
+              loading={saving}
+              onClick={() => void handleSavePreferences()}
+            >
+              保存
+            </Button>
             <Button
               type="button"
               variant="ghost"
@@ -511,19 +518,8 @@ export function GlobalSettingsModal() {
             >
               放弃
             </Button>
-          )}
-          <SettingsCloseButton>关闭</SettingsCloseButton>
-          {anyDirty && (
-            <Button
-              type="button"
-              data-testid="global-settings-save"
-              loading={saving}
-              onClick={() => void handleSavePreferences()}
-            >
-              保存
-            </Button>
-          )}
-        </>
+          </>
+        ) : undefined
       }
     >
       {section === "general" && (
