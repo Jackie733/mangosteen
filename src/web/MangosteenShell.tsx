@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api.ts";
-import { DesktopFramelessBar, useShowFramelessTopBar } from "./components/mangosteen/DesktopTitlebar.tsx";
+import { AppTopBar } from "./components/mangosteen/DesktopTitlebar.tsx";
 import { isGlobalSearchShortcut } from "./components/mangosteen/GlobalSearchDialog.tsx";
 import { resolveHubSidebarStatus, Sidebar } from "./components/mangosteen/Sidebar.tsx";
 import { MangosteenWorkspace } from "./components/mangosteen/MangosteenWorkspace.tsx";
 import { TabletIconRail } from "./components/mangosteen/navigation/TabletIconRail.tsx";
 import type { ShellTier } from "./hooks/useActiveShell.ts";
-import { cn } from "./lib/utils.ts";
 import {
   desktopWindowControl,
   isDesktopApp,
@@ -26,36 +25,41 @@ import { connectMangosteenWs, useHubStateQuery } from "./queries.ts";
 import { useUiStore } from "./stores/uiStore.ts";
 
 const PORTRAIT_TABLET_MEDIA_QUERY = "(max-width: 1023px)";
+const NARROW_VIEWPORT_MEDIA_QUERY = "(max-width: 639px)";
 
-function useIsPortraitTabletViewport(): boolean {
-  const [isPortrait, setIsPortrait] = useState(() =>
-    typeof window !== "undefined" ? window.matchMedia(PORTRAIT_TABLET_MEDIA_QUERY).matches : false,
+function useMediaQueryMatch(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia(query).matches : false,
   );
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const mq = window.matchMedia(PORTRAIT_TABLET_MEDIA_QUERY);
-    const sync = () => setIsPortrait(mq.matches);
+    const mq = window.matchMedia(query);
+    const sync = () => setMatches(mq.matches);
     sync();
     mq.addEventListener("change", sync);
     return () => mq.removeEventListener("change", sync);
-  }, []);
-  return isPortrait;
+  }, [query]);
+  return matches;
 }
 
 export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?: ShellTier } = {}) {
   const activeProjectId = useUiStore((s) => s.activeProjectId);
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const taskSelectionVersion = useUiStore((s) => s.taskSelectionVersion);
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
   const desktopNotifications = useUiStore((s) => s.desktopNotifications);
   const setActiveProjectId = useUiStore((s) => s.setActiveProjectId);
+  const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
+  const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const selectTask = useUiStore((s) => s.selectTask);
 
-  const isPortraitTabletViewport = useIsPortraitTabletViewport();
-  const showFramelessTopBar = useShowFramelessTopBar();
+  const isPortraitTabletViewport = useMediaQueryMatch(PORTRAIT_TABLET_MEDIA_QUERY);
+  const isNarrowViewport = useMediaQueryMatch(NARROW_VIEWPORT_MEDIA_QUERY);
   const isMediumTier = shellTier === "medium";
   const isPortraitTablet = isMediumTier && isPortraitTabletViewport;
   const isLandscapeTablet = isMediumTier && !isPortraitTabletViewport;
+  const isDrawerOverlay = isPortraitTablet || isNarrowViewport;
   const tabletLayout: "portrait" | "landscape" | undefined = isPortraitTablet
     ? "portrait"
     : isLandscapeTablet
@@ -277,15 +281,42 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
     }
   }, [activeProjectId, selectedTaskId, hub, selectTask, setActiveProjectId]);
 
+  const handleToggleSidebar = () => {
+    const nextOpen = !sidebarOpen;
+    if (isPortraitTablet && nextOpen && rightPanelOpen) {
+      setRightPanelOpen(false);
+    }
+    setSidebarOpen(nextOpen);
+  };
+
+  const handleQuickNewTask = () => {
+    if (!hub) return;
+    const target = resolveQuickNewTaskTarget(hub, activeProjectId);
+    if (target.disabled) return;
+    if (hub.hubMode && target.projectId && target.projectId !== hub.activeProjectId) {
+      void api.activateHubProject(target.projectId).catch(() => {});
+    }
+    selectTask(null, target.projectId);
+    if (isDrawerOverlay && sidebarOpen) {
+      setSidebarOpen(false, { restoreFocus: false });
+    }
+    focusComposerInput();
+  };
+
+  const handleBrandClick = () => {
+    selectTask(null, activeProjectId);
+    if (isDrawerOverlay && sidebarOpen) {
+      setSidebarOpen(false, { restoreFocus: false });
+    }
+  };
+
   return (
     <div
       data-hub-status={hubStatus}
       data-shell-tier={shellTier}
       data-tablet-layout={tabletLayout}
-      className={cn(
-        "isolate relative flex h-dvh w-full overflow-hidden bg-[var(--surface-navigator)] text-foreground",
-        isPortraitTablet ? "pl-0" : "md:pl-2",
-      )}
+      data-sidebar-open={sidebarOpen ? "true" : "false"}
+      className="isolate relative flex h-dvh w-full flex-col overflow-hidden bg-[var(--surface-navigator)] text-foreground"
     >
       <a
         href="#mgs-main-content"
@@ -298,13 +329,17 @@ export default function MangosteenShell({ shellTier = "expanded" }: { shellTier?
       >
         跳至主内容
       </a>
-      {isPortraitTablet && <TabletIconRail hub={hub} hubStatus={hubStatus} />}
-      <Sidebar tabletDrawerMode={isPortraitTablet} />
-      <div
-        className="flex min-h-0 min-w-0 flex-1 flex-col"
-        data-tauri-frameless-top={showFramelessTopBar ? "true" : undefined}
-      >
-        <DesktopFramelessBar />
+      <AppTopBar
+        hub={hub}
+        isPortraitTablet={isPortraitTablet}
+        isDrawerOverlay={isDrawerOverlay}
+        onToggleSidebar={handleToggleSidebar}
+        onQuickNewTask={handleQuickNewTask}
+        onBrandClick={handleBrandClick}
+      />
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {isPortraitTablet && <TabletIconRail hub={hub} hubStatus={hubStatus} />}
+        <Sidebar tabletDrawerMode={isPortraitTablet} />
         <MangosteenWorkspace shellTier={shellTier} />
       </div>
     </div>

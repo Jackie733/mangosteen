@@ -889,28 +889,42 @@ describe("Mangosteen v7 Browser E2E — Workspace Core & Settings", () => {
       await page.goto(server.url, { waitUntil: "networkidle0" });
       await page.waitForSelector('[data-testid="mgs-sidebar"]');
 
-      // Collapse via keyboard: focus must move to the newly rendered expand toggle.
+      // Collapse via keyboard: focus stays locked on the same persistent button in AppTopBar with zero coordinate shift.
       await page.focus('[data-testid="sidebar-collapse-btn"]');
+      const beforeRect = await page.$eval('[data-testid="sidebar-collapse-btn"]', (el: Element) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y };
+      });
       const closing = await samplePanelMotion(page, "mgs-sidebar", () => page.keyboard.press("Enter"));
       expect(closing.width).toBeGreaterThan(0);
       expect(closing.width).toBeLessThan(closing.contentWidth);
-      expect(closing.gap).toBeCloseTo(0, 1);
+      expect(closing.gap).toBeGreaterThanOrEqual(-1);
+      expect(closing.gap).toBeLessThanOrEqual(8.5);
       await waitForPanelWidth(page, "mgs-sidebar", 0);
       await page.waitForFunction(
-        () => document.activeElement?.getAttribute("data-testid") === "sidebar-expand-btn",
+        () =>
+          document.activeElement?.getAttribute("data-testid") === "sidebar-expand-btn" &&
+          Boolean(document.activeElement?.closest('[data-testid="app-topbar"]')),
       );
+      const afterRect = await page.$eval('[data-testid="sidebar-expand-btn"]', (el: Element) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y };
+      });
+      expect(Math.abs(afterRect.x - beforeRect.x)).toBeLessThan(1);
+      expect(Math.abs(afterRect.y - beforeRect.y)).toBeLessThan(1);
 
-      // Re-expand via keyboard: focus must move back to the collapse toggle inside the sidebar.
+      // Re-expand via keyboard: focus stays locked on the same persistent toggle inside AppTopBar.
       const opening = await samplePanelMotion(page, "mgs-sidebar", () => page.keyboard.press("Enter"));
       expect(opening.width).toBeGreaterThan(0);
       expect(opening.width).toBeLessThan(opening.contentWidth);
       expect(opening.contentWidth).toBe(closing.contentWidth);
-      expect(opening.gap).toBeCloseTo(0, 1);
+      expect(opening.gap).toBeGreaterThanOrEqual(-1);
+      expect(opening.gap).toBeLessThanOrEqual(8.5);
       await waitForPanelWidth(page, "mgs-sidebar", opening.contentWidth);
       await page.waitForFunction(
         () =>
           document.activeElement?.getAttribute("data-testid") === "sidebar-collapse-btn" &&
-          Boolean(document.activeElement?.closest('[data-testid="mgs-sidebar"]')),
+          Boolean(document.activeElement?.closest('[data-testid="app-topbar"]')),
       );
 
       await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);

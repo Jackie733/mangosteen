@@ -59,12 +59,6 @@ import {
   useUiStore,
   type TaskListFilter,
 } from "../../stores/uiStore.ts";
-import { BrandMark } from "../BrandMark.tsx";
-import {
-  DesktopHubSwitcher,
-  handleDesktopHeaderDoubleClick,
-  useDesktopRuntimeInfo,
-} from "./DesktopTitlebar.tsx";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -1100,10 +1094,10 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
   const isMobileOverlay = isDrawerOverlay && sidebarOpen;
 
   useEffect(() => {
-    if (sidebarToggleFocus !== "collapse") return;
+    if (!isDrawerOverlay || sidebarToggleFocus !== "collapse") return;
     collapseButtonRef.current?.focus();
     consumeSidebarToggleFocus();
-  }, [sidebarToggleFocus, consumeSidebarToggleFocus]);
+  }, [isDrawerOverlay, sidebarToggleFocus, consumeSidebarToggleFocus]);
 
   // Narrow-screen mobile drawer: move focus into drawer on open, trap Tab, and dismiss on Escape.
   useEffect(() => {
@@ -1269,7 +1263,6 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
       setSidebarOpen(false, { restoreFocus });
     }
   };
-  const { isDesktop, showMacTrafficLightInset } = useDesktopRuntimeInfo();
 
   return (
     <>
@@ -1277,7 +1270,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
         <div
           aria-hidden="true"
           data-testid="tablet-sidebar-backdrop"
-          className="fixed inset-0 z-[calc(var(--z-drawer)-1)] bg-backdrop"
+          className="absolute inset-0 z-[calc(var(--z-drawer)-1)] bg-backdrop"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -1285,7 +1278,7 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
         <div
           aria-hidden="true"
           data-testid="mobile-sidebar-backdrop"
-          className="fixed inset-0 z-30 bg-backdrop sm:hidden"
+          className="absolute inset-0 z-30 bg-backdrop sm:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
@@ -1298,52 +1291,28 @@ export function Sidebar({ tabletDrawerMode = false }: { tabletDrawerMode?: boole
         panelRef={panelRef}
       >
         <SidebarResizer />
-        {/* Top Bar aligned with CenterStage & RightPanel */}
-        <div
-          data-tauri-drag-region={isDesktop ? "" : undefined}
-          onDoubleClick={handleDesktopHeaderDoubleClick}
-          className={cn(
-            "flex h-12 shrink-0 select-none items-center justify-between gap-1 pr-2.5",
-            showMacTrafficLightInset ? "pl-[78px]" : "pl-4",
-          )}
-        >
-          {isDesktop ? (
-            <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center">
-              <DesktopHubSwitcher />
-            </div>
-          ) : (
+        {isDrawerOverlay && (
+          <div className="flex h-10 shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 pl-4 pr-2.5">
+            <span className="text-xs font-semibold text-muted-foreground">项目与任务</span>
             <Button
-              type="button"
-              size="sm"
+              ref={collapseButtonRef}
+              size="icon-xs"
               variant="ghost"
-              className="-ml-1.5 gap-2 px-1.5 font-semibold tracking-tight text-foreground"
-              onClick={() => {
-                selectTask(null, activeProjectId);
-                if (isDrawerOverlay) setSidebarOpen(false);
-              }}
+              title="折叠侧边栏"
+              aria-label="折叠侧边栏"
+              aria-controls="mgs-sidebar"
+              aria-expanded={sidebarOpen}
+              data-testid="sidebar-collapse-btn"
+              className="text-muted-foreground hover:text-foreground"
+              onClick={() => setSidebarOpen(false)}
             >
-              <BrandMark className="size-5 shrink-0" />
-              <span className="text-sm font-semibold">Mangosteen</span>
+              <PanelLeftClose aria-hidden="true" className="size-4" />
             </Button>
-          )}
-          <Button
-            ref={collapseButtonRef}
-            size="icon-xs"
-            variant="ghost"
-            title="折叠侧边栏"
-            aria-label="折叠侧边栏"
-            aria-controls="mgs-sidebar"
-            aria-expanded={sidebarOpen}
-            data-testid="sidebar-collapse-btn"
-            className="text-muted-foreground hover:text-foreground"
-            onClick={() => setSidebarOpen(false)}
-          >
-            <PanelLeftClose aria-hidden="true" className="size-4" />
-          </Button>
-        </div>
+          </div>
+        )}
 
-        {/* Primary Navigation — Flush on --surface-navigator, aligned on 16px One Content Edge */}
-        <div className="flex flex-col gap-0.5 px-2 pb-2 pt-0.5">
+        {/* Primary Navigation — Flush on --surface-navigator, starts directly below AppTopBar */}
+        <div className="flex flex-col gap-0.5 px-2 pb-2 pt-1">
           <button
             type="button"
             disabled={quickNewTaskDisabled}

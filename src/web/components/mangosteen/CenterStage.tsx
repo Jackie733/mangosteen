@@ -19,8 +19,6 @@ import {
 } from "../../lib/escapeInterrupt.ts";
 import {
   focusComposerInput,
-  formatQuickNewTaskTooltip,
-  getQuickNewTaskShortcutHint,
   resolveQuickNewTaskTarget,
 } from "../../lib/quickNewTask.ts";
 import { formatCheckFixPrompt } from "../../../core/check_fix_prompt.ts";
@@ -126,10 +124,7 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const selectedTaskId = useUiStore((s) => s.selectedTaskId);
   const sidebarOpen = useUiStore((s) => s.sidebarOpen);
   const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
-  const sidebarToggleFocus = useUiStore((s) => s.sidebarToggleFocus);
-  const consumeSidebarToggleFocus = useUiStore((s) => s.consumeSidebarToggleFocus);
   const rightPanelOpen = useUiStore((s) => s.rightPanelOpen);
-  const setSidebarOpen = useUiStore((s) => s.setSidebarOpen);
   const setRightPanelOpen = useUiStore((s) => s.setRightPanelOpen);
   const openRightPanelTab = useUiStore((s) => s.openRightPanelTab);
   const selectTask = useUiStore((s) => s.selectTask);
@@ -143,7 +138,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
     refetch: refetchHub,
   } = useHubStateQuery();
   const quickTarget = resolveQuickNewTaskTarget(hub, activeProjectId);
-  const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, getQuickNewTaskShortcutHint());
 
   const handleQuickNewTask = () => {
     if (quickTarget.disabled || !hub) return;
@@ -258,7 +252,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const retryingRef = useRef(false);
   const stoppingRunRef = useRef(false);
   const interruptToastIdRef = useRef<string | null>(null);
-  const expandButtonRef = useRef<HTMLButtonElement | null>(null);
   const patchDraft = useDraftStore((s) => s.patchDraft);
   const currentTaskDraft = useDraftStore((s) =>
     selectedTaskId ? (s.draftsByKey[selectedTaskId] ?? EMPTY_DRAFT) : EMPTY_DRAFT,
@@ -266,14 +259,6 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
   const hasUnsentDraft = hasUnsentDraftContent(currentTaskDraft);
   const setActiveRewindToast = useUiStore((s) => s.setActiveRewindToast);
   const dismissRewindToast = useUiStore((s) => s.dismissRewindToast);
-
-  useEffect(() => {
-    if (sidebarToggleFocus !== "expand") return;
-    if (!document.querySelector('[data-slot="dialog-popup"], [data-slot="alert-dialog-popup"]')) {
-      expandButtonRef.current?.focus();
-    }
-    consumeSidebarToggleFocus();
-  }, [sidebarToggleFocus, consumeSidebarToggleFocus]);
 
   const commitTitle = async (clean: string) => {
     if (!selectedTaskId || !clean || clean === detail?.state.title) return;
@@ -774,15 +759,9 @@ export function CenterStage({ delivery }: { delivery: WorkspaceDeliveryControlle
         isGeneral={isGeneral}
         isBusy={isTaskBusy}
         scratchFileCount={scratchFileCount}
-        sidebarOpen={sidebarOpen}
         desktopInboxOpen={desktopInboxOpen}
         rightPanelOpen={rightPanelOpen}
-        expandButtonRef={expandButtonRef}
-        quickTarget={quickTarget}
-        quickNewTaskTooltip={quickNewTaskTooltip}
         delivery={delivery}
-        onExpandSidebar={() => setSidebarOpen(true)}
-        onQuickNewTask={handleQuickNewTask}
         onCommitTitle={commitTitle}
         onToggleRightPanel={() => setRightPanelOpen(!rightPanelOpen)}
         onOpenRightPanelTab={openRightPanelTab}

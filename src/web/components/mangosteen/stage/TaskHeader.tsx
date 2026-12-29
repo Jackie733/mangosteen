@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   CheckCircle2,
@@ -12,10 +12,8 @@ import {
   Info,
   MessageSquare,
   MoreHorizontal,
-  PanelLeft,
   PanelRight,
   SlidersHorizontal,
-  SquarePen,
   XCircle,
 } from "lucide-react";
 import {
@@ -28,7 +26,6 @@ import {
   resolveDiffComparison,
   resolveDiffScopeStats,
 } from "../../../lib/diffLabels.ts";
-import type { QuickNewTaskTarget } from "../../../lib/quickNewTask.ts";
 import { cn } from "../../../lib/utils.ts";
 import { Button } from "../../ui/button.tsx";
 import { Input } from "../../ui/input.tsx";
@@ -43,12 +40,6 @@ import {
 } from "../../ui/menu.tsx";
 import { Skeleton } from "../../ui/skeleton.tsx";
 import { DesktopOpenInMenu } from "../DesktopOpenInMenu.tsx";
-import {
-  DesktopHubSwitcher,
-  DesktopQuickBarButton,
-  handleDesktopHeaderDoubleClick,
-  useDesktopRuntimeInfo,
-} from "../DesktopTitlebar.tsx";
 import type { WorkspaceDeliveryController } from "../MangosteenWorkspace.tsx";
 import { deriveLocalDeliveryReceipt, isLocalPushFailed } from "../TaskDeliveryBar.tsx";
 import { TaskControlPopover } from "./TaskControlPopover.tsx";
@@ -64,15 +55,9 @@ export interface TaskHeaderProps {
   isGeneral: boolean;
   isBusy: boolean;
   scratchFileCount: number;
-  sidebarOpen: boolean;
   desktopInboxOpen: boolean;
   rightPanelOpen: boolean;
-  expandButtonRef: RefObject<HTMLButtonElement | null>;
-  quickTarget: QuickNewTaskTarget;
-  quickNewTaskTooltip: string;
   delivery: WorkspaceDeliveryController;
-  onExpandSidebar: () => void;
-  onQuickNewTask: () => void;
   onCommitTitle: (nextTitle: string) => Promise<void> | void;
   onToggleRightPanel: () => void;
   onOpenRightPanelTab: (tab: "diff" | "checks" | "files" | "plan" | "context") => void;
@@ -210,15 +195,9 @@ export function TaskHeader({
   isGeneral,
   isBusy,
   scratchFileCount,
-  sidebarOpen,
   desktopInboxOpen,
   rightPanelOpen,
-  expandButtonRef,
-  quickTarget,
-  quickNewTaskTooltip,
   delivery,
-  onExpandSidebar,
-  onQuickNewTask,
   onCommitTitle,
   onToggleRightPanel,
   onOpenRightPanelTab,
@@ -235,8 +214,6 @@ export function TaskHeader({
     setControlPopoverOpen(false);
     setEditingTitle(false);
   }, [projectId, selectedTaskId]);
-
-  const { isDesktop, showMacTrafficLightInset } = useDesktopRuntimeInfo();
 
   const commitTitle = () => {
     setEditingTitle(false);
@@ -309,51 +286,10 @@ export function TaskHeader({
   return (
     <header
       data-testid="stage-header"
-      data-tauri-drag-region={isDesktop ? "" : undefined}
-      onDoubleClick={handleDesktopHeaderDoubleClick}
-      className={cn(
-        "flex h-12 shrink-0 select-none items-center justify-between gap-2.5 border-b border-border/70 bg-[var(--surface-paper)] pr-3 sm:pr-4",
-        showMacTrafficLightInset && !sidebarOpen ? "pl-[78px]" : "pl-3 sm:pl-4",
-      )}
+      className="flex h-12 shrink-0 select-none items-center justify-between gap-2.5 border-b border-border/70 bg-[var(--surface-paper)] px-3 sm:px-4"
     >
-      {/* Left: Sidebar toggle (when collapsed) + Project / Inline-renameable Title + High-shrink branch pill */}
-      <div
-        data-tauri-drag-region={isDesktop ? "" : undefined}
-        className="flex min-w-0 flex-1 items-center gap-2"
-      >
-        {!sidebarOpen && (
-          <div className="flex shrink-0 items-center gap-1">
-            <Button
-              ref={expandButtonRef}
-              size="icon-xs"
-              variant="ghost"
-              title="展开侧边栏"
-              aria-label="展开侧边栏"
-              aria-controls="mgs-sidebar"
-              aria-expanded={sidebarOpen}
-              data-testid="sidebar-expand-btn"
-              onClick={onExpandSidebar}
-            >
-              <PanelLeft aria-hidden="true" className="size-4" />
-            </Button>
-            <Button
-              size="icon-xs"
-              variant={
-                !desktopInboxOpen && selectedTaskId === null && !quickTarget.disabled && Boolean(hub)
-                  ? "secondary"
-                  : "ghost"
-              }
-              disabled={quickTarget.disabled || !hub}
-              title={quickNewTaskTooltip}
-              aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
-              data-testid="header-new-task-btn"
-              onClick={onQuickNewTask}
-            >
-              <SquarePen aria-hidden="true" className="size-4" />
-            </Button>
-            {isDesktop && <DesktopHubSwitcher compact />}
-          </div>
-        )}
+      {/* Left: Project / Inline-renameable Title + High-shrink branch pill */}
+      <div className="flex min-w-0 flex-1 items-center gap-2">
 
         {desktopInboxOpen ? (
           <span className="truncate text-sm font-semibold text-foreground">收件箱</span>
@@ -688,7 +624,6 @@ export function TaskHeader({
             nodeId={activeHubProject?.nodeId ?? null}
           />
         )}
-        <DesktopQuickBarButton />
 
         {/* Overflow ⋯ menu (Handoff/Fork, Task Provenance/Info, Control shortcut) */}
         {!desktopInboxOpen && detail && (

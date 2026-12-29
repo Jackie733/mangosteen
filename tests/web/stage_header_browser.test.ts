@@ -197,7 +197,7 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
     }
   }, 40_000);
 
-  runTest("preserves 4-corner 12px radius & 1px border on Joined Paper Card in Web and simulated Tauri frameless mode", async () => {
+  runTest("renders unified 40px AppTopBar with fixed logo & sidebar toggle across collapse, Settings, and Tauri frameless mode", async () => {
     const repoRoot = makeTempGitRepo();
     await initProject(repoRoot, {
       name: "FramelessChromeDemo",
@@ -226,18 +226,27 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
 
     const pageErrors: string[] = [];
     try {
-      // 1. Web mode: full 4-corner 12px radius, 4-sided 1px border, normal top margin, no DesktopFramelessBar
+      // 1. Web mode: full-width 40px AppTopBar above intact 4-corner bordered paper card
       const webPage: Page = await browser.newPage();
       await webPage.setViewport({ width: 1440, height: 900 });
       webPage.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
 
       await webPage.goto(`${server.url}/?task=${encodeURIComponent(task.id)}`, { waitUntil: "networkidle0" });
+      await webPage.waitForSelector('[data-testid="app-topbar"]', { visible: true, timeout: 10_000 });
       await webPage.waitForSelector(".mangosteen-workspace-desktop", { visible: true, timeout: 10_000 });
 
       const webCard = await webPage.evaluate(() => {
+        const bar = document.querySelector<HTMLElement>('[data-testid="app-topbar"]')!;
         const ws = document.querySelector<HTMLElement>(".mangosteen-workspace-desktop")!;
+        const toggle = document.querySelector<HTMLElement>('[data-testid="sidebar-collapse-btn"]')!;
+        const barRect = bar.getBoundingClientRect();
+        const wsRect = ws.getBoundingClientRect();
+        const toggleRect = toggle.getBoundingClientRect();
         const cs = getComputedStyle(ws);
         return {
+          barHeight: Math.round(barRect.height),
+          barWidth: Math.round(barRect.width),
+          barAboveCard: barRect.bottom <= wsRect.top + 0.5,
           borderTopLeftRadius: cs.borderTopLeftRadius,
           borderTopRightRadius: cs.borderTopRightRadius,
           borderBottomLeftRadius: cs.borderBottomLeftRadius,
@@ -247,10 +256,16 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
           borderBottomWidth: cs.borderBottomWidth,
           borderLeftWidth: cs.borderLeftWidth,
           marginTop: parseFloat(cs.marginTop),
-          framelessBarCount: document.querySelectorAll('[data-testid="desktop-frameless-bar"]').length,
+          marginLeft: parseFloat(cs.marginLeft),
+          marginRight: parseFloat(cs.marginRight),
+          marginBottom: parseFloat(cs.marginBottom),
           windowControlsCount: document.querySelectorAll('[data-testid="desktop-window-controls"]').length,
+          toggleRect: { x: toggleRect.x, y: toggleRect.y },
         };
       });
+      expect(webCard.barHeight).toBe(40);
+      expect(webCard.barWidth).toBe(1440);
+      expect(webCard.barAboveCard).toBe(true);
       expect(webCard.borderTopLeftRadius).toBe("12px");
       expect(webCard.borderTopRightRadius).toBe("12px");
       expect(webCard.borderBottomLeftRadius).toBe("12px");
@@ -259,12 +274,91 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
       expect(webCard.borderRightWidth).toBe("1px");
       expect(webCard.borderBottomWidth).toBe("1px");
       expect(webCard.borderLeftWidth).toBe("1px");
-      expect(webCard.marginTop).toBeGreaterThanOrEqual(6);
-      expect(webCard.framelessBarCount).toBe(0);
+      expect(webCard.marginTop).toBe(0);
+      expect(webCard.marginLeft).toBe(0);
+      expect(webCard.marginRight).toBe(8);
+      expect(webCard.marginBottom).toBe(8);
       expect(webCard.windowControlsCount).toBe(0);
+
+      // Collapse sidebar: toggle button keeps identical (x, y) coordinates and paper card gets symmetrical 8px margins
+      await webPage.click('[data-testid="sidebar-collapse-btn"]');
+      await webPage.waitForSelector('[data-testid="sidebar-expand-btn"]', { visible: true, timeout: 5_000 });
+      await webPage.waitForFunction(
+        () => {
+          const sidebar = document.getElementById("mgs-sidebar");
+          const ws = document.querySelector<HTMLElement>(".mangosteen-workspace-desktop");
+          return Boolean(
+            sidebar &&
+              ws &&
+              sidebar.getBoundingClientRect().width === 0 &&
+              parseFloat(getComputedStyle(ws).marginLeft) === 8,
+          );
+        },
+        { timeout: 5_000 },
+      );
+
+      const collapsedMetrics = await webPage.evaluate(() => {
+        const toggle = document.querySelector<HTMLElement>('[data-testid="sidebar-expand-btn"]')!;
+        const ws = document.querySelector<HTMLElement>(".mangosteen-workspace-desktop")!;
+        const r = toggle.getBoundingClientRect();
+        const cs = getComputedStyle(ws);
+        return {
+          toggleRect: { x: r.x, y: r.y },
+          marginLeft: parseFloat(cs.marginLeft),
+          marginRight: parseFloat(cs.marginRight),
+          marginBottom: parseFloat(cs.marginBottom),
+        };
+      });
+      expect(Math.abs(collapsedMetrics.toggleRect.x - webCard.toggleRect.x)).toBeLessThan(1);
+      expect(Math.abs(collapsedMetrics.toggleRect.y - webCard.toggleRect.y)).toBeLessThan(1);
+      expect(collapsedMetrics.marginLeft).toBe(8);
+      expect(collapsedMetrics.marginRight).toBe(8);
+      expect(collapsedMetrics.marginBottom).toBe(8);
+
+      // Re-expand sidebar and open In-Canvas Global Settings: sidebar toggle stays visible, clickable, and pinned
+      await webPage.click('[data-testid="sidebar-expand-btn"]');
+      await webPage.waitForSelector('[data-testid="sidebar-collapse-btn"]', { visible: true, timeout: 5_000 });
+      await webPage.waitForFunction(
+        () => (document.getElementById("mgs-sidebar")?.getBoundingClientRect().width ?? 0) >= 220,
+        { timeout: 5_000 },
+      );
+
+      await webPage.click('[data-testid="sidebar-settings-btn"]');
+      await webPage.waitForSelector('[data-testid="global-settings-modal"]', { visible: true, timeout: 5_000 });
+
+      // Collapse sidebar directly while In-Canvas Global Settings is open
+      const settingsToggleBefore = await webPage.$eval('[data-testid="sidebar-collapse-btn"]', (el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y };
+      });
+      expect(Math.abs(settingsToggleBefore.x - webCard.toggleRect.x)).toBeLessThan(1);
+      expect(Math.abs(settingsToggleBefore.y - webCard.toggleRect.y)).toBeLessThan(1);
+
+      await webPage.click('[data-testid="sidebar-collapse-btn"]');
+      await webPage.waitForSelector('[data-testid="sidebar-expand-btn"]', { visible: true, timeout: 5_000 });
+      await webPage.waitForFunction(
+        () => Math.round(document.getElementById("mgs-sidebar")?.getBoundingClientRect().width ?? -1) === 0,
+        { timeout: 5_000 },
+      );
+      expect(await webPage.$('[data-testid="global-settings-modal"]')).not.toBeNull();
+
+      const settingsToggleAfter = await webPage.$eval('[data-testid="sidebar-expand-btn"]', (el) => {
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y };
+      });
+      expect(Math.abs(settingsToggleAfter.x - webCard.toggleRect.x)).toBeLessThan(1);
+      expect(Math.abs(settingsToggleAfter.y - webCard.toggleRect.y)).toBeLessThan(1);
+
+      // Expand sidebar back directly from In-Canvas Global Settings
+      await webPage.click('[data-testid="sidebar-expand-btn"]');
+      await webPage.waitForSelector('[data-testid="sidebar-collapse-btn"]', { visible: true, timeout: 5_000 });
+      await webPage.waitForFunction(
+        () => (document.getElementById("mgs-sidebar")?.getBoundingClientRect().width ?? 0) >= 220,
+        { timeout: 5_000 },
+      );
       await webPage.close();
 
-      // 2. Simulated Tauri Windows mode: 36px DesktopFramelessBar above intact 4-corner bordered paper card
+      // 2. Simulated Tauri Windows mode: full-width 40px AppTopBar with window controls above intact 4-corner bordered paper card
       const tauriPage: Page = await browser.newPage();
       await tauriPage.setViewport({ width: 1440, height: 900 });
       tauriPage.on("pageerror", (err) => pageErrors.push(err instanceof Error ? err.message : String(err)));
@@ -306,11 +400,12 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
       });
 
       await tauriPage.goto(`${server.url}/?task=${encodeURIComponent(task.id)}`, { waitUntil: "networkidle0" });
-      await tauriPage.waitForSelector('[data-testid="desktop-frameless-bar"]', { visible: true, timeout: 10_000 });
+      await tauriPage.waitForSelector('[data-testid="app-topbar"]', { visible: true, timeout: 10_000 });
+      await tauriPage.waitForSelector('[data-testid="desktop-window-controls"]', { visible: true, timeout: 10_000 });
       await tauriPage.waitForSelector('[data-testid="stage-header"]', { visible: true, timeout: 10_000 });
 
       const tauriCard = await tauriPage.evaluate(() => {
-        const bar = document.querySelector<HTMLElement>('[data-testid="desktop-frameless-bar"]')!;
+        const bar = document.querySelector<HTMLElement>('[data-testid="app-topbar"]')!;
         const ws = document.querySelector<HTMLElement>(".mangosteen-workspace-desktop")!;
         const header = document.querySelector<HTMLElement>('[data-testid="stage-header"]')!;
         const cs = getComputedStyle(ws);
@@ -318,8 +413,8 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
         const wsRect = ws.getBoundingClientRect();
         return {
           barHeight: Math.round(barRect.height),
+          barWidth: Math.round(barRect.width),
           barAboveCard: barRect.bottom <= wsRect.top + 0.5,
-          wrapperAttr: ws.parentElement?.getAttribute("data-tauri-frameless-top"),
           borderTopLeftRadius: cs.borderTopLeftRadius,
           borderTopRightRadius: cs.borderTopRightRadius,
           borderBottomLeftRadius: cs.borderBottomLeftRadius,
@@ -335,9 +430,9 @@ describe("Phase 2 Track 2 — 48px Quiet Header, TaskControlPopover, Conditional
         };
       });
 
-      expect(tauriCard.barHeight).toBe(36);
+      expect(tauriCard.barHeight).toBe(40);
+      expect(tauriCard.barWidth).toBe(1440);
       expect(tauriCard.barAboveCard).toBe(true);
-      expect(tauriCard.wrapperAttr).toBe("true");
       expect(tauriCard.borderTopLeftRadius).toBe("12px");
       expect(tauriCard.borderTopRightRadius).toBe("12px");
       expect(tauriCard.borderBottomLeftRadius).toBe("12px");

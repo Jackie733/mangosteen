@@ -70,14 +70,15 @@
 
   @media (min-width: 768px) {
     .mangosteen-workspace-desktop {
-      margin: var(--space-2) var(--space-2) var(--space-2) 0;
+      margin: 0 var(--space-2) var(--space-2) 0;
       border: 1px solid var(--border);
       border-radius: 12px;
       box-shadow: var(--elev-2);
       overflow: hidden;
+      transition: margin-left 220ms var(--ease-drawer-enter);
     }
-    [data-tauri-frameless-top="true"] .mangosteen-workspace-desktop {
-      margin-top: 0;
+    [data-sidebar-open="false"]:not([data-tablet-layout="portrait"]) .mangosteen-workspace-desktop {
+      margin-left: var(--space-2);
     }
   }
 
@@ -405,6 +406,9 @@
   @media (prefers-reduced-motion: reduce) {
     .mangosteen-panel {
       --mangosteen-panel-duration: 0ms;
+    }
+    .mangosteen-workspace-desktop {
+      transition: none;
     }
     .turn-jump-target {
       animation: none;

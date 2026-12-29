@@ -1,5 +1,19 @@
-import { useEffect, useState, type MouseEvent } from "react";
-import { Check, ChevronDown, Cpu, Minus, Server, Settings2, Square, X, Zap } from "lucide-react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
+import {
+  Check,
+  ChevronDown,
+  Cpu,
+  Minus,
+  PanelLeft,
+  PanelLeftClose,
+  Plus,
+  Server,
+  Settings2,
+  Square,
+  X,
+  Zap,
+} from "lucide-react";
+import type { HubStateResponse } from "../../api.ts";
 import {
   desktopWindowControl,
   formatDesktopShortcut,
@@ -14,9 +28,15 @@ import {
   type DesktopHubProfile,
   type DesktopInfo,
 } from "../../lib/desktopBridge.ts";
+import {
+  formatQuickNewTaskTooltip,
+  getQuickNewTaskShortcutHint,
+  resolveQuickNewTaskTarget,
+} from "../../lib/quickNewTask.ts";
 import { cn } from "../../lib/utils.ts";
 import { useUiStore } from "../../stores/uiStore.ts";
 import { BrandMark } from "../BrandMark.tsx";
+import { Button } from "../ui/button.tsx";
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu.tsx";
 
 let cachedDesktopInfo: DesktopInfo | null = null;
@@ -254,29 +274,138 @@ export function DesktopWindowControls({ className }: { className?: string }) {
   );
 }
 
+export interface AppTopBarProps {
+  hub?: HubStateResponse;
+  isPortraitTablet?: boolean;
+  isDrawerOverlay?: boolean;
+  onToggleSidebar: () => void;
+  onQuickNewTask: () => void;
+  onBrandClick: () => void;
+}
+
 /**
- * Top frameless window drag strip + winc-style window controls on Windows/Linux Tauri.
- * Renders directly above the Joined Paper Card so all four card corners & borders remain intact.
+ * Full-width 40px unified top bar across the entire desktop/tablet shell.
+ * Permanently anchors Brand + Sidebar toggle at fixed top-left coordinates across ALL views
+ * (Task, Inbox, Blank Canvas, In-Canvas Settings) so nothing ever jumps or disappears.
  */
-export function DesktopFramelessBar() {
-  const showFramelessTopBar = useShowFramelessTopBar();
-  if (!showFramelessTopBar) return null;
+export function AppTopBar({
+  hub,
+  isPortraitTablet = false,
+  isDrawerOverlay = false,
+  onToggleSidebar,
+  onQuickNewTask,
+  onBrandClick,
+}: AppTopBarProps) {
+  const { isDesktop, showMacTrafficLightInset } = useDesktopRuntimeInfo();
+  const activeProjectId = useUiStore((s) => s.activeProjectId);
+  const selectedTaskId = useUiStore((s) => s.selectedTaskId);
+  const sidebarOpen = useUiStore((s) => s.sidebarOpen);
+  const desktopInboxOpen = useUiStore((s) => s.desktopInboxOpen);
+  const sidebarToggleFocus = useUiStore((s) => s.sidebarToggleFocus);
+  const consumeSidebarToggleFocus = useUiStore((s) => s.consumeSidebarToggleFocus);
+  const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!sidebarToggleFocus) return;
+    if (isDrawerOverlay && sidebarToggleFocus === "collapse") return;
+    if (!document.querySelector('[data-slot="dialog-popup"], [data-slot="alert-dialog-popup"]')) {
+      sidebarToggleRef.current?.focus();
+    }
+    consumeSidebarToggleFocus();
+  }, [isDrawerOverlay, sidebarToggleFocus, consumeSidebarToggleFocus]);
+
+  const quickTarget = resolveQuickNewTaskTarget(hub, activeProjectId);
+  const quickNewTaskTooltip = formatQuickNewTaskTooltip(quickTarget, getQuickNewTaskShortcutHint());
 
   return (
     <div
-      data-testid="desktop-frameless-bar"
+      role="banner"
+      data-testid="app-topbar"
       data-tauri-drag-region
       onDoubleClick={handleDesktopHeaderDoubleClick}
-      className="flex h-9 shrink-0 select-none items-center justify-end bg-[var(--surface-navigator)] pr-2"
+      className={cn(
+        "flex h-10 shrink-0 select-none items-center bg-[var(--surface-navigator)] pr-2",
+        showMacTrafficLightInset ? "pl-[78px]" : "pl-3",
+      )}
     >
-      <DesktopWindowControls />
+      {/* Left cluster: Fixed coordinates — Brand + persistent Sidebar toggle (+ quick New Task when collapsed) */}
+      <div className="flex shrink-0 items-center gap-1">
+        {isDesktop ? (
+          <DesktopHubSwitcher />
+        ) : (
+          <button
+            type="button"
+            data-testid="topbar-brand-btn"
+            title="Mangosteen"
+            aria-label="Mangosteen，返回新建任务画布"
+            onClick={onBrandClick}
+            className="-ml-1.5 inline-flex h-7 shrink-0 cursor-pointer items-center gap-2 rounded-md px-1.5 text-sm font-semibold tracking-tight text-foreground transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+          >
+            <BrandMark className="size-5 shrink-0" />
+            <span>Mangosteen</span>
+          </button>
+        )}
+
+        <Button
+          ref={sidebarToggleRef}
+          size="icon-xs"
+          variant="ghost"
+          title={sidebarOpen ? "折叠侧边栏" : "展开侧边栏"}
+          aria-label={sidebarOpen ? "折叠侧边栏" : "展开侧边栏"}
+          aria-controls="mgs-sidebar"
+          aria-expanded={sidebarOpen}
+          data-testid={
+            isDrawerOverlay && sidebarOpen
+              ? "topbar-sidebar-toggle-btn"
+              : sidebarOpen
+                ? "sidebar-collapse-btn"
+                : "sidebar-expand-btn"
+          }
+          className="text-muted-foreground hover:text-foreground"
+          onClick={onToggleSidebar}
+        >
+          {sidebarOpen ? (
+            <PanelLeftClose aria-hidden="true" className="size-4" />
+          ) : (
+            <PanelLeft aria-hidden="true" className="size-4" />
+          )}
+        </Button>
+
+        {!sidebarOpen && !isPortraitTablet && (
+          <Button
+            size="icon-xs"
+            variant={
+              !desktopInboxOpen && selectedTaskId === null && !quickTarget.disabled && Boolean(hub)
+                ? "secondary"
+                : "ghost"
+            }
+            disabled={quickTarget.disabled || !hub}
+            title={quickNewTaskTooltip}
+            aria-label={quickTarget.projectName ? `新建任务（${quickTarget.projectName}）` : "新建任务"}
+            data-testid="header-new-task-btn"
+            className="text-muted-foreground hover:text-foreground"
+            onClick={onQuickNewTask}
+          >
+            <Plus aria-hidden="true" className="size-4" />
+          </Button>
+        )}
+      </div>
+
+      {/* Middle: Calm, empty frameless window drag region */}
+      <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
+
+      {/* Right cluster: Desktop QuickBar & winc-style window controls */}
+      <div className="flex shrink-0 items-center gap-1.5">
+        <DesktopQuickBarButton />
+        <DesktopWindowControls />
+      </div>
     </div>
   );
 }
 
 /**
  * Standalone frameless titlebar used only on the unauthenticated LoginGate screen.
- * Inside the main workspace, Windows/Linux window controls live in DesktopFramelessBar above the paper card.
+ * Inside the main workspace, top chrome and window controls live in AppTopBar above the shell row.
  */
 export function DesktopTitlebar() {
   const { isDesktop, isMac, showMacTrafficLightInset } = useDesktopRuntimeInfo();
